@@ -1,0 +1,31 @@
+# --- Go (core) ---
+core/goproxyd
+core/goproxyd.exe
+core/*.test
+core/*.out
+
+# --- Flutter (app) ---
+app/build/
+app/.dart_tool/
+app/.idea/
+app/*.iml
+app/.flutter-plugins-dependencies
+app/.packages
+app/android/
+app/ios/
+app/web/
+
+# --- packaging ---
+packaging/linux/out/
+packaging/linux/stage/
+packaging/linux/.cache/
+packaging/macos/out/
+packaging/windows/out/
+
+# --- misc ---
+*.log
+.DS_Store
+node_modules/
+
+# --- tooling/plugin dirs (planner plugin; not part of the product repo) ---
+.opencode/

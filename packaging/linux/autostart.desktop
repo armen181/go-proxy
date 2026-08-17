@@ -1,0 +1,13 @@
+# GoProxy autostart template (Linux).
+# Install location: ~/.config/autostart/goproxy.desktop
+# The app itself writes this file when the "Launch at login" toggle in
+# Settings is enabled (settings_tab.dart `_writeLinuxAutostart`); the Exec
+# path is replaced with the actual app binary location. This file is the
+# canonical template for packagers and manual setup.
+[Desktop Entry]
+Type=Application
+Name=GoProxy
+Comment=OpenCode Go subscription proxy
+Exec=/usr/lib/goproxy/goproxy_app
+Terminal=false
+X-GNOME-Autostart-enabled=true

@@ -1,0 +1,275 @@
+package config
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func testConfig() *Config {
+	return New()
+}
+
+func TestEncryptDecryptRoundTrip(t *testing.T) {
+	cfg := testConfig()
+	cfg.Accounts = []Account{
+		{ID: "a1", Name: "Work", Key: "sk-secret-key-value", Enabled: true},
+		{ID: "a2", Name: "Personal", Key: "sk-another-key", Enabled: false},
+	}
+	cfg.Routing = []RoutingRule{{Model: "kimi-k3", Chain: []string{"a1", "a2"}}}
+	cfg.Settings.SwitchThreshold = 0.90
+
+	data, err := Marshal(cfg, "correct horse battery staple")
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+
+	// Envelope shape: no plaintext account data leaks.
+	var env map[string]any
+	if err := json.Unmarshal(data, &env); err != nil {
+		t.Fatalf("envelope is not JSON: %v", err)
+	}
+	if env["kdf"] != "argon2id" {
+		t.Fatalf("kdf = %v, want argon2id", env["kdf"])
+	}
+	if _, ok := env["data"]; !ok {
+		t.Fatalf("envelope missing data")
+	}
+	if strings.Contains(string(data), "sk-secret-key-value") {
+		t.Fatalf("plaintext key leaked in encrypted payload")
+	}
+
+	var out Config
+	if err := Unmarshal(data, "correct horse battery staple", &out); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if len(out.Accounts) != 2 || out.Accounts[0].Key != "sk-secret-key-value" {
+		t.Fatalf("round-trip mismatch: %+v", out.Accounts)
+	}
+	if out.Settings.SwitchThreshold != 0.90 {
+		t.Fatalf("threshold mismatch: %v", out.Settings.SwitchThreshold)
+	}
+}
+
+func TestWrongPasswordFails(t *testing.T) {
+	cfg := testConfig()
+	cfg.Accounts = []Account{{ID: "a1", Name: "x", Key: "sk-1", Enabled: true}}
+	data, err := Marshal(cfg, "right")
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var out Config
+	if err := Unmarshal(data, "wrong", &out); err == nil {
+		t.Fatalf("expected error with wrong password")
+	}
+}
+
+func TestTamperDetection(t *testing.T) {
+	cfg := testConfig()
+	data, err := Marshal(cfg, "pw")
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	// Flip a byte inside the ciphertext and re-encode the envelope.
+	var env encryptedEnvelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		t.Fatalf("unmarshal env: %v", err)
+	}
+	env.Data[len(env.Data)/2] ^= 0x01
+	tampered, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("remarshal: %v", err)
+	}
+
+	var out Config
+	if err := Unmarshal(tampered, "pw", &out); err == nil {
+		t.Fatalf("expected error on tampered ciphertext")
+	}
+}
+
+func TestPlaintextMode(t *testing.T) {
+	cfg := testConfig()
+	cfg.Accounts = []Account{{ID: "a1", Name: "dev", Key: "sk-dev-key", Enabled: true}}
+	data, err := Marshal(cfg, "")
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(data), "argon2id") {
+		t.Fatalf("plaintext mode produced envelope")
+	}
+	var out Config
+	if err := Unmarshal(data, "", &out); err != nil {
+		t.Fatalf("Unmarshal plain: %v", err)
+	}
+	if out.Accounts[0].Key != "sk-dev-key" {
+		t.Fatalf("plain round-trip mismatch")
+	}
+	// Encrypted + no password must error.
+	var out2 Config
+	if err := Unmarshal(data, "pw", &out2); err == nil {
+		t.Fatalf("expected error: plaintext with password")
+	}
+}
+
+func TestSaveLoadFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	cfg := testConfig()
+	cfg.Accounts = []Account{{ID: "a1", Name: "Work", Key: "sk-abc", Enabled: true}}
+	if err := cfg.Save(path, "pw"); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path, "pw")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Accounts[0].ID != "a1" || loaded.Accounts[0].Name != "Work" {
+		t.Fatalf("load mismatch: %+v", loaded.Accounts)
+	}
+	// File mode must be 0600.
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("config file mode = %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	cfg := New()
+	if cfg.Settings.ProxyPort != 4880 || cfg.Settings.AdminPort != 4881 {
+		t.Fatalf("default ports wrong: %+v", cfg.Settings)
+	}
+	if cfg.Settings.SwitchThreshold != 0.98 {
+		t.Fatalf("default threshold wrong")
+	}
+	if cfg.Settings.PollIntervalSec != 60 {
+		t.Fatalf("default poll interval wrong")
+	}
+	if !cfg.Settings.NotificationsEnabled() {
+		t.Fatalf("notifications must default ON (ARCHITECTURE.md §14 Q4)")
+	}
+	if len(cfg.Prices) == 0 {
+		t.Fatalf("price table empty")
+	}
+	// Every documented model has an entry (spot checks).
+	for _, m := range []string{"grok-4.5", "kimi-k3", "deepseek-v4-flash", "qwen3.8-max", "minimax-m3", "hy3", "glm-5.3", "mimo-v2.5-pro", "gpt-5.6-luna"} {
+		if _, ok := cfg.Prices[m]; !ok {
+			t.Errorf("price table missing %s", m)
+		}
+	}
+}
+
+func TestNotificationsToggle(t *testing.T) {
+	// Absent field → default true (old configs keep notifications ON).
+	var s Settings
+	if !s.NotificationsEnabled() {
+		t.Fatalf("nil Notifications must default true")
+	}
+	// Explicit false is honored.
+	f := false
+	s = Settings{Notifications: &f}
+	if s.NotificationsEnabled() {
+		t.Fatalf("explicit false must be honored")
+	}
+	// Explicit true is honored.
+	tv := true
+	s = Settings{Notifications: &tv}
+	if !s.NotificationsEnabled() {
+		t.Fatalf("explicit true must be honored")
+	}
+	// Normalize fills the nil default.
+	cfg := &Config{}
+	cfg.Normalize()
+	if cfg.Settings.Notifications == nil || !*cfg.Settings.Notifications {
+		t.Fatalf("Normalize must default notifications to true: %+v", cfg.Settings)
+	}
+}
+
+func TestProtocolMap(t *testing.T) {
+	cases := map[string]ModelProtocol{
+		"grok-4.5":          ProtocolResponses,
+		"gpt-5.6-luna":      ProtocolResponses,
+		"minimax-m3":        ProtocolMessages,
+		"minimax-m2.7":      ProtocolMessages,
+		"minimax-m2.5":      ProtocolMessages,
+		"qwen3.8-max":       ProtocolMessages,
+		"qwen3.7-max":       ProtocolMessages,
+		"qwen3.7-plus":      ProtocolMessages,
+		"qwen3.6-plus":      ProtocolMessages,
+		"qwen3.5-plus":      ProtocolMessages,
+		"glm-5.3":           ProtocolChat,
+		"kimi-k3":           ProtocolChat,
+		"deepseek-v4-flash": ProtocolChat,
+		"hy3":               ProtocolChat,
+	}
+	for model, want := range cases {
+		if got := ProtocolForModel(model); got != want {
+			t.Errorf("ProtocolForModel(%q) = %q, want %q", model, got, want)
+		}
+	}
+	// Unknown / uncatalogued models default to chat.
+	for _, m := range []string{"future-model-9", "", "opencode-go/kimi-k3"} {
+		if got := ProtocolForModel(m); got != ProtocolChat {
+			t.Errorf("ProtocolForModel(%q) = %q, want chat (default)", m, got)
+		}
+	}
+}
+
+func TestNormalizeClampsThreshold(t *testing.T) {
+	cfg := &Config{Settings: Settings{SwitchThreshold: 2.0}}
+	cfg.Normalize()
+	if cfg.Settings.SwitchThreshold > 1.0 {
+		t.Fatalf("threshold not clamped: %v", cfg.Settings.SwitchThreshold)
+	}
+	cfg = &Config{Settings: Settings{SwitchThreshold: 0.1}}
+	cfg.Normalize()
+	if cfg.Settings.SwitchThreshold < 0.5 {
+		t.Fatalf("threshold not clamped up: %v", cfg.Settings.SwitchThreshold)
+	}
+}
+
+func TestValidate(t *testing.T) {
+	cfg := New()
+	cfg.Accounts = []Account{{ID: "a1", Name: "x", Key: "sk-1", Enabled: true}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	cfg.Routing = []RoutingRule{{Model: "m", Chain: []string{"nope"}}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected error for unknown chain account")
+	}
+}
+
+func TestLiveConfig(t *testing.T) {
+	live := NewLiveConfig(New())
+	updated, err := live.Update(func(c *Config) error {
+		c.Settings.SwitchThreshold = 0.80
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if updated.Settings.SwitchThreshold != 0.80 {
+		t.Fatalf("update not applied")
+	}
+	// Update rollback on error.
+	if _, err := live.Update(func(c *Config) error {
+		c.Settings.SwitchThreshold = 0.1
+		return errThreshold
+	}); err == nil {
+		t.Fatalf("expected error")
+	}
+	if live.Get().Settings.SwitchThreshold != 0.80 {
+		t.Fatalf("failed update leaked: %v", live.Get().Settings.SwitchThreshold)
+	}
+}
+
+var errThreshold = errFn("boom")
+
+type errFn string
+
+func (e errFn) Error() string { return string(e) }

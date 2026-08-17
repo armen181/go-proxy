@@ -1,0 +1,272 @@
+// Command goproxyd is the GoProxy core daemon: it runs the loopback proxy
+// (127.0.0.1:4880) that opencode points at, the quota poller, and the admin
+// REST/SSE API (127.0.0.1:4881) for the desktop app.
+//
+// Flags:
+//
+//	--config       path to the config file (default ~/.config/goproxy/config.json)
+//	--password     config decryption password (empty = plaintext dev mode)
+//	--data-dir     directory for state.json and requests.log
+//	--admin-token  session token for the admin API; if omitted, the first
+//	               line of stdin is read (Flutter sidecar handoff)
+//	--upstream     upstream Zen base URL (default https://opencode.ai/zen/go)
+//
+// Keys and request bodies are never logged.
+package main
+
+import (
+	"bufio"
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/admin"
+	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/proxy"
+	"github.com/goproxy/goproxy-core/internal/quota"
+	"github.com/goproxy/goproxy-core/internal/router"
+	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/upstream"
+)
+
+// Version is stamped at build time.
+var Version = "dev"
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.SetOutput(os.Stderr)
+	if err := run(); err != nil {
+		log.Fatalf("goproxyd: %v", err)
+	}
+}
+
+func run() error {
+	fs := flag.NewFlagSet("goproxyd", flag.ContinueOnError)
+	var (
+		configPath   = fs.String("config", "", "config file path (default ~/.config/goproxy/config.json)")
+		password     = fs.String("password", "", "config decryption password (empty = plaintext dev mode)")
+		dataDir      = fs.String("data-dir", "", "data dir for state.json + requests.log (default = config dir)")
+		adminToken   = fs.String("admin-token", "", "admin API session token (default: read first line of stdin)")
+		upstreamBase = fs.String("upstream", upstream.DefaultBaseURL, "upstream Zen base URL")
+	)
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		return err
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("home dir: %w", err)
+	}
+	defDir := filepath.Join(home, ".config", "goproxy")
+	if *configPath == "" {
+		*configPath = filepath.Join(defDir, "config.json")
+	}
+	if *dataDir == "" {
+		*dataDir = filepath.Dir(*configPath)
+	}
+
+	// Config: load or create.
+	cfg, created, err := config.LoadOrCreate(*configPath, *password)
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if created {
+		log.Printf("created default config at %s", *configPath)
+	}
+
+	// Admin token: flag, else first line of stdin (sidecar handoff).
+	token := *adminToken
+	if token == "" {
+		token, err = readTokenFromStdin()
+		if err != nil {
+			return err
+		}
+	}
+	if token == "" {
+		return fmt.Errorf("no --admin-token provided and stdin is a terminal; pass --admin-token or pipe it via stdin")
+	}
+
+	// --- wiring ---
+	client := upstream.New(*upstreamBase)
+	live := config.NewLiveConfig(cfg)
+	st, err := store.New(*dataDir)
+	if err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	defer st.Close()
+
+	reg := accounts.NewRegistry(client)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	reg.SetOnChange(func() {
+		c := live.Get()
+		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
+		// Persist the non-secret snapshot on every registry mutation (quota
+		// polls, cooldown marks, CRUD) so the tray is correct even before the
+		// next poll.
+		saveState(st, reg, rtr)
+	})
+
+	// Restore last-known state so the dashboard is correct before first poll.
+	if snap, err := st.LoadState(); err == nil {
+		restore := make([]accounts.SnapshotAccount, 0, len(snap.Accounts))
+		for _, a := range snap.Accounts {
+			restore = append(restore, accounts.SnapshotAccount{
+				ID: a.ID, Name: a.Name, Enabled: a.Enabled, State: a.State,
+				Quota: a.Quota, CooldownUntil: a.CooldownUntil, Invalid: a.Invalid,
+			})
+		}
+		reg.RestoreState(restore)
+	}
+
+	bus := proxy.NewEventBus()
+
+	saveConfig := func() error {
+		c := live.Get()
+		c.Accounts = reg.ConfigAccounts()
+		if err := c.Save(*configPath, *password); err != nil {
+			return err
+		}
+		// Registry changes also need the router rebuilt.
+		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
+		return nil
+	}
+
+	poller := quota.NewPoller(reg, client, quota.PollerOptions{
+		Interval:     time.Duration(cfg.Settings.PollIntervalSec) * time.Second,
+		FastInterval: 15 * time.Second,
+		FastMode:     func() bool { return bus.Subscribers() > 0 },
+		OnQuotaUpdated: func(id string, u quota.Usage) {
+			bus.Publish(proxy.Event{Type: proxy.EventQuotaUpdated, AccountID: id, State: string(reg.StateFor(id)), Message: "quota polled"})
+		},
+		OnStateChange: func(id string, prev, next quota.State) {
+			bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: id, PrevState: string(prev), State: string(next)})
+		},
+		OnError: func(id string, err error) {
+			log.Printf("quota poll failed for account %s: %v", id, err)
+		},
+	})
+	poller.Start()
+	defer poller.Stop()
+
+	// Proxy server.
+	proxySrv := proxy.New(proxy.Options{
+		Accounts: reg,
+		Router:   rtr,
+		Client:   client,
+		Store:    st,
+		Bus:      bus,
+		Live:     live.Get,
+		Poller:   poller,
+	})
+
+	// Admin server.
+	adminSrv := admin.New(admin.Options{
+		Token:    token,
+		Registry: reg,
+		Router:   rtr,
+		Client:   client,
+		Store:    st,
+		Bus:      bus,
+		Poller:   poller,
+		Live:     live,
+		Save:     saveConfig,
+		Version:  Version,
+	})
+
+	// Listeners (loopback only).
+	proxyLn, err := listenLoopback(cfg.Settings.ProxyPort)
+	if err != nil {
+		return fmt.Errorf("proxy port %d: %w", cfg.Settings.ProxyPort, err)
+	}
+	adminLn, err := listenLoopback(cfg.Settings.AdminPort)
+	if err != nil {
+		proxyLn.Close()
+		return fmt.Errorf("admin port %d: %w", cfg.Settings.AdminPort, err)
+	}
+
+	proxyHTTP := &http.Server{Handler: proxySrv.Handler()}
+	adminHTTP := &http.Server{Handler: adminSrv.Handler()}
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
+	go func() { errCh <- adminHTTP.Serve(adminLn) }()
+	log.Printf("goproxyd %s: proxy on 127.0.0.1:%d, admin on 127.0.0.1:%d, accounts=%d, poll=%ds",
+		Version, cfg.Settings.ProxyPort, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec)
+
+	// Graceful shutdown on SIGINT/SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	select {
+	case <-ctx.Done():
+		log.Printf("shutting down…")
+	case err := <-errCh:
+		if err != nil && !strings.Contains(err.Error(), "closed") {
+			return err
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = proxyHTTP.Shutdown(shutdownCtx)
+	_ = adminHTTP.Shutdown(shutdownCtx)
+	_ = proxyLn.Close()
+	_ = adminLn.Close()
+	saveState(st, reg, rtr)
+	log.Printf("bye")
+	return nil
+}
+
+// listenLoopback binds 127.0.0.1 (also handles 0.0.0.0 edge cases).
+func listenLoopback(port int) (net.Listener, error) {
+	return net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+}
+
+// readTokenFromStdin reads the first non-empty line of stdin. If stdin is a
+// terminal it returns an error immediately (no token was provided).
+func readTokenFromStdin() (string, error) {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeCharDevice != 0 {
+		return "", nil // interactive: no token available
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	if sc.Scan() {
+		return strings.TrimSpace(sc.Text()), nil
+	}
+	return "", sc.Err()
+}
+
+// saveState persists the non-secret snapshot after quota changes.
+func saveState(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
+	rs := rtr.Snapshot()
+	snaps := reg.SnapshotForState()
+	out := store.StateSnapshot{
+		Version:   1,
+		Accounts:  make([]store.StateAccount, 0, len(snaps)),
+		Preferred: rs.Preferred,
+		Paused:    rs.Paused,
+	}
+	for _, s := range snaps {
+		out.Accounts = append(out.Accounts, store.StateAccount{
+			ID: s.ID, Name: s.Name, Enabled: s.Enabled, State: s.State,
+			Quota: s.Quota, CooldownUntil: s.CooldownUntil, Invalid: s.Invalid,
+		})
+	}
+	if err := st.SaveState(out); err != nil {
+		log.Printf("goproxyd: save state: %v", err)
+	}
+}

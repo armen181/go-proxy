@@ -1,0 +1,583 @@
+package proxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/quota"
+	"github.com/goproxy/goproxy-core/internal/router"
+	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/upstream"
+)
+
+// zenMock is the deterministic fake Zen server for the integration test.
+type zenMock struct {
+	t       *testing.T
+	usageBy map[string]string // key → usage JSON
+	// chatBy maps key → chat endpoint behavior: status + body.
+	chatBy map[string]zenResult
+	mu     sync.Mutex
+	calls  map[string]int // endpoint+key → call count
+	// capturedAuth records the auth header used for each inference call.
+	capturedAuth map[string][]string
+}
+
+type zenResult struct {
+	status int
+	body   string
+	// headers added to error responses
+	extraHeaders map[string]string
+}
+
+const successBody = `{"id":"chatcmpl-test","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hello from zen"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`
+
+const usageOK = `{"usage":{"rolling":{"status":"ok","percent":0,"resetsAt":"2026-08-16T19:19:12.330Z"},"weekly":{"status":"ok","percent":0,"resetsAt":"2026-08-17T00:00:00.330Z"},"monthly":{"status":"ok","percent":12,"resetsAt":"2026-08-25T12:53:38.330Z"}}}`
+
+const usageLimited = `{"usage":{"rolling":{"status":"ok","percent":0,"resetsAt":"2026-08-16T19:19:12.330Z"},"weekly":{"status":"ok","percent":0,"resetsAt":"2026-08-17T00:00:00.330Z"},"monthly":{"status":"rate-limited","percent":100,"resetsAt":"2026-08-25T12:53:38.330Z"}}}`
+
+// golimitBody is the scrubbed fixture (testdata/golimit.json).
+const golimitBody = `{"type":"error","error":{"type":"GoUsageLimitError","message":"Monthly usage limit reached.","metadata":null},"metadata":{"workspace":"wrk_XXX","limitName":"monthly"}}`
+
+func newZenMock(t *testing.T) *zenMock {
+	return &zenMock{
+		t:            t,
+		usageBy:      map[string]string{},
+		chatBy:       map[string]zenResult{},
+		calls:        map[string]int{},
+		capturedAuth: map[string][]string{},
+	}
+}
+
+func (z *zenMock) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "models.json"))
+		if err != nil {
+			z.t.Fatalf("read models fixture: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(data)
+	})
+	mux.HandleFunc("/v1/usage", func(w http.ResponseWriter, r *http.Request) {
+		key := bearer(r.Header.Get("Authorization"))
+		body, ok := z.usageBy[key]
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"Missing API key."}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		key := ""
+		if r.URL.Path == "/v1/messages" {
+			key = r.Header.Get("x-api-key")
+		} else {
+			key = bearer(r.Header.Get("Authorization"))
+		}
+		z.mu.Lock()
+		z.capturedAuth[r.URL.Path] = append(z.capturedAuth[r.URL.Path], key)
+		z.mu.Unlock()
+		res, ok := z.chatBy[key]
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"Missing API key."}}`))
+			return
+		}
+		for k, v := range res.extraHeaders {
+			w.Header().Set(k, v)
+		}
+		z.recordCall(r.URL.Path + ":" + key)
+		w.WriteHeader(res.status)
+		w.Header().Set("Content-Type", "text/plain;charset=UTF-8")
+		_, _ = w.Write([]byte(res.body))
+	})
+	return mux
+}
+
+func (z *zenMock) recordCall(name string) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.calls[name]++
+}
+
+func (z *zenMock) callsFor(name string) int {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	return z.calls[name]
+}
+
+func bearer(h string) string {
+	if strings.HasPrefix(strings.ToLower(h), "bearer ") {
+		return strings.TrimSpace(h[len("bearer "):])
+	}
+	return ""
+}
+
+// buildProxy assembles a full proxy stack against the mock (mirrors the
+// daemon wiring). It starts the mock Zen server itself.
+func buildProxy(t *testing.T, z *zenMock, accts []config.Account, rules []config.RoutingRule, settings config.Settings) (*Server, *accounts.Registry, *store.Store, *EventBus) {
+	t.Helper()
+	zenSrv := httptest.NewServer(z.handler())
+	t.Cleanup(zenSrv.Close)
+	client := upstream.NewWithClient(zenSrv.URL, &http.Client{})
+	cfg := config.New()
+	cfg.Accounts = accts
+	cfg.Routing = rules
+	cfg.Settings = settings
+	live := config.NewLiveConfig(cfg)
+
+	reg := accounts.NewRegistry(client)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	reg.SetOnChange(func() {
+		c := live.Get()
+		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
+	})
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	bus := NewEventBus()
+	srv := New(Options{
+		Accounts: reg,
+		Router:   rtr,
+		Client:   client,
+		Store:    st,
+		Bus:      bus,
+		Live:     live.Get,
+	})
+	return srv, reg, st, bus
+}
+
+// setupServer starts a httptest server around the proxy handler.
+func setupServer(t *testing.T, srv *Server) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func doChat(t *testing.T, url, body string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, url+"/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer incoming-client-key")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	return resp
+}
+
+// TestIntegrationTransparentFailover is the most important test: account A
+// returns GoUsageLimitError, account B succeeds — the proxy must transparently
+// retry on B and mark A's cooldown.
+func TestIntegrationTransparentFailover(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.usageBy["sk-b"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 429, body: golimitBody, extraHeaders: map[string]string{"Retry-After": "772461"}}
+	z.chatBy["sk-b"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{
+		{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true},
+		{ID: "acct-b", Name: "B", Key: "sk-b", Enabled: true},
+	}
+	srv, reg, _, bus := buildProxy(t, z, accts, nil, config.DefaultSettings())
+	ts := setupServer(t, srv)
+
+	// Subscribe to events.
+	events, cancel := bus.Subscribe()
+	defer cancel()
+
+	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200 (transparent failover): %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "hello from zen") {
+		t.Fatalf("response from B not streamed: %s", body)
+	}
+
+	// Account A must be in cooldown until ~retry-after, window rate-limited.
+	a, ok := reg.Get("acct-a")
+	if !ok {
+		t.Fatalf("acct-a missing")
+	}
+	if !a.CooldownUntil.After(time.Now().Add(8 * 24 * time.Hour)) {
+		t.Fatalf("acct-a cooldownUntil = %v, want ~retry-after (772461s) from now", a.CooldownUntil)
+	}
+	if a.Quota.Monthly.Status != "rate-limited" || a.Quota.Monthly.Percent != 100 {
+		t.Fatalf("acct-a monthly window not marked rate-limited: %+v", a.Quota.Monthly)
+	}
+	if a.State != quota.StateRateLimited {
+		t.Fatalf("acct-a state = %v, want rate-limited", a.State)
+	}
+
+	// Both accounts must have been called (A then B).
+	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
+		t.Fatalf("account A chat calls = %d, want 1", z.callsFor("/v1/chat/completions:sk-a"))
+	}
+	if z.callsFor("/v1/chat/completions:sk-b") != 1 {
+		t.Fatalf("account B chat calls = %d, want 1", z.callsFor("/v1/chat/completions:sk-b"))
+	}
+
+	// A second request should pick B directly (A in cooldown) — no A call.
+	resp2 := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"again"}]}`)
+	_, _ = io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
+		t.Fatalf("A called again despite cooldown: %d", z.callsFor("/v1/chat/completions:sk-a"))
+	}
+
+	// request.done SSE event must have been published.
+	deadline := time.Now().Add(2 * time.Second)
+	gotReqDone := false
+	for time.Now().Before(deadline) {
+		select {
+		case e := <-events:
+			if e.Type == EventRequestDone && e.Request != nil && e.Request.AccountID == "acct-b" && e.Request.Status == 200 {
+				gotReqDone = true
+			}
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+		if gotReqDone {
+			break
+		}
+	}
+	if !gotReqDone {
+		t.Fatalf("no request.done event with acct-b/200")
+	}
+
+	// Request log must record one outcome per proxied request (the final
+	// account after transparent failover).
+	recs, err := srv.opts.Store.Log.Recent(10)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("request log len = %d, want 2", len(recs))
+	}
+	if recs[0].AccountID != "acct-b" || recs[0].Status != 200 {
+		t.Fatalf("request log missing B's 200: %+v", recs[0])
+	}
+	if recs[1].AccountID != "acct-b" || recs[1].Status != 200 {
+		t.Fatalf("request log missing second request: %+v", recs[1])
+	}
+}
+
+// TestIntegrationAllLimitedPassesErrorThrough verifies that when every
+// account is hard-limited by the upstream chat endpoint, the final
+// GoUsageLimitError (with retry-after) reaches opencode unchanged.
+func TestIntegrationAllLimitedPassesErrorThrough(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageLimited
+	z.usageBy["sk-b"] = usageLimited
+	z.chatBy["sk-a"] = zenResult{status: 429, body: golimitBody, extraHeaders: map[string]string{"Retry-After": "772461"}}
+	z.chatBy["sk-b"] = zenResult{status: 429, body: golimitBody, extraHeaders: map[string]string{"Retry-After": "772461"}}
+
+	accts := []config.Account{
+		{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true},
+		{ID: "acct-b", Name: "B", Key: "sk-b", Enabled: true},
+	}
+	srv, reg, _, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+	ts := setupServer(t, srv)
+
+	// Both accounts are rate-limited in the usage API → router must
+	// synthesize 429 without any upstream chat call. Apply usage so the
+	// router sees the hard-limited windows (mirrors a poll result).
+	limited := quota.Usage{Monthly: quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: time.Now().Add(9 * 24 * time.Hour)}}
+	reg.ApplyUsage("acct-a", limited)
+	reg.ApplyUsage("acct-b", limited)
+
+	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 429 {
+		t.Fatalf("status = %d, want 429", resp.StatusCode)
+	}
+	if ra := resp.Header.Get("Retry-After"); ra == "" {
+		t.Fatalf("retry-after missing on synthesized error")
+	}
+	if !strings.Contains(string(body), "GoUsageLimitError") {
+		t.Fatalf("body missing GoUsageLimitError: %s", body)
+	}
+	if z.callsFor("/v1/chat/completions:sk-a") != 0 || z.callsFor("/v1/chat/completions:sk-b") != 0 {
+		t.Fatalf("chat endpoint should not have been called when all accounts are rate-limited")
+	}
+	_ = srv
+}
+
+// TestIntegrationModelsServed verifies the model catalog passes through.
+func TestIntegrationModelsServed(t *testing.T) {
+	z := newZenMock(t)
+	srv, _, _, _ := buildProxy(t, z, nil, nil, config.DefaultSettings())
+	ts := setupServer(t, srv)
+
+	resp, err := http.Get(ts.URL + "/v1/models")
+	if err != nil {
+		t.Fatalf("GET /v1/models: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var list struct {
+		Data []upstream.Model `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(list.Data) < 20 {
+		t.Fatalf("model count = %d, want >= 20", len(list.Data))
+	}
+}
+
+// TestIntegrationProxyToken verifies optional proxy.token enforcement.
+func TestIntegrationProxyToken(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	settings := config.DefaultSettings()
+	settings.ProxyToken = "proxy-secret"
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, _, _ := buildProxy(t, z, accts, nil, settings)
+	ts := setupServer(t, srv)
+
+	// Wrong token → 401.
+	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[]}`)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("wrong token: status = %d (%s)", resp.StatusCode, body)
+	}
+	if z.callsFor("/v1/chat/completions:sk-a") != 0 {
+		t.Fatalf("upstream called despite auth failure")
+	}
+
+	// Correct token → 200.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions", strings.NewReader(`{"model":"deepseek-v4-flash","messages":[]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer proxy-secret")
+	resp2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		t.Fatalf("correct token: status = %d", resp2.StatusCode)
+	}
+}
+
+// TestIntegrationMessagesAuthStyle verifies x-api-key auth for /v1/messages
+// (Bearer would be rejected upstream).
+func TestIntegrationMessagesAuthStyle(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":4,"output_tokens":2}}`}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, _, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+	ts := setupServer(t, srv)
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/messages", strings.NewReader(`{"model":"minimax-m3","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer whatever")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	// The mock captured the auth header it received: must be x-api-key, not Bearer.
+	z.mu.Lock()
+	auths := append([]string(nil), z.capturedAuth["/v1/messages"]...)
+	z.mu.Unlock()
+	if len(auths) == 0 || auths[0] != "sk-a" {
+		t.Fatalf("messages auth captured = %v, want sk-a via x-api-key", auths)
+	}
+	// Also confirm the bearer token never leaked (mock would have 401'd on Bearer).
+}
+
+// TestIntegrationStreamingSSE verifies SSE bodies pass through unchanged and
+// are flushed (content-type preserved).
+func TestIntegrationStreamingSSE(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	sse := "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n"
+	z.chatBy["sk-a"] = zenResult{status: 200, body: sse, extraHeaders: map[string]string{"Content-Type": "text/event-stream"}}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, _, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+	ts := setupServer(t, srv)
+
+	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[],"stream":true}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("content-type = %q, want text/event-stream", ct)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != sse {
+		t.Fatalf("SSE body changed:\n got %q\nwant %q", body, sse)
+	}
+}
+
+// TestIntegrationHealthz verifies /healthz.
+func TestIntegrationHealthz(t *testing.T) {
+	z := newZenMock(t)
+	srv, _, _, _ := buildProxy(t, z, nil, nil, config.DefaultSettings())
+	ts := setupServer(t, srv)
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("healthz: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("healthz status = %d", resp.StatusCode)
+	}
+	var hz map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&hz); err != nil {
+		t.Fatalf("decode healthz: %v", err)
+	}
+	if hz["status"] != "ok" {
+		t.Fatalf("healthz status field = %v", hz["status"])
+	}
+}
+
+// TestIntegrationAuthErrorFailover: account A 401s mid-selection → marked
+// invalid → request succeeds on B.
+func TestIntegrationAuthErrorFailover(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.usageBy["sk-b"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 401, body: `{"error":{"type":"AuthError","message":"Missing API key."}}`}
+	z.chatBy["sk-b"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{
+		{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true},
+		{ID: "acct-b", Name: "B", Key: "sk-b", Enabled: true},
+	}
+	srv, reg, _, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+	ts := setupServer(t, srv)
+
+	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200: %s", resp.StatusCode, body)
+	}
+	a, _ := reg.Get("acct-a")
+	if !a.Invalid {
+		t.Fatalf("acct-a not marked invalid")
+	}
+}
+
+// TestIntegrationPinnedChainOrder verifies routing rules are honored end to
+// end (pin: chain [b, a]; both healthy → b first).
+func TestIntegrationPinnedChainOrder(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.usageBy["sk-b"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+	z.chatBy["sk-b"] = zenResult{status: 200, body: successBody}
+
+	rules := []config.RoutingRule{{Model: "kimi-k3", Chain: []string{"acct-b", "acct-a"}}}
+	accts := []config.Account{
+		{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true},
+		{ID: "acct-b", Name: "B", Key: "sk-b", Enabled: true},
+	}
+	srv, _, _, _ := buildProxy(t, z, accts, rules, config.DefaultSettings())
+	ts := setupServer(t, srv)
+
+	resp := doChat(t, ts.URL, `{"model":"kimi-k3","messages":[]}`)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if z.callsFor("/v1/chat/completions:sk-b") != 1 {
+		t.Fatalf("pinned chain: B should be first")
+	}
+	if z.callsFor("/v1/chat/completions:sk-a") != 0 {
+		t.Fatalf("pinned chain: A should not be called")
+	}
+}
+
+// TestIntegrationBodyCap verifies the 32MB body cap.
+func TestIntegrationBodyCap(t *testing.T) {
+	z := newZenMock(t)
+	srv, _, _, _ := buildProxy(t, z, nil, nil, config.DefaultSettings())
+	ts := setupServer(t, srv)
+
+	big := bytes.Repeat([]byte("x"), MaxBodyBytes+100)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions", bytes.NewReader(big))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", resp.StatusCode)
+	}
+}
+
+// TestEventBusFanout covers the SSE fan-out mechanics: all subscribers
+// receive events; slow subscribers don't block.
+func TestEventBusFanout(t *testing.T) {
+	bus := NewEventBus()
+	ch1, c1 := bus.Subscribe()
+	ch2, c2 := bus.Subscribe()
+	defer c1()
+	defer c2()
+
+	bus.Publish(Event{Type: EventRequestDone})
+	if bus.Subscribers() != 2 {
+		t.Fatalf("subscribers = %d, want 2", bus.Subscribers())
+	}
+	select {
+	case e := <-ch1:
+		if e.Type != EventRequestDone {
+			t.Fatalf("event type = %q", e.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("ch1 got no event")
+	}
+	select {
+	case <-ch2:
+	case <-time.After(time.Second):
+		t.Fatalf("ch2 got no event")
+	}
+
+	c1()
+	if bus.Subscribers() != 1 {
+		t.Fatalf("subscribers after cancel = %d, want 1", bus.Subscribers())
+	}
+}

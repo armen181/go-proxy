@@ -1,0 +1,539 @@
+// Package accounts implements the in-memory account registry: concurrency-safe
+// CRUD over enabled/disabled OpenCode Go subscription keys, per-account quota
+// and health state, cooldowns, and validation probes against the upstream
+// usage endpoint. Keys live in memory only and are never logged.
+package accounts
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/quota"
+	"github.com/goproxy/goproxy-core/internal/upstream"
+)
+
+// Account is one managed subscription.
+type Account struct {
+	ID            string           `json:"id"`
+	Name          string           `json:"name"`
+	Key           string           `json:"-"` // never serialized; in-memory only
+	Enabled       bool             `json:"enabled"`
+	State         quota.State      `json:"state"`
+	Quota         quota.Usage      `json:"quota"`
+	CooldownUntil time.Time        `json:"cooldownUntil"`
+	CooldownLimit quota.WindowName `json:"cooldownLimit"`
+	Invalid       bool             `json:"invalid"`
+	InvalidMsg    string           `json:"invalidMsg"`
+	LastChecked   time.Time        `json:"lastChecked"`
+	UpdatedAt     time.Time        `json:"updatedAt"`
+}
+
+// IsHealthy reports whether the account is currently eligible for routing:
+// enabled, not invalid, not in cooldown.
+func (a *Account) IsHealthy() bool {
+	if !a.Enabled || a.Invalid {
+		return false
+	}
+	if !a.CooldownUntil.IsZero() && time.Now().Before(a.CooldownUntil) {
+		return false
+	}
+	return true
+}
+
+// MaskKey renders a key as `sk_…abcd` for display.
+func MaskKey(key string) string {
+	if key == "" {
+		return ""
+	}
+	if len(key) <= 7 {
+		return strings.Repeat("•", len(key))
+	}
+	return key[:3] + "…" + key[len(key)-4:]
+}
+
+// ProbeResult is the outcome of validating a key against the upstream usage
+// endpoint.
+type ProbeResult struct {
+	Workspace string
+	Usage     quota.Usage
+}
+
+// ErrNotFound is returned when an account id is unknown.
+var ErrNotFound = errors.New("account not found")
+
+// Registry is the concurrency-safe account store.
+type Registry struct {
+	mu        sync.RWMutex
+	accounts  map[string]*Account
+	order     []string
+	client    *upstream.Client
+	threshold float64
+	onChange  func()
+}
+
+// NewRegistry builds an empty registry bound to an upstream client (used for
+// key validation probes).
+func NewRegistry(client *upstream.Client) *Registry {
+	return &Registry{
+		accounts:  map[string]*Account{},
+		client:    client,
+		threshold: config.DefaultSwitchThreshold,
+	}
+}
+
+// SetOnChange registers a callback fired after any mutation (used by the
+// daemon to rebuild the router's immutable snapshot).
+func (r *Registry) SetOnChange(fn func()) {
+	r.mu.Lock()
+	r.onChange = fn
+	r.mu.Unlock()
+}
+
+func (r *Registry) notify() {
+	r.mu.RLock()
+	fn := r.onChange
+	r.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// SetThreshold updates the state-classification threshold.
+func (r *Registry) SetThreshold(t float64) {
+	r.mu.Lock()
+	r.threshold = t
+	for _, a := range r.accounts {
+		if a.Invalid {
+			continue
+		}
+		if a.Quota.HardLimited() {
+			a.State = quota.StateRateLimited
+		} else {
+			a.State = quota.Classify(a.Quota, r.threshold)
+		}
+	}
+	r.mu.Unlock()
+	r.notify()
+}
+
+// ApplyConfig replaces registry contents from a config (used at startup).
+func (r *Registry) ApplyConfig(cfg *config.Config) {
+	r.mu.Lock()
+	r.accounts = make(map[string]*Account, len(cfg.Accounts))
+	r.order = r.order[:0]
+	for _, ac := range cfg.Accounts {
+		r.accounts[ac.ID] = &Account{
+			ID:      ac.ID,
+			Name:    ac.Name,
+			Key:     ac.Key,
+			Enabled: ac.Enabled,
+			State:   quota.StateUnknown,
+		}
+		r.order = append(r.order, ac.ID)
+	}
+	r.threshold = cfg.Settings.SwitchThreshold
+	r.mu.Unlock()
+	r.notify()
+}
+
+// ConfigAccounts renders the registry as config.Account entries (for saving).
+func (r *Registry) ConfigAccounts() []config.Account {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]config.Account, 0, len(r.order))
+	for _, id := range r.order {
+		a := r.accounts[id]
+		if a == nil {
+			continue
+		}
+		out = append(out, config.Account{ID: a.ID, Name: a.Name, Key: a.Key, Enabled: a.Enabled})
+	}
+	return out
+}
+
+// Add validates the key against the upstream usage endpoint and creates the
+// account. It returns the created account.
+func (r *Registry) Add(ctx context.Context, name, key string, enabled bool) (*Account, error) {
+	if strings.TrimSpace(key) == "" {
+		return nil, errors.New("key is required")
+	}
+	if strings.TrimSpace(name) == "" {
+		return nil, errors.New("name is required")
+	}
+	probe, err := r.Probe(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("key validation failed: %w", err)
+	}
+	id := newID()
+	acct := &Account{
+		ID:          id,
+		Name:        name,
+		Key:         key,
+		Enabled:     enabled,
+		State:       quota.Classify(probe.Usage, r.threshold),
+		Quota:       probe.Usage,
+		LastChecked: time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	}
+	r.mu.Lock()
+	r.accounts[id] = acct
+	r.order = append(r.order, id)
+	r.mu.Unlock()
+	r.notify()
+	return cloneAccount(acct), nil
+}
+
+// AddKnown inserts an account without probing (startup path; quota is filled
+// by the poller).
+func (r *Registry) AddKnown(name, key string, enabled bool) *Account {
+	id := newID()
+	acct := &Account{ID: id, Name: name, Key: key, Enabled: enabled, State: quota.StateUnknown}
+	r.mu.Lock()
+	r.accounts[id] = acct
+	r.order = append(r.order, id)
+	r.mu.Unlock()
+	r.notify()
+	return cloneAccount(acct)
+}
+
+// Update patches an account. Empty fields are ignored; use pointers to
+// distinguish "not provided".
+type UpdatePatch struct {
+	Name          *string
+	Key           *string
+	Enabled       *bool
+	Cooldown      *time.Time
+	ClearCooldown bool
+}
+
+// Update applies a patch to the named account.
+func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
+	r.mu.Lock()
+	a, ok := r.accounts[id]
+	if !ok {
+		r.mu.Unlock()
+		return nil, ErrNotFound
+	}
+	if patch.Name != nil {
+		a.Name = *patch.Name
+	}
+	if patch.Key != nil {
+		a.Key = *patch.Key
+	}
+	if patch.Enabled != nil {
+		a.Enabled = *patch.Enabled
+	}
+	if patch.ClearCooldown {
+		a.CooldownUntil = time.Time{}
+		a.CooldownLimit = ""
+	}
+	if patch.Cooldown != nil {
+		a.CooldownUntil = *patch.Cooldown
+	}
+	a.UpdatedAt = time.Now().UTC()
+	out := cloneAccount(a)
+	r.mu.Unlock()
+	r.notify()
+	return out, nil
+}
+
+// Delete removes an account.
+func (r *Registry) Delete(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.accounts[id]; !ok {
+		return ErrNotFound
+	}
+	delete(r.accounts, id)
+	for i, x := range r.order {
+		if x == id {
+			r.order = append(r.order[:i], r.order[i+1:]...)
+			break
+		}
+	}
+	return nil
+}
+
+// Get returns a copy of the account.
+func (r *Registry) Get(id string) (Account, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	a, ok := r.accounts[id]
+	if !ok {
+		return Account{}, false
+	}
+	return *cloneAccount(a), true
+}
+
+// List returns a snapshot of all accounts in priority order.
+func (r *Registry) List() []Account {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Account, 0, len(r.order))
+	for _, id := range r.order {
+		if a := r.accounts[id]; a != nil {
+			out = append(out, *cloneAccount(a))
+		}
+	}
+	return out
+}
+
+// Order returns the current priority order.
+func (r *Registry) Order() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]string(nil), r.order...)
+}
+
+// SetOrder reorders the priority list (must contain exactly the same ids).
+func (r *Registry) SetOrder(ids []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(ids) != len(r.order) {
+		return errors.New("order must contain exactly the existing accounts")
+	}
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if seen[id] || r.accounts[id] == nil {
+			return errors.New("order contains unknown or duplicate account ids")
+		}
+		seen[id] = true
+	}
+	r.order = append(r.order[:0], ids...)
+	return nil
+}
+
+// Probe validates a key against the upstream usage endpoint and returns the
+// workspace + usage snapshot.
+func (r *Registry) Probe(ctx context.Context, key string) (ProbeResult, error) {
+	u, err := r.client.Usage(ctx, key)
+	if err != nil {
+		var ue *upstream.Error
+		if errors.As(err, &ue) && ue.IsAuthError() {
+			return ProbeResult{}, fmt.Errorf("invalid key (upstream auth error): %s", ue.Message)
+		}
+		return ProbeResult{}, err
+	}
+	return ProbeResult{Usage: u}, nil
+}
+
+// Test runs a live probe for an existing account (usage + catalog fetch).
+func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
+	r.mu.RLock()
+	a, ok := r.accounts[id]
+	r.mu.RUnlock()
+	if !ok {
+		return ProbeResult{}, ErrNotFound
+	}
+	pr, err := r.Probe(ctx, a.Key)
+	if err != nil {
+		return pr, err
+	}
+	// Catalog fetch is public; verifies network path to Zen.
+	if _, err := r.client.ModelsForce(ctx); err != nil {
+		return pr, fmt.Errorf("catalog fetch failed: %w", err)
+	}
+	r.mu.Lock()
+	a.LastChecked = time.Now().UTC()
+	a.UpdatedAt = time.Now().UTC()
+	if a.Quota != pr.Usage {
+		prev := a.State
+		a.Quota = pr.Usage
+		a.State = quota.Classify(pr.Usage, r.threshold)
+		r.mu.Unlock()
+		if prev != a.State {
+			r.notify()
+		}
+		return pr, nil
+	}
+	r.mu.Unlock()
+	return pr, nil
+}
+
+// MarkCooldown puts an account into cooldown until the given time (a window
+// hit its limit).
+func (r *Registry) MarkCooldown(id string, until time.Time, limit quota.WindowName) {
+	r.mu.Lock()
+	a, ok := r.accounts[id]
+	if ok {
+		a.CooldownUntil = until
+		a.CooldownLimit = limit
+		a.State = quota.StateRateLimited
+		if limit != "" {
+			a.Quota = a.Quota.MarkWindowRateLimited(limit, until)
+		}
+		a.UpdatedAt = time.Now().UTC()
+	}
+	r.mu.Unlock()
+	if ok {
+		r.notify()
+	}
+}
+
+// MarkInvalid flags an account as auth-invalid (401 seen during routing).
+func (r *Registry) MarkInvalid(id, msg string) {
+	r.mu.Lock()
+	a, ok := r.accounts[id]
+	if ok {
+		a.Invalid = true
+		a.InvalidMsg = msg
+		a.State = quota.StateRateLimited // excluded from routing
+		a.UpdatedAt = time.Now().UTC()
+	}
+	r.mu.Unlock()
+	if ok {
+		r.notify()
+	}
+}
+
+// ClearInvalid clears the invalid flag (after a successful probe/test).
+func (r *Registry) ClearInvalid(id string) {
+	r.mu.Lock()
+	a, ok := r.accounts[id]
+	if ok && a.Invalid {
+		a.Invalid = false
+		a.InvalidMsg = ""
+		if !a.Quota.HardLimited() {
+			a.State = quota.Classify(a.Quota, r.threshold)
+		}
+		a.UpdatedAt = time.Now().UTC()
+	}
+	r.mu.Unlock()
+	if ok {
+		r.notify()
+	}
+}
+
+// --- PollerSource implementation ---
+
+// PollerAccounts implements quota.PollerSource.
+func (r *Registry) PollerAccounts() []quota.AccountRef {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]quota.AccountRef, 0, len(r.order))
+	for _, id := range r.order {
+		if a := r.accounts[id]; a != nil {
+			out = append(out, quota.AccountRef{ID: a.ID, Name: a.Name, Key: a.Key, Enabled: a.Enabled})
+		}
+	}
+	return out
+}
+
+// ApplyUsage implements quota.PollerSource: stores usage, recomputes state,
+// returns (prev, next).
+func (r *Registry) ApplyUsage(id string, u quota.Usage) (quota.State, quota.State) {
+	r.mu.Lock()
+	a, ok := r.accounts[id]
+	if !ok {
+		r.mu.Unlock()
+		return quota.StateUnknown, quota.StateUnknown
+	}
+	prev := a.State
+	a.Quota = u
+	a.LastChecked = time.Now().UTC()
+	a.UpdatedAt = time.Now().UTC()
+	if !a.Invalid {
+		a.State = quota.Classify(u, r.threshold)
+	}
+	// A rate-limited status resets cooldown? No: cooldown is separate; the
+	// state reflects the fresh usage (status rate-limited → StateRateLimited).
+	if u.HardLimited() {
+		a.State = quota.StateRateLimited
+	}
+	next := a.State
+	changed := prev != next
+	r.mu.Unlock()
+	if changed {
+		r.notify()
+	}
+	return prev, next
+}
+
+// ApplyPollFailure implements quota.PollerSource (no state change; bookkeeping
+// only).
+func (r *Registry) ApplyPollFailure(id string, _ error) {
+	r.mu.Lock()
+	if a, ok := r.accounts[id]; ok {
+		a.UpdatedAt = time.Now().UTC()
+	}
+	r.mu.Unlock()
+}
+
+// StateFor returns the current state of an account (StateUnknown when missing).
+func (r *Registry) StateFor(id string) quota.State {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if a, ok := r.accounts[id]; ok {
+		return a.State
+	}
+	return quota.StateUnknown
+}
+
+// --- helpers ---
+
+func cloneAccount(a *Account) *Account {
+	cp := *a
+	return &cp
+}
+
+func newID() string {
+	return fmt.Sprintf("acct-%d", time.Now().UnixNano()%1000000)
+}
+
+// SnapshotForState renders accounts for state.json (keys excluded).
+func (r *Registry) SnapshotForState() []SnapshotAccount {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]SnapshotAccount, 0, len(r.order))
+	for _, id := range r.order {
+		if a := r.accounts[id]; a != nil {
+			out = append(out, SnapshotAccount{
+				ID:            a.ID,
+				Name:          a.Name,
+				Enabled:       a.Enabled,
+				State:         a.State,
+				Quota:         a.Quota,
+				CooldownUntil: a.CooldownUntil,
+				Invalid:       a.Invalid,
+			})
+		}
+	}
+	return out
+}
+
+// SnapshotAccount is the non-secret view of an account persisted to state.json
+// so the tray is correct before the first poll completes.
+type SnapshotAccount struct {
+	ID            string      `json:"id"`
+	Name          string      `json:"name"`
+	Enabled       bool        `json:"enabled"`
+	State         quota.State `json:"state"`
+	Quota         quota.Usage `json:"quota"`
+	CooldownUntil time.Time   `json:"cooldownUntil,omitempty"`
+	Invalid       bool        `json:"invalid,omitempty"`
+}
+
+// RestoreState applies a persisted state snapshot to accounts whose quota is
+// still unknown (keeps tray correct before first poll).
+func (r *Registry) RestoreState(snaps []SnapshotAccount) {
+	r.mu.Lock()
+	for _, s := range snaps {
+		if a, ok := r.accounts[s.ID]; ok && a.Quota.IsZero() {
+			a.Quota = s.Quota
+			a.State = s.State
+			if !s.CooldownUntil.IsZero() && s.CooldownUntil.After(time.Now()) {
+				a.CooldownUntil = s.CooldownUntil
+				a.State = quota.StateRateLimited
+			}
+		}
+	}
+	r.mu.Unlock()
+	r.notify()
+}
+
+var _ quota.PollerSource = (*Registry)(nil)

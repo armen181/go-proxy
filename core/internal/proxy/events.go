@@ -1,0 +1,98 @@
+package proxy
+
+import (
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/store"
+)
+
+// Event types published on the bus (Section 5.6).
+const (
+	EventQuotaUpdated    = "quota.updated"
+	EventAccountState    = "account.state"
+	EventRequestDone     = "request.done"
+	EventRouteChanged    = "route.changed"
+	EventConfigChanged   = "config.changed"
+	EventModelsRefreshed = "models.refreshed"
+	// EventAllLimited fires when the router synthesizes a GoUsageLimitError
+	// because no account is eligible (ARCHITECTURE.md §7: "All accounts
+	// limited → … optional desktop notification").
+	EventAllLimited = "all.limited"
+)
+
+// Event is one bus event. Payload is kept small and JSON-friendly.
+type Event struct {
+	Type      string               `json:"type"`
+	Time      time.Time            `json:"time"`
+	AccountID string               `json:"accountId,omitempty"`
+	State     string               `json:"state,omitempty"`
+	PrevState string               `json:"prevState,omitempty"`
+	Request   *store.RequestRecord `json:"request,omitempty"`
+	Message   string               `json:"message,omitempty"`
+}
+
+// EventBus is a small fan-out broadcaster for SSE subscribers. Subscribers
+// receive events on a bounded channel; slow subscribers drop events rather
+// than block the data path.
+type EventBus struct {
+	mu   sync.Mutex
+	next int64
+	subs map[int64]chan Event
+	// subCount is an atomic mirror of len(subs) for lock-free reads (poller
+	// fast-mode detection).
+	subCount atomic.Int64
+}
+
+// NewEventBus creates an empty bus.
+func NewEventBus() *EventBus {
+	return &EventBus{subs: map[int64]chan Event{}}
+}
+
+// Publish marshals-free fan-out. Each subscriber gets the event; full
+// subscriber buffers are skipped (non-blocking).
+func (b *EventBus) Publish(e Event) {
+	if e.Time.IsZero() {
+		e.Time = time.Now()
+	}
+	b.mu.Lock()
+	for _, ch := range b.subs {
+		select {
+		case ch <- e:
+		default:
+		}
+	}
+	b.mu.Unlock()
+}
+
+// Subscribe registers a subscriber and returns a receive channel plus a
+// cancel function. The channel is buffered (256) — events are dropped when the
+// consumer falls behind.
+func (b *EventBus) Subscribe() (<-chan Event, func()) {
+	ch := make(chan Event, 256)
+	b.mu.Lock()
+	id := b.next
+	b.next++
+	b.subs[id] = ch
+	b.mu.Unlock()
+	b.subCount.Add(1)
+
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			b.mu.Lock()
+			delete(b.subs, id)
+			b.mu.Unlock()
+			b.subCount.Add(-1)
+			close(ch)
+		})
+	}
+	return ch, cancel
+}
+
+// Subscribers returns the current number of SSE subscribers (used by the
+// poller's fast-mode detection).
+func (b *EventBus) Subscribers() int {
+	return int(b.subCount.Load())
+}

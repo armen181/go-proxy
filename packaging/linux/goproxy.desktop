@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GoProxy
+GenericName=OpenCode Go proxy
+Comment=OpenCode Go subscription proxy with live quota tray
+Exec=/usr/lib/goproxy/goproxy_app
+Icon=goproxy
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=false
