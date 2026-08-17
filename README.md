@@ -77,6 +77,12 @@ The proxy accepts the key opencode already stores via `/connect`, swaps
 subscriptions behind it as quotas exhaust, and returns transparent failover.
 See core/RUNBOOK.md for the live smoke test with a real key.
 
+> **Validated 2026-08-17 (opencode 1.18.18):** the built-in `opencode-go`
+> provider honors this `baseURL` override — `opencode run -m opencode-go/…`
+> routes through the proxy (verified in the proxy request log), and the
+> proxy's synthesized `GoUsageLimitError` surfaces as a clean
+> `AI_APICallError` in opencode. See ARCHITECTURE.md §9.
+
 ### 4. Desktop app
 
 ```bash

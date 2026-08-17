@@ -354,7 +354,7 @@ The app generates and shows this snippet (copy-paste into `~/.config/opencode/op
   }
 }
 ```
-The key stored via `/connect` → `OpenCode Go` stays as-is (the proxy accepts it). Swapping subscriptions = editing accounts in the GoProxy popup; opencode is never touched again. *(To be validated during M1: confirm opencode honors `baseURL` for the built-in `opencode-go` provider; fallback: define a custom provider `opencode-go-proxy` with `npm: "@ai-sdk/openai"` / `openai-compatible` pointing at the proxy — documented as plan B.)*
+The key stored via `/connect` → `OpenCode Go` stays as-is (the proxy accepts it). Swapping subscriptions = editing accounts in the GoProxy popup; opencode is never touched again. **Validated 2026-08-17 with opencode 1.18.18:** the built-in `opencode-go` provider DOES honor `provider.opencode-go.options.baseURL` — with the snippet above in an isolated config, `opencode run -m opencode-go/deepseek-v4-flash` routed through `http://127.0.0.1:4880` (proxy request log recorded the call) and surfaced the proxy's synthesized `GoUsageLimitError` as a clean `AI_APICallError` ("All Go subscription accounts are at their usage limit."). Plan B (custom `opencode-go-proxy` provider with `npm: "@ai-sdk/openai"` / `openai-compatible`) is not needed.
 
 ---
 
