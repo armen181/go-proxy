@@ -47,7 +47,10 @@ find_appimagetool() {
     fi
     chmod +x "$tool"
   fi
-  # Prepend to PATH for the remainder of this script.
+  # The downloaded file is appimagetool-x86_64.AppImage; expose it as
+  # `appimagetool` on PATH (symlink so command -v resolves it).
+  local link="$CACHE_DIR/appimagetool"
+  [[ -e "$link" ]] || ln -s "$(basename "$tool")" "$link"
   export PATH="$CACHE_DIR:$PATH"
 }
 

@@ -22,7 +22,7 @@ set -euo pipefail
 
 # Resolve repo root from the script location.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CORE_DIR="$REPO_ROOT/core"
 APP_DIR="$REPO_ROOT/app"
 OUT_DIR="$SCRIPT_DIR/out"
@@ -42,9 +42,18 @@ log() { printf '\033[1;34m[goproxy:deb]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[goproxy:deb]\033[0m %s\n' "$*" >&2; exit 1; }
 
 # --- guards ---------------------------------------------------------------
-for tool in go flutter cmake ninja dpkg-deb; do
+for tool in go flutter cmake ninja; do
   command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool (add its bin dir to PATH)"
 done
+
+# dpkg-deb is preferred but not present on Arch-based distros (CachyOS etc.).
+# Fall back to building the .deb with ar+tar, which needs no root.
+if ! command -v dpkg-deb >/dev/null 2>&1; then
+  for tool in ar tar gzip; do
+    command -v "$tool" >/dev/null 2>&1 || die "neither dpkg-deb nor $tool found; install dpkg-deb"
+  done
+  log "dpkg-deb not found — using ar+tar fallback to assemble the .deb"
+fi
 
 if [[ "$(go env GOOS 2>/dev/null || echo unknown)" != "linux" ]]; then
   die "build-deb.sh must run on Linux (got GOOS=$(go env GOOS 2>/dev/null || echo unknown))"
@@ -52,7 +61,9 @@ fi
 
 # --- 1. build the Go core -------------------------------------------------
 log "building core (goproxyd)..."
-( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$STAGE_DIR/goproxyd" ./cmd/goproxyd )
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE_DIR/_build"
+( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$STAGE_DIR/_build/goproxyd" ./cmd/goproxyd )
 
 # --- 2. build the Flutter app (release) -----------------------------------
 log "building Flutter app (linux release)..."
@@ -60,11 +71,11 @@ log "building Flutter app (linux release)..."
 
 # --- 3. stage the bundle + sidecar ---------------------------------------
 log "staging bundle..."
-rm -rf "$STAGE_DIR/$PKG_ROOT"
 mkdir -p "$STAGE_DIR/$PKG_ROOT"
 cp -a "$BUNDLE_SRC/." "$STAGE_DIR/$PKG_ROOT/"
 # Sidecar next to the app executable (sidecar_manager.dart resolution #2).
-install -m 0755 "$STAGE_DIR/goproxyd" "$STAGE_DIR/$PKG_ROOT/goproxyd"
+install -m 0755 "$STAGE_DIR/_build/goproxyd" "$STAGE_DIR/$PKG_ROOT/goproxyd"
+rm -rf "$STAGE_DIR/_build"
 
 # .desktop entry + icon.
 mkdir -p "$STAGE_DIR/usr/share/applications" "$STAGE_DIR/usr/share/icons/hicolor/256x256/apps"
@@ -98,8 +109,25 @@ EOF
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
-dpkg-deb --build --root-owner-group "$STAGE_DIR" "$OUT_DIR/goproxy_${VERSION}_${ARCH}.deb"
+DEB="$OUT_DIR/goproxy_${VERSION}_${ARCH}.deb"
 
-log "done → $OUT_DIR/goproxy_${VERSION}_${ARCH}.deb"
+if command -v dpkg-deb >/dev/null 2>&1; then
+  dpkg-deb --build --root-owner-group "$STAGE_DIR" "$DEB"
+else
+  # Manual .deb assembly: the format is an `ar` archive with three members.
+  # Build the tarballs in a scratch dir OUTSIDE the staged tree so tar does
+  # not try to archive its own output. --root-owner-group equivalent:
+  # ownership is normalized to root inside the data tarball.
+  scratch="$OUT_DIR/_scratch"
+  mkdir -p "$scratch"
+  printf '2.0\n' > "$scratch/debian-binary"
+  tar -czf "$scratch/control.tar.gz" --owner=0 --group=0 -C "$STAGE_DIR" DEBIAN/control
+  tar -czf "$scratch/data.tar.gz" --owner=0 --group=0 -C "$STAGE_DIR" --exclude=DEBIAN .
+  ar rcs "$DEB" "$scratch/debian-binary" "$scratch/control.tar.gz" "$scratch/data.tar.gz"
+  rm -rf "$scratch"
+  log "assembled .deb with ar+tar (no dpkg-deb)"
+fi
+
+log "done → $DEB"
 log "install with: sudo dpkg -i $OUT_DIR/goproxy_${VERSION}_${ARCH}.deb"
 log "install paths: /usr/lib/goproxy/goproxy_app, /usr/lib/goproxy/goproxyd, /usr/share/applications/goproxy.desktop"
