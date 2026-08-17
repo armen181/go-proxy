@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:window_manager/window_manager.dart';
 
 import '../../core/format.dart';
 import '../../core/models.dart';
@@ -68,16 +69,25 @@ class _Header extends ConsumerWidget {
       padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
       child: Row(
         children: [
-          Icon(Icons.schedule, color: Theme.of(context).colorScheme.primary, size: 22),
-          const SizedBox(width: 8),
-          const Text('GoProxy',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-          const SizedBox(width: 12),
-          _StatusDot(running: !paused, paused: paused),
-          const SizedBox(width: 6),
-          Text(
-            paused ? 'routing paused' : 'Proxy running :$proxyPort',
-            style: Theme.of(context).textTheme.bodySmall,
+          DragToMoveArea(
+            // The title region is the drag handle for the frameless popup.
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.schedule,
+                    color: Theme.of(context).colorScheme.primary, size: 22),
+                const SizedBox(width: 8),
+                const Text('GoProxy',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                const SizedBox(width: 12),
+                _StatusDot(running: !paused, paused: paused),
+                const SizedBox(width: 6),
+                Text(
+                  paused ? 'routing paused' : 'Proxy running :$proxyPort',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
           ),
           const Spacer(),
           FilledButton.tonalIcon(

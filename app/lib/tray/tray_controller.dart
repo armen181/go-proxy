@@ -62,7 +62,11 @@ class TrayController extends WindowListener with TrayListener {
       }
     }
 
-    _popupMode = _available;
+    // Frameless popup windows rely on client-side positioning + drag moves,
+    // which Wayland/XWayland compositors largely ignore. Keep the frameless
+    // popup only on platforms that support it (macOS/Windows); on Linux use a
+    // normal titled window so the native title bar always allows moving it.
+    _popupMode = _available && !Platform.isLinux;
 
     if (_popupMode) {
       // Frameless, always-on-top popup that hides on focus loss.
@@ -81,10 +85,16 @@ class TrayController extends WindowListener with TrayListener {
         _popupMode = false;
       }
     } else {
-      // Plain window: default title bar; close quits.
+      // Plain window (Linux with tray, or no tray): default title bar so the
+      // window is always movable. The close button hides the window instead of
+      // quitting (tray-app behavior) — reopening via the tray/dock icon.
       try {
         await windowManager.setTitle('GoProxy');
         await windowManager.setMinimumSize(const Size(700, 480));
+        await windowManager.setPreventClose(true);
+        if (!visibleInitially) {
+          await windowManager.hide();
+        }
       } catch (e) {
         debugPrint('TrayController: window config failed: $e');
       }
@@ -273,9 +283,9 @@ class TrayController extends WindowListener with TrayListener {
     }
   }
 
-  /// Approximates the tray corner: top-right on all platforms (macOS menu bar
-  /// top-right; Linux trays usually top-right; Windows tray bottom-right).
-  /// Kept simple and robust — fine tuning is a known limitation.
+  /// Anchors the popup near the tray corner. Linux/Windows trays sit at the
+  /// bottom-right (a panel with a clock); macOS menu bar is top-right. Falls
+  /// back to a sane default and always clamps inside the work area.
   Offset _trayCornerPosition(Size windowSize) {
     final views = WidgetsBinding.instance.platformDispatcher.views;
     if (views.isEmpty) return const Offset(100, 100);
@@ -283,20 +293,24 @@ class TrayController extends WindowListener with TrayListener {
     final physical = view.physicalSize;
     final ratio = view.devicePixelRatio;
     final screenW = physical.width / ratio;
+    final screenH = physical.height / ratio;
     const margin = 24.0;
-    final dx = screenW - windowSize.width - margin;
-    final dy = margin;
-    return Offset(dx < 0 ? margin : dx, dy);
+    final isMac = Platform.isMacOS;
+    final dy = isMac ? margin : (screenH - windowSize.height - margin);
+    var dx = screenW - windowSize.width - margin;
+    if (dx < margin) dx = margin;
+    final y = dy < margin ? margin : dy;
+    return Offset(dx, y);
   }
 
   // --- WindowListener ---
 
   @override
   void onWindowClose() {
-    // With setPreventClose(true) the close button just hides the popup.
-    if (_popupMode) {
-      unawaited(_hidePopup());
-    }
+    // The close button hides the window in every mode (tray-app behavior);
+    // the app keeps running so the tray/dock icon can reopen it. Quitting
+    // happens only via the explicit Quit action.
+    unawaited(_hidePopup());
   }
 
   @override
