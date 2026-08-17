@@ -23,6 +23,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/users"
 )
 
 // Options wires the admin API to the rest of the system.
@@ -34,10 +35,13 @@ type Options struct {
 	// Command is the Command Code gateway client (used for the provider
 	// catalog in /api/state; may be nil).
 	Command *upstream.CommandClient
-	Store   *store.Store
-	Bus     *proxy.EventBus
-	Poller  *quota.Poller
-	Live    *config.LiveConfig
+	// Users is the API user registry (may be nil when user management is
+	// disabled).
+	Users  *users.Registry
+	Store  *store.Store
+	Bus    *proxy.EventBus
+	Poller *quota.Poller
+	Live   *config.LiveConfig
 	// Save persists the config (called after admin mutations).
 	Save    func() error
 	Version string
@@ -74,6 +78,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/routing", s.auth(s.handleRouting))
 	mux.HandleFunc("/api/settings", s.auth(s.handleSettings))
 	mux.HandleFunc("/api/requests", s.auth(s.handleRequests))
+	mux.HandleFunc("/api/users", s.auth(s.handleUsers))
+	mux.HandleFunc("/api/users/", s.auth(s.handleUserItem))
+	mux.HandleFunc("/api/stats", s.auth(s.handleStats))
+	mux.HandleFunc("/api/stats/timeseries", s.auth(s.handleStatsTimeseries))
 	mux.HandleFunc("/api/actions/recheck", s.auth(s.handleRecheck))
 	mux.HandleFunc("/api/actions/refresh-models", s.auth(s.handleRefreshModels))
 	mux.HandleFunc("/api/actions/refresh-catalog", s.auth(s.handleRefreshCatalog))
@@ -192,6 +200,9 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		"accounts": accView,
 		"requests": s.recentRequests(50),
 		"models":   s.modelIDs(),
+		// Managed API users (no tokens). Empty list when user management is
+		// disabled.
+		"users": s.userList(),
 		// Full Command Code model catalog (slug → display name) for the app's
 		// provider price view. Empty when no command client is configured.
 		"commandCatalog": s.commandCatalog(),
@@ -324,6 +335,20 @@ func (s *Server) commandCatalog() []upstream.CommandCatalogEntry {
 		return nil
 	}
 	return s.opts.Command.CommandCatalog()
+}
+
+// userList returns the managed users as admin views (no tokens), or nil when
+// user management is disabled.
+func (s *Server) userList() []userView {
+	if s.opts.Users == nil {
+		return nil
+	}
+	list := s.opts.Users.List()
+	out := make([]userView, 0, len(list))
+	for _, u := range list {
+		out = append(out, s.userView(u, ""))
+	}
+	return out
 }
 
 func (s *Server) recentRequests(n int) []store.RequestRecord {
@@ -658,6 +683,220 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"requests": s.recentRequests(n)})
+}
+
+// userView is the admin wire shape of one user. The token is only present on
+// create/regenerate responses (the plaintext is shown exactly once).
+type userView struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Enabled   bool      `json:"enabled"`
+	CreatedAt time.Time `json:"createdAt"`
+	LastSeen  time.Time `json:"lastSeen,omitempty"`
+	Token     string    `json:"token,omitempty"`
+}
+
+func (s *Server) userView(u users.User, withToken string) userView {
+	v := userView{
+		ID: u.ID, Name: u.Name, Enabled: u.Enabled,
+		CreatedAt: u.CreatedAt, LastSeen: u.LastSeen,
+	}
+	if withToken != "" {
+		v.Token = withToken
+	}
+	return v
+}
+
+// handleUsers implements GET (list) / POST (create).
+func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Users == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "user management disabled"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		list := s.opts.Users.List()
+		out := make([]userView, 0, len(list))
+		for _, u := range list {
+			out = append(out, s.userView(u, ""))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"users": out})
+	case http.MethodPost:
+		var body struct {
+			Name    string `json:"name"`
+			Enabled *bool  `json:"enabled"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		enabled := true
+		if body.Enabled != nil {
+			enabled = *body.Enabled
+		}
+		u, token, err := s.opts.Users.Create(body.Name, enabled)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := s.persistConfig(); err != nil {
+			s.log.Printf("admin: persist config: %v", err)
+		}
+		s.publish(proxy.EventConfigChanged, u.ID, "user created")
+		writeJSON(w, http.StatusCreated, s.userView(u, token))
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleUserItem implements GET /api/users/{id}, PATCH, DELETE, and
+// POST /api/users/{id}/regenerate-token.
+func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Users == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "user management disabled"})
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/users/")
+	parts := strings.Split(rest, "/")
+	id := parts[0]
+	if id == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "regenerate-token" {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		token, err := s.opts.Users.RegenerateToken(id)
+		if err != nil {
+			if errors.Is(err, users.ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := s.persistConfig(); err != nil {
+			s.log.Printf("admin: persist config: %v", err)
+		}
+		s.publish(proxy.EventConfigChanged, id, "user token regenerated")
+		u, _ := s.opts.Users.Get(id)
+		writeJSON(w, http.StatusOK, s.userView(u, token))
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		u, ok := s.opts.Users.Get(id)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.userView(u, ""))
+	case http.MethodPatch, http.MethodPut:
+		var body struct {
+			Name    *string `json:"name"`
+			Enabled *bool   `json:"enabled"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		u, err := s.opts.Users.Update(id, body.Name, body.Enabled)
+		if err != nil {
+			if errors.Is(err, users.ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := s.persistConfig(); err != nil {
+			s.log.Printf("admin: persist config: %v", err)
+		}
+		s.publish(proxy.EventConfigChanged, id, "user updated")
+		writeJSON(w, http.StatusOK, s.userView(u, ""))
+	case http.MethodDelete:
+		if err := s.opts.Users.Delete(id); err != nil {
+			if errors.Is(err, users.ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := s.persistConfig(); err != nil {
+			s.log.Printf("admin: persist config: %v", err)
+		}
+		s.publish(proxy.EventConfigChanged, id, "user deleted")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		w.Header().Set("Allow", "GET, PATCH, DELETE, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleStats implements GET /api/stats — aggregated content-free usage
+// derived from the request log. The `?hours=N` query filters the window
+// (default 24h; 0 = all history).
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	hours := 24
+	if v := r.URL.Query().Get("hours"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
+			hours = parsed
+		}
+	}
+	var since time.Time
+	if hours > 0 {
+		since = time.Now().Add(-time.Duration(hours) * time.Hour)
+	}
+	recs := s.recentRequests(0)
+	stats := store.BuildStats(recs, since)
+	writeJSON(w, http.StatusOK, map[string]any{"stats": stats})
+}
+
+// handleStatsTimeseries implements GET /api/stats/timeseries — per-user token
+// usage over time, filterable by user and model.
+//
+//	?userId=u1&model=deepseek-v4-flash&hours=24&bucket=5m
+//
+// hours=0 means all history; bucket accepts Go durations (e.g. "5m", "1h",
+// default 1h).
+func (s *Server) handleStatsTimeseries(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	userID := q.Get("userId")
+	model := q.Get("model")
+	hours := 24
+	if v := q.Get("hours"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
+			hours = parsed
+		}
+	}
+	var since time.Time
+	if hours > 0 {
+		since = time.Now().Add(-time.Duration(hours) * time.Hour)
+	}
+	bucket := time.Hour
+	if v := q.Get("bucket"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			bucket = d
+		}
+	}
+	recs := s.recentRequests(0)
+	ts := store.BuildUserTimeSeries(recs, since, userID, model, bucket)
+	writeJSON(w, http.StatusOK, map[string]any{"timeseries": ts})
 }
 
 // handleRecheck implements POST /api/actions/recheck (force poll all now).

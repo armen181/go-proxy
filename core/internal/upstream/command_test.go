@@ -356,3 +356,20 @@ func TestCommandModelsProbe(t *testing.T) {
 		t.Fatalf("models = %+v (want only the flash model)", models)
 	}
 }
+
+func TestMapModelToSlug(t *testing.T) {
+	c := NewCommandClient("")
+	cases := map[string]string{
+		"deepseek-v4-flash": "deepseek/deepseek-v4-flash",
+		"mimo-v2.5":         "xiaomi/mimo-v2.5",
+		"gpt-5.6-luna":      "gpt-5.6-luna", // already a bare slug — no rewrite
+		"glm-5.2":           "zai/glm-5.2",
+		"hy3":               "tencent/hy3",
+		"unknown-model":     "unknown-model",
+	}
+	for in, want := range cases {
+		if got := c.MapModelToSlug(in); got != want {
+			t.Errorf("MapModelToSlug(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

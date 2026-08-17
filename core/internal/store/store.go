@@ -21,6 +21,20 @@ import (
 // DefaultMaxLogBytes is the request-log ring buffer cap (5 MB).
 const DefaultMaxLogBytes = 5 << 20
 
+// DefaultRetentionDays is how long request history is kept (30 days). Entries
+// older than this are pruned on append.
+const DefaultRetentionDays = 30
+
+// indexByte returns the index of c in b, or -1.
+func indexByte(b []byte, c byte) int {
+	for i, x := range b {
+		if x == c {
+			return i
+		}
+	}
+	return -1
+}
+
 // StateSnapshot is the non-secret persisted state.
 type StateSnapshot struct {
 	SavedAt   time.Time      `json:"savedAt"`
@@ -45,14 +59,22 @@ type StateAccount struct {
 // RequestRecord is one proxied request outcome (never contains prompt bodies
 // or keys).
 type RequestRecord struct {
-	Time       time.Time `json:"time"`
-	Model      string    `json:"model"`
-	AccountID  string    `json:"accountId,omitempty"`
-	Status     int       `json:"status"`
-	LatencyMS  int64     `json:"latencyMs"`
-	Tokens     Tokens    `json:"tokens,omitempty"`
-	Error      string    `json:"error,omitempty"`
-	BestEffort bool      `json:"bestEffort,omitempty"`
+	Time      time.Time `json:"time"`
+	Model     string    `json:"model"`
+	AccountID string    `json:"accountId,omitempty"`
+	// Provider is the account provider that served the request
+	// ("opencode" | "commandcode"). Empty when the request failed before an
+	// account was chosen.
+	Provider string `json:"provider,omitempty"`
+	// UserID is the API user that presented the bearer token ("" when the
+	// request was unauthenticated / no user matched).
+	UserID     string `json:"userId,omitempty"`
+	UserName   string `json:"userName,omitempty"`
+	Status     int    `json:"status"`
+	LatencyMS  int64  `json:"latencyMs"`
+	Tokens     Tokens `json:"tokens,omitempty"`
+	Error      string `json:"error,omitempty"`
+	BestEffort bool   `json:"bestEffort,omitempty"`
 }
 
 // Tokens is the parsed usage token breakdown when available.
@@ -125,15 +147,21 @@ func (s *Store) LoadState() (StateSnapshot, error) {
 
 // RequestLog is the JSONL request history with a size ring buffer.
 type RequestLog struct {
-	mu   sync.Mutex
-	path string
-	max  int64
-	f    *os.File
-	size int64
+	mu        sync.Mutex
+	path      string
+	max       int64
+	retention time.Duration
+	f         *os.File
+	size      int64
 }
 
 // NewRequestLog opens (or creates) the log file.
 func NewRequestLog(path string, maxBytes int64) (*RequestLog, error) {
+	return NewRequestLogWithRetention(path, maxBytes, DefaultRetentionDays*24*time.Hour)
+}
+
+// NewRequestLogWithRetention opens the log with an explicit retention window.
+func NewRequestLogWithRetention(path string, maxBytes int64, retention time.Duration) (*RequestLog, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
@@ -146,11 +174,15 @@ func NewRequestLog(path string, maxBytes int64) (*RequestLog, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxLogBytes
 	}
-	return &RequestLog{path: path, max: maxBytes, f: f, size: st.Size()}, nil
+	if retention <= 0 {
+		retention = DefaultRetentionDays * 24 * time.Hour
+	}
+	return &RequestLog{path: path, max: maxBytes, retention: retention, f: f, size: st.Size()}, nil
 }
 
-// Append records one request. If the file exceeds the cap it is trimmed to
-// the most recent half before the append lands.
+// Append records one request. Entries older than the retention window are
+// pruned, and if the file exceeds the size cap it is trimmed to the most
+// recent half before the append lands.
 func (l *RequestLog) Append(rec RequestRecord) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -159,6 +191,13 @@ func (l *RequestLog) Append(rec RequestRecord) error {
 		return err
 	}
 	data = append(data, '\n')
+	// Time-based retention: drop entries older than the window. Only do the
+	// scan when the file is non-trivial (avoids re-reading tiny logs).
+	if l.size > 64*1024 {
+		if err := l.pruneLocked(); err != nil {
+			return err
+		}
+	}
 	if l.size+int64(len(data)) > l.max {
 		if err := l.trimLocked(); err != nil {
 			return err
@@ -169,6 +208,62 @@ func (l *RequestLog) Append(rec RequestRecord) error {
 		return err
 	}
 	l.size += int64(n)
+	return nil
+}
+
+// pruneLocked rewrites the file keeping only entries newer than the retention
+// window. No-op when the earliest entry is still within the window.
+func (l *RequestLog) pruneLocked() error {
+	cutoff := time.Now().Add(-l.retention)
+	data, err := os.ReadFile(l.path)
+	if err != nil {
+		return err
+	}
+	// Fast path: check the first line's timestamp.
+	first := data
+	if idx := indexByte(first, '\n'); idx >= 0 {
+		first = first[:idx]
+	}
+	if len(first) > 0 {
+		var head RequestRecord
+		if json.Unmarshal(first, &head) == nil && head.Time.After(cutoff) {
+			return nil // nothing older than the window
+		}
+	}
+	// Rewrite keeping only lines with Time > cutoff.
+	var keep []byte
+	for len(data) > 0 {
+		idx := indexByte(data, '\n')
+		var line []byte
+		if idx < 0 {
+			line, data = data, nil
+		} else {
+			line, data = data[:idx], data[idx+1:]
+		}
+		if len(line) == 0 {
+			continue
+		}
+		var rec RequestRecord
+		if json.Unmarshal(line, &rec) != nil {
+			continue
+		}
+		if rec.Time.After(cutoff) {
+			keep = append(keep, line...)
+			keep = append(keep, '\n')
+		}
+	}
+	if err := l.f.Close(); err != nil {
+		return err
+	}
+	if err := os.WriteFile(l.path, keep, 0o600); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	l.f = f
+	l.size = int64(len(keep))
 	return nil
 }
 

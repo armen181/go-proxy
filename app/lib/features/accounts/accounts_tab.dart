@@ -4,11 +4,61 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/models.dart';
 import '../../core/providers.dart';
 
-/// Tab 2 — Accounts: priority-ordered list (drag-reorder), add wizard
-/// (Name → API key → Test connection → Save), edit/delete, masked keys with
-/// reveal toggle.
-class AccountsTab extends ConsumerWidget {
+/// Tab 2 — Accounts: two sub-tabs.
+///
+/// **Providers** — priority-ordered list (drag-reorder), add wizard
+/// (Provider → Name → API key → Test connection → Save), edit/delete, masked
+/// keys with reveal toggle.
+///
+/// **Users** — API users (name, enabled, token regenerate), used to attribute
+/// proxied requests for the Statistics tab. Tokens are shown once at creation.
+class AccountsTab extends ConsumerStatefulWidget {
   const AccountsTab({super.key});
+
+  @override
+  ConsumerState<AccountsTab> createState() => _AccountsTabState();
+}
+
+class _AccountsTabState extends ConsumerState<AccountsTab> {
+  bool _users = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+          child: SegmentedButton<bool>(
+            segments: const [
+              ButtonSegment(
+                value: false,
+                label: Text('Providers'),
+                icon: Icon(Icons.cloud_outlined, size: 16),
+              ),
+              ButtonSegment(
+                value: true,
+                label: Text('Users'),
+                icon: Icon(Icons.person_outline, size: 16),
+              ),
+            ],
+            selected: {_users},
+            onSelectionChanged: (s) => setState(() => _users = s.first),
+            style: const ButtonStyle(visualDensity: VisualDensity.compact),
+          ),
+        ),
+        const SizedBox(height: 4),
+        Expanded(
+          child: _users ? const _UsersPane() : const _ProvidersPane(),
+        ),
+      ],
+    );
+  }
+}
+
+/// Providers sub-tab: the provider account manager (OpenCode Go / Command
+/// Code subscriptions).
+class _ProvidersPane extends ConsumerWidget {
+  const _ProvidersPane();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -225,7 +275,246 @@ class _AccountTile extends ConsumerWidget {
   }
 }
 
-/// Add/edit wizard: Name → API key → Test connection → Save.
+/// Users sub-tab: manage API users (create with one-time token, enable/disable,
+/// regenerate token, delete).
+class _UsersPane extends ConsumerWidget {
+  const _UsersPane();
+
+  Future<void> _showCreateDialog(BuildContext context, WidgetRef ref) async {
+    final controller = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Create user'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'User name',
+            hintText: 'e.g. Team member, CI bot',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Create'),
+          ),
+        ],
+      ),
+    );
+    if (name == null || name.isEmpty) return;
+    try {
+      final created = await ref.read(stateProvider.notifier).createUser(name: name);
+      if (!context.mounted) return;
+      await _showTokenDialog(context, created);
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Create failed: $e')));
+      }
+    }
+  }
+
+  /// Shows the one-time token (with copy affordance).
+  Future<void> _showTokenDialog(BuildContext context, UserView user) async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('User created — save the token'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('User: ${user.name}'),
+            const SizedBox(height: 8),
+            SelectableText(user.token ?? ''),
+            const SizedBox(height: 8),
+            const Text(
+              'This token is shown only once. The client presents it as '
+              'Authorization: Bearer <token> on the proxy port so requests '
+              'are attributed to this user.',
+              style: TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _regenerate(BuildContext context, WidgetRef ref, UserView user) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Regenerate token?'),
+        content: Text('The current token for "${user.name}" will stop working.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true), child: const Text('Regenerate')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      final token = await ref.read(stateProvider.notifier).regenerateUserToken(user.id);
+      if (!context.mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('New token — shown once'),
+          content: SelectableText(token),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+          ],
+        ),
+      );
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Regenerate failed: $e')));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final stateAsync = ref.watch(stateProvider);
+    return stateAsync.when(
+      loading: () => const Center(child: CircularProgressIndicator()),
+      error: (e, _) => Center(child: Text('$e')),
+      data: (state) {
+        final users = state.users;
+        return Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+              child: Row(
+                children: [
+                  const Text('API users',
+                      style: TextStyle(fontWeight: FontWeight.w600)),
+                  const SizedBox(width: 8),
+                  Text('${users.length} users',
+                      style: Theme.of(context).textTheme.bodySmall),
+                  const Spacer(),
+                  FilledButton.icon(
+                    onPressed: () => _showCreateDialog(context, ref),
+                    icon: const Icon(Icons.person_add, size: 18),
+                    label: const Text('Add user'),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: users.isEmpty
+                  ? const Center(
+                      child: Text(
+                          'No users yet. Create a user to get a token, then point a '
+                          'client at the proxy with it to track usage per user.'))
+                  : ListView.builder(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                      itemCount: users.length,
+                      itemBuilder: (context, i) {
+                        final u = users[i];
+                        return Card(
+                          margin: const EdgeInsets.symmetric(vertical: 3),
+                          child: ListTile(
+                            leading: CircleAvatar(
+                              radius: 16,
+                              child: Text(u.name.isNotEmpty
+                                  ? u.name[0].toUpperCase()
+                                  : '?'),
+                            ),
+                            title: Row(
+                              children: [
+                                Flexible(
+                                  child: Text(u.name,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w600)),
+                                ),
+                                const SizedBox(width: 6),
+                                if (!u.enabled)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 5, vertical: 1),
+                                    decoration: BoxDecoration(
+                                      color: Colors.grey.withValues(alpha: 0.15),
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text('disabled',
+                                        style: TextStyle(
+                                            fontSize: 10,
+                                            color: Colors.grey.shade700)),
+                                  ),
+                              ],
+                            ),
+                            subtitle: Text(
+                              '${u.lastSeen == null ? 'never used' : 'last seen ${u.lastSeen!.toLocal()}'
+                                  } · created ${u.createdAt?.toLocal().toIso8601String() ?? '—'}',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                            trailing: PopupMenuButton<String>(
+                              onSelected: (v) async {
+                                final notifier = ref.read(stateProvider.notifier);
+                                switch (v) {
+                                  case 'toggle':
+                                    await notifier.updateUser(u.id,
+                                        enabled: !u.enabled);
+                                  case 'regenerate':
+                                    await _regenerate(context, ref, u);
+                                  case 'delete':
+                                    final ok = await showDialog<bool>(
+                                      context: context,
+                                      builder: (ctx) => AlertDialog(
+                                        title: const Text('Delete user?'),
+                                        content: Text(
+                                            'Remove "${u.name}"? Their token stops '
+                                            'working and statistics stay in the log.'),
+                                        actions: [
+                                          TextButton(
+                                              onPressed: () =>
+                                                  Navigator.pop(ctx, false),
+                                              child: const Text('Cancel')),
+                                          FilledButton(
+                                              onPressed: () =>
+                                                  Navigator.pop(ctx, true),
+                                              child: const Text('Delete')),
+                                        ],
+                                      ),
+                                    );
+                                    if (ok == true) await notifier.deleteUser(u.id);
+                                }
+                              },
+                              itemBuilder: (_) => [
+                                PopupMenuItem(
+                                    value: 'toggle',
+                                    child: Text(u.enabled ? 'Disable' : 'Enable')),
+                                const PopupMenuItem(
+                                    value: 'regenerate',
+                                    child: Text('Regenerate token')),
+                                const PopupMenuItem(
+                                    value: 'delete', child: Text('Delete')),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Add/edit wizard: Provider → Name → API key → Test connection → Save.
 class _AccountWizardDialog extends ConsumerStatefulWidget {
   const _AccountWizardDialog({required this.ref, this.account});
 

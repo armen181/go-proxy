@@ -37,6 +37,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/users"
 )
 
 // ---------------------------------------------------------------------------
@@ -247,6 +248,8 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 	defer st.Close()
 
 	reg := accounts.NewRegistry(client, command)
+	userReg := users.NewRegistry()
+	userReg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
 	reg.SetOnChange(func() {
@@ -269,6 +272,7 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 		// config AND the on-disk file so admin validation sees them.
 		_, err := live.Update(func(c *config.Config) error {
 			c.Accounts = reg.ConfigAccounts()
+			c.Users = userReg.ConfigUsers()
 			return nil
 		})
 		if err != nil {
@@ -279,14 +283,14 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 
 	proxySrv := proxy.New(proxy.Options{
 		Accounts: reg, Router: rtr, Client: client, Command: command,
-		Store: st, Bus: bus, Live: live.Get, Poller: poller,
+		Users: userReg, Store: st, Bus: bus, Live: live.Get, Poller: poller,
 	})
 	proxyTS := httptest.NewServer(proxySrv.Handler())
 	defer proxyTS.Close()
 
 	adminSrv := admin.New(admin.Options{
 		Token: "tok", Registry: reg, Router: rtr, Client: client, Command: command,
-		Store: st, Bus: bus, Poller: poller, Live: live, Save: saveConfig, Version: "e2e",
+		Users: userReg, Store: st, Bus: bus, Poller: poller, Live: live, Save: saveConfig, Version: "e2e",
 	})
 	adminTS := httptest.NewServer(adminSrv.Handler())
 	defer adminTS.Close()
@@ -351,14 +355,14 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 	}
 	respR := authReq("PUT", "/api/routing", map[string]any{
 		"rules": []map[string]any{
-			{"model": "deepseek/deepseek-v4-flash", "chain": []string{ccWorkID, ccBackupID}},
+			{"model": "commandcode/deepseek/deepseek-v4-flash", "chain": []string{ccWorkID, ccBackupID}},
 		},
 	})
 	if body := readBody(respR); respR.StatusCode != 200 {
 		t.Fatalf("routing: status %d: %s", respR.StatusCode, body)
 	}
 	// Sanity: the pinned chain must resolve to the CC accounts.
-	if cands := rtr.Candidates("deepseek/deepseek-v4-flash"); len(cands) != 2 ||
+	if cands := rtr.Candidates("commandcode/deepseek/deepseek-v4-flash"); len(cands) != 2 ||
 		cands[0] != ccWorkID || cands[1] != ccBackupID {
 		t.Fatalf("candidates = %v (want [%s %s])", cands, ccWorkID, ccBackupID)
 	}
@@ -455,15 +459,17 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 	if cmd.generateCallsFor("sk-cc-1") < 2 || cmd.generateCallsFor("sk-cc-2") < 1 {
 		t.Fatalf("cc calls: cc-1=%d cc-2=%d", cmd.generateCallsFor("sk-cc-1"), cmd.generateCallsFor("sk-cc-2"))
 	}
-	// CC Work should be in cooldown.
+	// CC Work should be in cooldown (insufficient credits → cooldown marked;
+	// the poller may re-classify the transient State, but the cooldown window
+	// is the durable signal).
 	limited := false
 	for _, a := range reg.List() {
-		if a.Name == "CC Work" && a.State == quota.StateRateLimited {
+		if a.Name == "CC Work" && !a.CooldownUntil.IsZero() {
 			limited = true
 		}
 	}
 	if !limited {
-		t.Fatalf("CC Work should be marked rate-limited after insufficient credits")
+		t.Fatalf("CC Work should be in cooldown after insufficient credits")
 	}
 
 	// --- 6. Admin /api/state serves both catalogs (Best Price data) ---
@@ -510,5 +516,77 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 		if !strings.Contains(snapBody, want) {
 			t.Fatalf("state missing %s: %.400s", want, snapBody)
 		}
+	}
+
+	// --- 8. Users: create → token → attribute proxied requests → stats ---
+	resp = authReq("POST", "/api/users", map[string]any{"name": "Alice"})
+	userBody := readBody(resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create user status %d: %s", resp.StatusCode, userBody)
+	}
+	var createdUser struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal([]byte(userBody), &createdUser); err != nil {
+		t.Fatalf("unmarshal user: %v", err)
+	}
+	if createdUser.ID == "" || createdUser.Token == "" {
+		t.Fatalf("create user missing id/token: %s", userBody)
+	}
+
+	// The user's token is presented on the proxy port; the request must be
+	// attributed to the user in the request log.
+	req, _ := http.NewRequest(http.MethodPost, proxyTS.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+createdUser.Token)
+	chatResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("attributed chat: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, chatResp.Body)
+	chatResp.Body.Close()
+
+	// Request log carries the userId + userName.
+	recs, _ := st.Log.Recent(0)
+	var logged *store.RequestRecord
+	for i := range recs {
+		if recs[i].UserID == createdUser.ID {
+			logged = &recs[i]
+			break
+		}
+	}
+	if logged == nil {
+		t.Fatalf("no request attributed to user %s", createdUser.ID)
+	}
+	if logged.UserName != "Alice" {
+		t.Fatalf("attributed userName = %q", logged.UserName)
+	}
+
+	// Stats reflect the user's usage (content-free).
+	resp = authReq("GET", "/api/stats?hours=24", nil)
+	statsBody := readBody(resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("stats status %d: %s", resp.StatusCode, statsBody)
+	}
+	var statsOut struct {
+		Stats store.Stats `json:"stats"`
+	}
+	if err := json.Unmarshal([]byte(statsBody), &statsOut); err != nil {
+		t.Fatalf("unmarshal stats: %v", err)
+	}
+	if statsOut.Stats.PerUser[createdUser.ID] == nil {
+		t.Fatalf("stats missing user %s: %s", createdUser.ID, statsBody)
+	}
+	if statsOut.Stats.PerUser[createdUser.ID].Requests < 1 {
+		t.Fatalf("user requests = %d", statsOut.Stats.PerUser[createdUser.ID].Requests)
+	}
+	if statsOut.Stats.PerModel["glm-5.2"] == nil {
+		t.Fatalf("stats missing glm-5.2 model")
+	}
+	// No prompt content leaks into stats.
+	if strings.Contains(statsBody, `"content":"hi"`) {
+		t.Fatalf("stats leaked prompt content: %s", statsBody)
 	}
 }

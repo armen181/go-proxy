@@ -48,7 +48,10 @@ func TestApplyAuthXAPIKeyKeepsVersion(t *testing.T) {
 
 func TestExtractModel(t *testing.T) {
 	body := []byte(`{"model":"opencode-go/kimi-k3","messages":[]}`)
-	model, out := extractModel(body)
+	orig, model, out := extractModel(body)
+	if orig != "opencode-go/kimi-k3" {
+		t.Fatalf("original = %q", orig)
+	}
 	if model != "kimi-k3" {
 		t.Fatalf("model = %q", model)
 	}
@@ -61,13 +64,13 @@ func TestExtractModel(t *testing.T) {
 	}
 	// Original body when no prefix.
 	body2 := []byte(`{"model":"deepseek-v4-flash"}`)
-	model2, out2 := extractModel(body2)
+	_, model2, out2 := extractModel(body2)
 	if model2 != "deepseek-v4-flash" || string(out2) != string(body2) {
 		t.Fatalf("no-prefix case broken: %q %q", model2, out2)
 	}
 	// Non-JSON body passes through untouched.
 	body3 := []byte(`not json`)
-	model3, out3 := extractModel(body3)
+	_, model3, out3 := extractModel(body3)
 	if model3 != "" || string(out3) != "not json" {
 		t.Fatalf("non-json case broken")
 	}

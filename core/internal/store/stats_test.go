@@ -1,0 +1,102 @@
+package store
+
+import (
+	"testing"
+	"time"
+)
+
+func TestBuildStats(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	recs := []RequestRecord{
+		{Time: base, Model: "deepseek-v4-flash", UserID: "u1", UserName: "Alice",
+			Status: 200, LatencyMS: 100, Tokens: Tokens{Input: 100, Output: 50, Cached: 10}},
+		{Time: base.Add(10 * time.Second), Model: "deepseek-v4-flash", UserID: "u1", UserName: "Alice",
+			Status: 200, LatencyMS: 200, Tokens: Tokens{Input: 200, Output: 100}},
+		{Time: base.Add(20 * time.Second), Model: "glm-5.2", UserID: "u2", UserName: "Bob",
+			Status: 429, LatencyMS: 50, Tokens: Tokens{Input: 50, Output: 25}},
+		// Old record outside the window.
+		{Time: base.Add(-2 * time.Hour), Model: "grok-4.5", UserID: "u2", UserName: "Bob",
+			Status: 200, LatencyMS: 30, Tokens: Tokens{Input: 5, Output: 5}},
+	}
+
+	s := BuildStats(recs, base)
+	if s.TotalRequests != 3 {
+		t.Fatalf("TotalRequests = %d, want 3", s.TotalRequests)
+	}
+	if s.TotalTokens != 100+50+10+200+100+50+25 {
+		t.Fatalf("TotalTokens = %d", s.TotalTokens)
+	}
+	if s.ErrorRequests != 1 {
+		t.Fatalf("ErrorRequests = %d, want 1", s.ErrorRequests)
+	}
+	if s.AvgLatencyMS != 116.66666666666667 {
+		t.Fatalf("AvgLatencyMS = %v", s.AvgLatencyMS)
+	}
+
+	// Per-user.
+	if s.PerUser["u1"] == nil || s.PerUser["u1"].UserName != "Alice" {
+		t.Fatalf("perUser u1 = %+v", s.PerUser["u1"])
+	}
+	if s.PerUser["u1"].Requests != 2 {
+		t.Fatalf("u1 requests = %d", s.PerUser["u1"].Requests)
+	}
+	if s.PerUser["u2"].ErrorRequests != 1 {
+		t.Fatalf("u2 errors = %d", s.PerUser["u2"].ErrorRequests)
+	}
+
+	// Per-model.
+	if s.PerModel["deepseek-v4-flash"] == nil || s.PerModel["deepseek-v4-flash"].Requests != 2 {
+		t.Fatalf("perModel deepseek = %+v", s.PerModel["deepseek-v4-flash"])
+	}
+	// TPS: flash has 150 output tokens over a 20s span (first..last) → 7.5.
+	if s.PerModel["deepseek-v4-flash"].TPS != 7.5 {
+		t.Fatalf("flash TPS = %v, want 7.5", s.PerModel["deepseek-v4-flash"].TPS)
+	}
+	// glm-5.2: 25 output / 20s span → 1.25.
+	if s.PerModel["glm-5.2"].TPS != 1.25 {
+		t.Fatalf("glm TPS = %v, want 1.25", s.PerModel["glm-5.2"].TPS)
+	}
+
+	// Per-user-model.
+	um := s.PerUserModel["u1"]
+	// The key is model+provider so both providers that handled a model show up.
+	key := "deepseek-v4-flash\x00" // records carry no provider in this test
+	if um == nil || um[key] == nil {
+		t.Fatalf("perUserModel u1 = %+v", um)
+	}
+	if um[key].Requests != 2 {
+		t.Fatalf("u1×flash requests = %d", um[key].Requests)
+	}
+}
+
+func TestBuildStatsEmpty(t *testing.T) {
+	s := BuildStats(nil, time.Time{})
+	if s.TotalRequests != 0 || s.PerUser == nil || s.PerModel == nil {
+		t.Fatalf("empty stats = %+v", s)
+	}
+}
+
+func TestBuildStatsProviderAttribution(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	recs := []RequestRecord{
+		{Time: base, Model: "deepseek-v4-flash", UserID: "u1", UserName: "Alice",
+			Provider: "opencode", Status: 200, LatencyMS: 100, Tokens: Tokens{Input: 10, Output: 5}},
+		{Time: base.Add(time.Minute), Model: "deepseek-v4-flash", UserID: "u1", UserName: "Alice",
+			Provider: "commandcode", Status: 200, LatencyMS: 200, Tokens: Tokens{Input: 20, Output: 10}},
+	}
+	s := BuildStats(recs, time.Time{})
+	// Per-model stats record the provider of the last request that created them
+	// (each model entry is created on first sight and its provider field is set
+	// on creation; here both records share the same model key so the first
+	// provider wins).
+	if s.PerModel["deepseek-v4-flash"] == nil {
+		t.Fatalf("perModel missing")
+	}
+	// The provider reflects the LAST request's provider.
+	if s.PerModel["deepseek-v4-flash"].Provider != "commandcode" {
+		t.Fatalf("provider = %q, want commandcode (last writer)", s.PerModel["deepseek-v4-flash"].Provider)
+	}
+	if s.PerModel["deepseek-v4-flash"].Requests != 2 {
+		t.Fatalf("requests = %d", s.PerModel["deepseek-v4-flash"].Requests)
+	}
+}

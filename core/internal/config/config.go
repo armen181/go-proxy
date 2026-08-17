@@ -76,6 +76,20 @@ type Account struct {
 	Provider ProviderKind `json:"provider,omitempty"`
 }
 
+// User is one managed API user. Each user holds a bearer token (stored as a
+// SHA-256 hash — the plaintext is shown once at creation) that opencode or any
+// client presents on the proxy port; the proxy attributes every proxied
+// request to the matching user for per-user statistics.
+type User struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// TokenHash is SHA-256 hex of the bearer token; the plaintext token is
+	// never persisted.
+	TokenHash string `json:"tokenHash"`
+	Enabled   bool   `json:"enabled"`
+	CreatedAt string `json:"createdAt,omitempty"`
+}
+
 // RoutingRule pins a model (or "*" for the wildcard rule) to an ordered
 // fallback chain of account IDs.
 type RoutingRule struct {
@@ -128,6 +142,7 @@ type PriceTable map[string]PriceRow
 type Config struct {
 	Version  int           `json:"version"`
 	Accounts []Account     `json:"accounts"`
+	Users    []User        `json:"users,omitempty"`
 	Routing  []RoutingRule `json:"routing"`
 	Settings Settings      `json:"settings"`
 	Prices   PriceTable    `json:"prices"`
@@ -207,6 +222,25 @@ func (c *Config) Normalize() *Config {
 			c.Accounts[i].Provider = ProviderOpenCode
 		}
 	}
+	// Fill missing user IDs and drop users without a token hash.
+	seenUsers := map[string]bool{}
+	keptUsers := c.Users[:0]
+	for _, u := range c.Users {
+		if u.TokenHash == "" {
+			continue
+		}
+		if u.ID == "" || seenUsers[u.ID] {
+			continue
+		}
+		seenUsers[u.ID] = true
+		keptUsers = append(keptUsers, u)
+	}
+	c.Users = keptUsers
+	for i := range c.Users {
+		if c.Users[i].ID == "" {
+			c.Users[i].ID = "user-" + newID()
+		}
+	}
 	return c
 }
 
@@ -248,6 +282,19 @@ func (c *Config) Validate() error {
 			if !ids[id] {
 				return fmt.Errorf("routing rule for %q references unknown account %q", rule.Model, id)
 			}
+		}
+	}
+	userIDs := map[string]bool{}
+	for _, u := range c.Users {
+		if userIDs[u.ID] {
+			return fmt.Errorf("duplicate user id %q", u.ID)
+		}
+		userIDs[u.ID] = true
+		if strings.TrimSpace(u.Name) == "" {
+			return fmt.Errorf("user %q has empty name", u.ID)
+		}
+		if u.TokenHash == "" {
+			return fmt.Errorf("user %q has empty token hash", u.ID)
 		}
 	}
 	return nil
@@ -345,6 +392,7 @@ func (l *LiveConfig) Update(fn func(*Config) error) (*Config, error) {
 func cloneConfig(c *Config) *Config {
 	cp := *c
 	cp.Accounts = append([]Account(nil), c.Accounts...)
+	cp.Users = append([]User(nil), c.Users...)
 	cp.Routing = append([]RoutingRule(nil), c.Routing...)
 	prices := make(PriceTable, len(c.Prices))
 	for k, v := range c.Prices {

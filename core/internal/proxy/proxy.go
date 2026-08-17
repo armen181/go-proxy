@@ -14,6 +14,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/users"
 )
 
 // MaxBodyBytes caps the proxied request body (Section 5.2: 32 MB).
@@ -30,8 +31,11 @@ type Options struct {
 	// Command is the Command Code gateway client (nil disables the
 	// commandcode provider on the inference path).
 	Command *upstream.CommandClient
-	Store   *store.Store
-	Bus     *EventBus
+	// Users is the API user registry used to attribute requests to users by
+	// their bearer token (may be nil — requests then have no user).
+	Users *users.Registry
+	Store *store.Store
+	Bus   *EventBus
 	// Live returns the current config (settings reads, e.g. proxy token).
 	Live func() *config.Config
 	// Poller is used to trigger immediate re-polls after GoUsageLimitError.
@@ -102,26 +106,29 @@ func (s *Server) handleInference(style upstream.AuthStyle, _ bool) http.HandlerF
 	}
 }
 
-// extractModel pulls the model id from a JSON body and normalizes the
-// opencode-go/ prefix away. The normalized body is returned for forwarding.
-func extractModel(body []byte) (model string, out []byte) {
+// extractModel pulls the model id from a JSON body, normalizes the
+// opencode-go/ and commandcode/ prefixes away, and returns both the ORIGINAL
+// model id (provider-scoped, used for routing so opencode and commandcode
+// resolve to different accounts) and the normalized body for forwarding.
+func extractModel(body []byte) (original string, normalized string, out []byte) {
 	var doc struct {
 		Model string `json:"model"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return "", body
+		return "", "", body
 	}
-	model = normalizeModel(doc.Model)
-	if model != doc.Model {
+	original = doc.Model
+	normalized = normalizeModel(doc.Model)
+	if normalized != original {
 		var m map[string]any
 		if json.Unmarshal(body, &m) == nil {
-			m["model"] = model
+			m["model"] = normalized
 			if b, err := json.Marshal(m); err == nil {
-				return model, b
+				return original, normalized, b
 			}
 		}
 	}
-	return model, body
+	return original, normalized, body
 }
 
 // normalizeModel strips known provider prefixes from the model id.

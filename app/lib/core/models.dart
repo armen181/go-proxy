@@ -410,6 +410,9 @@ class RequestRecord {
     required this.time,
     required this.model,
     this.accountId,
+    this.provider,
+    this.userId,
+    this.userName,
     required this.status,
     required this.latencyMs,
     this.tokens,
@@ -420,6 +423,9 @@ class RequestRecord {
   final DateTime time;
   final String model;
   final String? accountId;
+  final String? provider;
+  final String? userId;
+  final String? userName;
   final int status;
   final int latencyMs;
   final Tokens? tokens;
@@ -433,6 +439,9 @@ class RequestRecord {
             DateTime.fromMillisecondsSinceEpoch(0),
         model: json['model'] as String? ?? '',
         accountId: json['accountId'] as String?,
+        provider: json['provider'] as String?,
+        userId: json['userId'] as String?,
+        userName: json['userName'] as String?,
         status: json['status'] as int? ?? 0,
         latencyMs: json['latencyMs'] as int? ?? 0,
         tokens: json['tokens'] is Map<String, dynamic>
@@ -643,6 +652,247 @@ class CommandCatalogEntry {
       };
 }
 
+/// One managed API user (from the core /api/users). The plaintext token is
+/// only present on create/regenerate responses.
+class UserView {
+  const UserView({
+    required this.id,
+    required this.name,
+    required this.enabled,
+    this.createdAt,
+    this.lastSeen,
+    this.token,
+  });
+
+  final String id;
+  final String name;
+  final bool enabled;
+  final DateTime? createdAt;
+  final DateTime? lastSeen;
+  final String? token;
+
+  factory UserView.fromJson(Map<String, dynamic> json) => UserView(
+        id: json['id'] as String? ?? '',
+        name: json['name'] as String? ?? '',
+        enabled: json['enabled'] as bool? ?? true,
+        createdAt: DateTime.tryParse(json['createdAt'] as String? ?? ''),
+        lastSeen: DateTime.tryParse(json['lastSeen'] as String? ?? ''),
+        token: json['token'] as String?,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'enabled': enabled,
+        if (createdAt != null) 'createdAt': createdAt!.toIso8601String(),
+        if (lastSeen != null) 'lastSeen': lastSeen!.toIso8601String(),
+        if (token != null) 'token': token,
+      };
+
+  UserView copyWith({String? name, bool? enabled, String? token}) => UserView(
+        id: id,
+        name: name ?? this.name,
+        enabled: enabled ?? this.enabled,
+        createdAt: createdAt,
+        lastSeen: lastSeen,
+        token: token ?? this.token,
+      );
+}
+
+/// Per-model usage stats (content-free).
+class ModelStats {
+  const ModelStats({
+    this.model = '',
+    this.provider = '',
+    this.requests = 0,
+    this.tokens = 0,
+    this.tokensIn = 0,
+    this.tokensOut = 0,
+    this.errorRequests = 0,
+    this.avgLatencyMs = 0,
+    this.tps = 0,
+    this.requestsPerSec = 0,
+  });
+
+  final String model;
+  final String provider;
+  final int requests;
+  final int tokens;
+  final int tokensIn;
+  final int tokensOut;
+  final int errorRequests;
+  final double avgLatencyMs;
+  final double tps;
+  final double requestsPerSec;
+
+  factory ModelStats.fromJson(Map<String, dynamic> json) => ModelStats(
+        model: json['model'] as String? ?? '',
+        provider: json['provider'] as String? ?? '',
+        requests: json['requests'] as int? ?? 0,
+        tokens: json['tokens'] as int? ?? 0,
+        tokensIn: json['tokensIn'] as int? ?? 0,
+        tokensOut: json['tokensOut'] as int? ?? 0,
+        errorRequests: json['errorRequests'] as int? ?? 0,
+        avgLatencyMs: (json['avgLatencyMs'] as num?)?.toDouble() ?? 0,
+        tps: (json['tps'] as num?)?.toDouble() ?? 0,
+        requestsPerSec: (json['requestsPerSec'] as num?)?.toDouble() ?? 0,
+      );
+}
+
+/// Per-user usage stats (content-free).
+class UserStats {
+  const UserStats({
+    this.userId = '',
+    this.userName = '',
+    this.requests = 0,
+    this.tokens = 0,
+    this.tokensIn = 0,
+    this.tokensOut = 0,
+    this.errorRequests = 0,
+    this.avgLatencyMs = 0,
+    this.models = const {},
+  });
+
+  final String userId;
+  final String userName;
+  final int requests;
+  final int tokens;
+  final int tokensIn;
+  final int tokensOut;
+  final int errorRequests;
+  final double avgLatencyMs;
+  final Map<String, ModelStats> models;
+
+  factory UserStats.fromJson(Map<String, dynamic> json) => UserStats(
+        userId: json['userId'] as String? ?? '',
+        userName: json['userName'] as String? ?? '',
+        requests: json['requests'] as int? ?? 0,
+        tokens: json['tokens'] as int? ?? 0,
+        tokensIn: json['tokensIn'] as int? ?? 0,
+        tokensOut: json['tokensOut'] as int? ?? 0,
+        errorRequests: json['errorRequests'] as int? ?? 0,
+        avgLatencyMs: (json['avgLatencyMs'] as num?)?.toDouble() ?? 0,
+        models: _parseModelStats(json['models']),
+      );
+
+  static Map<String, ModelStats> _parseModelStats(dynamic raw) {
+    if (raw is! Map<String, dynamic>) return const {};
+    return raw.map((k, v) => MapEntry(
+        k, ModelStats.fromJson((v as Map<String, dynamic>?) ?? {})));
+  }
+}
+
+/// Aggregated content-free usage statistics (from /api/stats).
+class UsageStats {
+  const UsageStats({
+    this.since,
+    this.totalRequests = 0,
+    this.totalTokens = 0,
+    this.totalTokensIn = 0,
+    this.totalTokensOut = 0,
+    this.errorRequests = 0,
+    this.avgLatencyMs = 0,
+    this.perUser = const {},
+    this.perModel = const {},
+    this.perUserModel = const {},
+  });
+
+  final DateTime? since;
+  final int totalRequests;
+  final int totalTokens;
+  final int totalTokensIn;
+  final int totalTokensOut;
+  final int errorRequests;
+  final double avgLatencyMs;
+  final Map<String, UserStats> perUser;
+  final Map<String, ModelStats> perModel;
+  final Map<String, Map<String, ModelStats>> perUserModel;
+
+  factory UsageStats.fromJson(Map<String, dynamic> json) => UsageStats(
+        since: DateTime.tryParse(json['since'] as String? ?? ''),
+        totalRequests: json['totalRequests'] as int? ?? 0,
+        totalTokens: json['totalTokens'] as int? ?? 0,
+        totalTokensIn: json['totalTokensIn'] as int? ?? 0,
+        totalTokensOut: json['totalTokensOut'] as int? ?? 0,
+        errorRequests: json['errorRequests'] as int? ?? 0,
+        avgLatencyMs: (json['avgLatencyMs'] as num?)?.toDouble() ?? 0,
+        perUser: _parseUserStats(json['perUser']),
+        perModel: UserStats._parseModelStats(json['perModel']),
+        perUserModel: _parsePerUserModel(json['perUserModel']),
+      );
+
+  static Map<String, UserStats> _parseUserStats(dynamic raw) {
+    if (raw is! Map<String, dynamic>) return const {};
+    return raw.map((k, v) => MapEntry(
+        k, UserStats.fromJson((v as Map<String, dynamic>?) ?? {})));
+  }
+
+  static Map<String, Map<String, ModelStats>> _parsePerUserModel(dynamic raw) {
+    if (raw is! Map<String, dynamic>) return const {};
+    final out = <String, Map<String, ModelStats>>{};
+    raw.forEach((uid, v) {
+      if (v is Map<String, dynamic>) {
+        out[uid] = v.map((k, m) => MapEntry(
+            k, ModelStats.fromJson((m as Map<String, dynamic>?) ?? {})));
+      }
+    });
+    return out;
+  }
+}
+
+/// One time bucket of token usage for a user+model filter.
+class TimeSeriesBucket {
+  const TimeSeriesBucket({
+    required this.time,
+    this.input = 0,
+    this.output = 0,
+    this.cache = 0,
+    this.requests = 0,
+  });
+
+  final DateTime time;
+  final int input;
+  final int output;
+  final int cache;
+  final int requests;
+
+  factory TimeSeriesBucket.fromJson(Map<String, dynamic> json) =>
+      TimeSeriesBucket(
+        time: DateTime.tryParse(json['time'] as String? ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0),
+        input: json['input'] as int? ?? 0,
+        output: json['output'] as int? ?? 0,
+        cache: json['cache'] as int? ?? 0,
+        requests: json['requests'] as int? ?? 0,
+      );
+}
+
+/// Per-user token usage over time (from /api/stats/timeseries).
+class UserTimeSeries {
+  const UserTimeSeries({
+    this.userId = '',
+    this.userName = '',
+    this.models = const [],
+    this.buckets = const [],
+  });
+
+  final String userId;
+  final String userName;
+  final List<String> models;
+  final List<TimeSeriesBucket> buckets;
+
+  factory UserTimeSeries.fromJson(Map<String, dynamic> json) => UserTimeSeries(
+        userId: json['userId'] as String? ?? '',
+        userName: json['userName'] as String? ?? '',
+        models:
+            (json['models'] as List? ?? []).map((e) => e.toString()).toList(),
+        buckets: (json['buckets'] as List? ?? [])
+            .whereType<Map<String, dynamic>>()
+            .map(TimeSeriesBucket.fromJson)
+            .toList(),
+      );
+}
+
 /// Full snapshot from `GET /api/state` and the initial SSE `state` event.
 class AppState {
   const AppState({
@@ -652,11 +902,11 @@ class AppState {
     required this.routing,
     required this.accounts,
     required this.requests,
-    required this.models,
-    this.modelProtocols = const {},
+    required this.models,    this.modelProtocols = const {},
     this.prices = const {},
     this.modelCatalog = const {},
     this.commandCatalog = const [],
+    this.users = const [],
   });
 
   final String version;
@@ -666,6 +916,10 @@ class AppState {
   final List<AccountView> accounts;
   final List<RequestRecord> requests;
   final List<String> models;
+
+  /// Managed API users (from the core /api/users). Empty list when user
+  /// management is disabled or absent from the state snapshot.
+  final List<UserView> users;
 
   /// Model id → upstream protocol ("responses" | "chat" | "messages"),
   /// shipped by the core's /api/state. Parsed defensively: missing field or
@@ -838,6 +1092,10 @@ class AppState {
             .whereType<Map<String, dynamic>>()
             .map(CommandCatalogEntry.fromJson)
             .toList(),
+        users: (json['users'] as List? ?? [])
+            .whereType<Map<String, dynamic>>()
+            .map(UserView.fromJson)
+            .toList(),
       );
 
   static Map<String, String> _parseProtocols(dynamic raw) {
@@ -879,11 +1137,19 @@ class AppState {
         'prices': prices.map((k, v) => MapEntry(k, v.toJson())),
         'modelCatalog': modelCatalog.map((k, v) => MapEntry(k, v.toJson())),
         'commandCatalog': commandCatalog.map((e) => e.toJson()).toList(),
+        'users': users.map((e) => e.toJson()).toList(),
       };
 
   AccountView? accountById(String id) {
     for (final a in accounts) {
       if (a.id == id) return a;
+    }
+    return null;
+  }
+
+  UserView? userById(String id) {
+    for (final u in users) {
+      if (u.id == id) return u;
     }
     return null;
   }
@@ -900,6 +1166,7 @@ class AppState {
     Map<String, ModelPrice>? prices,
     Map<String, ModelCatalogEntry>? modelCatalog,
     List<CommandCatalogEntry>? commandCatalog,
+    List<UserView>? users,
   }) =>
       AppState(
         version: version ?? this.version,
@@ -913,6 +1180,7 @@ class AppState {
         prices: prices ?? this.prices,
         modelCatalog: modelCatalog ?? this.modelCatalog,
         commandCatalog: commandCatalog ?? this.commandCatalog,
+        users: users ?? this.users,
       );
 }
 

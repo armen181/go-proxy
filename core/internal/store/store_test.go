@@ -130,3 +130,40 @@ func TestStateCorruptFile(t *testing.T) {
 		t.Fatalf("expected error on corrupt state.json")
 	}
 }
+
+func TestRequestLogRetention30Days(t *testing.T) {
+	dir := t.TempDir()
+	// Use a short retention so the test is fast: 1 hour.
+	log, err := NewRequestLogWithRetention(filepath.Join(dir, "requests.log"), 1<<20, time.Hour)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	defer log.Close()
+
+	old := RequestRecord{Time: time.Now().Add(-48 * time.Hour), Model: "old-model", Status: 200}
+	fresh := RequestRecord{Time: time.Now().Add(-time.Minute), Model: "fresh-model", Status: 200}
+	// Seed enough entries to exceed the 64KB fast-path threshold so prune runs.
+	// Write the old entry first, then a large volume of fresh entries.
+	if err := log.Append(old); err != nil {
+		t.Fatalf("append old: %v", err)
+	}
+	for i := 0; i < 2000; i++ {
+		r := RequestRecord{Time: time.Now(), Model: "fresh", Status: 200, Tokens: Tokens{Input: 100}}
+		if err := log.Append(r); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	if err := log.Append(fresh); err != nil {
+		t.Fatalf("append fresh: %v", err)
+	}
+
+	recs, err := log.Recent(0)
+	if err != nil {
+		t.Fatalf("recent: %v", err)
+	}
+	for _, r := range recs {
+		if r.Model == "old-model" {
+			t.Fatalf("old entry survived retention: %+v", r)
+		}
+	}
+}

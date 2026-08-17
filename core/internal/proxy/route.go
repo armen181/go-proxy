@@ -44,8 +44,19 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	model, body := extractModel(body)
+	routeModel, model, body := extractModel(body)
 	rec.Model = model
+
+	// Attribute the request to an API user by its bearer token (when the
+	// users registry is configured and the token matches an enabled user).
+	if s.opts.Users != nil {
+		if uid := s.opts.Users.ByToken(bearerToken(r)); uid != "" {
+			rec.UserID = uid
+			if u, ok := s.opts.Users.Get(uid); ok {
+				rec.UserName = u.Name
+			}
+		}
+	}
 
 	// Attach the incoming headers to the context for upstream forwarding.
 	ctx := context.WithValue(r.Context(), incomingHeadersKey{}, r.Header)
@@ -59,7 +70,7 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 	}
 
 	// 3. Pick the first candidate.
-	pick := s.opts.Router.Pick(model)
+	pick := s.opts.Router.Pick(routeModel)
 	if pick.AccountID == "" {
 		if pick.Error != nil {
 			// Synthesized GoUsageLimitError — the router found no eligible
@@ -87,7 +98,7 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 	// 4. Forward with transparent failover. The picked account must be first
 	// in the retry chain (rotate candidates so it leads; the rest of the
 	// chain order is preserved for failover).
-	cands := s.opts.Router.Candidates(model)
+	cands := s.opts.Router.Candidates(routeModel)
 	for i, c := range cands {
 		if c == pick.AccountID {
 			cands = append(append([]string(nil), cands[i:]...), cands[:i]...)
@@ -97,6 +108,12 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 	rec.BestEffort = pick.BestEffort
 	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, w, body, path, style, cands, model)
 	rec.AccountID = accountID
+	// Record which provider actually served the request (for stats).
+	if accountID != "" {
+		if a, ok := s.opts.Accounts.Get(accountID); ok {
+			rec.Provider = string(a.Provider)
+		}
+	}
 	rec.Status = status
 	rec.Tokens = tokens
 	if finalErr != nil {
@@ -217,7 +234,15 @@ func (s *Server) doForward(ctx context.Context, acct *accounts.Account, body []b
 		if s.opts.Command == nil {
 			return nil, fmt.Errorf("commandcode provider not configured")
 		}
-		req, err := s.opts.Command.NewGenerateRequest(ctx, body, acct.Key)
+		// Map a bare opencode model id ("deepseek-v4-flash") to the Command
+		// Code gateway slug ("deepseek/deepseek-v4-flash") so the gateway
+		// recognizes the model. Models already scoped to commandcode keep
+		// their slug.
+		ccBody, err := mapModelToCommandSlug(s.opts.Command, body)
+		if err != nil {
+			return nil, err
+		}
+		req, err := s.opts.Command.NewGenerateRequest(ctx, ccBody, acct.Key)
 		if err != nil {
 			return nil, err
 		}
@@ -231,6 +256,30 @@ func (s *Server) doForward(ctx context.Context, acct *accounts.Account, body []b
 	applyAuth(req, acct.Key, style)
 	req.Header.Set("Content-Type", "application/json")
 	return s.opts.Client.Do(req)
+}
+
+// mapModelToCommandSlug rewrites the request body's model field to the
+// Command Code gateway slug when a matching GOAT catalog entry exists.
+func mapModelToCommandSlug(cmd *upstream.CommandClient, body []byte) ([]byte, error) {
+	var doc struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return body, nil // not JSON / no model — pass through
+	}
+	if doc.Model == "" {
+		return body, nil
+	}
+	slug := cmd.MapModelToSlug(doc.Model)
+	if slug == doc.Model {
+		return body, nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		return body, nil
+	}
+	m["model"] = slug
+	return json.Marshal(m)
 }
 
 // lastIncomingHeaders returns the client headers from the current request

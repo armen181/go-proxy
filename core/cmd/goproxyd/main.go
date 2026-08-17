@@ -38,6 +38,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/users"
 )
 
 // Version is stamped at build time.
@@ -109,6 +110,8 @@ func run() error {
 	defer st.Close()
 
 	reg := accounts.NewRegistry(client, commandClient)
+	userReg := users.NewRegistry()
+	userReg.ApplyConfig(cfg)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -138,6 +141,7 @@ func run() error {
 	saveConfig := func() error {
 		c := live.Get()
 		c.Accounts = reg.ConfigAccounts()
+		c.Users = userReg.ConfigUsers()
 		if err := c.Save(*configPath, *password); err != nil {
 			return err
 		}
@@ -145,6 +149,12 @@ func run() error {
 		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
 		return nil
 	}
+	userReg.SetOnChange(func() {
+		// Persist users on CRUD.
+		if err := saveConfig(); err != nil {
+			log.Printf("goproxyd: save users: %v", err)
+		}
+	})
 
 	poller := quota.NewPoller(reg, client, quota.PollerOptions{
 		Interval:     time.Duration(cfg.Settings.PollIntervalSec) * time.Second,
@@ -174,6 +184,7 @@ func run() error {
 		Router:   rtr,
 		Client:   client,
 		Command:  commandClient,
+		Users:    userReg,
 		Store:    st,
 		Bus:      bus,
 		Live:     live.Get,
@@ -187,6 +198,7 @@ func run() error {
 		Router:   rtr,
 		Client:   client,
 		Command:  commandClient,
+		Users:    userReg,
 		Store:    st,
 		Bus:      bus,
 		Poller:   poller,

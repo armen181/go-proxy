@@ -322,6 +322,49 @@ func (c *CommandClient) CommandCatalog() []CommandCatalogEntry {
 	return out
 }
 
+// MapModelToSlug maps a bare model id ("deepseek-v4-flash") to the matching
+// Command Code gateway slug ("deepseek/deepseek-v4-flash") by normalized name
+// (vendor prefix stripped, lowercase, non-alphanumerics removed). It returns
+// the model unchanged when no GOAT catalog entry matches.
+func (c *CommandClient) MapModelToSlug(model string) string {
+	target := normalizeModelName(model)
+	for _, m := range commandCatalog {
+		if normalizeModelName(m.Slug) == target {
+			return m.Slug
+		}
+	}
+	return model
+}
+
+// normalizeModelName canonicalizes a model id for cross-provider matching:
+// strips any vendor prefix (after the last "/"), lowercases and removes
+// non-alphanumerics, so "deepseek-v4-flash" matches
+// "deepseek/deepseek-v4-flash".
+func normalizeModelName(s string) string {
+	// Strip vendor prefix: keep only the part after the last "/".
+	idx := -1
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '/' {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		s = s[idx+1:]
+	}
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b = append(b, c)
+		}
+	}
+	return string(b)
+}
+
 // ModelsForce probes every catalog slug via /alpha/generate (max_tokens: 1,
 // stream) and returns the slugs whose stream completed with a finish event.
 // This mirrors the opencode plugin's availability probe: 200-with-finish means

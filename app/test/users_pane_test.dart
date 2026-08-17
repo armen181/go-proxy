@@ -1,0 +1,121 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:goproxy_app/core/models.dart';
+import 'package:goproxy_app/core/providers.dart';
+import 'package:goproxy_app/features/accounts/accounts_tab.dart';
+
+class _FakeNotifier extends AppStateNotifier {
+  _FakeNotifier(this.users);
+  final List<UserView> users;
+
+  @override
+  Future<AppState> build() async {
+    final now = DateTime.now();
+    return AppState(
+      version: 'dev',
+      time: now,
+      settings: const AppSettings(
+        proxyPort: 4880,
+        adminPort: 4881,
+        switchThreshold: 0.98,
+        pollIntervalSec: 60,
+        autostart: false,
+      ),
+      routing: const RoutingState(
+        rules: [], order: [], preferred: '', paused: false, threshold: 0.98),
+      accounts: const [],
+      requests: const [],
+      models: const [],
+      modelProtocols: const {},
+      users: users,
+    );
+  }
+
+  @override
+  Future<UserView> createUser({required String name, bool enabled = true}) async {
+    final created = UserView(id: 'u-new', name: name, enabled: enabled, token: 'tok-new');
+    final prev = state.value;
+    if (prev != null) {
+      state = AsyncData(prev.copyWith(users: [created, ...prev.users]));
+    }
+    return created;
+  }
+
+  @override
+  Future<String> regenerateUserToken(String id) async => 'tok-new-2';
+}
+
+Widget _wrap(List<UserView> users) {
+  final container = ProviderContainer(overrides: [
+    stateProvider.overrideWith(() => _FakeNotifier(users)),
+    sidecarProvider.overrideWith(
+        (ref) => throw UnimplementedError('no sidecar in tests')),
+  ]);
+  addTearDown(container.dispose);
+  return UncontrolledProviderScope(
+    container: container,
+    child: const MaterialApp(home: Scaffold(body: AccountsTab())),
+  );
+}
+
+void main() {
+  testWidgets('Accounts tab has Providers | Users sub-tabs', (tester) async {
+    await tester.pumpWidget(_wrap(const []));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Providers'), findsOneWidget);
+    expect(find.text('Users'), findsOneWidget);
+    // Providers pane default.
+    expect(find.text('Add account'), findsOneWidget);
+
+    // Switch to Users.
+    await tester.tap(find.text('Users'));
+    await tester.pumpAndSettle();
+    expect(find.text('Add user'), findsOneWidget);
+    expect(find.text('No users yet. Create a user to get a token, then point a '
+        'client at the proxy with it to track usage per user.'), findsOneWidget);
+  });
+
+  testWidgets('Users pane lists users and shows token on create',
+      (tester) async {
+    await tester.pumpWidget(_wrap(const []));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Users'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Add user'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'Alice');
+    await tester.tap(find.text('Create'));
+    await tester.pumpAndSettle();
+
+    // The one-time token dialog shows the token.
+    expect(find.text('User created — save the token'), findsOneWidget);
+    expect(find.text('tok-new'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    // The new user appears in the list (after the fake's optimistic update).
+    await tester.pumpAndSettle();
+    expect(find.text('Alice'), findsOneWidget);
+  });
+
+  testWidgets('Users pane lists existing users with their state',
+      (tester) async {
+    final now = DateTime.now();
+    final users = [
+      UserView(id: 'u1', name: 'Alice', enabled: true,
+          createdAt: now, lastSeen: now),
+      UserView(id: 'u2', name: 'Bob', enabled: false, createdAt: now),
+    ];
+    await tester.pumpWidget(_wrap(users));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Users'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Alice'), findsOneWidget);
+    expect(find.text('Bob'), findsOneWidget);
+    expect(find.text('disabled'), findsOneWidget);
+  });
+}

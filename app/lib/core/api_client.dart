@@ -307,6 +307,77 @@ class AdminApiClient {
   Future<void> resumeRouting() async {
     await _request(() => _dio.post('/api/actions/resume'));
   }
+
+  // --- users ---
+
+  /// Lists managed API users (no tokens).
+  Future<List<UserView>> listUsers() async {
+    final data = await _request(() => _dio.get('/api/users'));
+    return ((data as Map<String, dynamic>)['users'] as List? ?? [])
+        .map((e) => UserView.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  /// Creates a user; the plaintext [token] is returned exactly once.
+  Future<UserView> createUser({required String name, bool enabled = true}) async {
+    final data = await _request(() => _dio.post('/api/users', data: {
+          'name': name,
+          'enabled': enabled,
+        }));
+    return UserView.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// Updates a user (name / enabled).
+  Future<UserView> updateUser(String id, {String? name, bool? enabled}) async {
+    final data = await _request(() => _dio.patch('/api/users/$id', data: {
+          'name': ?name,
+          'enabled': ?enabled,
+        }));
+    return UserView.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// Regenerates a user's token; the new plaintext token is returned once.
+  Future<UserView> regenerateUserToken(String id) async {
+    final data =
+        await _request(() => _dio.post('/api/users/$id/regenerate-token'));
+    return UserView.fromJson(data as Map<String, dynamic>);
+  }
+
+  Future<void> deleteUser(String id) async {
+    await _request(() => _dio.delete('/api/users/$id'));
+  }
+
+  // --- stats ---
+
+  /// Fetches aggregated content-free usage statistics. [hours] is the window
+  /// (0 = all history).
+  Future<UsageStats> getStats({int hours = 24}) async {
+    final data = await _request(() => _dio.get('/api/stats',
+        queryParameters: {'hours': hours}));
+    return UsageStats.fromJson(
+        (data as Map<String, dynamic>)['stats'] as Map<String, dynamic>? ?? {});
+  }
+
+  /// Fetches per-user token usage over time for the chart popup. [userId] and
+  /// [model] filter the series (empty model = all models). [hours] is the
+  /// window (0 = all); [bucket] is the resolution (e.g. "5m", "1h").
+  Future<UserTimeSeries> getStatsTimeseries({
+    required String userId,
+    String model = '',
+    int hours = 24,
+    String bucket = '5m',
+  }) async {
+    final data = await _request(() => _dio.get('/api/stats/timeseries',
+        queryParameters: {
+          'userId': userId,
+          if (model.isNotEmpty) 'model': model,
+          'hours': hours,
+          'bucket': bucket,
+        }));
+    return UserTimeSeries.fromJson(
+        (data as Map<String, dynamic>)['timeseries'] as Map<String, dynamic>? ??
+            {});
+  }
 }
 
 /// A hand-rolled SSE client over `dart:io HttpClient` (zero deps, robust).

@@ -422,9 +422,79 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
       rethrow;
     }
   }
+
+  // --- users ---
+
+  /// Creates a user and returns the created view (with the one-time token).
+  Future<UserView> createUser({required String name, bool enabled = true}) async {
+    final prev = state.value;
+    try {
+      final created = await ref.read(adminClientProvider).createUser(name: name, enabled: enabled);
+      if (prev != null) {
+        state = AsyncData(prev.copyWith(users: [created, ...prev.users]));
+      }
+      return created;
+    } catch (e) {
+      if (prev != null) state = AsyncData(prev);
+      rethrow;
+    }
+  }
+
+  /// Updates a user and refreshes the local list.
+  Future<void> updateUser(String id, {String? name, bool? enabled}) async {
+    final prev = state.value;
+    try {
+      final updated = await ref.read(adminClientProvider).updateUser(id, name: name, enabled: enabled);
+      if (prev != null) {
+        state = AsyncData(prev.copyWith(
+            users: prev.users.map((u) => u.id == id ? updated : u).toList()));
+      }
+    } catch (e) {
+      if (prev != null) state = AsyncData(prev);
+      rethrow;
+    }
+  }
+
+  /// Regenerates a user's token; returns the new token string.
+  Future<String> regenerateUserToken(String id) async {
+    final prev = state.value;
+    try {
+      final updated = await ref.read(adminClientProvider).regenerateUserToken(id);
+      if (prev != null) {
+        state = AsyncData(prev.copyWith(
+            users: prev.users.map((u) => u.id == id ? updated.copyWith(token: null) : u).toList()));
+      }
+      return updated.token ?? '';
+    } catch (e) {
+      if (prev != null) state = AsyncData(prev);
+      rethrow;
+    }
+  }
+
+  Future<void> deleteUser(String id) async {
+    final prev = state.value;
+    try {
+      await ref.read(adminClientProvider).deleteUser(id);
+      if (prev != null) {
+        state = AsyncData(prev.copyWith(users: prev.users.where((u) => u.id != id).toList()));
+      }
+    } catch (e) {
+      if (prev != null) state = AsyncData(prev);
+      rethrow;
+    }
+  }
 }
 
-// --- derived providers ---
+/// Fetches usage statistics (content-free) for a window (hours; 0 = all).
+/// Re-fetch via [Ref.invalidate].
+final statsProvider = FutureProvider.family<UsageStats, int>((ref, hours) {
+  return ref.watch(adminClientProvider).getStats(hours: hours);
+});
+
+/// Recent proxied requests (newest first) for the error log view.
+final recentRequestsProvider = FutureProvider<List<RequestRecord>>((ref) {
+  return ref.watch(adminClientProvider).getRequests(n: 200);
+});
 
 /// Current settings (null until the first snapshot lands).
 final settingsProvider = Provider<AppSettings?>((ref) {

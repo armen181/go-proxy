@@ -16,6 +16,7 @@ import 'features/models/model_detail_dialog.dart';
 import 'features/models/models_tab.dart';
 import 'features/routing/routing_tab.dart';
 import 'features/settings/settings_tab.dart';
+import 'features/statistics/statistics_tab.dart';
 import 'tray/tray_controller.dart';
 
 Future<void> main() async {
@@ -263,7 +264,8 @@ class _HomeShellState extends ConsumerState<_HomeShell> {
             child: IndexedStack(
               index: _tab,
               children: [
-                DashboardTab(onOpenSettings: () => setState(() => _tab = 3)),
+                DashboardTab(onOpenSettings: () => setState(() => _tab = 4)),
+                const StatisticsTab(),
                 const AccountsTab(),
                 const RoutingTab(),
                 const SettingsTab(),
@@ -287,6 +289,7 @@ class _TabBar extends StatelessWidget {
 
   static const _tabs = [
     ('Dashboard', Icons.speed_outlined),
+    ('Statistics', Icons.insights_outlined),
     ('Accounts', Icons.people_outline),
     ('Routing', Icons.route_outlined),
     ('Settings', Icons.settings_outlined),

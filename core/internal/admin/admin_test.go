@@ -20,6 +20,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/users"
 )
 
 const testToken = "test-token-123"
@@ -1148,5 +1149,236 @@ func TestAdminStateNoCommandCatalog(t *testing.T) {
 	}
 	if v, ok := state["commandCatalog"]; ok && v != nil {
 		t.Fatalf("commandCatalog should be null without a command client, got %v", v)
+	}
+}
+
+// buildAdminWithUsers wires an admin server with a user registry.
+func buildAdminWithUsers(t *testing.T) (*Server, *users.Registry) {
+	t.Helper()
+	cfg := config.New()
+	live := config.NewLiveConfig(cfg)
+	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg.ApplyConfig(cfg)
+	userReg := users.NewRegistry()
+	userReg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	bus := proxy.NewEventBus()
+	srv := New(Options{
+		Token:    testToken,
+		Registry: reg,
+		Router:   rtr,
+		Client:   upstream.New(upstream.DefaultBaseURL),
+		Users:    userReg,
+		Store:    st,
+		Bus:      bus,
+		Live:     live,
+		Version:  "test",
+		Save:     func() error { return nil },
+	})
+	return srv, userReg
+}
+
+// TestAdminUsersCRUD covers user creation (token returned once), listing,
+// update, regenerate, delete via the REST API.
+func TestAdminUsersCRUD(t *testing.T) {
+	srv, _ := buildAdminWithUsers(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Create — token must be returned once.
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/users", testToken, map[string]any{
+		"name": "Alice",
+	})
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status %d: %s", resp.StatusCode, body)
+	}
+	var created struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if created.ID == "" || created.Token == "" {
+		t.Fatalf("create response missing id/token: %s", body)
+	}
+
+	// List — the token must NOT be present.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/users", testToken, nil)
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("list status %d", resp.StatusCode)
+	}
+	if strings.Contains(body, created.Token) {
+		t.Fatalf("token leaked in list: %s", body)
+	}
+
+	// The user must appear in /api/state too (the app's snapshot refresh
+	// would otherwise clobber the optimistic UI update → user "disappears").
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	stateBody := bodyOf(t, resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("state status %d", resp.StatusCode)
+	}
+	if !strings.Contains(stateBody, `"name":"Alice"`) {
+		t.Fatalf("created user missing from /api/state: %.400s", stateBody)
+	}
+
+	// Update (disable).
+	resp = authReq(t, http.MethodPatch, ts.URL+"/api/users/"+created.ID, testToken, map[string]any{
+		"enabled": false,
+	})
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 || strings.Contains(body, `"enabled":true`) {
+		t.Fatalf("disable failed: %d %s", resp.StatusCode, body)
+	}
+
+	// Regenerate token.
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/users/"+created.ID+"/regenerate-token", testToken, nil)
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("regenerate status %d: %s", resp.StatusCode, body)
+	}
+	var regen struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal([]byte(body), &regen)
+	if regen.Token == "" || regen.Token == created.Token {
+		t.Fatalf("regenerate token wrong: %s", body)
+	}
+
+	// Delete.
+	resp = authReq(t, http.MethodDelete, ts.URL+"/api/users/"+created.ID, testToken, nil)
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("delete status %d: %s", resp.StatusCode, body)
+	}
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/users/"+created.ID, testToken, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("get after delete status %d", resp.StatusCode)
+	}
+	_ = bodyOf(t, resp)
+}
+
+// TestAdminStats verifies /api/stats aggregates the request log content-free.
+func TestAdminStats(t *testing.T) {
+	srv, _ := buildAdminWithUsers(t)
+	// Seed the request log directly.
+	recs := []store.RequestRecord{
+		{Time: time.Now().Add(-time.Minute), Model: "deepseek-v4-flash", UserID: "u1", UserName: "Alice",
+			Status: 200, LatencyMS: 100, Tokens: store.Tokens{Input: 100, Output: 50}},
+		{Time: time.Now().Add(-30 * time.Second), Model: "deepseek-v4-flash", UserID: "u1", UserName: "Alice",
+			Status: 200, LatencyMS: 200, Tokens: store.Tokens{Input: 200, Output: 100}},
+		{Time: time.Now().Add(-10 * time.Second), Model: "glm-5.2", UserID: "u2", UserName: "Bob",
+			Status: 429, LatencyMS: 50, Tokens: store.Tokens{Input: 50, Output: 25}},
+	}
+	for _, rec := range recs {
+		if err := srv.opts.Store.Log.Append(rec); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/stats?hours=24", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("stats status %d: %s", resp.StatusCode, body)
+	}
+	var out struct {
+		Stats store.Stats `json:"stats"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Stats.TotalRequests != 3 {
+		t.Fatalf("total requests = %d", out.Stats.TotalRequests)
+	}
+	if out.Stats.PerUser["u1"] == nil || out.Stats.PerUser["u1"].Requests != 2 {
+		t.Fatalf("perUser u1 = %+v", out.Stats.PerUser["u1"])
+	}
+	if out.Stats.PerModel["deepseek-v4-flash"] == nil {
+		t.Fatalf("perModel flash missing")
+	}
+	if out.Stats.PerUserModel["u1"] == nil || out.Stats.PerUserModel["u1"]["deepseek-v4-flash\x00"] == nil {
+		t.Fatalf("perUserModel u1 flash missing")
+	}
+	// No content in the response (no prompt bodies).
+	if strings.Contains(body, "content") && !strings.Contains(body, "content-free") {
+		// 'content' can appear in model ids? None of ours contain it. Be safe:
+		if strings.Contains(body, `"content"`) {
+			t.Fatalf("stats leaked content field: %s", body)
+		}
+	}
+}
+
+// TestAdminStatsTimeseries verifies /api/stats/timeseries returns per-user
+// token buckets filtered by model.
+func TestAdminStatsTimeseries(t *testing.T) {
+	srv, _ := buildAdminWithUsers(t)
+	recs := []store.RequestRecord{
+		{Time: time.Now().Add(-10 * time.Minute), Model: "deepseek-v4-flash", UserID: "u1", UserName: "Alice",
+			Provider: "opencode", Status: 200, Tokens: store.Tokens{Input: 100, Output: 20, Cached: 500}},
+		{Time: time.Now().Add(-5 * time.Minute), Model: "glm-5.2", UserID: "u1", UserName: "Alice",
+			Provider: "commandcode", Status: 200, Tokens: store.Tokens{Input: 50, Output: 10}},
+		{Time: time.Now().Add(-time.Minute), Model: "deepseek-v4-flash", UserID: "u2", UserName: "Bob",
+			Provider: "opencode", Status: 200, Tokens: store.Tokens{Input: 5, Output: 5}},
+	}
+	for _, rec := range recs {
+		if err := srv.opts.Store.Log.Append(rec); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// u1, all models.
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/stats/timeseries?userId=u1&hours=24&bucket=5m", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	var out struct {
+		TS store.UserTimeSeries `json:"timeseries"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.TS.UserName != "Alice" {
+		t.Fatalf("userName = %q", out.TS.UserName)
+	}
+	if len(out.TS.Models) != 2 {
+		t.Fatalf("models = %v", out.TS.Models)
+	}
+	var allIn int
+	for _, b := range out.TS.Buckets {
+		allIn += b.Input
+	}
+	if len(out.TS.Buckets) < 1 || allIn != 150 {
+		t.Fatalf("buckets = %+v (input total %d)", out.TS.Buckets, allIn)
+	}
+
+	// Filter by model: only deepseek for u1 (input 100).
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/stats/timeseries?userId=u1&model=deepseek-v4-flash&hours=24&bucket=5m", testToken, nil)
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("filtered status %d", resp.StatusCode)
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("unmarshal filtered: %v", err)
+	}
+	var inTotal int
+	for _, b := range out.TS.Buckets {
+		inTotal += b.Input
+	}
+	if inTotal != 100 {
+		t.Fatalf("filtered input = %d, want 100", inTotal)
 	}
 }
