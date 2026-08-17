@@ -49,7 +49,8 @@ the encrypted file.
 | `--password` | *(empty)* | decryption password; empty = plaintext dev mode |
 | `--data-dir` | config dir | directory for `state.json` + `requests.log` |
 | `--admin-token` | *(stdin)* | admin API session token; if omitted the first line of stdin is read (Flutter sidecar handoff) |
-| `--upstream` | `https://opencode.ai/zen/go` | upstream Zen base URL |
+| `--upstream` | `https://opencode.ai/zen/go` | upstream OpenCode Go Zen base URL |
+| `--commandcode-upstream` | `https://api.commandcode.ai` | Command Code gateway base URL |
 
 ### Graceful shutdown
 
@@ -64,8 +65,8 @@ All endpoints require `Authorization: Bearer <admin-token>` (or
 |---|---|
 | `GET /api/state` | full snapshot: settings, routing, accounts(+quota/state/cooldowns), recent requests |
 | `GET /api/events` | SSE stream: `quota.updated`, `account.state`, `request.done`, `route.changed`, `config.changed` (+ initial `state` snapshot) |
-| `GET/POST/PUT/DELETE /api/accounts` | CRUD (create validates the key via the upstream usage probe) |
-| `POST /api/accounts/{id}/test` | live probe: usage + catalog fetch |
+| `GET/POST/PUT/DELETE /api/accounts` | CRUD (create validates the key via the account provider's usage probe; `provider: "opencode"\|"commandcode"`) |
+| `POST /api/accounts/{id}/test` | live probe: usage + catalog fetch for the account's provider |
 | `PUT /api/accounts/order` | reorder priority |
 | `GET/PUT /api/routing` | pinning rules + preferred account |
 | `GET/PUT /api/settings` | ports, switch threshold (0.50–1.00, clamped), poll interval, autostart |

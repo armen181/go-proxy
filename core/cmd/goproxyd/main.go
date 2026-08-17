@@ -4,12 +4,13 @@
 //
 // Flags:
 //
-//	--config       path to the config file (default ~/.config/goproxy/config.json)
-//	--password     config decryption password (empty = plaintext dev mode)
-//	--data-dir     directory for state.json and requests.log
-//	--admin-token  session token for the admin API; if omitted, the first
-//	               line of stdin is read (Flutter sidecar handoff)
-//	--upstream     upstream Zen base URL (default https://opencode.ai/zen/go)
+//	--config              path to the config file (default ~/.config/goproxy/config.json)
+//	--password            config decryption password (empty = plaintext dev mode)
+//	--data-dir            directory for state.json and requests.log
+//	--admin-token         session token for the admin API; if omitted, the first
+//	                      line of stdin is read (Flutter sidecar handoff)
+//	--upstream            upstream Zen base URL (default https://opencode.ai/zen/go)
+//	--commandcode-upstream  Command Code gateway base URL (default https://api.commandcode.ai)
 //
 // Keys and request bodies are never logged.
 package main
@@ -53,11 +54,12 @@ func main() {
 func run() error {
 	fs := flag.NewFlagSet("goproxyd", flag.ContinueOnError)
 	var (
-		configPath   = fs.String("config", "", "config file path (default ~/.config/goproxy/config.json)")
-		password     = fs.String("password", "", "config decryption password (empty = plaintext dev mode)")
-		dataDir      = fs.String("data-dir", "", "data dir for state.json + requests.log (default = config dir)")
-		adminToken   = fs.String("admin-token", "", "admin API session token (default: read first line of stdin)")
-		upstreamBase = fs.String("upstream", upstream.DefaultBaseURL, "upstream Zen base URL")
+		configPath          = fs.String("config", "", "config file path (default ~/.config/goproxy/config.json)")
+		password            = fs.String("password", "", "config decryption password (empty = plaintext dev mode)")
+		dataDir             = fs.String("data-dir", "", "data dir for state.json + requests.log (default = config dir)")
+		adminToken          = fs.String("admin-token", "", "admin API session token (default: read first line of stdin)")
+		upstreamBase        = fs.String("upstream", upstream.DefaultBaseURL, "upstream Zen base URL")
+		commandcodeUpstream = fs.String("commandcode-upstream", upstream.CommandBaseURL, "Command Code gateway base URL")
 	)
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
@@ -98,6 +100,7 @@ func run() error {
 
 	// --- wiring ---
 	client := upstream.New(*upstreamBase)
+	commandClient := upstream.NewCommandClient(*commandcodeUpstream)
 	live := config.NewLiveConfig(cfg)
 	st, err := store.New(*dataDir)
 	if err != nil {
@@ -105,7 +108,7 @@ func run() error {
 	}
 	defer st.Close()
 
-	reg := accounts.NewRegistry(client)
+	reg := accounts.NewRegistry(client, commandClient)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -123,8 +126,8 @@ func run() error {
 		restore := make([]accounts.SnapshotAccount, 0, len(snap.Accounts))
 		for _, a := range snap.Accounts {
 			restore = append(restore, accounts.SnapshotAccount{
-				ID: a.ID, Name: a.Name, Enabled: a.Enabled, State: a.State,
-				Quota: a.Quota, CooldownUntil: a.CooldownUntil, Invalid: a.Invalid,
+				ID: a.ID, Name: a.Name, Enabled: a.Enabled, Provider: a.Provider,
+				State: a.State, Quota: a.Quota, CooldownUntil: a.CooldownUntil, Invalid: a.Invalid,
 			})
 		}
 		reg.RestoreState(restore)
@@ -147,8 +150,13 @@ func run() error {
 		Interval:     time.Duration(cfg.Settings.PollIntervalSec) * time.Second,
 		FastInterval: 15 * time.Second,
 		FastMode:     func() bool { return bus.Subscribers() > 0 },
+		CommandFetch: commandClient,
 		OnQuotaUpdated: func(id string, u quota.Usage) {
 			bus.Publish(proxy.Event{Type: proxy.EventQuotaUpdated, AccountID: id, State: string(reg.StateFor(id)), Message: "quota polled"})
+			// Persist the snapshot after every successful poll (not just on
+			// state transitions) so the tray/dashboard survives restarts with
+			// fresh data.
+			saveState(st, reg, rtr)
 		},
 		OnStateChange: func(id string, prev, next quota.State) {
 			bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: id, PrevState: string(prev), State: string(next)})
@@ -165,6 +173,7 @@ func run() error {
 		Accounts: reg,
 		Router:   rtr,
 		Client:   client,
+		Command:  commandClient,
 		Store:    st,
 		Bus:      bus,
 		Live:     live.Get,
@@ -177,6 +186,7 @@ func run() error {
 		Registry: reg,
 		Router:   rtr,
 		Client:   client,
+		Command:  commandClient,
 		Store:    st,
 		Bus:      bus,
 		Poller:   poller,
@@ -262,8 +272,8 @@ func saveState(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
 	}
 	for _, s := range snaps {
 		out.Accounts = append(out.Accounts, store.StateAccount{
-			ID: s.ID, Name: s.Name, Enabled: s.Enabled, State: s.State,
-			Quota: s.Quota, CooldownUntil: s.CooldownUntil, Invalid: s.Invalid,
+			ID: s.ID, Name: s.Name, Enabled: s.Enabled, Provider: s.Provider,
+			State: s.State, Quota: s.Quota, CooldownUntil: s.CooldownUntil, Invalid: s.Invalid,
 		})
 	}
 	if err := st.SaveState(out); err != nil {

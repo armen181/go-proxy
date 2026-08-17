@@ -1,0 +1,66 @@
+package upstream
+
+// GOAT plan pricing (https://commandcode.ai/docs/plans/goat), verified
+// 2026-08-17. The GOAT plan costs $10/month → $70 of credits; per-model
+// monthly allowances vary (boosted where Command Code negotiated capacity).
+// DeepSeek V4 Pro/Flash have off-peak/peak tiers (peak hours 01–04 & 06–10
+// UTC); the displayed price is the off-peak rate with the peak rate noted.
+
+// goatModel is one GOAT-plan model with its per-1M-token USD prices and the
+// monthly credit allowance embedded on that model.
+type goatModel struct {
+	Slug       string  // gateway slug (sent as model)
+	Name       string  // display name
+	Input      float64 // $/1M input
+	Output     float64 // $/1M output
+	CacheRead  float64 // $/1M cache read
+	CacheWrite float64 // $/1M cache write (0 = none)
+	// Monthly is the USD credit allowance embedded per model on GOAT
+	// ($70/60/47/33/30/20 per the plan page). The GOAT plan's global monthly
+	// cap is $70; per-model allowances can be lower.
+	Monthly float64
+	// PeakInput/PeakOutput are the DeepSeek peak-hour rates (0 for models
+	// without peak pricing).
+	PeakInput  float64
+	PeakOutput float64
+}
+
+// goatCatalog is the GOAT-plan model list with official pricing.
+var goatCatalog = []goatModel{
+	{Slug: "zai/glm-5.3", Name: "GLM-5.3", Input: 1.40, Output: 4.40, CacheRead: 0.26, Monthly: 20},
+	{Slug: "google/gemini-3.7-flash", Name: "Gemini 3.7 Flash", Input: 0.75, Output: 3.75, CacheRead: 0.075, CacheWrite: 0.04167, Monthly: 40},
+	{Slug: "xai/grok-4.6", Name: "Grok 4.6", Input: 2.00, Output: 6.00, CacheRead: 0.50, Monthly: 20},
+	{Slug: "meta/muse-spark-1.2", Name: "Muse Spark 1.2", Input: 1.25, Output: 4.25, CacheRead: 0.15, Monthly: 20},
+	{Slug: "meta/muse-spark-1.2-contributor", Name: "Muse Spark 1.2 Contributor", Input: 0.10, Output: 0.20, CacheRead: 0.002, Monthly: 20},
+	{Slug: "alibaba/qwen3.8-max", Name: "Qwen 3.8 Max", Input: 2.00, Output: 6.00, CacheRead: 0.25, CacheWrite: 2.50, Monthly: 20},
+	{Slug: "deepseek/deepseek-v4-flash", Name: "DeepSeek V4 Flash", Input: 0.22, Output: 0.66, CacheRead: 0.007, Monthly: 60, PeakInput: 0.44, PeakOutput: 1.32},
+	{Slug: "thinkingmachines/inkling-small", Name: "Inkling Small", Input: 0.50, Output: 1.20, CacheRead: 0.10, Monthly: 20},
+	{Slug: "alibaba/qwen3.7-flash", Name: "Qwen 3.7 Flash", Input: 0.03, Output: 0.13, CacheRead: 0.006, CacheWrite: 0.038, Monthly: 20},
+	{Slug: "poolside/laguna-s-2.1-free", Name: "Laguna S 2.1 (Free)", Input: 0, Output: 0, CacheRead: 0, Monthly: 0},
+	{Slug: "thinkingmachines/inkling", Name: "Inkling", Input: 1.00, Output: 4.05, CacheRead: 0.17, Monthly: 20},
+	{Slug: "moonshotai/kimi-k3", Name: "Kimi K3", Input: 3.00, Output: 15.00, CacheRead: 0.30, Monthly: 20},
+	{Slug: "gpt-5.6-luna", Name: "GPT-5.6 Luna", Input: 0.20, Output: 1.20, CacheRead: 0.02, CacheWrite: 0.25, Monthly: 20},
+	{Slug: "xai/grok-4.5", Name: "Grok 4.5", Input: 2.00, Output: 6.00, CacheRead: 0.50, Monthly: 20},
+	{Slug: "tencent/hy3", Name: "Tencent Hy3", Input: 0.14, Output: 0.58, CacheRead: 0.035, Monthly: 70},
+	{Slug: "zai/glm-5.2-fast", Name: "GLM-5.2 Fast", Input: 3.00, Output: 10.25, CacheRead: 0.50, Monthly: 20},
+	{Slug: "zai/glm-5.2", Name: "GLM-5.2", Input: 1.40, Output: 4.40, CacheRead: 0.26, Monthly: 70},
+	{Slug: "moonshotai/kimi-k2.7-code-highspeed", Name: "Kimi K2.7 Code HighSpeed", Input: 1.90, Output: 8.00, CacheRead: 0.38, Monthly: 20},
+	{Slug: "moonshotai/kimi-k2.7-code", Name: "Kimi K2.7 Code", Input: 0.95, Output: 4.00, CacheRead: 0.19, Monthly: 60},
+	{Slug: "nvidia/nemotron-3-ultra-550b-a55b", Name: "Nemotron 3 Ultra 550B", Input: 0.60, Output: 2.40, CacheRead: 0.12, Monthly: 20},
+	{Slug: "minimax/minimax-m3", Name: "MiniMax M3", Input: 0.30, Output: 1.20, CacheRead: 0.06, Monthly: 47},
+	{Slug: "alibaba/qwen3.7-plus", Name: "Qwen 3.7 Plus", Input: 0.40, Output: 1.60, CacheRead: 0.08, CacheWrite: 0.50, Monthly: 33},
+	{Slug: "stepfun/step-3.7-flash", Name: "Step 3.7 Flash", Input: 0.20, Output: 1.15, CacheRead: 0.04, Monthly: 20},
+	{Slug: "xiaomi/mimo-v2.5", Name: "MiMo V2.5", Input: 0.14, Output: 0.28, CacheRead: 0.0028, Monthly: 30},
+	{Slug: "xiaomi/mimo-v2.5-pro", Name: "MiMo V2.5 Pro", Input: 0.435, Output: 0.87, CacheRead: 0.0036, Monthly: 20},
+	{Slug: "alibaba/qwen3.7-max", Name: "Qwen 3.7 Max", Input: 2.50, Output: 7.50, CacheRead: 0.50, CacheWrite: 3.13, Monthly: 33},
+	{Slug: "stepfun/step-3.5-flash", Name: "Step 3.5 Flash", Input: 0.10, Output: 0.30, CacheRead: 0.02, Monthly: 20},
+	{Slug: "zai/glm-5.1", Name: "GLM-5.1", Input: 1.40, Output: 4.40, CacheRead: 0.26, Monthly: 20},
+	{Slug: "minimax/minimax-m2.7", Name: "MiniMax M2.7", Input: 0.30, Output: 1.20, CacheRead: 0.06, Monthly: 20},
+	{Slug: "alibaba/qwen-3.6-max-preview", Name: "Qwen 3.6 Max Preview", Input: 1.30, Output: 7.80, CacheRead: 0.26, CacheWrite: 1.63, Monthly: 20},
+	{Slug: "alibaba/qwen3.6-plus", Name: "Qwen 3.6 Plus", Input: 0.50, Output: 3.00, CacheRead: 0.10, Monthly: 33},
+	{Slug: "deepseek/deepseek-v4-pro", Name: "DeepSeek V4 Pro", Input: 0.66, Output: 1.98, CacheRead: 0.022, Monthly: 20, PeakInput: 1.32, PeakOutput: 3.96},
+	{Slug: "moonshotai/kimi-k2.6", Name: "Kimi K2.6", Input: 0.95, Output: 4.00, CacheRead: 0.16, Monthly: 20},
+	{Slug: "zai/glm-5", Name: "GLM-5", Input: 1.00, Output: 3.20, CacheRead: 0.20, Monthly: 20},
+	{Slug: "moonshotai/kimi-k2.5", Name: "Kimi K2.5", Input: 0.60, Output: 3.00, CacheRead: 0.10, Monthly: 20},
+	{Slug: "minimax/minimax-m2.5", Name: "MiniMax M2.5", Input: 0.30, Output: 1.20, CacheRead: 0.03, Monthly: 20},
+}

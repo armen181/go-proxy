@@ -123,3 +123,71 @@ func ParseErrorResponse(resp *http.Response) (*Error, error) {
 	}
 	return ParseError(resp, body), nil
 }
+
+// ParseCommandError parses a Command Code gateway error response. Shapes:
+//
+//	401 → AuthError
+//	403 "insufficient credits" → treated as a usage limit (Cooldown/failover)
+//	403 "MODEL_NOT_IN_PLAN" / "not recognized" → plan error (surfaced)
+//	429 → rate limit (retry-after honored)
+//
+// The returned *Error uses the same Type vocabulary as ParseError so the
+// proxy's retry state machine (IsUsageLimit / IsAuthError) works unchanged.
+func ParseCommandError(resp *http.Response, body []byte) *Error {
+	e := &Error{
+		StatusCode:     resp.StatusCode,
+		Type:           http.StatusText(resp.StatusCode),
+		RetryAfterSecs: retryAfterSecs(resp.Header.Get("Retry-After")),
+		Raw:            string(body),
+	}
+	trimmed := body
+	if len(trimmed) > 1<<20 {
+		trimmed = trimmed[:1<<20]
+	}
+	// Tolerate both {"error":{...}} and {"message":...} shapes.
+	var doc struct {
+		Error *struct {
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"`
+		Code    string `json:"code"`
+	}
+	if err := json.Unmarshal(trimmed, &doc); err == nil {
+		if doc.Error != nil {
+			if doc.Error.Message != "" {
+				e.Message = doc.Error.Message
+			}
+			if doc.Error.Type != "" {
+				e.Type = doc.Error.Type
+			} else if doc.Error.Code != "" {
+				e.Type = doc.Error.Code
+			}
+		}
+		if e.Message == "" {
+			e.Message = doc.Message
+		}
+		if e.Type == "" || e.Type == http.StatusText(resp.StatusCode) {
+			if doc.Code != "" {
+				e.Type = doc.Code
+			}
+		}
+	}
+	if e.Message == "" {
+		e.Message = strings.TrimSpace(string(trimmed))
+	}
+
+	// Classify: 401 → auth; insufficient credits → usage limit; 429 →
+	// usage-ish rate limit (failover with retry-after).
+	lower := strings.ToLower(e.Message)
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		e.Type = "AuthError"
+	case strings.Contains(lower, "insufficient credits") || strings.Contains(lower, "credits") && resp.StatusCode == http.StatusForbidden:
+		e.Type = "GoUsageLimitError"
+	case resp.StatusCode == http.StatusTooManyRequests:
+		e.Type = "GoUsageLimitError"
+	}
+	return e
+}

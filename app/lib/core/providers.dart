@@ -56,7 +56,10 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
   Future<AppState> build() async {
     final sidecar = ref.read(sidecarProvider);
     final api = ref.read(adminClientProvider);
-    await sidecar.waitUntilReady(timeout: const Duration(seconds: 45));
+    final ok = await sidecar.waitUntilReady(timeout: const Duration(seconds: 45));
+    if (!ok) {
+      throw StateError(sidecar.lastCrashError ?? 'Core did not become ready');
+    }
     final initial = await api.getState();
     _startSse(api, sidecar.ports);
     ref.onDispose(() {
@@ -71,7 +74,10 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
     state = const AsyncLoading();
     try {
       final sidecar = ref.read(sidecarProvider);
-      await sidecar.waitUntilReady(timeout: const Duration(seconds: 45));
+      final ok = await sidecar.waitUntilReady(timeout: const Duration(seconds: 45));
+      if (!ok) {
+        throw StateError(sidecar.lastCrashError ?? 'Core did not become ready');
+      }
       final api = ref.read(adminClientProvider);
       state = AsyncData(await api.getState());
       _startSse(api, sidecar.ports);
@@ -207,9 +213,27 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
     }
   }
 
+  /// Forces the docs catalog (opencode.ai/docs/go) re-fetch. Returns the
+  /// refresh result after the state resync.
+  Future<Map<String, dynamic>> refreshCatalog() async {
+    try {
+      final result = await ref.read(adminClientProvider).refreshCatalog();
+      await _refresh();
+      return result;
+    } catch (e) {
+      debugPrint('refreshCatalog failed: $e');
+      rethrow;
+    }
+  }
+
   // --- optimistic CRUD with rollback ---
 
-  Future<void> createAccount({required String name, required String key, bool enabled = true}) async {
+  Future<void> createAccount({
+    required String name,
+    required String key,
+    bool enabled = true,
+    ProviderKind provider = ProviderKind.opencode,
+  }) async {
     final prev = state.value;
     final api = ref.read(adminClientProvider);
     final temp = AccountView(
@@ -218,6 +242,7 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
       keyMasked: key.length <= 8 ? '•••$key' : '•••${key.substring(key.length - 4)}',
       key: key,
       enabled: enabled,
+      provider: provider,
       state: 'unknown',
       quota: AccountQuota(
         rolling: QuotaWindow(status: 'ok', percent: 0, resetsAt: DateTime.fromMillisecondsSinceEpoch(0)),
@@ -232,7 +257,7 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
       state = AsyncData(prev.copyWith(accounts: [temp, ...prev.accounts]));
     }
     try {
-      await api.createAccount(name: name, key: key, enabled: enabled);
+      await api.createAccount(name: name, key: key, enabled: enabled, provider: provider);
       await _refresh();
     } catch (e) {
       if (prev != null) state = AsyncData(prev);
@@ -245,6 +270,7 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
     String? name,
     String? key,
     bool? enabled,
+    ProviderKind? provider,
   }) async {
     final prev = state.value;
     final api = ref.read(adminClientProvider);
@@ -254,13 +280,14 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
         return a.copyWith(
           name: name ?? a.name,
           enabled: enabled ?? a.enabled,
+          provider: provider ?? a.provider,
           keyMasked: (key != null && key.isNotEmpty) ? '•••${key.substring(key.length - 4)}' : a.keyMasked,
         );
       }).toList();
       state = AsyncData(prev.copyWith(accounts: accounts));
     }
     try {
-      await api.updateAccount(id, name: name, key: key, enabled: enabled);
+      await api.updateAccount(id, name: name, key: key, enabled: enabled, provider: provider);
       await _refresh();
     } catch (e) {
       if (prev != null) state = AsyncData(prev);

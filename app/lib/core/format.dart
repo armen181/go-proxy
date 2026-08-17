@@ -37,12 +37,14 @@ String formatDollar(double value) => '\$${NumberFormat('#.#').format(value)}';
 
 /// Formats the derived dollar estimate for a window: `$X/$Y`, or null when the
 /// percent is zero/unknown (no estimate possible). Derivation: percent/100 ×
-/// the fixed window allowance ($12/$30/$60). Display-only; the upstream
-/// percent remains authoritative.
+/// the window's effective allowance (upstream-reported USD cap when present,
+/// else the built-in $12/$30/$60 OpenCode defaults). Display-only; the
+/// upstream percent remains authoritative.
 String? dollarEstimate(QuotaWindow w, WindowName name) {
   if (w.percent <= 0) return null;
-  final used = w.percent / 100 * windowAllowance(name);
-  return '${formatDollar(used)}/${formatDollar(windowAllowance(name))}';
+  final allowance = w.effectiveAllowance(name);
+  final used = w.percent / 100 * allowance;
+  return '${formatDollar(used)}/${formatDollar(allowance)}';
 }
 
 /// Formats a reset countdown from [resetsAt] relative to [now].

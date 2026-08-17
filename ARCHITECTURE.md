@@ -23,7 +23,9 @@
 7. **Zero data collection.** Everything local. Keys stored in an AES-GCM encrypted JSON file.
 
 ### Non-Goals (v1)
-- Other providers (Zen credits-only, Anthropic/OpenAI direct keys, Copilot…) — architecture is extensible later, but v1 handles OpenCode Go accounts only.
+- Other providers beyond OpenCode Go and Command Code (Zen credits-only,
+  Anthropic/OpenAI direct keys, Copilot…) — the provider abstraction supports
+  more later, but v1 handles OpenCode Go + Command Code accounts only.
 - Multi-user / team use, remote access (the proxy binds to loopback only).
 - Billing/cost reports beyond quota windows (nice-to-have later: per-model token accounting).
 
@@ -420,6 +422,61 @@ Per-1M-tokens USD; `U` = monthly usage allowance embedded per model:
 | M5 | Flutter app: tray + popup + dashboard + accounts CRUD | manual walkthrough on Linux |
 | M6 | Routing & settings tabs, request log, notifications | feature-complete |
 | M7 | Packaging (Win/mac/Linux), autostart, CI, docs | installers produced |
+| M8 | Command Code provider: gateway wire conversion, credits-based usage polling, provider picker in the app | verified end-to-end against the live gateway |
+
+---
+
+## 15. Command Code provider (M8)
+
+### 15.1 What it is
+
+A second account provider alongside OpenCode Go. Accounts carry
+`provider: "opencode" | "commandcode"` (default `opencode`; additive and
+backward-compatible). Command Code accounts talk to `api.commandcode.ai`
+instead of `opencode.ai/zen/go`; the proxy converts the OpenAI
+`chat.completions` wire format to the gateway's `/alpha/generate` envelope and
+the gateway NDJSON response back to OpenAI SSE, so opencode needs no extra
+plugin or proxy (the conversion logic ports
+`commandcode-proxy/convert_reverse.py`).
+
+### 15.2 Usage model (credits + dollar windows)
+
+The gateway exposes `GET /alpha/billing/credits` (verified live):
+
+| Gateway field | Mapped to | Notes |
+|---|---|---|
+| `windowLimits.fiveHour.{used,cap,exceeded,resetAt}` | `quota.Window.Rolling` | dollar-denominated, percent = used/cap |
+| `windowLimits.weekly.{...}` | `quota.Window.Weekly` | same |
+| `credits.{monthly,purchased,free}Credits`, `belowThreshold` | `quota.Window.Monthly` | percent 0 + status "ok" while credits remain; "rate-limited"/100 when exhausted or below threshold |
+
+The fiveHour/weekly windows carry the real routing signal; the monthly window
+is a coarse credit-exhaustion flag (the credits response has no monthly cap).
+
+### 15.3 Inference path
+
+- `/v1/chat/completions` + pass-through route to Command Code accounts.
+- Request: OpenAI body → gateway envelope (`config`/`memory`/`taste`/`skills`/
+  `permissionMode`/`threadId`/`mode:"agent"`/`params`), stable `threadId`
+  derived from the conversation seed (model + system + first user turn) so the
+  gateway's prompt-prefix cache engages across turns.
+- Headers: `Authorization: Bearer`, `User-Agent: cli`,
+  `x-command-code-version: 1.14.1` (required, else `upgrade_required`),
+  `x-cli-environment: prod`, `x-session-id`.
+- Response: gateway NDJSON → OpenAI SSE chunks; usage from the `finish` event's
+  `totalUsage` mapped to `prompt_tokens`/`completion_tokens` (+
+  `prompt_tokens_details.cached_tokens`); always terminates with `data: [DONE]`.
+- Errors: 401 → `AuthError` (account marked invalid); "insufficient credits" /
+  429 → `GoUsageLimitError` (account cooldown + transparent failover).
+
+### 15.4 Model availability
+
+Command Code models are probed at account-add/test time: each catalog slug is
+sent to `/alpha/generate` (`max_tokens: 1`, stream) and counts as available
+only when the stream contains a `finish` event (200-with-error streams are
+filtered). Available models are exposed as `commandcode/<slug>` so opencode
+model ids read e.g. `commandcode/deepseek/deepseek-v4-flash`.
+
+
 
 ---
 

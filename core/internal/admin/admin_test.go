@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -35,7 +37,7 @@ func buildAdminWithClient(t *testing.T, client *upstream.Client) (*Server, *acco
 	cfg.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
 	live := config.NewLiveConfig(cfg)
 
-	reg := accounts.NewRegistry(client)
+	reg := accounts.NewRegistry(client, nil)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -596,6 +598,271 @@ func TestAdminStateModelProtocols(t *testing.T) {
 	}
 }
 
+// TestAdminStateModelCatalog verifies /api/state carries the docs-derived
+// modelCatalog (opencode.ai/docs/go): endpoint, SDK package, protocol and all
+// price tiers (Peak/Off-Peak etc.), without breaking the flat models /
+// modelProtocols / prices fields.
+func TestAdminStateModelCatalog(t *testing.T) {
+	// Serve the saved docs fixture so the test is deterministic (no network).
+	srvDocs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		body, _ := os.ReadFile(filepath.Join("..", "..", "testdata", "go-docs.html"))
+		_, _ = w.Write(body)
+	}))
+	defer srvDocs.Close()
+
+	oldDocs := upstream.DocsURL
+	upstream.DocsURL = srvDocs.URL
+	upstream.ResetGoDocsCacheForTest()
+	defer func() {
+		upstream.DocsURL = oldDocs
+		upstream.ResetGoDocsCacheForTest()
+	}()
+
+	zen := mockZen(t, testModelsJSON)
+	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	defer resp.Body.Close()
+	var state map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&state); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+
+	cat, ok := state["modelCatalog"].(map[string]any)
+	if !ok {
+		t.Fatalf("modelCatalog missing or not an object: %v", state["modelCatalog"])
+	}
+
+	// deepseek-v4-flash: two tiers (Off-Peak + Peak) with docs prices.
+	flash, ok := cat["deepseek-v4-flash"].(map[string]any)
+	if !ok {
+		t.Fatalf("modelCatalog[deepseek-v4-flash] missing: %v", cat)
+	}
+	if flash["sdkPackage"] != "@ai-sdk/openai-compatible" || flash["protocol"] != "chat" {
+		t.Fatalf("deepseek-v4-flash sdk/protocol = %v / %v", flash["sdkPackage"], flash["protocol"])
+	}
+	tiers, ok := flash["tiers"].([]any)
+	if !ok || len(tiers) != 2 {
+		t.Fatalf("deepseek-v4-flash tiers = %v, want 2", flash["tiers"])
+	}
+	first := tiers[0].(map[string]any)
+	if first["label"] != "Off-Peak" || first["in"] != 0.22 || first["out"] != 0.66 || first["cacheRead"] != 0.007 {
+		t.Fatalf("deepseek-v4-flash Off-Peak tier = %v", first)
+	}
+	second := tiers[1].(map[string]any)
+	if second["label"] != "Peak" || second["in"] != 0.44 {
+		t.Fatalf("deepseek-v4-flash Peak tier = %v", second)
+	}
+
+	// grok-4.5: responses endpoint + @ai-sdk/openai.
+	grok, ok := cat["grok-4.5"].(map[string]any)
+	if !ok {
+		t.Fatalf("modelCatalog[grok-4.5] missing: %v", cat)
+	}
+	if grok["sdkPackage"] != "@ai-sdk/openai" || grok["protocol"] != "responses" {
+		t.Fatalf("grok-4.5 sdk/protocol = %v / %v", grok["sdkPackage"], grok["protocol"])
+	}
+	if !strings.Contains(grok["endpoint"].(string), "/v1/responses") {
+		t.Fatalf("grok-4.5 endpoint = %v", grok["endpoint"])
+	}
+
+	// Legacy flat fields still present for wire-compat.
+	if _, ok := state["models"]; !ok {
+		t.Fatalf("models missing")
+	}
+	if _, ok := state["modelProtocols"]; !ok {
+		t.Fatalf("modelProtocols missing")
+	}
+	if _, ok := state["prices"]; !ok {
+		t.Fatalf("prices missing")
+	}
+}
+
+// TestAdminStateModelCatalogOffline verifies the fallback: when the docs fetch
+// fails (offline), /api/state still serves a modelCatalog built from the flat
+// price table — the API never breaks.
+func TestAdminStateModelCatalogOffline(t *testing.T) {
+	oldDocs := upstream.DocsURL
+	upstream.DocsURL = "http://127.0.0.1:1/unreachable"
+	upstream.ResetGoDocsCacheForTest()
+	defer func() {
+		upstream.DocsURL = oldDocs
+		upstream.ResetGoDocsCacheForTest()
+	}()
+
+	zen := mockZen(t, testModelsJSON)
+	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("offline state status = %d, want 200", resp.StatusCode)
+	}
+	var state map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&state); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	cat, ok := state["modelCatalog"].(map[string]any)
+	if !ok || len(cat) == 0 {
+		t.Fatalf("offline modelCatalog missing/empty: %v", state["modelCatalog"])
+	}
+	// Flat-table fallback: deepseek-v4-flash has a single unlabeled tier.
+	flash, ok := cat["deepseek-v4-flash"].(map[string]any)
+	if !ok {
+		t.Fatalf("offline modelCatalog[deepseek-v4-flash] missing")
+	}
+	tiers, ok := flash["tiers"].([]any)
+	if !ok || len(tiers) != 1 {
+		t.Fatalf("offline deepseek-v4-flash tiers = %v, want 1", flash["tiers"])
+	}
+	if tiers[0].(map[string]any)["in"] != 0.14 {
+		t.Fatalf("offline deepseek-v4-flash in = %v, want 0.14", tiers[0].(map[string]any)["in"])
+	}
+}
+
+// TestAdminRefreshCatalog verifies POST /api/actions/refresh-catalog forces a
+// docs re-fetch and that the refreshed catalog has tiers.
+func TestAdminRefreshCatalog(t *testing.T) {
+	srvDocs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		body, _ := os.ReadFile(filepath.Join("..", "..", "testdata", "go-docs.html"))
+		_, _ = w.Write(body)
+	}))
+	defer srvDocs.Close()
+
+	oldDocs := upstream.DocsURL
+	upstream.DocsURL = srvDocs.URL
+	upstream.ResetGoDocsCacheForTest()
+	defer func() {
+		upstream.DocsURL = oldDocs
+		upstream.ResetGoDocsCacheForTest()
+	}()
+
+	zen := mockZen(t, testModelsJSON)
+	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/actions/refresh-catalog", testToken, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("refresh-catalog status = %d: %s", resp.StatusCode, body)
+	}
+	var out struct {
+		OK    bool `json:"ok"`
+		Count int  `json:"count"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !out.OK || out.Count < 20 {
+		t.Fatalf("refresh-catalog result: ok=%v count=%d", out.OK, out.Count)
+	}
+
+	// GET (wrong method) → 405.
+	resp2 := authReq(t, http.MethodGet, ts.URL+"/api/actions/refresh-catalog", testToken, nil)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET refresh-catalog status = %d, want 405", resp2.StatusCode)
+	}
+}
+
+// TestAdminRefreshCatalogUpstreamFailure verifies 502 when the docs fetch
+// fails — the /api/state fallback still keeps serving the flat table.
+func TestAdminRefreshCatalogUpstreamFailure(t *testing.T) {
+	oldDocs := upstream.DocsURL
+	upstream.DocsURL = "http://127.0.0.1:1/unreachable"
+	upstream.ResetGoDocsCacheForTest()
+	defer func() {
+		upstream.DocsURL = oldDocs
+		upstream.ResetGoDocsCacheForTest()
+	}()
+
+	zen := mockZen(t, testModelsJSON)
+	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/actions/refresh-catalog", testToken, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("refresh-catalog failure status = %d, want 502: %s", resp.StatusCode, body)
+	}
+}
+
+// TestAdminStatePrices verifies /api/state carries the built-in per-model
+// price table (Section 12 of ARCHITECTURE.md): known models expose the
+// documented fields and unpriced catalog models are absent (the app renders
+// "—" for them).
+func TestAdminStatePrices(t *testing.T) {
+	zen := mockZen(t, testModelsJSON)
+	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	defer resp.Body.Close()
+	var state map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&state); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+
+	prices, ok := state["prices"].(map[string]any)
+	if !ok {
+		t.Fatalf("prices missing or not an object: %v", state["prices"])
+	}
+
+	// Known model: grok-4.5 → in 2.00, out 6.00, cacheRead 0.30, u 15.
+	grok, ok := prices["grok-4.5"].(map[string]any)
+	if !ok {
+		t.Fatalf("prices[grok-4.5] missing: %v", prices)
+	}
+	if grok["in"] != 2.00 || grok["out"] != 6.00 || grok["cacheRead"] != 0.30 || grok["u"] != 15.0 {
+		t.Fatalf("prices[grok-4.5] = %v, want in 2.00 out 6.00 cacheRead 0.30 u 15", grok)
+	}
+
+	// A model with a cacheWrite tier keeps the field (zero only when unset).
+	qwen, ok := prices["qwen3.8-max"].(map[string]any)
+	if !ok {
+		t.Fatalf("prices[qwen3.8-max] missing: %v", prices)
+	}
+	if qwen["cacheWrite"] != 2.50 {
+		t.Fatalf("prices[qwen3.8-max].cacheWrite = %v, want 2.50", qwen["cacheWrite"])
+	}
+	// glm-5.3 has no cacheWrite tier → zero.
+	if prices["glm-5.3"].(map[string]any)["cacheWrite"] != 0.0 {
+		t.Fatalf("prices[glm-5.3].cacheWrite must be 0")
+	}
+
+	// Unpriced catalog model is absent from the map.
+	if _, ok := prices["qwen3.5-plus"]; ok {
+		t.Fatalf("prices must not contain unpriced model qwen3.5-plus")
+	}
+
+	// Every catalog model with a documented price appears in the map (models
+	// without prices are simply absent).
+	for _, m := range state["models"].([]any) {
+		id := m.(string)
+		if _, has := config.DefaultPriceTable()[id]; has {
+			if _, ok := prices[id]; !ok {
+				t.Errorf("priced catalog model %q missing from prices", id)
+			}
+		}
+	}
+}
+
 // TestAdminRefreshModels verifies POST /api/actions/refresh-models forces an
 // upstream refetch (count + models + protocol map) and that a failing
 // upstream yields 502.
@@ -696,5 +963,190 @@ func TestAdminSettingsNotifications(t *testing.T) {
 	}
 	if live.Get().Settings.NotificationsEnabled() {
 		t.Fatalf("absent notifications field must preserve previous value")
+	}
+}
+
+func bodyOf(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return string(b)
+}
+
+// TestAdminCommandCodeAccountRoundTrip creates a commandcode account through
+// the REST API (provider field) and verifies it round-trips through GET.
+func TestAdminCommandCodeAccountRoundTrip(t *testing.T) {
+	// Mock Command Code gateway: credits + usage summary for probe.
+	cmdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/alpha/billing/credits":
+			if r.Header.Get("Authorization") != "Bearer sk-cmd" {
+				t.Fatalf("auth = %q", r.Header.Get("Authorization"))
+			}
+			_, _ = w.Write([]byte(`{"credits":{"belowThreshold":false,"monthlyCredits":60,"purchasedCredits":0,"freeCredits":0},
+			  "windowLimits":{"limited":true,"fiveHour":{"used":2,"cap":14,"exceeded":false,"resetAt":1786965931514},
+			  "weekly":{"used":2,"cap":35,"exceeded":false,"resetAt":1787552731514}}}`))
+		case "/alpha/usage/summary":
+			_, _ = w.Write([]byte(`{"totalCost":1.5}`))
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	t.Cleanup(cmdSrv.Close)
+
+	client := upstream.New(upstream.DefaultBaseURL)
+	command := upstream.NewCommandClientWithClient(cmdSrv.URL, &http.Client{})
+
+	cfg := config.New()
+	live := config.NewLiveConfig(cfg)
+	reg := accounts.NewRegistry(client, command)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	bus := proxy.NewEventBus()
+	srv := New(Options{
+		Token:    testToken,
+		Registry: reg,
+		Router:   rtr,
+		Client:   client,
+		Store:    st,
+		Bus:      bus,
+		Live:     live,
+		Version:  "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// POST with provider=commandcode.
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/accounts", testToken, map[string]any{
+		"name":     "Command",
+		"key":      "sk-cmd",
+		"enabled":  true,
+		"provider": "commandcode",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status = %d: %s", resp.StatusCode, bodyOf(t, resp))
+	}
+	body := bodyOf(t, resp)
+	if !strings.Contains(body, `"provider":"commandcode"`) {
+		t.Fatalf("created account lacks provider field: %s", body)
+	}
+	var id struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal([]byte(body), &id)
+
+	// GET must show the provider.
+	resp2 := authReq(t, http.MethodGet, ts.URL+"/api/accounts/"+id.ID, testToken, nil)
+	body2 := bodyOf(t, resp2)
+	if !strings.Contains(body2, `"provider":"commandcode"`) {
+		t.Fatalf("GET account lacks provider field: %s", body2)
+	}
+	// State snapshot too.
+	resp3 := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	body3 := bodyOf(t, resp3)
+	if !strings.Contains(body3, `"provider":"commandcode"`) {
+		t.Fatalf("state lacks provider field: %s", body3)
+	}
+}
+
+// TestAdminStateCommandCatalog verifies /api/state ships the full Command Code
+// catalog (slug → display name) when a command client is configured, and omits
+// the field (null) when it is not.
+func TestAdminStateCommandCatalog(t *testing.T) {
+	// With a command client.
+	command := upstream.NewCommandClient("https://example.invalid")
+	cfg := config.New()
+	live := config.NewLiveConfig(cfg)
+	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	bus := proxy.NewEventBus()
+	srv := New(Options{
+		Token:    testToken,
+		Registry: reg,
+		Router:   rtr,
+		Client:   upstream.New(upstream.DefaultBaseURL),
+		Command:  command,
+		Store:    st,
+		Bus:      bus,
+		Live:     live,
+		Version:  "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var state map[string]any
+	if err := json.Unmarshal([]byte(body), &state); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	cc, ok := state["commandCatalog"].([]any)
+	if !ok || len(cc) == 0 {
+		t.Fatalf("commandCatalog missing or empty: %v", state["commandCatalog"])
+	}
+	first := cc[0].(map[string]any)
+	if first["slug"] == "" || first["name"] == "" {
+		t.Fatalf("commandCatalog entry incomplete: %v", first)
+	}
+	// The known catalog must contain the deepseek pair with GOAT prices.
+	found := false
+	for _, e := range cc {
+		m := e.(map[string]any)
+		if m["slug"] == "deepseek/deepseek-v4-flash" && m["name"] == "DeepSeek V4 Flash" {
+			found = true
+			if m["input"] != 0.22 || m["output"] != 0.66 {
+				t.Fatalf("deepseek-v4-flash GOAT price wrong: %v", m)
+			}
+			if m["monthly"] != float64(60) {
+				t.Fatalf("deepseek-v4-flash GOAT monthly = %v, want 60", m["monthly"])
+			}
+			if m["peakInput"] != 0.44 || m["peakOutput"] != 1.32 {
+				t.Fatalf("deepseek-v4-flash peak rates wrong: %v", m)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("deepseek/deepseek-v4-flash missing from commandCatalog: %v", cc)
+	}
+	// GOAT catalog is 36 models (only GOAT-plan models are supported).
+	if len(cc) != 36 {
+		t.Fatalf("commandCatalog count = %d, want 36 (GOAT only)", len(cc))
+	}
+}
+
+// TestAdminStateNoCommandCatalog verifies /api/state keeps commandCatalog null
+// when no command client is wired (older/headless setups).
+func TestAdminStateNoCommandCatalog(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var state map[string]any
+	if err := json.Unmarshal([]byte(body), &state); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if v, ok := state["commandCatalog"]; ok && v != nil {
+		t.Fatalf("commandCatalog should be null without a command client, got %v", v)
 	}
 }

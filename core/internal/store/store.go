@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 )
 
@@ -31,13 +32,14 @@ type StateSnapshot struct {
 
 // StateAccount is the persisted non-secret view of one account.
 type StateAccount struct {
-	ID            string      `json:"id"`
-	Name          string      `json:"name"`
-	Enabled       bool        `json:"enabled"`
-	State         quota.State `json:"state"`
-	Quota         quota.Usage `json:"quota"`
-	CooldownUntil time.Time   `json:"cooldownUntil,omitempty"`
-	Invalid       bool        `json:"invalid,omitempty"`
+	ID            string              `json:"id"`
+	Name          string              `json:"name"`
+	Enabled       bool                `json:"enabled"`
+	Provider      config.ProviderKind `json:"provider,omitempty"`
+	State         quota.State         `json:"state"`
+	Quota         quota.Usage         `json:"quota"`
+	CooldownUntil time.Time           `json:"cooldownUntil,omitempty"`
+	Invalid       bool                `json:"invalid,omitempty"`
 }
 
 // RequestRecord is one proxied request outcome (never contains prompt bodies

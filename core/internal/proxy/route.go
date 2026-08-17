@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
@@ -130,14 +131,19 @@ func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, bo
 
 		// Success (or stream): pass through, no further retries.
 		if resp.StatusCode < 400 {
-			tokens := s.pipeResponse(w, resp)
+			tokens := s.pipeResponse(w, resp, acct.Provider == config.ProviderCommandCode)
 			return resp.StatusCode, acctID, nil, tokens
 		}
 
 		// Pre-stream error: parse and classify.
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
-		uerr := upstream.ParseError(resp, errBody)
+		var uerr *upstream.Error
+		if acct.Provider == config.ProviderCommandCode {
+			uerr = upstream.ParseCommandError(resp, errBody)
+		} else {
+			uerr = upstream.ParseError(resp, errBody)
+		}
 		lastErr = uerr
 
 		switch {
@@ -203,8 +209,20 @@ func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, bo
 
 // doForward rewrites auth for the target format and issues the upstream
 // request. The context has no deadline (streaming); the transport enforces a
-// 120s response-header timeout.
+// 120s response-header timeout. Command Code accounts are converted to the
+// gateway envelope and forwarded to /alpha/generate; the returned response
+// body is the gateway NDJSON stream (converted back in pipeResponse).
 func (s *Server) doForward(ctx context.Context, acct *accounts.Account, body []byte, path string, style upstream.AuthStyle) (*http.Response, error) {
+	if acct.Provider == config.ProviderCommandCode {
+		if s.opts.Command == nil {
+			return nil, fmt.Errorf("commandcode provider not configured")
+		}
+		req, err := s.opts.Command.NewGenerateRequest(ctx, body, acct.Key)
+		if err != nil {
+			return nil, err
+		}
+		return s.opts.Command.Do(req)
+	}
 	req, err := s.opts.Client.NewInferenceRequest(ctx, http.MethodPost, path, bytes.NewReader(body), acct.Key, style)
 	if err != nil {
 		return nil, err
@@ -264,22 +282,120 @@ func applyAuth(req *http.Request, key string, style upstream.AuthStyle) {
 
 // pipeResponse streams an upstream response to the client byte-for-byte,
 // flushing after every chunk. It returns parsed token usage if available.
-func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response) store.Tokens {
+// Command Code responses (gateway NDJSON) are converted to OpenAI SSE on the
+// fly.
+func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isCommand bool) store.Tokens {
 	defer resp.Body.Close()
 	copyInferenceHeaders(w.Header(), resp.Header)
+	if isCommand {
+		w.Header().Set("Content-Type", "text/event-stream")
+	}
 	w.WriteHeader(resp.StatusCode)
 
 	var tokens store.Tokens
 	if flusher, ok := w.(http.Flusher); ok {
+		fw := &flushWriter{w: w, f: flusher}
+		if isCommand {
+			// Convert gateway NDJSON → OpenAI SSE and sniff usage from the
+			// converted stream (usage arrives in the finish event).
+			pr := &sniffReader{r: &commandToSSEReader{src: resp.Body}}
+			_, _ = io.Copy(fw, pr)
+			tokens = pr.tokens
+			return tokens
+		}
 		// Sniff a small prefix so we can parse usage for JSON/SSE responses
 		// while still streaming transparently.
 		pr := &sniffReader{r: resp.Body}
-		_, _ = io.Copy(&flushWriter{w: w, f: flusher}, pr)
+		_, _ = io.Copy(fw, pr)
 		tokens = pr.tokens
 	} else {
 		_, _ = io.Copy(w, resp.Body)
 	}
 	return tokens
+}
+
+// commandToSSEReader adapts the gateway NDJSON stream into an io.Reader of
+// OpenAI SSE frames (data: {...}\n\n ... data: [DONE]). The conversion runs
+// exactly once (on the first Read); subsequent reads drain the buffer.
+type commandToSSEReader struct {
+	src  io.Reader
+	buf  []byte // converted SSE bytes pending delivery
+	done bool
+}
+
+func (r *commandToSSEReader) Read(p []byte) (int, error) {
+	if len(r.buf) > 0 {
+		n := copy(p, r.buf)
+		r.buf = r.buf[n:]
+		return n, nil
+	}
+	if r.done {
+		return 0, io.EOF
+	}
+	r.done = true
+	var sb strings.Builder
+	conv := &upstream.CommandStreamConverter{}
+	sc := &lineScanner{r: r.src}
+	sc.scan(func(line string) bool {
+		for _, ev := range conv.FeedLine(line) {
+			sb.WriteString(sseFrame(ev))
+		}
+		return false
+	})
+	for _, ev := range conv.Finish() {
+		sb.WriteString(sseFrame(ev))
+	}
+	sb.WriteString("data: [DONE]\n\n")
+	out := sb.String()
+	if out == "" {
+		return 0, io.EOF
+	}
+	n := copy(p, out)
+	r.buf = []byte(out[n:])
+	return n, nil
+}
+
+// sseFrame renders one chunk as a data: frame.
+func sseFrame(chunk map[string]any) string {
+	b, err := json.Marshal(chunk)
+	if err != nil {
+		return ""
+	}
+	return "data: " + string(b) + "\n\n"
+}
+
+// lineScanner splits an io.Reader into lines.
+type lineScanner struct {
+	r   io.Reader
+	buf []byte
+}
+
+func (s *lineScanner) scan(fn func(line string) bool) bool {
+	if s == nil || s.r == nil {
+		return false
+	}
+	chunk := make([]byte, 4096)
+	for {
+		n, err := s.r.Read(chunk)
+		s.buf = append(s.buf, chunk[:n]...)
+		for {
+			idx := bytes.IndexByte(s.buf, '\n')
+			if idx < 0 {
+				break
+			}
+			line := strings.TrimSpace(string(s.buf[:idx]))
+			s.buf = s.buf[idx+1:]
+			if line == "" {
+				continue
+			}
+			if fn(line) {
+				return true
+			}
+		}
+		if err != nil {
+			return false
+		}
+	}
 }
 
 // sniffReader wraps an io.Reader, buffering a prefix to parse token usage

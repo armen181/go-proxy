@@ -31,10 +31,13 @@ type Options struct {
 	Registry *accounts.Registry
 	Router   *router.Router
 	Client   *upstream.Client
-	Store    *store.Store
-	Bus      *proxy.EventBus
-	Poller   *quota.Poller
-	Live     *config.LiveConfig
+	// Command is the Command Code gateway client (used for the provider
+	// catalog in /api/state; may be nil).
+	Command *upstream.CommandClient
+	Store   *store.Store
+	Bus     *proxy.EventBus
+	Poller  *quota.Poller
+	Live    *config.LiveConfig
 	// Save persists the config (called after admin mutations).
 	Save    func() error
 	Version string
@@ -73,6 +76,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/requests", s.auth(s.handleRequests))
 	mux.HandleFunc("/api/actions/recheck", s.auth(s.handleRecheck))
 	mux.HandleFunc("/api/actions/refresh-models", s.auth(s.handleRefreshModels))
+	mux.HandleFunc("/api/actions/refresh-catalog", s.auth(s.handleRefreshCatalog))
 	mux.HandleFunc("/api/actions/pause", s.auth(s.handlePause))
 	mux.HandleFunc("/api/actions/resume", s.auth(s.handleResume))
 	return mux
@@ -106,21 +110,33 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, state)
 }
 
+// PriceView is the admin wire shape of one model's price row (Section 12 of
+// ARCHITECTURE.md). Unlike config.PriceRow it omits the redundant "model"
+// field (the map key already carries it) and is deliberately small.
+type PriceView struct {
+	In         float64 `json:"in"`
+	Out        float64 `json:"out"`
+	CacheRead  float64 `json:"cacheRead"`
+	CacheWrite float64 `json:"cacheWrite"`
+	U          float64 `json:"u"`
+}
+
 // AccountView is the JSON shape for one account in every admin API response.
 // The raw key is only included when ShowKeys is set (explicit ?showKeys=1);
 // otherwise clients receive the masked form (keyMasked).
 type AccountView struct {
-	ID            string           `json:"id"`
-	Name          string           `json:"name"`
-	KeyMasked     string           `json:"keyMasked"`
-	Key           string           `json:"key,omitempty"`
-	Enabled       bool             `json:"enabled"`
-	State         quota.State      `json:"state"`
-	Quota         quota.Usage      `json:"quota"`
-	CooldownUntil time.Time        `json:"cooldownUntil"`
-	CooldownLimit quota.WindowName `json:"cooldownLimit"`
-	Invalid       bool             `json:"invalid"`
-	LastChecked   time.Time        `json:"lastChecked"`
+	ID            string              `json:"id"`
+	Name          string              `json:"name"`
+	KeyMasked     string              `json:"keyMasked"`
+	Key           string              `json:"key,omitempty"`
+	Enabled       bool                `json:"enabled"`
+	Provider      config.ProviderKind `json:"provider,omitempty"`
+	State         quota.State         `json:"state"`
+	Quota         quota.Usage         `json:"quota"`
+	CooldownUntil time.Time           `json:"cooldownUntil"`
+	CooldownLimit quota.WindowName    `json:"cooldownLimit"`
+	Invalid       bool                `json:"invalid"`
+	LastChecked   time.Time           `json:"lastChecked"`
 }
 
 // accountView renders an account for admin responses. The raw key is included
@@ -131,6 +147,7 @@ func (s *Server) accountView(a accounts.Account, showKeys bool) AccountView {
 		Name:          a.Name,
 		KeyMasked:     accounts.MaskKey(a.Key),
 		Enabled:       a.Enabled,
+		Provider:      a.Provider,
 		State:         a.State,
 		Quota:         a.Quota,
 		CooldownUntil: a.CooldownUntil,
@@ -175,10 +192,93 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		"accounts": accView,
 		"requests": s.recentRequests(50),
 		"models":   s.modelIDs(),
+		// Full Command Code model catalog (slug → display name) for the app's
+		// provider price view. Empty when no command client is configured.
+		"commandCatalog": s.commandCatalog(),
 		// Per-model upstream protocol (responses | chat | messages). Shipped as
 		// data (config.DefaultModelProtocols); unknown models default to chat.
 		"modelProtocols": s.modelProtocols(),
+		// Built-in per-model price table (Section 12 of ARCHITECTURE.md). Only
+		// models with documented prices appear; unpriced catalog models are
+		// simply absent (the app renders "—" for them).
+		"prices": s.priceTable(),
+		// Docs-derived model catalog (opencode.ai/docs/go): display name,
+		// endpoint, SDK package, protocol and all price tiers. Falls back to
+		// the flat price table when the docs fetch fails (offline).
+		"modelCatalog": s.modelCatalog(),
 	}
+}
+
+// modelCatalogView is the admin wire shape of one docs catalog entry.
+type modelCatalogView struct {
+	DisplayName string               `json:"displayName"`
+	Endpoint    string               `json:"endpoint"`
+	SDKPackage  string               `json:"sdkPackage"`
+	Protocol    string               `json:"protocol"`
+	Tiers       []upstream.PriceTier `json:"tiers"`
+}
+
+// modelCatalog exposes the docs-derived catalog (primary when online) or a
+// fallback built from the flat price table + default protocols (offline). The
+// API never breaks on a docs fetch failure.
+func (s *Server) modelCatalog() map[string]modelCatalogView {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if docs, err := s.opts.Client.GoDocs(ctx); err == nil && len(docs.Models) > 0 {
+		out := make(map[string]modelCatalogView, len(docs.Models))
+		for id, m := range docs.Models {
+			out[id] = modelCatalogView{
+				DisplayName: m.DisplayName,
+				Endpoint:    m.Endpoint,
+				SDKPackage:  m.SDKPackage,
+				Protocol:    m.Protocol,
+				Tiers:       m.Tiers,
+			}
+		}
+		return out
+	}
+	// Offline fallback: the flat price table + default protocol map, with a
+	// single empty-label tier per model.
+	prices := s.opts.Live.Get().Prices
+	if len(prices) == 0 {
+		prices = config.DefaultPriceTable()
+	}
+	out := make(map[string]modelCatalogView, len(prices))
+	for id, p := range prices {
+		out[id] = modelCatalogView{
+			DisplayName: id,
+			Protocol:    string(config.ProtocolForModel(id)),
+			Tiers:       []upstream.PriceTier{{In: p.In, Out: p.Out, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, U: p.U}},
+		}
+	}
+	return out
+}
+
+// priceTable exposes the config's price table (defaults from
+// config.DefaultPriceTable when the config ships none) keyed by model ID.
+// When the docs catalog is available it is the primary source: each model's
+// first/default tier becomes the flat row (the design's "prices = first tier
+// or flat-table fallback"). Config-shipped extras not in the docs survive.
+func (s *Server) priceTable() map[string]PriceView {
+	prices := s.opts.Live.Get().Prices
+	if len(prices) == 0 {
+		prices = config.DefaultPriceTable()
+	}
+	out := make(map[string]PriceView, len(prices))
+	for id, p := range prices {
+		out[id] = PriceView{In: p.In, Out: p.Out, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, U: p.U}
+	}
+	// Docs first-tier prices win when the catalog is reachable.
+	if docs, err := s.opts.Client.GoDocs(context.Background()); err == nil {
+		for id, m := range docs.Models {
+			if len(m.Tiers) == 0 {
+				continue
+			}
+			t := m.Tiers[0]
+			out[id] = PriceView{In: t.In, Out: t.Out, CacheRead: t.CacheRead, CacheWrite: t.CacheWrite, U: t.U}
+		}
+	}
+	return out
 }
 
 func (s *Server) modelProtocols() map[string]string {
@@ -191,6 +291,13 @@ func (s *Server) modelProtocols() map[string]string {
 	out := make(map[string]string, len(models))
 	for _, m := range models {
 		out[m.ID] = string(config.ProtocolForModel(m.ID))
+	}
+	// Docs-derived protocols win when available (they are the verified
+	// endpoint mapping for each model).
+	if docs, err := s.opts.Client.GoDocs(ctx); err == nil {
+		for id, m := range docs.Models {
+			out[id] = m.Protocol
+		}
 	}
 	return out
 }
@@ -207,6 +314,16 @@ func (s *Server) modelIDs() []string {
 		out = append(out, m.ID)
 	}
 	return out
+}
+
+// commandCatalog exposes the full Command Code model catalog (slug → display
+// name) so the app can render the provider's price table. It is static data —
+// no per-account probing is performed on this path.
+func (s *Server) commandCatalog() []upstream.CommandCatalogEntry {
+	if s.opts.Command == nil {
+		return nil
+	}
+	return s.opts.Command.CommandCatalog()
 }
 
 func (s *Server) recentRequests(n int) []store.RequestRecord {
@@ -279,9 +396,10 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		showKeys := r.URL.Query().Get("showKeys") == "1"
 		var body struct {
-			Name    string `json:"name"`
-			Key     string `json:"key"`
-			Enabled *bool  `json:"enabled"`
+			Name     string              `json:"name"`
+			Key      string              `json:"key"`
+			Enabled  *bool               `json:"enabled"`
+			Provider config.ProviderKind `json:"provider"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -291,7 +409,10 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		if body.Enabled != nil {
 			enabled = *body.Enabled
 		}
-		acct, err := s.opts.Registry.Add(r.Context(), body.Name, body.Key, enabled)
+		if body.Provider == "" {
+			body.Provider = config.ProviderOpenCode
+		}
+		acct, err := s.opts.Registry.Add(r.Context(), body.Name, body.Key, enabled, body.Provider)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -304,16 +425,17 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		showKeys := r.URL.Query().Get("showKeys") == "1"
 		var body struct {
-			ID      string  `json:"id"`
-			Name    *string `json:"name"`
-			Key     *string `json:"key"`
-			Enabled *bool   `json:"enabled"`
+			ID       string               `json:"id"`
+			Name     *string              `json:"name"`
+			Key      *string              `json:"key"`
+			Enabled  *bool                `json:"enabled"`
+			Provider *config.ProviderKind `json:"provider"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		acct, err := s.updateAccount(r.Context(), body.ID, body.Name, body.Key, body.Enabled)
+		acct, err := s.updateAccount(r.Context(), body.ID, body.Name, body.Key, body.Enabled, body.Provider)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -330,13 +452,20 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 // updateAccount applies a patch; a new key is validated first.
-func (s *Server) updateAccount(ctx context.Context, id string, name, key *string, enabled *bool) (*accounts.Account, error) {
+func (s *Server) updateAccount(ctx context.Context, id string, name, key *string, enabled *bool, provider *config.ProviderKind) (*accounts.Account, error) {
 	if key != nil && *key != "" {
-		if _, err := s.opts.Registry.Probe(ctx, *key); err != nil {
+		// Validate against the account's provider (current or new).
+		p := config.ProviderOpenCode
+		if provider != nil && *provider != "" {
+			p = *provider
+		} else if a, ok := s.opts.Registry.Get(id); ok && a.Provider != "" {
+			p = a.Provider
+		}
+		if _, err := s.opts.Registry.Probe(ctx, *key, p); err != nil {
 			return nil, fmt.Errorf("key validation failed: %w", err)
 		}
 	}
-	patch := accounts.UpdatePatch{Name: name, Key: key, Enabled: enabled}
+	patch := accounts.UpdatePatch{Name: name, Key: key, Enabled: enabled, Provider: provider}
 	acct, err := s.opts.Registry.Update(id, patch)
 	if err != nil {
 		return nil, err
@@ -569,6 +698,28 @@ func (s *Server) handleRefreshModels(w http.ResponseWriter, r *http.Request) {
 	}
 	s.publish(proxy.EventModelsRefreshed, "", fmt.Sprintf("catalog refreshed: %d models", len(ids)))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(ids), "models": ids, "modelProtocols": protocols})
+}
+
+// handleRefreshCatalog implements POST /api/actions/refresh-catalog: it forces
+// the docs page (opencode.ai/docs/go) to be re-fetched immediately and returns
+// the refreshed catalog with tiers. On fetch failure the previous catalog is
+// kept and a 502 is returned (the /api/state endpoint always keeps serving the
+// cached/flat fallback).
+func (s *Server) handleRefreshCatalog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	docs, err := s.opts.Client.ForceGoDocs(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.publish(proxy.EventModelsRefreshed, "", fmt.Sprintf("docs catalog refreshed: %d models", len(docs.Models)))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(docs.Models)})
 }
 
 // handlePause / handleResume implement the routing kill-switch.

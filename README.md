@@ -1,15 +1,19 @@
-# GoProxy — OpenCode Go Subscription Proxy
+# GoProxy — OpenCode Go + Command Code Proxy
 
-Multi-account manager + smart routing proxy for **OpenCode Go** subscriptions,
-with a system-tray desktop app (clock icon) showing live quotas and
-configuration. Configure opencode **once** → the proxy swaps/rotates your
-subscriptions behind it.
+Multi-account manager + smart routing proxy for **OpenCode Go** subscriptions
+**and Command Code** accounts, with a system-tray desktop app (clock icon)
+showing live quotas and configuration. Configure opencode **once** → the proxy
+swaps/rotates your subscriptions behind it.
 
 - **Core:** Go daemon (`goproxyd`) — loopback proxy, quota poller, admin
   REST/SSE API, encrypted config. See [ARCHITECTURE.md](ARCHITECTURE.md) and
   [core/RUNBOOK.md](core/RUNBOOK.md).
 - **App:** Flutter desktop app (Windows/macOS/Linux) — tray icon, quota
   dashboard, accounts/routing/settings. Spawns the core as a sidecar.
+- **Providers:** each account selects **OpenCode Go** (`opencode.ai/zen/go`,
+  Bearer / x-api-key endpoints) or **Command Code** (`api.commandcode.ai`,
+  gateway wire format converted to OpenAI chat.completions). Routing,
+  failover, cooldowns and quota polling work identically for both.
 - **Security:** binds loopback only; keys encrypted at rest
   (Argon2id → AES-256-GCM); per-launch admin token handed to the app via
   stdin; prompts never logged. See §8 of ARCHITECTURE.md.
@@ -83,6 +87,24 @@ See core/RUNBOOK.md for the live smoke test with a real key.
 > proxy's synthesized `GoUsageLimitError` surfaces as a clean
 > `AI_APICallError` in opencode. See ARCHITECTURE.md §9.
 
+### Using Command Code accounts
+
+Add a **Command Code** account in the app's Accounts tab (or via the admin
+API with `"provider": "commandcode"`). The key is your Command Code API key
+(`~/.commandcode/auth.json` → `apiKey`). The proxy:
+
+- validates it against `GET /alpha/billing/credits` on add/test;
+- polls usage every `pollIntervalSec` (5-hour + weekly dollar windows, plus a
+  credits-exhaustion flag) and routes/fails over like any other account;
+- converts opencode's OpenAI `chat.completions` requests to the gateway
+  `/alpha/generate` wire format and the gateway NDJSON response back to
+  OpenAI SSE (with usage + `cached_tokens`), so you can use the Command Code
+  models in opencode — no separate proxy/plugin needed.
+
+Model ids are `commandcode/<gateway-slug>` (e.g.
+`commandcode/deepseek/deepseek-v4-flash`). Command Code models are probed at
+account-add time; only the models your plan can actually use are registered.
+
 ### 4. Desktop app
 
 ```bash
@@ -105,8 +127,8 @@ Authenticated with `Authorization: Bearer <admin-token>` (or `?token=`).
 |---|---|
 | `GET /api/state` | full snapshot: settings, routing, accounts(+quota/state/cooldowns), recent requests |
 | `GET /api/events` | SSE stream: `quota.updated`, `account.state`, `request.done`, `route.changed`, `config.changed` |
-| `GET/POST/PUT/DELETE /api/accounts` | CRUD (create validates key via upstream usage probe) |
-| `POST /api/accounts/{id}/test` | live probe: usage + catalog fetch |
+| `GET/POST/PUT/DELETE /api/accounts` | CRUD (create validates key via the account provider's usage probe; body field `provider: "opencode"\|"commandcode"`) |
+| `POST /api/accounts/{id}/test` | live probe: usage + catalog fetch for the account's provider |
 | `PUT /api/accounts/order` | reorder priority |
 | `GET/PUT /api/routing` | pinning rules + preferred account |
 | `GET/PUT /api/settings` | ports, switch threshold (0.50–1.00), poll interval, autostart |
@@ -153,6 +175,7 @@ Keys are masked (`sk_…abcd`) unless `?showKeys=1`. The proxy port itself
 | M5 | Flutter app: tray + popup + dashboard + accounts CRUD | done |
 | M6 | Routing & settings tabs, request log, notifications | done |
 | M7 | Packaging (Win/mac/Linux), autostart, CI, docs | done |
+| M8 | Command Code provider: gateway conversion, credits-based usage, provider picker in the app | done |
 
 ## Packaging
 

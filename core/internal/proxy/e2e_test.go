@@ -1,0 +1,514 @@
+// Package proxy_test: end-to-end test covering the full dual-provider user
+// journey against mock upstreams:
+//
+//  1. OpenCode + Command Code accounts added via the admin API (provider
+//     selection on the account).
+//  2. Quota polling picks up each provider's usage shape (OpenCode /v1/usage
+//     windows; Command Code credits + fiveHour/weekly windows) with the
+//     correct dollar allowances.
+//  3. An opencode chat request is routed to an OpenCode account and streamed
+//     back untouched.
+//  4. A commandcode chat request is converted to the gateway envelope,
+//     forwarded, and the gateway NDJSON response is converted back to OpenAI
+//     SSE.
+//  5. Failover: when the Command Code account hits "insufficient credits",
+//     the request fails over to the next Command Code account.
+//  6. The admin /api/state serves both the OpenCode catalog and the GOAT
+//     commandCatalog with per-model prices + monthly allowances (the data the
+//     app's Best Price view uses).
+package proxy_test
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/admin"
+	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/proxy"
+	"github.com/goproxy/goproxy-core/internal/quota"
+	"github.com/goproxy/goproxy-core/internal/router"
+	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/upstream"
+)
+
+// ---------------------------------------------------------------------------
+// Mock upstreams
+// ---------------------------------------------------------------------------
+
+// e2eOpenMock is a mock OpenCode Zen server.
+type e2eOpenMock struct {
+	t          *testing.T
+	usageBy    map[string]string
+	chatBy     map[string]string // key → 200 chat body
+	golimitBy  map[string]string // key → 429 GoUsageLimitError body
+	mu         sync.Mutex
+	chatCalls  map[string]int
+	usageCalls int
+}
+
+func newE2EOpenMock(t *testing.T) *e2eOpenMock {
+	return &e2eOpenMock{
+		t: t, usageBy: map[string]string{}, chatBy: map[string]string{},
+		golimitBy: map[string]string{}, chatCalls: map[string]int{},
+	}
+}
+
+func (m *e2eOpenMock) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"deepseek-v4-flash"},{"id":"glm-5.2"}]}`))
+	})
+	mux.HandleFunc("/v1/usage", func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		m.usageCalls++
+		m.mu.Unlock()
+		key := bearer(r.Header.Get("Authorization"))
+		body, ok := m.usageBy[key]
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"bad key"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		key := bearer(r.Header.Get("Authorization"))
+		m.mu.Lock()
+		m.chatCalls[r.URL.Path+":"+key]++
+		m.mu.Unlock()
+		if body, ok := m.golimitBy[key]; ok {
+			w.Header().Set("Retry-After", "3600")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		if body, ok := m.chatBy[key]; ok {
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"bad key"}}`))
+	})
+	return mux
+}
+
+// e2eCmdMock is a mock Command Code gateway.
+type e2eCmdMock struct {
+	t              *testing.T
+	creditsBy      map[string]string
+	summaryBy      map[string]string
+	streamBy       map[string]string // key → NDJSON stream
+	streamStatusBy map[string]int    // key → HTTP status (default 200)
+	mu             sync.Mutex
+	generateCalls  map[string]int
+	lastGenerate   map[string]string // key → model from envelope
+}
+
+func newE2ECmdMock(t *testing.T) *e2eCmdMock {
+	return &e2eCmdMock{
+		t: t, creditsBy: map[string]string{}, summaryBy: map[string]string{},
+		streamBy: map[string]string{}, streamStatusBy: map[string]int{},
+		generateCalls: map[string]int{}, lastGenerate: map[string]string{},
+	}
+}
+
+func (m *e2eCmdMock) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := bearer(r.Header.Get("Authorization"))
+		switch r.URL.Path {
+		case "/alpha/billing/credits":
+			body, ok := m.creditsBy[key]
+			if !ok {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"bad key"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(body))
+		case "/alpha/usage/summary":
+			body, ok := m.summaryBy[key]
+			if !ok {
+				body = `{"totalCost":0}`
+			}
+			_, _ = w.Write([]byte(body))
+		case "/alpha/generate":
+			var gb struct {
+				Params struct {
+					Model string `json:"model"`
+				} `json:"params"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&gb)
+			m.mu.Lock()
+			m.generateCalls[key]++
+			m.lastGenerate[key] = gb.Params.Model
+			stream, ok := m.streamBy[key]
+			status := m.streamStatusBy[key]
+			m.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"bad key"}}`))
+				return
+			}
+			if status != 0 {
+				w.WriteHeader(status)
+			}
+			_, _ = w.Write([]byte(stream))
+		default:
+			m.t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	})
+}
+
+func (m *e2eCmdMock) generateCallsFor(key string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.generateCalls[key]
+}
+
+func (m *e2eCmdMock) lastModelFor(key string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastGenerate[key]
+}
+
+// bearer extracts a bearer token (duplicated from proxy_test to avoid import
+// cycles — this file lives in package proxy so bearer() is already defined in
+// proxy_test.go; define it locally anyway for clarity).
+func bearer(h string) string {
+	if strings.HasPrefix(strings.ToLower(h), "bearer ") {
+		return strings.TrimSpace(h[len("bearer "):])
+	}
+	return ""
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+const e2eOpenUsageOK = `{"usage":{"rolling":{"status":"ok","percent":5,"resetsAt":"2026-08-17T20:00:00Z"},"weekly":{"status":"ok","percent":10,"resetsAt":"2026-08-24T00:00:00Z"},"monthly":{"status":"ok","percent":25,"resetsAt":"2026-08-25T12:00:00Z"}}}`
+
+const e2eCmdCredits = `{"credits":{"belowThreshold":false,"creditThreshold":0,"monthlyCredits":60,"purchasedCredits":0,"freeCredits":0},
+  "windowLimits":{"limited":true,"fiveHour":{"used":2.8,"cap":14,"exceeded":false,"resetAt":1786965931514},
+  "weekly":{"used":3.5,"cap":35,"exceeded":false,"resetAt":1787552731514}}}`
+
+const e2eCmdSummary = `{"totalCost":10}` // 10 spent + 60 remaining = 70 → monthly ≈14.3%
+
+const e2eCmdStreamOK = "" +
+	`{"type":"start"}` + "\n" +
+	`{"type":"text-delta","text":"hello from cc"}` + "\n" +
+	`{"type":"finish","finishReason":"end_turn","totalUsage":{"inputTokens":10,"outputTokens":5,"inputTokenDetails":{"cacheReadTokens":3}}}` + "\n"
+
+const e2eCmdInsufficient = `{"error":{"message":"You have insufficient credits..."}}`
+
+const e2eOpenChatOK = `{"id":"chatcmpl-1","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hello from open"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`
+
+// ---------------------------------------------------------------------------
+// E2E
+// ---------------------------------------------------------------------------
+
+// TestE2EDualProviderFullJourney drives the whole flow: admin account CRUD with
+// providers, quota polling, per-provider request routing, failover, and the
+// model catalog the app's Best Price view consumes.
+func TestE2EDualProviderFullJourney(t *testing.T) {
+	// --- upstreams ---
+	open := newE2EOpenMock(t)
+	open.usageBy["sk-open-1"] = e2eOpenUsageOK
+	open.chatBy["sk-open-1"] = e2eOpenChatOK
+	openSrv := httptest.NewServer(open.handler())
+	defer openSrv.Close()
+
+	cmd := newE2ECmdMock(t)
+	cmd.creditsBy["sk-cc-1"] = e2eCmdCredits
+	cmd.summaryBy["sk-cc-1"] = e2eCmdSummary
+	cmd.streamBy["sk-cc-1"] = e2eCmdStreamOK
+	cmd.creditsBy["sk-cc-2"] = e2eCmdCredits
+	cmd.summaryBy["sk-cc-2"] = e2eCmdSummary
+	cmd.streamBy["sk-cc-2"] = e2eCmdStreamOK
+	cmdSrv := httptest.NewServer(cmd.handler())
+	defer cmdSrv.Close()
+
+	// --- wiring (mirrors cmd/goproxyd/main.go) ---
+	client := upstream.NewWithClient(openSrv.URL, &http.Client{})
+	command := upstream.NewCommandClientWithClient(cmdSrv.URL, &http.Client{})
+
+	cfg := config.New()
+	live := config.NewLiveConfig(cfg)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer st.Close()
+
+	reg := accounts.NewRegistry(client, command)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	reg.SetOnChange(func() {
+		c := live.Get()
+		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
+	})
+
+	bus := proxy.NewEventBus()
+	poller := quota.NewPoller(reg, client, quota.PollerOptions{
+		Interval:     time.Second,
+		FastInterval: time.Second,
+		CommandFetch: command,
+		FastMode:     func() bool { return false },
+	})
+	poller.Start()
+	defer poller.Stop()
+
+	saveConfig := func() error {
+		// Mirror the daemon: persist the registry's accounts into the live
+		// config AND the on-disk file so admin validation sees them.
+		_, err := live.Update(func(c *config.Config) error {
+			c.Accounts = reg.ConfigAccounts()
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return live.Get().Save(t.TempDir()+"/config.json", "")
+	}
+
+	proxySrv := proxy.New(proxy.Options{
+		Accounts: reg, Router: rtr, Client: client, Command: command,
+		Store: st, Bus: bus, Live: live.Get, Poller: poller,
+	})
+	proxyTS := httptest.NewServer(proxySrv.Handler())
+	defer proxyTS.Close()
+
+	adminSrv := admin.New(admin.Options{
+		Token: "tok", Registry: reg, Router: rtr, Client: client, Command: command,
+		Store: st, Bus: bus, Poller: poller, Live: live, Save: saveConfig, Version: "e2e",
+	})
+	adminTS := httptest.NewServer(adminSrv.Handler())
+	defer adminTS.Close()
+
+	ctx := context.Background()
+	_ = ctx
+	authReq := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = strings.NewReader(string(b))
+		}
+		req, _ := http.NewRequest(method, adminTS.URL+path, rd)
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+	readBody := func(resp *http.Response) string {
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+
+	// --- 1. Add accounts via the admin API with provider selection ---
+	post := func(name, key, provider string) {
+		t.Helper()
+		resp := authReq("POST", "/api/accounts", map[string]any{
+			"name": name, "key": key, "enabled": true, "provider": provider,
+		})
+		body := readBody(resp)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("add %s: status %d: %s", name, resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `"provider":"`+provider+`"`) {
+			t.Fatalf("add %s: provider not echoed: %s", name, body)
+		}
+	}
+	post("OpenCode Work", "sk-open-1", "opencode")
+	post("CC Work", "sk-cc-1", "commandcode")
+	post("CC Backup", "sk-cc-2", "commandcode")
+
+	// Routing: the commandcode model (post-normalization:
+	// commandcode/deepseek/deepseek-v4-flash → deepseek/deepseek-v4-flash)
+	// → CC chain (Work first, Backup fallback); everything else → the
+	// OpenCode account (global order).
+	ccWorkID, ccBackupID := "", ""
+	for _, a := range reg.List() {
+		switch a.Name {
+		case "CC Work":
+			ccWorkID = a.ID
+		case "CC Backup":
+			ccBackupID = a.ID
+		}
+	}
+	if ccWorkID == "" || ccBackupID == "" {
+		t.Fatalf("cc account ids missing: work=%q backup=%q", ccWorkID, ccBackupID)
+	}
+	respR := authReq("PUT", "/api/routing", map[string]any{
+		"rules": []map[string]any{
+			{"model": "deepseek/deepseek-v4-flash", "chain": []string{ccWorkID, ccBackupID}},
+		},
+	})
+	if body := readBody(respR); respR.StatusCode != 200 {
+		t.Fatalf("routing: status %d: %s", respR.StatusCode, body)
+	}
+	// Sanity: the pinned chain must resolve to the CC accounts.
+	if cands := rtr.Candidates("deepseek/deepseek-v4-flash"); len(cands) != 2 ||
+		cands[0] != ccWorkID || cands[1] != ccBackupID {
+		t.Fatalf("candidates = %v (want [%s %s])", cands, ccWorkID, ccBackupID)
+	}
+
+	// --- 2. Quota polling: allowances + per-provider usage shapes ---
+	// Give the poller a moment to run its first pass.
+	deadline := time.Now().Add(5 * time.Second)
+	var ccAcct accounts.Account
+	for time.Now().Before(deadline) {
+		if a, ok := reg.Get("cc-2"); ok && a.Quota.Rolling.Percent > 0 {
+			ccAcct = a
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if ccAcct.ID == "" {
+		// The account ids are generated; find by name.
+		for _, a := range reg.List() {
+			if a.Name == "CC Work" {
+				ccAcct = a
+				break
+			}
+		}
+	}
+	if ccAcct.ID == "" {
+		t.Fatal("command code account not found")
+	}
+	// Command Code usage: fiveHour 2.8/14 → 20%; weekly 3.5/35 → 10%;
+	// monthly 10/(10+60) → 14.3%; allowances $14 / $35 / $70.
+	if ccAcct.Quota.Rolling.Percent < 19 || ccAcct.Quota.Rolling.Percent > 21 {
+		t.Fatalf("cc rolling percent = %v (want ~20)", ccAcct.Quota.Rolling.Percent)
+	}
+	if ccAcct.Quota.Rolling.Allowance != 14 {
+		t.Fatalf("cc rolling allowance = %v (want 14)", ccAcct.Quota.Rolling.Allowance)
+	}
+	if ccAcct.Quota.Weekly.Allowance != 35 {
+		t.Fatalf("cc weekly allowance = %v (want 35)", ccAcct.Quota.Weekly.Allowance)
+	}
+	if ccAcct.Quota.Monthly.Percent < 14 || ccAcct.Quota.Monthly.Percent > 15 {
+		t.Fatalf("cc monthly percent = %v (want ~14.3)", ccAcct.Quota.Monthly.Percent)
+	}
+	if ccAcct.Quota.Monthly.Allowance < 69 || ccAcct.Quota.Monthly.Allowance > 71 {
+		t.Fatalf("cc monthly allowance = %v (want ~70)", ccAcct.Quota.Monthly.Allowance)
+	}
+
+	// --- 3. Route an opencode chat request through the proxy ---
+	doChat := func(model string) (int, string) {
+		t.Helper()
+		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":true}`
+		req, _ := http.NewRequest(http.MethodPost, proxyTS.URL+"/v1/chat/completions",
+			strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer incoming")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("chat: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	status, body := doChat("glm-5.2")
+	if status != 200 || !strings.Contains(body, "hello from open") {
+		t.Fatalf("opencode chat: status %d body %s", status, body)
+	}
+
+	// --- 4. Route a commandcode chat request (converted both ways) ---
+	status, body = doChat("commandcode/deepseek/deepseek-v4-flash")
+	if status != 200 {
+		t.Fatalf("commandcode chat status = %d: %s", status, body)
+	}
+	if !strings.Contains(body, "hello from cc") {
+		t.Fatalf("commandcode chat text missing: %s", body)
+	}
+	if !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("commandcode chat missing [DONE]: %s", body)
+	}
+	// The gateway received the bare slug (provider prefix stripped).
+	if got := cmd.lastModelFor("sk-cc-1"); got != "deepseek/deepseek-v4-flash" {
+		t.Fatalf("cc envelope model = %q", got)
+	}
+
+	// --- 5. Failover: CC Work hits insufficient credits → CC Backup serves ---
+	cmd.mu.Lock()
+	cmd.streamBy["sk-cc-1"] = e2eCmdInsufficient
+	cmd.streamStatusBy["sk-cc-1"] = http.StatusForbidden // 403 → usage-limit failover
+	cmd.mu.Unlock()
+	status, body = doChat("commandcode/deepseek/deepseek-v4-flash")
+	if status != 200 || !strings.Contains(body, "hello from cc") {
+		t.Fatalf("cc failover: status %d body %s", status, body)
+	}
+	t.Logf("cc calls after failover: cc-1=%d cc-2=%d", cmd.generateCallsFor("sk-cc-1"), cmd.generateCallsFor("sk-cc-2"))
+	if cmd.generateCallsFor("sk-cc-1") < 2 || cmd.generateCallsFor("sk-cc-2") < 1 {
+		t.Fatalf("cc calls: cc-1=%d cc-2=%d", cmd.generateCallsFor("sk-cc-1"), cmd.generateCallsFor("sk-cc-2"))
+	}
+	// CC Work should be in cooldown.
+	limited := false
+	for _, a := range reg.List() {
+		if a.Name == "CC Work" && a.State == quota.StateRateLimited {
+			limited = true
+		}
+	}
+	if !limited {
+		t.Fatalf("CC Work should be marked rate-limited after insufficient credits")
+	}
+
+	// --- 6. Admin /api/state serves both catalogs (Best Price data) ---
+	resp := authReq("GET", "/api/state", nil)
+	stateBody := readBody(resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("state status %d: %s", resp.StatusCode, stateBody)
+	}
+	var state map[string]any
+	if err := json.Unmarshal([]byte(stateBody), &state); err != nil {
+		t.Fatalf("state unmarshal: %v", err)
+	}
+	// OpenCode models.
+	models, _ := state["models"].([]any)
+	if len(models) == 0 {
+		t.Fatalf("state models empty")
+	}
+	// GOAT command catalog with prices + monthly allowances.
+	cc, _ := state["commandCatalog"].([]any)
+	if len(cc) == 0 {
+		t.Fatalf("state commandCatalog empty")
+	}
+	foundDS := false
+	for _, e := range cc {
+		m := e.(map[string]any)
+		if m["slug"] == "deepseek/deepseek-v4-flash" {
+			foundDS = true
+			if m["input"] != 0.22 || m["output"] != 0.66 {
+				t.Fatalf("deepseek GOAT price wrong: %v", m)
+			}
+			if m["monthly"] != float64(60) {
+				t.Fatalf("deepseek GOAT monthly = %v", m["monthly"])
+			}
+		}
+	}
+	if !foundDS {
+		t.Fatalf("deepseek/deepseek-v4-flash missing from commandCatalog")
+	}
+
+	// --- 7. Accounts carry their provider in the snapshot (app wiring) ---
+	resp = authReq("GET", "/api/state?showKeys=1", nil)
+	snapBody := readBody(resp)
+	for _, want := range []string{`"provider":"opencode"`, `"provider":"commandcode"`} {
+		if !strings.Contains(snapBody, want) {
+			t.Fatalf("state missing %s: %.400s", want, snapBody)
+		}
+	}
+}

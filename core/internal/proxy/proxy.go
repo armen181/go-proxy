@@ -27,8 +27,11 @@ type Options struct {
 	Accounts *accounts.Registry
 	Router   *router.Router
 	Client   *upstream.Client
-	Store    *store.Store
-	Bus      *EventBus
+	// Command is the Command Code gateway client (nil disables the
+	// commandcode provider on the inference path).
+	Command *upstream.CommandClient
+	Store   *store.Store
+	Bus     *EventBus
 	// Live returns the current config (settings reads, e.g. proxy token).
 	Live func() *config.Config
 	// Poller is used to trigger immediate re-polls after GoUsageLimitError.
@@ -121,9 +124,12 @@ func extractModel(body []byte) (model string, out []byte) {
 	return model, body
 }
 
-// normalizeModel strips the opencode-go/ provider prefix if present.
+// normalizeModel strips known provider prefixes from the model id.
 func normalizeModel(m string) string {
-	return strings.TrimPrefix(m, "opencode-go/")
+	for _, p := range []string{"opencode-go/", "commandcode/"} {
+		m = strings.TrimPrefix(m, p)
+	}
+	return m
 }
 
 // writeSynthesizedLimit renders a router-synthesized GoUsageLimitError as an

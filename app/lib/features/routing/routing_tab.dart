@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models.dart';
 import '../../core/providers.dart';
+import '../../widgets/protocol_chip.dart';
 /// Tab 3 — Routing: table of model → ordered account chain, with a wildcard
 /// `*` row for the default. Editing opens an ordered multi-select of accounts.
 class RoutingTab extends ConsumerWidget {
@@ -211,7 +212,7 @@ class _RuleRow extends ConsumerWidget {
             ),
             if (protocol != null) ...[
               const SizedBox(width: 8),
-              _ProtocolChip(protocol: protocol),
+              ProtocolChip(protocol: protocol),
             ],
           ],
         ),
@@ -252,57 +253,6 @@ class _RuleDraft {
   const _RuleDraft({required this.model, required this.chain});
   final String model;
   final List<String> chain;
-}
-
-/// Small chip showing a model's upstream protocol
-/// ("responses" | "chat" | "messages", ARCHITECTURE.md §2.1). The color gives
-/// an at-a-glance cue; the label is the ground truth.
-class _ProtocolChip extends StatelessWidget {
-  const _ProtocolChip({required this.protocol});
-
-  final String protocol;
-
-  Color get _color {
-    switch (protocol) {
-      case 'responses':
-        return Colors.indigo.shade100;
-      case 'messages':
-        return Colors.amber.shade100;
-      default:
-        return Colors.blueGrey.shade100;
-    }
-  }
-
-  Color get _fg {
-    switch (protocol) {
-      case 'responses':
-        return Colors.indigo.shade900;
-      case 'messages':
-        return Colors.brown.shade900;
-      default:
-        return Colors.blueGrey.shade900;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: _color,
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Text(
-        protocol,
-        style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
-          color: _fg,
-          fontFamily: 'monospace',
-        ),
-      ),
-    );
-  }
 }
 
 class _RuleDialog extends StatefulWidget {

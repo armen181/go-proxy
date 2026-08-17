@@ -142,7 +142,10 @@ func AuthHeaders(key string, style AuthStyle) map[string]string {
 	return h
 }
 
-// Usage fetches the quota windows for a key (GET /v1/usage).
+// Usage fetches the quota windows for a key (GET /v1/usage). The OpenCode
+// response carries percent/resetsAt but not the dollar allowance; the
+// documented caps (§2.2: $12 rolling / $30 weekly / $60 monthly) are filled in
+// as display-only allowances.
 func (c *Client) Usage(ctx context.Context, key string) (quota.Usage, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/usage", nil)
 	if err != nil {
@@ -164,7 +167,17 @@ func (c *Client) Usage(ctx context.Context, key string) (quota.Usage, error) {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
 		return quota.Usage{}, fmt.Errorf("decode usage: %w", err)
 	}
-	return payload.Usage, nil
+	u := payload.Usage
+	if u.Rolling.Allowance == 0 {
+		u.Rolling.Allowance = 12
+	}
+	if u.Weekly.Allowance == 0 {
+		u.Weekly.Allowance = 30
+	}
+	if u.Monthly.Allowance == 0 {
+		u.Monthly.Allowance = 60
+	}
+	return u, nil
 }
 
 // NewInferenceRequest builds an outbound request for the given path (e.g.

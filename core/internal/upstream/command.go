@@ -1,0 +1,472 @@
+// Package upstream implements the client for the OpenCode Go Zen API
+// (https://opencode.ai/zen/go) and the Command Code gateway
+// (https://api.commandcode.ai). The CommandCode client converts the OpenAI
+// chat.completions wire format to the gateway's proprietary /alpha/generate
+// envelope (see convert.go) and maps the gateway's billing/credits usage
+// shape onto the quota model.
+package upstream
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/quota"
+)
+
+// CommandBaseURL is the Command Code gateway base URL.
+const CommandBaseURL = "https://api.commandcode.ai"
+
+// CommandVersion is the x-command-code-version header value the gateway
+// requires (any value >= 0.18.10 works; below that it returns
+// upgrade_required).
+const CommandVersion = "1.14.1"
+
+// commandModelsCacheTTL is how long the probed model catalog is cached.
+const commandModelsCacheTTL = 4 * time.Hour
+
+// CommandClient talks to one Command Code gateway base URL.
+type CommandClient struct {
+	baseURL  string
+	http     *http.Client
+	modelsMu sync.RWMutex
+	models   []Model
+	modelsAt time.Time
+}
+
+// NewCommandClient builds a client with default settings (TLS, no overall
+// request timeout for streaming, 120s response-header timeout).
+func NewCommandClient(baseURL string) *CommandClient {
+	if baseURL == "" {
+		baseURL = CommandBaseURL
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ResponseHeaderTimeout: 120 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	return &CommandClient{
+		baseURL: baseURL,
+		http: &http.Client{
+			Transport: tr,
+		},
+	}
+}
+
+// NewCommandClientWithClient builds a client with a custom *http.Client
+// (used by tests).
+func NewCommandClientWithClient(baseURL string, hc *http.Client) *CommandClient {
+	if baseURL == "" {
+		baseURL = CommandBaseURL
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	return &CommandClient{baseURL: baseURL, http: hc}
+}
+
+// BaseURL returns the configured base URL.
+func (c *CommandClient) BaseURL() string { return c.baseURL }
+
+// commandCredits is the live shape of GET /alpha/billing/credits (verified
+// against the gateway). The fiveHour/weekly windows are dollar-denominated
+// caps; credits holds the remaining monthly balance.
+type commandCredits struct {
+	Credits struct {
+		BelowThreshold   bool    `json:"belowThreshold"`
+		CreditThreshold  float64 `json:"creditThreshold"`
+		MonthlyCredits   float64 `json:"monthlyCredits"`
+		PurchasedCredits float64 `json:"purchasedCredits"`
+		FreeCredits      float64 `json:"freeCredits"`
+	} `json:"credits"`
+	WindowLimits struct {
+		Limited  *bool `json:"limited"`
+		Exceeded *bool `json:"exceeded"`
+		FiveHour struct {
+			Used     float64 `json:"used"`
+			Cap      float64 `json:"cap"`
+			Exceeded bool    `json:"exceeded"`
+			ResetAt  int64   `json:"resetAt"` // epoch milliseconds
+		} `json:"fiveHour"`
+		Weekly struct {
+			Used     float64 `json:"used"`
+			Cap      float64 `json:"cap"`
+			Exceeded bool    `json:"exceeded"`
+			ResetAt  int64   `json:"resetAt"` // epoch milliseconds
+		} `json:"weekly"`
+	} `json:"windowLimits"`
+}
+
+// commandWindow converts a dollar window (used/cap) to a quota.Window with a
+// percent 0–100, the reset time (epoch ms → time.Time) and the USD cap as the
+// display allowance.
+func commandWindow(used, cap float64, exceeded bool, resetMs int64) quota.Window {
+	w := quota.Window{Status: "ok", Allowance: cap}
+	if cap > 0 {
+		w.Percent = used / cap * 100
+	}
+	if w.Percent > 100 {
+		w.Percent = 100
+	}
+	if exceeded || w.Percent >= 100 {
+		w.Status = "rate-limited"
+		w.Percent = 100
+	}
+	if resetMs > 0 {
+		w.ResetsAt = time.UnixMilli(resetMs)
+	}
+	return w
+}
+
+// Usage fetches the quota view for a key from GET /alpha/billing/credits.
+// Mapping (documented in ARCHITECTURE.md §2.2-equivalent):
+//
+//	rolling → fiveHour window (used/cap, reset at resetAt)
+//	weekly  → weekly window (used/cap, reset at resetAt)
+//	monthly → percent = spent / (spent + remaining) × 100 where spent comes
+//	          from GET /alpha/usage/summary (totalCost) and remaining from the
+//	          credits balance. Status "rate-limited"/100 when the balance is
+//	          exhausted or the account is below threshold.
+//
+// The fiveHour/weekly windows carry the real routing signal; the monthly
+// window reflects the billing-period spend against the total allowance.
+func (c *CommandClient) Usage(ctx context.Context, key string) (quota.Usage, error) {
+	credits, err := c.fetchCredits(ctx, key)
+	if err != nil {
+		return quota.Usage{}, err
+	}
+	// Monthly spend from the usage summary (billing-period basis). Best-effort:
+	// if the summary fails we fall back to the credits balance alone.
+	spent, summaryErr := c.fetchMonthlySpend(ctx, key)
+
+	remaining := credits.Credits.MonthlyCredits + credits.Credits.PurchasedCredits + credits.Credits.FreeCredits
+	monthlyStatus := "ok"
+	monthlyPercent := 0.0
+	monthlyAllowance := remaining // default: no spend info → allowance = remaining
+	if remaining <= 0 || credits.Credits.BelowThreshold {
+		monthlyStatus = "rate-limited"
+		monthlyPercent = 100
+	} else if summaryErr == nil && spent >= 0 {
+		total := spent + remaining
+		if total > 0 {
+			monthlyPercent = spent / total * 100
+			monthlyAllowance = total
+		}
+	}
+
+	return quota.Usage{
+		Rolling: commandWindow(
+			credits.WindowLimits.FiveHour.Used,
+			credits.WindowLimits.FiveHour.Cap,
+			credits.WindowLimits.FiveHour.Exceeded,
+			credits.WindowLimits.FiveHour.ResetAt,
+		),
+		Weekly: commandWindow(
+			credits.WindowLimits.Weekly.Used,
+			credits.WindowLimits.Weekly.Cap,
+			credits.WindowLimits.Weekly.Exceeded,
+			credits.WindowLimits.Weekly.ResetAt,
+		),
+		Monthly: quota.Window{Status: monthlyStatus, Percent: monthlyPercent, Allowance: monthlyAllowance},
+	}, nil
+}
+
+// commandUsageSummary is the live shape of GET /alpha/usage/summary.
+type commandUsageSummary struct {
+	TotalCost float64 `json:"totalCost"`
+}
+
+// fetchCredits returns GET /alpha/billing/credits.
+func (c *CommandClient) fetchCredits(ctx context.Context, key string) (*commandCredits, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/alpha/billing/credits", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, ParseCommandError(resp, body)
+	}
+	var payload commandCredits
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode commandcode credits: %w", err)
+	}
+	return &payload, nil
+}
+
+// fetchMonthlySpend returns totalCost from GET /alpha/usage/summary.
+func (c *CommandClient) fetchMonthlySpend(ctx context.Context, key string) (float64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/alpha/usage/summary", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return 0, ParseCommandError(resp, body)
+	}
+	var payload commandUsageSummary
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return 0, fmt.Errorf("decode commandcode usage summary: %w", err)
+	}
+	return payload.TotalCost, nil
+}
+
+// Whoami verifies a key against GET /alpha/whoami. It returns the user id on
+// success.
+func (c *CommandClient) Whoami(ctx context.Context, key string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/alpha/whoami", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return "", ParseCommandError(resp, body)
+	}
+	var doc struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
+		return "", fmt.Errorf("decode whoami: %w", err)
+	}
+	return doc.User.ID, nil
+}
+
+// Models returns the cached probed model catalog, probing on demand when the
+// cache is older than 4h (or on demand via ModelsForce).
+func (c *CommandClient) Models(ctx context.Context, key string) ([]Model, error) {
+	c.modelsMu.RLock()
+	cached, fresh := c.models, time.Since(c.modelsAt) < commandModelsCacheTTL && c.modelsAt.After(time.Time{})
+	c.modelsMu.RUnlock()
+	if fresh {
+		return cached, nil
+	}
+	return c.ModelsForce(ctx, key)
+}
+
+// commandCatalog is the Command Code model catalog used for probing and for
+// the app's price view. It is now GOAT-plan only (per the user's requirement)
+// with official per-1M-token prices and monthly credit allowances from
+// https://commandcode.ai/docs/plans/goat (see command_goat.go). The gateway
+// decides availability per account/plan at probe time (403 = plan-gated or not
+// recognized); only slugs that stream successfully are registered.
+var commandCatalog = goatCatalog
+
+// commandCatalogSlugs is just the slug list for probing.
+func commandCatalogSlugs() []string {
+	out := make([]string, 0, len(commandCatalog))
+	for _, m := range commandCatalog {
+		out = append(out, m.Slug)
+	}
+	return out
+}
+
+// CommandCatalogEntry is one model of the GOAT-plan Command Code catalog:
+// gateway slug, display name, per-1M-token USD prices and the embedded
+// monthly credit allowance.
+type CommandCatalogEntry struct {
+	Slug       string  `json:"slug"`
+	Name       string  `json:"name"`
+	Input      float64 `json:"input"`
+	Output     float64 `json:"output"`
+	CacheRead  float64 `json:"cacheRead"`
+	CacheWrite float64 `json:"cacheWrite,omitempty"`
+	// Monthly is the USD credit allowance embedded per model on the GOAT plan.
+	Monthly float64 `json:"monthly,omitempty"`
+	// PeakInput/PeakOutput are the DeepSeek peak-hour rates (0 = none).
+	PeakInput  float64 `json:"peakInput,omitempty"`
+	PeakOutput float64 `json:"peakOutput,omitempty"`
+}
+
+// CommandCatalog returns the full GOAT-plan Command Code model catalog (all
+// slugs + display names + prices), regardless of per-account availability.
+// The app uses it to show the provider's complete price table.
+func (c *CommandClient) CommandCatalog() []CommandCatalogEntry {
+	out := make([]CommandCatalogEntry, 0, len(commandCatalog))
+	for _, m := range commandCatalog {
+		out = append(out, CommandCatalogEntry{
+			Slug:       m.Slug,
+			Name:       m.Name,
+			Input:      m.Input,
+			Output:     m.Output,
+			CacheRead:  m.CacheRead,
+			CacheWrite: m.CacheWrite,
+			Monthly:    m.Monthly,
+			PeakInput:  m.PeakInput,
+			PeakOutput: m.PeakOutput,
+		})
+	}
+	return out
+}
+
+// ModelsForce probes every catalog slug via /alpha/generate (max_tokens: 1,
+// stream) and returns the slugs whose stream completed with a finish event.
+// This mirrors the opencode plugin's availability probe: 200-with-finish means
+// the account's plan can use the model.
+func (c *CommandClient) ModelsForce(ctx context.Context, key string) ([]Model, error) {
+	var mu sync.Mutex
+	available := make([]Model, 0, len(commandCatalog))
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 10) // 10 concurrent probes, like the plugin
+	for _, entry := range commandCatalog {
+		wg.Add(1)
+		go func(slug string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if c.probeModel(ctx, key, slug) {
+				mu.Lock()
+				available = append(available, Model{ID: slug})
+				mu.Unlock()
+			}
+		}(entry.Slug)
+	}
+	wg.Wait()
+
+	// Sort for determinism.
+	// (commandCatalogSlugs is already ordered; concurrent appends need a sort.)
+	for i := 1; i < len(available); i++ {
+		for j := i; j > 0 && available[j-1].ID > available[j].ID; j-- {
+			available[j-1], available[j] = available[j], available[j-1]
+		}
+	}
+
+	c.modelsMu.Lock()
+	c.models = available
+	c.modelsAt = time.Now()
+	c.modelsMu.Unlock()
+	return available, nil
+}
+
+// probeModel sends one /alpha/generate probe and reports whether the model
+// streamed a finish event.
+func (c *CommandClient) probeModel(ctx context.Context, key, slug string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	openAIBody := []byte(fmt.Sprintf(
+		`{"model":%q,"messages":[{"role":"user","content":"ping"}],"max_tokens":1,"stream":true}`, slug,
+	))
+	req, err := c.NewGenerateRequest(ctx, openAIBody, key)
+	if err != nil {
+		return false
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	// A model is available only when the stream contains a finish event
+	// (filters out 200-with-error streams).
+	conv := &CommandStreamConverter{}
+	sc := &commandLineScanner{r: resp.Body}
+	sc.scan(func(line string) bool {
+		conv.FeedLine(line)
+		return conv.Finished()
+	})
+	return conv.Finished()
+}
+
+// NewGenerateRequest converts an OpenAI chat.completions body into the
+// gateway wire envelope and issues POST {base}/alpha/generate with the
+// CommandCode headers. The returned *http.Request is unexecuted; callers use
+// Do (the response body is the gateway NDJSON stream).
+func (c *CommandClient) NewGenerateRequest(ctx context.Context, body []byte, key string) (*http.Request, error) {
+	gatewayBody, threadID, err := ConvertOpenAIRequest(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/alpha/generate", bytes.NewReader(gatewayBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("User-Agent", "cli")
+	req.Header.Set("x-command-code-version", CommandVersion)
+	req.Header.Set("x-cli-environment", "prod")
+	if threadID != "" {
+		req.Header.Set("x-session-id", threadID)
+	}
+	return req, nil
+}
+
+// Do executes a prepared request (used by the proxy's inference path).
+func (c *CommandClient) Do(req *http.Request) (*http.Response, error) {
+	return c.http.Do(req)
+}
+
+// commandLineScanner splits an io.Reader into lines, calling fn per
+// non-empty trimmed line. It returns true as soon as fn returns true.
+type commandLineScanner struct {
+	r   io.Reader
+	buf []byte
+}
+
+func (s *commandLineScanner) scan(fn func(line string) bool) bool {
+	if s == nil || s.r == nil {
+		return false
+	}
+	chunk := make([]byte, 4096)
+	for {
+		n, err := s.r.Read(chunk)
+		s.buf = append(s.buf, chunk[:n]...)
+		for {
+			idx := indexByte(s.buf, '\n')
+			if idx < 0 {
+				break
+			}
+			line := strings.TrimSpace(string(s.buf[:idx]))
+			s.buf = s.buf[idx+1:]
+			if line == "" {
+				continue
+			}
+			if fn(line) {
+				return true
+			}
+		}
+		if err != nil {
+			return false
+		}
+	}
+}
+
+func indexByte(b []byte, c byte) int {
+	for i, x := range b {
+		if x == c {
+			return i
+		}
+	}
+	return -1
+}

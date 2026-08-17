@@ -116,6 +116,16 @@ class _AccountTile extends ConsumerWidget {
                   style: const TextStyle(fontWeight: FontWeight.w600)),
             ),
             const SizedBox(width: 6),
+            if (account.provider == ProviderKind.commandcode)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: Colors.indigo.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text('command',
+                    style: TextStyle(fontSize: 10, color: Colors.indigo.shade800)),
+              ),
             if (account.isPreferred(ref.watch(stateProvider).value?.routing.preferred))
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
@@ -229,6 +239,7 @@ class _AccountWizardDialog extends ConsumerStatefulWidget {
 class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
   late final TextEditingController _name;
   late final TextEditingController _key;
+  late ProviderKind _provider;
   int _step = 0;
   bool _testing = false;
   String? _testResult;
@@ -241,6 +252,7 @@ class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
     super.initState();
     _name = TextEditingController(text: widget.account?.name ?? '');
     _key = TextEditingController(text: '');
+    _provider = widget.account?.provider ?? ProviderKind.opencode;
   }
 
   @override
@@ -252,7 +264,7 @@ class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final steps = ['Name', 'API key', 'Test', 'Save'];
+    final steps = _isEdit ? ['Name', 'Provider', 'API key', 'Test', 'Save'] : ['Provider', 'Name', 'API key', 'Test', 'Save'];
     return AlertDialog(
       title: Text(_isEdit ? 'Edit account' : 'Add account'),
       content: SizedBox(
@@ -261,13 +273,16 @@ class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                for (var i = 0; i < steps.length; i++) ...[
-                  _StepDot(index: i, current: _step, label: steps[i]),
-                  if (i < steps.length - 1) const SizedBox(width: 4),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (var i = 0; i < steps.length; i++) ...[
+                    _StepDot(index: i, current: _step, label: steps[i]),
+                    if (i < steps.length - 1) const SizedBox(width: 4),
+                  ],
                 ],
-              ],
+              ),
             ),
             const SizedBox(height: 16),
             AnimatedSwitcher(
@@ -287,16 +302,32 @@ class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
           onPressed: _step == 0 ? null : () => setState(() => _step -= 1),
           child: const Text('Back'),
         ),
-        const Spacer(),
-        if (_step < 2)
+        if (_step == 0 || _step == 1 || _step == 2)
           FilledButton(onPressed: _next, child: const Text('Next'))
-        else if (_step == 2)
-          FilledButton(
-            onPressed: _testing ? null : _test,
-            child: _testing
-                ? const SizedBox(
-                    width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Text('Test connection'),
+        else if (_step == 3)
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_testResult == null)
+                FilledButton(
+                  onPressed: _testing ? null : _test,
+                  child: _testing
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Text('Test connection'),
+                ),
+              const SizedBox(width: 8),
+              FilledButton(onPressed: _save, child: const Text('Save')),
+            ],
+          )
+        else if (_step == 4)
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              FilledButton(onPressed: _save, child: const Text('Save')),
+            ],
           )
         else
           FilledButton(onPressed: _save, child: const Text('Save')),
@@ -307,6 +338,28 @@ class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
   Widget _stepBody() {
     switch (_step) {
       case 0:
+        if (_isEdit) {
+          return TextField(
+            controller: _name,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: 'Account name',
+              hintText: 'e.g. Work, Personal',
+              border: OutlineInputBorder(),
+            ),
+          );
+        }
+        return _ProviderPicker(
+          value: _provider,
+          onChanged: (p) => setState(() => _provider = p),
+        );
+      case 1:
+        if (_isEdit) {
+          return _ProviderPicker(
+            value: _provider,
+            onChanged: (p) => setState(() => _provider = p),
+          );
+        }
         return TextField(
           controller: _name,
           autofocus: true,
@@ -316,24 +369,26 @@ class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
             border: OutlineInputBorder(),
           ),
         );
-      case 1:
+      case 2:
         return TextField(
           controller: _key,
           autofocus: true,
           obscureText: true,
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
             labelText: 'API key',
-            hintText: 'sk-… (OpenCode Go subscription key)',
-            border: OutlineInputBorder(),
+            hintText: _provider == ProviderKind.commandcode
+                ? 'Command Code API key'
+                : 'sk-… (OpenCode Go subscription key)',
+            border: const OutlineInputBorder(),
           ),
         );
-      case 2:
+      case 3:
         if (_testResult == null) {
-          return const Text('Test the key against the upstream usage API to verify it '
+          return const Text('Test the key against the provider usage API to verify it '
               'works and see current usage before saving.');
         }
         return Text(_testResult!);
-      case 3:
+      case 4:
         return Text('Save “${_name.text}”? The key is stored encrypted by the core.');
       default:
         return const SizedBox.shrink();
@@ -343,15 +398,33 @@ class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
   void _next() {
     setState(() {
       _error = null;
-      if (_step == 0 && _name.text.trim().isEmpty) {
-        _error = 'Name is required';
+      // Step 0 for a new account is the provider picker — always valid.
+      if (_step == 0 && !_isEdit) {
+        _step += 1;
         return;
       }
-      if (_step == 1 && _key.text.trim().isEmpty && !_isEdit) {
-        _error = 'API key is required';
+      // Step 1 for edit is the provider picker — always valid.
+      if (_step == 1 && _isEdit) {
+        _step += 1;
         return;
       }
-      _step += 1;
+      // Step 0 (edit) / step 1 (new) is the name field.
+      if ((_step == 0 && _isEdit) || (_step == 1 && !_isEdit)) {
+        if (_name.text.trim().isEmpty) {
+          _error = 'Name is required';
+          return;
+        }
+        _step += 1;
+        return;
+      }
+      // Step 1 (edit) / step 2 (new) is the API key.
+      if ((_step == 1 && _isEdit) || (_step == 2 && !_isEdit)) {
+        if (_key.text.trim().isEmpty && !_isEdit) {
+          _error = 'API key is required';
+          return;
+        }
+        _step += 1;
+      }
     });
   }
 
@@ -370,22 +443,28 @@ class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
         final usage = result['usage'];
         final u = usage is Map<String, dynamic> ? usage : const {};
         final rolling = u['rolling'] is Map ? (u['rolling'] as Map)['percent'] : null;
+        final weekly = u['weekly'] is Map ? (u['weekly'] as Map)['percent'] : null;
         final monthly = u['monthly'] is Map ? (u['monthly'] as Map)['percent'] : null;
         setState(() {
           _testing = false;
           _testResult =
-              'Account probe OK. Usage — 5h: ${rolling ?? '?'}% · monthly: ${monthly ?? '?'}%';
+              'Account probe OK. Usage — 5h: ${rolling ?? '?'}% · weekly: ${weekly ?? '?'}% · monthly: ${monthly ?? '?'}%';
+          // Test passed → advance to the Save step so the Save button appears.
+          _step = _isEdit ? 4 : 3;
         });
       } else {
-        final result = await api.testKey(_key.text.trim());
+        final result = await api.testKey(_key.text.trim(), provider: _provider);
         final usage = result['usage'];
         final u = usage is Map<String, dynamic> ? usage : const {};
         final rolling = u['rolling'] is Map ? (u['rolling'] as Map)['percent'] : null;
+        final weekly = u['weekly'] is Map ? (u['weekly'] as Map)['percent'] : null;
         final monthly = u['monthly'] is Map ? (u['monthly'] as Map)['percent'] : null;
         setState(() {
           _testing = false;
           _testResult =
-              'Key valid. Usage — 5h: ${rolling ?? '?'}% · monthly: ${monthly ?? '?'}%';
+              'Key valid. Usage — 5h: ${rolling ?? '?'}% · weekly: ${weekly ?? '?'}% · monthly: ${monthly ?? '?'}%';
+          // Test passed → advance to the Save step so the Save button appears.
+          _step = _isEdit ? 4 : 3;
         });
       }
     } catch (e) {
@@ -408,9 +487,14 @@ class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
           widget.account!.id,
           name: _name.text.trim(),
           key: _key.text.trim().isEmpty ? null : _key.text.trim(),
+          provider: _provider,
         );
       } else {
-        await notifier.createAccount(name: _name.text.trim(), key: _key.text.trim());
+        await notifier.createAccount(
+          name: _name.text.trim(),
+          key: _key.text.trim(),
+          provider: _provider,
+        );
       }
       if (mounted) Navigator.pop(context);
     } catch (e) {
@@ -419,6 +503,47 @@ class _AccountWizardDialogState extends ConsumerState<_AccountWizardDialog> {
         _error = 'Save failed: $e';
       });
     }
+  }
+}
+
+/// Provider selector step: OpenCode Go vs Command Code.
+class _ProviderPicker extends StatelessWidget {
+  const _ProviderPicker({required this.value, required this.onChanged});
+
+  final ProviderKind value;
+  final ValueChanged<ProviderKind> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Provider',
+            style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+        const SizedBox(height: 8),
+        for (final p in ProviderKind.values) ...[
+          RadioGroup<ProviderKind>(
+            groupValue: value,
+            onChanged: (v) {
+              if (v != null) onChanged(v);
+            },
+            child: RadioListTile<ProviderKind>(
+              value: p,
+              title: Text(p.label),
+              subtitle: Text(
+                p == ProviderKind.commandcode
+                    ? 'Command Code gateway (api.commandcode.ai)'
+                    : 'OpenCode Go subscription (opencode.ai/zen/go)',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+            ),
+          ),
+        ],
+      ],
+    );
   }
 }
 

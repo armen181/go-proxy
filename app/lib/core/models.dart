@@ -27,8 +27,43 @@ enum WindowName {
   }
 }
 
+/// Normalizes a model id/slug for cross-provider comparison: strips any
+/// vendor prefix (after the last "/"), lowercases, and removes every
+/// non-alphanumeric character (dashes, spaces, dots…). So
+/// "deepseek/deepseek-v4-flash" → "deepseekv4flash", "GPT 5.6 Luna" →
+/// "gpt56luna", "mimo-v2.5" → "mimov25". Two ids are "the same model" when
+/// their normalized forms are equal.
+String normalizeModelName(String s) {
+  final idx = s.lastIndexOf('/');
+  final bare = idx < 0 ? s : s.substring(idx + 1);
+  return bare.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+}
+
+/// The upstream provider an account belongs to.
+enum ProviderKind {
+  opencode('opencode', 'OpenCode Go'),
+  commandcode('commandcode', 'Command Code');
+
+  const ProviderKind(this.wire, this.label);
+  final String wire;
+  final String label;
+
+  static ProviderKind fromWire(String? s) {
+    switch (s) {
+      case 'commandcode':
+        return ProviderKind.commandcode;
+      case 'opencode':
+      default:
+        return ProviderKind.opencode;
+    }
+  }
+}
+
 /// Dollar allowance per window (ARCHITECTURE.md §2.2) used only to derive
-/// display-only `$X/$Y` estimates from the authoritative percent.
+/// display-only `$X/$Y` estimates from the authoritative percent. These are
+/// the OpenCode Go defaults; the core ships a per-window `allowance` when the
+/// upstream reports its real USD caps (e.g. Command Code $14/$35/$70) and the
+/// UI prefers that.
 double windowAllowance(WindowName w) {
   switch (w) {
     case WindowName.rolling:
@@ -40,12 +75,14 @@ double windowAllowance(WindowName w) {
   }
 }
 
-/// One quota window as reported by `GET /v1/usage`.
+/// One quota window as reported by `GET /v1/usage` (or the Command Code
+/// credits response).
 class QuotaWindow {
   const QuotaWindow({
     required this.status,
     required this.percent,
     required this.resetsAt,
+    this.allowance = 0,
   });
 
   /// "ok" | "rate-limited"
@@ -53,19 +90,30 @@ class QuotaWindow {
   final double percent; // 0–100
   final DateTime resetsAt;
 
+  /// USD cap for this window (display-only). 0 = unknown → fall back to
+  /// [windowAllowance].
+  final double allowance;
+
   bool get rateLimited => status == 'rate-limited' || percent >= 100;
+
+  /// The effective USD allowance given the window's built-in default:
+  /// the upstream-reported cap when present, else the OpenCode default.
+  double effectiveAllowance(WindowName name) =>
+      allowance > 0 ? allowance : windowAllowance(name);
 
   factory QuotaWindow.fromJson(Map<String, dynamic> json) => QuotaWindow(
         status: json['status'] as String? ?? 'ok',
         percent: (json['percent'] as num?)?.toDouble() ?? 0,
         resetsAt: DateTime.tryParse(json['resetsAt'] as String? ?? '') ??
             DateTime.fromMillisecondsSinceEpoch(0),
+        allowance: (json['allowance'] as num?)?.toDouble() ?? 0,
       );
 
   Map<String, dynamic> toJson() => {
         'status': status,
         'percent': percent,
         'resetsAt': resetsAt.toIso8601String(),
+        if (allowance > 0) 'allowance': allowance,
       };
 }
 
@@ -116,6 +164,7 @@ class AccountView {
     required this.cooldownLimit,
     required this.invalid,
     this.lastChecked,
+    this.provider = ProviderKind.opencode,
   });
 
   final String id;
@@ -123,6 +172,9 @@ class AccountView {
   final String keyMasked;
   final String? key; // only when ?showKeys=1
   final bool enabled;
+
+  /// The upstream provider (OpenCode Go or Command Code).
+  final ProviderKind provider;
 
   /// Account health: "unknown" | "ok" | "near-limit" | "rate-limited".
   final String state;
@@ -144,6 +196,7 @@ class AccountView {
         keyMasked: json['keyMasked'] as String? ?? '',
         key: json['key'] as String?,
         enabled: json['enabled'] as bool? ?? true,
+        provider: ProviderKind.fromWire(json['provider'] as String?),
         state: json['state'] as String? ?? 'unknown',
         quota: AccountQuota.fromJson(json['quota'] as Map<String, dynamic>? ?? {}),
         cooldownUntil: DateTime.tryParse(json['cooldownUntil'] as String? ?? '') ??
@@ -159,6 +212,7 @@ class AccountView {
         'keyMasked': keyMasked,
         if (key != null) 'key': key,
         'enabled': enabled,
+        'provider': provider.wire,
         'state': state,
         'quota': quota.toJson(),
         'cooldownUntil': cooldownUntil.toIso8601String(),
@@ -173,6 +227,7 @@ class AccountView {
     String? keyMasked,
     String? key,
     bool? enabled,
+    ProviderKind? provider,
     String? state,
     AccountQuota? quota,
     DateTime? cooldownUntil,
@@ -186,6 +241,7 @@ class AccountView {
         keyMasked: keyMasked ?? this.keyMasked,
         key: key ?? this.key,
         enabled: enabled ?? this.enabled,
+        provider: provider ?? this.provider,
         state: state ?? this.state,
         quota: quota ?? this.quota,
         cooldownUntil: cooldownUntil ?? this.cooldownUntil,
@@ -398,6 +454,195 @@ class RequestRecord {
       };
 }
 
+/// One model's built-in price row (ARCHITECTURE.md §12), per-1M-token USD.
+/// [u] is the monthly usage allowance (USD) embedded per model. Only models
+/// with documented prices appear in the state map; the app renders "—" for
+/// unpriced catalog models.
+class ModelPrice {
+  const ModelPrice({
+    required this.model,
+    required this.input,
+    required this.output,
+    required this.cacheRead,
+    required this.cacheWrite,
+    required this.u,
+  });
+
+  final String model;
+
+  /// Input price per 1M tokens (wire key "in").
+  final double input;
+
+  /// Output price per 1M tokens (wire key "out").
+  final double output;
+  final double cacheRead;
+  final double cacheWrite;
+
+  /// Monthly usage allowance (USD) embedded per model.
+  final double u;
+
+  factory ModelPrice.fromJson(String model, Map<String, dynamic> json) =>
+      ModelPrice(
+        model: model,
+        input: (json['in'] as num?)?.toDouble() ?? 0,
+        output: (json['out'] as num?)?.toDouble() ?? 0,
+        cacheRead: (json['cacheRead'] as num?)?.toDouble() ?? 0,
+        cacheWrite: (json['cacheWrite'] as num?)?.toDouble() ?? 0,
+        u: (json['u'] as num?)?.toDouble() ?? 0,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'model': model,
+        'in': input,
+        'out': output,
+        'cacheRead': cacheRead,
+        'cacheWrite': cacheWrite,
+        'u': u,
+      };
+}
+
+/// One pricing tier of a model (per-1M-token USD), from the docs catalog.
+/// [label] is the tier qualifier ("≤ 272K tokens", "Peak", "Off-Peak"); models
+/// without tiers use a single tier with an empty label.
+class PriceTier {
+  const PriceTier({
+    required this.label,
+    required this.input,
+    required this.output,
+    required this.cacheRead,
+    required this.cacheWrite,
+    required this.u,
+  });
+
+  final String label;
+  final double input; // wire "in"
+  final double output; // wire "out"
+  final double cacheRead;
+  final double cacheWrite;
+  final double u;
+
+  factory PriceTier.fromJson(Map<String, dynamic> json) => PriceTier(
+        label: json['label'] as String? ?? '',
+        input: (json['in'] as num?)?.toDouble() ?? 0,
+        output: (json['out'] as num?)?.toDouble() ?? 0,
+        cacheRead: (json['cacheRead'] as num?)?.toDouble() ?? 0,
+        cacheWrite: (json['cacheWrite'] as num?)?.toDouble() ?? 0,
+        u: (json['u'] as num?)?.toDouble() ?? 0,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'label': label,
+        'in': input,
+        'out': output,
+        'cacheRead': cacheRead,
+        'cacheWrite': cacheWrite,
+        'u': u,
+      };
+}
+
+/// One entry of the docs-derived model catalog (`modelCatalog` in /api/state):
+/// display name, upstream endpoint, AI SDK package, protocol and all price
+/// tiers. Parsed defensively so older cores (without the field) yield null
+/// entries and the app falls back to the flat `prices` / `modelProtocols`.
+class ModelCatalogEntry {
+  const ModelCatalogEntry({
+    this.displayName = '',
+    this.endpoint = '',
+    this.sdkPackage = '',
+    this.protocol = '',
+    this.tiers = const [],
+  });
+
+  final String displayName;
+  final String endpoint;
+  final String sdkPackage;
+  final String protocol;
+  final List<PriceTier> tiers;
+
+  bool get hasTiers => tiers.isNotEmpty;
+
+  /// The first/default tier, or null when the model has no docs tiers.
+  PriceTier? get defaultTier => tiers.isEmpty ? null : tiers.first;
+
+  factory ModelCatalogEntry.fromJson(Map<String, dynamic> json) =>
+      ModelCatalogEntry(
+        displayName: json['displayName'] as String? ?? '',
+        endpoint: json['endpoint'] as String? ?? '',
+        sdkPackage: json['sdkPackage'] as String? ?? '',
+        protocol: json['protocol'] as String? ?? '',
+        tiers: (json['tiers'] as List? ?? [])
+            .whereType<Map<String, dynamic>>()
+            .map(PriceTier.fromJson)
+            .toList(),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'displayName': displayName,
+        'endpoint': endpoint,
+        'sdkPackage': sdkPackage,
+        'protocol': protocol,
+        'tiers': tiers.map((t) => t.toJson()).toList(),
+      };
+}
+
+/// One entry of the Command Code model catalog: gateway slug + display name.
+class CommandCatalogEntry {
+  const CommandCatalogEntry({
+    required this.slug,
+    required this.name,
+    this.input = 0,
+    this.output = 0,
+    this.cacheRead = 0,
+    this.cacheWrite = 0,
+    this.monthly = 0,
+    this.peakInput = 0,
+    this.peakOutput = 0,
+  });
+
+  final String slug;
+  final String name;
+
+  /// Per-1M-token USD prices on the GOAT plan.
+  final double input;
+  final double output;
+  final double cacheRead;
+  final double cacheWrite;
+
+  /// USD credit allowance embedded per model on the GOAT plan.
+  final double monthly;
+
+  /// DeepSeek peak-hour rates (0 = no peak pricing).
+  final double peakInput;
+  final double peakOutput;
+
+  bool get hasPeak => peakInput > 0 || peakOutput > 0;
+
+  factory CommandCatalogEntry.fromJson(Map<String, dynamic> json) =>
+      CommandCatalogEntry(
+        slug: json['slug'] as String? ?? '',
+        name: json['name'] as String? ?? '',
+        input: (json['input'] as num?)?.toDouble() ?? 0,
+        output: (json['output'] as num?)?.toDouble() ?? 0,
+        cacheRead: (json['cacheRead'] as num?)?.toDouble() ?? 0,
+        cacheWrite: (json['cacheWrite'] as num?)?.toDouble() ?? 0,
+        monthly: (json['monthly'] as num?)?.toDouble() ?? 0,
+        peakInput: (json['peakInput'] as num?)?.toDouble() ?? 0,
+        peakOutput: (json['peakOutput'] as num?)?.toDouble() ?? 0,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'slug': slug,
+        'name': name,
+        'input': input,
+        'output': output,
+        'cacheRead': cacheRead,
+        'cacheWrite': cacheWrite,
+        'monthly': monthly,
+        'peakInput': peakInput,
+        'peakOutput': peakOutput,
+      };
+}
+
 /// Full snapshot from `GET /api/state` and the initial SSE `state` event.
 class AppState {
   const AppState({
@@ -409,6 +654,9 @@ class AppState {
     required this.requests,
     required this.models,
     this.modelProtocols = const {},
+    this.prices = const {},
+    this.modelCatalog = const {},
+    this.commandCatalog = const [],
   });
 
   final String version;
@@ -424,9 +672,152 @@ class AppState {
   /// non-object values yield an empty map (fall back to "chat").
   final Map<String, String> modelProtocols;
 
+  /// Model id → built-in price row (Section 12 of ARCHITECTURE.md), shipped
+  /// by the core's /api/state. Only models with documented prices appear;
+  /// unpriced catalog models render "—". Missing field → empty map
+  /// (wire-compat with older cores).
+  final Map<String, ModelPrice> prices;
+
+  /// Model id → docs-derived catalog entry (opencode.ai/docs/go): display
+  /// name, endpoint, SDK package, protocol and all price tiers. Missing field
+  /// → empty map (wire-compat with older cores); the app falls back to
+  /// `prices` / `modelProtocols`.
+  final Map<String, ModelCatalogEntry> modelCatalog;
+
+  /// Full Command Code model catalog (slug → display name), shipped by the
+  /// core's /api/state. Missing field → empty list (wire-compat with older
+  /// cores).
+  final List<CommandCatalogEntry> commandCatalog;
+
+  /// The price row for [model], or null when the model has no documented
+  /// price. For Command Code slugs ("deepseek/deepseek-v4-flash") the GOAT
+  /// catalog price wins; otherwise the docs catalog's first/default tier
+  /// wins, then the shipped flat table.
+  ModelPrice? priceFor(String model) {
+    // Command Code slug → GOAT plan price.
+    if (model.contains('/') && model.startsWith('commandcode/') == false) {
+      final cc = commandPriceFor(model);
+      if (cc != null) return cc;
+    }
+    final entry = modelCatalog[model];
+    if (entry != null && entry.tiers.isNotEmpty) {
+      final t = entry.tiers.first;
+      return ModelPrice(
+        model: model,
+        input: t.input,
+        output: t.output,
+        cacheRead: t.cacheRead,
+        cacheWrite: t.cacheWrite,
+        u: t.u,
+      );
+    }
+    final direct = prices[model];
+    if (direct != null) return direct;
+    // Command Code slugs carry a vendor prefix: strip it and look up the
+    // shared price table (the OpenCode catalog uses the bare id).
+    if (model.contains('/')) {
+      final bare = model.substring(model.indexOf('/') + 1);
+      final viaBare = prices[bare];
+      if (viaBare != null) {
+        return ModelPrice(
+          model: model,
+          input: viaBare.input,
+          output: viaBare.output,
+          cacheRead: viaBare.cacheRead,
+          cacheWrite: viaBare.cacheWrite,
+          u: viaBare.u,
+        );
+      }
+    }
+    return null;
+  }
+
+  /// Display name for a Command Code slug from the provider catalog, or the
+  /// slug itself when unknown.
+  String commandNameFor(String slug) {
+    for (final e in commandCatalog) {
+      if (e.slug == slug) return e.name;
+    }
+    return slug;
+  }
+
+  /// The Command Code catalog entry for a slug, or null when unknown.
+  CommandCatalogEntry? commandEntryFor(String slug) {
+    for (final e in commandCatalog) {
+      if (e.slug == slug) return e;
+    }
+    return null;
+  }
+
+  /// The Command Code model slugs in catalog order.
+  List<String> get commandModelSlugs =>
+      [for (final e in commandCatalog) e.slug];
+
+  /// The Command Code GOAT price for a slug as a [ModelPrice] (with the
+  /// embedded monthly allowance), or null when the slug is unknown.
+  ModelPrice? commandPriceFor(String slug) {
+    final e = commandEntryFor(slug);
+    if (e == null || (e.input <= 0 && e.output <= 0)) return null;
+    return ModelPrice(
+      model: slug,
+      input: e.input,
+      output: e.output,
+      cacheRead: e.cacheRead,
+      cacheWrite: e.cacheWrite,
+      u: e.monthly,
+    );
+  }
+
+  /// The bare model id for a Command Code slug ("deepseek/deepseek-v4-flash"
+  /// → "deepseek-v4-flash") used to match the OpenCode catalog.
+  String bareModelFor(String slug) {
+    final idx = slug.indexOf('/');
+    return idx < 0 ? slug : slug.substring(idx + 1);
+  }
+
+  /// Maps an OpenCode model id to its matching Command Code slug by
+  /// normalized name, or null when no Command Code model corresponds.
+  ///
+  /// Normalization ignores case, dashes, spaces, dots, vendor prefixes and
+  /// any non-alphanumeric character, so "deepseek-v4-flash" matches
+  /// "deepseek/deepseek-v4-flash", "GPT 5.6 Luna" matches "gpt-5.6-luna", and
+  /// "mimo-v2.5" matches "xiaomi/mimo-v2.5". Returns the first Command Code
+  /// catalog entry whose normalized name equals the OpenCode model's.
+  String? commandSlugForOpen(String openModel) {
+    final target = normalizeModelName(openModel);
+    for (final e in commandCatalog) {
+      if (normalizeModelName(e.slug) == target) return e.slug;
+    }
+    return null;
+  }
+
+  /// Maps a Command Code slug to its matching OpenCode model id by
+  /// normalized name, or null when no OpenCode model corresponds.
+  String? openModelForCommand(String slug) {
+    final target = normalizeModelName(slug);
+    for (final m in models) {
+      if (normalizeModelName(m) == target) return m;
+    }
+    return null;
+  }
+
   /// Resolves the upstream protocol for [model], defaulting to "chat" for
-  /// unknown / uncatalogued models (ARCHITECTURE.md §2.1).
-  String protocolFor(String model) => modelProtocols[model] ?? 'chat';
+  /// unknown / uncatalogued models (ARCHITECTURE.md §2.1). The docs catalog
+  /// wins when present.
+  String protocolFor(String model) =>
+      modelCatalog[model]?.protocol.isNotEmpty == true
+          ? modelCatalog[model]!.protocol
+          : (modelProtocols[model] ?? 'chat');
+
+  /// The docs-derived catalog entry for [model], or null when absent.
+  ModelCatalogEntry? catalogFor(String model) => modelCatalog[model];
+
+  /// The AI SDK package for [model] (e.g. "@ai-sdk/openai-compatible"), or
+  /// null when the docs catalog has none.
+  String? sdkPackageFor(String model) =>
+      modelCatalog[model]?.sdkPackage.isNotEmpty == true
+          ? modelCatalog[model]!.sdkPackage
+          : null;
 
   factory AppState.fromJson(Map<String, dynamic> json) => AppState(
         version: json['version'] as String? ?? 'dev',
@@ -441,11 +832,39 @@ class AppState {
             .toList(),
         models: (json['models'] as List? ?? []).map((e) => e.toString()).toList(),
         modelProtocols: _parseProtocols(json['modelProtocols']),
+        prices: _parsePrices(json['prices']),
+        modelCatalog: _parseCatalog(json['modelCatalog']),
+        commandCatalog: (json['commandCatalog'] as List? ?? [])
+            .whereType<Map<String, dynamic>>()
+            .map(CommandCatalogEntry.fromJson)
+            .toList(),
       );
 
   static Map<String, String> _parseProtocols(dynamic raw) {
     if (raw is! Map<String, dynamic>) return const {};
     return raw.map((k, v) => MapEntry(k, v.toString()));
+  }
+
+  static Map<String, ModelPrice> _parsePrices(dynamic raw) {
+    if (raw is! Map<String, dynamic>) return const {};
+    final out = <String, ModelPrice>{};
+    raw.forEach((model, v) {
+      if (v is Map<String, dynamic>) {
+        out[model] = ModelPrice.fromJson(model, v);
+      }
+    });
+    return out;
+  }
+
+  static Map<String, ModelCatalogEntry> _parseCatalog(dynamic raw) {
+    if (raw is! Map<String, dynamic>) return const {};
+    final out = <String, ModelCatalogEntry>{};
+    raw.forEach((model, v) {
+      if (v is Map<String, dynamic>) {
+        out[model] = ModelCatalogEntry.fromJson(v);
+      }
+    });
+    return out;
   }
 
   Map<String, dynamic> toJson() => {
@@ -457,6 +876,9 @@ class AppState {
         'requests': requests.map((r) => r.toJson()).toList(),
         'models': models,
         'modelProtocols': modelProtocols,
+        'prices': prices.map((k, v) => MapEntry(k, v.toJson())),
+        'modelCatalog': modelCatalog.map((k, v) => MapEntry(k, v.toJson())),
+        'commandCatalog': commandCatalog.map((e) => e.toJson()).toList(),
       };
 
   AccountView? accountById(String id) {
@@ -475,6 +897,9 @@ class AppState {
     List<RequestRecord>? requests,
     List<String>? models,
     Map<String, String>? modelProtocols,
+    Map<String, ModelPrice>? prices,
+    Map<String, ModelCatalogEntry>? modelCatalog,
+    List<CommandCatalogEntry>? commandCatalog,
   }) =>
       AppState(
         version: version ?? this.version,
@@ -485,6 +910,9 @@ class AppState {
         requests: requests ?? this.requests,
         models: models ?? this.models,
         modelProtocols: modelProtocols ?? this.modelProtocols,
+        prices: prices ?? this.prices,
+        modelCatalog: modelCatalog ?? this.modelCatalog,
+        commandCatalog: commandCatalog ?? this.commandCatalog,
       );
 }
 

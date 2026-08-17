@@ -146,6 +146,8 @@ class _AccountCard extends ConsumerWidget {
         .where((r) => r.chain.isNotEmpty && r.chain.first == account.id)
         .map((r) => r.model)
         .toList();
+    final hasWildcard = state.routing.rules.any((r) => r.model == '*');
+    final routeCount = pinnedToThis.length + (hasWildcard ? 1 : 0);
 
     return Card(
       color: cardColor,
@@ -157,15 +159,25 @@ class _AccountCard extends ConsumerWidget {
           children: [
             Row(
               children: [
+                if (preferred) ...[
+                  Icon(Icons.radio_button_checked,
+                      color: Colors.green.shade700, size: 18),
+                  const SizedBox(width: 6),
+                ],
                 Expanded(
                   child: Text(account.name,
                       style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
                 ),
+                if (account.provider == ProviderKind.commandcode)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: _Badge(label: 'Command Code', color: Colors.indigo),
+                  ),
                 Text(account.keyMasked,
                     style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey.shade700)),
                 const SizedBox(width: 8),
                 if (preferred)
-                  _Badge(label: 'active', color: Colors.green)
+                  _Badge(label: 'active', color: Colors.green, filled: true)
                 else if (account.rateLimited)
                   const _Badge(label: 'rate-limited', color: Colors.red)
                 else if (account.invalid)
@@ -182,10 +194,22 @@ class _AccountCard extends ConsumerWidget {
             QuotaBar(window: account.quota.rolling, name: WindowName.rolling),
             QuotaBar(window: account.quota.weekly, name: WindowName.weekly),
             QuotaBar(window: account.quota.monthly, name: WindowName.monthly),
-            if (pinnedToThis.isNotEmpty) ...[
+            if (pinnedToThis.isNotEmpty || preferred) ...[
               const SizedBox(height: 4),
               Text(
-                'Pinned: ${pinnedToThis.join(', ')}${state.routing.rules.any((r) => r.model == '*') ? ' · default: global order' : ''}',
+                preferred
+                    ? (pinnedToThis.isEmpty
+                        ? 'Routes all un-pinned models (global order)'
+                        : 'Routes: ${pinnedToThis.join(', ')}'
+                            '${hasWildcard ? ' · + all other models' : ''}')
+                    : 'Pinned: ${pinnedToThis.join(', ')}${hasWildcard ? ' · default: global order' : ''}',
+                style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey.shade700),
+              ),
+            ],
+            if (preferred && routeCount == 0 && state.accounts.length > 1) ...[
+              const SizedBox(height: 2),
+              Text(
+                'No routing rules — all models use the global order (this account first).',
                 style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey.shade700),
               ),
             ],
@@ -197,16 +221,31 @@ class _AccountCard extends ConsumerWidget {
 }
 
 class _Badge extends StatelessWidget {
-  const _Badge({required this.label, required this.color});
+  const _Badge({required this.label, required this.color, this.filled = false});
 
   final String label;
   final Color color;
+  final bool filled;
 
   @override
   Widget build(BuildContext context) {
-    // Keep the vivid color for the tinted pill background but darken the text
-    // (~40% toward black) so labelSmall text stays ≥4.5:1 against the light
-    // tint (e.g. green → green.shade800-ish, red → red.shade800-ish).
+    // Filled badges (e.g. the ACTIVE chip) use the vivid color for the pill
+    // with white text; tinted badges darken the text ~40% toward black so it
+    // stays ≥4.5:1 against the light tint.
+    if (filled) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Text(label.toUpperCase(),
+            style: Theme.of(context)
+                .textTheme
+                .labelSmall
+                ?.copyWith(color: Colors.white, fontWeight: FontWeight.w800)),
+      );
+    }
     final textColor = Color.lerp(color, Colors.black, 0.4)!;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),

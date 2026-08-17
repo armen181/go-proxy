@@ -139,7 +139,7 @@ func buildProxy(t *testing.T, z *zenMock, accts []config.Account, rules []config
 	cfg.Settings = settings
 	live := config.NewLiveConfig(cfg)
 
-	reg := accounts.NewRegistry(client)
+	reg := accounts.NewRegistry(client, nil)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)

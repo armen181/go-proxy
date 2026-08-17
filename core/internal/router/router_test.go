@@ -13,7 +13,7 @@ import (
 // buildRegistry creates a registry with the given ids and per-account quotas.
 func buildRegistry(t *testing.T, ids []string, quotaByID map[string]quota.Usage) *accounts.Registry {
 	t.Helper()
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL))
+	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
 	cfg := config.New()
 	for _, id := range ids {
 		cfg.Accounts = append(cfg.Accounts, config.Account{ID: id, Name: id, Key: "sk-" + id, Enabled: true})

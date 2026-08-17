@@ -4,6 +4,9 @@ import 'package:goproxy_app/core/format.dart';
 import 'package:goproxy_app/core/models.dart';
 import 'package:goproxy_app/widgets/quota_bar.dart';
 
+// A const epoch-ish DateTime for window resetsAt fields in tests.
+final _e = DateTime(2026, 8, 17);
+
 void main() {
   group('quotaLevel color semantics (ARCHITECTURE.md §6.2)', () {
     test('<80% is green (low)', () {
@@ -140,6 +143,26 @@ void main() {
     test(r'monthly 92% → $55.2/$60', () {
       final w = QuotaWindow(status: 'ok', percent: 92, resetsAt: DateTime.fromMillisecondsSinceEpoch(0));
       expect(dollarEstimate(w, WindowName.monthly), r'$55.2/$60');
+    });
+  });
+  group('QuotaWindow allowance (CommandCode caps)', () {
+    test('effectiveAllowance uses upstream allowance when present', () {
+      final w = QuotaWindow(
+          status: 'ok', percent: 10.6, resetsAt: _e, allowance: 35);
+      expect(w.effectiveAllowance(WindowName.weekly), 35);
+    });
+
+    test('effectiveAllowance falls back to built-in defaults', () {
+      final w = QuotaWindow(status: 'ok', percent: 5, resetsAt: _e);
+      expect(w.effectiveAllowance(WindowName.rolling), 12);
+      expect(w.effectiveAllowance(WindowName.weekly), 30);
+      expect(w.effectiveAllowance(WindowName.monthly), 60);
+    });
+
+    test('dollarEstimate uses the upstream allowance', () {
+      final w = QuotaWindow(
+          status: 'ok', percent: 10.6, resetsAt: _e, allowance: 35);
+      expect(dollarEstimate(w, WindowName.weekly), r'$3.7/$35');
     });
   });
 }

@@ -38,12 +38,42 @@ const (
 	MaxSwitchThreshold = 1.00
 )
 
-// Account is one managed OpenCode Go subscription.
+// ProviderKind identifies the upstream provider an account belongs to.
+type ProviderKind string
+
+const (
+	// ProviderOpenCode is the OpenCode Go Zen API (default).
+	ProviderOpenCode ProviderKind = "opencode"
+	// ProviderCommandCode is the Command Code gateway (api.commandcode.ai).
+	ProviderCommandCode ProviderKind = "commandcode"
+)
+
+// Valid reports whether p is a known provider kind. Empty (unset) is valid —
+// Normalize defaults it to opencode.
+func (p ProviderKind) Valid() bool {
+	switch p {
+	case "", ProviderOpenCode, ProviderCommandCode:
+		return true
+	default:
+		return false
+	}
+}
+
+// String renders the provider kind (used for display).
+func (p ProviderKind) String() string {
+	if p == "" {
+		return string(ProviderOpenCode)
+	}
+	return string(p)
+}
+
+// Account is one managed subscription (OpenCode Go or Command Code).
 type Account struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Key     string `json:"key"`
-	Enabled bool   `json:"enabled"`
+	ID       string       `json:"id"`
+	Name     string       `json:"name"`
+	Key      string       `json:"key"`
+	Enabled  bool         `json:"enabled"`
+	Provider ProviderKind `json:"provider,omitempty"`
 }
 
 // RoutingRule pins a model (or "*" for the wildcard rule) to an ordered
@@ -172,6 +202,10 @@ func (c *Config) Normalize() *Config {
 		if c.Accounts[i].ID == "" {
 			c.Accounts[i].ID = newID()
 		}
+		// Default the provider to opencode (backward-compatible).
+		if c.Accounts[i].Provider == "" {
+			c.Accounts[i].Provider = ProviderOpenCode
+		}
 	}
 	return c
 }
@@ -201,6 +235,9 @@ func (c *Config) Validate() error {
 		}
 		if a.Key == "" {
 			return fmt.Errorf("account %q has empty key", a.ID)
+		}
+		if !a.Provider.Valid() {
+			return fmt.Errorf("account %q has invalid provider %q", a.ID, a.Provider)
 		}
 	}
 	for _, rule := range c.Routing {

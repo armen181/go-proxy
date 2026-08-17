@@ -25,6 +25,12 @@ type Window struct {
 	Status   string    `json:"status"`  // "ok" | "rate-limited"
 	Percent  float64   `json:"percent"` // 0–100
 	ResetsAt time.Time `json:"resetsAt"`
+	// Allowance is the USD cap for this window (display-only: used to derive
+	// the $X/$Y estimate from the percent). Zero means "unknown" — the client
+	// falls back to its built-in per-provider allowance. OpenCode Go fills it
+	// from the docs (§2.2: $12/$30/$60); Command Code fills it from the live
+	// credits response ($14 five-hour / $35 weekly / spent+remaining monthly).
+	Allowance float64 `json:"allowance,omitempty"`
 }
 
 // Usage is the full quota snapshot for one account.

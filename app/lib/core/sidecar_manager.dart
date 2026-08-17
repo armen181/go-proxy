@@ -192,10 +192,15 @@ class SidecarManager {
   }
 
   /// Waits until the core reports healthy (or gives up after [timeout]).
+  /// Fails fast when the core is in a crash loop with a fatal startup error
+  /// (e.g. the proxy port is already bound) so the UI never spins for the
+  /// full timeout.
   Future<bool> waitUntilReady({Duration timeout = const Duration(seconds: 30)}) async {
     await start();
     final deadline = DateTime.now().add(timeout);
     while (DateTime.now().isBefore(deadline)) {
+      final err = lastCrashError;
+      if (err != null && err.contains('already in use')) return false;
       if (await _isHealthy()) return true;
       await Future<void>.delayed(const Duration(milliseconds: 300));
     }
@@ -238,6 +243,18 @@ class SidecarManager {
       process.stdout.transform(utf8.decoder).listen((_) {});
       process.stderr.transform(utf8.decoder).listen((line) {
         debugPrint('goproxyd: $line');
+        // Surface fatal startup errors (e.g. proxy port already bound by
+        // another instance) so the UI can explain instead of showing a
+        // spinner. The core exits right after logging these.
+        if (line.contains('bind: address already in use') ||
+            line.contains('listen tcp')) {
+          final port = _ports.proxyPort;
+          _lastCrashError =
+              'Port $port is already in use — another GoProxy instance (or '
+              'another program) may be running. Close it or change the proxy '
+              'port in Settings.';
+          _emit(SidecarStatus.crashed, _lastCrashError!);
+        }
       });
 
       _startHealthLoop();

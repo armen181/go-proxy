@@ -85,17 +85,19 @@ class AdminApiClient {
         .toList();
   }
 
-  /// Creates an account; the core validates the key via an upstream usage
-  /// probe before persisting. Returns the created account view.
+  /// Creates an account; the core validates the key via the provider's
+  /// upstream usage probe before persisting. Returns the created account view.
   Future<AccountView> createAccount({
     required String name,
     required String key,
     bool enabled = true,
+    ProviderKind provider = ProviderKind.opencode,
   }) async {
     final data = await _request(() => _dio.post('/api/accounts', data: {
           'name': name,
           'key': key,
           'enabled': enabled,
+          'provider': provider.wire,
         }));
     return AccountView.fromJson(data as Map<String, dynamic>);
   }
@@ -106,12 +108,14 @@ class AdminApiClient {
     String? name,
     String? key,
     bool? enabled,
+    ProviderKind? provider,
   }) async {
     final data = await _request(() => _dio.put('/api/accounts', data: {
           'id': id,
           'name': ?name,
           if (key != null && key.isNotEmpty) 'key': key,
           'enabled': ?enabled,
+          if (provider != null) 'provider': provider.wire,
         }));
     return AccountView.fromJson(data as Map<String, dynamic>);
   }
@@ -129,19 +133,91 @@ class AdminApiClient {
   /// Pre-save connection test for an arbitrary (not-yet-saved) key.
   ///
   /// The core has no "probe arbitrary key" endpoint, so this mirrors the
-  /// core's own create-time validation: `GET /v1/usage` with the key (the
-  /// authoritative quota source, ARCHITECTURE.md §2.3). Display-only — the key
-  /// is never persisted by the app and the core re-validates on save.
-  Future<Map<String, dynamic>> testKey(String key) async {
+  /// core's own create-time validation: for opencode it is `GET /v1/usage`
+  /// with the key (the authoritative quota source, ARCHITECTURE.md §2.3); for
+  /// commandcode it is `GET /alpha/billing/credits`. Display-only — the key is
+  /// never persisted by the app and the core re-validates on save.
+  Future<Map<String, dynamic>> testKey(String key, {ProviderKind provider = ProviderKind.opencode}) async {
     final dio = Dio(BaseOptions(
-      baseUrl: 'https://opencode.ai/zen/go',
+      baseUrl: provider == ProviderKind.commandcode
+          ? 'https://api.commandcode.ai'
+          : 'https://opencode.ai/zen/go',
       connectTimeout: const Duration(seconds: 10),
       receiveTimeout: const Duration(seconds: 10),
     ));
     try {
-      final res = await dio.get('/v1/usage',
+      final path = provider == ProviderKind.commandcode
+          ? '/alpha/billing/credits'
+          : '/v1/usage';
+      final res = await dio.get(path,
           options: Options(headers: {'Authorization': 'Bearer $key'}));
       final data = (res.data as Map<String, dynamic>?) ?? {};
+      if (provider == ProviderKind.commandcode) {
+        // Map the CommandCode credits shape onto the usage view the wizard
+        // displays (fiveHour→rolling, weekly, monthly). Monthly percent is
+        // spent/(spent+remaining) from the usage summary (best-effort).
+        final wl = (data['windowLimits'] as Map<String, dynamic>?) ?? {};
+        final fiveHour = (wl['fiveHour'] as Map<String, dynamic>?) ?? {};
+        final weekly = (wl['weekly'] as Map<String, dynamic>?) ?? {};
+        final credits = (data['credits'] as Map<String, dynamic>?) ?? {};
+        double pct(double used, double cap) =>
+            cap > 0 ? (used / cap * 100).clamp(0, 100).toDouble() : 0.0;
+        final remaining = ((credits['monthlyCredits'] as num?) ?? 0) +
+            ((credits['purchasedCredits'] as num?) ?? 0) +
+            ((credits['freeCredits'] as num?) ?? 0);
+
+        // Monthly spend from /alpha/usage/summary (best-effort; ignore errors).
+        double spent = 0;
+        try {
+          final sum = await dio.get('/alpha/usage/summary',
+              options: Options(headers: {'Authorization': 'Bearer $key'}));
+          final s = (sum.data as Map<String, dynamic>?) ?? {};
+          spent = (s['totalCost'] as num?)?.toDouble() ?? 0;
+        } catch (_) {
+          // fall back to credits-only (monthly percent 0 while credits remain)
+        }
+
+        var monthlyPct = 0.0;
+        var monthlyAllowance = remaining;
+        if (remaining <= 0) {
+          monthlyPct = 100;
+        } else if (spent > 0) {
+          final total = spent + remaining;
+          if (total > 0) {
+            monthlyPct = (spent / total * 100).clamp(0, 100).toDouble();
+            monthlyAllowance = total;
+          }
+        }
+        return {
+          'ok': true,
+          'usage': {
+            'rolling': {
+              'status': (fiveHour['exceeded'] == true) ? 'rate-limited' : 'ok',
+              'percent': pct((fiveHour['used'] as num?)?.toDouble() ?? 0,
+                  (fiveHour['cap'] as num?)?.toDouble() ?? 0),
+              'resetsAt':
+                  DateTime.fromMillisecondsSinceEpoch((fiveHour['resetAt'] as num?)?.toInt() ?? 0)
+                      .toIso8601String(),
+              'allowance': (fiveHour['cap'] as num?)?.toDouble() ?? 0,
+            },
+            'weekly': {
+              'status': (weekly['exceeded'] == true) ? 'rate-limited' : 'ok',
+              'percent': pct((weekly['used'] as num?)?.toDouble() ?? 0,
+                  (weekly['cap'] as num?)?.toDouble() ?? 0),
+              'resetsAt':
+                  DateTime.fromMillisecondsSinceEpoch((weekly['resetAt'] as num?)?.toInt() ?? 0)
+                      .toIso8601String(),
+              'allowance': (weekly['cap'] as num?)?.toDouble() ?? 0,
+            },
+            'monthly': {
+              'status': remaining <= 0 ? 'rate-limited' : 'ok',
+              'percent': monthlyPct,
+              'resetsAt': DateTime.fromMillisecondsSinceEpoch(0).toIso8601String(),
+              'allowance': monthlyAllowance,
+            },
+          },
+        };
+      }
       return {'ok': true, 'usage': data['usage'] ?? data};
     } on DioException catch (e) {
       final status = e.response?.statusCode ?? 0;
@@ -213,6 +289,13 @@ class AdminApiClient {
   /// refreshed catalog: `{ok, count, models, modelProtocols}`.
   Future<Map<String, dynamic>> refreshModels() async {
     final data = await _request(() => _dio.post('/api/actions/refresh-models'));
+    return (data as Map<String, dynamic>?) ?? const {};
+  }
+
+  /// Force the docs catalog (opencode.ai/docs/go) to re-fetch immediately.
+  /// Returns `{ok, count}`.
+  Future<Map<String, dynamic>> refreshCatalog() async {
+    final data = await _request(() => _dio.post('/api/actions/refresh-catalog'));
     return (data as Map<String, dynamic>?) ?? const {};
   }
 

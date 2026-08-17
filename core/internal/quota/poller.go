@@ -2,10 +2,13 @@ package quota
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"math/rand"
 	"sync"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
 )
 
 // Event names emitted by the Poller (consumed by the SSE fan-out).
@@ -30,13 +33,15 @@ type PollerSource interface {
 
 // AccountRef is the minimal account identity the poller needs.
 type AccountRef struct {
-	ID      string
-	Name    string
-	Key     string
-	Enabled bool
+	ID       string
+	Name     string
+	Key      string
+	Enabled  bool
+	Provider config.ProviderKind
 }
 
-// UsageFetcher fetches quota usage for a key. upstream.Client implements it.
+// UsageFetcher fetches quota usage for a key. upstream.Client and
+// upstream.CommandClient implement it.
 type UsageFetcher interface {
 	Usage(ctx context.Context, key string) (Usage, error)
 }
@@ -55,6 +60,9 @@ type PollerOptions struct {
 	OnStateChange func(accountID string, prev, next State)
 	// OnError is called for poll failures (for logging; never contains keys).
 	OnError func(accountID string, err error)
+	// CommandFetch fetches usage for Command Code accounts. When nil,
+	// commandcode accounts are skipped by the poller.
+	CommandFetch UsageFetcher
 	// Logger receives poller log lines; default: log.Default().
 	Logger *log.Logger
 }
@@ -238,7 +246,15 @@ func (p *Poller) pollAccount(id string, forced bool) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	u, err := p.fetch.Usage(ctx, acct.Key)
+	fetcher := p.fetch
+	if acct.Provider == config.ProviderCommandCode {
+		fetcher = p.opts.CommandFetch
+	}
+	if fetcher == nil {
+		p.src.ApplyPollFailure(id, fmt.Errorf("no usage fetcher for provider %q", acct.Provider))
+		return
+	}
+	u, err := fetcher.Usage(ctx, acct.Key)
 	if err != nil {
 		p.mu.Lock()
 		next := backoff * 2

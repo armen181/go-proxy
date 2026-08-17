@@ -19,18 +19,19 @@ import (
 
 // Account is one managed subscription.
 type Account struct {
-	ID            string           `json:"id"`
-	Name          string           `json:"name"`
-	Key           string           `json:"-"` // never serialized; in-memory only
-	Enabled       bool             `json:"enabled"`
-	State         quota.State      `json:"state"`
-	Quota         quota.Usage      `json:"quota"`
-	CooldownUntil time.Time        `json:"cooldownUntil"`
-	CooldownLimit quota.WindowName `json:"cooldownLimit"`
-	Invalid       bool             `json:"invalid"`
-	InvalidMsg    string           `json:"invalidMsg"`
-	LastChecked   time.Time        `json:"lastChecked"`
-	UpdatedAt     time.Time        `json:"updatedAt"`
+	ID            string              `json:"id"`
+	Name          string              `json:"name"`
+	Key           string              `json:"-"` // never serialized; in-memory only
+	Enabled       bool                `json:"enabled"`
+	Provider      config.ProviderKind `json:"provider,omitempty"`
+	State         quota.State         `json:"state"`
+	Quota         quota.Usage         `json:"quota"`
+	CooldownUntil time.Time           `json:"cooldownUntil"`
+	CooldownLimit quota.WindowName    `json:"cooldownLimit"`
+	Invalid       bool                `json:"invalid"`
+	InvalidMsg    string              `json:"invalidMsg"`
+	LastChecked   time.Time           `json:"lastChecked"`
+	UpdatedAt     time.Time           `json:"updatedAt"`
 }
 
 // IsHealthy reports whether the account is currently eligible for routing:
@@ -72,16 +73,20 @@ type Registry struct {
 	accounts  map[string]*Account
 	order     []string
 	client    *upstream.Client
+	command   *upstream.CommandClient
 	threshold float64
 	onChange  func()
 }
 
-// NewRegistry builds an empty registry bound to an upstream client (used for
-// key validation probes).
-func NewRegistry(client *upstream.Client) *Registry {
+// NewRegistry builds an empty registry bound to the upstream clients (used
+// for key validation probes and quota polling). commandClient may be nil
+// when the Command Code provider is not configured; commandcode accounts
+// then fail probes with a clear error.
+func NewRegistry(client *upstream.Client, commandClient *upstream.CommandClient) *Registry {
 	return &Registry{
 		accounts:  map[string]*Account{},
 		client:    client,
+		command:   commandClient,
 		threshold: config.DefaultSwitchThreshold,
 	}
 }
@@ -127,12 +132,17 @@ func (r *Registry) ApplyConfig(cfg *config.Config) {
 	r.accounts = make(map[string]*Account, len(cfg.Accounts))
 	r.order = r.order[:0]
 	for _, ac := range cfg.Accounts {
+		provider := ac.Provider
+		if provider == "" {
+			provider = config.ProviderOpenCode
+		}
 		r.accounts[ac.ID] = &Account{
-			ID:      ac.ID,
-			Name:    ac.Name,
-			Key:     ac.Key,
-			Enabled: ac.Enabled,
-			State:   quota.StateUnknown,
+			ID:       ac.ID,
+			Name:     ac.Name,
+			Key:      ac.Key,
+			Enabled:  ac.Enabled,
+			Provider: provider,
+			State:    quota.StateUnknown,
 		}
 		r.order = append(r.order, ac.ID)
 	}
@@ -151,21 +161,27 @@ func (r *Registry) ConfigAccounts() []config.Account {
 		if a == nil {
 			continue
 		}
-		out = append(out, config.Account{ID: a.ID, Name: a.Name, Key: a.Key, Enabled: a.Enabled})
+		out = append(out, config.Account{ID: a.ID, Name: a.Name, Key: a.Key, Enabled: a.Enabled, Provider: a.Provider})
 	}
 	return out
 }
 
-// Add validates the key against the upstream usage endpoint and creates the
-// account. It returns the created account.
-func (r *Registry) Add(ctx context.Context, name, key string, enabled bool) (*Account, error) {
+// Add validates the key against the account's provider usage endpoint and
+// creates the account. It returns the created account.
+func (r *Registry) Add(ctx context.Context, name, key string, enabled bool, provider config.ProviderKind) (*Account, error) {
 	if strings.TrimSpace(key) == "" {
 		return nil, errors.New("key is required")
 	}
 	if strings.TrimSpace(name) == "" {
 		return nil, errors.New("name is required")
 	}
-	probe, err := r.Probe(ctx, key)
+	if provider == "" {
+		provider = config.ProviderOpenCode
+	}
+	if !provider.Valid() {
+		return nil, fmt.Errorf("invalid provider %q", provider)
+	}
+	probe, err := r.Probe(ctx, key, provider)
 	if err != nil {
 		return nil, fmt.Errorf("key validation failed: %w", err)
 	}
@@ -175,6 +191,7 @@ func (r *Registry) Add(ctx context.Context, name, key string, enabled bool) (*Ac
 		Name:        name,
 		Key:         key,
 		Enabled:     enabled,
+		Provider:    provider,
 		State:       quota.Classify(probe.Usage, r.threshold),
 		Quota:       probe.Usage,
 		LastChecked: time.Now().UTC(),
@@ -190,9 +207,12 @@ func (r *Registry) Add(ctx context.Context, name, key string, enabled bool) (*Ac
 
 // AddKnown inserts an account without probing (startup path; quota is filled
 // by the poller).
-func (r *Registry) AddKnown(name, key string, enabled bool) *Account {
+func (r *Registry) AddKnown(name, key string, enabled bool, provider config.ProviderKind) *Account {
+	if provider == "" {
+		provider = config.ProviderOpenCode
+	}
 	id := newID()
-	acct := &Account{ID: id, Name: name, Key: key, Enabled: enabled, State: quota.StateUnknown}
+	acct := &Account{ID: id, Name: name, Key: key, Enabled: enabled, Provider: provider, State: quota.StateUnknown}
 	r.mu.Lock()
 	r.accounts[id] = acct
 	r.order = append(r.order, id)
@@ -207,6 +227,7 @@ type UpdatePatch struct {
 	Name          *string
 	Key           *string
 	Enabled       *bool
+	Provider      *config.ProviderKind
 	Cooldown      *time.Time
 	ClearCooldown bool
 }
@@ -227,6 +248,13 @@ func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
 	}
 	if patch.Enabled != nil {
 		a.Enabled = *patch.Enabled
+	}
+	if patch.Provider != nil && *patch.Provider != "" {
+		if !patch.Provider.Valid() {
+			r.mu.Unlock()
+			return nil, fmt.Errorf("invalid provider %q", *patch.Provider)
+		}
+		a.Provider = *patch.Provider
 	}
 	if patch.ClearCooldown {
 		a.CooldownUntil = time.Time{}
@@ -308,9 +336,26 @@ func (r *Registry) SetOrder(ids []string) error {
 	return nil
 }
 
-// Probe validates a key against the upstream usage endpoint and returns the
-// workspace + usage snapshot.
-func (r *Registry) Probe(ctx context.Context, key string) (ProbeResult, error) {
+// Probe validates a key against the account's provider usage endpoint and
+// returns the usage snapshot.
+func (r *Registry) Probe(ctx context.Context, key string, provider config.ProviderKind) (ProbeResult, error) {
+	if provider == "" {
+		provider = config.ProviderOpenCode
+	}
+	if provider == config.ProviderCommandCode {
+		if r.command == nil {
+			return ProbeResult{}, errors.New("commandcode provider not configured (no command client)")
+		}
+		u, err := r.command.Usage(ctx, key)
+		if err != nil {
+			var ue *upstream.Error
+			if errors.As(err, &ue) && ue.IsAuthError() {
+				return ProbeResult{}, fmt.Errorf("invalid key (commandcode auth error): %s", ue.Message)
+			}
+			return ProbeResult{}, err
+		}
+		return ProbeResult{Usage: u}, nil
+	}
 	u, err := r.client.Usage(ctx, key)
 	if err != nil {
 		var ue *upstream.Error
@@ -330,13 +375,23 @@ func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
 	if !ok {
 		return ProbeResult{}, ErrNotFound
 	}
-	pr, err := r.Probe(ctx, a.Key)
+	pr, err := r.Probe(ctx, a.Key, a.Provider)
 	if err != nil {
 		return pr, err
 	}
-	// Catalog fetch is public; verifies network path to Zen.
-	if _, err := r.client.ModelsForce(ctx); err != nil {
-		return pr, fmt.Errorf("catalog fetch failed: %w", err)
+	// Catalog fetch verifies the network path to the provider.
+	switch a.Provider {
+	case config.ProviderCommandCode:
+		if r.command == nil {
+			return pr, fmt.Errorf("commandcode provider not configured")
+		}
+		if _, err := r.command.Models(ctx, a.Key); err != nil {
+			return pr, fmt.Errorf("catalog probe failed: %w", err)
+		}
+	default:
+		if _, err := r.client.ModelsForce(ctx); err != nil {
+			return pr, fmt.Errorf("catalog fetch failed: %w", err)
+		}
 	}
 	r.mu.Lock()
 	a.LastChecked = time.Now().UTC()
@@ -418,7 +473,7 @@ func (r *Registry) PollerAccounts() []quota.AccountRef {
 	out := make([]quota.AccountRef, 0, len(r.order))
 	for _, id := range r.order {
 		if a := r.accounts[id]; a != nil {
-			out = append(out, quota.AccountRef{ID: a.ID, Name: a.Name, Key: a.Key, Enabled: a.Enabled})
+			out = append(out, quota.AccountRef{ID: a.ID, Name: a.Name, Key: a.Key, Enabled: a.Enabled, Provider: a.Provider})
 		}
 	}
 	return out
@@ -496,6 +551,7 @@ func (r *Registry) SnapshotForState() []SnapshotAccount {
 				ID:            a.ID,
 				Name:          a.Name,
 				Enabled:       a.Enabled,
+				Provider:      a.Provider,
 				State:         a.State,
 				Quota:         a.Quota,
 				CooldownUntil: a.CooldownUntil,
@@ -509,13 +565,14 @@ func (r *Registry) SnapshotForState() []SnapshotAccount {
 // SnapshotAccount is the non-secret view of an account persisted to state.json
 // so the tray is correct before the first poll completes.
 type SnapshotAccount struct {
-	ID            string      `json:"id"`
-	Name          string      `json:"name"`
-	Enabled       bool        `json:"enabled"`
-	State         quota.State `json:"state"`
-	Quota         quota.Usage `json:"quota"`
-	CooldownUntil time.Time   `json:"cooldownUntil,omitempty"`
-	Invalid       bool        `json:"invalid,omitempty"`
+	ID            string              `json:"id"`
+	Name          string              `json:"name"`
+	Enabled       bool                `json:"enabled"`
+	Provider      config.ProviderKind `json:"provider,omitempty"`
+	State         quota.State         `json:"state"`
+	Quota         quota.Usage         `json:"quota"`
+	CooldownUntil time.Time           `json:"cooldownUntil,omitempty"`
+	Invalid       bool                `json:"invalid,omitempty"`
 }
 
 // RestoreState applies a persisted state snapshot to accounts whose quota is
