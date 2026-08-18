@@ -28,7 +28,13 @@
     download: '<path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 21h16"/>',
     drag: '<circle cx="9" cy="6" r="1.3"/><circle cx="15" cy="6" r="1.3"/><circle cx="9" cy="12" r="1.3"/><circle cx="15" cy="12" r="1.3"/><circle cx="9" cy="18" r="1.3"/><circle cx="15" cy="18" r="1.3"/>',
     pause: '<rect x="6" y="4" width="4" height="16" rx="1.5"/><rect x="14" y="4" width="4" height="16" rx="1.5"/>',
-    play: '<path d="M7 4.5v15l12-7.5z"/>'
+    play: '<path d="M7 4.5v15l12-7.5z"/>',
+    edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/>',
+    trash: '<path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/>',
+    'chevron-up': '<path d="m6 14 6-6 6 6"/>',
+    'chevron-down': '<path d="m6 10 6 6 6-6"/>',
+    infinity: '<path d="M6 8.5c-2.2 0-3.5 1.6-3.5 3.5S3.8 15.5 6 15.5c3.5 0 4.5-7 8-7 2.2 0 3.5 1.6 3.5 3.5S16.2 15.5 14 15.5c-3.5 0-4.5-7-8-7z"/>',
+    route: '<circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M8.5 19H14a4 4 0 0 0 0-8H10a4 4 0 0 1 0-8h5.5"/>'
   };
 
   window.ICONS = PATHS;

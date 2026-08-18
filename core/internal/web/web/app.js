@@ -268,6 +268,11 @@
     // --- logout button ---
     $('#logout-btn').addEventListener('click', doLogout);
 
+    // --- close kebab menus when clicking anywhere outside one ---
+    document.addEventListener('click', function (e) {
+      if (!e.target.closest('.kebab-wrap')) closeKebabs();
+    });
+
     // --- login form ---
     var form = $('#login-form');
     var err = $('#login-error');
@@ -630,10 +635,949 @@
   });
 
   registerView('statistics', renderStatisticsView);
-  registerView('accounts', stubView(6, 'Accounts'));
-  registerView('routing', stubView(7, 'Routing'));
+  registerView('accounts', renderAccountsView);
+  registerView('routing', renderRoutingView);
   registerView('settings', stubView(8, 'Settings'));
   registerView('models', stubView(9, 'Models'));
+
+  // ------------------------------------------------------------------
+  // Accounts (Phase 5): Providers + Users panes.
+  // ------------------------------------------------------------------
+  var accountsPane = 'providers'; // 'providers' | 'users' (persisted)
+
+  // renderAccountsView is the accounts view renderer. It re-renders the whole
+  // pane on every state change (state.onState → renderView).
+  function renderAccountsView(d) {
+    var html = '<div class="view-header">' +
+      '<div><h2>Accounts</h2>' +
+      '<p class="view-sub">Provider subscriptions and API users</p></div></div>' +
+      '<div class="pane-toggle" data-role="accounts-pane">' +
+      '<button class="pane-btn' + (accountsPane === 'providers' ? ' active' : '') + '" data-pane="providers">Providers</button>' +
+      '<button class="pane-btn' + (accountsPane === 'users' ? ' active' : '') + '" data-pane="users">Users</button>' +
+      '</div>';
+    html += accountsPane === 'users' ? usersPane(d) : providersPane(d);
+    viewEl.innerHTML = html;
+    wireAccountsPane();
+    if (accountsPane === 'providers') wireProvidersPane();
+    else wireUsersPane();
+  }
+
+  function wireAccountsPane() {
+    $$('.pane-toggle[data-role="accounts-pane"] .pane-btn').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        accountsPane = btn.getAttribute('data-pane');
+        renderView();
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Providers pane
+  // ------------------------------------------------------------------
+  function providersPane(d) {
+    var accounts = (d && d.accounts) || [];
+    var preferred = (d && d.routing && d.routing.preferred) || '';
+    var html = '<div class="view-header">' +
+      '<div><h2>Priority order</h2><p class="view-sub">(drag to reorder)</p></div>' +
+      '<div class="view-actions">' +
+      '<button class="btn btn-primary" id="acct-add"><span>' + icon('plus', 15) + '</span> Add account</button>' +
+      '</div></div>';
+    if (!accounts.length) {
+      return html + '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
+        '<h3>No accounts yet</h3>' +
+        '<p>Add your first OpenCode Go or Command Code key. Accounts are probed and validated before they can serve traffic.</p></div>';
+    }
+    html += '<div class="account-list" data-role="account-list">';
+    accounts.forEach(function (a, i) {
+      html += accountRow(a, i, preferred);
+    });
+    html += '</div>';
+    return html;
+  }
+
+  function accountRow(a, i, preferredId) {
+    var chips = '';
+    if (a.provider === 'commandcode') {
+      chips += '<span class="chip chip-indigo">command</span>';
+    }
+    if (preferredId && preferredId === a.id) {
+      chips += '<span class="chip chip-green">preferred</span>';
+    }
+    var st = accountStatus(a);
+    if (st === 'rate-limited') chips += '<span class="chip chip-red">rate-limited</span>';
+
+    var labels = '';
+    if (!a.enabled) labels += '<span class="dt-sub muted">paused</span>';
+    if (a.invalid) labels += '<span class="dt-sub err">invalid key</span>';
+
+    return '<div class="account-row" draggable="true" data-id="' + escapeHtml(a.id) + '" data-i="' + i + '">' +
+      '<span class="drag-handle">' + icon('drag', 18) + '</span>' +
+      '<div class="ar-main">' +
+      '<div class="ar-title">' + escapeHtml(a.name) + ' ' + chips + '</div>' +
+      '<div class="ar-sub"><span class="mono">' + escapeHtml(a.keyMasked || '') + '</span> ' + labels + '</div>' +
+      '</div>' +
+      '<div class="ar-actions">' +
+      '<button class="icon-btn" data-action="reveal" data-id="' + escapeHtml(a.id) + '" title="Reveal key" aria-label="Reveal key">' + icon('eye', 16) + '</button>' +
+      '<div class="kebab-wrap">' +
+      '<button class="icon-btn kebab-btn" data-action="kebab" data-id="' + escapeHtml(a.id) + '" aria-label="Account menu">' + icon('dots', 16) + '</button>' +
+      '<div class="kebab-menu" hidden>' +
+      '<button class="kebab-item" data-action="edit">' + icon('edit', 14) + ' Edit</button>' +
+      '<button class="kebab-item" data-action="pause">' + icon(a.enabled ? 'pause' : 'play', 14) + ' ' + (a.enabled ? 'Pause' : 'Resume') + '</button>' +
+      '<button class="kebab-item kebab-danger" data-action="delete">' + icon('trash', 14) + ' Delete</button>' +
+      '</div></div>' +
+      '</div></div>';
+  }
+
+  // wireProvidersPane binds drag-and-drop, reveal, kebab + wizard triggers.
+  function wireProvidersPane() {
+    var add = $('#acct-add');
+    if (add) add.addEventListener('click', function () { openAccountWizard(null); });
+
+    var list = $('[data-role="account-list"]');
+    if (!list) return;
+    var dragId = null;
+
+    $$('.account-row', list).forEach(function (row) {
+      row.addEventListener('dragstart', function (e) {
+        dragId = row.getAttribute('data-id');
+        row.classList.add('dragging');
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', dragId);
+      });
+      row.addEventListener('dragend', function () {
+        row.classList.remove('dragging');
+        $$('.account-row', list).forEach(function (r) { r.classList.remove('drag-over'); });
+      });
+      row.addEventListener('dragover', function (e) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        row.classList.add('drag-over');
+      });
+      row.addEventListener('dragleave', function () {
+        row.classList.remove('drag-over');
+      });
+      row.addEventListener('drop', function (e) {
+        e.preventDefault();
+        row.classList.remove('drag-over');
+        if (!dragId) return;
+        var rows = $$('.account-row', list);
+        var from = rows.map(function (r) { return r.getAttribute('data-id'); }).indexOf(dragId);
+        var to = rows.indexOf(row);
+        if (from < 0 || to < 0 || from === to) return;
+        var order = rows.map(function (r) { return r.getAttribute('data-id'); });
+        order.splice(to, 1);
+        order.splice(from, 0, dragId);
+        api.put('/api/accounts/order', { order: order }).then(function () {
+          state.refresh();
+          toast('Priority order saved', 'success');
+        }).catch(function (e) {
+          toast('Reorder failed: ' + ((e && e.data && e.data.error) || 'error'), 'error');
+        });
+      });
+    });
+
+    // Row-level icon buttons (delegated — rows re-render on reorder).
+    list.addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-action]');
+      if (!btn) return;
+      var id = btn.getAttribute('data-id');
+      if (id === null) return; // kebab menu items carry no data-id; handled below
+      var action = btn.getAttribute('data-action');
+      var acct = state.accountById(id);
+      if (!acct) return;
+      if (action === 'reveal') revealKey(acct);
+      else if (action === 'kebab') toggleKebab(btn);
+      else if (action === 'edit') openAccountWizard(acct);
+      else if (action === 'pause') {
+        api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
+          state.refresh();
+          toast(acct.enabled ? 'Account paused' : 'Account resumed', 'success');
+        }).catch(function (err) {
+          toast('Update failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+        });
+      } else if (action === 'delete') {
+        confirmDialog('Remove "' + acct.name + '"? This cannot be undone.', {
+          title: 'Delete account?', confirmLabel: 'Delete', danger: true
+        }).then(function (ok) {
+          if (!ok) return;
+          api.del('/api/accounts/' + encodeURIComponent(acct.id)).then(function () {
+            state.refresh();
+            toast('Account deleted', 'success');
+          }).catch(function (err) {
+            toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+          });
+        });
+      }
+    });
+
+    // Kebab menu items are wired separately (they are re-rendered with the row).
+    $$('.kebab-item', list).forEach(function (item) {
+      item.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var menu = item.closest('.kebab-menu');
+        var btn = menu && menu.previousElementSibling;
+        var id = btn && btn.getAttribute('data-id');
+        var acct = id && state.accountById(id);
+        if (!acct) return;
+        menu.hidden = true;
+        var action = item.getAttribute('data-action');
+        if (action === 'edit') openAccountWizard(acct);
+        else if (action === 'pause') {
+          api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
+            state.refresh();
+            toast(acct.enabled ? 'Account paused' : 'Account resumed', 'success');
+          }).catch(function (err) {
+            toast('Update failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+          });
+        } else if (action === 'delete') {
+          confirmDialog('Remove "' + acct.name + '"? This cannot be undone.', {
+            title: 'Delete account?', confirmLabel: 'Delete', danger: true
+          }).then(function (ok) {
+            if (!ok) return;
+            api.del('/api/accounts/' + encodeURIComponent(acct.id)).then(function () {
+              state.refresh();
+              toast('Account deleted', 'success');
+            }).catch(function (err) {
+              toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+            });
+          });
+        }
+      });
+    });
+
+    // Close kebab menus on outside click (global, wired once at boot).
+  }
+
+  // closeKebabs hides every open kebab menu (called on outside click).
+  function closeKebabs() {
+    $$('.kebab-menu').forEach(function (m) { m.hidden = true; });
+  }
+
+  function toggleKebab(btn) {
+    var menu = btn.nextElementSibling;
+    var open = menu && !menu.hidden;
+    closeKebabs();
+    if (menu) menu.hidden = open;
+  }
+
+  // revealKey shows the raw key (GET /api/state?showKeys=1) or the masked form.
+  function revealKey(acct) {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+    openModal('API key \u2014 ' + escapeHtml(acct.name), holder, { width: '480px' });
+    api.get('/api/state', { query: { showKeys: 1 } }).then(function (snap) {
+      var found = null;
+      (snap && snap.accounts || []).forEach(function (a) {
+        if (a.id === acct.id) found = a;
+      });
+      var key = (found && found.key) ? found.key : acct.keyMasked;
+      holder.innerHTML = '<div class="token-dialog"><div class="token-value mono">' +
+        escapeHtml(key) + '</div>' +
+        '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
+      var copyBtn = $('.token-copy', holder);
+      if (copyBtn) copyBtn.addEventListener('click', function () {
+        navigator.clipboard.writeText(key).then(function () {
+          toast('Copied', 'success');
+        }).catch(function () {
+          toast('Copy failed', 'error');
+        });
+      });
+    }).catch(function (err) {
+      holder.innerHTML = '<div class="dlg-empty">Failed to load key: ' +
+        escapeHtml((err && err.message) || 'error') + '</div>';
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Add/Edit account wizard (5 steps with progress dots)
+  // ------------------------------------------------------------------
+  function openAccountWizard(acct) {
+    var isEdit = !!acct;
+    var state2 = {
+      step: 0,
+      provider: acct ? acct.provider : 'opencode',
+      name: acct ? acct.name : '',
+      key: '',
+      testing: false,
+      testResult: null,
+      error: null
+    };
+
+    var holder = document.createElement('div');
+    holder.className = 'wizard';
+    var dlg = openModal(isEdit ? 'Edit account' : 'Add account', holder, { width: '480px' });
+
+    function render() {
+      var labels = ['Provider', 'Name', 'API key', 'Test', 'Save'];
+      var dots = '<div class="wizard-dots">' + labels.map(function (l, i) {
+        return '<span class="wizard-dot' + (i <= state2.step ? ' active' : '') + '" title="' + escapeHtml(l) + '"></span>';
+      }).join('') + '</div>';
+
+      var body = '';
+      switch (state2.step) {
+        case 0:
+          body = '<div class="wizard-step">' +
+            '<label class="field-label">Provider</label>' +
+            '<div class="radio-card' + (state2.provider === 'opencode' ? ' selected' : '') + '" data-provider="opencode">' +
+            '<div class="rc-title">OpenCode Go</div>' +
+            '<div class="rc-sub">opencode.ai/zen/go</div></div>' +
+            '<div class="radio-card' + (state2.provider === 'commandcode' ? ' selected' : '') + '" data-provider="commandcode">' +
+            '<div class="rc-title">Command Code</div>' +
+            '<div class="rc-sub">api.commandcode.ai</div></div></div>';
+          break;
+        case 1:
+          body = '<div class="wizard-step"><label class="field-label">Account name</label>' +
+            '<input type="text" class="field-input" id="wiz-name" placeholder="e.g. Work, Personal" value="' + escapeHtml(state2.name) + '"></div>';
+          break;
+        case 2:
+          body = '<div class="wizard-step"><label class="field-label">API key</label>' +
+            '<input type="password" class="field-input" id="wiz-key" placeholder="' +
+            (isEdit ? 'Leave blank to keep the current key' : (state2.provider === 'commandcode' ? 'Command Code API key' : 'sk-\u2026 (OpenCode Go subscription key)')) +
+            '" value="' + escapeHtml(state2.key) + '"></div>';
+          break;
+        case 3:
+          if (isEdit && !state2.key) {
+            body = '<div class="wizard-step">' + (state2.testResult
+              ? '<div class="test-ok">' + icon('check', 16) + ' ' + escapeHtml(state2.testResult) + '</div>'
+              : '<p class="wiz-hint">Test the saved account against its provider usage API before saving.</p>') +
+              '<button class="btn btn-primary" id="wiz-test">' + icon('bolt', 15) + ' Test connection</button></div>';
+          } else {
+            // No server-side "probe arbitrary key" endpoint exists — the key
+            // is validated server-side on save, so the Test step just notes it.
+            body = '<div class="wizard-step"><p class="wiz-hint">Key will be validated on save.</p></div>';
+          }
+          break;
+        case 4:
+          body = '<div class="wizard-step"><p class="wiz-hint">Save \u201c' + escapeHtml(state2.name) +
+            '\u201d? The key is stored encrypted by the core.</p></div>';
+          break;
+      }
+      holder.innerHTML = dots + body + (state2.error ? '<div class="field-error">' + escapeHtml(state2.error) + '</div>' : '');
+
+      var footer = document.createElement('div');
+      footer.className = 'modal-footer';
+      var back = document.createElement('button');
+      back.className = 'btn';
+      back.textContent = 'Back';
+      back.disabled = state2.step === 0;
+      back.addEventListener('click', function () {
+        state2.step -= 1;
+        state2.error = null;
+        render();
+      });
+      footer.appendChild(back);
+
+      var next = document.createElement('button');
+      next.className = 'btn btn-primary';
+      if (state2.step <= 2) {
+        next.textContent = 'Next';
+        next.addEventListener('click', function () {
+          if (state2.step === 1 && !$('#wiz-name').value.trim()) {
+            state2.error = 'Name is required';
+            render();
+            return;
+          }
+          if (state2.step === 2 && !isEdit && !$('#wiz-key').value.trim()) {
+            state2.error = 'API key is required';
+            render();
+            return;
+          }
+          // Capture the field values before advancing.
+          if (state2.step === 1) state2.name = $('#wiz-name').value.trim();
+          if (state2.step === 2) state2.key = $('#wiz-key').value.trim();
+          state2.step += 1;
+          state2.error = null;
+          render();
+        });
+      } else if (state2.step === 3) {
+        if (isEdit && !state2.key) {
+          // Existing account: Test connection (server probe) or Skip test.
+          next.textContent = state2.testResult ? 'Save' : 'Skip test';
+          next.addEventListener('click', function () {
+            if (state2.testResult) { state2.step = 4; state2.error = null; render(); }
+            else doSave();
+          });
+        } else {
+          // New account / new key: no live probe → straight to Save.
+          next.textContent = 'Save';
+          next.addEventListener('click', function () { doSave(); });
+        }
+      } else {
+        next.textContent = 'Save';
+        next.addEventListener('click', doSave);
+      }
+      footer.appendChild(next);
+
+      // Re-wire per-step interactions.
+      var cards = $$('.radio-card', holder);
+      cards.forEach(function (c) {
+        c.addEventListener('click', function () {
+          state2.provider = c.getAttribute('data-provider');
+          $$('.radio-card', holder).forEach(function (x) { x.classList.toggle('selected', x === c); });
+        });
+      });
+      var testBtn = $('#wiz-test');
+      if (testBtn) testBtn.addEventListener('click', doTest);
+
+      // Replace the previous footer (steps re-render inside the same modal).
+      var oldFooter = $('.modal-footer', dlg.body);
+      if (oldFooter) oldFooter.remove();
+      dlg.body.appendChild(footer);
+    }
+
+    function doTest() {
+      state2.testing = true;
+      state2.error = null;
+      var btn = $('#wiz-test');
+      if (btn) { btn.classList.add('is-loading'); btn.disabled = true; }
+      // Existing account with no new key: the server probes the saved key.
+      api.post('/api/accounts/' + encodeURIComponent(acct.id) + '/test').then(function (res) {
+        var usage = (res && res.usage) || {};
+        var pct = function (w) { return w && w.percent != null ? w.percent : '?'; };
+        state2.testing = false;
+        state2.testResult = 'Account probe OK. Usage \u2014 5h: ' + pct(usage.rolling) +
+          '% \u00b7 weekly: ' + pct(usage.weekly) + '% \u00b7 monthly: ' + pct(usage.monthly) + '%';
+        render();
+      }).catch(function (err) {
+        state2.testing = false;
+        state2.error = 'Test failed: ' + ((err && err.data && err.data.error) || (err && err.message) || 'error');
+        render();
+      });
+    }
+
+    function doSave() {
+      var payload = { name: state2.name, provider: state2.provider };
+      if (isEdit) {
+        payload.id = acct.id;
+        if (state2.key) payload.key = state2.key;
+        api.put('/api/accounts', payload).then(onSaved).catch(onSaveErr);
+      } else {
+        payload.key = state2.key;
+        api.post('/api/accounts', payload).then(onSaved).catch(onSaveErr);
+      }
+      function onSaved() {
+        dlg.close();
+        state.refresh();
+        toast(isEdit ? 'Account updated' : 'Account added', 'success');
+      }
+      function onSaveErr(err) {
+        state2.error = 'Save failed: ' + ((err && err.data && err.data.error) || (err && err.message) || 'error');
+        state2.testing = false;
+        render();
+      }
+    }
+
+    render();
+  }
+
+  // ------------------------------------------------------------------
+  // Users pane
+  // ------------------------------------------------------------------
+  function usersPane(d) {
+    var users = (d && d.users) || [];
+    var html = '<div class="view-header">' +
+      '<div><h2>API users \u00b7 ' + users.length + ' users</h2></div>' +
+      '<div class="view-actions">' +
+      '<button class="btn btn-primary" id="user-add"><span>' + icon('plus', 15) + '</span> Add user</button>' +
+      '</div></div>';
+    if (!users.length) {
+      return html + '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
+        '<h3>No users yet</h3>' +
+        '<p>Create a user to get a token, then point a client at the proxy with it to track usage per user.</p></div>';
+    }
+    html += '<div class="account-list" data-role="user-list">';
+    users.forEach(function (u) {
+      html += userRow(u);
+    });
+    html += '</div>';
+    return html;
+  }
+
+  function userRow(u) {
+    var bits = [];
+    if (!u.lastSeen) bits.push('never used');
+    else bits.push('last seen ' + fmtDateTime(u.lastSeen));
+    bits.push('created ' + fmtDateTime(u.createdAt));
+    if (u.monthlyBudget > 0) bits.push('budget ' + FMT.money(u.monthlyBudget) + '/mo');
+    if (u.rpm > 0 || u.tpm > 0) bits.push('rpm ' + u.rpm + ' \u00b7 tpm ' + u.tpm);
+    if (u.allowedModels && u.allowedModels.length) bits.push('only: ' + u.allowedModels.join(', '));
+    if (u.deniedModels && u.deniedModels.length) bits.push('deny: ' + u.deniedModels.join(', '));
+
+    return '<div class="user-row" data-id="' + escapeHtml(u.id) + '">' +
+      '<div class="avatar">' + escapeHtml((u.name.charAt(0) || '?').toUpperCase()) + '</div>' +
+      '<div class="ar-main">' +
+      '<div class="ar-title">' + escapeHtml(u.name) + (u.enabled ? '' : ' <span class="chip chip-grey">disabled</span>') + '</div>' +
+      '<div class="ar-sub dt-sub">' + escapeHtml(bits.join(' \u00b7 ')) + '</div>' +
+      '</div>' +
+      '<div class="ar-actions">' +
+      '<div class="kebab-wrap">' +
+      '<button class="icon-btn kebab-btn" data-action="kebab" data-id="' + escapeHtml(u.id) + '" aria-label="User menu">' + icon('dots', 16) + '</button>' +
+      '<div class="kebab-menu" hidden>' +
+      '<button class="kebab-item" data-action="toggle">' + icon(u.enabled ? 'pause' : 'play', 14) + ' ' + (u.enabled ? 'Disable' : 'Enable') + '</button>' +
+      '<button class="kebab-item" data-action="budget">' + icon('tag', 14) + ' ' + (u.monthlyBudget > 0 ? 'Edit budget' : 'Set monthly budget') + '</button>' +
+      '<button class="kebab-item" data-action="limits">' + icon('clock', 14) + ' ' + (u.rpm > 0 || u.tpm > 0 ? 'Edit limits' : 'Set rate limits') + '</button>' +
+      '<button class="kebab-item" data-action="models">' + icon('split', 14) + ' ' + (u.allowedModels && u.allowedModels.length || u.deniedModels && u.deniedModels.length ? 'Edit model access' : 'Set model access') + '</button>' +
+      '<button class="kebab-item" data-action="regenerate">' + icon('refresh', 14) + ' Regenerate token</button>' +
+      '<button class="kebab-item kebab-danger" data-action="delete">' + icon('trash', 14) + ' Delete</button>' +
+      '</div></div>' +
+      '</div></div>';
+  }
+
+  function wireUsersPane() {
+    var add = $('#user-add');
+    if (add) add.addEventListener('click', openAddUserDialog);
+
+    var list = $('[data-role="user-list"]');
+    if (!list) return;
+    list.addEventListener('click', function (e) {
+      var btn = e.target.closest('.kebab-btn');
+      if (!btn) return;
+      toggleKebab(btn);
+    });
+
+    $$('.kebab-item', list).forEach(function (item) {
+      item.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var menu = item.closest('.kebab-menu');
+        var btn = menu && menu.previousElementSibling;
+        var id = btn && btn.getAttribute('data-id');
+        var u = id && state.userById(id);
+        if (!u) return;
+        menu.hidden = true;
+        var action = item.getAttribute('data-action');
+        if (action === 'toggle') {
+          patchUser(u.id, { enabled: !u.enabled }).then(function () {
+            toast(u.enabled ? 'User disabled' : 'User enabled', 'success');
+          });
+        } else if (action === 'budget') editUserBudget(u);
+        else if (action === 'limits') editUserLimits(u);
+        else if (action === 'models') editUserModels(u);
+        else if (action === 'regenerate') regenerateUserToken(u);
+        else if (action === 'delete') deleteUser(u);
+      });
+    });
+
+    // Close kebab menus on outside click (global, wired once at boot).
+  }
+
+  // patchUser PATCHes only the changed fields, then refreshes + toasts.
+  function patchUser(id, fields) {
+    return api.patch('/api/users/' + encodeURIComponent(id), fields).then(function () {
+      state.refresh();
+      return state.data;
+    });
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return '\u2014';
+    var d = new Date(iso);
+    if (isNaN(d.getTime()) || d.getTime() === 0) return '\u2014';
+    return d.toISOString().slice(0, 10) + ' ' + fmtPad2(d.getHours()) + ':' + fmtPad2(d.getMinutes());
+  }
+  function fmtPad2(x) { return (x < 10 ? '0' : '') + x; }
+
+  // openAddUserDialog: name + monthly budget → POST → one-time token dialog.
+  function openAddUserDialog() {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="field"><label class="field-label">User name</label>' +
+      '<input type="text" class="field-input" id="new-user-name" placeholder="e.g. Team member, CI bot"></div>' +
+      '<div class="field"><label class="field-label">Monthly budget ($)</label>' +
+      '<input type="number" class="field-input" id="new-user-budget" min="0" step="0.01" placeholder="0 = unlimited"></div>';
+    openModal('Add user', holder, {
+      width: '420px',
+      actions: [
+        { label: 'Cancel' },
+        { label: 'Create', variant: 'btn-primary', onClick: function () {
+          var name = $('#new-user-name').value.trim();
+          if (!name) return false;
+          var budget = parseFloat($('#new-user-budget').value);
+          if (isNaN(budget) || budget < 0) budget = 0;
+          api.post('/api/users', { name: name, monthlyBudget: budget }).then(function (created) {
+            toast('User created', 'success');
+            state.refresh();
+            showTokenDialog(created && created.token, 'User created \u2014 save the token', created && created.name);
+          }).catch(function (err) {
+            toast('Create failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+            return false;
+          });
+          return false; // dialog closes only after the POST resolves
+        } }
+      ]
+    });
+  }
+
+  // showTokenDialog renders the one-time token with a copy button.
+  function showTokenDialog(token, title, userName) {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<p class="wiz-hint">' + (userName ? 'User: ' + escapeHtml(userName) + '<br>' : '') +
+      'This token is shown only once. The client presents it as ' +
+      '<code>Authorization: Bearer &lt;token&gt;</code> on the proxy port so requests are attributed to this user.</p>' +
+      '<div class="token-dialog"><div class="token-value mono">' + escapeHtml(token || '') + '</div>' +
+      '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
+    openModal(title || 'One-time token', holder, { width: '480px', dismissible: false });
+    var copyBtn = $('.token-copy', holder);
+    if (copyBtn) copyBtn.addEventListener('click', function () {
+      navigator.clipboard.writeText(token || '').then(function () {
+        toast('Token copied', 'success');
+      }).catch(function () {
+        toast('Copy failed', 'error');
+      });
+    });
+  }
+
+  function editUserBudget(u) {
+    var prefilled = u.monthlyBudget > 0 ? String(Number(u.monthlyBudget)) : '';
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="field"><label class="field-label">Monthly budget ($) \u2014 ' + escapeHtml(u.name) + '</label>' +
+      '<input type="number" class="field-input" id="budget-val" min="0" step="0.01" value="' + escapeHtml(prefilled) + '" placeholder="0 = unlimited"></div>';
+    openModal('Monthly budget', holder, {
+      width: '420px',
+      actions: [
+        { label: 'Cancel' },
+        { label: 'Save', variant: 'btn-primary', onClick: function () {
+          var v = parseFloat($('#budget-val').value);
+          if (isNaN(v) || v < 0) v = 0;
+          patchUser(u.id, { monthlyBudget: v }).then(function () {
+            toast('Budget saved', 'success');
+          }).catch(function (err) {
+            toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+          });
+        } }
+      ]
+    });
+  }
+
+  function editUserLimits(u) {
+    var holder = document.createElement('div');
+    holder.innerHTML =
+      '<div class="field"><label class="field-label">Requests per minute (RPM)</label>' +
+      '<input type="number" class="field-input" id="rpm-val" min="0" step="1" value="' + (u.rpm > 0 ? u.rpm : '') + '" placeholder="0 = unlimited"></div>' +
+      '<div class="field"><label class="field-label">Tokens per minute (TPM)</label>' +
+      '<input type="number" class="field-input" id="tpm-val" min="0" step="1" value="' + (u.tpm > 0 ? u.tpm : '') + '" placeholder="0 = unlimited"></div>';
+    openModal('Rate limits \u2014 ' + escapeHtml(u.name), holder, {
+      width: '420px',
+      actions: [
+        { label: 'Cancel' },
+        { label: 'Save', variant: 'btn-primary', onClick: function () {
+          var rpm = parseInt($('#rpm-val').value, 10);
+          var tpm = parseInt($('#tpm-val').value, 10);
+          if (isNaN(rpm) || rpm < 0) rpm = 0;
+          if (isNaN(tpm) || tpm < 0) tpm = 0;
+          patchUser(u.id, { rpm: rpm, tpm: tpm }).then(function () {
+            toast('Rate limits saved', 'success');
+          }).catch(function (err) {
+            toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+          });
+        } }
+      ]
+    });
+  }
+
+  // splitModels splits comma/space-separated model lists.
+  function splitModels(text) {
+    return String(text || '').split(/[,\s]+/).map(function (s) { return s.trim(); })
+      .filter(function (s) { return s; });
+  }
+
+  function editUserModels(u) {
+    var holder = document.createElement('div');
+    holder.innerHTML =
+      '<div class="field"><label class="field-label">Allowed models</label>' +
+      '<textarea class="field-textarea" id="allowed-val" rows="3" placeholder="Comma/space separated. Empty = all models.">' +
+      escapeHtml((u.allowedModels || []).join(', ')) + '</textarea></div>' +
+      '<div class="field"><label class="field-label">Denied models</label>' +
+      '<textarea class="field-textarea" id="denied-val" rows="3" placeholder="Comma/space separated. Denied wins over allowed.">' +
+      escapeHtml((u.deniedModels || []).join(', ')) + '</textarea></div>';
+    openModal('Model access \u2014 ' + escapeHtml(u.name), holder, {
+      width: '420px',
+      actions: [
+        { label: 'Cancel' },
+        { label: 'Save', variant: 'btn-primary', onClick: function () {
+          patchUser(u.id, {
+            allowedModels: splitModels($('#allowed-val').value),
+            deniedModels: splitModels($('#denied-val').value)
+          }).then(function () {
+            toast('Model access saved', 'success');
+          }).catch(function (err) {
+            toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+          });
+        } }
+      ]
+    });
+  }
+
+  function regenerateUserToken(u) {
+    confirmDialog('The current token for "' + u.name + '" will stop working.', {
+      title: 'Regenerate token?', confirmLabel: 'Regenerate'
+    }).then(function (ok) {
+      if (!ok) return;
+      api.post('/api/users/' + encodeURIComponent(u.id) + '/regenerate-token').then(function (res) {
+        state.refresh();
+        toast('Token regenerated', 'success');
+        showTokenDialog(res && res.token, 'New token \u2014 shown once', u.name);
+      }).catch(function (err) {
+        toast('Regenerate failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+      });
+    });
+  }
+
+  function deleteUser(u) {
+    confirmDialog('Remove "' + u.name + '"? Their token stops working and statistics stay in the log.', {
+      title: 'Delete user?', confirmLabel: 'Delete', danger: true
+    }).then(function (ok) {
+      if (!ok) return;
+      api.del('/api/users/' + encodeURIComponent(u.id)).then(function () {
+        state.refresh();
+        toast('User deleted', 'success');
+      }).catch(function (err) {
+        toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Routing (Phase 5): pin models to ordered account chains.
+  // ------------------------------------------------------------------
+  function renderRoutingView(d) {
+    var r = (d && d.routing) || {};
+    var rules = r.rules || [];
+    var paused = !!r.paused;
+    var wildcard = null;
+    var specific = [];
+    rules.forEach(function (rule) {
+      if (rule.model === '*') wildcard = rule;
+      else specific.push(rule);
+    });
+    specific.sort(function (a, b) { return a.model < b.model ? -1 : a.model > b.model ? 1 : 0; });
+
+    var html = '<div class="view-header">' +
+      '<div><h2>Model routing</h2><p class="view-sub">(pin models to account chains)</p></div>' +
+      '<div class="view-actions">' +
+      '<label class="pause-toggle" title="Pause / resume all routing">' +
+      '<span class="pause-label">' + (paused ? 'Paused' : 'Pause') + '</span>' +
+      '<span class="switch"><input type="checkbox" id="routing-pause"' + (paused ? ' checked' : '') + '><span class="track"></span></span>' +
+      '</label>' +
+      '<button class="btn btn-secondary" id="routing-refresh"><span>' + icon('refresh', 15) + '</span> Refresh catalog</button>' +
+      '<button class="btn btn-primary" id="routing-add"><span>' + icon('plus', 15) + '</span> Add rule</button>' +
+      '</div></div>';
+
+    if (!rules.length) {
+      html += '<div class="empty-state"><div class="empty-icon">' + icon('route', 28) + '</div>' +
+        '<h3>No routing rules</h3>' +
+        '<p>All models use the global account order. Add a rule to pin a model to an ordered chain.</p></div>';
+    } else {
+      html += '<div class="rule-list">';
+      html += ruleRow(wildcard || { model: '*', chain: [] }, true);
+      specific.forEach(function (rule) {
+        html += ruleRow(rule, false);
+      });
+      html += '</div>';
+    }
+    viewEl.innerHTML = html;
+    wireRoutingView(d);
+  }
+
+  function ruleRow(rule, isWildcard) {
+    var d = state.data;
+    var model = rule.model;
+    var protocol = isWildcard ? null : (((d && d.modelProtocols) || {})[model] || 'chat');
+    var protoCls = protocol === 'responses' ? 'proto-indigo' : protocol === 'messages' ? 'proto-amber' : 'proto-blueGrey';
+    var names = {};
+    ((d && d.accounts) || []).forEach(function (a) { names[a.id] = a.name; });
+    var chainLabel = rule.chain && rule.chain.length
+      ? rule.chain.map(function (id) { return names[id] || id; }).join(' \u2192 ')
+      : 'global account order';
+
+    return '<div class="rule-row" data-model="' + escapeHtml(model) + '">' +
+      '<span class="rule-icon">' + icon(isWildcard ? 'infinity' : 'route', 18) + '</span>' +
+      '<div class="rule-main">' +
+      '<div class="rule-title">' + escapeHtml(isWildcard ? '* (default)' : model) +
+      (protocol ? ' <span class="protocol-chip ' + protoCls + '">' + escapeHtml(protocol) + '</span>' : '') + '</div>' +
+      '<div class="rule-sub">' + escapeHtml(isWildcard ? 'Default chain: ' : 'Chain: ') + escapeHtml(chainLabel) + '</div>' +
+      '</div>' +
+      '<div class="ar-actions">' +
+      '<button class="icon-btn" data-action="edit" data-model="' + escapeHtml(model) + '" title="Edit rule">' + icon('edit', 16) + '</button>' +
+      '<button class="icon-btn" data-action="delete" data-model="' + escapeHtml(model) + '" title="Delete rule">' + icon('trash', 16) + '</button>' +
+      '</div></div>';
+  }
+
+  function wireRoutingView(d) {
+    var r = (d && d.routing) || {};
+
+    var pause = $('#routing-pause');
+    if (pause) pause.addEventListener('change', function () {
+      var target = pause.checked ? '/api/actions/pause' : '/api/actions/resume';
+      api.post(target).then(function () {
+        state.refresh();
+        toast(pause.checked ? 'Routing paused' : 'Routing resumed', 'success');
+      }).catch(function () {
+        toast('Pause toggle failed', 'error');
+        pause.checked = !pause.checked;
+      });
+    });
+
+    var refresh = $('#routing-refresh');
+    if (refresh) refresh.addEventListener('click', function () {
+      refresh.classList.add('is-loading');
+      refresh.disabled = true;
+      api.post('/api/actions/refresh-models').then(function (res) {
+        state.refresh();
+        toast('Catalog refreshed: ' + (res && res.count || 0) + ' models', 'success');
+      }).catch(function (err) {
+        toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+      }).finally(function () {
+        refresh.classList.remove('is-loading');
+        refresh.disabled = false;
+      });
+    });
+
+    var add = $('#routing-add');
+    if (add) add.addEventListener('click', function () { openRuleDialog(null, false, d); });
+
+    $$('.rule-row [data-action]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var model = btn.getAttribute('data-model');
+        var action = btn.getAttribute('data-action');
+        var rules = (d.routing && d.routing.rules) || [];
+        var rule = null;
+        rules.forEach(function (x) { if (x.model === model) rule = x; });
+        if (action === 'edit') openRuleDialog(rule, model === '*', d);
+        else if (action === 'delete') {
+          var next = rules.filter(function (x) { return x.model !== model; });
+          api.put('/api/routing', { rules: next, preferred: (d.routing && d.routing.preferred) || '' })
+            .then(function () {
+              state.refresh();
+              toast('Rule removed', 'success');
+            }).catch(function (err) {
+              toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+            });
+        }
+      });
+    });
+  }
+
+  // openRuleDialog: model dropdown (hidden for wildcard) + ordered chain of
+  // all accounts with checkboxes; Save disabled when the chain is empty.
+  function openRuleDialog(rule, isWildcard, d) {
+    d = d || state.data;
+    var models = (d && d.models) || [];
+    var accounts = (d && d.accounts) || [];
+    var rules = (d && d.routing && d.routing.rules) || [];
+    var preferred = (d && d.routing && d.routing.preferred) || '';
+    var editing = !!rule;
+
+    var st = {
+      model: rule ? rule.model : '',
+      chain: (rule && rule.chain) ? rule.chain.slice() : [],
+      included: {},
+      dirty: false
+    };
+    (rule && rule.chain || []).forEach(function (id) { st.included[id] = true; });
+
+    var holder = document.createElement('div');
+    holder.className = 'rule-dialog';
+    var dlg = openModal(isWildcard ? 'Default chain (*)' : (editing ? 'Edit rule' : 'Add rule'), holder, { width: '480px' });
+
+    function render() {
+      var html = '';
+      if (!isWildcard) {
+        html += '<div class="field"><label class="field-label">Model</label>' +
+          '<div class="select-wrap"><select class="field-select" id="rule-model">' +
+          '<option value="">Select a model\u2026</option>' +
+          models.map(function (m) {
+            return '<option value="' + escapeHtml(m) + '"' + (m === st.model ? ' selected' : '') + '>' + escapeHtml(m) + '</option>';
+          }).join('') + '</select></div></div>';
+      }
+      html += '<div class="field"><label class="field-label">Ordered chain (checked, top = preferred)</label>' +
+        '<div class="chain-list" id="chain-list">' +
+        accounts.map(function (a, i) {
+          var on = !!st.included[a.id];
+          return '<div class="chain-row' + (on ? ' checked' : '') + '" data-id="' + escapeHtml(a.id) + '">' +
+            '<label class="chain-check"><input type="checkbox" data-id="' + escapeHtml(a.id) + '"' + (on ? ' checked' : '') + '><span></span></label>' +
+            '<span class="chain-name">' + escapeHtml(a.name) + '</span>' +
+            '<span class="chain-actions">' +
+            '<button class="icon-btn chain-up" data-id="' + escapeHtml(a.id) + '" title="Move up">' + icon('chevron-up', 14) + '</button>' +
+            '<button class="icon-btn chain-down" data-id="' + escapeHtml(a.id) + '" title="Move down">' + icon('chevron-down', 14) + '</button>' +
+            '</span></div>';
+        }).join('') + '</div></div>';
+      holder.innerHTML = html;
+
+      var footer = document.createElement('div');
+      footer.className = 'modal-footer';
+      var cancel = document.createElement('button');
+      cancel.className = 'btn';
+      cancel.textContent = 'Cancel';
+      cancel.addEventListener('click', dlg.close);
+      footer.appendChild(cancel);
+      var save = document.createElement('button');
+      save.className = 'btn btn-primary';
+      save.textContent = 'Save';
+      save.disabled = st.chain.length === 0;
+      save.addEventListener('click', function () {
+        var model = isWildcard ? '*' : ($('#rule-model').value || st.model);
+        if (!model) { toast('Pick a model', 'error'); return; }
+        var next = rules.filter(function (x) { return x.model !== (editing ? rule.model : model); });
+        if (isWildcard) next = next.filter(function (x) { return x.model !== '*'; });
+        var specific = next.filter(function (x) { return x.model !== '*'; });
+        specific.push({ model: model, chain: st.chain });
+        specific.sort(function (a, b) { return a.model < b.model ? -1 : a.model > b.model ? 1 : 0; });
+        var wildcards = next.filter(function (x) { return x.model === '*'; });
+        if (isWildcard) wildcards = [{ model: '*', chain: st.chain }];
+        var full = specific.concat(wildcards);
+        api.put('/api/routing', { rules: full, preferred: preferred }).then(function () {
+          dlg.close();
+          state.refresh();
+          toast('Routing saved', 'success');
+        }).catch(function (err) {
+          toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+        });
+      });
+      footer.appendChild(save);
+
+      // Replace the previous footer (the chain list re-renders in place).
+      var oldFooter = $('.modal-footer', dlg.body);
+      if (oldFooter) oldFooter.remove();
+      dlg.body.appendChild(footer);
+
+      // Wire chain interactions.
+      $$('.chain-check input', holder).forEach(function (cb) {
+        cb.addEventListener('change', function () {
+          var id = cb.getAttribute('data-id');
+          st.included[id] = cb.checked;
+          if (cb.checked) {
+            if (st.chain.indexOf(id) < 0) st.chain.push(id);
+          } else {
+            st.chain = st.chain.filter(function (x) { return x !== id; });
+          }
+          render();
+        });
+      });
+      $$('.chain-up', holder).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          moveChain(btn.getAttribute('data-id'), -1);
+        });
+      });
+      $$('.chain-down', holder).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          moveChain(btn.getAttribute('data-id'), 1);
+        });
+      });
+    }
+
+    // moveChain reorders st.chain by one step (only among checked rows).
+    function moveChain(id, dir) {
+      var idx = st.chain.indexOf(id);
+      if (idx < 0) return;
+      var target = idx + dir;
+      if (target < 0 || target >= st.chain.length) return;
+      var tmp = st.chain[idx];
+      st.chain[idx] = st.chain[target];
+      st.chain[target] = tmp;
+      render();
+    }
+
+    render();
+  }
 
   // ------------------------------------------------------------------
   // Statistics (Phase 4)
