@@ -200,6 +200,9 @@
     return 'Pinned: ' + names + ' \u00b7 default: ' + def;
   };
 
+  state.bareModel = bareModel;
+  state.normalizeModel = normalizeModel;
+
   window.state = state;
   window.bareModel = bareModel;
   window.normalizeModel = normalizeModel;

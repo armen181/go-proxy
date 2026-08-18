@@ -197,6 +197,9 @@ func run() error {
 	})
 
 	// Admin server.
+	// Cache-bust the embedded web assets with the build version so a rebuilt
+	// binary invalidates the browser's cached styles/scripts.
+	web.Version = Version
 	adminSrv := admin.New(admin.Options{
 		Token:    token,
 		Registry: reg,

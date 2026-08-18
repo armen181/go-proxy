@@ -21,6 +21,18 @@ import (
 //go:embed all:web
 var webFS embed.FS
 
+// Version is a build stamp used to cache-bust the embedded assets. It is set
+// by the daemon (e.g. the commit hash) so a rebuilt binary invalidates the
+// browser's cached styles/scripts. When empty, no ?v= suffix is injected and
+// the server's max-age=0 (js) / 3600 (css) headers apply.
+var Version string
+
+// assetVersion returns the cache-busting suffix for asset URLs (without the
+// leading "?v=" — callers append it to the full query string).
+func assetVersion() string {
+	return Version
+}
+
 // Handler returns the SPA handler for the embedded app.
 func Handler() http.Handler {
 	sub, err := fs.Sub(webFS, "web")
@@ -29,6 +41,17 @@ func Handler() http.Handler {
 		panic(err)
 	}
 	fileServer := http.FileServer(http.FS(sub))
+	// Versioned index: read once, inject ?v= into asset URLs, serve the
+	// rewritten copy on the SPA fallback path.
+	ver := assetVersion()
+	var indexPlain []byte
+	if indexPlain, err = fs.ReadFile(sub, "index.html"); err != nil {
+		panic(err)
+	}
+	indexServed := indexPlain
+	if ver != "" {
+		indexServed = injectAssetVersion(indexPlain, "?v="+ver)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -51,7 +74,16 @@ func Handler() http.Handler {
 
 		// Real file? Serve it with its natural MIME type and a type-based
 		// cache policy. The existence check comes FIRST so the SPA fallback
-		// below never mislabels a real file as text/html.
+		// below never mislabels a real file as text/html. The index page is
+		// special-cased: it is served from indexServed (the cache-busted copy
+		// when web.Version is set) so a rebuilt binary invalidates the
+		// browser's cached styles/scripts.
+		if name == "index.html" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			_, _ = w.Write(indexServed)
+			return
+		}
 		if info, err := fs.Stat(sub, name); err == nil && !info.IsDir() {
 			w.Header().Set("Cache-Control", cacheControl(name))
 			fileServer.ServeHTTP(w, r)
@@ -61,15 +93,47 @@ func Handler() http.Handler {
 		// SPA fallback: serve index.html. The index page is revalidated
 		// (no-cache) so a new app build is picked up; the client's own
 		// localStorage session survives navigation.
-		index, err := fs.ReadFile(sub, "index.html")
-		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write(index)
+		_, _ = w.Write(indexServed)
 	})
+}
+
+// injectAssetVersion appends ver (a full query suffix like "?v=abc123") to the
+// <link>/<script> asset URLs in index.html so a new build busts the browser
+// cache. Only same-origin asset URLs (leading "/") are versioned: data: URIs,
+// hash nav links (#/…) and already-versioned URLs are left alone.
+func injectAssetVersion(index []byte, ver string) []byte {
+	src := string(index)
+	replace := func(attr string) {
+		needle := attr + `="/`
+		pos := 0
+		for {
+			idx := strings.Index(src[pos:], needle)
+			if idx < 0 {
+				return
+			}
+			idx += pos
+			rest := src[idx+len(needle):]
+			end := strings.IndexByte(rest, '"')
+			if end < 0 {
+				return
+			}
+			asset := rest[:end]
+			// Skip data: URIs, hash links and already-versioned assets.
+			if strings.HasPrefix(asset, "data:") || strings.HasPrefix(asset, "#") ||
+				strings.Contains(asset, "?v=") {
+				pos = idx + len(needle) + end
+				continue
+			}
+			replacement := needle + asset + ver
+			src = src[:idx] + replacement + src[idx+len(needle)+end:]
+			pos = idx + len(replacement)
+		}
+	}
+	replace("href")
+	replace("src")
+	return []byte(src)
 }
 
 // cacheControl maps a file name to its Cache-Control header.

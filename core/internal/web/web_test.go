@@ -258,3 +258,47 @@ func readEmbed(t *testing.T, name string) []byte {
 // readEmbedErr is readEmbed without the t.Helper fatality (for assertions
 // that want to compare error-free reads inline).
 func readEmbedErr(name string) ([]byte, error) { return fsRead(name) }
+
+// TestAssetVersionInjection verifies that when web.Version is set, the served
+// index.html carries ?v= on every asset URL (cache-busting), and that the
+// plain embedded copy is untouched.
+func TestAssetVersionInjection(t *testing.T) {
+	prev := Version
+	Version = "abc123"
+	defer func() { Version = prev }()
+
+	h := Handler()
+	rec := do(t, h, http.MethodGet, "/", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`href="/styles.css?v=abc123"`,
+		`src="/app.js?v=abc123"`,
+		`src="/api.js?v=abc123"`,
+		`src="/state.js?v=abc123"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("served index missing %q", want)
+		}
+	}
+	// The embedded file itself must remain version-free.
+	raw := string(readEmbed(t, "index.html"))
+	if strings.Contains(raw, "?v=") {
+		t.Fatalf("embedded index.html must not contain ?v= (raw asset URLs only)")
+	}
+}
+
+// TestNoAssetVersionWithoutStamp verifies no ?v= injection when Version is
+// empty (default).
+func TestNoAssetVersionWithoutStamp(t *testing.T) {
+	prev := Version
+	Version = ""
+	defer func() { Version = prev }()
+
+	rec := do(t, Handler(), http.MethodGet, "/", "")
+	if strings.Contains(rec.Body.String(), "?v=") {
+		t.Fatalf("no ?v= expected when Version is empty")
+	}
+}
