@@ -303,6 +303,10 @@ type CommandCatalogEntry struct {
 	// PeakInput/PeakOutput are the DeepSeek peak-hour rates (0 = none).
 	PeakInput  float64 `json:"peakInput,omitempty"`
 	PeakOutput float64 `json:"peakOutput,omitempty"`
+	// Vision is true when the model accepts image input. Static catalog
+	// metadata (see visionModels in command_goat.go); a probe can refine it
+	// later.
+	Vision bool `json:"vision,omitempty"`
 }
 
 // CommandCatalog returns the full GOAT-plan Command Code model catalog (all
@@ -321,6 +325,7 @@ func (c *CommandClient) CommandCatalog() []CommandCatalogEntry {
 			Monthly:    m.Monthly,
 			PeakInput:  m.PeakInput,
 			PeakOutput: m.PeakOutput,
+			Vision:     catalogVision(m.Slug),
 		})
 	}
 	return out
@@ -331,20 +336,21 @@ func (c *CommandClient) CommandCatalog() []CommandCatalogEntry {
 // (vendor prefix stripped, lowercase, non-alphanumerics removed). It returns
 // the model unchanged when no GOAT catalog entry matches.
 func (c *CommandClient) MapModelToSlug(model string) string {
-	target := normalizeModelName(model)
+	target := NormalizeModelName(model)
 	for _, m := range commandCatalog {
-		if normalizeModelName(m.Slug) == target {
+		if NormalizeModelName(m.Slug) == target {
 			return m.Slug
 		}
 	}
 	return model
 }
 
-// normalizeModelName canonicalizes a model id for cross-provider matching:
+// NormalizeModelName canonicalizes a model id for cross-provider matching:
 // strips any vendor prefix (after the last "/"), lowercases and removes
 // non-alphanumerics, so "deepseek-v4-flash" matches
-// "deepseek/deepseek-v4-flash".
-func normalizeModelName(s string) string {
+// "deepseek/deepseek-v4-flash". Exported so the admin API can key the
+// vision-models map by the same normalized id the app uses.
+func NormalizeModelName(s string) string {
 	// Strip vendor prefix: keep only the part after the last "/".
 	idx := -1
 	for i := len(s) - 1; i >= 0; i-- {

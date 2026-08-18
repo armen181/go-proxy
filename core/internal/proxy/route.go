@@ -193,6 +193,24 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
+	// 3f. Vision bridge: run the decision ladder after the user checks (a 403
+	// for a disallowed model must not spend a vision read) and before
+	// Pick/forward. When the target model cannot see images and the request
+	// carries image parts, the bridge either reads each image with a vision
+	// engine and substitutes fenced evidence (enabled) or strips into a
+	// readable placeholder (off) — the rewritten body flows through the
+	// existing retry/failover machinery unchanged, so a failover retry reuses
+	// it (the vision read is never repeated per retry).
+	if s.opts.Vision != nil {
+		if bridged, stats := s.opts.Vision.MaybeBridge(ctx, routeModel, body); stats.Bridged || stats.Stripped {
+			body = bridged
+			rec.VisionReads = stats.EvidenceReplaced
+			if stats.Bridged {
+				rec.VisionEngine = stats.Engine
+			}
+		}
+	}
+
 	// 4. Pick the first candidate.
 	pick := s.opts.Router.Pick(routeModel)
 	if pick.AccountID == "" {

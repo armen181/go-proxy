@@ -493,3 +493,170 @@ func TestProxyBindRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip mismatch: proxyBind = %q, want %q", loaded.Settings.ProxyBind, "0.0.0.0")
 	}
 }
+
+// --- Vision bridge ---
+
+func TestVisionBridgeNormalizeNilStaysNil(t *testing.T) {
+	cfg := New()
+	cfg.Normalize()
+	if cfg.Settings.VisionBridge != nil {
+		t.Fatalf("Normalize must keep a nil VisionBridge nil, got %+v", cfg.Settings.VisionBridge)
+	}
+	// An explicitly-disabled block survives Normalize (three-case semantics)
+	// but its engine/effort/local are cleared.
+	cfg = &Config{Settings: Settings{VisionBridge: &VisionBridgeSettings{
+		Enabled: false, Engine: "stale-engine", Effort: "high", Local: &LocalVision{BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen2.5vl:3b"},
+	}}}
+	cfg.Normalize()
+	vb := cfg.Settings.VisionBridge
+	if vb == nil {
+		t.Fatalf("explicit off block lost by Normalize")
+	}
+	if vb.Enabled {
+		t.Fatalf("explicit off flipped to enabled")
+	}
+	if vb.Engine != "" || vb.Effort != "" || vb.Local != nil {
+		t.Fatalf("disabled bridge must carry no engine/effort/local: %+v", vb)
+	}
+}
+
+func TestVisionBridgeNormalizeKeepsEnabledConfig(t *testing.T) {
+	cfg := New()
+	cfg.Settings.VisionBridge = &VisionBridgeSettings{
+		Enabled: true, Engine: "acct-luna", Effort: "low", Local: &LocalVision{BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen2.5vl:3b"},
+	}
+	cfg.Normalize()
+	vb := cfg.Settings.VisionBridge
+	if vb == nil || !vb.Enabled || vb.Engine != "acct-luna" || vb.Effort != "low" {
+		t.Fatalf("enabled bridge config lost by Normalize: %+v", vb)
+	}
+	if vb.Local == nil || vb.Local.BaseURL != "http://127.0.0.1:11434/v1" || vb.Local.Model != "qwen2.5vl:3b" {
+		t.Fatalf("local config lost by Normalize: %+v", vb.Local)
+	}
+}
+
+func TestVisionBridgeValidation(t *testing.T) {
+	base := func() *Config {
+		cfg := New()
+		cfg.Accounts = []Account{{ID: "a1", Name: "x", Key: "sk-1", Enabled: true}}
+		return cfg
+	}
+	// Disabled block is never validated.
+	cfg := base()
+	cfg.Settings.VisionBridge = &VisionBridgeSettings{Enabled: false, Effort: "bogus"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("disabled bridge must not validate effort: %v", err)
+	}
+	// Enabled with default (empty) config is valid — no default engine, opt-in.
+	cfg = base()
+	cfg.Settings.VisionBridge = &VisionBridgeSettings{Enabled: true}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("enabled bridge with empty config rejected: %v", err)
+	}
+	// Valid effort values.
+	for _, ok := range []string{"", "low", "medium", "high"} {
+		cfg = base()
+		cfg.Settings.VisionBridge = &VisionBridgeSettings{Enabled: true, Effort: ok}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("valid effort %q rejected: %v", ok, err)
+		}
+	}
+	// Invalid effort rejected.
+	for _, bad := range []string{"ultra", "LOW", "medium-high"} {
+		cfg = base()
+		cfg.Settings.VisionBridge = &VisionBridgeSettings{Enabled: true, Effort: bad}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("invalid effort %q accepted", bad)
+		}
+	}
+	// Whitespace-only engine rejected.
+	cfg = base()
+	cfg.Settings.VisionBridge = &VisionBridgeSettings{Enabled: true, Engine: "   "}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("whitespace engine accepted")
+	}
+	// Local URL validation (mirrors webhookURL): http(s) with a host.
+	for _, ok := range []string{"http://127.0.0.1:11434/v1", "https://ollama.example.com", "http://localhost:11434"} {
+		cfg = base()
+		cfg.Settings.VisionBridge = &VisionBridgeSettings{Enabled: true, Local: &LocalVision{BaseURL: ok, Model: "qwen2.5vl:3b"}}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("valid local baseUrl %q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"ftp://127.0.0.1", "not a url", "https://", "file:///opt/model"} {
+		cfg = base()
+		cfg.Settings.VisionBridge = &VisionBridgeSettings{Enabled: true, Local: &LocalVision{BaseURL: bad, Model: "m"}}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("invalid local baseUrl %q accepted", bad)
+		}
+	}
+	// Local model required when baseUrl set.
+	cfg = base()
+	cfg.Settings.VisionBridge = &VisionBridgeSettings{Enabled: true, Local: &LocalVision{BaseURL: "http://127.0.0.1:11434/v1"}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("local without model accepted")
+	}
+	// Local without baseUrl rejected.
+	cfg = base()
+	cfg.Settings.VisionBridge = &VisionBridgeSettings{Enabled: true, Local: &LocalVision{Model: "m"}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("local without baseUrl accepted")
+	}
+}
+
+func TestVisionBridgeCloneDeepCopies(t *testing.T) {
+	cfg := New()
+	cfg.Settings.VisionBridge = &VisionBridgeSettings{
+		Enabled: true, Engine: "acct-luna", Effort: "low",
+		Local: &LocalVision{BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen2.5vl:3b"},
+	}
+	live := NewLiveConfig(cfg)
+	got := live.Get()
+
+	if got.Settings.VisionBridge == nil {
+		t.Fatalf("clone lost the vision bridge block")
+	}
+	if got.Settings.VisionBridge == cfg.Settings.VisionBridge {
+		t.Fatalf("clone must deep-copy the VisionBridge pointer")
+	}
+	if got.Settings.VisionBridge.Local == cfg.Settings.VisionBridge.Local {
+		t.Fatalf("clone must deep-copy the Local pointer")
+	}
+	if got.Settings.VisionBridge.Engine != "acct-luna" || got.Settings.VisionBridge.Local.Model != "qwen2.5vl:3b" {
+		t.Fatalf("clone content wrong: %+v", got.Settings.VisionBridge)
+	}
+	// Mutating the clone must not touch the original.
+	got.Settings.VisionBridge.Engine = "mutated"
+	got.Settings.VisionBridge.Local.BaseURL = "http://mutated"
+	if cfg.Settings.VisionBridge.Engine != "acct-luna" || cfg.Settings.VisionBridge.Local.BaseURL != "http://127.0.0.1:11434/v1" {
+		t.Fatalf("clone mutation leaked into the original: %+v", cfg.Settings.VisionBridge)
+	}
+	// Nil block stays nil across clones.
+	if NewLiveConfig(New()).Get().Settings.VisionBridge != nil {
+		t.Fatalf("nil VisionBridge must stay nil across clone")
+	}
+}
+
+func TestVisionBridgeRoundTrip(t *testing.T) {
+	cfg := New()
+	cfg.Settings.VisionBridge = &VisionBridgeSettings{
+		Enabled: true, Engine: "acct-luna", Effort: "medium",
+		Local: &LocalVision{BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen2.5vl:3b"},
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := cfg.Save(path, "pw"); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path, "pw")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	vb := loaded.Settings.VisionBridge
+	if vb == nil || !vb.Enabled || vb.Engine != "acct-luna" || vb.Effort != "medium" {
+		t.Fatalf("round-trip mismatch: %+v", vb)
+	}
+	if vb.Local == nil || vb.Local.BaseURL != "http://127.0.0.1:11434/v1" || vb.Local.Model != "qwen2.5vl:3b" {
+		t.Fatalf("round-trip local mismatch: %+v", vb.Local)
+	}
+}

@@ -281,6 +281,13 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		// Full Command Code model catalog (slug → display name) for the app's
 		// provider price view. Empty when no command client is configured.
 		"commandCatalog": s.commandCatalog(),
+		// Per-model vision capability ("can this model see images"), keyed by
+		// normalized bare model id and merged from both providers. The app
+		// asks this cheaply instead of computing it from the catalogs.
+		"visionModels": s.visionModels(),
+		// Resolved vision bridge snapshot. Phase A: engines is always empty
+		// (no resolution yet); enabled mirrors the operator's setting.
+		"visionBridge": s.visionBridgeSnapshot(),
 		// Per-model upstream protocol (responses | chat | messages). Shipped as
 		// data (config.DefaultModelProtocols); unknown models default to chat.
 		"modelProtocols": s.modelProtocols(),
@@ -414,6 +421,60 @@ func (s *Server) commandCatalog() []upstream.CommandCatalogEntry {
 		return nil
 	}
 	return s.opts.Command.CommandCatalog()
+}
+
+// visionModels merges the vision capability from both providers into one map
+// keyed by normalized bare model id (NormalizeModelName). OpenCode models
+// come from the live /v1/models catalog (when the upstream ships the vision
+// flag); Command Code models from the static GOAT catalog metadata.
+func (s *Server) visionModels() map[string]bool {
+	out := make(map[string]bool)
+	if s.opts.Command != nil {
+		for _, e := range s.opts.Command.CommandCatalog() {
+			if e.Vision {
+				out[upstream.NormalizeModelName(e.Slug)] = true
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if models, err := s.opts.Client.Models(ctx); err == nil {
+		for _, m := range models {
+			if m.Vision {
+				out[upstream.NormalizeModelName(m.ID)] = true
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// visionBridgeSnapshot is the resolved vision bridge state shipped by
+// /api/state. Phase A resolves nothing: engines is always empty; enabled and
+// the engine/local config mirror the settings verbatim.
+func (s *Server) visionBridgeSnapshot() map[string]any {
+	cfg := s.opts.Live.Get()
+	snap := map[string]any{
+		"enabled": false,
+		"engine":  "",
+		"effort":  "",
+		"local":   nil,
+		"engines": []any{},
+	}
+	if vb := cfg.Settings.VisionBridge; vb != nil {
+		snap["enabled"] = vb.Enabled
+		snap["engine"] = vb.Engine
+		snap["effort"] = vb.Effort
+		if vb.Local != nil {
+			snap["local"] = map[string]any{
+				"baseUrl": vb.Local.BaseURL,
+				"model":   vb.Local.Model,
+			}
+		}
+	}
+	return snap
 }
 
 // userList returns the managed users as admin views (no tokens), or nil when

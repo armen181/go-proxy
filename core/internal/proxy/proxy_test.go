@@ -20,6 +20,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
+	"github.com/goproxy/goproxy-core/internal/vision"
 )
 
 // zenMock is the deterministic fake Zen server for the integration test.
@@ -1121,5 +1122,85 @@ func TestIntegrationCacheDisabledNeverCached(t *testing.T) {
 	}
 	if resp.Header.Get("X-GoProxy-Cache") == "hit" {
 		t.Fatalf("cache disabled served a cached response")
+	}
+}
+
+// TestIntegrationVisionBridgeStripOff verifies Phase A end to end: with a
+// text-only model carrying an image part and the bridge OFF, the proxy strips
+// the image into a "[Image ... could not be read" text part BEFORE forwarding
+// — the upstream must never receive an image_url part (no raw 400), and the
+// stripped body survives the retry/failover machinery unchanged.
+func TestIntegrationVisionBridgeStripOff(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, st, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+	// Wire a bridge that is OFF (zero-value Bridge: disabled, no capability).
+	srv.opts.Vision = &vision.Bridge{}
+	ts := setupServer(t, srv)
+
+	reqBody := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":[
+		{"type":"text","text":"what is this?"},
+		{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+	]}]}`
+
+	resp := doChat(t, ts.URL, reqBody)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200: %s", resp.StatusCode, body)
+	}
+
+	// The upstream body must have the placeholder and NO image part.
+	upstreamBody := z.lastBody("/v1/chat/completions")
+	if !strings.Contains(upstreamBody, "[Image 1 could not be read: vision bridge is off]") {
+		t.Fatalf("upstream body missing strip placeholder: %s", upstreamBody)
+	}
+	if strings.Contains(upstreamBody, "image_url") {
+		t.Fatalf("upstream body still carries image_url: %s", upstreamBody)
+	}
+	if !strings.Contains(upstreamBody, "what is this?") {
+		t.Fatalf("leading text part lost upstream: %s", upstreamBody)
+	}
+
+	// The request log carries the (zero-valued) vision fields for Phase A.
+	recs, err := st.Log.Recent(1)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("request log len = %d, want 1", len(recs))
+	}
+	if recs[0].VisionReads != 0 || recs[0].VisionEngine != "" {
+		t.Fatalf("Phase A record must have zero vision fields: %+v", recs[0])
+	}
+}
+
+// TestIntegrationVisionBridgeNoImagePassthrough verifies a text-only request
+// with the bridge wired passes through byte-identical (no re-encode drift):
+// the upstream must receive exactly the same JSON the client sent.
+func TestIntegrationVisionBridgeNoImagePassthrough(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, _, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+	srv.opts.Vision = &vision.Bridge{Capability: func(string) bool { return false }}
+	ts := setupServer(t, srv)
+
+	reqBody := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"stream":false}`
+	resp := doChat(t, ts.URL, reqBody)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	// extractModel rewrites only the model when a prefix is present; this
+	// bare id is untouched, so the forwarded body must equal the input.
+	if got := z.lastBody("/v1/chat/completions"); got != reqBody {
+		t.Fatalf("no-image body changed upstream:\n got %s\nwant %s", got, reqBody)
 	}
 }

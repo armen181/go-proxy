@@ -103,6 +103,13 @@ type RequestRecord struct {
 	// Mirrored marks a request that was traffic-mirrored to another account
 	// (M2). Both the primary record and the mirror's own record carry it.
 	Mirrored bool `json:"mirrored,omitempty"`
+	// VisionReads is the number of vision-engine reads performed for this
+	// request (vision bridge). 0 = no bridged turn. Phase B populates it.
+	VisionReads int `json:"visionReads,omitempty"`
+	// VisionEngine is the engine (account id or model id) that served the
+	// vision reads for this request (vision bridge). Empty when no bridge
+	// turn.
+	VisionEngine string `json:"visionEngine,omitempty"`
 }
 
 // Tokens is the parsed usage token breakdown when available.

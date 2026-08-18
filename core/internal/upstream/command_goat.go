@@ -64,3 +64,20 @@ var goatCatalog = []goatModel{
 	{Slug: "moonshotai/kimi-k2.5", Name: "Kimi K2.5", Input: 0.60, Output: 3.00, CacheRead: 0.10, Monthly: 20},
 	{Slug: "minimax/minimax-m2.5", Name: "MiniMax M2.5", Input: 0.30, Output: 1.20, CacheRead: 0.03, Monthly: 20},
 }
+
+// visionModels marks the known vision-capable Command Code models. Keys are
+// NORMALIZED bare model ids (normalizeModelName: vendor prefix stripped,
+// lowercase, non-alphanumerics removed), so "gpt-5.6-luna" → "gpt56luna".
+// Static metadata: gpt-5.6-luna is the documented vision model; deepseek-v4-
+// flash and everything else default to false. A probe (Phase B, like
+// probeModel) can refine this later — the bridge's capability lookup is
+// injected, so refining the map here is safe.
+var visionModels = map[string]bool{
+	"gpt56luna": true,
+}
+
+// catalogVision resolves the vision capability for one catalog model by its
+// normalized bare id. Unknown models are not vision-capable.
+func catalogVision(slug string) bool {
+	return visionModels[NormalizeModelName(slug)]
+}

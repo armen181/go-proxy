@@ -197,6 +197,48 @@ type Settings struct {
 	// account.state events only fire for rate-limited/invalid transitions
 	// unless the generic name is explicitly listed.
 	WebhookEvents []string `json:"webhookEvents,omitempty"`
+	// VisionBridge enables reading images for text-only models (default OFF —
+	// opt-in, VISION_BRIDGE_REQUIREMENTS.md). It is a *VisionBridgeSettings so
+	// a nil (absent from JSON) means "never configured" (three-case semantics:
+	// never configured / configured off / configured on — absent ≠ off). When
+	// the bridge is enabled but no engine is configured, image parts are
+	// stripped into a readable placeholder instead of a raw upstream 400.
+	VisionBridge *VisionBridgeSettings `json:"visionBridge,omitempty"`
+}
+
+// VisionBridgeSettings configures the vision bridge (reading images for
+// text-only models). Enabled=false (with the block present) is the operator's
+// explicit "off" and is never re-enabled by a default change; nil (block
+// absent) means never configured.
+type VisionBridgeSettings struct {
+	Enabled bool `json:"enabled"`
+	// Engine is an account id or model id used to read images. Empty =
+	// automatic (cheapest vision-capable enabled model) in Phase B; Phase A
+	// performs no resolution and no engine calls.
+	Engine string `json:"engine,omitempty"`
+	// Effort maps to the vision model's reasoning effort when supported.
+	// Valid values: "" | "low" | "medium" | "high".
+	Effort string `json:"effort,omitempty"`
+	// Local points at an operator-owned vision endpoint (Ollama/LM Studio).
+	Local *LocalVision `json:"local,omitempty"`
+}
+
+// LocalVision is an operator-owned vision endpoint (Ollama/LM Studio). It is
+// never auto-selected; when set it is the only engine used.
+type LocalVision struct {
+	// BaseURL is the local endpoint base URL (http(s) literal with host).
+	BaseURL string `json:"baseUrl,omitempty"`
+	// Model is the local vision model id (e.g. "qwen2.5vl:3b"). Required
+	// when BaseURL is set.
+	Model string `json:"model,omitempty"`
+}
+
+// ValidVisionEfforts is the fixed allow-list of effort values ("" = default).
+var ValidVisionEfforts = map[string]bool{
+	"":       true,
+	"low":    true,
+	"medium": true,
+	"high":   true,
 }
 
 // Supported webhook event names (M5).
@@ -379,6 +421,19 @@ func (c *Config) Normalize() *Config {
 		c.Settings.WebhookSecret = ""
 	}
 	c.Settings.WebhookEvents = normalizeWebhookEvents(c.Settings.WebhookEvents)
+	// Vision bridge: three-case semantics — a nil block stays nil (never
+	// configured), an explicit block is the operator's answer taken verbatim.
+	// No default engine and no default effort are injected (opt-in).
+	if vb := c.Settings.VisionBridge; vb != nil {
+		// Normalize "off" → empty engine/local (a disabled bridge carries no
+		// stale engine config; an enabled one keeps whatever was set so an
+		// operator's explicit choice survives).
+		if !vb.Enabled {
+			vb.Engine = ""
+			vb.Effort = ""
+			vb.Local = nil
+		}
+	}
 	if c.Prices == nil {
 		c.Prices = DefaultPriceTable()
 	}
@@ -484,6 +539,28 @@ func (c *Config) Validate() error {
 		u, err := url.Parse(c.Settings.WebhookURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("webhookURL %q must be a valid http(s) URL", c.Settings.WebhookURL)
+		}
+	}
+	// Vision bridge validation: only enforced when the block is present AND
+	// enabled (a nil or explicitly-disabled bridge is never validated).
+	if vb := c.Settings.VisionBridge; vb != nil && vb.Enabled {
+		if vb.Engine != "" && strings.TrimSpace(vb.Engine) == "" {
+			return fmt.Errorf("visionBridge engine must be non-empty when set")
+		}
+		if !ValidVisionEfforts[vb.Effort] {
+			return fmt.Errorf("visionBridge effort %q not in allow-list {low, medium, high}", vb.Effort)
+		}
+		if vb.Local != nil {
+			if vb.Local.BaseURL == "" {
+				return fmt.Errorf("visionBridge local requires a baseUrl")
+			}
+			if vb.Local.Model == "" {
+				return fmt.Errorf("visionBridge local requires a model when baseUrl is set")
+			}
+			u, err := url.Parse(vb.Local.BaseURL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("visionBridge local baseUrl %q must be a valid http(s) URL", vb.Local.BaseURL)
+			}
 		}
 	}
 	ids := map[string]bool{}
@@ -627,6 +704,14 @@ func cloneConfig(c *Config) *Config {
 		aa.PasswordHash = append([]byte(nil), c.AdminAuth.PasswordHash...)
 		aa.Salt = append([]byte(nil), c.AdminAuth.Salt...)
 		cp.AdminAuth = &aa
+	}
+	if c.Settings.VisionBridge != nil {
+		vb := *c.Settings.VisionBridge
+		if vb.Local != nil {
+			lv := *vb.Local
+			vb.Local = &lv
+		}
+		cp.Settings.VisionBridge = &vb
 	}
 	prices := make(PriceTable, len(c.Prices))
 	for k, v := range c.Prices {

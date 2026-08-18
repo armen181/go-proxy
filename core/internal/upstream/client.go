@@ -42,6 +42,10 @@ type Model struct {
 	Object  string `json:"object"`
 	Created int64  `json:"created,omitempty"`
 	OwnedBy string `json:"owned_by,omitempty"`
+	// Vision is true when the model accepts image input. Parsed from
+	// /v1/models when present (the upstream may expose inputModalities);
+	// the docs/catalog path does not populate it.
+	Vision bool `json:"vision,omitempty"`
 }
 
 // modelsCacheTTL is how long the public catalog is cached (Section 5.1: 24h).

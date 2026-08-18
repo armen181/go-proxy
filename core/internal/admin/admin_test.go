@@ -1431,6 +1431,120 @@ func TestAdminStateCommandCatalog(t *testing.T) {
 	}
 }
 
+// TestAdminStateVision verifies the Phase A vision surface of /api/state:
+// commandCatalog entries carry vision, the top-level visionModels map is
+// merged from both providers keyed by normalized bare id, and the resolved
+// visionBridge snapshot ships enabled/engine/effort/local/engines.
+func TestAdminStateVision(t *testing.T) {
+	command := upstream.NewCommandClient("https://example.invalid")
+	cfg := config.New()
+	cfg.Settings.VisionBridge = &config.VisionBridgeSettings{
+		Enabled: true, Engine: "acct-luna", Effort: "low",
+		Local: &config.LocalVision{BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen2.5vl:3b"},
+	}
+	live := config.NewLiveConfig(cfg)
+	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	bus := proxy.NewEventBus()
+	srv := New(Options{
+		Token:    testToken,
+		Registry: reg,
+		Router:   rtr,
+		Client:   upstream.New(upstream.DefaultBaseURL),
+		Command:  command,
+		Store:    st,
+		Bus:      bus,
+		Live:     live,
+		Version:  "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var state map[string]any
+	if err := json.Unmarshal([]byte(body), &state); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	// commandCatalog entries carry the vision flag.
+	cc, ok := state["commandCatalog"].([]any)
+	if !ok || len(cc) == 0 {
+		t.Fatalf("commandCatalog missing or empty")
+	}
+	luna, found := false, false
+	for _, e := range cc {
+		m := e.(map[string]any)
+		if m["slug"] == "gpt-5.6-luna" {
+			found = true
+			if m["vision"] != true {
+				t.Fatalf("gpt-5.6-luna vision = %v, want true (documented vision model)", m["vision"])
+			}
+		}
+		if m["slug"] == "deepseek/deepseek-v4-flash" {
+			luna = true
+			if v, has := m["vision"]; has && v == true {
+				t.Fatalf("deepseek-v4-flash must not be vision-capable")
+			}
+		}
+	}
+	if !found || !luna {
+		t.Fatalf("expected luna + deepseek entries in commandCatalog")
+	}
+
+	// Top-level visionModels: merged, keyed by normalized bare id.
+	vm, ok := state["visionModels"].(map[string]any)
+	if !ok || vm["gpt56luna"] != true {
+		t.Fatalf("visionModels missing normalized gpt56luna entry: %v", state["visionModels"])
+	}
+	if _, has := vm["deepseekv4flash"]; has {
+		t.Fatalf("visionModels must not contain text-only deepseek-v4-flash")
+	}
+
+	// visionBridge snapshot.
+	vb, ok := state["visionBridge"].(map[string]any)
+	if !ok {
+		t.Fatalf("visionBridge snapshot missing")
+	}
+	if vb["enabled"] != true || vb["engine"] != "acct-luna" || vb["effort"] != "low" {
+		t.Fatalf("visionBridge snapshot wrong: %v", vb)
+	}
+	local, ok := vb["local"].(map[string]any)
+	if !ok || local["baseUrl"] != "http://127.0.0.1:11434/v1" || local["model"] != "qwen2.5vl:3b" {
+		t.Fatalf("visionBridge local wrong: %v", vb["local"])
+	}
+	if engines, ok := vb["engines"].([]any); !ok || len(engines) != 0 {
+		t.Fatalf("Phase A engines must be empty, got %v", vb["engines"])
+	}
+}
+
+// TestAdminStateVisionDisabled verifies the visionBridge snapshot defaults for
+// a config with no vision block (nil → never configured, off).
+func TestAdminStateVisionDisabled(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	state := srv.buildState(false)
+	vb, ok := state["visionBridge"].(map[string]any)
+	if !ok {
+		t.Fatalf("visionBridge snapshot missing")
+	}
+	if vb["enabled"] != false {
+		t.Fatalf("unconfigured bridge must ship enabled=false: %v", vb)
+	}
+	if vb["engine"] != "" || vb["effort"] != "" || vb["local"] != nil {
+		t.Fatalf("unconfigured bridge must ship empty engine/effort/local: %v", vb)
+	}
+}
+
 // TestAdminStateNoCommandCatalog verifies /api/state keeps commandCatalog null
 // when no command client is wired (older/headless setups).
 func TestAdminStateNoCommandCatalog(t *testing.T) {

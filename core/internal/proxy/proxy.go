@@ -16,6 +16,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
+	"github.com/goproxy/goproxy-core/internal/vision"
 )
 
 // MaxBodyBytes caps the proxied request body (Section 5.2: 32 MB).
@@ -41,6 +42,9 @@ type Options struct {
 	Live func() *config.Config
 	// Poller is used to trigger immediate re-polls after GoUsageLimitError.
 	Poller *quota.Poller
+	// Vision is the vision bridge (Phase A: strip-only). May be nil — the
+	// proxy then never touches image parts.
+	Vision *vision.Bridge
 }
 
 // Server is the loopback HTTP proxy.

@@ -167,3 +167,41 @@ func TestRequestLogRetention30Days(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestRecordVisionFieldsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	l, err := NewRequestLog(filepath.Join(dir, "requests.log"), 1<<20)
+	if err != nil {
+		t.Fatalf("NewRequestLog: %v", err)
+	}
+	defer l.Close()
+
+	rec := RequestRecord{
+		Time: time.Now().UTC(), Model: "deepseek-v4-flash", AccountID: "a",
+		Status: 200, LatencyMS: 12,
+		VisionReads:  2,
+		VisionEngine: "acct-luna",
+	}
+	if err := l.Append(rec); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	recs, err := l.Recent(1)
+	if err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+	got := recs[0]
+	if got.VisionReads != 2 || got.VisionEngine != "acct-luna" {
+		t.Fatalf("vision fields round-trip mismatch: %+v", got)
+	}
+	// Absent fields stay zero-valued (omitempty JSON).
+	if err := l.Append(RequestRecord{Time: time.Now().UTC(), Model: "m", Status: 200}); err != nil {
+		t.Fatalf("Append plain: %v", err)
+	}
+	recs, err = l.Recent(1)
+	if err != nil {
+		t.Fatalf("Recent plain: %v", err)
+	}
+	if recs[0].VisionReads != 0 || recs[0].VisionEngine != "" {
+		t.Fatalf("zero-valued vision fields not preserved: %+v", recs[0])
+	}
+}

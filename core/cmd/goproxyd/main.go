@@ -41,6 +41,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
+	"github.com/goproxy/goproxy-core/internal/vision"
 	"github.com/goproxy/goproxy-core/internal/web"
 )
 
@@ -187,6 +188,30 @@ func run() error {
 	defer poller.Stop()
 
 	// Proxy server.
+	// Vision bridge (VISION_BRIDGE_REQUIREMENTS.md): reads images for
+	// text-only models when enabled. Capability comes from the Command Code
+	// catalog (Vision flags); auto-engine selection picks the cheapest
+	// vision-capable enabled account. Nil-safe — disabled = strip behavior.
+	var visionBridge *vision.Bridge
+	if vb := cfg.Settings.VisionBridge; vb != nil && vb.Enabled {
+		visionBridge = vision.NewBridge(vision.Options{
+			Enabled:  vb.Enabled,
+			Engine:   vb.Engine,
+			Effort:   vb.Effort,
+			Local:    vb.Local,
+			Client:   client,
+			Command:  commandClient,
+			Accounts: reg,
+			VisionCapable: func(bare string) bool {
+				for _, e := range commandClient.CommandCatalog() {
+					if e.Vision && upstream.NormalizeModelName(e.Slug) == upstream.NormalizeModelName(bare) {
+						return true
+					}
+				}
+				return false
+			},
+		})
+	}
 	proxySrv := proxy.New(proxy.Options{
 		Accounts: reg,
 		Router:   rtr,
@@ -197,6 +222,7 @@ func run() error {
 		Bus:      bus,
 		Live:     live.Get,
 		Poller:   poller,
+		Vision:   visionBridge,
 	})
 
 	// Admin server.
