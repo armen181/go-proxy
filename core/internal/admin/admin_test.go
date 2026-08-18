@@ -1267,6 +1267,141 @@ func TestAdminUsersCRUD(t *testing.T) {
 	_ = bodyOf(t, resp)
 }
 
+// TestAdminUsersMonthlyBudget covers the monthlyBudget wire path: create with
+// a budget, update it (nil keeps the current value), and presence in the
+// /api/users list and /api/state snapshot.
+func TestAdminUsersMonthlyBudget(t *testing.T) {
+	srv, _ := buildAdminWithUsers(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Create with a monthly budget.
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/users", testToken, map[string]any{
+		"name": "Budgeted", "monthlyBudget": 25.0,
+	})
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status %d: %s", resp.StatusCode, body)
+	}
+	var created struct {
+		ID            string  `json:"id"`
+		MonthlyBudget float64 `json:"monthlyBudget"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if created.MonthlyBudget != 25.0 {
+		t.Fatalf("created monthlyBudget = %v, want 25", created.MonthlyBudget)
+	}
+
+	// Create without a budget defaults to 0.
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/users", testToken, map[string]any{
+		"name": "Free",
+	})
+	body = bodyOf(t, resp)
+	var free struct {
+		MonthlyBudget float64 `json:"monthlyBudget"`
+	}
+	_ = json.Unmarshal([]byte(body), &free)
+	if free.MonthlyBudget != 0 {
+		t.Fatalf("default monthlyBudget = %v, want 0", free.MonthlyBudget)
+	}
+
+	// List includes the budget.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/users", testToken, nil)
+	body = bodyOf(t, resp)
+	var list struct {
+		Users []struct {
+			ID            string  `json:"id"`
+			MonthlyBudget float64 `json:"monthlyBudget"`
+		} `json:"users"`
+	}
+	if err := json.Unmarshal([]byte(body), &list); err != nil {
+		t.Fatalf("unmarshal list: %v", err)
+	}
+	for _, u := range list.Users {
+		if u.ID == created.ID && u.MonthlyBudget != 25.0 {
+			t.Fatalf("list budget = %v, want 25", u.MonthlyBudget)
+		}
+	}
+
+	// /api/state snapshot carries it too.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	body = bodyOf(t, resp)
+	if !strings.Contains(body, `"id":"`+created.ID+`"`) || !strings.Contains(body, `"monthlyBudget":25`) {
+		t.Fatalf("state missing budgeted user: %.800s", body)
+	}
+
+	// PATCH updates the budget; absent field keeps the current value.
+	resp = authReq(t, http.MethodPatch, ts.URL+"/api/users/"+created.ID, testToken, map[string]any{
+		"monthlyBudget": 40.0,
+	})
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 || !strings.Contains(body, `"monthlyBudget":40`) {
+		t.Fatalf("patch budget failed: %d %s", resp.StatusCode, body)
+	}
+	resp = authReq(t, http.MethodPatch, ts.URL+"/api/users/"+created.ID, testToken, map[string]any{
+		"enabled": true,
+	})
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 || !strings.Contains(body, `"monthlyBudget":40`) {
+		t.Fatalf("patch without budget clobbered it: %d %s", resp.StatusCode, body)
+	}
+}
+
+// TestAdminStatsOverlaysMonthlyBudget verifies /api/stats per-user rows carry
+// the user's monthly budget overlaid from the users registry.
+func TestAdminStatsOverlaysMonthlyBudget(t *testing.T) {
+	srv, userReg := buildAdminWithUsers(t)
+	// Give u1 a budget in the registry.
+	u1, _ := userReg.Get("u1")
+	if u1.ID == "" {
+		u, _, err := userReg.Create("Alice", true, 30.0)
+		if err != nil {
+			t.Fatalf("create u1: %v", err)
+		}
+		u1 = u
+	}
+	// Ensure u1 exists in the registry with the budget.
+	if _, err := userReg.Update(u1.ID, nil, nil, float64Ptr(30.0)); err != nil {
+		t.Fatalf("set budget: %v", err)
+	}
+
+	// Seed the log with one request for u1 carrying an estimated cost.
+	if err := srv.opts.Store.Log.Append(store.RequestRecord{
+		Time: time.Now().Add(-time.Minute), Model: "deepseek-v4-flash", UserID: u1.ID,
+		UserName: "Alice", Status: 200, LatencyMS: 10, EstimatedCost: 2.5,
+	}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/stats?hours=24", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("stats status %d: %s", resp.StatusCode, body)
+	}
+	var out struct {
+		Stats store.Stats `json:"stats"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	us := out.Stats.PerUser[u1.ID]
+	if us == nil {
+		t.Fatalf("perUser[%s] missing", u1.ID)
+	}
+	if us.EstimatedCost != 2.5 {
+		t.Fatalf("estimatedCost = %v, want 2.5", us.EstimatedCost)
+	}
+	if us.MonthlyBudget != 30.0 {
+		t.Fatalf("monthlyBudget = %v, want 30", us.MonthlyBudget)
+	}
+}
+
+func float64Ptr(f float64) *float64 { return &f }
+
 // TestAdminStats verifies /api/stats aggregates the request log content-free.
 func TestAdminStats(t *testing.T) {
 	srv, _ := buildAdminWithUsers(t)

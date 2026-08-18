@@ -248,7 +248,8 @@ class _StatsBody extends ConsumerWidget {
                     subtitle: Text(
                       '${u.requests} req · ${_fmtInt(u.tokens)} tok · '
                       '${_fmtMs(u.avgLatencyMs)} avg · '
-                      '${u.errorRequests} errors',
+                      '${u.errorRequests} errors'
+                      '${u.monthlyBudget > 0 ? ' · ${_fmtMoney(u.estimatedCost)} / ${_fmtMoney(u.monthlyBudget)}' : ''}',
                       style: theme.textTheme.bodySmall,
                     ),
                     trailing: Row(
@@ -472,4 +473,13 @@ String _fmtMs(double ms) {
   if (ms <= 0) return '—';
   if (ms < 1000) return '${ms.toStringAsFixed(0)}ms';
   return '${(ms / 1000).toStringAsFixed(1)}s';
+}
+
+String _fmtMoney(double v) {
+  if (v <= 0) return '\$0';
+  if (v >= 1000) return '\$${(v / 1000).toStringAsFixed(1)}K';
+  var s = v >= 10 ? v.toStringAsFixed(1) : v.toStringAsFixed(2);
+  // Trim trailing zeros ("$2.30" → "$2.3", "$10.0" → "$10").
+  s = s.replaceAll(RegExp(r'\.?0+$'), '');
+  return '\$$s';
 }

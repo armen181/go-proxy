@@ -26,6 +26,8 @@ void main() {
             'tokensOut': 600,
             'errorRequests': 1,
             'avgLatencyMs': 300.0,
+            'estimatedCost': 2.3,
+            'monthlyBudget': 10.0,
             'models': {
               'deepseek-v4-flash': {
                 'model': 'deepseek-v4-flash',
@@ -110,6 +112,8 @@ void main() {
       expect(alice.requests, 7);
       expect(alice.tokens, 3200);
       expect(alice.errorRequests, 1);
+      expect(alice.estimatedCost, 2.3);
+      expect(alice.monthlyBudget, 10.0);
       // The user-level per-model map parses too.
       expect(alice.models['deepseek-v4-flash']!.tps, 30.0);
 
@@ -161,6 +165,7 @@ void main() {
             'enabled': true,
             'createdAt': '2026-08-10T09:00:00Z',
             'lastSeen': '2026-08-16T11:59:00Z',
+            'monthlyBudget': 25.0,
           },
           {
             'id': 'u2',
@@ -179,6 +184,7 @@ void main() {
       expect(alice.enabled, isTrue);
       expect(alice.createdAt, DateTime.parse('2026-08-10T09:00:00Z'));
       expect(alice.lastSeen, DateTime.parse('2026-08-16T11:59:00Z'));
+      expect(alice.monthlyBudget, 25.0);
       // The admin API never serializes the plaintext token in the state list.
       expect(alice.token, isNull);
 

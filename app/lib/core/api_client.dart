@@ -319,19 +319,28 @@ class AdminApiClient {
   }
 
   /// Creates a user; the plaintext [token] is returned exactly once.
-  Future<UserView> createUser({required String name, bool enabled = true}) async {
+  /// [monthlyBudget] is the user's monthly spend cap in USD (0 = unlimited).
+  Future<UserView> createUser({
+    required String name,
+    bool enabled = true,
+    double monthlyBudget = 0,
+  }) async {
     final data = await _request(() => _dio.post('/api/users', data: {
           'name': name,
           'enabled': enabled,
+          if (monthlyBudget > 0) 'monthlyBudget': monthlyBudget,
         }));
     return UserView.fromJson(data as Map<String, dynamic>);
   }
 
-  /// Updates a user (name / enabled).
-  Future<UserView> updateUser(String id, {String? name, bool? enabled}) async {
+  /// Updates a user (name / enabled / monthlyBudget). A non-null
+  /// [monthlyBudget] is sent so the core can clear it to 0 (unlimited).
+  Future<UserView> updateUser(String id,
+      {String? name, bool? enabled, double? monthlyBudget}) async {
     final data = await _request(() => _dio.patch('/api/users/$id', data: {
           'name': ?name,
           'enabled': ?enabled,
+          'monthlyBudget': ?monthlyBudget,
         }));
     return UserView.fromJson(data as Map<String, dynamic>);
   }

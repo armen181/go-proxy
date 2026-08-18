@@ -276,38 +276,57 @@ class _AccountTile extends ConsumerWidget {
 }
 
 /// Users sub-tab: manage API users (create with one-time token, enable/disable,
-/// regenerate token, delete).
+/// set monthly budget, regenerate token, delete).
 class _UsersPane extends ConsumerWidget {
   const _UsersPane();
 
   Future<void> _showCreateDialog(BuildContext context, WidgetRef ref) async {
-    final controller = TextEditingController();
+    final nameController = TextEditingController();
+    final budgetController = TextEditingController();
     final name = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Create user'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'User name',
-            hintText: 'e.g. Team member, CI bot',
-            border: OutlineInputBorder(),
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nameController,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'User name',
+                hintText: 'e.g. Team member, CI bot',
+                border: OutlineInputBorder(),
+              ),
+              onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: budgetController,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(
+                labelText: 'Monthly budget (\$)',
+                hintText: '0 = unlimited',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            onPressed: () => Navigator.pop(ctx, nameController.text.trim()),
             child: const Text('Create'),
           ),
         ],
       ),
     );
     if (name == null || name.isEmpty) return;
+    final budget = double.tryParse(budgetController.text.trim()) ?? 0;
     try {
-      final created = await ref.read(stateProvider.notifier).createUser(name: name);
+      final created = await ref
+          .read(stateProvider.notifier)
+          .createUser(name: name, monthlyBudget: budget < 0 ? 0 : budget);
       if (!context.mounted) return;
       await _showTokenDialog(context, created);
     } catch (e) {
@@ -345,6 +364,50 @@ class _UsersPane extends ConsumerWidget {
         ],
       ),
     );
+  }
+
+  /// Edits the user's monthly budget (0 = unlimited).
+  Future<void> _editBudget(BuildContext context, WidgetRef ref, UserView user) async {
+    // Pre-fill a clean number ("40" not "40.0").
+    final prefilled = user.monthlyBudget > 0
+        ? user.monthlyBudget.toStringAsFixed(1).replaceAll(RegExp(r'\.0$'), '')
+        : '';
+    final controller = TextEditingController(text: prefilled);
+    final value = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Monthly budget — ${user.name}'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(
+            labelText: 'Monthly budget (\$)',
+            hintText: '0 = unlimited',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (value == null) return;
+    final budget = double.tryParse(value) ?? 0;
+    try {
+      await ref
+          .read(stateProvider.notifier)
+          .updateUser(user.id, monthlyBudget: budget < 0 ? 0 : budget);
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Save failed: $e')));
+      }
+    }
   }
 
   Future<void> _regenerate(BuildContext context, WidgetRef ref, UserView user) async {
@@ -456,7 +519,8 @@ class _UsersPane extends ConsumerWidget {
                             ),
                             subtitle: Text(
                               '${u.lastSeen == null ? 'never used' : 'last seen ${u.lastSeen!.toLocal()}'
-                                  } · created ${u.createdAt?.toLocal().toIso8601String() ?? '—'}',
+                                  } · created ${u.createdAt?.toLocal().toIso8601String() ?? '—'}'
+                              '${u.monthlyBudget > 0 ? ' · budget \$${u.monthlyBudget.toStringAsFixed(0)}/mo' : ''}',
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                             trailing: PopupMenuButton<String>(
@@ -466,6 +530,8 @@ class _UsersPane extends ConsumerWidget {
                                   case 'toggle':
                                     await notifier.updateUser(u.id,
                                         enabled: !u.enabled);
+                                  case 'budget':
+                                    await _editBudget(context, ref, u);
                                   case 'regenerate':
                                     await _regenerate(context, ref, u);
                                   case 'delete':
@@ -495,6 +561,11 @@ class _UsersPane extends ConsumerWidget {
                                 PopupMenuItem(
                                     value: 'toggle',
                                     child: Text(u.enabled ? 'Disable' : 'Enable')),
+                                PopupMenuItem(
+                                    value: 'budget',
+                                    child: Text(u.monthlyBudget > 0
+                                        ? 'Edit budget (\$${u.monthlyBudget.toStringAsFixed(0)})'
+                                        : 'Set monthly budget')),
                                 const PopupMenuItem(
                                     value: 'regenerate',
                                     child: Text('Regenerate token')),

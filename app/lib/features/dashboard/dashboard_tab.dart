@@ -353,6 +353,7 @@ class _LiveLine extends ConsumerWidget {
                         '${request!.model} → ${accountName(request!.accountId)} '
                         '${request!.ok ? '✓' : '✗'} (${request!.status})'
                         '${request!.tokens != null ? ' · ${formatTokens(request!.tokens!.sum)}' : ''}'
+                        '${request!.estimatedCost != null && request!.estimatedCost! > 0 ? ' · ${formatMoney(request!.estimatedCost!)}' : ''}'
                         '${request!.error != null ? ' · ${request!.error}' : ''}',
                         style: Theme.of(context).textTheme.bodySmall,
                         maxLines: 1,
@@ -401,6 +402,7 @@ class _LiveLine extends ConsumerWidget {
                         '${r.time.toLocal().toIso8601String()} · ${r.status} · '
                         '${formatLatency(r.latencyMs)}'
                         '${r.tokens != null ? ' · ${formatTokens(r.tokens!.sum)}' : ''}'
+                        '${r.estimatedCost != null && r.estimatedCost! > 0 ? ' · ${formatMoney(r.estimatedCost!)}' : ''}'
                         '${r.error != null ? ' · ${r.error}' : ''}',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,

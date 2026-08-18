@@ -34,13 +34,33 @@ class _FakeNotifier extends AppStateNotifier {
   }
 
   @override
-  Future<UserView> createUser({required String name, bool enabled = true}) async {
-    final created = UserView(id: 'u-new', name: name, enabled: enabled, token: 'tok-new');
+  Future<UserView> createUser(
+      {required String name, bool enabled = true, double monthlyBudget = 0}) async {
+    final created = UserView(
+        id: 'u-new',
+        name: name,
+        enabled: enabled,
+        monthlyBudget: monthlyBudget,
+        token: 'tok-new');
     final prev = state.value;
     if (prev != null) {
       state = AsyncData(prev.copyWith(users: [created, ...prev.users]));
     }
     return created;
+  }
+
+  @override
+  Future<void> updateUser(String id,
+      {String? name, bool? enabled, double? monthlyBudget}) async {
+    final prev = state.value;
+    if (prev != null) {
+      state = AsyncData(prev.copyWith(
+          users: prev.users
+              .map((u) => u.id == id
+                  ? u.copyWith(name: name, enabled: enabled, monthlyBudget: monthlyBudget)
+                  : u)
+              .toList()));
+    }
   }
 
   @override
@@ -117,5 +137,66 @@ void main() {
     expect(find.text('Alice'), findsOneWidget);
     expect(find.text('Bob'), findsOneWidget);
     expect(find.text('disabled'), findsOneWidget);
+  });
+
+  testWidgets('Create-user dialog has an optional monthly budget field',
+      (tester) async {
+    await tester.pumpWidget(_wrap(const []));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Users'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Add user'));
+    await tester.pumpAndSettle();
+
+    // The dialog shows both the name field and the budget field.
+    expect(find.text('Create user'), findsOneWidget);
+    expect(find.text('Monthly budget (\$)'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).first, 'Alice');
+    // Second text field is the budget input.
+    await tester.enterText(find.byType(TextField).at(1), '25');
+    await tester.tap(find.text('Create'));
+    await tester.pumpAndSettle();
+
+    // Token dialog shown, then the user list shows the budget in the subtitle.
+    expect(find.text('User created — save the token'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('budget \$25/mo'), findsOneWidget);
+  });
+
+  testWidgets('User row menu edits the monthly budget', (tester) async {
+    final now = DateTime.now();
+    final users = [
+      UserView(id: 'u1', name: 'Alice', enabled: true,
+          createdAt: now, lastSeen: now, monthlyBudget: 40),
+    ];
+    await tester.pumpWidget(_wrap(users));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Users'));
+    await tester.pumpAndSettle();
+
+    // Subtitle shows the saved budget.
+    expect(find.textContaining('budget \$40/mo'), findsOneWidget);
+
+    // Open the row menu → "Edit budget ($40)".
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit budget (\$40)'), findsOneWidget);
+    await tester.tap(find.text('Edit budget (\$40)'));
+    await tester.pumpAndSettle();
+
+    // The dialog pre-fills the saved value.
+    expect(find.text('Monthly budget — Alice'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '40'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '60');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    // The subtitle now shows the new budget.
+    expect(find.textContaining('budget \$60/mo'), findsOneWidget);
   });
 }

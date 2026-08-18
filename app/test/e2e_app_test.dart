@@ -47,7 +47,7 @@ CommandCatalogEntry _cc(
 
 AppState _seedState() {
   final users = [
-    UserView(id: 'u1', name: 'Alice', enabled: true, createdAt: _now, lastSeen: _now),
+    UserView(id: 'u1', name: 'Alice', enabled: true, createdAt: _now, lastSeen: _now, monthlyBudget: 50),
     UserView(id: 'u2', name: 'Bob', enabled: true, createdAt: _now),
   ];
   final requests = [
@@ -60,6 +60,7 @@ AppState _seedState() {
       status: 200,
       latencyMs: 450,
       tokens: const Tokens(input: 800, output: 200, cached: 5000, total: 6000),
+      estimatedCost: 0.014,
     ),
     RequestRecord(
       time: _now.subtract(const Duration(minutes: 1)),
@@ -70,6 +71,7 @@ AppState _seedState() {
       status: 429,
       latencyMs: 120,
       tokens: const Tokens(input: 100, output: 40, cached: 0, total: 140),
+      estimatedCost: 0.01,
     ),
   ];
   final models = [
@@ -158,6 +160,8 @@ UsageStats _seedStats() => UsageStats(
           tokensOut: 200,
           errorRequests: 0,
           avgLatencyMs: 450,
+          estimatedCost: 0.014,
+          monthlyBudget: 50,
           models: {
             'deepseek-v4-flash': const ModelStats(
                 model: 'deepseek-v4-flash',
@@ -253,9 +257,14 @@ class _FakeNotifier extends AppStateNotifier {
   }
 
   @override
-  Future<UserView> createUser({required String name, bool enabled = true}) async {
-    final created =
-        UserView(id: 'u-new', name: name, enabled: enabled, token: 'tok-new-xyz');
+  Future<UserView> createUser(
+      {required String name, bool enabled = true, double monthlyBudget = 0}) async {
+    final created = UserView(
+        id: 'u-new',
+        name: name,
+        enabled: enabled,
+        monthlyBudget: monthlyBudget,
+        token: 'tok-new-xyz');
     _set(cur.copyWith(users: [created, ...cur.users]));
     return created;
   }
@@ -269,10 +278,13 @@ class _FakeNotifier extends AppStateNotifier {
   }
 
   @override
-  Future<void> updateUser(String id, {String? name, bool? enabled}) async {
+  Future<void> updateUser(String id,
+      {String? name, bool? enabled, double? monthlyBudget}) async {
     _set(cur.copyWith(
         users: cur.users
-            .map((u) => u.id == id ? u.copyWith(name: name, enabled: enabled) : u)
+            .map((u) => u.id == id
+                ? u.copyWith(name: name, enabled: enabled, monthlyBudget: monthlyBudget)
+                : u)
             .toList()));
   }
 }

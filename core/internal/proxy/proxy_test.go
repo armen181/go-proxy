@@ -19,6 +19,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/users"
 )
 
 // zenMock is the deterministic fake Zen server for the integration test.
@@ -325,6 +326,131 @@ func TestIntegrationAllLimitedPassesErrorThrough(t *testing.T) {
 		t.Fatalf("chat endpoint should not have been called when all accounts are rate-limited")
 	}
 	_ = srv
+}
+
+// TestIntegrationBudgetExceeded verifies the per-user monthly budget
+// enforcement: a user whose accumulated estimated spend already meets their
+// monthly budget is rejected with 429 before any routing/upstream call, and
+// the blocked request is recorded in the log.
+func TestIntegrationBudgetExceeded(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, st, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+
+	// Wire a users registry with one budgeted user.
+	userReg := users.NewRegistry()
+	userReg.ApplyConfig(&config.Config{Users: []config.User{{
+		ID: "u1", Name: "Budgeted", TokenHash: users.HashToken("budget-token"),
+		Enabled: true, MonthlyBudget: 10.0,
+	}}})
+	srv.opts.Users = userReg
+
+	// Seed the request log with spend for u1 in the current month (at the cap).
+	if err := st.Log.Append(store.RequestRecord{
+		Time: time.Now().Add(-time.Hour), Model: "deepseek-v4-flash", UserID: "u1",
+		UserName: "Budgeted", Status: 200, EstimatedCost: 10.0,
+	}); err != nil {
+		t.Fatalf("seed log: %v", err)
+	}
+
+	ts := setupServer(t, srv)
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer budget-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "user monthly budget exceeded") {
+		t.Fatalf("body missing budget message: %s", body)
+	}
+	// No upstream call happened (blocked before routing).
+	if z.callsFor("/v1/chat/completions:sk-a") != 0 {
+		t.Fatalf("upstream called despite budget block")
+	}
+
+	// The blocked request is recorded (429 + error). Recent returns newest
+	// first, so the blocked request is the first entry.
+	recs, err := st.Log.Recent(0)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("request log len = %d, want 2 (seed + blocked)", len(recs))
+	}
+	blocked := recs[0]
+	if blocked.Status != http.StatusTooManyRequests || blocked.Error != "user monthly budget exceeded" {
+		t.Fatalf("blocked record wrong: %+v", blocked)
+	}
+	if blocked.UserID != "u1" {
+		t.Fatalf("blocked record user = %q, want u1", blocked.UserID)
+	}
+}
+
+// TestIntegrationBudgetNotReached verifies a user under their budget is not
+// blocked (spend below the cap still routes normally).
+func TestIntegrationBudgetNotReached(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, st, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+
+	userReg := users.NewRegistry()
+	userReg.ApplyConfig(&config.Config{Users: []config.User{{
+		ID: "u1", Name: "Budgeted", TokenHash: users.HashToken("budget-token"),
+		Enabled: true, MonthlyBudget: 100.0,
+	}}})
+	srv.opts.Users = userReg
+
+	// Spend below the cap.
+	if err := st.Log.Append(store.RequestRecord{
+		Time: time.Now().Add(-time.Hour), Model: "deepseek-v4-flash", UserID: "u1",
+		UserName: "Budgeted", Status: 200, EstimatedCost: 5.0,
+	}); err != nil {
+		t.Fatalf("seed log: %v", err)
+	}
+
+	ts := setupServer(t, srv)
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer budget-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
+		t.Fatalf("upstream not called for under-budget user")
+	}
+
+	// The served request recorded an estimated cost from its tokens.
+	recs, err := st.Log.Recent(0)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	last := recs[len(recs)-1]
+	if last.Status != 200 || last.EstimatedCost <= 0 {
+		t.Fatalf("served record missing cost: %+v", last)
+	}
 }
 
 // TestIntegrationModelsServed verifies the model catalog passes through.

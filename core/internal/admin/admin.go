@@ -694,12 +694,15 @@ type userView struct {
 	CreatedAt time.Time `json:"createdAt"`
 	LastSeen  time.Time `json:"lastSeen,omitempty"`
 	Token     string    `json:"token,omitempty"`
+	// MonthlyBudget is the user's monthly spend cap in USD (0 = unlimited).
+	MonthlyBudget float64 `json:"monthlyBudget"`
 }
 
 func (s *Server) userView(u users.User, withToken string) userView {
 	v := userView{
 		ID: u.ID, Name: u.Name, Enabled: u.Enabled,
 		CreatedAt: u.CreatedAt, LastSeen: u.LastSeen,
+		MonthlyBudget: u.MonthlyBudget,
 	}
 	if withToken != "" {
 		v.Token = withToken
@@ -723,8 +726,9 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"users": out})
 	case http.MethodPost:
 		var body struct {
-			Name    string `json:"name"`
-			Enabled *bool  `json:"enabled"`
+			Name          string   `json:"name"`
+			Enabled       *bool    `json:"enabled"`
+			MonthlyBudget *float64 `json:"monthlyBudget"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -734,7 +738,11 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		if body.Enabled != nil {
 			enabled = *body.Enabled
 		}
-		u, token, err := s.opts.Users.Create(body.Name, enabled)
+		budget := 0.0
+		if body.MonthlyBudget != nil && *body.MonthlyBudget > 0 {
+			budget = *body.MonthlyBudget
+		}
+		u, token, err := s.opts.Users.Create(body.Name, enabled, budget)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -797,14 +805,15 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.userView(u, ""))
 	case http.MethodPatch, http.MethodPut:
 		var body struct {
-			Name    *string `json:"name"`
-			Enabled *bool   `json:"enabled"`
+			Name          *string  `json:"name"`
+			Enabled       *bool    `json:"enabled"`
+			MonthlyBudget *float64 `json:"monthlyBudget"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		u, err := s.opts.Users.Update(id, body.Name, body.Enabled)
+		u, err := s.opts.Users.Update(id, body.Name, body.Enabled, body.MonthlyBudget)
 		if err != nil {
 			if errors.Is(err, users.ErrNotFound) {
 				http.NotFound(w, r)
@@ -859,6 +868,15 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	recs := s.recentRequests(0)
 	stats := store.BuildStats(recs, since)
+	// Overlay each user's monthly budget from the users registry (BuildStats
+	// only sees request records).
+	if s.opts.Users != nil {
+		for id, us := range stats.PerUser {
+			if u, ok := s.opts.Users.Get(id); ok {
+				us.MonthlyBudget = u.MonthlyBudget
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"stats": stats})
 }
 

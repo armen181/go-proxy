@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/store"
 )
 
 // ErrNotFound is returned when a user id is unknown.
@@ -30,6 +31,8 @@ type User struct {
 	CreatedAt time.Time `json:"createdAt"`
 	// LastSeen is when the user's token was last presented on the proxy.
 	LastSeen time.Time `json:"lastSeen,omitempty"`
+	// MonthlyBudget is the user's monthly spend cap in USD (0 = unlimited).
+	MonthlyBudget float64 `json:"monthlyBudget"`
 }
 
 // Registry is the concurrency-safe user store.
@@ -76,10 +79,11 @@ func (r *Registry) ApplyConfig(cfg *config.Config) {
 	r.tokenIndex = make(map[string]string, len(cfg.Users))
 	for _, u := range cfg.Users {
 		ru := &User{
-			ID:        u.ID,
-			Name:      u.Name,
-			TokenHash: u.TokenHash,
-			Enabled:   u.Enabled,
+			ID:            u.ID,
+			Name:          u.Name,
+			TokenHash:     u.TokenHash,
+			Enabled:       u.Enabled,
+			MonthlyBudget: u.MonthlyBudget,
 		}
 		if t, err := time.Parse(time.RFC3339, u.CreatedAt); err == nil {
 			ru.CreatedAt = t
@@ -101,7 +105,8 @@ func (r *Registry) ConfigUsers() []config.User {
 		if u := r.users[id]; u != nil {
 			out = append(out, config.User{
 				ID: u.ID, Name: u.Name, TokenHash: u.TokenHash, Enabled: u.Enabled,
-				CreatedAt: u.CreatedAt.UTC().Format(time.RFC3339),
+				CreatedAt:     u.CreatedAt.UTC().Format(time.RFC3339),
+				MonthlyBudget: u.MonthlyBudget,
 			})
 		}
 	}
@@ -124,8 +129,9 @@ func GenerateToken() (string, error) {
 }
 
 // Create validates the name, generates a token, and stores the user. The
-// plaintext token is returned exactly once.
-func (r *Registry) Create(name string, enabled bool) (User, string, error) {
+// plaintext token is returned exactly once. monthlyBudget is the user's
+// monthly spend cap in USD (0 = unlimited).
+func (r *Registry) Create(name string, enabled bool, monthlyBudget float64) (User, string, error) {
 	if strings.TrimSpace(name) == "" {
 		return User{}, "", errors.New("name is required")
 	}
@@ -138,6 +144,7 @@ func (r *Registry) Create(name string, enabled bool) (User, string, error) {
 	u := &User{
 		ID: id, Name: strings.TrimSpace(name), TokenHash: hash,
 		Enabled: enabled, CreatedAt: time.Now().UTC(),
+		MonthlyBudget: monthlyBudget,
 	}
 	r.mu.Lock()
 	r.users[id] = u
@@ -148,8 +155,10 @@ func (r *Registry) Create(name string, enabled bool) (User, string, error) {
 	return *clone(u), token, nil
 }
 
-// Update patches a user. Enabled can be toggled; Name may change.
-func (r *Registry) Update(id string, name *string, enabled *bool) (User, error) {
+// Update patches a user. Enabled can be toggled; Name and MonthlyBudget may
+// change (nil keeps the current value; a non-nil monthlyBudget clamps negative
+// values to 0).
+func (r *Registry) Update(id string, name *string, enabled *bool, monthlyBudget *float64) (User, error) {
 	r.mu.Lock()
 	u, ok := r.users[id]
 	if !ok {
@@ -161,6 +170,13 @@ func (r *Registry) Update(id string, name *string, enabled *bool) (User, error) 
 	}
 	if enabled != nil {
 		u.Enabled = *enabled
+	}
+	if monthlyBudget != nil {
+		if *monthlyBudget < 0 {
+			u.MonthlyBudget = 0
+		} else {
+			u.MonthlyBudget = *monthlyBudget
+		}
 	}
 	out := *clone(u)
 	r.mu.Unlock()
@@ -261,6 +277,24 @@ func (r *Registry) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.users)
+}
+
+// MonthlySpend sums the estimated USD cost of the user's proxied requests in
+// the calendar month containing now. Records with a matching UserID whose
+// Time falls in the same year+month window are included.
+func (r *Registry) MonthlySpend(recs []store.RequestRecord, userID string, now time.Time) float64 {
+	var spent float64
+	for i := range recs {
+		rec := &recs[i]
+		if rec.UserID != userID {
+			continue
+		}
+		if rec.Time.Year() != now.Year() || rec.Time.Month() != now.Month() {
+			continue
+		}
+		spent += rec.EstimatedCost
+	}
+	return spent
 }
 
 func clone(u *User) *User {

@@ -426,10 +426,12 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
   // --- users ---
 
   /// Creates a user and returns the created view (with the one-time token).
-  Future<UserView> createUser({required String name, bool enabled = true}) async {
+  Future<UserView> createUser(
+      {required String name, bool enabled = true, double monthlyBudget = 0}) async {
     final prev = state.value;
     try {
-      final created = await ref.read(adminClientProvider).createUser(name: name, enabled: enabled);
+      final created = await ref.read(adminClientProvider).createUser(
+          name: name, enabled: enabled, monthlyBudget: monthlyBudget);
       if (prev != null) {
         state = AsyncData(prev.copyWith(users: [created, ...prev.users]));
       }
@@ -441,10 +443,12 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
   }
 
   /// Updates a user and refreshes the local list.
-  Future<void> updateUser(String id, {String? name, bool? enabled}) async {
+  Future<void> updateUser(String id,
+      {String? name, bool? enabled, double? monthlyBudget}) async {
     final prev = state.value;
     try {
-      final updated = await ref.read(adminClientProvider).updateUser(id, name: name, enabled: enabled);
+      final updated = await ref.read(adminClientProvider).updateUser(id,
+          name: name, enabled: enabled, monthlyBudget: monthlyBudget);
       if (prev != null) {
         state = AsyncData(prev.copyWith(
             users: prev.users.map((u) => u.id == id ? updated : u).toList()));

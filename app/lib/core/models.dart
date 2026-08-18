@@ -416,6 +416,7 @@ class RequestRecord {
     required this.status,
     required this.latencyMs,
     this.tokens,
+    this.estimatedCost,
     this.error,
     this.bestEffort = false,
   });
@@ -429,6 +430,11 @@ class RequestRecord {
   final int status;
   final int latencyMs;
   final Tokens? tokens;
+
+  /// Estimated USD cost of the request derived from its tokens via the
+  /// per-model price table (estimator-only data). Null when the core did not
+  /// compute it (older cores / no tokens).
+  final double? estimatedCost;
   final String? error;
   final bool bestEffort;
 
@@ -447,6 +453,7 @@ class RequestRecord {
         tokens: json['tokens'] is Map<String, dynamic>
             ? Tokens.fromJson(json['tokens'] as Map<String, dynamic>)
             : null,
+        estimatedCost: (json['estimatedCost'] as num?)?.toDouble(),
         error: json['error'] as String?,
         bestEffort: json['bestEffort'] as bool? ?? false,
       );
@@ -458,6 +465,7 @@ class RequestRecord {
         'status': status,
         'latencyMs': latencyMs,
         if (tokens != null) 'tokens': tokens!.toJson(),
+        if (estimatedCost != null && estimatedCost! > 0) 'estimatedCost': estimatedCost,
         if (error != null) 'error': error,
         if (bestEffort) 'bestEffort': bestEffort,
       };
@@ -662,6 +670,7 @@ class UserView {
     this.createdAt,
     this.lastSeen,
     this.token,
+    this.monthlyBudget = 0,
   });
 
   final String id;
@@ -671,6 +680,9 @@ class UserView {
   final DateTime? lastSeen;
   final String? token;
 
+  /// The user's monthly spend cap in USD (0 = unlimited).
+  final double monthlyBudget;
+
   factory UserView.fromJson(Map<String, dynamic> json) => UserView(
         id: json['id'] as String? ?? '',
         name: json['name'] as String? ?? '',
@@ -678,6 +690,7 @@ class UserView {
         createdAt: DateTime.tryParse(json['createdAt'] as String? ?? ''),
         lastSeen: DateTime.tryParse(json['lastSeen'] as String? ?? ''),
         token: json['token'] as String?,
+        monthlyBudget: (json['monthlyBudget'] as num?)?.toDouble() ?? 0,
       );
 
   Map<String, dynamic> toJson() => {
@@ -687,15 +700,18 @@ class UserView {
         if (createdAt != null) 'createdAt': createdAt!.toIso8601String(),
         if (lastSeen != null) 'lastSeen': lastSeen!.toIso8601String(),
         if (token != null) 'token': token,
+        if (monthlyBudget > 0) 'monthlyBudget': monthlyBudget,
       };
 
-  UserView copyWith({String? name, bool? enabled, String? token}) => UserView(
+  UserView copyWith({String? name, bool? enabled, String? token, double? monthlyBudget}) =>
+      UserView(
         id: id,
         name: name ?? this.name,
         enabled: enabled ?? this.enabled,
         createdAt: createdAt,
         lastSeen: lastSeen,
         token: token ?? this.token,
+        monthlyBudget: monthlyBudget ?? this.monthlyBudget,
       );
 }
 
@@ -750,6 +766,8 @@ class UserStats {
     this.tokensOut = 0,
     this.errorRequests = 0,
     this.avgLatencyMs = 0,
+    this.estimatedCost = 0,
+    this.monthlyBudget = 0,
     this.models = const {},
   });
 
@@ -761,6 +779,13 @@ class UserStats {
   final int tokensOut;
   final int errorRequests;
   final double avgLatencyMs;
+
+  /// Summed estimated USD cost of the user's requests in the window.
+  final double estimatedCost;
+
+  /// The user's monthly spend cap in USD (0 = unlimited). Overlaid from the
+  /// users registry by the core's /api/stats handler.
+  final double monthlyBudget;
   final Map<String, ModelStats> models;
 
   factory UserStats.fromJson(Map<String, dynamic> json) => UserStats(
@@ -772,6 +797,8 @@ class UserStats {
         tokensOut: json['tokensOut'] as int? ?? 0,
         errorRequests: json['errorRequests'] as int? ?? 0,
         avgLatencyMs: (json['avgLatencyMs'] as num?)?.toDouble() ?? 0,
+        estimatedCost: (json['estimatedCost'] as num?)?.toDouble() ?? 0,
+        monthlyBudget: (json['monthlyBudget'] as num?)?.toDouble() ?? 0,
         models: _parseModelStats(json['models']),
       );
 
@@ -838,6 +865,32 @@ class UsageStats {
     });
     return out;
   }
+}
+
+/// Estimates the USD cost of [tokens] for [model] from the app's price data
+/// ([AppState.priceFor]), mirroring the core's per-model estimator:
+/// input/1M·In + output/1M·Out + cached/1M·CacheRead. Unknown models fall
+/// back to a conservative flat estimate ((input+output)/1M · $0.5). Returns 0
+/// when there is nothing to charge.
+double estimateCost(String model, Tokens tokens, AppState state) {
+  final price = state.priceFor(model);
+  final perM = 1000000.0;
+  if (price == null) {
+    return (tokens.input + tokens.output) / perM * 0.5;
+  }
+  return tokens.input / perM * price.input +
+      tokens.output / perM * price.output +
+      tokens.cached / perM * price.cacheRead;
+}
+
+/// Formats a money amount compactly ("$2.3", "$0.01", "$1.2K" for large
+/// amounts). Used for estimated-cost and budget displays.
+String formatMoney(double value) {
+  if (value >= 1_000_000) return '\$${(value / 1_000_000).toStringAsFixed(2)}M';
+  if (value >= 1_000) return '\$${(value / 1_000).toStringAsFixed(2)}K';
+  if (value >= 100) return '\$${value.toStringAsFixed(0)}';
+  if (value >= 10) return '\$${value.toStringAsFixed(1)}';
+  return '\$${value.toStringAsFixed(2)}';
 }
 
 /// One time bucket of token usage for a user+model filter.

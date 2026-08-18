@@ -88,6 +88,8 @@ type User struct {
 	TokenHash string `json:"tokenHash"`
 	Enabled   bool   `json:"enabled"`
 	CreatedAt string `json:"createdAt,omitempty"`
+	// MonthlyBudget is the user's monthly spend cap in USD (0 = unlimited).
+	MonthlyBudget float64 `json:"monthlyBudget,omitempty"`
 }
 
 // RoutingRule pins a model (or "*" for the wildcard rule) to an ordered

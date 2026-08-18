@@ -40,6 +40,12 @@ type UserStats struct {
 	TokensOut     int     `json:"tokensOut"`
 	ErrorRequests int     `json:"errorRequests"`
 	AvgLatencyMS  float64 `json:"avgLatencyMs"`
+	// EstimatedCost is the summed estimated USD cost of the user's requests
+	// in the window (derived from the per-model price table).
+	EstimatedCost float64 `json:"estimatedCost,omitempty"`
+	// MonthlyBudget is the user's monthly spend cap in USD (0 = unlimited).
+	// Set by the admin layer (BuildStats only sees request records).
+	MonthlyBudget float64 `json:"monthlyBudget,omitempty"`
 	// Models is the per-model breakdown for this user.
 	Models map[string]*ModelStats `json:"models"`
 }
@@ -109,6 +115,7 @@ func BuildStats(recs []RequestRecord, since time.Time) *Stats {
 			us.Tokens += rec.Tokens.Input + rec.Tokens.Output + rec.Tokens.Cached
 			us.TokensIn += rec.Tokens.Input
 			us.TokensOut += rec.Tokens.Output
+			us.EstimatedCost += rec.EstimatedCost
 			us.AvgLatencyMS += float64(rec.LatencyMS)
 			if rec.Status < 200 || rec.Status >= 400 {
 				us.ErrorRequests++

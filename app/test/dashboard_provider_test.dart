@@ -27,7 +27,17 @@ class _FakeStateNotifier extends AppStateNotifier {
       routing: const RoutingState(
         rules: [], order: [], preferred: '', paused: false, threshold: 0.98),
       accounts: accounts,
-      requests: const [],
+      requests: [
+        RequestRecord(
+          time: DateTime.fromMillisecondsSinceEpoch(0),
+          model: 'deepseek-v4-flash',
+          accountId: 'a1',
+          status: 200,
+          latencyMs: 100,
+          tokens: const Tokens(input: 100, output: 50, total: 150),
+          estimatedCost: 0.03,
+        ),
+      ],
       models: const [],
       modelProtocols: const {},
     );
@@ -99,6 +109,19 @@ void main() {
       find.textContaining('add your first OpenCode Go key'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('Live line shows the estimated cost of the latest request',
+      (tester) async {
+    await tester.pumpWidget(wrap([
+      _acct('a1', 'OpenCode', ProviderKind.opencode),
+    ]));
+    await tester.pumpAndSettle();
+
+    // The fixture request carries estimatedCost 0.03 → the live line appends
+    // "· $0.03".
+    expect(find.textContaining('\$0.03'), findsOneWidget);
+    expect(find.textContaining('deepseek-v4-flash'), findsOneWidget);
   });
 }
 

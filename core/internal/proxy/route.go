@@ -69,7 +69,30 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 		return
 	}
 
-	// 3. Pick the first candidate.
+	// 3. Per-user monthly budget enforcement: a user already over their
+	// calendar-month budget is rejected before routing. The check runs on the
+	// accumulated spend from the request log (estimated costs); a single
+	// request may still push the total slightly past the cap.
+	if rec.UserID != "" && s.opts.Users != nil {
+		if u, ok := s.opts.Users.Get(rec.UserID); ok && u.MonthlyBudget > 0 {
+			var recs []store.RequestRecord
+			if s.opts.Store != nil && s.opts.Store.Log != nil {
+				recs, err = s.opts.Store.Log.Recent(0)
+				if err != nil {
+					log.Printf("proxy: read request log for budget check: %v", err)
+				}
+			}
+			if s.opts.Users.MonthlySpend(recs, rec.UserID, start) >= u.MonthlyBudget {
+				writeBudgetExceeded(w)
+				rec.Status = http.StatusTooManyRequests
+				rec.Error = "user monthly budget exceeded"
+				s.finish(rec, start)
+				return
+			}
+		}
+	}
+
+	// 4. Pick the first candidate.
 	pick := s.opts.Router.Pick(routeModel)
 	if pick.AccountID == "" {
 		if pick.Error != nil {
@@ -95,7 +118,7 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 		return
 	}
 
-	// 4. Forward with transparent failover. The picked account must be first
+	// 5. Forward with transparent failover. The picked account must be first
 	// in the retry chain (rotate candidates so it leads; the rest of the
 	// chain order is preserved for failover).
 	cands := s.opts.Router.Candidates(routeModel)
@@ -116,6 +139,16 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 	}
 	rec.Status = status
 	rec.Tokens = tokens
+	// Estimated cost from the parsed tokens via the per-model price table
+	// (estimator-only data; Section 5.5). The live config's price table wins
+	// when present, else the built-in defaults.
+	prices := config.DefaultPriceTable()
+	if s.opts.Live != nil {
+		if live := s.opts.Live(); live != nil && len(live.Prices) > 0 {
+			prices = live.Prices
+		}
+	}
+	rec.EstimatedCost = estimateCost(model, tokens, prices)
 	if finalErr != nil {
 		rec.Error = finalErr.Error()
 	}
@@ -506,6 +539,19 @@ func writeAuthError(w http.ResponseWriter, msg string) {
 	w.WriteHeader(http.StatusUnauthorized)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]any{"type": "AuthError", "message": msg},
+	})
+}
+
+// writeBudgetExceeded renders the per-user monthly budget rejection as a 429
+// JSON error (opencode surfaces the message to the user).
+func writeBudgetExceeded(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"type":    "BudgetExceededError",
+			"message": "user monthly budget exceeded",
+		},
 	})
 }
 

@@ -25,6 +25,8 @@ UsageStats _stats() {
         tokensOut: 600,
         errorRequests: 1,
         avgLatencyMs: 300,
+        estimatedCost: 2.3,
+        monthlyBudget: 10,
         models: {
           'deepseek-v4-flash': ModelStats(
               model: 'deepseek-v4-flash',
@@ -107,6 +109,10 @@ void main() {
     expect(find.text('Per user'), findsOneWidget);
     expect(find.text('Alice'), findsWidgets);
     expect(find.text('Bob'), findsOneWidget);
+    // Alice has a monthly budget → the row shows spend / budget.
+    expect(find.textContaining('\$2.3 / \$10'), findsOneWidget);
+    // Bob has no budget → no budget segment in his row.
+    expect(find.textContaining('\$ / \$'), findsNothing);
 
     // Per-model with TPS.
     expect(find.text('Per model'), findsOneWidget);

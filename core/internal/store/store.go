@@ -68,13 +68,16 @@ type RequestRecord struct {
 	Provider string `json:"provider,omitempty"`
 	// UserID is the API user that presented the bearer token ("" when the
 	// request was unauthenticated / no user matched).
-	UserID     string `json:"userId,omitempty"`
-	UserName   string `json:"userName,omitempty"`
-	Status     int    `json:"status"`
-	LatencyMS  int64  `json:"latencyMs"`
-	Tokens     Tokens `json:"tokens,omitempty"`
-	Error      string `json:"error,omitempty"`
-	BestEffort bool   `json:"bestEffort,omitempty"`
+	UserID    string `json:"userId,omitempty"`
+	UserName  string `json:"userName,omitempty"`
+	Status    int    `json:"status"`
+	LatencyMS int64  `json:"latencyMs"`
+	Tokens    Tokens `json:"tokens,omitempty"`
+	// EstimatedCost is the estimated USD cost of this request derived from its
+	// tokens via the per-model price table (estimator-only data, Section 5.5).
+	EstimatedCost float64 `json:"estimatedCost,omitempty"`
+	Error         string  `json:"error,omitempty"`
+	BestEffort    bool    `json:"bestEffort,omitempty"`
 }
 
 // Tokens is the parsed usage token breakdown when available.
