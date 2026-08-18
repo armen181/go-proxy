@@ -1689,3 +1689,288 @@ func TestAdminStatsTimeseries(t *testing.T) {
 		t.Fatalf("filtered input = %d, want 100", inTotal)
 	}
 }
+
+// TestAdminExportConfig verifies GET /api/export/config: keys are omitted by
+// default, included with ?keys=1, and user token hashes are never exported.
+func TestAdminExportConfig(t *testing.T) {
+	srv, _ := buildAdminWithUsers(t)
+	live := srv.opts.Live
+	// Seed an account into the live config (buildAdminWithUsers starts empty).
+	if _, err := live.Update(func(c *config.Config) error {
+		c.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	// Seed a user with a token hash (registry + live config, mirroring what
+	// the daemon's saveConfig wiring does at runtime).
+	if _, _, err := srv.opts.Users.Create("Alice", true, 30.0, 10, 10000, nil, nil); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if _, err := live.Update(func(c *config.Config) error {
+		c.Users = srv.opts.Users.ConfigUsers()
+		return nil
+	}); err != nil {
+		t.Fatalf("sync users: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Default export: keys omitted.
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/export/config", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("export status = %d: %s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("content-type = %q", ct)
+	}
+	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, "goproxy-config.json") {
+		t.Fatalf("content-disposition = %q", cd)
+	}
+	if strings.Contains(body, "sk-abc12345") {
+		t.Fatalf("export leaked account key without ?keys=1: %s", body)
+	}
+	if strings.Contains(body, "tokenHash") {
+		t.Fatalf("export leaked user tokenHash: %s", body)
+	}
+	var view exportConfigView
+	if err := json.Unmarshal([]byte(body), &view); err != nil {
+		t.Fatalf("unmarshal export: %v", err)
+	}
+	if len(view.Accounts) != 1 || view.Accounts[0].ID != "a1" || view.Accounts[0].Key != "" {
+		t.Fatalf("export accounts = %+v", view.Accounts)
+	}
+	if len(view.Users) != 1 || view.Users[0].Name != "Alice" {
+		t.Fatalf("export users = %+v", view.Users)
+	}
+	if view.Users[0].MonthlyBudget != 30.0 || view.Users[0].RPM != 10 || view.Users[0].TPM != 10000 {
+		t.Fatalf("export user fields lost: %+v", view.Users[0])
+	}
+	if len(view.Prices) == 0 {
+		t.Fatalf("export prices empty")
+	}
+
+	// keys=1 includes the raw key.
+	resp2 := authReq(t, http.MethodGet, ts.URL+"/api/export/config?keys=1", testToken, nil)
+	body2 := bodyOf(t, resp2)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("export keys status = %d", resp2.StatusCode)
+	}
+	if !strings.Contains(body2, "sk-abc12345") {
+		t.Fatalf("export with ?keys=1 must include the key: %s", body2)
+	}
+	if strings.Contains(body2, "tokenHash") {
+		t.Fatalf("export keys=1 still leaked user tokenHash: %s", body2)
+	}
+
+	// The live config is unchanged by exports.
+	if got := live.Get().Accounts[0].Key; got != "sk-abc12345" {
+		t.Fatalf("live key changed by export: %q", got)
+	}
+}
+
+// TestAdminImportConfig verifies POST /api/import/config: a valid config
+// replaces the live config (accounts appear in /api/state), invalid configs are
+// rejected with 400, and accounts with empty keys are rejected.
+func TestAdminImportConfig(t *testing.T) {
+	srv, _ := buildAdminWithUsers(t)
+	live := srv.opts.Live
+	if _, err := live.Update(func(c *config.Config) error {
+		c.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Round-trip: export with keys, tweak the name, import back.
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/export/config?keys=1", testToken, nil)
+	exportBody := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("export status = %d: %s", resp.StatusCode, exportBody)
+	}
+	var incoming config.Config
+	if err := json.Unmarshal([]byte(exportBody), &incoming); err != nil {
+		t.Fatalf("unmarshal export: %v", err)
+	}
+	incoming.Accounts[0].Name = "Imported"
+	incoming.Accounts = append(incoming.Accounts, config.Account{ID: "b2", Name: "Second", Key: "sk-second-123", Enabled: true})
+	incoming.Routing = []config.RoutingRule{{Model: "kimi-k3", Chain: []string{"b2", "a1"}}}
+
+	resp2 := authReq(t, http.MethodPost, ts.URL+"/api/import/config", testToken, incoming)
+	body2 := bodyOf(t, resp2)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("import status = %d: %s", resp2.StatusCode, body2)
+	}
+	if !strings.Contains(body2, `"ok":true`) {
+		t.Fatalf("import must return ok=true: %s", body2)
+	}
+
+	// The live config reflects the import.
+	cfg := live.Get()
+	if len(cfg.Accounts) != 2 || cfg.Accounts[0].Name != "Imported" {
+		t.Fatalf("live accounts after import = %+v", cfg.Accounts)
+	}
+	if cfg.Routing[0].Model != "kimi-k3" || cfg.Routing[0].Chain[0] != "b2" {
+		t.Fatalf("live routing after import = %+v", cfg.Routing)
+	}
+
+	// The registry + router reflect the import (accounts appear in /api/state).
+	resp3 := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	stateBody := bodyOf(t, resp3)
+	if !strings.Contains(stateBody, `"name":"Imported"`) || !strings.Contains(stateBody, `"name":"Second"`) {
+		t.Fatalf("imported accounts missing from state: %.600s", stateBody)
+	}
+	rs := srv.opts.Router.Snapshot()
+	if len(rs.Rules) != 1 || rs.Rules[0].Chain[0] != "b2" {
+		t.Fatalf("router not rebuilt after import: %+v", rs.Rules)
+	}
+
+	// Invalid config (empty account name) → 400.
+	bad := config.Config{
+		Version:  1,
+		Accounts: []config.Account{{ID: "x1", Name: "", Key: "sk-x", Enabled: true}},
+		Settings: config.DefaultSettings(),
+	}
+	resp4 := authReq(t, http.MethodPost, ts.URL+"/api/import/config", testToken, bad)
+	body4 := bodyOf(t, resp4)
+	if resp4.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid import status = %d, want 400: %s", resp4.StatusCode, body4)
+	}
+
+	// Empty-key account → 400.
+	noKey := config.Config{
+		Version:  1,
+		Accounts: []config.Account{{ID: "x1", Name: "NoKey", Key: "", Enabled: true}},
+		Settings: config.DefaultSettings(),
+	}
+	resp5 := authReq(t, http.MethodPost, ts.URL+"/api/import/config", testToken, noKey)
+	body5 := bodyOf(t, resp5)
+	if resp5.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty-key import status = %d, want 400: %s", resp5.StatusCode, body5)
+	}
+	if !strings.Contains(body5, "empty key") {
+		t.Fatalf("empty-key rejection message missing: %s", body5)
+	}
+
+	// Malformed JSON body → 400.
+	resp6 := authReq(t, http.MethodPost, ts.URL+"/api/import/config", testToken, "not-json")
+	body6 := bodyOf(t, resp6)
+	if resp6.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed import status = %d, want 400: %s", resp6.StatusCode, body6)
+	}
+}
+
+// TestAdminImportConfigPreservesState verifies a failed import (invalid config)
+// does not mutate the live config.
+func TestAdminImportConfigPreservesState(t *testing.T) {
+	srv, _ := buildAdminWithUsers(t)
+	live := srv.opts.Live
+	if _, err := live.Update(func(c *config.Config) error {
+		c.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	before := live.Get().Accounts[0].Name
+	bad := config.Config{
+		Version:  1,
+		Accounts: []config.Account{{ID: "x1", Name: "X", Key: "sk-x", Enabled: true}},
+		Routing:  []config.RoutingRule{{Model: "kimi-k3", Chain: []string{"ghost"}}}, // unknown account
+		Settings: config.DefaultSettings(),
+	}
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/import/config", testToken, bad)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid import status = %d, want 400", resp.StatusCode)
+	}
+	if got := live.Get().Accounts[0].Name; got != before {
+		t.Fatalf("failed import mutated live config: %q → %q", before, got)
+	}
+}
+
+// TestAdminExportRequests verifies GET /api/export/requests returns the seeded
+// log as JSONL with a download attachment header.
+func TestAdminExportRequests(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	recs := []store.RequestRecord{
+		{Time: time.Now().Add(-2 * time.Minute), Model: "kimi-k3", AccountID: "a1", Provider: "opencode", Status: 200, LatencyMS: 12, Tokens: store.Tokens{Input: 10, Output: 5}},
+		{Time: time.Now().Add(-time.Minute), Model: "deepseek-v4-flash", AccountID: "a1", Status: 429, LatencyMS: 3, Error: "limited"},
+	}
+	for _, rec := range recs {
+		if err := srv.opts.Store.Log.Append(rec); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/export/requests", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("export status = %d: %s", resp.StatusCode, body)
+	}
+	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, "goproxy-requests.jsonl") {
+		t.Fatalf("content-disposition = %q", cd)
+	}
+	// JSONL: two lines, newest first (the 429 record is newer).
+	lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("export lines = %d, want 2: %s", len(lines), body)
+	}
+	var first, second store.RequestRecord
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("line 1 not JSON: %v", err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("line 2 not JSON: %v", err)
+	}
+	if first.Status != 429 || second.Status != 200 {
+		t.Fatalf("export order wrong: first=%+v second=%+v", first, second)
+	}
+	if !strings.Contains(body, `"model":"deepseek-v4-flash"`) {
+		t.Fatalf("export missing record payload: %s", body)
+	}
+
+	// ?n=1 caps the export to the newest record.
+	resp2 := authReq(t, http.MethodGet, ts.URL+"/api/export/requests?n=1", testToken, nil)
+	body2 := bodyOf(t, resp2)
+	lines2 := strings.Split(strings.TrimRight(body2, "\n"), "\n")
+	if len(lines2) != 1 {
+		t.Fatalf("n=1 export lines = %d, want 1", len(lines2))
+	}
+}
+
+// TestAdminExportStats verifies GET /api/export/stats.json returns the full
+// content-free stats snapshot.
+func TestAdminExportStats(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	if err := srv.opts.Store.Log.Append(store.RequestRecord{
+		Time: time.Now().Add(-time.Minute), Model: "deepseek-v4-flash", UserID: "u1", UserName: "Alice",
+		Status: 200, LatencyMS: 100, Tokens: store.Tokens{Input: 100, Output: 50},
+	}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/export/stats.json", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stats export status = %d: %s", resp.StatusCode, body)
+	}
+	var out struct {
+		Stats store.Stats `json:"stats"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Stats.TotalRequests != 1 || out.Stats.TotalTokens != 150 {
+		t.Fatalf("stats export = %+v", out.Stats)
+	}
+}

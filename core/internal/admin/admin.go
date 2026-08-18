@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -87,6 +88,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/actions/refresh-catalog", s.auth(s.handleRefreshCatalog))
 	mux.HandleFunc("/api/actions/pause", s.auth(s.handlePause))
 	mux.HandleFunc("/api/actions/resume", s.auth(s.handleResume))
+	mux.HandleFunc("/api/export/config", s.auth(s.handleExportConfig))
+	mux.HandleFunc("/api/import/config", s.auth(s.handleImportConfig))
+	mux.HandleFunc("/api/export/requests", s.auth(s.handleExportRequests))
+	mux.HandleFunc("/api/export/stats.json", s.auth(s.handleExportStats))
 	return mux
 }
 
@@ -1028,6 +1033,202 @@ func (s *Server) pause(w http.ResponseWriter, r *http.Request, paused bool) {
 	}
 	s.publish(proxy.EventRouteChanged, "", msg)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "paused": paused})
+}
+
+// --- backup / export / import ---
+
+// exportConfigView is the sanitized on-disk config shape shipped by
+// GET /api/export/config. Account keys are omitted unless the caller passed
+// ?keys=1 (a round-trip via POST /api/import/config needs them — the import
+// rejects accounts with empty keys). User token hashes are never exported.
+type exportConfigView struct {
+	Version      int                  `json:"version"`
+	Accounts     []config.Account     `json:"accounts"`
+	Users        []exportUserView     `json:"users,omitempty"`
+	Routing      []config.RoutingRule `json:"routing"`
+	Settings     config.Settings      `json:"settings"`
+	Prices       config.PriceTable    `json:"prices"`
+	Exported     time.Time            `json:"exportedAt"`
+	KeysIncluded bool                 `json:"keysIncluded"`
+}
+
+// exportUserView is the user shape for export: everything except the token
+// hash (which is `json:"-"` on users.User but serializable on config.User).
+type exportUserView struct {
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Enabled       bool     `json:"enabled"`
+	CreatedAt     string   `json:"createdAt,omitempty"`
+	MonthlyBudget float64  `json:"monthlyBudget,omitempty"`
+	RPM           int      `json:"rpm,omitempty"`
+	TPM           int      `json:"tpm,omitempty"`
+	AllowedModels []string `json:"allowedModels,omitempty"`
+	DeniedModels  []string `json:"deniedModels,omitempty"`
+}
+
+// handleExportConfig implements GET /api/export/config?keys=0|1: downloads the
+// current config as a sanitized JSON document. Account keys are omitted by
+// default (a full round-trip needs ?keys=1 — the import rejects empty keys);
+// user token hashes are never exported.
+func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	includeKeys := r.URL.Query().Get("keys") == "1"
+	cfg := s.opts.Live.Get()
+
+	view := exportConfigView{
+		Version:      cfg.Version,
+		Routing:      cfg.Routing,
+		Settings:     cfg.Settings,
+		Prices:       cfg.Prices,
+		Exported:     time.Now().UTC(),
+		KeysIncluded: includeKeys,
+	}
+	if len(view.Prices) == 0 {
+		view.Prices = config.DefaultPriceTable()
+	}
+	for _, a := range cfg.Accounts {
+		ac := config.Account{ID: a.ID, Name: a.Name, Enabled: a.Enabled, Provider: a.Provider}
+		if includeKeys {
+			ac.Key = a.Key
+		}
+		view.Accounts = append(view.Accounts, ac)
+	}
+	for _, u := range cfg.Users {
+		view.Users = append(view.Users, exportUserView{
+			ID: u.ID, Name: u.Name, Enabled: u.Enabled, CreatedAt: u.CreatedAt,
+			MonthlyBudget: u.MonthlyBudget, RPM: u.RPM, TPM: u.TPM,
+			AllowedModels: append([]string(nil), u.AllowedModels...),
+			DeniedModels:  append([]string(nil), u.DeniedModels...),
+		})
+	}
+
+	body, err := json.MarshalIndent(view, "", "  ")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", `attachment; filename="goproxy-config.json"`)
+	_, _ = w.Write(body)
+}
+
+// handleImportConfig implements POST /api/import/config: it accepts a sanitized
+// config JSON body (as exported by GET /api/export/config), validates it via
+// config.Validate(), swaps it into the live config, persists it to disk and
+// rebuilds the router + registries. Accounts with empty keys are rejected (an
+// export without ?keys=1 cannot round-trip — keys are required for routing).
+func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// Accept both a bare config document and the export wrapper: extra fields
+	// (`exportedAt`/`keysIncluded`) are ignored by json.Unmarshal into
+	// config.Config.
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body: " + err.Error()})
+		return
+	}
+	defer r.Body.Close()
+	incoming := &config.Config{}
+	if err := json.Unmarshal(body, incoming); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid config JSON: " + err.Error()})
+		return
+	}
+	// Normalize first (mirrors config.Load): fills defaults, clamps settings,
+	// dedupes ids and drops users without a token hash — a sanitized export
+	// deliberately omits token hashes, so those users cannot round-trip and
+	// are dropped rather than rejected.
+	incoming.Normalize()
+	if err := incoming.Validate(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid config: " + err.Error()})
+		return
+	}
+	for _, a := range incoming.Accounts {
+		if strings.TrimSpace(a.Key) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid config: account %q has empty key (export with ?keys=1 for a full round-trip)", a.ID)})
+			return
+		}
+	}
+
+	cfg, err := s.opts.Live.Update(func(c *config.Config) error {
+		*c = *incoming
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	// Re-apply to the registries so routing/keys/usage state match the new
+	// config (mirrors goproxyd startup wiring).
+	s.opts.Registry.ApplyConfig(cfg)
+	if s.opts.Users != nil {
+		s.opts.Users.ApplyConfig(cfg)
+	}
+	if err := s.persistConfig(); err != nil {
+		s.log.Printf("admin: persist config: %v", err)
+	}
+	s.opts.Router.Rebuild(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold)
+	s.publish(proxy.EventConfigChanged, "", "config imported")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": len(cfg.Accounts), "users": len(cfg.Users)})
+}
+
+// handleExportRequests implements GET /api/export/requests?n=N: downloads the
+// request log as JSONL (newest first, matching GET /api/requests). n=0 (the
+// default) means all records, capped at 10000.
+func (s *Server) handleExportRequests(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	n := 10000
+	if v := r.URL.Query().Get("n"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			n = parsed
+		}
+	}
+	recs := s.recentRequests(n)
+	if s.opts.Store == nil || s.opts.Store.Log == nil {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Disposition", `attachment; filename="goproxy-requests.jsonl"`)
+		_, _ = w.Write([]byte(""))
+		return
+	}
+	var sb strings.Builder
+	enc := json.NewEncoder(&sb)
+	for _, rec := range recs {
+		_ = enc.Encode(rec)
+	}
+	w.Header().Set("Content-Type", "text/plain")
+	w.Header().Set("Content-Disposition", `attachment; filename="goproxy-requests.jsonl"`)
+	_, _ = w.Write([]byte(sb.String()))
+}
+
+// handleExportStats implements GET /api/export/stats.json: the full content-free
+// stats snapshot as JSON (the same computation as GET /api/stats, all history).
+func (s *Server) handleExportStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	recs := s.recentRequests(0)
+	stats := store.BuildStats(recs, time.Time{})
+	if s.opts.Users != nil {
+		for id, us := range stats.PerUser {
+			if u, ok := s.opts.Users.Get(id); ok {
+				us.MonthlyBudget = u.MonthlyBudget
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stats": stats})
 }
 
 // --- helpers ---

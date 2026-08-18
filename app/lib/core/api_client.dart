@@ -278,6 +278,47 @@ class AdminApiClient {
         .toList();
   }
 
+  // --- export / import (backup & restore) ---
+
+  /// Downloads the current config as JSON. [keys] reveals account keys (a
+  /// full backup/restore round-trip needs them — the core rejects empty-key
+  /// accounts on import). Returns the raw response body string.
+  Future<String> exportConfig({bool keys = false}) async {
+    final res = await _dio.get(
+      '/api/export/config',
+      queryParameters: {'keys': keys ? '1' : null},
+      options: Options(responseType: ResponseType.plain),
+    );
+    return res.data?.toString() ?? '';
+  }
+
+  /// Imports a config JSON document (as exported by [exportConfig] with
+  /// `keys: true`). The core validates it, swaps it into the live config,
+  /// persists it and rebuilds the router/registries.
+  Future<void> importConfig(Map<String, dynamic> config) async {
+    await _request(() => _dio.post('/api/import/config', data: config));
+  }
+
+  /// Downloads the request log as JSONL. [n] caps the count (0 = all,
+  /// core caps at 10000). Returns the raw JSONL text.
+  Future<String> exportRequests({int n = 0}) async {
+    final res = await _dio.get(
+      '/api/export/requests',
+      queryParameters: {'n': n},
+      options: Options(responseType: ResponseType.plain),
+    );
+    return res.data?.toString() ?? '';
+  }
+
+  /// Downloads the full content-free stats snapshot as JSON text.
+  Future<String> exportStats() async {
+    final res = await _dio.get(
+      '/api/export/stats.json',
+      options: Options(responseType: ResponseType.plain),
+    );
+    return res.data?.toString() ?? '';
+  }
+
   // --- actions ---
 
   /// Force a quota poll of all accounts now.

@@ -70,12 +70,24 @@ void main() {
       // lazily, so it is not even in the tree yet).
       expect(find.text('Kill switch'), findsNothing);
 
-      // Scroll the ListView to the bottom.
-      await tester.drag(find.byType(ListView), const Offset(0, -1200));
+      // Scroll the ListView until the Kill-switch section is visible…
+      await tester.scrollUntilVisible(find.text('Kill switch'), 300,
+          scrollable: find.byType(Scrollable).first);
       await tester.pumpAndSettle();
 
       expect(find.text('Kill switch'), findsOneWidget);
       expect(find.text('Pause routing'), findsOneWidget);
+
+      // …then continue to the Backup (H4) and Core sections below it.
+      await tester.scrollUntilVisible(find.text('Backup'), 300,
+          scrollable: find.byType(Scrollable).first);
+      await tester.pumpAndSettle();
+      expect(find.text('Backup'), findsOneWidget);
+      expect(find.text('Export config'), findsOneWidget);
+
+      await tester.scrollUntilVisible(find.text('Core daemon'), 300,
+          scrollable: find.byType(Scrollable).first);
+      await tester.pumpAndSettle();
       // The Core section below it is reachable too.
       expect(find.text('Core daemon'), findsOneWidget);
     });

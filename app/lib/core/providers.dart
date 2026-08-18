@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -563,4 +564,22 @@ final coreVersionProvider = Provider<String>((ref) {
 /// Routing paused (kill-switch) flag.
 final routingPausedProvider = Provider<bool>((ref) {
   return ref.watch(routingStateProvider)?.paused ?? false;
+});
+
+/// Directory backups/exports are written to. Defaults to the platform
+/// Downloads folder (falling back to the app data dir); tests override this
+/// with a temp dir.
+final backupDirProvider = Provider<Directory>((ref) {
+  final override = Platform.environment['GOPROXY_BACKUP_DIR'];
+  if (override != null && override.isNotEmpty) {
+    return Directory(override);
+  }
+  final home = Platform.environment['HOME'];
+  if (home != null && home.isNotEmpty) {
+    final downloads = Directory('$home/Downloads');
+    if (downloads.existsSync()) return downloads;
+    final documents = Directory('$home/Documents');
+    if (documents.existsSync()) return documents;
+  }
+  return Directory(Directory.systemTemp.path);
 });

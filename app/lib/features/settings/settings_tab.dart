@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -174,6 +176,51 @@ class SettingsTab extends ConsumerWidget {
               ],
             ),
             _Section(
+              title: 'Backup',
+              children: [
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.save_alt),
+                  title: const Text('Export config'),
+                  subtitle: const Text('Accounts, routing, settings and prices '
+                      '(keys are omitted — use “Export with keys” for a full '
+                      'restore).'),
+                  onTap: () => _exportConfig(context, ref, keys: false),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.key),
+                  title: const Text('Export config with keys'),
+                  subtitle: const Text('Same as above but includes account keys — '
+                      'required to restore on another machine. Handle the file '
+                      'securely.'),
+                  onTap: () => _exportConfig(context, ref, keys: true),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.restore),
+                  title: const Text('Import config'),
+                  subtitle: const Text('Pick a goproxy-config.json and replace the '
+                      'current config (accounts, routing, settings, prices).'),
+                  onTap: () => _importConfig(context, ref),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.receipt_long),
+                  title: const Text('Export request log'),
+                  subtitle: const Text('Download the request history as JSONL.'),
+                  onTap: () => _exportRequests(context, ref),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.query_stats),
+                  title: const Text('Export stats'),
+                  subtitle: const Text('Download the full usage stats snapshot as JSON.'),
+                  onTap: () => _exportStats(context, ref),
+                ),
+              ],
+            ),
+            _Section(
               title: 'Core',
               children: [
                 ListTile(
@@ -226,6 +273,108 @@ class SettingsTab extends ConsumerWidget {
       if (context.mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('Save failed: $e')));
+      }
+    }
+  }
+
+  void _snack(BuildContext context, String message) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<String> _writeBackup(WidgetRef ref, String filename, String content) async {
+    // Sync IO: backup files are small and writing synchronously keeps the
+    // flow deterministic (and testable without a real async IO zone).
+    final dir = ref.read(backupDirProvider);
+    dir.createSync(recursive: true);
+    final file = File('${dir.path}/$filename');
+    file.writeAsStringSync(content);
+    return file.path;
+  }
+
+  Future<void> _exportConfig(BuildContext context, WidgetRef ref,
+      {required bool keys}) async {
+    try {
+      final json = await ref.read(adminClientProvider).exportConfig(keys: keys);
+      final path = await _writeBackup(ref, 
+          'goproxy-config-${DateTime.now().millisecondsSinceEpoch}.json', json);
+      if (context.mounted) {
+        _snack(context, keys
+            ? 'Config exported (with keys): $path'
+            : 'Config exported: $path');
+      }
+    } catch (e) {
+      if (context.mounted) {
+        _snack(context, 'Export failed: $e');
+      }
+    }
+  }
+
+  Future<void> _importConfig(BuildContext context, WidgetRef ref) async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['json'],
+        dialogTitle: 'Select a GoProxy config backup',
+      );
+      if (result == null || result.files.isEmpty) return; // cancelled
+      final path = result.files.single.path;
+      if (path == null) {
+        if (context.mounted) {
+          _snack(context, 'Import failed: no file path');
+        }
+        return;
+      }
+      final raw = File(path).readAsStringSync();
+      final Map<String, dynamic> config;
+      try {
+        config = (jsonDecode(raw) as Map<String, dynamic>);
+      } catch (e) {
+        if (context.mounted) {
+          _snack(context, 'Import failed: not a valid JSON config');
+        }
+        return;
+      }
+      await ref.read(adminClientProvider).importConfig(config);
+      // Resync the whole snapshot so the UI reflects the imported config.
+      await ref.read(stateProvider.notifier).retry();
+      if (context.mounted) {
+        _snack(context, 'Config imported — settings, routing and accounts replaced.');
+      }
+    } catch (e) {
+      if (context.mounted) {
+        _snack(context, 'Import failed: $e');
+      }
+    }
+  }
+
+  Future<void> _exportRequests(BuildContext context, WidgetRef ref) async {
+    try {
+      final jsonl = await ref.read(adminClientProvider).exportRequests();
+      final path = await _writeBackup(ref, 
+          'goproxy-requests-${DateTime.now().millisecondsSinceEpoch}.jsonl', jsonl);
+      if (context.mounted) {
+        _snack(context, 'Request log exported: $path');
+      }
+    } catch (e) {
+      if (context.mounted) {
+        _snack(context, 'Export failed: $e');
+      }
+    }
+  }
+
+  Future<void> _exportStats(BuildContext context, WidgetRef ref) async {
+    try {
+      final json = await ref.read(adminClientProvider).exportStats();
+      final path = await _writeBackup(ref, 
+          'goproxy-stats-${DateTime.now().millisecondsSinceEpoch}.json', json);
+      if (context.mounted) {
+        _snack(context, 'Stats exported: $path');
+      }
+    } catch (e) {
+      if (context.mounted) {
+        _snack(context, 'Export failed: $e');
       }
     }
   }
