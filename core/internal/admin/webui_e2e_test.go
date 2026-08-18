@@ -1,0 +1,476 @@
+package admin
+
+// E2E test for the web UI server surface (core/internal/web embedded SPA
+// mounted on the admin mux). No browser needed: this drives the same HTTP
+// endpoints the SPA calls — shell assets, login/lockout, sessions, SSE and
+// admin-token backward compat.
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/proxy"
+	"github.com/goproxy/goproxy-core/internal/router"
+	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/web"
+)
+
+// buildWebUITestServer wires an admin server exactly like the daemon does
+// (Options{Token, WebUI: web.Gzip(web.Handler())}) but with a registry/store/
+// bus so the state + accounts surfaces are live. It also seeds one account
+// and three request records so the dashboard/statistics data is non-empty.
+func buildWebUITestServer(t *testing.T) (*Server, *httptest.Server) {
+	t.Helper()
+	cfg := config.New()
+	cfg.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
+	live := config.NewLiveConfig(cfg)
+
+	client := upstream.New(upstream.DefaultBaseURL)
+	reg := accounts.NewRegistry(client, nil)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	reg.SetOnChange(func() {
+		c := live.Get()
+		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
+	})
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	// Seed three request records (two users) so /api/state requests + the
+	// stats KPIs are non-empty.
+	now := time.Now().UTC()
+	seeds := []store.RequestRecord{
+		{Time: now.Add(-3 * time.Minute), Model: "deepseek-v4-flash", AccountID: "a1",
+			Provider: "opencode", UserID: "u1", UserName: "Alice", Status: 200,
+			LatencyMS: 240, Tokens: store.Tokens{Input: 1500, Output: 900}},
+		{Time: now.Add(-2 * time.Minute), Model: "glm-5.2", AccountID: "a1",
+			Provider: "opencode", UserID: "u1", UserName: "Alice", Status: 200,
+			LatencyMS: 180, Tokens: store.Tokens{Input: 700, Output: 300}},
+		{Time: now.Add(-time.Minute), Model: "deepseek-v4-flash", AccountID: "a1",
+			Provider: "opencode", UserID: "u2", UserName: "Bob", Status: 500,
+			LatencyMS: 12, Tokens: store.Tokens{Input: 100, Output: 0}, Error: "upstream boom"},
+	}
+	for _, r := range seeds {
+		if err := st.Log.Append(r); err != nil {
+			t.Fatalf("append request: %v", err)
+		}
+	}
+
+	bus := proxy.NewEventBus()
+	srv := New(Options{
+		Token:    "tok",
+		Registry: reg,
+		Router:   rtr,
+		Client:   client,
+		Store:    st,
+		Bus:      bus,
+		Live:     live,
+		Version:  "e2e",
+		WebUI:    web.Gzip(web.Handler()),
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return srv, ts
+}
+
+// webUIReq issues a request against the test server and returns the raw body.
+// (Distinct from the package-level doReq in session_test.go.)
+func webUIReq(t *testing.T, ts *httptest.Server, method, path string, header map[string]string, body string) (*http.Response, string) {
+	t.Helper()
+	var rd io.Reader
+	if body != "" {
+		rd = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, ts.URL+path, rd)
+	if err != nil {
+		t.Fatalf("new request %s %s: %v", method, path, err)
+	}
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp, string(b)
+}
+
+// loginResp decodes a POST /api/auth/login response body.
+func loginResp(t *testing.T, body string) (ok bool, session string) {
+	t.Helper()
+	var v struct {
+		OK      bool   `json:"ok"`
+		Session string `json:"session"`
+	}
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		t.Fatalf("decode login: %v (body %.200s)", err, body)
+	}
+	return v.OK, v.Session
+}
+
+// TestWebUIE2E is the single comprehensive e2e test over the web UI's server
+// surface. It is split into subtests so a failure pinpoints the phase.
+func TestWebUIE2E(t *testing.T) {
+	srv, ts := buildWebUITestServer(t)
+
+	t.Run("SPA shell", func(t *testing.T) {
+		resp, body := webUIReq(t, ts, http.MethodGet, "/", nil, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET / = %d, want 200", resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Fatalf("GET / Content-Type = %q, want text/html", ct)
+		}
+		for _, label := range []string{"Dashboard", "Statistics", "Accounts", "Routing", "Settings", "Models"} {
+			if !strings.Contains(body, `data-view="`+strings.ToLower(label)+`"`) {
+				t.Fatalf("shell missing nav label %q", label)
+			}
+		}
+		// Login form (a real <form> with a submit handler is asserted in Part B
+		// and in the browser journey; here we only need the static parts).
+		for _, want := range []string{`id="login-form"`, `id="login-token"`, `id="login-submit"`} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("shell missing login form element %q", want)
+			}
+		}
+		for _, script := range []string{"/app.js", "/api.js", "/state.js", "/format.js", "/charts.js", "/icons.js"} {
+			if !strings.Contains(body, `src="`+script+`"`) {
+				t.Fatalf("shell missing script tag %q", script)
+			}
+		}
+	})
+
+	t.Run("styles", func(t *testing.T) {
+		resp, body := webUIReq(t, ts, http.MethodGet, "/styles.css", nil, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /styles.css = %d, want 200", resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/css") {
+			t.Fatalf("GET /styles.css Content-Type = %q, want text/css", ct)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "max-age=3600" {
+			t.Fatalf("styles Cache-Control = %q, want max-age=3600", cc)
+		}
+		if !strings.Contains(body, "prefers-reduced-motion") {
+			t.Fatalf("styles.css missing prefers-reduced-motion block")
+		}
+	})
+
+	t.Run("api state unauth", func(t *testing.T) {
+		resp, _ := webUIReq(t, ts, http.MethodGet, "/api/state", nil, "")
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated /api/state = %d, want 401", resp.StatusCode)
+		}
+	})
+
+	t.Run("versioned assets", func(t *testing.T) {
+		old := web.Version
+		web.Version = "e2e"
+		defer func() { web.Version = old }()
+		// Build the web handler AFTER setting Version (the daemon does the
+		// same: web.Version is set before web.Handler()). A separate server
+		// avoids touching the shared one.
+		v := New(Options{
+			Token:    "tok",
+			Registry: srv.opts.Registry,
+			Router:   srv.opts.Router,
+			Client:   srv.opts.Client,
+			Store:    srv.opts.Store,
+			Bus:      srv.opts.Bus,
+			Live:     srv.opts.Live,
+			Version:  "e2e",
+			WebUI:    web.Gzip(web.Handler()),
+		})
+		ts2 := httptest.NewServer(v.Handler())
+		defer ts2.Close()
+		// The gzip cache is keyed by path and never invalidated: if a prior
+		// test already cached the plain (version-less) index under "/", the
+		// versioned handler would serve stale bytes. Nuke the cache so the
+		// versioned copy is actually generated.
+		web.ResetGzipCacheForTest()
+		resp0, body := webUIReq(t, ts2, http.MethodGet, "/", nil, "")
+		if resp0.StatusCode != http.StatusOK {
+			t.Fatalf("versioned GET / = %d", resp0.StatusCode)
+		}
+		for _, want := range []string{`href="/styles.css?v=e2e"`, `src="/app.js?v=e2e"`, `src="/api.js?v=e2e"`, `src="/state.js?v=e2e"`, `src="/charts.js?v=e2e"`, `src="/icons.js?v=e2e"`} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("versioned index missing %q", want)
+			}
+		}
+		// A versioned asset URL must still resolve to the real file.
+		resp, _ := webUIReq(t, ts2, http.MethodGet, "/app.js?v=e2e", nil, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /app.js?v=e2e = %d, want 200", resp.StatusCode)
+		}
+	})
+
+	t.Run("login session lockout", func(t *testing.T) {
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			t.Fatalf("cookie jar: %v", err)
+		}
+		client := &http.Client{Jar: jar}
+
+		login := func(tok string) (*http.Response, string) {
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
+				strings.NewReader(`{"token":"`+tok+`"}`))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("login: %v", err)
+			}
+			defer resp.Body.Close()
+			b, _ := io.ReadAll(resp.Body)
+			return resp, string(b)
+		}
+
+		// 1st + 2nd wrong token → 401 (lock cookie rides the jar).
+		for i := 0; i < 2; i++ {
+			resp, body := login("wrong")
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("wrong token #%d = %d, want 401", i+1, resp.StatusCode)
+			}
+			if !strings.Contains(body, "Invalid token") {
+				t.Fatalf("wrong token #%d body = %.200s", i+1, body)
+			}
+		}
+		// 3rd wrong token → 429 with retryAfterSecs (this is what the SPA
+		// shows as the lockout hint).
+		resp, body := login("wrong")
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("3rd wrong token = %d, want 429: %s", resp.StatusCode, body)
+		}
+		if !strings.Contains(body, "retryAfterSecs") {
+			t.Fatalf("429 body missing retryAfterSecs: %s", body)
+		}
+		// The block cookie must have been set.
+		var gotLock bool
+		u, _ := url.Parse(ts.URL)
+		for _, c := range jar.Cookies(u) {
+			if c.Name == gpLockName {
+				gotLock = true
+			}
+		}
+		if !gotLock {
+			t.Fatalf("gp_lock cookie not set after failed logins")
+		}
+
+		// Correct token while blocked → still 429.
+		resp, body = login("tok")
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("correct token while blocked = %d, want 429: %s", resp.StatusCode, body)
+		}
+
+		// Fresh cookie jar → correct token logs in with a session.
+		jar2, err := cookiejar.New(nil)
+		if err != nil {
+			t.Fatalf("cookie jar 2: %v", err)
+		}
+		client2 := &http.Client{Jar: jar2}
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
+			strings.NewReader(`{"token":"tok"}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp2, err := client2.Do(req)
+		if err != nil {
+			t.Fatalf("fresh login: %v", err)
+		}
+		body2, _ := io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+		if resp2.StatusCode != http.StatusOK {
+			t.Fatalf("fresh login = %d, want 200: %s", resp2.StatusCode, body2)
+		}
+		ok, session := loginResp(t, string(body2))
+		if !ok || session == "" {
+			t.Fatalf("fresh login ok=%v session=%q", ok, session)
+		}
+
+		// The session authorizes /api/state via Bearer and ?token=.
+		for _, auth := range []string{"Bearer " + session, session} {
+			var hdr map[string]string
+			if strings.HasPrefix(auth, "Bearer") {
+				hdr = map[string]string{"Authorization": auth}
+			}
+			path := "/api/state"
+			if hdr == nil {
+				path = "/api/state?token=" + session
+			}
+			resp3, body3 := webUIReq(t, ts, http.MethodGet, path, hdr, "")
+			if resp3.StatusCode != http.StatusOK {
+				t.Fatalf("session auth %q = %d: %s", auth, resp3.StatusCode, body3)
+			}
+			if !strings.Contains(body3, `"accounts"`) {
+				t.Fatalf("session state missing accounts: %.200s", body3)
+			}
+		}
+
+		// Logout invalidates the session.
+		_, _ = webUIReq(t, ts, http.MethodPost, "/api/auth/logout?token="+session, nil, "")
+		resp4, _ := webUIReq(t, ts, http.MethodGet, "/api/state?token="+session, nil, "")
+		if resp4.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("state after logout = %d, want 401", resp4.StatusCode)
+		}
+	})
+
+	t.Run("sse with session", func(t *testing.T) {
+		// New session on a fresh jar (the previous one was logged out).
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			t.Fatalf("cookie jar: %v", err)
+		}
+		client := &http.Client{Jar: jar}
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
+			strings.NewReader(`{"token":"tok"}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("login: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		_, session := loginResp(t, string(b))
+
+		req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/events?token="+session, nil)
+		sse, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("events: %v", err)
+		}
+		defer sse.Body.Close()
+		if sse.StatusCode != http.StatusOK {
+			t.Fatalf("events status = %d, want 200", sse.StatusCode)
+		}
+		if ct := sse.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+			t.Fatalf("events Content-Type = %q, want text/event-stream", ct)
+		}
+		// Read the first ~2KB: the initial frame must be the state snapshot.
+		buf := make([]byte, 2048)
+		type deadlineReader interface {
+			io.Reader
+			SetReadDeadline(time.Time) error
+		}
+		if dr, ok := sse.Body.(deadlineReader); ok {
+			_ = dr.SetReadDeadline(time.Now().Add(3 * time.Second))
+		}
+		n, err := sse.Body.Read(buf)
+		if err != nil && n == 0 {
+			t.Fatalf("read first SSE frame: %v", err)
+		}
+		first := string(buf[:n])
+		if !strings.Contains(first, "event: state") {
+			t.Fatalf("first SSE frame missing event: state: %.300s", first)
+		}
+		if !strings.Contains(first, `"accounts"`) {
+			t.Fatalf("first SSE frame missing state snapshot: %.300s", first)
+		}
+	})
+
+	t.Run("admin token backward compat", func(t *testing.T) {
+		resp, _ := webUIReq(t, ts, http.MethodGet, "/api/state", map[string]string{
+			"Authorization": "Bearer tok",
+		}, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("admin-token /api/state = %d, want 200", resp.StatusCode)
+		}
+	})
+
+	// Unused-but-wired check: the SPA must not shadow /api/* with its
+	// index.html fallback. Every /api/* prefix is registered explicitly (the
+	// mux picks the most specific pattern), so an unknown /api path never
+	// returns the app shell.
+	t.Run("api not shadowed", func(t *testing.T) {
+		for _, p := range []string{"/api/nope", "/api/nope/deep", "/api/statex"} {
+			resp, body := webUIReq(t, ts, http.MethodGet, p, nil, "")
+			if resp.StatusCode == http.StatusOK && strings.Contains(body, `data-view="dashboard"`) {
+				t.Fatalf("%s served the SPA shell: %.200s", p, body)
+			}
+		}
+	})
+}
+
+// TestWebUIShellMarkers guards the fixed pieces the browser journey (Part C)
+// and the shell tests depend on: nav labels, the login form, and the reduced
+// motion styles.
+func TestWebUIShellMarkers(t *testing.T) {
+	_, ts := buildWebUITestServer(t)
+	_, body := webUIReq(t, ts, http.MethodGet, "/", nil, "")
+	if !strings.Contains(body, `<form id="login-form"`) {
+		t.Fatalf("login form missing")
+	}
+	// The form must have a submit button so Enter submits (verified live in
+	// the browser journey).
+	if !strings.Contains(body, `type="submit"`) {
+		t.Fatalf("login form has no submit button")
+	}
+	resp, css := webUIReq(t, ts, http.MethodGet, "/styles.css", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("styles = %d", resp.StatusCode)
+	}
+	if !strings.Contains(css, "@media (prefers-reduced-motion: reduce)") {
+		t.Fatalf("reduced-motion block missing")
+	}
+	if !strings.Contains(css, "animation-duration: .01ms !important") {
+		t.Fatalf("reduced-motion block incomplete")
+	}
+}
+
+// TestWebUISSEFirstFrameGuards the SSE first-frame contract independently
+// (the browser EventSource relies on it to skip the initial state fetch).
+func TestWebUISSEFirstFrame(t *testing.T) {
+	_, ts := buildWebUITestServer(t)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookie jar: %v", err)
+	}
+	client := &http.Client{Jar: jar}
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
+		strings.NewReader(`{"token":"tok"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	_, session := loginResp(t, string(b))
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/events?token="+session, nil)
+	sse, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("events: %v", err)
+	}
+	defer sse.Body.Close()
+	rd := bufio.NewReader(sse.Body)
+	// The first non-empty line must be the event name of the snapshot.
+	var firstEvent string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		line, err := rd.ReadString('\n')
+		if err != nil {
+			break
+		}
+		if strings.HasPrefix(line, "event:") {
+			firstEvent = strings.TrimSpace(line)
+			break
+		}
+	}
+	if firstEvent != "event: state" {
+		t.Fatalf("first SSE event = %q, want \"event: state\"", firstEvent)
+	}
+}

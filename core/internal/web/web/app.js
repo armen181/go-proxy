@@ -201,6 +201,12 @@
   function showLogin() {
     appShell.hidden = true;
     loginScreen.hidden = false;
+    // Brand glyphs: the login clock and the rail logo are plain <span>s that
+    // get their inline SVG here (they are not wired in the static HTML).
+    var clock = $('#login-clock');
+    if (clock) clock.innerHTML = icon('clock', 28);
+    var logo = $('#rail-logo');
+    if (logo) logo.innerHTML = icon('clock', 18);
     $('#login-token').focus();
   }
 

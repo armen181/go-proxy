@@ -172,6 +172,13 @@ type cachedResponse struct {
 // gzipCache holds pre-compressed responses keyed by the request path.
 var gzipCache sync.Map // map[string]cachedResponse
 
+// ResetGzipCacheForTest clears the per-path compression cache (tests that
+// rebuild the handler with a different web.Version must not serve stale
+// cached bytes).
+func ResetGzipCacheForTest() {
+	gzipCache = sync.Map{}
+}
+
 // Gzip compresses compressible responses when the client accepts gzip. The
 // compressed bytes are cached per path so repeated requests are served from
 // memory without recompressing. Clients that do not ask for gzip always get

@@ -125,9 +125,13 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/export/stats.json", s.auth(s.handleExportStats))
 	mux.HandleFunc("/api/metrics", s.auth(s.handleMetrics))
 	if s.opts.WebUI != nil {
-		// The web UI (embedded SPA) serves everything outside /api. ServeMux
-		// routes by most-specific prefix, so the /api/* patterns above win and
-		// only non-API paths reach the SPA.
+		// The web UI (embedded SPA) serves everything outside /api. The
+		// catch-all below keeps the SPA from shadowing unknown /api paths
+		// (Go 1.22+ ServeMux: "/" matches any path when no longer pattern
+		// wins, so without it /api/nope would return the app shell).
+		mux.HandleFunc("/api/{rest...}", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		})
 		mux.Handle("/", s.opts.WebUI)
 	}
 	return mux
