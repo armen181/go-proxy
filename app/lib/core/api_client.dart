@@ -278,6 +278,21 @@ class AdminApiClient {
         .toList();
   }
 
+  /// Fetches the captured request body JSON for a request id (M2). Returns
+  /// the raw JSON text (the core serves the request body as-is).
+  Future<String> getRequestBody(String id) async {
+    final res = await _dio.get('/api/requests/$id/body',
+        options: Options(responseType: ResponseType.plain));
+    return res.data?.toString() ?? '';
+  }
+
+  /// Replays a captured request (M2). Returns the replay summary map:
+  /// {ok, id, replayId, status, model, latencyMs, accountId}.
+  Future<Map<String, dynamic>> replayRequest(String id) async {
+    final data = await _request(() => _dio.post('/api/requests/$id/replay'));
+    return (data as Map<String, dynamic>?) ?? const {};
+  }
+
   // --- export / import (backup & restore) ---
 
   /// Downloads the current config as JSON. [keys] reveals account keys (a
@@ -310,10 +325,31 @@ class AdminApiClient {
     return res.data?.toString() ?? '';
   }
 
+  /// Downloads the captured request bodies log as JSONL (M2). [n] caps the
+  /// count (0 = all, core caps at 10000). Returns the raw JSONL text.
+  Future<String> exportBodies({int n = 0}) async {
+    final res = await _dio.get(
+      '/api/export/bodies',
+      queryParameters: {'n': n},
+      options: Options(responseType: ResponseType.plain),
+    );
+    return res.data?.toString() ?? '';
+  }
+
   /// Downloads the full content-free stats snapshot as JSON text.
   Future<String> exportStats() async {
     final res = await _dio.get(
       '/api/export/stats.json',
+      options: Options(responseType: ResponseType.plain),
+    );
+    return res.data?.toString() ?? '';
+  }
+
+  /// Fetches the Prometheus text exposition (M3) from GET /api/metrics as raw
+  /// text. The Bearer token is added by the interceptor.
+  Future<String> getMetrics() async {
+    final res = await _dio.get(
+      '/api/metrics',
       options: Options(responseType: ResponseType.plain),
     );
     return res.data?.toString() ?? '';

@@ -98,7 +98,11 @@ void main() {
     final toggle = tester.widget<SwitchListTile>(
         find.widgetWithText(SwitchListTile, 'Cache responses locally'));
     expect(toggle.value, isFalse);
-    expect(find.text('64'), findsOneWidget);
+    // The cache size field defaults to 64 (the M2 bodies field also defaults
+    // to 64, so scope the finder to the cache field).
+    final cacheSizeField = tester.widget<TextField>(
+        find.widgetWithText(TextField, 'Max cache size (MB)'));
+    expect(cacheSizeField.controller?.text, '64');
   });
 
   testWidgets('Cache toggle saves via the settings PUT', (tester) async {

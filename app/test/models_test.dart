@@ -128,6 +128,261 @@ void main() {
     });
   });
 
+  group('RequestRecord M2 fields (capture/replay/mirror)', () {
+    test('parses id, captured, replayId, mirrored from JSON', () {
+      final r = RequestRecord.fromJson({
+        'time': '2026-08-16T12:00:00Z',
+        'model': 'kimi-k3',
+        'accountId': 'acct-1',
+        'status': 200,
+        'latencyMs': 10,
+        'id': 'req-1',
+        'captured': true,
+        'replayId': 'orig-0',
+        'mirrored': true,
+      });
+      expect(r.id, 'req-1');
+      expect(r.captured, isTrue);
+      expect(r.replayId, 'orig-0');
+      expect(r.mirrored, isTrue);
+    });
+
+    test('defaults are false/empty when absent (wire-compat)', () {
+      final r = RequestRecord.fromJson({
+        'time': '2026-08-16T12:00:00Z',
+        'model': 'm',
+        'status': 200,
+        'latencyMs': 10,
+      });
+      expect(r.id, isEmpty);
+      expect(r.captured, isFalse);
+      expect(r.replayId, isEmpty);
+      expect(r.mirrored, isFalse);
+    });
+
+    test('toJson round-trips the M2 fields', () {
+      final r = RequestRecord(
+        time: DateTime.fromMillisecondsSinceEpoch(0),
+        model: 'm',
+        status: 200,
+        latencyMs: 10,
+        id: 'req-1',
+        captured: true,
+        replayId: 'orig-0',
+        mirrored: true,
+      );
+      final json = r.toJson();
+      expect(json['id'], 'req-1');
+      expect(json['captured'], isTrue);
+      expect(json['replayId'], 'orig-0');
+      expect(json['mirrored'], isTrue);
+    });
+  });
+
+  group('AppSettings M2 fields (capture/mirror)', () {
+    test('defaults: capture off, mirror off, bodies 64', () {
+      final s = AppSettings.fromJson({
+        'proxyPort': 4880,
+        'adminPort': 4881,
+        'switchThreshold': 0.98,
+        'pollIntervalSec': 60,
+        'autostart': false,
+      });
+      expect(s.captureBodies, isFalse);
+      expect(s.replayMaxBodiesMB, 64);
+      expect(s.mirrorEnabled, isFalse);
+      expect(s.mirrorAccountId, isEmpty);
+      expect(s.mirrorModelOverride, isEmpty);
+      expect(s.mirrorEndpoint, isEmpty);
+    });
+
+    test('parses all six M2 fields', () {
+      final s = AppSettings.fromJson({
+        'proxyPort': 4880,
+        'adminPort': 4881,
+        'switchThreshold': 0.98,
+        'pollIntervalSec': 60,
+        'autostart': false,
+        'captureBodies': true,
+        'replayMaxBodiesMB': 128,
+        'mirrorEnabled': true,
+        'mirrorAccountId': 'acct-m',
+        'mirrorModelOverride': 'grok-4.5',
+        'mirrorEndpoint': 'https://mirror.example',
+      });
+      expect(s.captureBodies, isTrue);
+      expect(s.replayMaxBodiesMB, 128);
+      expect(s.mirrorEnabled, isTrue);
+      expect(s.mirrorAccountId, 'acct-m');
+      expect(s.mirrorModelOverride, 'grok-4.5');
+      expect(s.mirrorEndpoint, 'https://mirror.example');
+    });
+
+    test('toJson round-trips all six M2 fields', () {
+      const s = AppSettings(
+        proxyPort: 4880,
+        adminPort: 4881,
+        switchThreshold: 0.98,
+        pollIntervalSec: 60,
+        autostart: false,
+        captureBodies: true,
+        replayMaxBodiesMB: 128,
+        mirrorEnabled: true,
+        mirrorAccountId: 'acct-m',
+        mirrorModelOverride: 'grok-4.5',
+        mirrorEndpoint: 'https://mirror.example',
+      );
+      final json = s.toJson();
+      expect(json['captureBodies'], isTrue);
+      expect(json['replayMaxBodiesMB'], 128);
+      expect(json['mirrorEnabled'], isTrue);
+      expect(json['mirrorAccountId'], 'acct-m');
+      expect(json['mirrorModelOverride'], 'grok-4.5');
+      expect(json['mirrorEndpoint'], 'https://mirror.example');
+      expect(AppSettings.fromJson(json).mirrorEndpoint, 'https://mirror.example');
+    });
+  });
+
+  group('AppSettings M4 fields (redaction)', () {
+    test('defaults: off, empty patterns, [REDACTED] replacement', () {
+      final s = AppSettings.fromJson({
+        'proxyPort': 4880,
+        'adminPort': 4881,
+        'switchThreshold': 0.98,
+        'pollIntervalSec': 60,
+        'autostart': false,
+      });
+      expect(s.redactEnabled, isFalse);
+      expect(s.redactPatterns, isEmpty);
+      expect(s.redactReplacement, '[REDACTED]');
+    });
+
+    test('parses all three redaction fields', () {
+      final s = AppSettings.fromJson({
+        'proxyPort': 4880,
+        'adminPort': 4881,
+        'switchThreshold': 0.98,
+        'pollIntervalSec': 60,
+        'autostart': false,
+        'redactEnabled': true,
+        'redactPatterns': ['sk-.*', 'secret-\\d+'],
+        'redactReplacement': '***',
+      });
+      expect(s.redactEnabled, isTrue);
+      expect(s.redactPatterns, ['sk-.*', 'secret-\\d+']);
+      expect(s.redactReplacement, '***');
+    });
+
+    test('toJson round-trips all three redaction fields', () {
+      const s = AppSettings(
+        proxyPort: 4880,
+        adminPort: 4881,
+        switchThreshold: 0.98,
+        pollIntervalSec: 60,
+        autostart: false,
+        redactEnabled: true,
+        redactPatterns: ['sk-.*'],
+        redactReplacement: '***',
+      );
+      final json = s.toJson();
+      expect(json['redactEnabled'], isTrue);
+      expect(json['redactPatterns'], ['sk-.*']);
+      expect(json['redactReplacement'], '***');
+      final back = AppSettings.fromJson(json);
+      expect(back.redactEnabled, isTrue);
+      expect(back.redactPatterns, ['sk-.*']);
+      expect(back.redactReplacement, '***');
+    });
+  });
+
+  group('AppSettings M5 fields (webhook)', () {
+    test('defaults: no URL, no secret, empty events', () {
+      final s = AppSettings.fromJson({
+        'proxyPort': 4880,
+        'adminPort': 4881,
+        'switchThreshold': 0.98,
+        'pollIntervalSec': 60,
+        'autostart': false,
+      });
+      expect(s.webhookURL, isEmpty);
+      expect(s.webhookSecretSet, isFalse);
+      expect(s.webhookEvents, isEmpty);
+    });
+
+    test('parses webhookURL, webhookSecretSet and webhookEvents', () {
+      final s = AppSettings.fromJson({
+        'proxyPort': 4880,
+        'adminPort': 4881,
+        'switchThreshold': 0.98,
+        'pollIntervalSec': 60,
+        'autostart': false,
+        'webhookURL': 'https://hooks.example.com/goproxy',
+        'webhookSecretSet': true,
+        'webhookEvents': ['all.limited', 'account.state', 'quota.updated'],
+      });
+      expect(s.webhookURL, 'https://hooks.example.com/goproxy');
+      expect(s.webhookSecretSet, isTrue);
+      expect(s.webhookEvents, ['all.limited', 'account.state', 'quota.updated']);
+      // The plaintext secret is never shipped in state.
+      expect(s.webhookSecret, isEmpty);
+    });
+
+    test('toJson round-trips webhook fields and omits empty secret', () {
+      const s = AppSettings(
+        proxyPort: 4880,
+        adminPort: 4881,
+        switchThreshold: 0.98,
+        pollIntervalSec: 60,
+        autostart: false,
+        webhookURL: 'https://hooks.example.com/goproxy',
+        webhookEvents: ['all.limited', 'config.changed'],
+      );
+      final json = s.toJson();
+      expect(json['webhookURL'], 'https://hooks.example.com/goproxy');
+      expect(json['webhookEvents'], ['all.limited', 'config.changed']);
+      // No secret → the PUT payload must omit the field (the core keeps the
+      // existing secret on an omitted field).
+      expect(json.containsKey('webhookSecret'), isFalse);
+      final back = AppSettings.fromJson(json);
+      expect(back.webhookURL, 'https://hooks.example.com/goproxy');
+      expect(back.webhookEvents, ['all.limited', 'config.changed']);
+    });
+
+    test('toJson sends a typed secret when present', () {
+      const s = AppSettings(
+        proxyPort: 4880,
+        adminPort: 4881,
+        switchThreshold: 0.98,
+        pollIntervalSec: 60,
+        autostart: false,
+        webhookURL: 'https://hooks.example.com/goproxy',
+        webhookSecret: 'whsec-123',
+      );
+      final json = s.toJson();
+      expect(json['webhookSecret'], 'whsec-123');
+    });
+
+    test('copyWith updates webhook fields', () {
+      const s = AppSettings(
+        proxyPort: 4880,
+        adminPort: 4881,
+        switchThreshold: 0.98,
+        pollIntervalSec: 60,
+        autostart: false,
+      );
+      final updated = s.copyWith(
+        webhookURL: 'https://hooks.example.com/goproxy',
+        webhookSecret: 'whsec-123',
+        webhookEvents: ['all.limited'],
+      );
+      expect(updated.webhookURL, 'https://hooks.example.com/goproxy');
+      expect(updated.webhookSecret, 'whsec-123');
+      expect(updated.webhookEvents, ['all.limited']);
+      // Untouched fields are preserved.
+      expect(updated.proxyPort, 4880);
+    });
+  });
+
   group('AppState.modelProtocols (M6)', () {
     test('parses the protocol map and defaults unknown models to chat', () {
       final json = {

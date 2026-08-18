@@ -1,0 +1,326 @@
+// Prometheus text exposition for the admin API (M3, observability export).
+//
+// GET /api/metrics renders the Prometheus text format (version 0.0.4) computed
+// on demand from the request log (Store.Log.Recent(0)) — the same source as
+// GET /api/stats — plus a handful of runtime gauges (accounts, poller
+// subscribers, per-account state). No new state is kept; the endpoint is
+// intentionally stateless and cheap enough to scrape every few seconds.
+//
+// All metric names are prefixed goproxy_. The latency series uses the
+// Prometheus histogram representation (goproxy_latency_ms_bucket{le=...} +
+// _sum + _count, with fixed millisecond buckets) rather than a single average
+// gauge, so scrapers can compute percentiles; see metricsText below.
+package admin
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/goproxy/goproxy-core/internal/store"
+)
+
+// metricsContentType is the Prometheus text exposition content type.
+const metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
+
+// latencyBuckets are the goproxy_latency_ms histogram bucket upper bounds in
+// milliseconds. The final +Inf bucket is implicit.
+var latencyBuckets = []float64{5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000}
+
+// metricsInput carries the runtime gauges that are not derivable from the
+// request log. It is separate from the records so metricsText stays a pure
+// function (unit-testable without a server).
+type metricsInput struct {
+	// Up is the process liveness gauge (1 when the core is serving).
+	Up int
+	// ActiveAccounts is the number of accounts in the registry.
+	ActiveAccounts int
+	// PollerSubscribers is the current SSE subscriber count (drives the
+	// poller's fast mode).
+	PollerSubscribers int
+	// AccountStates maps the displayed account name → current quota state
+	// ("ok" | "near-limit" | "rate-limited" | "unknown" | "invalid").
+	AccountStates map[string]string
+}
+
+// statusClass buckets an HTTP status into the coarse Prometheus label classes
+// (2xx/3xx/4xx/5xx); statuses outside 200–599 (0 for locally-failed requests)
+// fall into "error".
+func statusClass(status int) string {
+	switch {
+	case status >= 200 && status < 300:
+		return "2xx"
+	case status >= 300 && status < 400:
+		return "3xx"
+	case status >= 400 && status < 500:
+		return "4xx"
+	case status >= 500 && status < 600:
+		return "5xx"
+	default:
+		return "error"
+	}
+}
+
+// escapeLabel escapes a Prometheus label value: backslash, double quote and
+// newline (backslash first so the replacements aren't re-escaped).
+func escapeLabel(v string) string {
+	v = strings.ReplaceAll(v, `\`, `\\`)
+	v = strings.ReplaceAll(v, `"`, `\"`)
+	v = strings.ReplaceAll(v, "\n", `\n`)
+	return v
+}
+
+// promLabel renders one "key=\"value\"" label pair with escaping.
+func promLabel(k, v string) string {
+	return fmt.Sprintf("%s=\"%s\"", k, escapeLabel(v))
+}
+
+// promLine renders one sample line, joining sorted label pairs.
+func promLine(name string, labels []string, value string) string {
+	if len(labels) == 0 {
+		return name + " " + value
+	}
+	return fmt.Sprintf("%s{%s} %s", name, strings.Join(labels, ","), value)
+}
+
+// metricFamily is one # HELP/# TYPE block plus its sorted sample lines.
+type metricFamily struct {
+	name    string
+	help    string
+	typ     string
+	samples []string
+}
+
+func (f *metricFamily) render(b *strings.Builder) {
+	fmt.Fprintf(b, "# HELP %s %s\n", f.name, f.help)
+	fmt.Fprintf(b, "# TYPE %s %s\n", f.name, f.typ)
+	sort.Strings(f.samples)
+	for _, s := range f.samples {
+		b.WriteString(s)
+		b.WriteByte('\n')
+	}
+}
+
+// metricsText renders the full Prometheus text output for recs + in. Output is
+// deterministic: families are emitted in a fixed order and every family's
+// sample lines are sorted.
+func metricsText(recs []store.RequestRecord, in metricsInput) string {
+	var b strings.Builder
+
+	families := []*metricFamily{}
+	add := func(name, help, typ string) *metricFamily {
+		f := &metricFamily{name: name, help: help, typ: typ}
+		families = append(families, f)
+		return f
+	}
+
+	// Liveness gauge — always present, even on an empty log.
+	up := add("goproxy_up", "Whether the GoProxy core is serving (always 1).", "gauge")
+	up.samples = append(up.samples, promLine("goproxy_up", nil, strconv.Itoa(in.Up)))
+
+	// Aggregate the request log.
+	type reqKey struct{ model, provider, class string }
+	reqCounts := map[reqKey]int{}
+	userCounts := map[string]int{}
+	tokensIn, tokensOut, tokensCached, tokensTotal := 0, 0, 0, 0
+	errors, cacheHits, mirrored, replays := 0, 0, 0, 0
+	cost := 0.0
+	histCount := 0
+	histSum := int64(0)
+	histBuckets := make([]int, len(latencyBuckets)+1) // last = +Inf
+	for i := range recs {
+		rec := &recs[i]
+		reqCounts[reqKey{rec.Model, rec.Provider, statusClass(rec.Status)}]++
+		if rec.UserID != "" {
+			userCounts[rec.UserID]++
+		}
+		tokensIn += rec.Tokens.Input
+		tokensOut += rec.Tokens.Output
+		tokensCached += rec.Tokens.Cached
+		tokensTotal += rec.Tokens.Input + rec.Tokens.Output + rec.Tokens.Cached
+		if rec.Status < 200 || rec.Status >= 400 {
+			errors++
+		}
+		if rec.CacheHit {
+			cacheHits++
+		}
+		if rec.Mirrored {
+			mirrored++
+		}
+		if rec.ReplayID != "" {
+			replays++
+		}
+		cost += rec.EstimatedCost
+		histSum += rec.LatencyMS
+		histCount++
+		for i, limit := range latencyBuckets {
+			if float64(rec.LatencyMS) <= limit {
+				histBuckets[i]++
+			}
+		}
+		histBuckets[len(histBuckets)-1]++ // +Inf
+	}
+
+	// Requests by model/provider/status_class + per-user counts. Both label
+	// shapes share one counter family so the HELP/TYPE block appears once.
+	reqs := add("goproxy_requests_total",
+		"Proxied requests, split by model/provider/status-class and per user.",
+		"counter")
+	keys := make([]reqKey, 0, len(reqCounts))
+	for k := range reqCounts {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if a.model != b.model {
+			return a.model < b.model
+		}
+		if a.provider != b.provider {
+			return a.provider < b.provider
+		}
+		return a.class < b.class
+	})
+	for _, k := range keys {
+		labels := []string{
+			promLabel("model", k.model),
+			promLabel("provider", k.provider),
+			promLabel("status_class", k.class),
+		}
+		reqs.samples = append(reqs.samples,
+			promLine("goproxy_requests_total", labels, strconv.Itoa(reqCounts[k])))
+	}
+	for _, u := range sortedStringKeys(userCounts) {
+		reqs.samples = append(reqs.samples,
+			promLine("goproxy_requests_total",
+				[]string{promLabel("user", u)}, strconv.Itoa(userCounts[u])))
+	}
+
+	// Token totals (sums across all log records).
+	tokens := add("goproxy_tokens_total",
+		"Total tokens (input+output+cached) across all logged requests.", "counter")
+	tokens.samples = append(tokens.samples, promLine("goproxy_tokens_total", nil, strconv.Itoa(tokensTotal)))
+	tokensInF := add("goproxy_tokens_input_total",
+		"Total input tokens across all logged requests.", "counter")
+	tokensInF.samples = append(tokensInF.samples, promLine("goproxy_tokens_input_total", nil, strconv.Itoa(tokensIn)))
+	tokensOutF := add("goproxy_tokens_output_total",
+		"Total output tokens across all logged requests.", "counter")
+	tokensOutF.samples = append(tokensOutF.samples, promLine("goproxy_tokens_output_total", nil, strconv.Itoa(tokensOut)))
+	tokensCachedF := add("goproxy_tokens_cached_total",
+		"Total cached (cache-read) tokens across all logged requests.", "counter")
+	tokensCachedF.samples = append(tokensCachedF.samples, promLine("goproxy_tokens_cached_total", nil, strconv.Itoa(tokensCached)))
+
+	errs := add("goproxy_errors_total",
+		"Non-2xx request outcomes across all logged requests.", "counter")
+	errs.samples = append(errs.samples, promLine("goproxy_errors_total", nil, strconv.Itoa(errors)))
+
+	cacheHitsF := add("goproxy_cache_hits_total",
+		"Requests served from the local response cache.", "counter")
+	cacheHitsF.samples = append(cacheHitsF.samples, promLine("goproxy_cache_hits_total", nil, strconv.Itoa(cacheHits)))
+
+	mirroredF := add("goproxy_mirrored_total",
+		"Requests that were traffic-mirrored to another account.", "counter")
+	mirroredF.samples = append(mirroredF.samples, promLine("goproxy_mirrored_total", nil, strconv.Itoa(mirrored)))
+
+	replaysF := add("goproxy_replays_total",
+		"Requests replayed from a captured body (M2).", "counter")
+	replaysF.samples = append(replaysF.samples, promLine("goproxy_replays_total", nil, strconv.Itoa(replays)))
+
+	costF := add("goproxy_estimated_cost_usd_total",
+		"Estimated USD cost of all logged requests (estimator-only data).", "counter")
+	costF.samples = append(costF.samples,
+		promLine("goproxy_estimated_cost_usd_total", nil, strconv.FormatFloat(cost, 'g', -1, 64)))
+
+	// Latency histogram: cumulative buckets + sum + count (histogram-pair
+	// representation so scrapers can derive percentiles).
+	hist := add("goproxy_latency_ms",
+		"Request latency in milliseconds (histogram).", "histogram")
+	for i, limit := range latencyBuckets {
+		hist.samples = append(hist.samples, promLine("goproxy_latency_ms_bucket",
+			[]string{promLabel("le", strconv.FormatFloat(limit, 'g', -1, 64))},
+			strconv.Itoa(histBuckets[i])))
+	}
+	hist.samples = append(hist.samples, promLine("goproxy_latency_ms_bucket",
+		[]string{promLabel("le", "+Inf")}, strconv.Itoa(histCount)))
+	hist.samples = append(hist.samples,
+		promLine("goproxy_latency_ms_sum", nil, strconv.FormatInt(histSum, 10)),
+		promLine("goproxy_latency_ms_count", nil, strconv.Itoa(histCount)))
+
+	// Runtime gauges.
+	accts := add("goproxy_active_accounts",
+		"Number of accounts in the registry.", "gauge")
+	accts.samples = append(accts.samples, promLine("goproxy_active_accounts", nil, strconv.Itoa(in.ActiveAccounts)))
+
+	subs := add("goproxy_poller_subscribers",
+		"Current SSE subscriber count (poller fast mode).", "gauge")
+	subs.samples = append(subs.samples, promLine("goproxy_poller_subscribers", nil, strconv.Itoa(in.PollerSubscribers)))
+
+	states := add("goproxy_account_state",
+		"Per-account quota state (1 = current state).", "gauge")
+	for _, acct := range sortedStringMapKeys(in.AccountStates) {
+		states.samples = append(states.samples, promLine("goproxy_account_state",
+			[]string{promLabel("account", acct), promLabel("state", in.AccountStates[acct])}, "1"))
+	}
+
+	for _, f := range families {
+		f.render(&b)
+	}
+	return b.String()
+}
+
+func sortedStringKeys(m map[string]int) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedStringMapKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// handleMetrics implements GET /api/metrics — the Prometheus text exposition
+// endpoint. It is behind the normal admin auth (Bearer or ?token=), so
+// scrapers can authenticate with ?token=<admin token>.
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	in := metricsInput{Up: 1}
+	if s.opts.Registry != nil {
+		accts := s.opts.Registry.List()
+		in.ActiveAccounts = len(accts)
+		in.AccountStates = make(map[string]string, len(accts))
+		for _, a := range accts {
+			name := a.Name
+			if name == "" {
+				name = a.ID
+			}
+			st := string(a.State)
+			if a.Invalid {
+				st = "invalid"
+			}
+			// Accounts with the same display name collapse to one gauge — the
+			// id is not exposed to keep the metric human-readable.
+			in.AccountStates[name] = st
+		}
+	}
+	if s.opts.Bus != nil {
+		in.PollerSubscribers = s.opts.Bus.Subscribers()
+	}
+	recs := s.recentRequests(0)
+	w.Header().Set("Content-Type", metricsContentType)
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, metricsText(recs, in))
+}

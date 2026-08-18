@@ -32,6 +32,9 @@ type zenMock struct {
 	calls  map[string]int // endpoint+key → call count
 	// capturedAuth records the auth header used for each inference call.
 	capturedAuth map[string][]string
+	// bodies records the last request body per endpoint (for upstream
+	// verification, e.g. M4 redaction must not touch the forwarded body).
+	bodies map[string][]byte
 }
 
 type zenResult struct {
@@ -57,6 +60,7 @@ func newZenMock(t *testing.T) *zenMock {
 		chatBy:       map[string]zenResult{},
 		calls:        map[string]int{},
 		capturedAuth: map[string][]string{},
+		bodies:       map[string][]byte{},
 	}
 }
 
@@ -101,6 +105,12 @@ func (z *zenMock) handler() http.Handler {
 			w.Header().Set(k, v)
 		}
 		z.recordCall(r.URL.Path + ":" + key)
+		if r.Body != nil {
+			b, _ := io.ReadAll(r.Body)
+			z.mu.Lock()
+			z.bodies[r.URL.Path] = b
+			z.mu.Unlock()
+		}
 		w.WriteHeader(res.status)
 		w.Header().Set("Content-Type", "text/plain;charset=UTF-8")
 		_, _ = w.Write([]byte(res.body))
@@ -118,6 +128,14 @@ func (z *zenMock) callsFor(name string) int {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	return z.calls[name]
+}
+
+// lastBody returns the most recently captured request body for an endpoint
+// path ("" when none). Guarded by the mock's mutex.
+func (z *zenMock) lastBody(path string) string {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	return string(z.bodies[path])
 }
 
 func bearer(h string) string {

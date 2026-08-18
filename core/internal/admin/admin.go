@@ -19,6 +19,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
@@ -43,10 +44,21 @@ type Options struct {
 	Bus    *proxy.EventBus
 	Poller *quota.Poller
 	Live   *config.LiveConfig
+	// Proxy is the proxy server, wired so admin replays (M2) can re-forward a
+	// captured body through the normal proxy path. May be nil (replay then
+	// returns 503).
+	Proxy *proxy.Server
 	// Save persists the config (called after admin mutations).
 	Save    func() error
 	Version string
 	Logger  *log.Logger
+	// WebhookURL / WebhookSecret / WebhookEvents are the initial M5 webhook
+	// settings (read at startup). The notifier is rebuilt from the live
+	// config on every settings PUT.
+	WebhookURL      string
+	WebhookSecret   string
+	WebhookEvents   []string
+	WebhookNotifier *notify.WebhookNotifier
 }
 
 // Server is the admin HTTP server.
@@ -63,6 +75,12 @@ func New(opts Options) *Server {
 	}
 	s := &Server{opts: opts, log: opts.Logger}
 	s.handler = s.routes()
+	// Own the webhook notifier (M5): constructed from the initial settings.
+	// It is rebuilt from the live config inside handleSettings PUT.
+	if s.opts.WebhookNotifier == nil {
+		s.opts.WebhookNotifier = notify.New(
+			s.opts.Bus, opts.WebhookURL, opts.WebhookSecret, opts.WebhookEvents, s.log)
+	}
 	return s
 }
 
@@ -79,6 +97,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/routing", s.auth(s.handleRouting))
 	mux.HandleFunc("/api/settings", s.auth(s.handleSettings))
 	mux.HandleFunc("/api/requests", s.auth(s.handleRequests))
+	mux.HandleFunc("/api/requests/", s.auth(s.handleRequestItem))
 	mux.HandleFunc("/api/users", s.auth(s.handleUsers))
 	mux.HandleFunc("/api/users/", s.auth(s.handleUserItem))
 	mux.HandleFunc("/api/stats", s.auth(s.handleStats))
@@ -91,7 +110,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/export/config", s.auth(s.handleExportConfig))
 	mux.HandleFunc("/api/import/config", s.auth(s.handleImportConfig))
 	mux.HandleFunc("/api/export/requests", s.auth(s.handleExportRequests))
+	mux.HandleFunc("/api/export/bodies", s.auth(s.handleExportBodies))
 	mux.HandleFunc("/api/export/stats.json", s.auth(s.handleExportStats))
+	mux.HandleFunc("/api/metrics", s.auth(s.handleMetrics))
 	return mux
 }
 
@@ -187,15 +208,29 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		"version": s.opts.Version,
 		"time":    time.Now().UTC(),
 		"settings": map[string]any{
-			"proxyPort":          cfg.Settings.ProxyPort,
-			"adminPort":          cfg.Settings.AdminPort,
-			"switchThreshold":    cfg.Settings.SwitchThreshold,
-			"pollIntervalSec":    cfg.Settings.PollIntervalSec,
-			"autostart":          cfg.Settings.Autostart,
-			"notifications":      cfg.Settings.NotificationsEnabled(),
-			"proxyTokenSet":      cfg.Settings.ProxyToken != "",
-			"responseCache":      cfg.Settings.ResponseCache,
-			"responseCacheMaxMB": cfg.Settings.ResponseCacheMaxMB,
+			"proxyPort":           cfg.Settings.ProxyPort,
+			"adminPort":           cfg.Settings.AdminPort,
+			"switchThreshold":     cfg.Settings.SwitchThreshold,
+			"pollIntervalSec":     cfg.Settings.PollIntervalSec,
+			"autostart":           cfg.Settings.Autostart,
+			"notifications":       cfg.Settings.NotificationsEnabled(),
+			"proxyTokenSet":       cfg.Settings.ProxyToken != "",
+			"responseCache":       cfg.Settings.ResponseCache,
+			"responseCacheMaxMB":  cfg.Settings.ResponseCacheMaxMB,
+			"captureBodies":       cfg.Settings.CaptureBodies,
+			"replayMaxBodiesMB":   cfg.Settings.ReplayMaxBodiesMB,
+			"mirrorEnabled":       cfg.Settings.MirrorEnabled,
+			"mirrorAccountId":     cfg.Settings.MirrorAccountID,
+			"mirrorModelOverride": cfg.Settings.MirrorModelOverride,
+			"mirrorEndpoint":      cfg.Settings.MirrorEndpoint,
+			"redactEnabled":       cfg.Settings.RedactEnabled,
+			"redactPatterns":      cfg.Settings.RedactPatterns,
+			"redactReplacement":   cfg.Settings.RedactReplacement,
+			// M5 webhook settings: the secret is never exposed — only whether
+			// one is set (mirrors proxyTokenSet).
+			"webhookURL":       cfg.Settings.WebhookURL,
+			"webhookSecretSet": cfg.Settings.WebhookSecret != "",
+			"webhookEvents":    cfg.Settings.WebhookEventsResolved(),
 		},
 		"routing": map[string]any{
 			"rules":     rs.Rules,
@@ -224,6 +259,10 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		// endpoint, SDK package, protocol and all price tiers. Falls back to
 		// the flat price table when the docs fetch fails (offline).
 		"modelCatalog": s.modelCatalog(),
+		// Prometheus metrics endpoint path (M3) on this admin port. The URL is
+		// built by the UI as http://127.0.0.1:<adminPort><metricsPath>?token=…
+		// — the token is deliberately not exposed here.
+		"metricsPath": "/api/metrics",
 	}
 }
 
@@ -660,6 +699,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if body.Notifications == nil {
 			body.Notifications = s.opts.Live.Get().Settings.Notifications
 		}
+		// Preserve the webhook secret unless the payload explicitly overrides
+		// it (the app sends it only when the user typed a new value; absent
+		// field = keep the current secret).
+		prevSettings := s.opts.Live.Get().Settings
+		if body.WebhookSecret == "" && prevSettings.WebhookSecret != "" {
+			body.WebhookSecret = prevSettings.WebhookSecret
+		}
 		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
 			c.Settings = body
 			return nil
@@ -673,6 +719,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		s.opts.Registry.SetThreshold(cfg.Settings.SwitchThreshold)
 		s.opts.Router.Rebuild(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold)
+		// Rebuild the webhook notifier (M5): a settings change takes effect
+		// immediately — a new URL/secret/events list is used on the next
+		// matching event.
+		s.rebuildWebhook(cfg)
 		s.publish(proxy.EventConfigChanged, "", "settings updated")
 		writeJSON(w, http.StatusOK, cfg.Settings)
 	default:
@@ -690,6 +740,100 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"requests": s.recentRequests(n)})
+}
+
+// handleRequestItem implements the M2 replay endpoints on
+// /api/requests/{id}:
+//
+//	GET  /api/requests/{id}/body    → the captured request JSON
+//	POST /api/requests/{id}/replay  → re-forwards the captured body
+func (s *Server) handleRequestItem(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/requests/")
+	parts := strings.Split(rest, "/")
+	id := parts[0]
+	if id == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if len(parts) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+	switch parts[1] {
+	case "body":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleRequestBody(w, id)
+	case "replay":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleReplayRequest(w, r, id)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// handleRequestBody serves the captured request JSON for a record id (M2).
+// 404 when the body was never captured (captureBodies off at request time or
+// pruned from the ring).
+func (s *Server) handleRequestBody(w http.ResponseWriter, id string) {
+	if s.opts.Store == nil {
+		http.NotFound(w, nil)
+		return
+	}
+	body, ok := s.opts.Store.GetBody(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": "request body not captured (is captureBodies enabled?)",
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body.RequestJSON)
+}
+
+// handleReplayRequest replays a captured request (M2): the body is re-forwarded
+// through the normal proxy path, producing a NEW RequestRecord with
+// ReplayID=<original id> (recorded in requests.log + published on the bus).
+// The response mirrors what the replay produced: status, model, latency, id.
+func (s *Server) handleReplayRequest(w http.ResponseWriter, r *http.Request, id string) {
+	if s.opts.Store == nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "store unavailable"})
+		return
+	}
+	body, ok := s.opts.Store.GetBody(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": "request body not captured (is captureBodies enabled?)",
+		})
+		return
+	}
+	// The proxy server lives in opts.Proxy (wired in goproxyd); fall back to
+	// a direct store-level replay when unavailable.
+	if s.opts.Proxy == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "proxy not wired"})
+		return
+	}
+	rec, err := s.opts.Proxy.ReplayRequest(body)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        rec.Status >= 200 && rec.Status < 400,
+		"id":        rec.ID,
+		"replayId":  rec.ReplayID,
+		"status":    rec.Status,
+		"model":     rec.Model,
+		"latencyMs": rec.LatencyMS,
+		"accountId": rec.AccountID,
+	})
 }
 
 // userView is the admin wire shape of one user. The token is only present on
@@ -1177,6 +1321,7 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 		s.log.Printf("admin: persist config: %v", err)
 	}
 	s.opts.Router.Rebuild(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold)
+	s.rebuildWebhook(cfg)
 	s.publish(proxy.EventConfigChanged, "", "config imported")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": len(cfg.Accounts), "users": len(cfg.Users)})
 }
@@ -1211,6 +1356,39 @@ func (s *Server) handleExportRequests(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain")
 	w.Header().Set("Content-Disposition", `attachment; filename="goproxy-requests.jsonl"`)
 	_, _ = w.Write([]byte(sb.String()))
+}
+
+// handleExportBodies implements GET /api/export/bodies?n=N: downloads the
+// captured request-body log as JSONL (newest first). n=0 (the default) means
+// all records, capped at 10000. Bodies are only present when captureBodies
+// was enabled at request time.
+func (s *Server) handleExportBodies(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	n := 10000
+	if v := r.URL.Query().Get("n"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			n = parsed
+		}
+	}
+	w.Header().Set("Content-Type", "text/plain")
+	w.Header().Set("Content-Disposition", `attachment; filename="goproxy-bodies.jsonl"`)
+	if s.opts.Store == nil || s.opts.Store.Bodies == nil {
+		_, _ = w.Write([]byte(""))
+		return
+	}
+	lines, err := s.opts.Store.Bodies.RecentRaw(n)
+	if err != nil {
+		_, _ = w.Write([]byte(""))
+		return
+	}
+	enc := json.NewEncoder(w)
+	for _, ln := range lines {
+		_ = enc.Encode(ln)
+	}
 }
 
 // handleExportStats implements GET /api/export/stats.json: the full content-free
@@ -1249,6 +1427,23 @@ func (s *Server) publish(eventType, accountID, msg string) {
 	s.opts.Bus.Publish(proxy.Event{
 		Type: eventType, AccountID: accountID, Message: msg,
 	})
+}
+
+// rebuildWebhook stops the current webhook notifier and creates a new one
+// from the (already normalized) live settings. Config imports swap the whole
+// config — the same path keeps the notifier consistent with what was
+// persisted.
+func (s *Server) rebuildWebhook(cfg *config.Config) {
+	if s.opts.WebhookNotifier != nil {
+		s.opts.WebhookNotifier.Stop()
+	}
+	s.opts.WebhookNotifier = notify.New(
+		s.opts.Bus,
+		cfg.Settings.WebhookURL,
+		cfg.Settings.WebhookSecret,
+		cfg.Settings.WebhookEventsResolved(),
+		s.log,
+	)
 }
 
 func decodeJSON(r *http.Request, v any) error {

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models.dart';
@@ -203,6 +204,287 @@ class SettingsTab extends ConsumerWidget {
               ],
             ),
             _Section(
+              title: 'Request capture & mirroring',
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Capture request bodies'),
+                  subtitle: const Text('Store request bodies locally so they '
+                      'can be replayed later. Off keeps the request log '
+                      'content-free (privacy).'),
+                  value: settings.captureBodies,
+                  onChanged: (v) async {
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(captureBodies: v));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                _BodiesSizeField(
+                  maxMB: settings.replayMaxBodiesMB,
+                  enabled: settings.captureBodies,
+                  onSave: (mb) async {
+                    if (mb == null || mb < 1) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Max bodies must be at least 1 MB')));
+                      }
+                      return;
+                    }
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(replayMaxBodiesMB: mb));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const Divider(height: 24),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Mirror requests'),
+                  subtitle: const Text('Forward a copy of every non-streaming '
+                      'request to another account (best-effort; failures never '
+                      'affect the primary response).'),
+                  value: settings.mirrorEnabled,
+                  onChanged: (v) async {
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(mirrorEnabled: v));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<String>(
+                  initialValue: settings.mirrorAccountId.isEmpty
+                      ? null
+                      : settings.mirrorAccountId,
+                  decoration: const InputDecoration(
+                    labelText: 'Mirror account',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: [
+                    if (state.accounts.isEmpty)
+                      const DropdownMenuItem(
+                          value: null, child: Text('No accounts yet')),
+                    for (final a in state.accounts)
+                      DropdownMenuItem(
+                          value: a.id,
+                          child: Text(
+                              '${a.name} (${a.provider.label})')),
+                  ],
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(mirrorAccountId: v));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                _MirrorTextField(
+                  label: 'Mirror model override',
+                  hint: 'Empty = same model',
+                  value: settings.mirrorModelOverride,
+                  onSave: (v) async {
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(
+                              settings.copyWith(mirrorModelOverride: v));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                _MirrorTextField(
+                  label: 'Mirror endpoint',
+                  hint: 'Empty = mirror account upstream',
+                  value: settings.mirrorEndpoint,
+                  onSave: (v) async {
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(mirrorEndpoint: v));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+              ],
+            ),
+            _Section(
+              title: 'Webhook alerts',
+              children: [
+                _WebhookUrlField(
+                  url: settings.webhookURL,
+                  onSave: (v) async {
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(webhookURL: v));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                _WebhookSecretField(
+                  secretSet: settings.webhookSecretSet,
+                  onSave: (v) async {
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(webhookSecret: v));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 12),
+                const Text('Events',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 4),
+                Text(
+                  'POST a webhook when these events fire. account.state only '
+                  'fires for rate-limited/invalid transitions; quota.updated '
+                  'only when an account state changes.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    for (final name in _webhookEventNames)
+                      FilterChip(
+                        label: Text(_webhookEventLabel(name)),
+                        selected: settings.webhookEvents.isEmpty
+                            ? _defaultWebhookEvents.contains(name)
+                            : settings.webhookEvents.contains(name),
+                        onSelected: (sel) {
+                          final base = settings.webhookEvents.isEmpty
+                              ? List<String>.from(_defaultWebhookEvents)
+                              : List<String>.from(settings.webhookEvents);
+                          final next = Set<String>.from(base);
+                          if (sel) {
+                            next.add(name);
+                          } else {
+                            next.remove(name);
+                          }
+                          ref
+                              .read(stateProvider.notifier)
+                              .saveSettings(
+                                  settings.copyWith(webhookEvents: next.toList()));
+                        },
+                      ),
+                  ],
+                ),
+              ],
+            ),
+            _Section(
+              title: 'Redaction',
+              children: [                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Redact captured data'),
+                  subtitle: const Text('Scrub API keys, emails, IPs and '
+                      'matching patterns from captured request bodies and '
+                      'error messages. Sending stays untouched.'),
+                  value: settings.redactEnabled,
+                  onChanged: (v) async {
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(redactEnabled: v));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                _RedactionTextField(
+                  label: 'Replacement',
+                  hint: '[REDACTED]',
+                  value: settings.redactReplacement,
+                  enabled: settings.redactEnabled,
+                  onSave: (v) async {
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(redactReplacement: v));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                _RedactionPatternsField(
+                  patterns: settings.redactPatterns,
+                  enabled: settings.redactEnabled,
+                  onSave: (patterns) async {
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(redactPatterns: patterns));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Applied to captured request bodies and error messages. '
+                  'Sending stays untouched.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+            _Section(
               title: 'Kill switch',
               children: [
                 SwitchListTile(
@@ -266,6 +548,45 @@ class SettingsTab extends ConsumerWidget {
                   title: const Text('Export stats'),
                   subtitle: const Text('Download the full usage stats snapshot as JSON.'),
                   onTap: () => _exportStats(context, ref),
+                ),
+              ],
+            ),
+            _Section(
+              title: 'Observability',
+              children: [
+                _MetricsEndpointTile(
+                  adminPort: settings.adminPort,
+                  metricsPath: state.metricsPath,
+                  adminToken: sidecar.token,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Prometheus scrape config:',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 4),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade100,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    'scrape_configs:\n'
+                    '  - job_name: goproxy\n'
+                    '    metrics_path: ${state.metricsPath}\n'
+                    '    scheme: http\n'
+                    '    static_configs:\n'
+                    '      - targets: ["127.0.0.1:${settings.adminPort}"]\n'
+                    '    params:\n'
+                    '      token: ["<admin-token>"]',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                      color: Colors.grey.shade800,
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -582,6 +903,449 @@ class _CacheSizeFieldState extends State<_CacheSizeField> {
         border: OutlineInputBorder(),
       ),
       onSubmitted: (v) => widget.onSave(int.tryParse(v)),
+    );
+  }
+}
+
+/// Max bodies ring size field (M2), mirroring _CacheSizeField.
+class _BodiesSizeField extends StatefulWidget {
+  const _BodiesSizeField({required this.maxMB, required this.enabled, required this.onSave});
+
+  final int maxMB;
+  final bool enabled;
+  final Future<void> Function(int? mb) onSave;
+
+  @override
+  State<_BodiesSizeField> createState() => _BodiesSizeFieldState();
+}
+
+class _BodiesSizeFieldState extends State<_BodiesSizeField> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: '${widget.maxMB}');
+  }
+
+  @override
+  void didUpdateWidget(covariant _BodiesSizeField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.maxMB != widget.maxMB &&
+        _controller.text != '${widget.maxMB}') {
+      _controller.text = '${widget.maxMB}';
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      enabled: widget.enabled,
+      keyboardType: TextInputType.number,
+      decoration: const InputDecoration(
+        labelText: 'Max bodies (MB)',
+        helperText: 'Cap on the captured request-bodies ring.',
+        border: OutlineInputBorder(),
+      ),
+      onSubmitted: (v) => widget.onSave(int.tryParse(v)),
+    );
+  }
+}
+
+/// A simple labelled text field that saves on submit (M2 mirror settings).
+class _MirrorTextField extends StatefulWidget {
+  const _MirrorTextField({
+    required this.label,
+    required this.hint,
+    required this.value,
+    required this.onSave,
+  });
+
+  final String label;
+  final String hint;
+  final String value;
+  final Future<void> Function(String v) onSave;
+
+  @override
+  State<_MirrorTextField> createState() => _MirrorTextFieldState();
+}
+
+class _MirrorTextFieldState extends State<_MirrorTextField> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.value);
+  }
+
+  @override
+  void didUpdateWidget(covariant _MirrorTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value != widget.value && _controller.text != widget.value) {
+      _controller.text = widget.value;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      decoration: InputDecoration(
+        labelText: widget.label,
+        hintText: widget.hint,
+        border: const OutlineInputBorder(),
+      ),
+      onSubmitted: widget.onSave,
+    );
+  }
+}
+
+/// Redaction replacement field (M4): a single-line text field that saves on
+/// submit. Kept in sync with external settings changes.
+class _RedactionTextField extends StatefulWidget {
+  const _RedactionTextField({
+    required this.label,
+    required this.hint,
+    required this.value,
+    required this.enabled,
+    required this.onSave,
+  });
+
+  final String label;
+  final String hint;
+  final String value;
+  final bool enabled;
+  final Future<void> Function(String v) onSave;
+
+  @override
+  State<_RedactionTextField> createState() => _RedactionTextFieldState();
+}
+
+class _RedactionTextFieldState extends State<_RedactionTextField> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.value);
+  }
+
+  @override
+  void didUpdateWidget(covariant _RedactionTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value != widget.value && _controller.text != widget.value) {
+      _controller.text = widget.value;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      enabled: widget.enabled,
+      decoration: InputDecoration(
+        labelText: widget.label,
+        hintText: widget.hint,
+        border: const OutlineInputBorder(),
+      ),
+      onSubmitted: widget.onSave,
+    );
+  }
+}
+
+/// Redaction patterns field (M4): a multiline field, one regex per line,
+/// that saves on submit. The list is joined/split on newlines.
+class _RedactionPatternsField extends StatefulWidget {
+  const _RedactionPatternsField({
+    required this.patterns,
+    required this.enabled,
+    required this.onSave,
+  });
+
+  final List<String> patterns;
+  final bool enabled;
+  final Future<void> Function(List<String> patterns) onSave;
+
+  @override
+  State<_RedactionPatternsField> createState() => _RedactionPatternsFieldState();
+}
+
+class _RedactionPatternsFieldState extends State<_RedactionPatternsField> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.patterns.join('\n'));
+  }
+
+  @override
+  void didUpdateWidget(covariant _RedactionPatternsField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final text = widget.patterns.join('\n');
+    if (_controller.text != text) {
+      _controller.text = text;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      enabled: widget.enabled,
+      maxLines: 4,
+      keyboardType: TextInputType.multiline,
+      decoration: const InputDecoration(
+        labelText: 'Patterns (one regex per line)',
+        helperText: 'Extra RE2 patterns; built-ins (keys, emails, IPs) always apply.',
+        border: OutlineInputBorder(),
+      ),
+      onSubmitted: (_) => _save(),
+    );
+  }
+
+  void _save() {
+    final patterns = _controller.text
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    widget.onSave(patterns);
+  }
+}
+
+/// Metrics endpoint row (M3): a read-only URL field plus a Copy button. When
+/// the sidecar admin token is known to the app it is appended to the URL so a
+/// scraper can authenticate immediately; otherwise the plain path is shown
+/// with a hint to add ?token=…
+class _MetricsEndpointTile extends StatefulWidget {
+  const _MetricsEndpointTile({
+    required this.adminPort,
+    required this.metricsPath,
+    required this.adminToken,
+  });
+
+  final int adminPort;
+  final String metricsPath;
+  final String? adminToken;
+
+  @override
+  State<_MetricsEndpointTile> createState() => _MetricsEndpointTileState();
+}
+
+class _MetricsEndpointTileState extends State<_MetricsEndpointTile> {
+  late final TextEditingController _controller;
+
+  String get _url {
+    final base = 'http://127.0.0.1:${widget.adminPort}${widget.metricsPath}';
+    final token = widget.adminToken;
+    if (token == null || token.isEmpty) return base;
+    return '$base?token=$token';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: _url);
+  }
+
+  @override
+  void didUpdateWidget(covariant _MetricsEndpointTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.adminPort != widget.adminPort ||
+        oldWidget.metricsPath != widget.metricsPath ||
+        oldWidget.adminToken != widget.adminToken) {
+      _controller.text = _url;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasToken = widget.adminToken != null && widget.adminToken!.isNotEmpty;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Expanded(
+          child: TextField(
+            readOnly: true,
+            controller: _controller,
+            style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+            decoration: const InputDecoration(
+              labelText: 'Metrics endpoint',
+              isDense: true,
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        IconButton(
+          tooltip: 'Copy metrics URL',
+          icon: const Icon(Icons.copy),
+          onPressed: () async {
+            await Clipboard.setData(ClipboardData(text: _url));
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                  content: Text(hasToken
+                      ? 'Metrics URL copied (with admin token).'
+                      : 'Metrics URL copied — add ?token=<admin-token> to authenticate.')));
+            }
+          },
+        ),
+      ],
+    );
+  }
+}
+
+/// Event names the webhook can fire for (M5), in display order.
+const _webhookEventNames = [
+  'all.limited',
+  'account.state',
+  'quota.updated',
+  'config.changed',
+];
+
+/// The core's default webhook event list when none is configured.
+const _defaultWebhookEvents = ['all.limited', 'account.state'];
+
+/// Human labels for the webhook event names.
+const _webhookEventLabels = {
+  'all.limited': 'All accounts limited',
+  'account.state': 'Account state (limited/invalid)',
+  'quota.updated': 'Quota updated (state change)',
+  'config.changed': 'Config changed',
+};
+
+String _webhookEventLabel(String name) => _webhookEventLabels[name] ?? name;
+
+/// Webhook URL field (M5): saves on submit, kept in sync with external
+/// settings changes.
+class _WebhookUrlField extends StatefulWidget {
+  const _WebhookUrlField({required this.url, required this.onSave});
+
+  final String url;
+  final Future<void> Function(String v) onSave;
+
+  @override
+  State<_WebhookUrlField> createState() => _WebhookUrlFieldState();
+}
+
+class _WebhookUrlFieldState extends State<_WebhookUrlField> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.url);
+  }
+
+  @override
+  void didUpdateWidget(covariant _WebhookUrlField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url && _controller.text != widget.url) {
+      _controller.text = widget.url;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      keyboardType: TextInputType.url,
+      decoration: const InputDecoration(
+        labelText: 'Webhook URL',
+        hintText: 'https://hooks.example.com/goproxy',
+        helperText: 'Empty = webhook alerts disabled.',
+        border: OutlineInputBorder(),
+      ),
+      onSubmitted: (v) => widget.onSave(v.trim()),
+    );
+  }
+}
+
+/// Webhook secret field (M5): saves on submit. The state only ever reports
+/// whether a secret is set — the field starts blank with a placeholder, and
+/// submitting an empty value keeps the current secret (the core preserves it
+/// when the field is omitted from the PUT).
+class _WebhookSecretField extends StatefulWidget {
+  const _WebhookSecretField({
+    required this.secretSet,
+    required this.onSave,
+  });
+
+  final bool secretSet;
+  final Future<void> Function(String v) onSave;
+
+  @override
+  State<_WebhookSecretField> createState() => _WebhookSecretFieldState();
+}
+
+class _WebhookSecretFieldState extends State<_WebhookSecretField> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      obscureText: true,
+      decoration: InputDecoration(
+        labelText: 'Secret',
+        hintText: widget.secretSet ? '•••••••• (set)' : null,
+        helperText: widget.secretSet
+            ? 'Leave blank to keep the current secret.'
+            : 'Optional shared secret sent as X-Webhook-Secret.',
+        border: const OutlineInputBorder(),
+      ),
+      onSubmitted: (v) => widget.onSave(v.trim()),
     );
   }
 }

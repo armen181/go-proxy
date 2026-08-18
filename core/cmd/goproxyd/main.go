@@ -108,6 +108,10 @@ func run() error {
 		return fmt.Errorf("store: %w", err)
 	}
 	defer st.Close()
+	// Apply the configured bodies ring cap (M2; settings.ReplayMaxBodiesMB).
+	if err := st.SetBodiesMax(cfg.Settings.ReplayMaxBodiesMB); err != nil {
+		return fmt.Errorf("store bodies cap: %w", err)
+	}
 
 	reg := accounts.NewRegistry(client, commandClient)
 	userReg := users.NewRegistry()
@@ -203,8 +207,15 @@ func run() error {
 		Bus:      bus,
 		Poller:   poller,
 		Live:     live,
+		Proxy:    proxySrv,
 		Save:     saveConfig,
 		Version:  Version,
+		// M5: initial webhook settings. The admin server owns the notifier
+		// and rebuilds it on every settings PUT (config changes take effect
+		// without a restart).
+		WebhookURL:    cfg.Settings.WebhookURL,
+		WebhookSecret: cfg.Settings.WebhookSecret,
+		WebhookEvents: cfg.Settings.WebhookEventsResolved(),
 	})
 
 	// Listeners (loopback only).

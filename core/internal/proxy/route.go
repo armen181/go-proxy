@@ -3,11 +3,13 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -44,12 +46,25 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
+	s.serveInference(w, r, path, r.Method, style, body, &rec)
+}
+
+// serveInference runs the full request lifecycle over an explicit body +
+// method + path, filling in rec (the caller seeds Time and, for replays,
+// ReplayID). It is the shared path for live requests (routeInference),
+// admin-initiated replays (M2) and traffic mirroring (M2).
+func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, method string, style upstream.AuthStyle, body []byte, rec *store.RequestRecord) {
+	start := rec.Time
+	if start.IsZero() {
+		start = time.Now()
+		rec.Time = start.UTC()
+	}
 	routeModel, model, body := extractModel(body)
 	rec.Model = model
 
 	// Attribute the request to an API user by its bearer token (when the
 	// users registry is configured and the token matches an enabled user).
-	if s.opts.Users != nil {
+	if s.opts.Users != nil && r != nil {
 		if uid := s.opts.Users.ByToken(bearerToken(r)); uid != "" {
 			rec.UserID = uid
 			if u, ok := s.opts.Users.Get(uid); ok {
@@ -59,13 +74,18 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 	}
 
 	// Attach the incoming headers to the context for upstream forwarding.
-	ctx := context.WithValue(r.Context(), incomingHeadersKey{}, r.Header)
+	ctx := context.Background()
+	if r != nil {
+		ctx = r.Context()
+		ctx = context.WithValue(ctx, incomingHeadersKey{}, r.Header)
+	}
 
-	// 2. Optional proxy token enforcement.
-	if tok := s.proxyToken(); tok != "" && bearerToken(r) != tok {
+	// 2. Optional proxy token enforcement (skipped for admin-initiated
+	// replays — the admin API is already authenticated).
+	if tok := s.proxyToken(); tok != "" && rec.ReplayID == "" && r != nil && bearerToken(r) != tok {
 		writeAuthError(w, "Invalid API key provided.")
 		rec.Status = http.StatusUnauthorized
-		s.finish(rec, start)
+		s.finish(*rec, start)
 		return
 	}
 
@@ -77,8 +97,8 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 		if u, ok := s.opts.Users.Get(rec.UserID); ok && u.MonthlyBudget > 0 {
 			var recs []store.RequestRecord
 			if s.opts.Store != nil && s.opts.Store.Log != nil {
-				recs, err = s.opts.Store.Log.Recent(0)
-				if err != nil {
+				var err error
+				if recs, err = s.opts.Store.Log.Recent(0); err != nil {
 					log.Printf("proxy: read request log for budget check: %v", err)
 				}
 			}
@@ -86,7 +106,7 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 				writeBudgetExceeded(w)
 				rec.Status = http.StatusTooManyRequests
 				rec.Error = "user monthly budget exceeded"
-				s.finish(rec, start)
+				s.finish(*rec, start)
 				return
 			}
 		}
@@ -101,7 +121,7 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 			writeRateLimitExceeded(w, retryAfter)
 			rec.Status = http.StatusTooManyRequests
 			rec.Error = fmt.Sprintf("user rate limit exceeded (retry in %ds)", retryAfter)
-			s.finish(rec, start)
+			s.finish(*rec, start)
 			return
 		}
 	}
@@ -118,7 +138,7 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 			writeModelAccessDenied(w)
 			rec.Status = http.StatusForbidden
 			rec.Error = "model not allowed for this user"
-			s.finish(rec, start)
+			s.finish(*rec, start)
 			return
 		}
 	}
@@ -127,11 +147,12 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 	// identical normalized identity is served from memory — no upstream call,
 	// no token usage, no re-billing. Cache hits are recorded with Status=200
 	// and CacheHit=true; tokens stay zero (unknown). The cache stays nil for
-	// streaming requests (never cached, per the safety rule).
+	// streaming requests (never cached, per the safety rule). Replays (M2)
+	// bypass the cache WRITE (they are real requests) but may still read.
 	var cache *ResponseCache
 	if s.cacheEnabled() && !requestIsStreaming(body) {
 		cache = s.responseCache()
-		key := cacheKey(r.Method, path, routeModel, body)
+		key := cacheKey(method, path, routeModel, body)
 		if hit, ok := cache.Get(key); ok {
 			w.Header().Set("Content-Type", hit.ct)
 			w.Header().Set("X-GoProxy-Cache", "hit")
@@ -140,8 +161,34 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 			rec.Status = http.StatusOK
 			rec.CacheHit = true
 			rec.Error = ""
-			s.finish(rec, start)
+			s.finish(*rec, start)
 			return
+		}
+	}
+
+	// 3e. Capture the request body (M2) when enabled: assign the record a
+	// unique id and write {id, time, method, path, requestJSON} to the bodies
+	// ring. requests.log itself stays content-free. When the M4 redaction
+	// layer is enabled the stored JSON is scrubbed first (the forwarded body
+	// is never touched — redaction only affects what is persisted).
+	if s.captureBodies() && rec.ID == "" {
+		rec.ID = newRequestID()
+		if s.opts.Store != nil {
+			stored := append([]byte(nil), body...)
+			if r := s.redactor(); r != nil {
+				stored = []byte(r.Redact(string(stored)))
+			}
+			if err := s.opts.Store.AppendBody(store.BodyRecord{
+				ID:          rec.ID,
+				Time:        start.UTC(),
+				Method:      method,
+				Path:        path,
+				RequestJSON: stored,
+			}); err != nil {
+				log.Printf("proxy: capture request body: %v", err)
+			} else {
+				rec.Captured = true
+			}
 		}
 	}
 
@@ -162,13 +209,24 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 			writeSynthesizedLimit(w, pick.Error)
 			rec.Status = pick.Error.StatusCode
 			rec.Error = pick.Error.Message
-			s.finish(rec, start)
+			s.finish(*rec, start)
 		} else {
 			http.Error(w, "no eligible account", http.StatusServiceUnavailable)
 			rec.Status = http.StatusServiceUnavailable
-			s.finish(rec, start)
+			s.finish(*rec, start)
 		}
 		return
+	}
+
+	// 4b. Traffic mirroring (M2): when enabled, a non-streaming request that
+	// is not itself a replay or a mirror is also forwarded to the mirror
+	// account. The mirrored copy is fire-and-forget: failures only land on
+	// the mirror's own record and never affect the primary response.
+	if s.mirrorEnabled() && rec.ReplayID == "" && !rec.Mirrored && !requestIsStreaming(body) {
+		if mrec := s.mirrorRequest(ctx, body, path, method, style, routeModel, model, rec); mrec != nil {
+			s.finish(*mrec, mrec.Time)
+			rec.Mirrored = true
+		}
 	}
 
 	// 5. Forward with transparent failover. The picked account must be first
@@ -184,8 +242,10 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 	rec.BestEffort = pick.BestEffort
 	// Wrap the writer so a cacheable (non-streaming, 200, JSON) response body
 	// is captured for the cache (M1) while streaming unchanged to the client.
+	// Replays (M2) bypass the cache write so a replay never poisons the
+	// shared cache with its own response.
 	var cw *cacheCaptureWriter
-	if cache != nil {
+	if cache != nil && rec.ReplayID == "" {
 		cw = &cacheCaptureWriter{ResponseWriter: w}
 		w = cw
 	}
@@ -218,15 +278,295 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 	// are excluded inside Put (replaying one without executing the tool is
 	// wrong).
 	if cache != nil && cw != nil && cw.cacheable && len(cw.body) > 0 {
-		cache.Put(cacheKey(r.Method, path, routeModel, body), cw.status, cw.ct, cw.body)
+		cache.Put(cacheKey(method, path, routeModel, body), cw.status, cw.ct, cw.body)
 	}
-	s.finish(rec, start)
+	s.finish(*rec, start)
+}
+
+// captureBodies reads the live captureBodies setting.
+func (s *Server) captureBodies() bool {
+	if s.opts.Live == nil {
+		return false
+	}
+	return s.opts.Live().Settings.CaptureBodies
+}
+
+// ReplayRequest replays a captured request body (M2). It returns the replayed
+// request's outcome record (already stored + published) or an error when the
+// body is missing. Replays are attributed to the original record's user (or
+// "admin" when unknown), carry ReplayID=<original id>, and bypass the
+// response cache WRITE so a replay never poisons the shared cache.
+func (s *Server) ReplayRequest(body store.BodyRecord) (*store.RequestRecord, error) {
+	start := time.Now().UTC()
+	rec := &store.RequestRecord{Time: start, ReplayID: body.ID}
+	// Best-effort: look up the original record for its user attribution. The
+	// replay inherits the original user (or "admin" when unknown).
+	if s.opts.Store != nil && s.opts.Store.Log != nil {
+		if recs, err := s.opts.Store.Log.Recent(0); err == nil {
+			for i := range recs {
+				if recs[i].ID == body.ID {
+					rec.UserID = recs[i].UserID
+					rec.UserName = recs[i].UserName
+					break
+				}
+			}
+		}
+	}
+	if rec.UserID == "" {
+		rec.UserID = "admin"
+	}
+
+	// Replay through the normal proxy machinery with an explicit body. The
+	// request is unauthenticated (admin-triggered) so attribution comes from
+	// the original record. Use a synthetic request-less context via a
+	// recorder writer: the caller streams the real response out.
+	recw := &replayWriter{}
+	s.serveInference(recw, nil, body.Path, body.Method, s.styleForPath(body.Path), body.RequestJSON, rec)
+	return rec, nil
+}
+
+// styleForPath resolves the auth style for a replayed path.
+func (s *Server) styleForPath(path string) upstream.AuthStyle {
+	if path == "/v1/messages" {
+		return upstream.AuthXAPIKey
+	}
+	return upstream.AuthBearer
+}
+
+// replayWriter is the minimal ResponseWriter for a replay: the upstream
+// response is captured (not streamed to a client).
+type replayWriter struct {
+	status  int
+	header  http.Header
+	body    []byte
+	flushed bool
+}
+
+func (w *replayWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
+}
+
+func (w *replayWriter) WriteHeader(status int) {
+	w.status = status
+}
+
+func (w *replayWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	w.body = append(w.body, p...)
+	return len(p), nil
+}
+
+func (w *replayWriter) Flush() { w.flushed = true }
+
+// mirrorSettings resolves the mirror configuration (nil when disabled).
+func (s *Server) mirrorSettings() *mirrorConfig {
+	if s.opts.Live == nil {
+		return nil
+	}
+	st := s.opts.Live().Settings
+	if !st.MirrorEnabled || st.MirrorAccountID == "" {
+		return nil
+	}
+	return &mirrorConfig{
+		accountID: st.MirrorAccountID,
+		model:     st.MirrorModelOverride,
+		endpoint:  st.MirrorEndpoint,
+	}
+}
+
+// mirrorEnabled reports whether traffic mirroring is configured (M2).
+func (s *Server) mirrorEnabled() bool {
+	return s.mirrorSettings() != nil
+}
+
+// mirrorConfig is the resolved mirror target for one request.
+type mirrorConfig struct {
+	accountID string
+	model     string // empty = same model
+	endpoint  string // empty = account's default upstream
+}
+
+// mirrorRequest forwards a copy of body to the mirror account and returns a
+// finished (but not yet recorded) RequestRecord for the mirrored call, or nil
+// when the mirror is misconfigured. The record carries Mirrored=true,
+// ReplayID unset, and the same user attribution as the primary. Errors land
+// on the returned record's Error field — the primary path is never affected.
+func (s *Server) mirrorRequest(ctx context.Context, body []byte, path, method string, style upstream.AuthStyle, routeModel, model string, primary *store.RequestRecord) *store.RequestRecord {
+	cfg := s.mirrorSettings()
+	if cfg == nil {
+		return nil
+	}
+	acct, ok := s.opts.Accounts.Get(cfg.accountID)
+	if !ok {
+		return nil
+	}
+	start := time.Now().UTC()
+	rec := &store.RequestRecord{Time: start}
+	rec.UserID = primary.UserID
+	rec.UserName = primary.UserName
+	rec.Mirrored = true
+	rec.Model = model
+	rec.AccountID = cfg.accountID
+	rec.Provider = string(acct.Provider)
+
+	// Model override: rewrite the body's model field when configured.
+	mirrorBody := body
+	if cfg.model != "" {
+		var m map[string]any
+		if json.Unmarshal(body, &m) == nil {
+			m["model"] = cfg.model
+			if b, err := json.Marshal(m); err == nil {
+				mirrorBody = b
+			}
+		}
+		rec.Model = cfg.model
+	}
+
+	// Forward through the mirror account (no retries, no failover — the
+	// mirror is best-effort). The endpoint may be overridden to a full URL.
+	status, accountID, finalErr, tokens := s.forwardToAccount(ctx, &acct, mirrorBody, path, method, style, cfg.endpoint, rec.Model)
+	rec.AccountID = accountID
+	rec.Status = status
+	rec.Tokens = tokens
+	if finalErr != nil {
+		rec.Error = finalErr.Error()
+	}
+	return rec
+}
+
+// forwardToAccount forwards one request body to a specific account (no
+// retries). When endpoint is non-empty it overrides the upstream base URL for
+// the request (M2 mirroring). Command Code accounts go through the gateway
+// envelope conversion.
+func (s *Server) forwardToAccount(ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle, endpoint, model string) (int, string, error, store.Tokens) {
+	if acct.Provider == config.ProviderCommandCode {
+		if s.opts.Command == nil {
+			return 0, acct.ID, fmt.Errorf("commandcode provider not configured"), store.Tokens{}
+		}
+		ccBody, err := mapModelToCommandSlug(s.opts.Command, body)
+		if err != nil {
+			return 0, acct.ID, err, store.Tokens{}
+		}
+		req, err := s.opts.Command.NewGenerateRequest(ctx, ccBody, acct.Key)
+		if err != nil {
+			return 0, acct.ID, err, store.Tokens{}
+		}
+		if endpoint != "" {
+			req.URL.Scheme, req.URL.Host, req.URL.Path = endpointURLParts(endpoint, "/alpha/generate")
+		}
+		resp, err := s.opts.Command.Do(req)
+		if err != nil {
+			return 0, acct.ID, err, store.Tokens{}
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 400 {
+			tokens := parseStreamingUsage(resp)
+			return resp.StatusCode, acct.ID, nil, tokens
+		}
+		// Drain and classify the error.
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return resp.StatusCode, acct.ID, upstream.ParseCommandError(resp, errBody), store.Tokens{}
+	}
+
+	client := s.opts.Client
+	u := client.BaseURL() + path
+	if endpoint != "" {
+		u = strings.TrimRight(endpoint, "/") + path
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(body))
+	if err != nil {
+		return 0, acct.ID, err, store.Tokens{}
+	}
+	applyAuth(req, acct.Key, style)
+	req.Header.Set("Content-Type", "application/json")
+	copyForwardHeaders(req.Header, s.lastIncomingHeaders(ctx, path))
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, acct.ID, err, store.Tokens{}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 400 {
+		tokens := parseStreamingUsage(resp)
+		return resp.StatusCode, acct.ID, nil, tokens
+	}
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, acct.ID, upstream.ParseError(resp, errBody), store.Tokens{}
+}
+
+// endpointURLParts splits an endpoint override into scheme+host and returns
+// them for the Command Code generate path.
+func endpointURLParts(endpoint, fallbackPath string) (scheme, host, path string) {
+	if u, err := url.Parse(endpoint); err == nil && u.Scheme != "" && u.Host != "" {
+		return u.Scheme, u.Host, u.Path
+	}
+	return "", "", fallbackPath
+}
+
+// parseStreamingUsage drains a non-streaming upstream response body and parses
+// token usage from it (mirrors: the mirror call does not stream to any
+// client, so the full body is available). Command Code gateway NDJSON finish
+// events carry the usage in totalUsage (OpenAI/Anthropic shapes are handled by
+// parseUsageTokens).
+func parseStreamingUsage(resp *http.Response) store.Tokens {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return store.Tokens{}
+	}
+	// NDJSON: scan each line for a finish event with totalUsage.
+	var doc struct {
+		Type       string `json:"type"`
+		TotalUsage *struct {
+			InputTokens       int `json:"inputTokens"`
+			OutputTokens      int `json:"outputTokens"`
+			TotalTokens       int `json:"totalTokens"`
+			InputTokenDetails *struct {
+				CacheReadTokens int `json:"cacheReadTokens"`
+			} `json:"inputTokenDetails"`
+		} `json:"totalUsage"`
+	}
+	lines := strings.Split(string(body), "\n")
+	for _, ln := range lines {
+		if strings.TrimSpace(ln) == "" {
+			continue
+		}
+		if json.Unmarshal([]byte(ln), &doc) == nil && doc.TotalUsage != nil {
+			t := doc.TotalUsage
+			cached := 0
+			if t.InputTokenDetails != nil {
+				cached = t.InputTokenDetails.CacheReadTokens
+			}
+			return store.Tokens{Input: t.InputTokens, Output: t.OutputTokens, Cached: cached, Total: t.TotalTokens}
+		}
+	}
+	return parseUsageTokens(body)
+}
+
+// newRequestID returns a unique request id for capture/replay (M2).
+func newRequestID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("req-%d", time.Now().UnixNano())
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // forwardWithRetry runs the retry state machine across the candidate chain and
 // returns the final response status, the account used, the last error (if any)
 // and any parsed token usage.
 func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, body []byte, path string, style upstream.AuthStyle, candidates []string, model string) (int, string, error, store.Tokens) {
+	return s.forwardWithRetryMethod(ctx, w, body, path, http.MethodPost, style, candidates, model)
+}
+
+// forwardWithRetryMethod is forwardWithRetry with an explicit method (replays
+// reuse the captured method).
+func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string) (int, string, error, store.Tokens) {
 	var lastErr error
 	classRetries := 0
 
@@ -235,7 +575,7 @@ func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, bo
 		if !ok {
 			continue
 		}
-		resp, err := s.doForward(ctx, &acct, body, path, style)
+		resp, err := s.doForwardMethod(ctx, &acct, body, path, method, style)
 		if err != nil {
 			// Network-level failure: treat like 5xx.
 			lastErr = err
@@ -331,6 +671,12 @@ func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, bo
 // gateway envelope and forwarded to /alpha/generate; the returned response
 // body is the gateway NDJSON stream (converted back in pipeResponse).
 func (s *Server) doForward(ctx context.Context, acct *accounts.Account, body []byte, path string, style upstream.AuthStyle) (*http.Response, error) {
+	return s.doForwardMethod(ctx, acct, body, path, http.MethodPost, style)
+}
+
+// doForwardMethod is doForward with an explicit method (replays reuse the
+// captured method).
+func (s *Server) doForwardMethod(ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle) (*http.Response, error) {
 	if acct.Provider == config.ProviderCommandCode {
 		if s.opts.Command == nil {
 			return nil, fmt.Errorf("commandcode provider not configured")
@@ -349,7 +695,7 @@ func (s *Server) doForward(ctx context.Context, acct *accounts.Account, body []b
 		}
 		return s.opts.Command.Do(req)
 	}
-	req, err := s.opts.Client.NewInferenceRequest(ctx, http.MethodPost, path, bytes.NewReader(body), acct.Key, style)
+	req, err := s.opts.Client.NewInferenceRequest(ctx, method, path, bytes.NewReader(body), acct.Key, style)
 	if err != nil {
 		return nil, err
 	}
@@ -710,6 +1056,14 @@ func quotaWindowName(name string) quota.WindowName {
 // finish records the outcome to the store and SSE bus.
 func (s *Server) finish(rec store.RequestRecord, start time.Time) {
 	rec.LatencyMS = time.Since(start).Milliseconds()
+	// M4: scrub error strings that may echo keys/paths from the upstream
+	// before anything is persisted or streamed. The SSE event carries the
+	// scrubbed error too (it is built from rec below).
+	if rec.Error != "" {
+		if r := s.redactor(); r != nil {
+			rec.Error = r.Redact(rec.Error)
+		}
+	}
 	if s.opts.Store != nil && s.opts.Store.Log != nil {
 		if err := s.opts.Store.Log.Append(rec); err != nil {
 			log.Printf("proxy: record request: %v", err)

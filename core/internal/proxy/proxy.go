@@ -53,6 +53,11 @@ type Server struct {
 	// ResponseCacheMaxMB). cacheOnce guards concurrent creation.
 	cache     *ResponseCache
 	cacheOnce sync.Once
+	// redactCache caches the M4 Redactor for the current live settings
+	// (redactMu guards concurrent rebuilds).
+	redactMu            sync.Mutex
+	redactCache         *config.Redactor
+	redactCacheSettings config.Settings
 }
 
 // New builds the proxy server and its request handler.
@@ -60,6 +65,43 @@ func New(opts Options) *Server {
 	s := &Server{opts: opts, started: time.Now()}
 	s.handler = s.routes()
 	return s
+}
+
+// redactor returns the cached M4 Redactor for the current live settings,
+// rebuilding it when the redaction-relevant settings change. It returns nil
+// when redaction is disabled.
+func (s *Server) redactor() *config.Redactor {
+	if s.opts.Live == nil {
+		return nil
+	}
+	st := s.opts.Live().Settings
+	if !st.RedactEnabled {
+		return nil
+	}
+	s.redactMu.Lock()
+	defer s.redactMu.Unlock()
+	if s.redactCache == nil || !settingsEqualForRedaction(s.redactCacheSettings, st) {
+		s.redactCache = config.NewRedactor(st)
+		s.redactCacheSettings = st
+	}
+	return s.redactCache
+}
+
+// settingsEqualForRedaction compares only the fields the Redactor is built
+// from, so unrelated settings changes don't trigger a rebuild.
+func settingsEqualForRedaction(a, b config.Settings) bool {
+	if a.RedactEnabled != b.RedactEnabled || a.RedactReplacement != b.RedactReplacement {
+		return false
+	}
+	if len(a.RedactPatterns) != len(b.RedactPatterns) {
+		return false
+	}
+	for i := range a.RedactPatterns {
+		if a.RedactPatterns[i] != b.RedactPatterns[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // responseCache returns the shared response cache, creating it on first use

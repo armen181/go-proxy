@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -329,6 +330,152 @@ func TestAdminRequestsAndRecheck(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("recheck status = %d", resp2.StatusCode)
+	}
+}
+
+// buildAdminWithProxy wires the admin server against a proxy server (used by
+// the M2 replay tests so POST /api/requests/{id}/replay can forward).
+func buildAdminWithProxy(t *testing.T) (*Server, *store.Store) {
+	t.Helper()
+	cfg := config.New()
+	cfg.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
+	live := config.NewLiveConfig(cfg)
+	client := upstream.New(upstream.DefaultBaseURL)
+	reg := accounts.NewRegistry(client, nil)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	reg.SetOnChange(func() {
+		c := live.Get()
+		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
+	})
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	bus := proxy.NewEventBus()
+	proxySrv := proxy.New(proxy.Options{
+		Accounts: reg, Router: rtr, Client: client, Store: st, Bus: bus, Live: live.Get,
+	})
+	srv := New(Options{
+		Token: testToken, Registry: reg, Router: rtr, Client: client, Store: st,
+		Bus: bus, Live: live, Proxy: proxySrv, Version: "test",
+	})
+	return srv, st
+}
+
+// TestAdminRequestBodyNotFound verifies GET /api/requests/{id}/body returns
+// 404 for an uncaptured id.
+func TestAdminRequestBodyNotFound(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/requests/nope/body", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404: %s", resp.StatusCode, body)
+	}
+}
+
+// TestAdminRequestBodyAndReplay covers the M2 replay wire path: capture a body
+// through the store, fetch it via GET /api/requests/{id}/body, replay it via
+// POST /api/requests/{id}/replay, and verify the replay record is returned.
+func TestAdminRequestBodyAndReplay(t *testing.T) {
+	srv, st := buildAdminWithProxy(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Seed the bodies log + request log with a captured record.
+	id := "req-captured-1"
+	if err := st.AppendBody(store.BodyRecord{
+		ID: id, Time: time.Now().UTC(), Method: http.MethodPost,
+		Path: "/v1/chat/completions", RequestJSON: []byte(`{"model":"kimi-k3"}`),
+	}); err != nil {
+		t.Fatalf("append body: %v", err)
+	}
+	if err := st.Log.Append(store.RequestRecord{
+		Time: time.Now(), Model: "kimi-k3", UserID: "u1", UserName: "Alice",
+		Status: 200, LatencyMS: 5, ID: id, Captured: true,
+	}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+
+	// GET body.
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/requests/"+id+"/body", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("body status = %d: %s", resp.StatusCode, body)
+	}
+	if body != `{"model":"kimi-k3"}` {
+		t.Fatalf("body = %q", body)
+	}
+
+	// POST replay → the replayed record summary. The proxy has no usable
+	// upstream (DefaultBaseURL), so the replay may fail upstream — but the
+	// endpoint must return the record outcome, not a transport error.
+	resp2 := authReq(t, http.MethodPost, ts.URL+"/api/requests/"+id+"/replay", testToken, nil)
+	body2 := bodyOf(t, resp2)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("replay status = %d: %s", resp2.StatusCode, body2)
+	}
+	var out struct {
+		OK       bool   `json:"ok"`
+		ID       string `json:"id"`
+		ReplayID string `json:"replayId"`
+		Status   int    `json:"status"`
+		Model    string `json:"model"`
+	}
+	if err := json.Unmarshal([]byte(body2), &out); err != nil {
+		t.Fatalf("unmarshal replay: %v", err)
+	}
+	if out.ReplayID != id {
+		t.Fatalf("replayId = %q, want %q", out.ReplayID, id)
+	}
+	if out.Model != "kimi-k3" {
+		t.Fatalf("replay model = %q", out.Model)
+	}
+	// The replay must be recorded in the request log with ReplayID.
+	recs, err := st.Log.Recent(0)
+	if err != nil {
+		t.Fatalf("recent: %v", err)
+	}
+	found := false
+	for _, r := range recs {
+		if r.ReplayID == id {
+			found = true
+			if r.UserID != "u1" || r.UserName != "Alice" {
+				t.Fatalf("replay attribution wrong: %+v", r)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no replay record with ReplayID %q in the log: %+v", id, recs)
+	}
+}
+
+// TestAdminExportBodies verifies GET /api/export/bodies returns the bodies log
+// as JSONL.
+func TestAdminExportBodies(t *testing.T) {
+	srv, _, _, st, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	if err := st.AppendBody(store.BodyRecord{
+		ID: "req-1", Time: time.Now().UTC(), Method: http.MethodPost,
+		Path: "/v1/chat/completions", RequestJSON: []byte(`{"model":"m"}`),
+	}); err != nil {
+		t.Fatalf("append body: %v", err)
+	}
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/export/bodies", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, `"id":"req-1"`) || !strings.Contains(body, `"requestJson"`) {
+		t.Fatalf("export missing body record: %s", body)
 	}
 }
 
@@ -1972,5 +2119,371 @@ func TestAdminExportStats(t *testing.T) {
 	}
 	if out.Stats.TotalRequests != 1 || out.Stats.TotalTokens != 150 {
 		t.Fatalf("stats export = %+v", out.Stats)
+	}
+}
+
+// TestAdminMetrics verifies GET /api/metrics: it is auth-gated, serves the
+// Prometheus text exposition format, and reflects the seeded request log plus
+// the account registry.
+func TestAdminMetrics(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	recs := []store.RequestRecord{
+		{Time: time.Now().Add(-time.Minute), Model: "kimi-k3", Provider: "opencode", UserID: "u1",
+			Status: 200, LatencyMS: 12, Tokens: store.Tokens{Input: 10, Output: 5}, EstimatedCost: 0.001,
+			CacheHit: true},
+		{Time: time.Now().Add(-30 * time.Second), Model: "deepseek-v4-flash", Provider: "opencode", UserID: "u2",
+			Status: 429, LatencyMS: 300, Tokens: store.Tokens{Input: 7, Output: 3}, ReplayID: "req-1"},
+	}
+	for _, rec := range recs {
+		if err := srv.opts.Store.Log.Append(rec); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// No auth → 401.
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/metrics", "wrong", nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("metrics without token status = %d, want 401", resp.StatusCode)
+	}
+
+	// Correct token → 200 with the Prometheus content type.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/metrics", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics status = %d: %s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/plain") {
+		t.Fatalf("metrics content-type = %q", ct)
+	}
+
+	// Key lines.
+	for _, want := range []string{
+		"# TYPE goproxy_requests_total counter",
+		"# TYPE goproxy_latency_ms histogram",
+		`goproxy_requests_total{model="kimi-k3",provider="opencode",status_class="2xx"} 1`,
+		`goproxy_requests_total{model="deepseek-v4-flash",provider="opencode",status_class="4xx"} 1`,
+		`goproxy_requests_total{user="u1"} 1`,
+		`goproxy_requests_total{user="u2"} 1`,
+		"goproxy_tokens_input_total 17",
+		"goproxy_tokens_output_total 8",
+		"goproxy_errors_total 1",
+		"goproxy_cache_hits_total 1",
+		"goproxy_replays_total 1",
+		"goproxy_latency_ms_sum 312",
+		"goproxy_latency_ms_count 2",
+		"goproxy_up 1",
+		"goproxy_active_accounts 1",
+		`goproxy_account_state{account="Work",state="unknown"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics body missing %q:\n%s", want, body)
+		}
+	}
+
+	// The state snapshot exposes the metrics path without leaking the token.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	stateBody := bodyOf(t, resp)
+	var state map[string]any
+	if err := json.Unmarshal([]byte(stateBody), &state); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	if state["metricsPath"] != "/api/metrics" {
+		t.Errorf("state metricsPath = %v", state["metricsPath"])
+	}
+	if strings.Contains(stateBody, "token=") {
+		t.Errorf("state leaked a token in a URL: %s", stateBody)
+	}
+}
+
+// TestAdminMetricsScrapeAuth verifies the ?token= query form works for
+// scrapers (no Authorization header needed).
+func TestAdminMetricsScrapeAuth(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Get(ts.URL + "/api/metrics?token=" + testToken)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("scrape status = %d: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "goproxy_up 1") {
+		t.Errorf("scrape body missing goproxy_up: %s", body)
+	}
+}
+
+// TestAdminSettingsRedaction verifies the M4 redaction settings flow through
+// /api/state and round-trip via PUT /api/settings (enabled, patterns,
+// replacement), and that an invalid pattern is rejected.
+func TestAdminSettingsRedaction(t *testing.T) {
+	srv, _, _, _, _, live := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Defaults in /api/state: off, empty patterns, default replacement.
+	state := srv.buildState(false)
+	st := state["settings"].(map[string]any)
+	if st["redactEnabled"] != false {
+		t.Fatalf("default redactEnabled = %v, want false", st["redactEnabled"])
+	}
+	if st["redactReplacement"] != "[REDACTED]" {
+		t.Fatalf("default redactReplacement = %v", st["redactReplacement"])
+	}
+
+	// PUT the full redaction config.
+	resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
+		"redactEnabled":     true,
+		"redactPatterns":    []string{`secret-.*`},
+		"redactReplacement": "***",
+	})
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT settings status = %d: %s", resp.StatusCode, body)
+	}
+	cfg := live.Get()
+	if !cfg.Settings.RedactEnabled || cfg.Settings.RedactReplacement != "***" ||
+		len(cfg.Settings.RedactPatterns) != 1 || cfg.Settings.RedactPatterns[0] != `secret-.*` {
+		t.Fatalf("M4 settings not applied: %+v", cfg.Settings)
+	}
+
+	// The response body carries the new settings.
+	if !strings.Contains(body, `"redactEnabled":true`) || !strings.Contains(body, `"redactReplacement":"***"`) {
+		t.Fatalf("PUT response missing redaction fields: %s", body)
+	}
+
+	// /api/state reflects the change.
+	state = srv.buildState(false)
+	st = state["settings"].(map[string]any)
+	if st["redactEnabled"] != true || st["redactReplacement"] != "***" {
+		t.Fatalf("state redaction = %v", st)
+	}
+	patternsAny := st["redactPatterns"]
+	patterns, ok := patternsAny.([]string)
+	if !ok {
+		if asAny, ok2 := patternsAny.([]any); ok2 {
+			patterns = make([]string, len(asAny))
+			for i := range asAny {
+				patterns[i] = asAny[i].(string)
+			}
+			ok = true
+		}
+	}
+	if !ok || len(patterns) != 1 || patterns[0] != "secret-.*" {
+		t.Fatalf("state redactPatterns = %v", st["redactPatterns"])
+	}
+
+	// Invalid RE2 pattern is rejected by Validate.
+	resp2 := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
+		"redactPatterns": []string{`[unclosed`},
+	})
+	body2 := bodyOf(t, resp2)
+	if resp2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid pattern status = %d, want 400: %s", resp2.StatusCode, body2)
+	}
+}
+
+// webhookRecorder captures webhook POSTs from the admin integration tests.
+type webhookRecorder struct {
+	mu      sync.Mutex
+	posts   []webhookPost
+	handler http.Handler
+}
+
+type webhookPost struct {
+	headers http.Header
+	body    map[string]any
+}
+
+func newWebhookRecorder(t *testing.T) *webhookRecorder {
+	t.Helper()
+	r := &webhookRecorder{}
+	r.handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		p := webhookPost{headers: req.Header.Clone()}
+		if err := json.NewDecoder(req.Body).Decode(&p.body); err != nil {
+			p.body = map[string]any{"_decode_error": err.Error()}
+		}
+		r.posts = append(r.posts, p)
+		w.WriteHeader(http.StatusOK)
+	})
+	return r
+}
+
+func (r *webhookRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.posts)
+}
+
+func (r *webhookRecorder) wait(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.count() >= n {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("webhook posts = %d, want >= %d", r.count(), n)
+}
+
+// TestWebhookFiresOnAllLimited verifies the full M5 integration path: a
+// configured webhook receives all.limited events with the correct headers,
+// and a settings PUT rebuilds the notifier so the new URL is used.
+func TestWebhookFiresOnAllLimited(t *testing.T) {
+	rec := newWebhookRecorder(t)
+	hookSrv := httptest.NewServer(rec.handler)
+	t.Cleanup(hookSrv.Close)
+
+	srv, _, _, _, bus, _ := buildAdmin(t)
+
+	// Configure the webhook via PUT /api/settings (rebuilds the notifier).
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
+		"webhookURL":    hookSrv.URL,
+		"webhookSecret": "whsec-123",
+	})
+	if body := bodyOf(t, resp); resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT settings status = %d: %s", resp.StatusCode, body)
+	}
+
+	// all.limited fires a webhook with the right payload + headers.
+	bus.Publish(proxy.Event{
+		Type:      proxy.EventAllLimited,
+		AccountID: "",
+		Message:   "all accounts limited: window exhausted",
+	})
+	rec.wait(t, 1)
+	p := rec.posts[0]
+	if p.body["event"] != "all.limited" {
+		t.Fatalf("event = %v, want all.limited", p.body["event"])
+	}
+	if p.body["message"] != "all accounts limited: window exhausted" {
+		t.Fatalf("message = %v", p.body["message"])
+	}
+	if p.headers.Get("X-Webhook-Secret") != "whsec-123" {
+		t.Fatalf("secret header = %q", p.headers.Get("X-Webhook-Secret"))
+	}
+	if p.headers.Get("User-Agent") != "goproxy/1.0" {
+		t.Fatalf("user-agent = %q", p.headers.Get("User-Agent"))
+	}
+
+	// /api/state ships webhookURL + webhookSecretSet (never the secret).
+	state := srv.buildState(false)
+	st := state["settings"].(map[string]any)
+	if st["webhookURL"] != hookSrv.URL {
+		t.Fatalf("state webhookURL = %v", st["webhookURL"])
+	}
+	if st["webhookSecretSet"] != true {
+		t.Fatalf("state webhookSecretSet = %v, want true", st["webhookSecretSet"])
+	}
+	if st["webhookEvents"] == nil {
+		t.Fatalf("state webhookEvents missing")
+	}
+	if _, leaks := st["webhookSecret"]; leaks {
+		t.Fatalf("state must never expose webhookSecret")
+	}
+	// GET /api/settings (raw config) — also carries no secret exposure in
+	// practice but must at least round-trip the fields.
+	respS := authReq(t, http.MethodGet, ts.URL+"/api/settings", testToken, nil)
+	defer respS.Body.Close()
+	var settingsOut config.Settings
+	if err := json.NewDecoder(respS.Body).Decode(&settingsOut); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if settingsOut.WebhookURL != hookSrv.URL || settingsOut.WebhookSecret != "whsec-123" {
+		t.Fatalf("settings round-trip: %+v", settingsOut)
+	}
+
+	// Settings change → notifier rebuilt → new URL used.
+	rec2 := newWebhookRecorder(t)
+	hookSrv2 := httptest.NewServer(rec2.handler)
+	t.Cleanup(hookSrv2.Close)
+	resp2 := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
+		"webhookURL":    hookSrv2.URL,
+		"webhookSecret": "whsec-456",
+	})
+	if body := bodyOf(t, resp2); resp2.StatusCode != http.StatusOK {
+		t.Fatalf("PUT settings #2 status = %d: %s", resp2.StatusCode, body)
+	}
+	bus.Publish(proxy.Event{Type: proxy.EventAllLimited, Message: "again"})
+	rec2.wait(t, 1)
+	if p := rec2.posts[0]; p.headers.Get("X-Webhook-Secret") != "whsec-456" {
+		t.Fatalf("new secret header = %q", p.headers.Get("X-Webhook-Secret"))
+	}
+	// The old URL must not receive the new event (notifier was rebuilt).
+	time.Sleep(150 * time.Millisecond)
+	if rec.count() != 1 {
+		t.Fatalf("old webhook received %d posts, want 1 (stale notifier must not linger)", rec.count())
+	}
+}
+
+// TestWebhookNotFiredForIrrelevantEvents verifies filtering: events that are
+// not in the configured list never reach the webhook endpoint.
+func TestWebhookNotFiredForIrrelevantEvents(t *testing.T) {
+	rec := newWebhookRecorder(t)
+	hookSrv := httptest.NewServer(rec.handler)
+	t.Cleanup(hookSrv.Close)
+
+	srv, _, _, _, bus, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Configure: only all.limited + account.state.
+	resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
+		"webhookURL":    hookSrv.URL,
+		"webhookEvents": []string{"all.limited", "account.state"},
+	})
+	if body := bodyOf(t, resp); resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT settings status = %d: %s", resp.StatusCode, body)
+	}
+
+	// Irrelevant events: request.done, route.changed, models.refreshed and
+	// account.state with a benign state must NOT fire.
+	bus.Publish(proxy.Event{Type: proxy.EventRequestDone})
+	bus.Publish(proxy.Event{Type: proxy.EventRouteChanged})
+	bus.Publish(proxy.Event{Type: proxy.EventModelsRefreshed})
+	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "ok"})
+	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "near-limit"})
+	time.Sleep(250 * time.Millisecond)
+	if rec.count() != 0 {
+		t.Fatalf("irrelevant events fired %d webhooks, want 0", rec.count())
+	}
+
+	// A rate-limited transition DOES fire.
+	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "rate-limited"})
+	rec.wait(t, 1)
+	if p := rec.posts[0]; p.body["state"] != "rate-limited" {
+		t.Fatalf("state = %v, want rate-limited", p.body["state"])
+	}
+}
+
+// TestWebhookStateShipsSecretSet verifies /api/state's webhook fields are
+// correct before any settings PUT (defaults) and after one.
+func TestWebhookStateShipsSecretSet(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	state := srv.buildState(false)
+	st := state["settings"].(map[string]any)
+	// Defaults: no URL, no secret, empty events.
+	if st["webhookURL"] != "" {
+		t.Fatalf("default webhookURL = %v", st["webhookURL"])
+	}
+	if st["webhookSecretSet"] != false {
+		t.Fatalf("default webhookSecretSet = %v", st["webhookSecretSet"])
+	}
+	if _, leaks := st["webhookSecret"]; leaks {
+		t.Fatalf("default state must not expose webhookSecret")
+	}
+	events, _ := st["webhookEvents"].([]string)
+	if len(events) != 0 {
+		t.Fatalf("default webhookEvents = %v, want empty", events)
 	}
 }

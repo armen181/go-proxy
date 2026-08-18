@@ -180,13 +180,289 @@ func (m *e2eCmdMock) lastModelFor(key string) string {
 }
 
 // bearer extracts a bearer token (duplicated from proxy_test to avoid import
-// cycles — this file lives in package proxy so bearer() is already defined in
-// proxy_test.go; define it locally anyway for clarity).
+// cycles — this file lives in package proxy_test).
 func bearer(h string) string {
 	if strings.HasPrefix(strings.ToLower(h), "bearer ") {
 		return strings.TrimSpace(h[len("bearer "):])
 	}
 	return ""
+}
+
+// e2eMirrorMock is a mock upstream that counts calls per key and echoes the
+// last body's model — used to verify traffic mirroring sends a copy to the
+// mirror account.
+type e2eMirrorMock struct {
+	t       *testing.T
+	mu      sync.Mutex
+	calls   map[string]int
+	models  map[string]string
+	body    map[string]string
+	status  map[string]int
+	usageBy map[string]string
+}
+
+func newE2EMirrorMock(t *testing.T) *e2eMirrorMock {
+	return &e2eMirrorMock{
+		t: t, calls: map[string]int{}, models: map[string]string{},
+		body: map[string]string{}, status: map[string]int{}, usageBy: map[string]string{},
+	}
+}
+
+func (m *e2eMirrorMock) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := bearer(r.Header.Get("Authorization"))
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"deepseek-v4-flash"}]}`))
+		case "/v1/usage":
+			body, ok := m.usageBy[key]
+			if !ok {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(body))
+		default:
+			var doc struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&doc)
+			m.mu.Lock()
+			m.calls[key]++
+			m.models[key] = doc.Model
+			m.body[key] = r.URL.Path
+			st := m.status[key]
+			m.mu.Unlock()
+			if st != 0 {
+				w.WriteHeader(st)
+				_, _ = w.Write([]byte(`{"error":"boom"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"ok","model":"` + doc.Model + `"}`))
+		}
+	})
+}
+
+func (m *e2eMirrorMock) callsFor(key string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls[key]
+}
+
+func (m *e2eMirrorMock) modelFor(key string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.models[key]
+}
+
+// buildE2EMirrorStack wires a proxy + admin server against two independent
+// mock upstreams (one per account) so mirroring can be verified end to end.
+// It returns the proxy/admin servers, the two mocks, the store and the
+// primary + mirror account ids.
+func buildE2EMirrorStack(t *testing.T) (*httptest.Server, *httptest.Server, *e2eMirrorMock, *e2eMirrorMock, *store.Store, string, string) {
+	t.Helper()
+	primary := newE2EMirrorMock(t)
+	primary.usageBy["sk-primary"] = `{"usage":{"rolling":{"status":"ok","percent":0,"resetsAt":"2026-08-17T20:00:00Z"},"weekly":{"status":"ok","percent":0,"resetsAt":"2026-08-24T00:00:00Z"},"monthly":{"status":"ok","percent":10,"resetsAt":"2026-08-25T12:00:00Z"}}}`
+	mirror := newE2EMirrorMock(t)
+	mirror.usageBy["sk-mirror"] = `{"usage":{"rolling":{"status":"ok","percent":0,"resetsAt":"2026-08-17T20:00:00Z"},"weekly":{"status":"ok","percent":0,"resetsAt":"2026-08-24T00:00:00Z"},"monthly":{"status":"ok","percent":5,"resetsAt":"2026-08-25T12:00:00Z"}}}`
+	primarySrv := httptest.NewServer(primary.handler())
+	t.Cleanup(primarySrv.Close)
+	mirrorSrv := httptest.NewServer(mirror.handler())
+	t.Cleanup(mirrorSrv.Close)
+
+	client := upstream.NewWithClient(primarySrv.URL, &http.Client{})
+	command := upstream.NewCommandClientWithClient(mirrorSrv.URL, &http.Client{})
+
+	cfg := config.New()
+	cfg.Settings.CaptureBodies = true
+	cfg.Settings.MirrorEnabled = true
+	cfg.Settings.MirrorAccountID = "acct-mirror"
+	live := config.NewLiveConfig(cfg)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	reg := accounts.NewRegistry(client, command)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	reg.SetOnChange(func() {
+		c := live.Get()
+		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
+	})
+	bus := proxy.NewEventBus()
+
+	// Accounts: primary routes to the primary upstream, mirror account to the
+	// mirror upstream. The mirror account's provider is commandcode so its
+	// forward goes to the mirror server's /alpha/generate (a non-streaming
+	// 200 with the gateway envelope decoded by the mock).
+	primaryAcct := reg.AddKnown("primary", "sk-primary", true, config.ProviderOpenCode)
+	mirrorAcct := reg.AddKnown("acct-mirror", "sk-mirror", true, config.ProviderCommandCode)
+
+	// Point mirroring at the real (generated) mirror account id.
+	if _, err := live.Update(func(c *config.Config) error {
+		c.Settings.CaptureBodies = true
+		c.Settings.MirrorEnabled = true
+		c.Settings.MirrorAccountID = mirrorAcct.ID
+		return nil
+	}); err != nil {
+		t.Fatalf("live update: %v", err)
+	}
+	_ = primaryAcct
+
+	proxySrv := proxy.New(proxy.Options{
+		Accounts: reg, Router: rtr, Client: client, Command: command,
+		Store: st, Bus: bus, Live: live.Get,
+	})
+	proxyTS := httptest.NewServer(proxySrv.Handler())
+	t.Cleanup(proxyTS.Close)
+
+	adminSrv := admin.New(admin.Options{
+		Token: "tok", Registry: reg, Router: rtr, Client: client, Command: command,
+		Store: st, Bus: bus, Live: live, Proxy: proxySrv, Version: "e2e",
+	})
+	adminTS := httptest.NewServer(adminSrv.Handler())
+	t.Cleanup(adminTS.Close)
+	return proxyTS, adminTS, primary, mirror, st, primaryAcct.ID, mirrorAcct.ID
+}
+
+// TestE2EMirrorSendsCopy verifies end to end that a mirrored request reaches
+// the mirror account's upstream and both records (primary + mirror) land in
+// the log.
+func TestE2EMirrorSendsCopy(t *testing.T) {
+	proxyTS, _, primary, mirror, st, primaryID, mirrorID := buildE2EMirrorStack(t)
+
+	req, _ := http.NewRequest(http.MethodPost, proxyTS.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("primary status = %d", resp.StatusCode)
+	}
+	if primary.callsFor("sk-primary") != 1 {
+		t.Fatalf("primary upstream calls = %d, want 1", primary.callsFor("sk-primary"))
+	}
+	if mirror.callsFor("sk-mirror") != 1 {
+		t.Fatalf("mirror upstream calls = %d, want 1", mirror.callsFor("sk-mirror"))
+	}
+
+	recs, err := st.Log.Recent(0)
+	if err != nil {
+		t.Fatalf("recent: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("log len = %d, want 2", len(recs))
+	}
+	// Newest first: [primary, mirror].
+	primaryRec, mirrorRec := recs[0], recs[1]
+	if !primaryRec.Mirrored || primaryRec.AccountID != primaryID {
+		t.Fatalf("primary record wrong: %+v", primaryRec)
+	}
+	if !mirrorRec.Mirrored || mirrorRec.AccountID != mirrorID {
+		t.Fatalf("mirror record wrong: %+v", mirrorRec)
+	}
+	// The primary was captured (captureBodies on) and both share the model.
+	if !primaryRec.Captured || primaryRec.ID == "" {
+		t.Fatalf("primary not captured: %+v", primaryRec)
+	}
+}
+
+// TestE2EReplayCapturedBody verifies end to end: capture → replay via the
+// admin API → the replayed record carries ReplayID and the same model.
+func TestE2EReplayCapturedBody(t *testing.T) {
+	proxyTS, adminTS, primary, _, st, _, _ := buildE2EMirrorStack(t)
+	_ = proxyTS
+
+	// 1. Capture a request.
+	req, _ := http.NewRequest(http.MethodPost, proxyTS.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"replay me"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("primary status = %d", resp.StatusCode)
+	}
+
+	recs, _ := st.Log.Recent(0)
+	var orig store.RequestRecord
+	for _, r := range recs {
+		if r.ReplayID == "" && r.Captured {
+			orig = r
+			break
+		}
+	}
+	if orig.ID == "" {
+		t.Fatalf("no captured original: %+v", recs)
+	}
+	before := primary.callsFor("sk-primary")
+
+	// 2. Replay via the admin API.
+	authReq := func(method, path string) *http.Response {
+		r2, _ := http.NewRequest(method, adminTS.URL+path, nil)
+		r2.Header.Set("Authorization", "Bearer tok")
+		resp2, err := http.DefaultClient.Do(r2)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp2
+	}
+	replayResp := authReq(http.MethodPost, "/api/requests/"+orig.ID+"/replay")
+	replayBody, _ := io.ReadAll(replayResp.Body)
+	replayResp.Body.Close()
+	if replayResp.StatusCode != 200 {
+		t.Fatalf("replay status = %d: %s", replayResp.StatusCode, replayBody)
+	}
+	var out struct {
+		ReplayID string `json:"replayId"`
+		Model    string `json:"model"`
+		Status   int    `json:"status"`
+	}
+	if err := json.Unmarshal(replayBody, &out); err != nil {
+		t.Fatalf("unmarshal replay: %v", err)
+	}
+	if out.ReplayID != orig.ID {
+		t.Fatalf("replayId = %q, want %q", out.ReplayID, orig.ID)
+	}
+	if out.Model != "deepseek-v4-flash" {
+		t.Fatalf("replay model = %q", out.Model)
+	}
+	if out.Status != 200 {
+		t.Fatalf("replay status = %d", out.Status)
+	}
+
+	// 3. The log now has a second record with ReplayID + same model.
+	recs, _ = st.Log.Recent(0)
+	if len(recs) != 3 {
+		t.Fatalf("log len = %d, want 3 (primary + mirror + replay)", len(recs))
+	}
+	var replayRec *store.RequestRecord
+	for i := range recs {
+		if recs[i].ReplayID == orig.ID {
+			replayRec = &recs[i]
+			break
+		}
+	}
+	if replayRec == nil {
+		t.Fatalf("no replay record in log: %+v", recs)
+	}
+	if replayRec.Model != "deepseek-v4-flash" {
+		t.Fatalf("replay record model = %q", replayRec.Model)
+	}
+	// The replay hit the upstream again (no mirror loop, no cache).
+	if primary.callsFor("sk-primary") != before+1 {
+		t.Fatalf("primary calls after replay = %d, want %d", primary.callsFor("sk-primary"), before+1)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -290,7 +566,8 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 
 	adminSrv := admin.New(admin.Options{
 		Token: "tok", Registry: reg, Router: rtr, Client: client, Command: command,
-		Users: userReg, Store: st, Bus: bus, Poller: poller, Live: live, Save: saveConfig, Version: "e2e",
+		Users: userReg, Store: st, Bus: bus, Poller: poller, Live: live, Proxy: proxySrv,
+		Save: saveConfig, Version: "e2e",
 	})
 	adminTS := httptest.NewServer(adminSrv.Handler())
 	defer adminTS.Close()

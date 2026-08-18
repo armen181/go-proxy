@@ -397,7 +397,26 @@ class _LiveLine extends ConsumerWidget {
                       dense: true,
                       leading: Icon(r.ok ? Icons.check_circle : Icons.error,
                           color: r.ok ? Colors.green : Colors.red, size: 18),
-                      title: Text('${r.model} → ${accountName(r.accountId)}'),
+                      title: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                                '${r.model} → ${accountName(r.accountId)}'),
+                          ),
+                          if (r.mirrored) ...[
+                            const SizedBox(width: 6),
+                            const _Badge(label: 'mirror', color: Colors.deepPurple),
+                          ],
+                          if (r.replayId.isNotEmpty) ...[
+                            const SizedBox(width: 6),
+                            const _Badge(label: 'replay', color: Colors.teal),
+                          ],
+                          if (r.cacheHit) ...[
+                            const SizedBox(width: 6),
+                            const _Badge(label: 'cache', color: Colors.blueGrey),
+                          ],
+                        ],
+                      ),
                       subtitle: Text(
                         '${r.time.toLocal().toIso8601String()} · ${r.status} · '
                         '${formatLatency(r.latencyMs)}'
@@ -407,6 +426,12 @@ class _LiveLine extends ConsumerWidget {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
+                      trailing: (r.captured && r.id.isNotEmpty)
+                          ? TextButton(
+                              onPressed: () => _replay(context, ref, r),
+                              child: const Text('Replay'),
+                            )
+                          : null,
                     );
                   },
                 ),
@@ -416,6 +441,22 @@ class _LiveLine extends ConsumerWidget {
         ],
       ),
     );
+  }
+
+  Future<void> _replay(
+      BuildContext context, WidgetRef ref, RequestRecord record) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final result = await ref.read(adminClientProvider).replayRequest(record.id);
+      final status = result['status'];
+      messenger.showSnackBar(SnackBar(
+          content: Text('Replayed ${record.model}: '
+              'HTTP ${status ?? '?'} (${result['latencyMs'] ?? '?'} ms)')));
+      // Refresh the request log so the replay record appears.
+      ref.invalidate(recentRequestsProvider);
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('Replay failed: $e')));
+    }
   }
 }
 

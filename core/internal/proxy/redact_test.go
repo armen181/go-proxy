@@ -1,0 +1,147 @@
+package proxy
+
+import (
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+)
+
+// redactSettings returns m2Settings (capture on) with redaction enabled and a
+// custom replacement, exercising the override path.
+func redactSettings() config.Settings {
+	s := m2Settings()
+	s.RedactEnabled = true
+	s.RedactReplacement = "***"
+	return s
+}
+
+// TestIntegrationRedactCapture verifies that with capture + redact on, the
+// stored BodyRecord's requestJSON is scrubbed (no sk- key, no email) while the
+// primary forwarded request still carries the raw body upstream, and replaying
+// the redacted body works (200, no crash).
+func TestIntegrationRedactCapture(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, st, _ := buildProxy(t, z, accts, nil, redactSettings())
+	ts := setupServer(t, srv)
+
+	body := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"email alice@example.com key sk-abcdefghijklmnopqrstuvwxyz"}]}`
+	resp := doChat(t, ts.URL, body)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	recs, err := st.Log.Recent(0)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	if len(recs) != 1 || recs[0].ID == "" || !recs[0].Captured {
+		t.Fatalf("record not captured: %+v", recs)
+	}
+
+	got, ok := st.GetBody(recs[0].ID)
+	if !ok {
+		t.Fatalf("body not found for id %q", recs[0].ID)
+	}
+	stored := string(got.RequestJSON)
+	if strings.Contains(stored, "alice@example.com") {
+		t.Fatalf("email leaked into stored body: %s", stored)
+	}
+	if strings.Contains(stored, "sk-abcdefghijklmnopqrstuvwxyz") {
+		t.Fatalf("sk-key leaked into stored body: %s", stored)
+	}
+	if !strings.Contains(stored, "***") {
+		t.Fatalf("custom replacement missing from stored body: %s", stored)
+	}
+	if !strings.Contains(stored, "deepseek-v4-flash") {
+		t.Fatalf("stored body lost model: %s", stored)
+	}
+
+	// The upstream must have received the RAW (unredacted) body.
+	upstreamBody := z.lastBody("/v1/chat/completions")
+	if !strings.Contains(upstreamBody, "alice@example.com") || !strings.Contains(upstreamBody, "sk-abcdefghijklmnopqrstuvwxyz") {
+		t.Fatalf("upstream body was redacted: %s", upstreamBody)
+	}
+
+	// Replaying the redacted body must work (status 200, no crash).
+	replayed, err := srv.ReplayRequest(got)
+	if err != nil {
+		t.Fatalf("ReplayRequest: %v", err)
+	}
+	if replayed.Status != 200 {
+		t.Fatalf("replayed status = %d, want 200: %s", replayed.Status, replayed.Error)
+	}
+}
+
+// TestIntegrationRedactError verifies an upstream error echoing a key gets
+// scrubbed in the stored rec.Error when redaction is on.
+func TestIntegrationRedactError(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	// The upstream 429 body echoes the failing key.
+	z.chatBy["sk-a"] = zenResult{status: 429, body: `{"error":{"type":"GoUsageLimitError","message":"invalid key sk-abcdefghijklmnopqrstuvwxyz used by alice@example.com"}}`}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, st, _ := buildProxy(t, z, accts, nil, redactSettings())
+	ts := setupServer(t, srv)
+
+	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 429 {
+		t.Fatalf("status = %d, want 429", resp.StatusCode)
+	}
+
+	recs, err := st.Log.Recent(0)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("log len = %d, want 1", len(recs))
+	}
+	errStr := recs[0].Error
+	if strings.Contains(errStr, "sk-abcdefghijklmnopqrstuvwxyz") {
+		t.Fatalf("key leaked into record error: %q", errStr)
+	}
+	if strings.Contains(errStr, "alice@example.com") {
+		t.Fatalf("email leaked into record error: %q", errStr)
+	}
+	if !strings.Contains(errStr, "***") {
+		t.Fatalf("replacement missing from error: %q", errStr)
+	}
+}
+
+// TestIntegrationRedactOffRawCapture verifies that with capture on and
+// redaction off (the default) the stored body stays raw.
+func TestIntegrationRedactOffRawCapture(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	// m2Settings() has capture on, redaction off.
+	srv, _, st, _ := buildProxy(t, z, accts, nil, m2Settings())
+	ts := setupServer(t, srv)
+
+	body := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"email alice@example.com key sk-abcdefghijklmnopqrstuvwxyz"}]}`
+	resp := doChat(t, ts.URL, body)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	recs, _ := st.Log.Recent(0)
+	got, ok := st.GetBody(recs[0].ID)
+	if !ok {
+		t.Fatalf("body not captured")
+	}
+	stored := string(got.RequestJSON)
+	if !strings.Contains(stored, "alice@example.com") || !strings.Contains(stored, "sk-abcdefghijklmnopqrstuvwxyz") {
+		t.Fatalf("raw capture must stay raw when redaction is off: %s", stored)
+	}
+}

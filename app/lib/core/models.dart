@@ -332,6 +332,19 @@ class AppSettings {
     this.notifications = true,
     this.responseCache = false,
     this.responseCacheMaxMB = 64,
+    this.captureBodies = false,
+    this.replayMaxBodiesMB = 64,
+    this.mirrorEnabled = false,
+    this.mirrorAccountId = '',
+    this.mirrorModelOverride = '',
+    this.mirrorEndpoint = '',
+    this.redactEnabled = false,
+    this.redactPatterns = const [],
+    this.redactReplacement = '[REDACTED]',
+    this.webhookURL = '',
+    this.webhookSecretSet = false,
+    this.webhookSecret = '',
+    this.webhookEvents = const [],
   });
 
   final int proxyPort;
@@ -352,6 +365,55 @@ class AppSettings {
   /// Max total in-memory size of the response cache in MB (default 64).
   final int responseCacheMaxMB;
 
+  /// Capture proxied request bodies to the bodies log so they can be
+  /// replayed (M2). Default OFF — off keeps requests.log content-free.
+  final bool captureBodies;
+
+  /// Cap on the captured-bodies ring in MB (default 64).
+  final int replayMaxBodiesMB;
+
+  /// Mirror non-streaming traffic to another account (M2). Default OFF.
+  final bool mirrorEnabled;
+
+  /// The account mirrored traffic is forwarded to.
+  final String mirrorAccountId;
+
+  /// Optional model override for mirrored requests (empty = same model).
+  final String mirrorModelOverride;
+
+  /// Optional full URL override for mirrored requests (empty = the mirror
+  /// account's default upstream).
+  final String mirrorEndpoint;
+
+  /// PII redaction layer (M4): when on, captured request bodies and stored
+  /// error strings are scrubbed with the built-in + [redactPatterns] regexes
+  /// before persistence. Default OFF. Sending stays untouched.
+  final bool redactEnabled;
+
+  /// Extra RE2 redaction patterns (one per entry), applied on top of the
+  /// built-in defaults when [redactEnabled].
+  final List<String> redactPatterns;
+
+  /// Substitution text for redaction matches (default "[REDACTED]").
+  final String redactReplacement;
+
+  /// External alerting (M5): the webhook endpoint to POST events to. Empty =
+  /// webhook alerts disabled.
+  final String webhookURL;
+
+  /// True when the core holds a webhook secret. The plaintext secret is never
+  /// shipped in state — the app only ever sends a new one on save.
+  final bool webhookSecretSet;
+
+  /// A new webhook secret the user typed (transient, writable-only). Sent to
+  /// PUT /api/settings only when non-empty; an omitted field keeps the core's
+  /// current secret. Never populated from state.
+  final String webhookSecret;
+
+  /// Event types that trigger a webhook (empty = defaults: all.limited +
+  /// account.state).
+  final List<String> webhookEvents;
+
   factory AppSettings.fromJson(Map<String, dynamic> json) => AppSettings(
         proxyPort: json['proxyPort'] as int? ?? 4880,
         adminPort: json['adminPort'] as int? ?? 4881,
@@ -362,8 +424,23 @@ class AppSettings {
         notifications: json['notifications'] as bool? ?? true,
         responseCache: json['responseCache'] as bool? ?? false,
         responseCacheMaxMB: json['responseCacheMaxMB'] as int? ?? 64,
+        captureBodies: json['captureBodies'] as bool? ?? false,
+        replayMaxBodiesMB: json['replayMaxBodiesMB'] as int? ?? 64,
+        mirrorEnabled: json['mirrorEnabled'] as bool? ?? false,
+        mirrorAccountId: json['mirrorAccountId'] as String? ?? '',
+        mirrorModelOverride: json['mirrorModelOverride'] as String? ?? '',
+        mirrorEndpoint: json['mirrorEndpoint'] as String? ?? '',
+        redactEnabled: json['redactEnabled'] as bool? ?? false,
+        redactPatterns: (json['redactPatterns'] as List? ?? [])
+            .map((e) => e.toString())
+            .toList(),
+        redactReplacement: json['redactReplacement'] as String? ?? '[REDACTED]',
+        webhookURL: json['webhookURL'] as String? ?? '',
+        webhookSecretSet: json['webhookSecretSet'] as bool? ?? false,
+        webhookEvents: (json['webhookEvents'] as List? ?? [])
+            .map((e) => e.toString())
+            .toList(),
       );
-
   Map<String, dynamic> toJson() => {
         'proxyPort': proxyPort,
         'adminPort': adminPort,
@@ -373,6 +450,21 @@ class AppSettings {
         'notifications': notifications,
         'responseCache': responseCache,
         'responseCacheMaxMB': responseCacheMaxMB,
+        'captureBodies': captureBodies,
+        'replayMaxBodiesMB': replayMaxBodiesMB,
+        'mirrorEnabled': mirrorEnabled,
+        'mirrorAccountId': mirrorAccountId,
+        'mirrorModelOverride': mirrorModelOverride,
+        'mirrorEndpoint': mirrorEndpoint,
+        'redactEnabled': redactEnabled,
+        'redactPatterns': redactPatterns,
+        'redactReplacement': redactReplacement,
+        'webhookURL': webhookURL,
+        // The secret is only sent when the user typed a new one — an omitted
+        // field keeps the core's current secret (empty + URL set otherwise
+        // clears it).
+        if (webhookSecret.isNotEmpty) 'webhookSecret': webhookSecret,
+        'webhookEvents': webhookEvents,
       };
 
   AppSettings copyWith({
@@ -385,6 +477,19 @@ class AppSettings {
     bool? notifications,
     bool? responseCache,
     int? responseCacheMaxMB,
+    bool? captureBodies,
+    int? replayMaxBodiesMB,
+    bool? mirrorEnabled,
+    String? mirrorAccountId,
+    String? mirrorModelOverride,
+    String? mirrorEndpoint,
+    bool? redactEnabled,
+    List<String>? redactPatterns,
+    String? redactReplacement,
+    String? webhookURL,
+    bool? webhookSecretSet,
+    String? webhookSecret,
+    List<String>? webhookEvents,
   }) =>
       AppSettings(
         proxyPort: proxyPort ?? this.proxyPort,
@@ -396,6 +501,19 @@ class AppSettings {
         notifications: notifications ?? this.notifications,
         responseCache: responseCache ?? this.responseCache,
         responseCacheMaxMB: responseCacheMaxMB ?? this.responseCacheMaxMB,
+        captureBodies: captureBodies ?? this.captureBodies,
+        replayMaxBodiesMB: replayMaxBodiesMB ?? this.replayMaxBodiesMB,
+        mirrorEnabled: mirrorEnabled ?? this.mirrorEnabled,
+        mirrorAccountId: mirrorAccountId ?? this.mirrorAccountId,
+        mirrorModelOverride: mirrorModelOverride ?? this.mirrorModelOverride,
+        mirrorEndpoint: mirrorEndpoint ?? this.mirrorEndpoint,
+        redactEnabled: redactEnabled ?? this.redactEnabled,
+        redactPatterns: redactPatterns ?? this.redactPatterns,
+        redactReplacement: redactReplacement ?? this.redactReplacement,
+        webhookURL: webhookURL ?? this.webhookURL,
+        webhookSecretSet: webhookSecretSet ?? this.webhookSecretSet,
+        webhookSecret: webhookSecret ?? this.webhookSecret,
+        webhookEvents: webhookEvents ?? this.webhookEvents,
       );
 }
 
@@ -421,7 +539,8 @@ class Tokens {
       {'input': input, 'output': output, 'cached': cached, 'total': total};
 }
 
-/// One proxied request outcome (never contains prompt bodies or keys).
+/// One proxied request outcome. Records never contain prompt bodies; captured
+/// bodies live in the core's bodies log keyed by [id] (M2).
 class RequestRecord {
   const RequestRecord({
     required this.time,
@@ -437,6 +556,10 @@ class RequestRecord {
     this.error,
     this.bestEffort = false,
     this.cacheHit = false,
+    this.id = '',
+    this.captured = false,
+    this.replayId = '',
+    this.mirrored = false,
   });
 
   final DateTime time;
@@ -460,6 +583,18 @@ class RequestRecord {
   /// upstream call, no token usage).
   final bool cacheHit;
 
+  /// Unique request id (M2). Non-empty when the body was captured.
+  final String id;
+
+  /// True when the request body was captured to the bodies log (replayable).
+  final bool captured;
+
+  /// When set, this record is a replay of the request with this original id.
+  final String replayId;
+
+  /// True when this request was traffic-mirrored (M2).
+  final bool mirrored;
+
   bool get ok => status >= 200 && status < 400;
 
   factory RequestRecord.fromJson(Map<String, dynamic> json) => RequestRecord(
@@ -479,6 +614,10 @@ class RequestRecord {
         error: json['error'] as String?,
         bestEffort: json['bestEffort'] as bool? ?? false,
         cacheHit: json['cacheHit'] as bool? ?? false,
+        id: json['id'] as String? ?? '',
+        captured: json['captured'] as bool? ?? false,
+        replayId: json['replayId'] as String? ?? '',
+        mirrored: json['mirrored'] as bool? ?? false,
       );
 
   Map<String, dynamic> toJson() => {
@@ -492,6 +631,10 @@ class RequestRecord {
         if (error != null) 'error': error,
         if (bestEffort) 'bestEffort': bestEffort,
         if (cacheHit) 'cacheHit': cacheHit,
+        if (id.isNotEmpty) 'id': id,
+        if (captured) 'captured': captured,
+        if (replayId.isNotEmpty) 'replayId': replayId,
+        if (mirrored) 'mirrored': mirrored,
       };
 }
 
@@ -1029,6 +1172,7 @@ class AppState {
     this.modelCatalog = const {},
     this.commandCatalog = const [],
     this.users = const [],
+    this.metricsPath = '/api/metrics',
   });
 
   final String version;
@@ -1064,6 +1208,11 @@ class AppState {
   /// core's /api/state. Missing field → empty list (wire-compat with older
   /// cores).
   final List<CommandCatalogEntry> commandCatalog;
+
+  /// Prometheus metrics endpoint path on the admin port (M3). The full URL is
+  /// built by the UI as `http://127.0.0.1:<adminPort><metricsPath>?token=…`.
+  /// The core never ships the admin token in the state snapshot.
+  final String metricsPath;
 
   /// The price row for [model], or null when the model has no documented
   /// price. For Command Code slugs ("deepseek/deepseek-v4-flash") the GOAT
@@ -1218,6 +1367,7 @@ class AppState {
             .whereType<Map<String, dynamic>>()
             .map(UserView.fromJson)
             .toList(),
+        metricsPath: json['metricsPath'] as String? ?? '/api/metrics',
       );
 
   static Map<String, String> _parseProtocols(dynamic raw) {
@@ -1260,6 +1410,7 @@ class AppState {
         'modelCatalog': modelCatalog.map((k, v) => MapEntry(k, v.toJson())),
         'commandCatalog': commandCatalog.map((e) => e.toJson()).toList(),
         'users': users.map((e) => e.toJson()).toList(),
+        'metricsPath': metricsPath,
       };
 
   AccountView? accountById(String id) {
@@ -1289,6 +1440,7 @@ class AppState {
     Map<String, ModelCatalogEntry>? modelCatalog,
     List<CommandCatalogEntry>? commandCatalog,
     List<UserView>? users,
+    String? metricsPath,
   }) =>
       AppState(
         version: version ?? this.version,
@@ -1303,6 +1455,7 @@ class AppState {
         modelCatalog: modelCatalog ?? this.modelCatalog,
         commandCatalog: commandCatalog ?? this.commandCatalog,
         users: users ?? this.users,
+        metricsPath: metricsPath ?? this.metricsPath,
       );
 }
 

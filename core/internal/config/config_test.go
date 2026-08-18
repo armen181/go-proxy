@@ -225,6 +225,48 @@ func TestResponseCacheDefaults(t *testing.T) {
 	}
 }
 
+// TestM2SettingsDefaults verifies the M2 (capture/replay/mirror) settings:
+// capture and mirroring default OFF (today's privacy behavior), the bodies
+// ring defaults to 64 MB, and Normalize fills a zero max (old configs).
+func TestM2SettingsDefaults(t *testing.T) {
+	cfg := New()
+	if cfg.Settings.CaptureBodies {
+		t.Fatalf("CaptureBodies must default OFF (privacy)")
+	}
+	if cfg.Settings.MirrorEnabled {
+		t.Fatalf("MirrorEnabled must default OFF")
+	}
+	if cfg.Settings.ReplayMaxBodiesMB != DefaultReplayMaxBodiesMB {
+		t.Fatalf("default ReplayMaxBodiesMB = %d, want %d", cfg.Settings.ReplayMaxBodiesMB, DefaultReplayMaxBodiesMB)
+	}
+	// Normalize fills a zero max (old configs / absent field).
+	cfg = &Config{Settings: Settings{CaptureBodies: true}}
+	cfg.Normalize()
+	if cfg.Settings.ReplayMaxBodiesMB != DefaultReplayMaxBodiesMB {
+		t.Fatalf("Normalize must default ReplayMaxBodiesMB to %d, got %d", DefaultReplayMaxBodiesMB, cfg.Settings.ReplayMaxBodiesMB)
+	}
+	// Mirror fields round-trip through the live config update.
+	live := NewLiveConfig(New())
+	updated, err := live.Update(func(c *Config) error {
+		c.Settings.CaptureBodies = true
+		c.Settings.MirrorEnabled = true
+		c.Settings.MirrorAccountID = "acct-m"
+		c.Settings.MirrorModelOverride = "grok-4.5"
+		c.Settings.MirrorEndpoint = "https://mirror.example"
+		c.Settings.ReplayMaxBodiesMB = 128
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	st := updated.Settings
+	if !st.CaptureBodies || !st.MirrorEnabled || st.MirrorAccountID != "acct-m" ||
+		st.MirrorModelOverride != "grok-4.5" || st.MirrorEndpoint != "https://mirror.example" ||
+		st.ReplayMaxBodiesMB != 128 {
+		t.Fatalf("M2 settings not applied: %+v", st)
+	}
+}
+
 func TestProtocolMap(t *testing.T) {
 	cases := map[string]ModelProtocol{
 		"grok-4.5":          ProtocolResponses,
@@ -309,3 +351,85 @@ var errThreshold = errFn("boom")
 type errFn string
 
 func (e errFn) Error() string { return string(e) }
+
+// --- M5 webhook settings ---
+
+func TestWebhookSettingsNormalize(t *testing.T) {
+	// URL set + empty events → default list (all.limited + account.state).
+	cfg := &Config{Settings: Settings{WebhookURL: "https://hooks.example.com/xyz"}}
+	cfg.Normalize()
+	got := cfg.Settings.WebhookEventsResolved()
+	if len(got) != 2 || got[0] != WebhookEventAllLimited || got[1] != WebhookEventAccountState {
+		t.Fatalf("default events = %v, want [all.limited account.state]", got)
+	}
+	// Custom list is preserved (order kept, unknown + duplicates dropped).
+	cfg = &Config{Settings: Settings{
+		WebhookURL:    "https://hooks.example.com/xyz",
+		WebhookEvents: []string{"config.changed", "quota.updated", "bogus", "config.changed"},
+	}}
+	cfg.Normalize()
+	got = cfg.Settings.WebhookEventsResolved()
+	if len(got) != 2 || got[0] != "config.changed" || got[1] != "quota.updated" {
+		t.Fatalf("custom events = %v", got)
+	}
+	// No URL → events and secret are stripped.
+	cfg = &Config{Settings: Settings{
+		WebhookURL:    "",
+		WebhookEvents: []string{"all.limited"},
+		WebhookSecret: "s3cret",
+	}}
+	cfg.Normalize()
+	if len(cfg.Settings.WebhookEvents) != 0 || cfg.Settings.WebhookSecret != "" {
+		t.Fatalf("no-URL normalize must clear events+secret: %+v", cfg.Settings)
+	}
+}
+
+func TestWebhookURLValidation(t *testing.T) {
+	cfg := New()
+	cfg.Accounts = []Account{{ID: "a1", Name: "x", Key: "sk-1", Enabled: true}}
+	cfg.Settings.WebhookURL = "https://hooks.example.com/xyz"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid https URL rejected: %v", err)
+	}
+	cfg.Settings.WebhookURL = "http://127.0.0.1:9000/hook"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid http URL rejected: %v", err)
+	}
+	for _, bad := range []string{"ftp://hooks.example.com", "not a url", "file:///etc/passwd", "https://"} {
+		cfg.Settings.WebhookURL = bad
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("invalid webhook URL %q accepted", bad)
+		}
+	}
+}
+
+func TestWebhookSettingsRoundTrip(t *testing.T) {
+	cfg := New()
+	cfg.Settings.WebhookURL = "https://hooks.example.com/xyz"
+	cfg.Settings.WebhookSecret = "s3cret"
+	cfg.Settings.WebhookEvents = []string{"all.limited", "config.changed"}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := cfg.Save(path, "pw"); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path, "pw")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	st := loaded.Settings
+	if st.WebhookURL != cfg.Settings.WebhookURL || st.WebhookSecret != cfg.Settings.WebhookSecret {
+		t.Fatalf("round-trip mismatch: %+v", st)
+	}
+	if len(st.WebhookEvents) != 2 || st.WebhookEvents[0] != "all.limited" {
+		t.Fatalf("events round-trip mismatch: %v", st.WebhookEvents)
+	}
+}
+
+func TestWebhookEventsResolvedNilWithoutURL(t *testing.T) {
+	var s Settings
+	if got := s.WebhookEventsResolved(); got != nil {
+		t.Fatalf("no URL → resolved = %v, want nil", got)
+	}
+}

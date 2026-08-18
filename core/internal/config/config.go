@@ -11,8 +11,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -133,14 +135,111 @@ type Settings struct {
 	// ResponseCacheMaxMB caps the total in-memory size of the response cache
 	// (default 64 MB; 0 → default).
 	ResponseCacheMaxMB int `json:"responseCacheMaxMB,omitempty"`
+	// CaptureBodies enables capturing proxied request bodies to the bodies
+	// log (request_bodies.log) so they can be replayed (M2). Default OFF —
+	// off keeps today's privacy behavior (requests.log stays content-free).
+	CaptureBodies bool `json:"captureBodies,omitempty"`
+	// MirrorEnabled enables traffic mirroring (M2): every non-streaming,
+	// non-replay request is also forwarded to MirrorAccountID. Mirror
+	// failures never affect the primary response.
+	MirrorEnabled bool `json:"mirrorEnabled,omitempty"`
+	// MirrorAccountID is the account mirrored traffic is forwarded to (via
+	// its provider/auth). Empty disables mirroring even when MirrorEnabled.
+	MirrorAccountID string `json:"mirrorAccountId,omitempty"`
+	// MirrorModelOverride optionally rewrites the model of mirrored requests
+	// (empty = same model as the primary).
+	MirrorModelOverride string `json:"mirrorModelOverride,omitempty"`
+	// MirrorEndpoint optionally overrides the full upstream URL for mirrored
+	// requests (empty = the mirror account's default upstream).
+	MirrorEndpoint string `json:"mirrorEndpoint,omitempty"`
+	// ReplayMaxBodiesMB caps the bodies log ring in MB (default 64; 0 →
+	// default).
+	ReplayMaxBodiesMB int `json:"replayMaxBodiesMB,omitempty"`
+	// RedactEnabled is the master toggle for the PII redaction layer (M4).
+	// When on, captured request bodies and stored error strings are scrubbed
+	// with the built-in + user-supplied RedactPatterns before persistence.
+	// Default OFF — off keeps today's raw-capture behavior. Redaction never
+	// touches what is sent upstream.
+	RedactEnabled bool `json:"redactEnabled,omitempty"`
+	// RedactPatterns are extra RE2 patterns (one per entry) applied on top of
+	// the built-in defaults when RedactEnabled. Empty = built-ins only.
+	RedactPatterns []string `json:"redactPatterns,omitempty"`
+	// RedactReplacement is the substitution text for redaction matches
+	// (default "[REDACTED]").
+	RedactReplacement string `json:"redactReplacement,omitempty"`
+	// WebhookURL is the optional external alerting endpoint (M5). When set,
+	// relevant bus events (all.limited, account.state rate-limited/invalid,
+	// quota.updated state changes, config.changed) are POSTed to it as JSON.
+	WebhookURL string `json:"webhookURL,omitempty"`
+	// WebhookSecret is an optional shared secret sent as the X-Webhook-Secret
+	// header. It is never exposed via the admin API — /api/state only ships
+	// webhookSecretSet.
+	WebhookSecret string `json:"webhookSecret,omitempty"`
+	// WebhookEvents selects which event types trigger a webhook. Empty (with a
+	// URL set) means the default list: all.limited + account.state. Supported
+	// names: all.limited, account.state, quota.updated, config.changed.
+	// account.state events only fire for rate-limited/invalid transitions
+	// unless the generic name is explicitly listed.
+	WebhookEvents []string `json:"webhookEvents,omitempty"`
+}
+
+// Supported webhook event names (M5).
+const (
+	WebhookEventAllLimited    = "all.limited"
+	WebhookEventAccountState  = "account.state"
+	WebhookEventQuotaUpdated  = "quota.updated"
+	WebhookEventConfigChanged = "config.changed"
+)
+
+// DefaultWebhookEvents is the event list applied when a webhook URL is set but
+// no explicit list was configured: limit alerts + account state transitions.
+var DefaultWebhookEvents = []string{WebhookEventAllLimited, WebhookEventAccountState}
+
+// WebhookEventsResolved returns the effective webhook event list: the
+// configured list when non-empty, else the defaults when a URL is set, else
+// nil (webhook disabled).
+func (s Settings) WebhookEventsResolved() []string {
+	if s.WebhookURL == "" {
+		return nil
+	}
+	if len(s.WebhookEvents) == 0 {
+		return append([]string(nil), DefaultWebhookEvents...)
+	}
+	return append([]string(nil), s.WebhookEvents...)
 }
 
 // DefaultResponseCacheMaxMB is the default response cache size cap in MB.
 const DefaultResponseCacheMaxMB = 64
 
+// DefaultReplayMaxBodiesMB is the default bodies log ring cap in MB.
+const DefaultReplayMaxBodiesMB = 64
+
+// DefaultRedactReplacement is the substitution text for redaction matches.
+const DefaultRedactReplacement = "[REDACTED]"
+
 // NotificationsEnabled resolves the notifications toggle with the default.
 func (s Settings) NotificationsEnabled() bool {
 	return s.Notifications == nil || *s.Notifications
+}
+
+// normalizeWebhookEvents deduplicates and drops unsupported event names
+// (preserving order). It never returns nil for a non-empty input.
+func normalizeWebhookEvents(events []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(events))
+	for _, e := range events {
+		switch e {
+		case WebhookEventAllLimited, WebhookEventAccountState, WebhookEventQuotaUpdated, WebhookEventConfigChanged:
+		default:
+			continue
+		}
+		if seen[e] {
+			continue
+		}
+		seen[e] = true
+		out = append(out, e)
+	}
+	return out
 }
 
 // PriceRow is the per-1M-token USD price entry for one model (Section 12 of
@@ -189,6 +288,8 @@ func DefaultSettings() Settings {
 		PollIntervalSec:    DefaultPollIntervalSec,
 		Notifications:      &t,
 		ResponseCacheMaxMB: DefaultResponseCacheMaxMB,
+		ReplayMaxBodiesMB:  DefaultReplayMaxBodiesMB,
+		RedactReplacement:  DefaultRedactReplacement,
 	}
 }
 
@@ -224,6 +325,21 @@ func (c *Config) Normalize() *Config {
 	if c.Settings.ResponseCacheMaxMB == 0 {
 		c.Settings.ResponseCacheMaxMB = DefaultResponseCacheMaxMB
 	}
+	if c.Settings.ReplayMaxBodiesMB == 0 {
+		c.Settings.ReplayMaxBodiesMB = DefaultReplayMaxBodiesMB
+	}
+	if c.Settings.RedactReplacement == "" {
+		c.Settings.RedactReplacement = DefaultRedactReplacement
+	}
+	// M5: empty WebhookEvents + URL set → default list. Unknown event names
+	// are dropped (a typo must not break the whole settings PUT).
+	if c.Settings.WebhookURL != "" {
+		c.Settings.WebhookEvents = c.Settings.WebhookEventsResolved()
+	} else {
+		c.Settings.WebhookEvents = nil
+		c.Settings.WebhookSecret = ""
+	}
+	c.Settings.WebhookEvents = normalizeWebhookEvents(c.Settings.WebhookEvents)
 	if c.Prices == nil {
 		c.Prices = DefaultPriceTable()
 	}
@@ -283,6 +399,19 @@ func (c *Config) Validate() error {
 	}
 	if c.Settings.PollIntervalSec < 5 {
 		return fmt.Errorf("pollIntervalSec %d too small (min 5)", c.Settings.PollIntervalSec)
+	}
+	// M4: every user-supplied redaction pattern must compile as RE2.
+	for i, p := range c.Settings.RedactPatterns {
+		if _, err := regexp.Compile(p); err != nil {
+			return fmt.Errorf("redactPatterns[%d] %q: %v", i, p, err)
+		}
+	}
+	// M5: a configured webhook URL must be http(s) with a host.
+	if c.Settings.WebhookURL != "" {
+		u, err := url.Parse(c.Settings.WebhookURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("webhookURL %q must be a valid http(s) URL", c.Settings.WebhookURL)
+		}
 	}
 	ids := map[string]bool{}
 	for _, a := range c.Accounts {

@@ -1,7 +1,8 @@
 // Package store implements local non-secret persistence: the request log
-// (JSONL ring buffer capped at 5 MB) and the last-known quota snapshot
-// (state.json) that lets the tray/dashboard show correct data before the
-// first poll completes.
+// (JSONL ring buffer capped at 5 MB), the captured request-body log (M2,
+// JSONL ring buffer capped at 64 MB by default) and the last-known quota
+// snapshot (state.json) that lets the tray/dashboard show correct data before
+// the first poll completes.
 package store
 
 import (
@@ -20,6 +21,10 @@ import (
 
 // DefaultMaxLogBytes is the request-log ring buffer cap (5 MB).
 const DefaultMaxLogBytes = 5 << 20
+
+// DefaultMaxBodiesBytes is the captured request-body log ring buffer cap
+// (64 MB by default; adjustable via settings.ReplayMaxBodiesMB).
+const DefaultMaxBodiesBytes = 64 << 20
 
 // DefaultRetentionDays is how long request history is kept (30 days). Entries
 // older than this are pruned on append.
@@ -56,8 +61,10 @@ type StateAccount struct {
 	Invalid       bool                `json:"invalid,omitempty"`
 }
 
-// RequestRecord is one proxied request outcome (never contains prompt bodies
-// or keys).
+// RequestRecord is one proxied request outcome. It never contains prompt
+// bodies or keys; request bodies are captured separately in the bodies log
+// (request_bodies.log) keyed by [RequestRecord.ID] when capture is enabled
+// (M2).
 type RequestRecord struct {
 	Time      time.Time `json:"time"`
 	Model     string    `json:"model"`
@@ -81,6 +88,18 @@ type RequestRecord struct {
 	// CacheHit marks a request served from the local response cache (no
 	// upstream call, no token usage).
 	CacheHit bool `json:"cacheHit,omitempty"`
+	// ID is the unique request id (M2). It is generated when a request body
+	// is captured so the body can be fetched/replayed by id.
+	ID string `json:"id,omitempty"`
+	// Captured is true when the request body was written to the bodies log
+	// (captureBodies enabled at request time).
+	Captured bool `json:"captured,omitempty"`
+	// ReplayID, when set, is the id of the original request this record was
+	// replayed from (M2 replay API).
+	ReplayID string `json:"replayId,omitempty"`
+	// Mirrored marks a request that was traffic-mirrored to another account
+	// (M2). Both the primary record and the mirror's own record carry it.
+	Mirrored bool `json:"mirrored,omitempty"`
 }
 
 // Tokens is the parsed usage token breakdown when available.
@@ -91,16 +110,17 @@ type Tokens struct {
 	Total  int `json:"total,omitempty"`
 }
 
-// Store bundles the request log and state snapshot persistence in one data
-// directory.
+// Store bundles the request log, the captured request-body log and the state
+// snapshot persistence in one data directory.
 type Store struct {
 	Log     *RequestLog
+	Bodies  *RequestLog
 	dataDir string
 	mu      sync.Mutex
 }
 
 // New opens (or creates) the store in dataDir. Files: requests.log,
-// state.json.
+// request_bodies.log, state.json.
 func New(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
@@ -109,11 +129,86 @@ func New(dataDir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{Log: log, dataDir: dataDir}, nil
+	bodies, err := NewRequestLog(filepath.Join(dataDir, "request_bodies.log"), DefaultMaxBodiesBytes)
+	if err != nil {
+		log.Close()
+		return nil, err
+	}
+	return &Store{Log: log, Bodies: bodies, dataDir: dataDir}, nil
 }
 
-// Close flushes and closes the request log.
-func (s *Store) Close() error { return s.Log.Close() }
+// Close flushes and closes both logs.
+func (s *Store) Close() error {
+	_ = s.Log.Close()
+	return s.Bodies.Close()
+}
+
+// SetBodiesMax reopens the bodies ring with a new size cap (MB). It is called
+// at startup from settings.ReplayMaxBodiesMB so the configured cap is honored
+// (the requests.log cap stays fixed at DefaultMaxLogBytes). 0 → default.
+func (s *Store) SetBodiesMax(mb int) error {
+	max := int64(mb) << 20
+	if mb <= 0 {
+		max = DefaultMaxBodiesBytes
+	}
+	if s.Bodies == nil {
+		return nil
+	}
+	if err := s.Bodies.Close(); err != nil {
+		return err
+	}
+	l, err := NewRequestLog(filepath.Join(s.dataDir, "request_bodies.log"), max)
+	if err != nil {
+		return err
+	}
+	s.Bodies = l
+	return nil
+}
+
+// BodyRecord is one captured request body (M2). It lives in the separate
+// request_bodies.log ring so requests.log stays content-free.
+type BodyRecord struct {
+	// ID matches RequestRecord.ID of the request that produced the body.
+	ID     string    `json:"id"`
+	Time   time.Time `json:"time"`
+	Method string    `json:"method"`
+	// Path is the proxied path (e.g. "/v1/chat/completions").
+	Path string `json:"path"`
+	// RequestJSON is the raw request body as received (up to the 32 MB cap).
+	RequestJSON []byte `json:"requestJson"`
+}
+
+// AppendBody writes one captured request body to the bodies ring.
+func (s *Store) AppendBody(rec BodyRecord) error {
+	if s.Bodies == nil {
+		return nil
+	}
+	// Bodies never touch the request log; the ring cap + retention are the
+	// same trim logic as requests.log.
+	return s.Bodies.AppendRaw(rec)
+}
+
+// GetBody returns the captured body record for a request id ("" when absent).
+func (s *Store) GetBody(id string) (BodyRecord, bool) {
+	if s.Bodies == nil || id == "" {
+		return BodyRecord{}, false
+	}
+	lines, err := s.Bodies.readAllLines(0)
+	if err != nil {
+		return BodyRecord{}, false
+	}
+	// readAllLines returns newest first; scan for the matching id.
+	for _, ln := range lines {
+		var rec BodyRecord
+		if json.Unmarshal(ln, &rec) != nil {
+			continue
+		}
+		if rec.ID == id {
+			return rec, true
+		}
+	}
+	return BodyRecord{}, false
+}
 
 // SaveState writes the snapshot to state.json (atomic rename).
 func (s *Store) SaveState(snap StateSnapshot) error {
@@ -190,9 +285,20 @@ func NewRequestLogWithRetention(path string, maxBytes int64, retention time.Dura
 // pruned, and if the file exceeds the size cap it is trimmed to the most
 // recent half before the append lands.
 func (l *RequestLog) Append(rec RequestRecord) error {
+	return l.appendJSON(rec)
+}
+
+// AppendRaw appends any JSON value with the same ring/retention logic as
+// Append. It is used by the captured request-body log (M2), whose records
+// carry a Time field that drives the retention prune.
+func (l *RequestLog) AppendRaw(v any) error {
+	return l.appendJSON(v)
+}
+
+func (l *RequestLog) appendJSON(v any) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	data, err := json.Marshal(rec)
+	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
@@ -217,6 +323,18 @@ func (l *RequestLog) Append(rec RequestRecord) error {
 	return nil
 }
 
+// lineTime extracts the JSON "time" field from one JSONL line (any record
+// shape); zero time when unparseable.
+func lineTime(line []byte) time.Time {
+	var probe struct {
+		Time time.Time `json:"time"`
+	}
+	if json.Unmarshal(line, &probe) != nil {
+		return time.Time{}
+	}
+	return probe.Time
+}
+
 // pruneLocked rewrites the file keeping only entries newer than the retention
 // window. No-op when the earliest entry is still within the window.
 func (l *RequestLog) pruneLocked() error {
@@ -231,8 +349,7 @@ func (l *RequestLog) pruneLocked() error {
 		first = first[:idx]
 	}
 	if len(first) > 0 {
-		var head RequestRecord
-		if json.Unmarshal(first, &head) == nil && head.Time.After(cutoff) {
+		if t := lineTime(first); !t.IsZero() && t.After(cutoff) {
 			return nil // nothing older than the window
 		}
 	}
@@ -249,11 +366,7 @@ func (l *RequestLog) pruneLocked() error {
 		if len(line) == 0 {
 			continue
 		}
-		var rec RequestRecord
-		if json.Unmarshal(line, &rec) != nil {
-			continue
-		}
-		if rec.Time.After(cutoff) {
+		if t := lineTime(line); !t.IsZero() && t.After(cutoff) {
 			keep = append(keep, line...)
 			keep = append(keep, '\n')
 		}
@@ -307,8 +420,9 @@ func (l *RequestLog) trimLocked() error {
 	return nil
 }
 
-// Recent returns the last n records (newest first).
-func (l *RequestLog) Recent(n int) ([]RequestRecord, error) {
+// readAllLines returns all non-empty JSONL lines (newest first, capped at n
+// when n > 0).
+func (l *RequestLog) readAllLines(n int) ([][]byte, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := l.f.Sync(); err != nil {
@@ -321,26 +435,57 @@ func (l *RequestLog) Recent(n int) ([]RequestRecord, error) {
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	var recs []RequestRecord
+	sc.Buffer(make([]byte, 64*1024), 64<<20)
+	var lines [][]byte
 	for sc.Scan() {
-		var rec RequestRecord
-		if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
-			continue // tolerate partial/corrupt lines
-		}
-		recs = append(recs, rec)
+		lines = append(lines, append([]byte(nil), sc.Bytes()...))
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
-	if n > 0 && len(recs) > n {
-		recs = recs[len(recs)-n:]
+	if n > 0 && len(lines) > n {
+		lines = lines[len(lines)-n:]
 	}
 	// Reverse → newest first.
-	for i, j := 0, len(recs)-1; i < j; i, j = i+1, j-1 {
-		recs[i], recs[j] = recs[j], recs[i]
+	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+		lines[i], lines[j] = lines[j], lines[i]
+	}
+	return lines, nil
+}
+
+// Recent returns the last n records (newest first).
+func (l *RequestLog) Recent(n int) ([]RequestRecord, error) {
+	lines, err := l.readAllLines(n)
+	if err != nil {
+		return nil, err
+	}
+	var recs []RequestRecord
+	for _, ln := range lines {
+		var rec RequestRecord
+		if err := json.Unmarshal(ln, &rec); err != nil {
+			continue // tolerate partial/corrupt lines
+		}
+		recs = append(recs, rec)
 	}
 	return recs, nil
+}
+
+// RecentRaw returns the last n lines decoded as generic JSON values (newest
+// first). Used by the captured request-body log.
+func (l *RequestLog) RecentRaw(n int) ([]map[string]any, error) {
+	lines, err := l.readAllLines(n)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(lines))
+	for _, ln := range lines {
+		var m map[string]any
+		if err := json.Unmarshal(ln, &m); err != nil {
+			continue // tolerate partial/corrupt lines
+		}
+		out = append(out, m)
+	}
+	return out, nil
 }
 
 // Close flushes and closes the log file.
