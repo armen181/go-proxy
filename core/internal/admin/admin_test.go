@@ -210,8 +210,8 @@ func TestAdminWebUIWiring(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET / (web) = %d, want 200", resp.StatusCode)
 	}
-	if !strings.Contains(string(body), "GoProxy Web UI") {
-		t.Fatalf("GET / (web) body missing placeholder title")
+	if !strings.Contains(string(body), "GoProxy") || !strings.Contains(string(body), "nav-rail") {
+		t.Fatalf("GET / (web) body missing app shell markers")
 	}
 
 	// /api/state still requires auth even with the SPA mounted.

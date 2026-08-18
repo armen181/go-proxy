@@ -1,0 +1,132 @@
+// GoProxy web UI — number/money/latency/countdown formatters and the quota
+// level classifier. Pure functions, mirroring app/lib/core/format.dart +
+// models.dart so the web UI renders identical output to the desktop app.
+(function () {
+  'use strict';
+
+  // fmtMoney: $15, $2.00, $0.0028 (4 decimals below $0.01), em-dash for 0/NaN.
+  // Keeps $2.50-style trailing zeros for typical prices.
+  function fmtMoney(x) {
+    var v = Number(x);
+    if (!isFinite(v) || v === 0) return '\u2014';
+    if (Math.abs(v) < 0.01) return '$' + v.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+    if (v < 10 && v % 1 !== 0) return '$' + v.toFixed(2);
+    if (v % 1 === 0) return '$' + v.toFixed(0);
+    return '$' + v.toFixed(2).replace(/\.00$/, '');
+  }
+
+  // fmtCompact: 1234 → "1.2K", 3_400_000 → "3.4M".
+  function fmtCompact(n) {
+    var v = Number(n);
+    if (!isFinite(v)) return '\u2014';
+    var abs = Math.abs(v);
+    if (abs >= 1e9) return trim1(v / 1e9) + 'B';
+    if (abs >= 1e6) return trim1(v / 1e6) + 'M';
+    if (abs >= 1e3) return trim1(v / 1e3) + 'K';
+    return String(Math.round(v));
+  }
+
+  function trim1(x) {
+    var s = x.toFixed(1);
+    return s.replace(/\.0$/, '');
+  }
+
+  // fmtTokens: "5.0K in / 2.1K out" (compact counts).
+  function fmtTokens(t) {
+    t = t || {};
+    return fmtCompact(t.input || 0) + ' in / ' + fmtCompact(t.output || 0) + ' out';
+  }
+
+  // fmtLatency: "<1ms", "123ms", "2.1s".
+  function fmtLatency(ms) {
+    var v = Number(ms);
+    if (!isFinite(v) || v < 0) return '\u2014';
+    if (v < 1) return '<1ms';
+    if (v < 1000) return Math.round(v) + 'ms';
+    return (v / 1000).toFixed(1) + 's';
+  }
+
+  var DAY = 86400000;
+  var HOUR = 3600000;
+  var MIN = 60000;
+
+  // fmtCountdown(iso) — rules from ARCHITECTURE.md §6.2:
+  //   epoch-0/absent → "resets soon"; past → "resets now";
+  //   < 1h → "resets in 40m"; < 24h → "resets in 2h 40m";
+  //   < 7d → "resets Mon 00:00"; ≥ 7d → "resets in 9d".
+  function fmtCountdown(iso, now) {
+    if (!iso) return 'resets soon';
+    var t = new Date(iso).getTime();
+    if (!isFinite(t) || t <= 0) return 'resets soon';
+    var n = now || Date.now();
+    var diff = t - n;
+    if (diff <= 0) return 'resets now';
+    if (diff < MIN) return 'resets in <1m';
+    if (diff < HOUR) return 'resets in ' + Math.floor(diff / MIN) + 'm';
+    if (diff < DAY) {
+      var h = Math.floor(diff / HOUR);
+      var m = Math.floor((diff - h * HOUR) / MIN);
+      return m === 0 ? 'resets in ' + h + 'h' : 'resets in ' + h + 'h ' + m + 'm';
+    }
+    if (diff < 7 * DAY) {
+      var d = new Date(t);
+      var wd = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()];
+      return 'resets ' + wd + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    }
+    return 'resets in ' + Math.floor(diff / DAY) + 'd';
+  }
+
+  function pad2(x) { return (x < 10 ? '0' : '') + x; }
+
+  // quotaLevel(percent, status) → 'low' | 'warn' | 'high':
+  //   < 80 green · 80–98 amber · ≥98 or rate-limited red.
+  function quotaLevel(percent, status) {
+    var p = Number(percent) || 0;
+    if (status === 'rate-limited' || p >= 98) return 'high';
+    if (p >= 80) return 'warn';
+    return 'low';
+  }
+
+  // windowLabel: "5-hour" | "Weekly" | "Monthly".
+  function windowLabel(name) {
+    if (name === 'rolling') return '5-hour';
+    if (name === 'weekly') return 'Weekly';
+    return 'Monthly';
+  }
+
+  // windowAllowance: built-in USD cap per window (OpenCode Go defaults).
+  function windowAllowance(name) {
+    if (name === 'rolling') return 12;
+    if (name === 'weekly') return 30;
+    return 60;
+  }
+
+  // effectiveAllowance(window, name): upstream-reported cap when present,
+  // else the built-in default.
+  function effectiveAllowance(win, name) {
+    var a = Number(win && win.allowance) || 0;
+    return a > 0 ? a : windowAllowance(name);
+  }
+
+  // dollarEstimate(window, name): "$X/$Y" from percent × effective
+  // allowance, or null when percent ≤ 0 (no estimate possible).
+  function dollarEstimate(win, name) {
+    var p = Number(win && win.percent) || 0;
+    if (p <= 0) return null;
+    var allow = effectiveAllowance(win, name);
+    return fmtMoney((p / 100) * allow) + '/' + fmtMoney(allow);
+  }
+
+  window.FMT = {
+    money: fmtMoney,
+    compact: fmtCompact,
+    tokens: fmtTokens,
+    latency: fmtLatency,
+    countdown: fmtCountdown,
+    quotaLevel: quotaLevel,
+    windowLabel: windowLabel,
+    windowAllowance: windowAllowance,
+    effectiveAllowance: effectiveAllowance,
+    dollarEstimate: dollarEstimate
+  };
+})();

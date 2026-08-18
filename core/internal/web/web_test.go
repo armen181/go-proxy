@@ -10,7 +10,8 @@ import (
 	"testing"
 )
 
-const placeholderTitle = "GoProxy Web UI"
+// shellTitle is the app shell's <title> (the phase 3 SPA).
+const shellTitle = "GoProxy"
 
 func do(t *testing.T, h http.Handler, method, path, acceptEncoding string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -52,8 +53,8 @@ func TestServeIndex(t *testing.T) {
 	if !strings.HasPrefix(ct, "text/html") {
 		t.Fatalf("Content-Type = %q, want text/html", ct)
 	}
-	if !strings.Contains(rec.Body.String(), placeholderTitle) {
-		t.Fatalf("body missing placeholder title %q", placeholderTitle)
+	if !strings.Contains(rec.Body.String(), shellTitle) {
+		t.Fatalf("body missing shell title %q", shellTitle)
 	}
 	if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
 		t.Fatalf("Cache-Control = %q, want no-cache", cc)
@@ -71,11 +72,27 @@ func TestServeRealFile(t *testing.T) {
 	if !strings.HasPrefix(ct, "text/javascript") && !strings.HasPrefix(ct, "application/javascript") {
 		t.Fatalf("Content-Type = %q, want text/javascript or application/javascript", ct)
 	}
-	if !strings.Contains(rec.Body.String(), "/api/state") {
-		t.Fatalf("app.js body does not reference /api/state")
+	if !strings.Contains(rec.Body.String(), "hashchange") {
+		t.Fatalf("app.js body does not reference the hash router")
 	}
 	if cc := rec.Header().Get("Cache-Control"); cc != "max-age=0" {
 		t.Fatalf("Cache-Control = %q, want max-age=0", cc)
+	}
+}
+
+// TestServeStateJs checks GET /state.js → 200 JS, the /api/state reference
+// and the max-age=0 policy.
+func TestServeStateJs(t *testing.T) {
+	rec := do(t, Handler(), http.MethodGet, "/state.js", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /state.js = %d, want 200", rec.Code)
+	}
+	ct := rec.Header().Get("Content-Type")
+	if !strings.HasPrefix(ct, "text/javascript") && !strings.HasPrefix(ct, "application/javascript") {
+		t.Fatalf("Content-Type = %q, want text/javascript or application/javascript", ct)
+	}
+	if !strings.Contains(rec.Body.String(), "/api/state") {
+		t.Fatalf("state.js body does not reference /api/state")
 	}
 }
 
@@ -104,7 +121,7 @@ func TestSPAFallback(t *testing.T) {
 	if !strings.HasPrefix(ct, "text/html") {
 		t.Fatalf("Content-Type = %q, want text/html", ct)
 	}
-	if !strings.Contains(rec.Body.String(), placeholderTitle) {
+	if !strings.Contains(rec.Body.String(), shellTitle) {
 		t.Fatalf("fallback body missing placeholder title")
 	}
 }
@@ -139,7 +156,7 @@ func TestGzipFallback(t *testing.T) {
 	if ce := rec.Header().Get("Content-Encoding"); ce != "gzip" {
 		t.Fatalf("Content-Encoding = %q, want gzip", ce)
 	}
-	if !strings.Contains(gzipBody(t, rec), placeholderTitle) {
+	if !strings.Contains(gzipBody(t, rec), shellTitle) {
 		t.Fatalf("decompressed fallback body missing placeholder title")
 	}
 }
@@ -184,7 +201,7 @@ func TestGzipCached(t *testing.T) {
 	fallback1 := do(t, h, http.MethodGet, "/route/xyz", "gzip")
 	fallback2 := do(t, h, http.MethodGet, "/route/xyz", "gzip")
 	fb1Body := gzipBody(t, fallback1)
-	if !strings.Contains(fb1Body, placeholderTitle) {
+	if !strings.Contains(fb1Body, shellTitle) {
 		t.Fatalf("fallback body missing title")
 	}
 	if fb1Body != gzipBody(t, fallback2) {

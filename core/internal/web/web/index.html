@@ -3,16 +3,104 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GoProxy Web UI</title>
+<title>GoProxy</title>
 <link rel="stylesheet" href="/styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='9' fill='none' stroke='%231565C0' stroke-width='2'/%3E%3Cpath d='M12 7v5l3.5 2' stroke='%231565C0' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
 </head>
 <body>
-<main class="card">
-  <h1>GoProxy Web UI</h1>
-  <p class="subtitle">phase 2 placeholder</p>
-  <button id="fetch-state">fetch('/api/state')</button>
-  <pre id="output" class="output">ready — click the button (or watch the page load result below)</pre>
-</main>
+
+<!-- Login screen (always shown first; a valid localStorage session skips it) -->
+<div id="login-screen" hidden>
+  <div class="login-card">
+    <div class="login-logo"><span class="login-clock" id="login-clock"></span></div>
+    <h1 class="login-title">GoProxy</h1>
+    <p class="login-sub">Sign in with your admin token</p>
+    <form id="login-form" autocomplete="off">
+      <div class="field">
+        <input type="password" id="login-token" class="field-input" placeholder="Admin token" autocomplete="current-password" required>
+      </div>
+      <div class="login-error" id="login-error" hidden></div>
+      <button type="submit" class="btn btn-primary btn-block" id="login-submit">
+        <span class="btn-label">Sign in</span>
+      </button>
+    </form>
+    <p class="login-hint">Lockout: 3 failed attempts &mdash; 10 min block</p>
+  </div>
+</div>
+
+<!-- App shell -->
+<div id="app-shell" hidden>
+  <aside id="nav-rail">
+    <div class="rail-logo-row">
+      <span class="rail-logo" id="rail-logo"></span>
+      <span class="rail-title">GoProxy</span>
+      <button class="icon-btn rail-collapse" id="nav-collapse" aria-label="Collapse rail" title="Collapse"></button>
+    </div>
+    <nav class="rail-nav">
+      <a class="nav-item" href="#/dashboard" data-view="dashboard">
+        <span class="nav-icon"></span>
+        <span class="nav-label">Dashboard</span>
+      </a>
+      <a class="nav-item" href="#/statistics" data-view="statistics">
+        <span class="nav-icon"></span>
+        <span class="nav-label">Statistics</span>
+      </a>
+      <a class="nav-item" href="#/accounts" data-view="accounts">
+        <span class="nav-icon"></span>
+        <span class="nav-label">Accounts</span>
+      </a>
+      <a class="nav-item" href="#/routing" data-view="routing">
+        <span class="nav-icon"></span>
+        <span class="nav-label">Routing</span>
+      </a>
+      <a class="nav-item" href="#/models" data-view="models">
+        <span class="nav-icon"></span>
+        <span class="nav-label">Models</span>
+      </a>
+      <a class="nav-item" href="#/settings" data-view="settings">
+        <span class="nav-icon"></span>
+        <span class="nav-label">Settings</span>
+      </a>
+    </nav>
+    <div class="rail-bottom">
+      <div class="core-status" id="nav-core">
+        <span class="core-dot core-red"></span>
+        <span class="core-text">core: starting&hellip;</span>
+      </div>
+      <button class="btn btn-ghost btn-logout" id="logout-btn">
+        <span class="btn-logout-icon"></span>
+        <span class="btn-logout-label">Logout</span>
+      </button>
+    </div>
+  </aside>
+
+  <div class="shell-main">
+    <header id="topbar">
+      <div class="topbar-left">
+        <span class="status-dot status-green" id="top-status-dot"></span>
+        <span class="status-text" id="top-status-text">Proxy running</span>
+      </div>
+      <div class="topbar-right">
+        <span class="core-version" id="core-version"></span>
+        <button class="btn btn-secondary btn-sm" id="recheck-btn">
+          <span class="btn-icon-recheck"></span>
+          Re-check
+        </button>
+        <span class="live-pill live-reconnecting" id="live-pill">reconnecting&hellip;</span>
+      </div>
+    </header>
+    <main id="view"></main>
+  </div>
+</div>
+
+<div id="toast-stack"></div>
+<div id="modal-root"></div>
+
+<script src="/icons.js"></script>
+<script src="/format.js"></script>
+<script src="/charts.js"></script>
+<script src="/api.js"></script>
+<script src="/state.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
