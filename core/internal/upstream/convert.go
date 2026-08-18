@@ -46,14 +46,16 @@ type gatewayMessage struct {
 
 // gatewayPart is a typed content part.
 type gatewayPart struct {
-	Type       string          `json:"type"`
-	Text       string          `json:"text,omitempty"`
-	Image      string          `json:"image,omitempty"`
-	MimeType   string          `json:"mimeType,omitempty"`
-	ToolCallID string          `json:"toolCallId,omitempty"`
-	ToolName   string          `json:"toolName,omitempty"`
-	Input      json.RawMessage `json:"input,omitempty"`
-	Output     json.RawMessage `json:"output,omitempty"`
+	Type       string `json:"type"`
+	Text       string `json:"text,omitempty"`
+	Image      string `json:"image,omitempty"`
+	MimeType   string `json:"mimeType,omitempty"`
+	ToolCallID string `json:"toolCallId,omitempty"`
+	// ToolName is always serialized (even when empty): the gateway rejects
+	// tool-result parts that lack the field entirely.
+	ToolName string          `json:"toolName"`
+	Input    json.RawMessage `json:"input,omitempty"`
+	Output   json.RawMessage `json:"output,omitempty"`
 }
 
 // gatewayTool is a gateway tool definition.

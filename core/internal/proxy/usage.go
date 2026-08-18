@@ -45,7 +45,10 @@ func parseUsageTokens(prefix []byte) store.Tokens {
 	return tokens
 }
 
-// tokenUsage mirrors the OpenAI/Anthropic usage shapes.
+// tokenUsage mirrors the OpenAI/Anthropic usage shapes. Cached tokens may
+// arrive top-level (cached_tokens / cache_read_input_tokens) or nested
+// (prompt_tokens_details.cached_tokens — the shape the Command Code converter
+// emits).
 type tokenUsage struct {
 	PromptTokens             int `json:"prompt_tokens"`
 	CompletionTokens         int `json:"completion_tokens"`
@@ -55,13 +58,20 @@ type tokenUsage struct {
 	CachedTokens             int `json:"cached_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	PromptTokensDetails      *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
 }
 
 func (t *tokenUsage) toRecord() store.Tokens {
+	cached := t.CachedTokens + t.CacheCreationInputTokens + t.CacheReadInputTokens
+	if cached == 0 && t.PromptTokensDetails != nil {
+		cached = t.PromptTokensDetails.CachedTokens
+	}
 	return store.Tokens{
 		Input:  t.PromptTokens + t.InputTokens,
 		Output: t.CompletionTokens + t.OutputTokens,
-		Cached: t.CachedTokens + t.CacheCreationInputTokens + t.CacheReadInputTokens,
+		Cached: cached,
 		Total:  t.TotalTokens,
 	}
 }

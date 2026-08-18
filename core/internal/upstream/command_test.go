@@ -373,3 +373,27 @@ func TestMapModelToSlug(t *testing.T) {
 		}
 	}
 }
+
+// TestConvertToolResultIncludesToolName guards the live-gateway requirement
+// that tool-result parts always carry a toolName field (even empty): the
+// gateway rejects tool-result parts where the field is absent entirely.
+func TestConvertToolResultIncludesToolName(t *testing.T) {
+	body := []byte(`{"model":"deepseek-v4-flash","messages":[
+	  {"role":"user","content":"use calc"},
+	  {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"calc","arguments":"{\"a\":2}"}}]},
+	  {"role":"tool","tool_call_id":"call_1","content":"5"}
+	],"stream":true}`)
+	out, _, err := ConvertOpenAIRequest(body)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	s := string(out)
+	// The tool-result part must include the toolName key even when empty.
+	if !strings.Contains(s, `"toolName":`) {
+		t.Fatalf("tool-result part missing toolName key: %s", s)
+	}
+	// And the role tool + tool-result part must be present.
+	if !strings.Contains(s, `"role":"tool"`) || !strings.Contains(s, `"type":"tool-result"`) {
+		t.Fatalf("tool result not emitted: %s", s)
+	}
+}

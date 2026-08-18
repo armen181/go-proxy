@@ -453,7 +453,6 @@ type sniffReader struct {
 	r      io.Reader
 	buf    []byte
 	tokens store.Tokens
-	parsed bool
 }
 
 func (s *sniffReader) Read(p []byte) (int, error) {
@@ -469,9 +468,14 @@ func (s *sniffReader) Read(p []byte) (int, error) {
 				s.buf = s.buf[len(s.buf)-head:]
 			}
 		}
-		if !s.parsed && len(s.buf) >= 256 {
-			s.tokens = parseUsageTokens(s.buf)
-			s.parsed = true
+		// Re-parse on every read: the usage (incl. cached tokens) arrives in
+		// the final SSE chunk, which only shows up once the stream progresses.
+		// Parsing once at 256 bytes misses it for any non-trivial response.
+		if len(s.buf) >= 256 {
+			tokens := parseUsageTokens(s.buf)
+			if tokens.Input > 0 || tokens.Output > 0 || tokens.Total > 0 || tokens.Cached > 0 {
+				s.tokens = tokens
+			}
 		}
 	}
 	return n, err
