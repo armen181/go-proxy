@@ -123,6 +123,28 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 		}
 	}
 
+	// 3d. Response cache (M1): when enabled, a non-streaming request with an
+	// identical normalized identity is served from memory — no upstream call,
+	// no token usage, no re-billing. Cache hits are recorded with Status=200
+	// and CacheHit=true; tokens stay zero (unknown). The cache stays nil for
+	// streaming requests (never cached, per the safety rule).
+	var cache *ResponseCache
+	if s.cacheEnabled() && !requestIsStreaming(body) {
+		cache = s.responseCache()
+		key := cacheKey(r.Method, path, routeModel, body)
+		if hit, ok := cache.Get(key); ok {
+			w.Header().Set("Content-Type", hit.ct)
+			w.Header().Set("X-GoProxy-Cache", "hit")
+			w.WriteHeader(hit.status)
+			_, _ = w.Write(hit.body)
+			rec.Status = http.StatusOK
+			rec.CacheHit = true
+			rec.Error = ""
+			s.finish(rec, start)
+			return
+		}
+	}
+
 	// 4. Pick the first candidate.
 	pick := s.opts.Router.Pick(routeModel)
 	if pick.AccountID == "" {
@@ -160,6 +182,13 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 		}
 	}
 	rec.BestEffort = pick.BestEffort
+	// Wrap the writer so a cacheable (non-streaming, 200, JSON) response body
+	// is captured for the cache (M1) while streaming unchanged to the client.
+	var cw *cacheCaptureWriter
+	if cache != nil {
+		cw = &cacheCaptureWriter{ResponseWriter: w}
+		w = cw
+	}
 	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, w, body, path, style, cands, model)
 	rec.AccountID = accountID
 	// Record which provider actually served the request (for stats).
@@ -182,6 +211,14 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 	rec.EstimatedCost = estimateCost(model, tokens, prices)
 	if finalErr != nil {
 		rec.Error = finalErr.Error()
+	}
+	// Store the response in the cache for the next identical request (M1):
+	// only non-streaming 200 JSON responses are cached (the capture wrapper
+	// recorded the body during the pipeResponse copy). Tool-calling responses
+	// are excluded inside Put (replaying one without executing the tool is
+	// wrong).
+	if cache != nil && cw != nil && cw.cacheable && len(cw.body) > 0 {
+		cache.Put(cacheKey(r.Method, path, routeModel, body), cw.status, cw.ct, cw.body)
 	}
 	s.finish(rec, start)
 }

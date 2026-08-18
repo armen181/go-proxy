@@ -189,6 +189,42 @@ func TestNotificationsToggle(t *testing.T) {
 	}
 }
 
+func TestResponseCacheDefaults(t *testing.T) {
+	// Default settings: cache OFF, max size defaulted to 64 MB.
+	cfg := New()
+	if cfg.Settings.ResponseCache {
+		t.Fatalf("response cache must default OFF (opt-in)")
+	}
+	if cfg.Settings.ResponseCacheMaxMB != 64 {
+		t.Fatalf("default response cache size = %d, want 64", cfg.Settings.ResponseCacheMaxMB)
+	}
+	// Normalize fills a zero max size (old configs / absent field).
+	cfg = &Config{Settings: Settings{ResponseCache: true}}
+	cfg.Normalize()
+	if cfg.Settings.ResponseCacheMaxMB != DefaultResponseCacheMaxMB {
+		t.Fatalf("Normalize must default ResponseCacheMaxMB to %d, got %d", DefaultResponseCacheMaxMB, cfg.Settings.ResponseCacheMaxMB)
+	}
+	// A set value is preserved.
+	cfg = &Config{Settings: Settings{ResponseCache: true, ResponseCacheMaxMB: 128}}
+	cfg.Normalize()
+	if cfg.Settings.ResponseCacheMaxMB != 128 {
+		t.Fatalf("set max size lost: %d", cfg.Settings.ResponseCacheMaxMB)
+	}
+	// The setting round-trips through the live config update.
+	live := NewLiveConfig(New())
+	updated, err := live.Update(func(c *Config) error {
+		c.Settings.ResponseCache = true
+		c.Settings.ResponseCacheMaxMB = 32
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if !updated.Settings.ResponseCache || updated.Settings.ResponseCacheMaxMB != 32 {
+		t.Fatalf("update not applied: %+v", updated.Settings)
+	}
+}
+
 func TestProtocolMap(t *testing.T) {
 	cases := map[string]ModelProtocol{
 		"grok-4.5":          ProtocolResponses,

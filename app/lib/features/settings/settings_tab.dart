@@ -154,6 +154,55 @@ class SettingsTab extends ConsumerWidget {
               ],
             ),
             _Section(
+              title: 'Response cache',
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Cache responses locally'),
+                  subtitle: const Text('Serve identical non-streaming requests '
+                      'from memory instead of re-billing upstream (no token '
+                      'usage). Streaming requests are never cached.'),
+                  value: settings.responseCache,
+                  onChanged: (v) async {
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(responseCache: v));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                _CacheSizeField(
+                  maxMB: settings.responseCacheMaxMB,
+                  enabled: settings.responseCache,
+                  onSave: (mb) async {
+                    if (mb == null || mb < 1) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Cache size must be at least 1 MB')));
+                      }
+                      return;
+                    }
+                    try {
+                      await ref
+                          .read(stateProvider.notifier)
+                          .saveSettings(settings.copyWith(responseCacheMaxMB: mb));
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+              ],
+            ),
+            _Section(
               title: 'Kill switch',
               children: [
                 SwitchListTile(
@@ -480,6 +529,59 @@ class _PortFieldState extends State<_PortField> {
         final port = int.tryParse(v);
         if (port != null) widget.onSave(port);
       },
+    );
+  }
+}
+
+/// Max cache size field with a controller kept in sync with external settings
+/// changes (mirrors _PortField).
+class _CacheSizeField extends StatefulWidget {
+  const _CacheSizeField({required this.maxMB, required this.enabled, required this.onSave});
+
+  final int maxMB;
+  final bool enabled;
+  final Future<void> Function(int? mb) onSave;
+
+  @override
+  State<_CacheSizeField> createState() => _CacheSizeFieldState();
+}
+
+class _CacheSizeFieldState extends State<_CacheSizeField> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: '${widget.maxMB}');
+  }
+
+  @override
+  void didUpdateWidget(covariant _CacheSizeField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.maxMB != widget.maxMB &&
+        _controller.text != '${widget.maxMB}') {
+      _controller.text = '${widget.maxMB}';
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      enabled: widget.enabled,
+      keyboardType: TextInputType.number,
+      decoration: const InputDecoration(
+        labelText: 'Max cache size (MB)',
+        helperText: 'Cap on total in-memory cached response bytes. Takes effect immediately.',
+        border: OutlineInputBorder(),
+      ),
+      onSubmitted: (v) => widget.onSave(int.tryParse(v)),
     );
   }
 }

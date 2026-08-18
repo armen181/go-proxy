@@ -78,6 +78,9 @@ type RequestRecord struct {
 	EstimatedCost float64 `json:"estimatedCost,omitempty"`
 	Error         string  `json:"error,omitempty"`
 	BestEffort    bool    `json:"bestEffort,omitempty"`
+	// CacheHit marks a request served from the local response cache (no
+	// upstream call, no token usage).
+	CacheHit bool `json:"cacheHit,omitempty"`
 }
 
 // Tokens is the parsed usage token breakdown when available.

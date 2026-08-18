@@ -330,6 +330,8 @@ class AppSettings {
     required this.autostart,
     this.proxyTokenSet = false,
     this.notifications = true,
+    this.responseCache = false,
+    this.responseCacheMaxMB = 64,
   });
 
   final int proxyPort;
@@ -343,6 +345,13 @@ class AppSettings {
   /// (ARCHITECTURE.md §14 Q4; default ON).
   final bool notifications;
 
+  /// Local response cache: identical non-streaming requests are served from
+  /// memory instead of re-billing upstream (default OFF — opt-in).
+  final bool responseCache;
+
+  /// Max total in-memory size of the response cache in MB (default 64).
+  final int responseCacheMaxMB;
+
   factory AppSettings.fromJson(Map<String, dynamic> json) => AppSettings(
         proxyPort: json['proxyPort'] as int? ?? 4880,
         adminPort: json['adminPort'] as int? ?? 4881,
@@ -351,6 +360,8 @@ class AppSettings {
         autostart: json['autostart'] as bool? ?? false,
         proxyTokenSet: json['proxyTokenSet'] as bool? ?? false,
         notifications: json['notifications'] as bool? ?? true,
+        responseCache: json['responseCache'] as bool? ?? false,
+        responseCacheMaxMB: json['responseCacheMaxMB'] as int? ?? 64,
       );
 
   Map<String, dynamic> toJson() => {
@@ -360,6 +371,8 @@ class AppSettings {
         'pollIntervalSec': pollIntervalSec,
         'autostart': autostart,
         'notifications': notifications,
+        'responseCache': responseCache,
+        'responseCacheMaxMB': responseCacheMaxMB,
       };
 
   AppSettings copyWith({
@@ -370,6 +383,8 @@ class AppSettings {
     bool? autostart,
     bool? proxyTokenSet,
     bool? notifications,
+    bool? responseCache,
+    int? responseCacheMaxMB,
   }) =>
       AppSettings(
         proxyPort: proxyPort ?? this.proxyPort,
@@ -379,6 +394,8 @@ class AppSettings {
         autostart: autostart ?? this.autostart,
         proxyTokenSet: proxyTokenSet ?? this.proxyTokenSet,
         notifications: notifications ?? this.notifications,
+        responseCache: responseCache ?? this.responseCache,
+        responseCacheMaxMB: responseCacheMaxMB ?? this.responseCacheMaxMB,
       );
 }
 
@@ -419,6 +436,7 @@ class RequestRecord {
     this.estimatedCost,
     this.error,
     this.bestEffort = false,
+    this.cacheHit = false,
   });
 
   final DateTime time;
@@ -438,6 +456,10 @@ class RequestRecord {
   final String? error;
   final bool bestEffort;
 
+  /// True when the request was served from the local response cache (no
+  /// upstream call, no token usage).
+  final bool cacheHit;
+
   bool get ok => status >= 200 && status < 400;
 
   factory RequestRecord.fromJson(Map<String, dynamic> json) => RequestRecord(
@@ -456,6 +478,7 @@ class RequestRecord {
         estimatedCost: (json['estimatedCost'] as num?)?.toDouble(),
         error: json['error'] as String?,
         bestEffort: json['bestEffort'] as bool? ?? false,
+        cacheHit: json['cacheHit'] as bool? ?? false,
       );
 
   Map<String, dynamic> toJson() => {
@@ -468,6 +491,7 @@ class RequestRecord {
         if (estimatedCost != null && estimatedCost! > 0) 'estimatedCost': estimatedCost,
         if (error != null) 'error': error,
         if (bestEffort) 'bestEffort': bestEffort,
+        if (cacheHit) 'cacheHit': cacheHit,
       };
 }
 

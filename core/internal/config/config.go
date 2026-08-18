@@ -126,7 +126,17 @@ type Settings struct {
 	// ProxyToken, when set, is the only API key the proxy accepts from
 	// opencode (optional; empty means accept anything on loopback).
 	ProxyToken string `json:"proxyToken,omitempty"`
+	// ResponseCache enables the local response cache: identical non-streaming
+	// requests are served from memory instead of being re-billed upstream
+	// (default OFF — opt-in).
+	ResponseCache bool `json:"responseCache,omitempty"`
+	// ResponseCacheMaxMB caps the total in-memory size of the response cache
+	// (default 64 MB; 0 → default).
+	ResponseCacheMaxMB int `json:"responseCacheMaxMB,omitempty"`
 }
+
+// DefaultResponseCacheMaxMB is the default response cache size cap in MB.
+const DefaultResponseCacheMaxMB = 64
 
 // NotificationsEnabled resolves the notifications toggle with the default.
 func (s Settings) NotificationsEnabled() bool {
@@ -173,11 +183,12 @@ func New() *Config {
 func DefaultSettings() Settings {
 	t := true
 	return Settings{
-		ProxyPort:       DefaultProxyPort,
-		AdminPort:       DefaultAdminPort,
-		SwitchThreshold: DefaultSwitchThreshold,
-		PollIntervalSec: DefaultPollIntervalSec,
-		Notifications:   &t,
+		ProxyPort:          DefaultProxyPort,
+		AdminPort:          DefaultAdminPort,
+		SwitchThreshold:    DefaultSwitchThreshold,
+		PollIntervalSec:    DefaultPollIntervalSec,
+		Notifications:      &t,
+		ResponseCacheMaxMB: DefaultResponseCacheMaxMB,
 	}
 }
 
@@ -209,6 +220,9 @@ func (c *Config) Normalize() *Config {
 	if c.Settings.Notifications == nil {
 		t := true
 		c.Settings.Notifications = &t
+	}
+	if c.Settings.ResponseCacheMaxMB == 0 {
+		c.Settings.ResponseCacheMaxMB = DefaultResponseCacheMaxMB
 	}
 	if c.Prices == nil {
 		c.Prices = DefaultPriceTable()

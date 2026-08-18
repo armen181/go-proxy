@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
@@ -47,6 +48,11 @@ type Server struct {
 	opts    Options
 	handler http.Handler
 	started time.Time
+	// cache is the bounded local response cache (M1). It is created lazily at
+	// most once (enabled when ResponseCache is on; size from
+	// ResponseCacheMaxMB). cacheOnce guards concurrent creation.
+	cache     *ResponseCache
+	cacheOnce sync.Once
 }
 
 // New builds the proxy server and its request handler.
@@ -54,6 +60,38 @@ func New(opts Options) *Server {
 	s := &Server{opts: opts, started: time.Now()}
 	s.handler = s.routes()
 	return s
+}
+
+// responseCache returns the shared response cache, creating it on first use
+// from the live settings (enabled + size). It stays disabled when the setting
+// is off.
+func (s *Server) responseCache() *ResponseCache {
+	s.cacheOnce.Do(func() {
+		if !s.cacheEnabled() {
+			return
+		}
+		s.cache = NewResponseCache(int64(s.cacheMaxMB()) << 20)
+	})
+	return s.cache
+}
+
+// cacheEnabled reads the live response-cache setting (nil Live → off).
+func (s *Server) cacheEnabled() bool {
+	if s.opts.Live == nil {
+		return false
+	}
+	return s.opts.Live().Settings.ResponseCache
+}
+
+// cacheMaxMB reads the live cache size setting, falling back to the default.
+func (s *Server) cacheMaxMB() int {
+	if s.opts.Live == nil {
+		return config.DefaultResponseCacheMaxMB
+	}
+	if mb := s.opts.Live().Settings.ResponseCacheMaxMB; mb > 0 {
+		return mb
+	}
+	return config.DefaultResponseCacheMaxMB
 }
 
 // Handler returns the http.Handler (used by httptest and the daemon).
