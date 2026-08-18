@@ -254,6 +254,9 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 			"webhookURL":       cfg.Settings.WebhookURL,
 			"webhookSecretSet": cfg.Settings.WebhookSecret != "",
 			"webhookEvents":    cfg.Settings.WebhookEventsResolved(),
+			// Web UI login username (for prefill). The password hash/salt is
+			// never exposed.
+			"adminUsername": cfg.AdminAuthUsername(),
 		},
 		"routing": map[string]any{
 			"rules":     rs.Rules,

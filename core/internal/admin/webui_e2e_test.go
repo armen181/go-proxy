@@ -146,7 +146,7 @@ func TestWebUIE2E(t *testing.T) {
 		}
 		// Login form (a real <form> with a submit handler is asserted in Part B
 		// and in the browser journey; here we only need the static parts).
-		for _, want := range []string{`id="login-form"`, `id="login-token"`, `id="login-submit"`} {
+		for _, want := range []string{`id="login-form"`, `id="login-username"`, `id="login-password"`, `id="login-submit"`} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("shell missing login form element %q", want)
 			}
@@ -229,9 +229,9 @@ func TestWebUIE2E(t *testing.T) {
 		}
 		client := &http.Client{Jar: jar}
 
-		login := func(tok string) (*http.Response, string) {
+		login := func(body string) (*http.Response, string) {
 			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
-				strings.NewReader(`{"token":"`+tok+`"}`))
+				strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := client.Do(req)
 			if err != nil {
@@ -242,21 +242,21 @@ func TestWebUIE2E(t *testing.T) {
 			return resp, string(b)
 		}
 
-		// 1st + 2nd wrong token → 401 (lock cookie rides the jar).
+		// 1st + 2nd wrong password → 401 (lock cookie rides the jar).
 		for i := 0; i < 2; i++ {
-			resp, body := login("wrong")
+			resp, body := login(`{"username":"Armen","password":"wrong"}`)
 			if resp.StatusCode != http.StatusUnauthorized {
-				t.Fatalf("wrong token #%d = %d, want 401", i+1, resp.StatusCode)
+				t.Fatalf("wrong password #%d = %d, want 401", i+1, resp.StatusCode)
 			}
 			if !strings.Contains(body, "Invalid token") {
-				t.Fatalf("wrong token #%d body = %.200s", i+1, body)
+				t.Fatalf("wrong password #%d body = %.200s", i+1, body)
 			}
 		}
-		// 3rd wrong token → 429 with retryAfterSecs (this is what the SPA
+		// 3rd wrong password → 429 with retryAfterSecs (this is what the SPA
 		// shows as the lockout hint).
-		resp, body := login("wrong")
+		resp, body := login(`{"username":"Armen","password":"wrong"}`)
 		if resp.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("3rd wrong token = %d, want 429: %s", resp.StatusCode, body)
+			t.Fatalf("3rd wrong password = %d, want 429: %s", resp.StatusCode, body)
 		}
 		if !strings.Contains(body, "retryAfterSecs") {
 			t.Fatalf("429 body missing retryAfterSecs: %s", body)
@@ -273,20 +273,20 @@ func TestWebUIE2E(t *testing.T) {
 			t.Fatalf("gp_lock cookie not set after failed logins")
 		}
 
-		// Correct token while blocked → still 429.
-		resp, body = login("tok")
+		// Correct password while blocked → still 429.
+		resp, body = login(`{"username":"Armen","password":"AaRrMm$$882552"}`)
 		if resp.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("correct token while blocked = %d, want 429: %s", resp.StatusCode, body)
+			t.Fatalf("correct password while blocked = %d, want 429: %s", resp.StatusCode, body)
 		}
 
-		// Fresh cookie jar → correct token logs in with a session.
+		// Fresh cookie jar → correct credentials log in with a session.
 		jar2, err := cookiejar.New(nil)
 		if err != nil {
 			t.Fatalf("cookie jar 2: %v", err)
 		}
 		client2 := &http.Client{Jar: jar2}
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
-			strings.NewReader(`{"token":"tok"}`))
+			strings.NewReader(`{"username":"Armen","password":"AaRrMm$$882552"}`))
 		req.Header.Set("Content-Type", "application/json")
 		resp2, err := client2.Do(req)
 		if err != nil {
@@ -319,6 +319,14 @@ func TestWebUIE2E(t *testing.T) {
 			if !strings.Contains(body3, `"accounts"`) {
 				t.Fatalf("session state missing accounts: %.200s", body3)
 			}
+			// The state exposes the admin username for the login prefill (and
+			// never the password hash/salt).
+			if !strings.Contains(body3, `"adminUsername":"Armen"`) {
+				t.Fatalf("session state missing adminUsername: %.200s", body3)
+			}
+			if strings.Contains(body3, "passwordHash") || strings.Contains(body3, `"salt"`) {
+				t.Fatalf("session state leaked password hash/salt: %.200s", body3)
+			}
 		}
 
 		// Logout invalidates the session.
@@ -326,6 +334,39 @@ func TestWebUIE2E(t *testing.T) {
 		resp4, _ := webUIReq(t, ts, http.MethodGet, "/api/state?token="+session, nil, "")
 		if resp4.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("state after logout = %d, want 401", resp4.StatusCode)
+		}
+	})
+
+	t.Run("token login backward compat", func(t *testing.T) {
+		// The admin-token login ({"token": ...}) must keep working for the
+		// desktop app / scripts.
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			t.Fatalf("cookie jar: %v", err)
+		}
+		client := &http.Client{Jar: jar}
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
+			strings.NewReader(`{"token":"tok"}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("token login: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("token login = %d, want 200: %s", resp.StatusCode, b)
+		}
+		ok, session := loginResp(t, string(b))
+		if !ok || session == "" {
+			t.Fatalf("token login ok=%v session=%q", ok, session)
+		}
+		// The token session authorizes /api/state.
+		resp2, _ := webUIReq(t, ts, http.MethodGet, "/api/state", map[string]string{
+			"Authorization": "Bearer " + session,
+		}, "")
+		if resp2.StatusCode != http.StatusOK {
+			t.Fatalf("token-session /api/state = %d, want 200", resp2.StatusCode)
 		}
 	})
 
@@ -337,7 +378,7 @@ func TestWebUIE2E(t *testing.T) {
 		}
 		client := &http.Client{Jar: jar}
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
-			strings.NewReader(`{"token":"tok"}`))
+			strings.NewReader(`{"username":"Armen","password":"AaRrMm$$882552"}`))
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
@@ -440,7 +481,7 @@ func TestWebUISSEFirstFrame(t *testing.T) {
 	}
 	client := &http.Client{Jar: jar}
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
-		strings.NewReader(`{"token":"tok"}`))
+		strings.NewReader(`{"username":"Armen","password":"AaRrMm$$882552"}`))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {

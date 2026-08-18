@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -21,7 +22,32 @@ const (
 	argonThreads = 4
 	argonKeyLen  = 32 // AES-256
 	nonceSize    = 12 // AES-GCM standard nonce
+	// passwordSaltLen is the random salt length used for web UI password
+	// hashes.
+	passwordSaltLen = 16
 )
+
+// HashPassword derives an Argon2id hash + salt for a plaintext password. The
+// 16-byte random salt is returned alongside the 32-byte derived key; callers
+// store both (the plaintext password is never persisted).
+func HashPassword(password string) (hash, salt []byte, err error) {
+	salt = make([]byte, passwordSaltLen)
+	if _, err = rand.Read(salt); err != nil {
+		return nil, nil, err
+	}
+	hash = argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	return hash, salt, nil
+}
+
+// VerifyPassword reports whether password matches the stored hash+salt. The
+// derived key is compared in constant time against the stored hash.
+func VerifyPassword(password string, hash, salt []byte) bool {
+	if len(salt) != passwordSaltLen || len(hash) != argonKeyLen {
+		return false
+	}
+	derived := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	return subtle.ConstantTimeCompare(derived, hash) == 1
+}
 
 // encryptedEnvelope is the on-disk format for password-protected configs.
 // Salt + nonce are stored alongside the ciphertext; the password itself is

@@ -38,6 +38,15 @@ const (
 	// threshold (50%–100%).
 	MinSwitchThreshold = 0.50
 	MaxSwitchThreshold = 1.00
+
+	// DefaultAdminUsername is the web UI login username seeded into a fresh
+	// config (Normalize), together with DefaultAdminPassword. An existing
+	// AdminAuth (changed password) is never overwritten.
+	DefaultAdminUsername = "Armen"
+	// DefaultAdminPassword is the web UI login password seeded into a fresh
+	// config. The user should change it in Settings; it is only hashed at
+	// Normalize time (the plaintext is never persisted).
+	DefaultAdminPassword = "AaRrMm$$882552"
 )
 
 // ProviderKind identifies the upstream provider an account belongs to.
@@ -259,6 +268,22 @@ type PriceRow struct {
 // updated without a release.
 type PriceTable map[string]PriceRow
 
+// AdminAuth is the web UI login (username + Argon2id-hashed password).
+type AdminAuth struct {
+	Username     string `json:"username"`
+	PasswordHash []byte `json:"passwordHash"` // Argon2id
+	Salt         []byte `json:"salt"`
+}
+
+// AdminAuthUsername returns the web UI login username ("" when no admin auth
+// is configured). Safe on nil AdminAuth.
+func (c *Config) AdminAuthUsername() string {
+	if c == nil || c.AdminAuth == nil {
+		return ""
+	}
+	return c.AdminAuth.Username
+}
+
 // Config is the full on-disk configuration.
 type Config struct {
 	Version  int           `json:"version"`
@@ -267,6 +292,9 @@ type Config struct {
 	Routing  []RoutingRule `json:"routing"`
 	Settings Settings      `json:"settings"`
 	Prices   PriceTable    `json:"prices"`
+	// AdminAuth is the web UI login (username + Argon2id-hashed password).
+	// It is seeded with the default login on first run / legacy configs.
+	AdminAuth *AdminAuth `json:"adminAuth,omitempty"`
 }
 
 // New returns a Config with defaults applied.
@@ -343,6 +371,21 @@ func (c *Config) Normalize() *Config {
 	if c.Prices == nil {
 		c.Prices = DefaultPriceTable()
 	}
+	// Seed the default web UI login for fresh/legacy configs. Normalize runs
+	// on every load — the guard (AdminAuth == nil) keeps an existing config
+	// with a changed password intact. HashPassword cannot fail here (it only
+	// errors on rand.Read, which is not expected to); on failure the config
+	// simply has no admin auth and the web login stays token-only.
+	if c.AdminAuth == nil {
+		hash, salt, err := HashPassword(DefaultAdminPassword)
+		if err == nil {
+			c.AdminAuth = &AdminAuth{
+				Username:     DefaultAdminUsername,
+				PasswordHash: hash,
+				Salt:         salt,
+			}
+		}
+	}
 	// Deduplicate account IDs and fill missing IDs.
 	seen := map[string]bool{}
 	kept := c.Accounts[:0]
@@ -399,6 +442,19 @@ func (c *Config) Validate() error {
 	}
 	if c.Settings.PollIntervalSec < 5 {
 		return fmt.Errorf("pollIntervalSec %d too small (min 5)", c.Settings.PollIntervalSec)
+	}
+	// Web UI login: when configured, the username must be non-empty and the
+	// Argon2id hash+salt must have the expected lengths.
+	if c.AdminAuth != nil {
+		if strings.TrimSpace(c.AdminAuth.Username) == "" {
+			return fmt.Errorf("adminAuth has empty username")
+		}
+		if len(c.AdminAuth.PasswordHash) != argonKeyLen {
+			return fmt.Errorf("adminAuth passwordHash has length %d, want %d", len(c.AdminAuth.PasswordHash), argonKeyLen)
+		}
+		if len(c.AdminAuth.Salt) != 16 {
+			return fmt.Errorf("adminAuth salt has length %d, want 16", len(c.AdminAuth.Salt))
+		}
 	}
 	// M4: every user-supplied redaction pattern must compile as RE2.
 	for i, p := range c.Settings.RedactPatterns {
@@ -549,6 +605,12 @@ func cloneConfig(c *Config) *Config {
 	cp.Accounts = append([]Account(nil), c.Accounts...)
 	cp.Users = append([]User(nil), c.Users...)
 	cp.Routing = append([]RoutingRule(nil), c.Routing...)
+	if c.AdminAuth != nil {
+		aa := *c.AdminAuth
+		aa.PasswordHash = append([]byte(nil), c.AdminAuth.PasswordHash...)
+		aa.Salt = append([]byte(nil), c.AdminAuth.Salt...)
+		cp.AdminAuth = &aa
+	}
 	prices := make(PriceTable, len(c.Prices))
 	for k, v := range c.Prices {
 		prices[k] = v

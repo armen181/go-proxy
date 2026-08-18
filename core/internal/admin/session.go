@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
 )
 
 // Session TTL and login lockout parameters (Phase 1 web UI auth).
@@ -144,10 +146,12 @@ func equal(a, b string) bool {
 
 // --- auth handlers (registered without s.auth) ---
 
-// handleLogin implements POST /api/auth/login. Accepts {"token": string} and,
-// on success, issues a 24h server-side session token. Failed attempts are
-// counted per client cookie id; three failures block the client for 10
-// minutes (even with the correct token).
+// handleLogin implements POST /api/auth/login. Accepts {"token": string}
+// (the admin token — backward compatible for the desktop app / scripts) and
+// {"username": string, "password": string} (the web UI login). On success it
+// issues a 24h server-side session token. Failed attempts are counted per
+// client cookie id; three failures block the client for 10 minutes (even with
+// the correct credentials).
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -155,7 +159,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Token string `json:"token"`
+		Token    string `json:"token"`
+		Username string `json:"username"`
+		Password string `json:"password"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
@@ -185,34 +191,70 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Blocked clients are rejected before any token comparison.
+	// Blocked clients are rejected before any credential comparison.
 	if blocked, retry := s.sessions.checkLock(cookieID); blocked {
 		s.lockedOut(w, retry)
 		return
 	}
 
-	// No admin token configured → there is nothing to authenticate against.
-	if s.opts.Token == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{
-			"error": map[string]any{"type": "AuthError", "message": "Invalid token."},
-		})
-		return
-	}
-
-	if equal(body.Token, s.opts.Token) {
-		s.sessions.resetFails(cookieID)
-		tok := s.sessions.createSession()
-		if tok == "" {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "session allocation failed"})
+	// Token path: the admin token (desktop app / scripts). Unchanged, and
+	// independent of the web UI AdminAuth.
+	if body.Token != "" {
+		// No admin token configured → there is nothing to authenticate
+		// against (the password path below still works — the web UI login
+		// does not need an admin token).
+		if s.opts.Token == "" {
+			s.authFail(w, cookieID)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "session": tok, "expiresIn": sessionDays,
-		})
+		if equal(body.Token, s.opts.Token) {
+			s.loginOK(w, cookieID)
+			return
+		}
+		s.authFail(w, cookieID)
 		return
 	}
 
-	// Wrong token: count the failure; the third one blocks the client.
+	// Password path: the web UI login (username + password) against the live
+	// config's AdminAuth.
+	if body.Username != "" {
+		cfg := s.opts.Live.Get()
+		aa := cfg.AdminAuth
+		if aa == nil || aa.Username == "" || len(aa.PasswordHash) == 0 || len(aa.Salt) == 0 {
+			s.authFail(w, cookieID)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(body.Username), []byte(aa.Username)) != 1 ||
+			!config.VerifyPassword(body.Password, aa.PasswordHash, aa.Salt) {
+			s.authFail(w, cookieID)
+			return
+		}
+		s.loginOK(w, cookieID)
+		return
+	}
+
+	// Neither token nor username → nothing to authenticate.
+	s.authFail(w, cookieID)
+}
+
+// loginOK clears the failure counter and issues a session (shared by the
+// token and password login paths).
+func (s *Server) loginOK(w http.ResponseWriter, cookieID string) {
+	s.sessions.resetFails(cookieID)
+	tok := s.sessions.createSession()
+	if tok == "" {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "session allocation failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "session": tok, "expiresIn": sessionDays,
+	})
+}
+
+// authFail counts the failed attempt for a client; the third one blocks the
+// client (even with the correct credentials). Shared by the token and
+// password paths.
+func (s *Server) authFail(w http.ResponseWriter, cookieID string) {
 	if _, blockedNow := s.sessions.recordFail(cookieID); blockedNow {
 		s.lockedOut(w, int(lockWindow.Seconds()))
 		return

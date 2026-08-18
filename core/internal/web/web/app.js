@@ -207,7 +207,15 @@
     if (clock) clock.innerHTML = icon('clock', 28);
     var logo = $('#rail-logo');
     if (logo) logo.innerHTML = icon('clock', 18);
-    $('#login-token').focus();
+    // Prefill the username from the last successful login (falling back to
+    // the last known state's adminUsername). The password field is always
+    // cleared.
+    var uname = $('#login-username');
+    var known = localStorage.getItem('goproxy.user') ||
+      (state.data && state.data.settings && state.data.settings.adminUsername);
+    uname.value = known || '';
+    $('#login-password').value = '';
+    uname.focus();
   }
 
   function showApp() {
@@ -284,16 +292,19 @@
     var err = $('#login-error');
     form.addEventListener('submit', function (e) {
       e.preventDefault();
-      var tok = $('#login-token').value.trim();
-      if (!tok) return;
+      var username = $('#login-username').value.trim();
+      var password = $('#login-password').value;
+      if (!username || !password) return;
       err.hidden = true;
       var btn = $('#login-submit');
       btn.classList.add('is-loading');
       btn.disabled = true;
-      api.post('/api/auth/login', { token: tok }, { quiet: true }).then(function (res) {
+      api.post('/api/auth/login', { username: username, password: password }, { quiet: true }).then(function (res) {
         if (res && res.session) {
           api.setSession(res.session);
-          $('#login-token').value = '';
+          // Remember the username so the next login screen prefills it.
+          localStorage.setItem('goproxy.user', username);
+          $('#login-password').value = '';
           // Session ready → refresh state, start SSE, show the app.
           return state.refresh().then(function () {
             state.connect();
@@ -303,7 +314,7 @@
         }
         throw new Error('no session returned');
       }).catch(function (err2) {
-        var msg = 'Invalid token.';
+        var msg = 'Invalid username or password.';
         var data = err2 && err2.data;
         if (err2 && err2.status === 429) {
           var retry = (data && data.error && data.error.retryAfterSecs) || 600;

@@ -43,7 +43,7 @@ func gzipBody(t *testing.T, rec *httptest.ResponseRecorder) string {
 }
 
 // TestServeIndex checks GET / → 200 text/html with the placeholder title and
-// a no-cache policy.
+// a no-cache policy, plus the username + password login fields.
 func TestServeIndex(t *testing.T) {
 	rec := do(t, Handler(), http.MethodGet, "/", "")
 	if rec.Code != http.StatusOK {
@@ -55,6 +55,11 @@ func TestServeIndex(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), shellTitle) {
 		t.Fatalf("body missing shell title %q", shellTitle)
+	}
+	for _, want := range []string{`id="login-username"`, `id="login-password"`} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("login screen missing %q", want)
+		}
 	}
 	if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
 		t.Fatalf("Cache-Control = %q, want no-cache", cc)

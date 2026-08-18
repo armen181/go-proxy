@@ -41,6 +41,35 @@ func loginReq(t *testing.T, ts *httptest.Server, token string, jar map[string]st
 	return resp
 }
 
+// passwordLoginReq posts {"username": u, "password": p} to /api/auth/login,
+// carrying (and returning) the gp_lock cookie.
+func passwordLoginReq(t *testing.T, ts *httptest.Server, username, password string, jar map[string]string) *http.Response {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": username, "password": password})
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("password login req: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if jar != nil {
+		if id, ok := jar[gpLockName]; ok && id != "" {
+			req.AddCookie(&http.Cookie{Name: gpLockName, Value: id})
+		}
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("password login: %v", err)
+	}
+	if jar != nil && resp.StatusCode != http.StatusTooManyRequests {
+		for _, c := range resp.Cookies() {
+			if c.Name == gpLockName {
+				jar[gpLockName] = c.Value
+			}
+		}
+	}
+	return resp
+}
+
 // doReq runs a request with an optional bearer token / cookie jar and returns
 // the response (body left open for the caller).
 func doReq(t *testing.T, ts *httptest.Server, method, path, token string, jar map[string]string, body any) *http.Response {
@@ -397,5 +426,144 @@ func TestEqualHelper(t *testing.T) {
 	}
 	if equal("abc", "abcd") {
 		t.Fatalf("equal returned true for different lengths")
+	}
+}
+
+// TestSessionPasswordLogin verifies the web UI username+password login: the
+// default credentials (seeded by Normalize) yield a session that works on
+// /api/state; wrong username/password are rejected.
+func TestSessionPasswordLogin(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	jar := map[string]string{}
+
+	// Default login (Normalize seeded AdminAuth).
+	resp := passwordLoginReq(t, ts, "Armen", "AaRrMm$$882552", jar)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("password login = %d, want 200", resp.StatusCode)
+	}
+	body := decodeBody(t, resp)
+	sess, _ := body["session"].(string)
+	if sess == "" {
+		t.Fatalf("password login returned no session: %v", body)
+	}
+	if jar[gpLockName] == "" {
+		t.Fatalf("password login did not set the lock cookie")
+	}
+
+	// The session authorizes /api/state.
+	resp = doReq(t, ts, http.MethodGet, "/api/state", sess, jar, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("session /api/state = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+// TestSessionPasswordLoginWrongPassword: a wrong password is a 401 (and
+// counts toward lockout).
+func TestSessionPasswordLoginWrongPassword(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	jar := map[string]string{}
+
+	resp := passwordLoginReq(t, ts, "Armen", "wrong-password", jar)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if n := len(srv.sessions.sessions); n != 0 {
+		t.Fatalf("wrong password created %d sessions, want 0", n)
+	}
+}
+
+// TestSessionPasswordLoginWrongUsername: a wrong username is a 401 (even with
+// the correct password).
+func TestSessionPasswordLoginWrongUsername(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	jar := map[string]string{}
+
+	resp := passwordLoginReq(t, ts, "SomeoneElse", "AaRrMm$$882552", jar)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong username = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+// TestSessionPasswordLoginLockout: three wrong passwords block the client;
+// even the correct password stays 429 while blocked.
+func TestSessionPasswordLoginLockout(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	jar := map[string]string{}
+
+	for i := 0; i < 2; i++ {
+		resp := passwordLoginReq(t, ts, "Armen", "wrong", jar)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrong password %d = %d, want 401", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	// Third wrong → 429.
+	resp := passwordLoginReq(t, ts, "Armen", "wrong", jar)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("3rd wrong password = %d, want 429", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Correct password during the block → still 429.
+	resp = passwordLoginReq(t, ts, "Armen", "AaRrMm$$882552", jar)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("correct password during block = %d, want 429", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if n := len(srv.sessions.sessions); n != 0 {
+		t.Fatalf("session store has %d sessions after blocked attempts, want 0", n)
+	}
+}
+
+// TestSessionPasswordLoginWithoutAdminToken: the password login works even
+// when no admin token is configured (the token path 401s, the password path
+// does not depend on opts.Token).
+func TestSessionPasswordLoginWithoutAdminToken(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	srv.opts.Token = ""
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	jar := map[string]string{}
+
+	// Token path with no admin token → 401 (existing behavior).
+	resp := loginReq(t, ts, "anything", jar)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("token login with no admin token = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Password path → 200.
+	resp = passwordLoginReq(t, ts, "Armen", "AaRrMm$$882552", jar)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("password login with no admin token = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+// TestSessionTokenLoginStillWorks: the admin-token login path is unchanged.
+func TestSessionTokenLoginStillWorks(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	jar := map[string]string{}
+
+	resp := loginReq(t, ts, testToken, jar)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("token login = %d, want 200", resp.StatusCode)
+	}
+	body := decodeBody(t, resp)
+	if sess, _ := body["session"].(string); sess == "" {
+		t.Fatalf("token login returned no session: %v", body)
 	}
 }

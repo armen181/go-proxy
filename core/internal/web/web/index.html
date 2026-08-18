@@ -14,17 +14,20 @@
   <div class="login-card">
     <div class="login-logo"><span class="login-clock" id="login-clock"></span></div>
     <h1 class="login-title">GoProxy</h1>
-    <p class="login-sub">Sign in with your admin token</p>
+    <p class="login-sub">Sign in with your username and password</p>
     <form id="login-form" autocomplete="off">
       <div class="field">
-        <input type="password" id="login-token" class="field-input" placeholder="Admin token" autocomplete="current-password" required>
+        <input type="text" id="login-username" class="field-input" placeholder="Armen" autocomplete="username" required>
+      </div>
+      <div class="field">
+        <input type="password" id="login-password" class="field-input" placeholder="Password" autocomplete="current-password" required>
       </div>
       <div class="login-error" id="login-error" hidden></div>
       <button type="submit" class="btn btn-primary btn-block" id="login-submit">
         <span class="btn-label">Sign in</span>
       </button>
     </form>
-    <p class="login-hint">Lockout: 3 failed attempts &mdash; 10 min block</p>
+    <p class="login-hint">Default: Armen / AaRrMm$$882552 &mdash; change in Settings &middot; Lockout: 3 failed attempts &mdash; 10 min block</p>
   </div>
 </div>
 
