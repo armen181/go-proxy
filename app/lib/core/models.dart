@@ -328,6 +328,7 @@ class AppSettings {
     required this.switchThreshold,
     required this.pollIntervalSec,
     required this.autostart,
+    this.proxyBind = '127.0.0.1',
     this.proxyTokenSet = false,
     this.notifications = true,
     this.responseCache = false,
@@ -353,6 +354,11 @@ class AppSettings {
   final int pollIntervalSec;
   final bool autostart;
   final bool proxyTokenSet;
+
+  /// IP the proxy listener binds to. 127.0.0.1 = loopback (default);
+  /// 0.0.0.0/:: binds all interfaces (LAN access). The admin port stays
+  /// loopback-only regardless.
+  final String proxyBind;
 
   /// Desktop notifications for account switch / all-limited events
   /// (ARCHITECTURE.md §14 Q4; default ON).
@@ -420,6 +426,7 @@ class AppSettings {
         switchThreshold: (json['switchThreshold'] as num?)?.toDouble() ?? 0.98,
         pollIntervalSec: json['pollIntervalSec'] as int? ?? 60,
         autostart: json['autostart'] as bool? ?? false,
+        proxyBind: json['proxyBind'] as String? ?? '127.0.0.1',
         proxyTokenSet: json['proxyTokenSet'] as bool? ?? false,
         notifications: json['notifications'] as bool? ?? true,
         responseCache: json['responseCache'] as bool? ?? false,
@@ -443,6 +450,7 @@ class AppSettings {
       );
   Map<String, dynamic> toJson() => {
         'proxyPort': proxyPort,
+        'proxyBind': proxyBind,
         'adminPort': adminPort,
         'switchThreshold': switchThreshold,
         'pollIntervalSec': pollIntervalSec,
@@ -469,6 +477,7 @@ class AppSettings {
 
   AppSettings copyWith({
     int? proxyPort,
+    String? proxyBind,
     int? adminPort,
     double? switchThreshold,
     int? pollIntervalSec,
@@ -493,6 +502,7 @@ class AppSettings {
   }) =>
       AppSettings(
         proxyPort: proxyPort ?? this.proxyPort,
+        proxyBind: proxyBind ?? this.proxyBind,
         adminPort: adminPort ?? this.adminPort,
         switchThreshold: switchThreshold ?? this.switchThreshold,
         pollIntervalSec: pollIntervalSec ?? this.pollIntervalSec,

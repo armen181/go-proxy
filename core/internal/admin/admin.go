@@ -232,6 +232,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		"time":    time.Now().UTC(),
 		"settings": map[string]any{
 			"proxyPort":           cfg.Settings.ProxyPort,
+			"proxyBind":           cfg.Settings.ProxyBind,
 			"adminPort":           cfg.Settings.AdminPort,
 			"switchThreshold":     cfg.Settings.SwitchThreshold,
 			"pollIntervalSec":     cfg.Settings.PollIntervalSec,

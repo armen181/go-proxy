@@ -143,6 +143,9 @@ func TestDefaults(t *testing.T) {
 	if cfg.Settings.ProxyPort != 4880 || cfg.Settings.AdminPort != 4881 {
 		t.Fatalf("default ports wrong: %+v", cfg.Settings)
 	}
+	if cfg.Settings.ProxyBind != "127.0.0.1" {
+		t.Fatalf("default proxyBind wrong: %q", cfg.Settings.ProxyBind)
+	}
 	if cfg.Settings.SwitchThreshold != 0.98 {
 		t.Fatalf("default threshold wrong")
 	}
@@ -431,5 +434,62 @@ func TestWebhookEventsResolvedNilWithoutURL(t *testing.T) {
 	var s Settings
 	if got := s.WebhookEventsResolved(); got != nil {
 		t.Fatalf("no URL → resolved = %v, want nil", got)
+	}
+}
+
+// --- ProxyBind (LAN access) ---
+
+func TestProxyBindDefaults(t *testing.T) {
+	// Default settings ship loopback.
+	if got := DefaultSettings().ProxyBind; got != DefaultProxyBind {
+		t.Fatalf("DefaultSettings().ProxyBind = %q, want %q", got, DefaultProxyBind)
+	}
+	// Normalize fills an absent bind with loopback (old configs / clients
+	// that don't send the field).
+	cfg := &Config{}
+	cfg.Normalize()
+	if cfg.Settings.ProxyBind != DefaultProxyBind {
+		t.Fatalf("Normalize must default ProxyBind to %q, got %q", DefaultProxyBind, cfg.Settings.ProxyBind)
+	}
+	// A set value is preserved.
+	cfg = &Config{Settings: Settings{ProxyBind: "0.0.0.0"}}
+	cfg.Normalize()
+	if cfg.Settings.ProxyBind != "0.0.0.0" {
+		t.Fatalf("set ProxyBind lost: %q", cfg.Settings.ProxyBind)
+	}
+}
+
+func TestProxyBindValidation(t *testing.T) {
+	cfg := New()
+	cfg.Accounts = []Account{{ID: "a1", Name: "x", Key: "sk-1", Enabled: true}}
+	for _, ok := range []string{"0.0.0.0", "::", "127.0.0.1", "192.168.1.5"} {
+		cfg.Settings.ProxyBind = ok
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("valid proxyBind %q rejected: %v", ok, err)
+		}
+	}
+	// Hostnames, IPv6-with-zone, and garbage are rejected.
+	for _, bad := range []string{"not-an-ip", "localhost", "0.0.0.0/0", "::1%lo", "1.2.3", "example.com"} {
+		cfg.Settings.ProxyBind = bad
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("invalid proxyBind %q accepted", bad)
+		}
+	}
+}
+
+func TestProxyBindRoundTrip(t *testing.T) {
+	cfg := New()
+	cfg.Settings.ProxyBind = "0.0.0.0"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := cfg.Save(path, "pw"); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path, "pw")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Settings.ProxyBind != "0.0.0.0" {
+		t.Fatalf("round-trip mismatch: proxyBind = %q, want %q", loaded.Settings.ProxyBind, "0.0.0.0")
 	}
 }

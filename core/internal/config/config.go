@@ -11,6 +11,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -28,6 +29,8 @@ const (
 	DefaultProxyPort = 4880
 	// DefaultAdminPort is the loopback port for the admin REST/SSE API.
 	DefaultAdminPort = 4881
+	// DefaultProxyBind is the IP the proxy listener binds to (loopback).
+	DefaultProxyBind = "127.0.0.1"
 	// DefaultSwitchThreshold is the fraction of any window at which an
 	// account stops being eligible for routing (98%).
 	DefaultSwitchThreshold = 0.98
@@ -122,8 +125,12 @@ type RoutingRule struct {
 
 // Settings holds the tunable runtime settings.
 type Settings struct {
-	ProxyPort       int     `json:"proxyPort"`
-	AdminPort       int     `json:"adminPort"`
+	ProxyPort int `json:"proxyPort"`
+	AdminPort int `json:"adminPort"`
+	// ProxyBind is the IP the proxy listener binds to. Default 127.0.0.1
+	// (loopback); setting 0.0.0.0 or :: binds all interfaces (LAN access to
+	// the proxy). The admin listener is always loopback-only regardless.
+	ProxyBind       string  `json:"proxyBind,omitempty"`
 	SwitchThreshold float64 `json:"switchThreshold"`
 	PollIntervalSec int     `json:"pollIntervalSec"`
 	Autostart       bool    `json:"autostart"`
@@ -312,6 +319,7 @@ func DefaultSettings() Settings {
 	return Settings{
 		ProxyPort:          DefaultProxyPort,
 		AdminPort:          DefaultAdminPort,
+		ProxyBind:          DefaultProxyBind,
 		SwitchThreshold:    DefaultSwitchThreshold,
 		PollIntervalSec:    DefaultPollIntervalSec,
 		Notifications:      &t,
@@ -333,6 +341,9 @@ func (c *Config) Normalize() *Config {
 	}
 	if c.Settings.AdminPort == 0 {
 		c.Settings.AdminPort = DefaultAdminPort
+	}
+	if c.Settings.ProxyBind == "" {
+		c.Settings.ProxyBind = DefaultProxyBind
 	}
 	if c.Settings.SwitchThreshold == 0 {
 		c.Settings.SwitchThreshold = DefaultSwitchThreshold
@@ -439,6 +450,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Settings.AdminPort < 1 || c.Settings.AdminPort > 65535 {
 		return fmt.Errorf("adminPort %d out of range", c.Settings.AdminPort)
+	}
+	// ProxyBind must be an IP literal (hostnames and IPv6-with-zone are
+	// rejected for simplicity). Normalize has already defaulted the empty
+	// case to 127.0.0.1, so a non-empty value here must parse.
+	if c.Settings.ProxyBind != "" && net.ParseIP(c.Settings.ProxyBind) == nil {
+		return fmt.Errorf("proxyBind %q is not a valid IP literal", c.Settings.ProxyBind)
 	}
 	if c.Settings.PollIntervalSec < 5 {
 		return fmt.Errorf("pollIntervalSec %d too small (min 5)", c.Settings.PollIntervalSec)

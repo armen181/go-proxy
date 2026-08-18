@@ -1,6 +1,8 @@
 // Command goproxyd is the GoProxy core daemon: it runs the loopback proxy
-// (127.0.0.1:4880) that opencode points at, the quota poller, and the admin
-// REST/SSE API (127.0.0.1:4881) for the desktop app.
+// (127.0.0.1:4880 by default; the bind IP is configurable via
+// settings.proxyBind — 0.0.0.0/:: for LAN access) that opencode points at,
+// the quota poller, and the admin REST/SSE API (127.0.0.1:4881, loopback
+// only) for the desktop app.
 //
 // Flags:
 //
@@ -227,10 +229,11 @@ func run() error {
 		WebUI: web.Gzip(web.Handler()),
 	})
 
-	// Listeners (loopback only).
-	proxyLn, err := listenLoopback(cfg.Settings.ProxyPort)
+	// Listeners: the proxy binds to the configured ProxyBind (default
+	// 127.0.0.1; 0.0.0.0/:: for LAN access), the admin API is loopback only.
+	proxyLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Settings.ProxyBind, cfg.Settings.ProxyPort))
 	if err != nil {
-		return fmt.Errorf("proxy port %d: %w", cfg.Settings.ProxyPort, err)
+		return fmt.Errorf("proxy %s:%d: %w", cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, err)
 	}
 	adminLn, err := listenLoopback(cfg.Settings.AdminPort)
 	if err != nil {
@@ -244,8 +247,8 @@ func run() error {
 	errCh := make(chan error, 2)
 	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
 	go func() { errCh <- adminHTTP.Serve(adminLn) }()
-	log.Printf("goproxyd %s: proxy on 127.0.0.1:%d, admin on 127.0.0.1:%d, accounts=%d, poll=%ds",
-		Version, cfg.Settings.ProxyPort, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec)
+	log.Printf("goproxyd %s: proxy on %s:%d, admin on 127.0.0.1:%d, accounts=%d, poll=%ds",
+		Version, cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec)
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
