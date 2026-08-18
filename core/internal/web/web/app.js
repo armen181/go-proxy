@@ -1704,6 +1704,22 @@
       '<div class="setting-label">Local model</div>' +
       '<div class="setting-control"><input type="text" class="field-input" id="set-vb-local-model" placeholder="qwen2.5vl:3b" value="' + escapeHtml((vb.local && vb.local.model) || '') + '" autocomplete="off"></div></div>');
 
+    // 8.6 Tool result aging
+    var ta = (s.toolResultAging && typeof s.toolResultAging === 'object') ? s.toolResultAging : {};
+    html += settingsCard('Tool result aging', 'compress', settingsSwitchRow('set-ta-enabled', 'Compact old large tool results', 'After the model acts on a large tool result, replace it with a compact receipt (size / sha256 / preview) to cut re-billed input tokens. Opt-in.', !!ta.enabled) +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Min bytes<span class="setting-sub">Results smaller than this are never touched</span></div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-ta-minbytes" min="1024" placeholder="32768" value="' + escapeHtml(ta.minBytes || 32768) + '"></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Frontier<span class="setting-sub">Newest tool results always left intact</span></div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-ta-frontier" min="1" placeholder="4" value="' + escapeHtml(ta.frontier || 4) + '"></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Retention (days)<span class="setting-sub">0 = receipts only, nothing persisted; &gt;0 stores originals privately in the data dir</span></div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-ta-ttl" min="0" max="365" placeholder="0" value="' + escapeHtml(ta.retentionTtlDays || 0) + '"></div></div>' +
+      '<div class="setting-row">' +
+      '<button type="button" class="btn btn-secondary btn-sm" id="set-ta-purge">' + icon('trash', 13) + ' Purge retained originals</button>' +
+      '<span class="setting-sub" style="margin-left:8px">Report-first; deletes only stored .result files</span></div>');
+
     // 9. Kill switch
     html += settingsCard('Kill switch', 'power', '<div class="kill-switch">' +
       '<span class="kill-switch-label">' + (paused ? 'Routing paused \u2014 proxy rejects all requests' : 'Pause routing (emergency stop)') + '</span>' +
@@ -1824,7 +1840,7 @@
       'mirrorAccountId', 'mirrorModelOverride', 'mirrorEndpoint',
       'replayMaxBodiesMB', 'redactEnabled', 'redactPatterns',
       'redactReplacement', 'webhookURL', 'webhookSecret', 'webhookEvents',
-      'proxyBind', 'visionBridge'
+      'proxyBind', 'visionBridge', 'toolResultAging'
     ];
     function settingsPayload() {
       var src = baseSettings();
@@ -2046,6 +2062,59 @@
     }
     if (vbLocalUrl) vbLocalUrl.addEventListener('change', saveLocal);
     if (vbLocalModel) vbLocalModel.addEventListener('change', saveLocal);
+
+    // --- tool result aging (nested block: merge, don't replace) ---
+    function taBase() {
+      var cur = (state.data && state.data.settings && state.data.settings.toolResultAging) || {};
+      return {
+        enabled: !!cur.enabled,
+        minBytes: cur.minBytes || 32768,
+        frontier: cur.frontier || 4,
+        retentionTtlDays: cur.retentionTtlDays || 0
+      };
+    }
+    function saveTa(patch) {
+      var next = taBase();
+      Object.keys(patch).forEach(function (k) { next[k] = patch[k]; });
+      saveSettings({ toolResultAging: next });
+    }
+    var taEnabled = $('#set-ta-enabled');
+    if (taEnabled) taEnabled.addEventListener('change', function () {
+      saveTa({ enabled: taEnabled.checked });
+    });
+    var taMin = $('#set-ta-minbytes');
+    if (taMin) taMin.addEventListener('change', function () {
+      var v = parseInt(taMin.value, 10);
+      if (isNaN(v) || v < 1024) { toast('Min bytes must be >= 1024', 'error'); return; }
+      saveTa({ minBytes: v });
+    });
+    var taFrontier = $('#set-ta-frontier');
+    if (taFrontier) taFrontier.addEventListener('change', function () {
+      var v = parseInt(taFrontier.value, 10);
+      if (isNaN(v) || v < 1) { toast('Frontier must be >= 1', 'error'); return; }
+      saveTa({ frontier: v });
+    });
+    var taTtl = $('#set-ta-ttl');
+    if (taTtl) taTtl.addEventListener('change', function () {
+      var v = parseInt(taTtl.value, 10);
+      if (isNaN(v) || v < 0 || v > 365) { toast('Retention must be 0..365 days', 'error'); return; }
+      saveTa({ retentionTtlDays: v });
+    });
+    var taPurge = $('#set-ta-purge');
+    if (taPurge) taPurge.addEventListener('click', function () {
+      api.post('/api/actions/aging/purge').then(function (res) {
+        var n = (res && res.purged) || 0;
+        confirmDialog('Delete ' + n + ' retained original(s)? This cannot be undone.', { title: 'Purge retained tool results', danger: true, confirmLabel: 'Purge' })
+          .then(function (yes) {
+            if (!yes) return;
+            api.post('/api/actions/aging/purge?yes=1').then(function (r2) {
+              toast('Purged ' + ((r2 && r2.purged) || 0) + ' file(s)', 'success');
+            }).catch(function () { toast('Purge failed', 'error'); });
+          });
+      }).catch(function () {
+        toast('Purge unavailable (retention disabled?)', 'error');
+      });
+    });
 
     // --- kill switch (pause/resume) ---
     var kill = $('#set-killswitch');

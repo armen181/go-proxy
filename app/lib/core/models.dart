@@ -357,6 +357,8 @@ class AppSettings {
     this.webhookSecretSet = false,
     this.webhookSecret = '',
     this.webhookEvents = const [],
+    this.visionBridge,
+    this.toolResultAging,
   });
 
   final int proxyPort;
@@ -431,6 +433,11 @@ class AppSettings {
   /// account.state).
   final List<String> webhookEvents;
 
+  /// Nested settings blocks the desktop app round-trips without editing
+  /// (the web UI owns them). Null = absent (never configured).
+  final Map<String, dynamic>? visionBridge;
+  final Map<String, dynamic>? toolResultAging;
+
   factory AppSettings.fromJson(Map<String, dynamic> json) => AppSettings(
         proxyPort: json['proxyPort'] as int? ?? 4880,
         adminPort: json['adminPort'] as int? ?? 4881,
@@ -458,6 +465,8 @@ class AppSettings {
         webhookEvents: (json['webhookEvents'] as List? ?? [])
             .map((e) => e.toString())
             .toList(),
+        visionBridge: json['visionBridge'] as Map<String, dynamic>?,
+        toolResultAging: json['toolResultAging'] as Map<String, dynamic>?,
       );
   Map<String, dynamic> toJson() => {
         'proxyPort': proxyPort,
@@ -484,6 +493,8 @@ class AppSettings {
         // clears it).
         if (webhookSecret.isNotEmpty) 'webhookSecret': webhookSecret,
         'webhookEvents': webhookEvents,
+        if (visionBridge != null) 'visionBridge': visionBridge,
+        if (toolResultAging != null) 'toolResultAging': toolResultAging,
       };
 
   AppSettings copyWith({
@@ -510,6 +521,8 @@ class AppSettings {
     bool? webhookSecretSet,
     String? webhookSecret,
     List<String>? webhookEvents,
+    Map<String, dynamic>? visionBridge,
+    Map<String, dynamic>? toolResultAging,
   }) =>
       AppSettings(
         proxyPort: proxyPort ?? this.proxyPort,
@@ -535,6 +548,8 @@ class AppSettings {
         webhookSecretSet: webhookSecretSet ?? this.webhookSecretSet,
         webhookSecret: webhookSecret ?? this.webhookSecret,
         webhookEvents: webhookEvents ?? this.webhookEvents,
+        visionBridge: visionBridge ?? this.visionBridge,
+        toolResultAging: toolResultAging ?? this.toolResultAging,
       );
 }
 

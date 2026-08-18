@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/proxy"
@@ -59,6 +60,9 @@ type Options struct {
 	WebhookSecret   string
 	WebhookEvents   []string
 	WebhookNotifier *notify.WebhookNotifier
+	// Aging is the tool-result aging retention state (may be nil — aging then
+	// runs receipts-only or is disabled entirely; the purge action 400s).
+	Aging *aging.State
 	// WebUI is the embedded static SPA handler (core/internal/web). When nil
 	// the web UI is disabled and every non-/api path 404s. It is mounted on
 	// "/" so the /api/* prefixes stay authoritative (the mux picks the most
@@ -118,6 +122,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/actions/refresh-catalog", s.auth(s.handleRefreshCatalog))
 	mux.HandleFunc("/api/actions/pause", s.auth(s.handlePause))
 	mux.HandleFunc("/api/actions/resume", s.auth(s.handleResume))
+	mux.HandleFunc("/api/actions/aging/purge", s.auth(s.handleAgingPurge))
 	mux.HandleFunc("/api/export/config", s.auth(s.handleExportConfig))
 	mux.HandleFunc("/api/import/config", s.auth(s.handleImportConfig))
 	mux.HandleFunc("/api/export/requests", s.auth(s.handleExportRequests))
@@ -288,6 +293,9 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		// Resolved vision bridge snapshot. Phase A: engines is always empty
 		// (no resolution yet); enabled mirrors the operator's setting.
 		"visionBridge": s.visionBridgeSnapshot(),
+		// Tool-result aging snapshot: resolved settings + aggregate counters
+		// + retention store stats (when retention is wired).
+		"toolResultAging": s.toolResultAgingSnapshot(),
 		// Per-model upstream protocol (responses | chat | messages). Shipped as
 		// data (config.DefaultModelProtocols); unknown models default to chat.
 		"modelProtocols": s.modelProtocols(),
@@ -472,6 +480,50 @@ func (s *Server) visionBridgeSnapshot() map[string]any {
 				"baseUrl": vb.Local.BaseURL,
 				"model":   vb.Local.Model,
 			}
+		}
+	}
+	return snap
+}
+
+// toolResultAgingSnapshot is the resolved tool-result aging state shipped in
+// /api/state: settings + aggregate counters from the request log + retention
+// store stats (when retention is wired).
+func (s *Server) toolResultAgingSnapshot() map[string]any {
+	cfg := s.opts.Live.Get()
+	snap := map[string]any{
+		"enabled":          false,
+		"minBytes":         0,
+		"frontier":         0,
+		"retentionTtlDays": 0,
+		"aged":             0,
+		"bytesSaved":       int64(0),
+		"retentionFiles":   0,
+		"retentionBytes":   int64(0),
+	}
+	if ta := cfg.Settings.ToolResultAging; ta != nil {
+		snap["enabled"] = ta.Enabled
+		snap["minBytes"] = ta.MinBytes
+		snap["frontier"] = ta.Frontier
+		snap["retentionTtlDays"] = ta.RetentionTTLDays
+	}
+	// Aggregate counters from the request log (cheap, matches the stats
+	// pattern — the log is bounded).
+	if s.opts.Store != nil && s.opts.Store.Log != nil {
+		if recs, err := s.opts.Store.Log.Recent(0); err == nil {
+			var aged int
+			var saved int64
+			for i := range recs {
+				aged += recs[i].ToolResultsAged
+				saved += recs[i].ToolResultBytesSaved
+			}
+			snap["aged"] = aged
+			snap["bytesSaved"] = saved
+		}
+	}
+	if s.opts.Aging != nil {
+		if files, bytes := s.opts.Aging.Stats(); files > 0 || bytes > 0 {
+			snap["retentionFiles"] = files
+			snap["retentionBytes"] = bytes
 		}
 	}
 	return snap
@@ -1273,6 +1325,33 @@ func (s *Server) pause(w http.ResponseWriter, r *http.Request, paused bool) {
 	}
 	s.publish(proxy.EventRouteChanged, "", msg)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "paused": paused})
+}
+
+// handleAgingPurge implements POST /api/actions/aging/purge — report-first
+// purge of retained tool-result originals (TOOL_RESULT_AGING_REQUIREMENTS.md
+// §3.8). Without ?yes=1 it only counts; with it, matching .result files are
+// deleted. 400 when retention is disabled (no aging State wired).
+func (s *Server) handleAgingPurge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.opts.Aging == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "retention is disabled (set toolResultAging.retentionTTLDays > 0)",
+		})
+		return
+	}
+	dryRun := r.URL.Query().Get("yes") != "1"
+	purged, bytes, err := s.opts.Aging.Purge(dryRun)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "dryRun": dryRun, "purged": purged, "bytes": bytes,
+	})
 }
 
 // --- backup / export / import ---

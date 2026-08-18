@@ -261,6 +261,7 @@ func run() error {
 		WebhookURL:    cfg.Settings.WebhookURL,
 		WebhookSecret: cfg.Settings.WebhookSecret,
 		WebhookEvents: cfg.Settings.WebhookEventsResolved(),
+		Aging:         agingState,
 		// Embedded static web UI (phase 2): served on the admin port, same
 		// origin as /api (no CORS). Gzip wraps the SPA handler so static
 		// assets and the index fallback are served compressed (cached per

@@ -21,6 +21,11 @@ type Stats struct {
 	ErrorRequests int `json:"errorRequests"`
 	// AvgLatencyMS is the mean request latency in milliseconds.
 	AvgLatencyMS float64 `json:"avgLatencyMs"`
+	// ToolResultsAged is the total count of tool results compacted to
+	// receipts across the window (tool-result aging).
+	ToolResultsAged int `json:"toolResultsAged,omitempty"`
+	// ToolResultBytesSaved is the estimated input bytes removed.
+	ToolResultBytesSaved int64 `json:"toolResultBytesSaved,omitempty"`
 	// PerUser aggregates by API user.
 	PerUser map[string]*UserStats `json:"perUser"`
 	// PerModel aggregates by model id.
@@ -93,6 +98,8 @@ func BuildStats(recs []RequestRecord, since time.Time) *Stats {
 		s.TotalTokens += rec.Tokens.Input + rec.Tokens.Output + rec.Tokens.Cached
 		s.TotalTokensIn += rec.Tokens.Input
 		s.TotalTokensOut += rec.Tokens.Output
+		s.ToolResultsAged += rec.ToolResultsAged
+		s.ToolResultBytesSaved += rec.ToolResultBytesSaved
 		latencySum += rec.LatencyMS
 		if rec.Status < 200 || rec.Status >= 400 {
 			s.ErrorRequests++

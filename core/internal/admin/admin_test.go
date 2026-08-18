@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/quota"
@@ -2752,5 +2753,112 @@ func TestWebhookStateShipsSecretSet(t *testing.T) {
 	events, _ := st["webhookEvents"].([]string)
 	if len(events) != 0 {
 		t.Fatalf("default webhookEvents = %v, want empty", events)
+	}
+}
+
+// TestAdminToolResultAgingStateAndPurge covers the aging observability
+// surface: /api/state ships a toolResultAging block, the purge action is
+// report-first without ?yes=1 and deletes only .result files with it, and
+// 400s when retention isn't wired.
+func TestAdminToolResultAgingStateAndPurge(t *testing.T) {
+	// Retention store with one retained original.
+	retDir := t.TempDir()
+	st := aging.NewState(retDir, 7)
+	if !st.MaybeRetain(strings.Repeat("x", 100)) {
+		t.Fatalf("retain refused")
+	}
+	if !st.MaybeRetain("different content " + strings.Repeat("y", 100)) {
+		t.Fatalf("retain 2 refused")
+	}
+	// Duplicate → dedup, still 2 files.
+	st.MaybeRetain(strings.Repeat("x", 100))
+
+	cfg := config.New()
+	cfg.Settings.ToolResultAging = &config.ToolResultAgingSettings{
+		Enabled: true, MinBytes: 32768, Frontier: 4, RetentionTTLDays: 7,
+	}
+	live := config.NewLiveConfig(cfg)
+	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	store2, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer store2.Close()
+
+	srv := New(Options{
+		Token: testToken, Registry: reg, Router: rtr,
+		Client: upstream.New(upstream.DefaultBaseURL), Store: store2,
+		Live: live, Aging: st, Version: "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// /api/state ships the block.
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	defer resp.Body.Close()
+	var state map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&state); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	ta, ok := state["toolResultAging"].(map[string]any)
+	if !ok {
+		t.Fatalf("toolResultAging missing: %v", state["toolResultAging"])
+	}
+	if ta["enabled"] != true || ta["retentionTtlDays"] != float64(7) {
+		t.Fatalf("toolResultAging = %v", ta)
+	}
+	if ta["retentionFiles"] != float64(2) {
+		t.Fatalf("retentionFiles = %v, want 2", ta["retentionFiles"])
+	}
+
+	// Dry-run purge: counts, deletes nothing.
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/actions/aging/purge", testToken, nil)
+	defer resp.Body.Close()
+	var dry struct {
+		OK     bool `json:"ok"`
+		DryRun bool `json:"dryRun"`
+		Purged int  `json:"purged"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&dry); err != nil {
+		t.Fatalf("decode dry: %v", err)
+	}
+	if !dry.OK || !dry.DryRun || dry.Purged != 2 {
+		t.Fatalf("dry-run = %+v", dry)
+	}
+	if n, _ := st.Stats(); n != 2 {
+		t.Fatalf("files after dry-run = %d, want 2", n)
+	}
+
+	// Real purge: deletes the .result files.
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/actions/aging/purge?yes=1", testToken, nil)
+	defer resp.Body.Close()
+	var purged struct {
+		OK     bool `json:"ok"`
+		DryRun bool `json:"dryRun"`
+		Purged int  `json:"purged"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&purged); err != nil {
+		t.Fatalf("decode purge: %v", err)
+	}
+	if !purged.OK || purged.DryRun || purged.Purged != 2 {
+		t.Fatalf("purge = %+v", purged)
+	}
+	if n, _ := st.Stats(); n != 0 {
+		t.Fatalf("files after purge = %d, want 0", n)
+	}
+}
+
+// TestAdminToolResultAgingPurgeDisabled: no Aging state → 400.
+func TestAdminToolResultAgingPurgeDisabled(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/actions/aging/purge", testToken, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
 	}
 }
