@@ -32,6 +32,14 @@ type Account struct {
 	InvalidMsg    string              `json:"invalidMsg"`
 	LastChecked   time.Time           `json:"lastChecked"`
 	UpdatedAt     time.Time           `json:"updatedAt"`
+	// NoApiAccess is true when the Command Code gateway remembered this
+	// account's credential as plan-gated (a Go-plan key with no Provider API
+	// access, per the /provider/v1 entitlement probe). Only set for
+	// commandcode accounts; consulted on /api/state and by the proxy so such
+	// accounts are surfaced as "no API access" instead of failing at
+	// generation time. It is informational — the account is not marked
+	// invalid (that flag means the key was rejected outright).
+	NoApiAccess bool `json:"noApiAccess,omitempty"`
 }
 
 // IsHealthy reports whether the account is currently eligible for routing:
@@ -197,12 +205,30 @@ func (r *Registry) Add(ctx context.Context, name, key string, enabled bool, prov
 		LastChecked: time.Now().UTC(),
 		UpdatedAt:   time.Now().UTC(),
 	}
+	if provider == config.ProviderCommandCode {
+		r.probeEntitlement(ctx, acct)
+	}
 	r.mu.Lock()
 	r.accounts[id] = acct
 	r.order = append(r.order, id)
 	r.mu.Unlock()
 	r.notify()
 	return cloneAccount(acct), nil
+}
+
+// probeEntitlement runs the Command Code entitlement probe for a key and
+// applies the remembered decision to the account's NoApiAccess flag. It is
+// best-effort: a probe failure leaves the flag as-is and never blocks the
+// caller (the proxy re-probes on the first /alpha/generate 403).
+func (r *Registry) probeEntitlement(ctx context.Context, acct *Account) {
+	if r.command == nil {
+		return
+	}
+	entitled, known := r.command.CheckEntitlement(ctx, acct.Key)
+	if !known {
+		return
+	}
+	acct.NoApiAccess = !entitled
 }
 
 // AddKnown inserts an account without probing (startup path; quota is filled
@@ -388,6 +414,17 @@ func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
 		if _, err := r.command.Models(ctx, a.Key); err != nil {
 			return pr, fmt.Errorf("catalog probe failed: %w", err)
 		}
+		// Also refresh the entitlement (plan) memory so the account view
+		// reflects the current plan, and apply the decision to the account.
+		entitled, known := r.command.CheckEntitlement(ctx, a.Key)
+		if known {
+			r.mu.Lock()
+			if acct, ok := r.accounts[id]; ok {
+				acct.NoApiAccess = !entitled
+				acct.UpdatedAt = time.Now().UTC()
+			}
+			r.mu.Unlock()
+		}
 	default:
 		if _, err := r.client.ModelsForce(ctx); err != nil {
 			return pr, fmt.Errorf("catalog fetch failed: %w", err)
@@ -456,6 +493,23 @@ func (r *Registry) ClearInvalid(id string) {
 		if !a.Quota.HardLimited() {
 			a.State = quota.Classify(a.Quota, r.threshold)
 		}
+		a.UpdatedAt = time.Now().UTC()
+	}
+	r.mu.Unlock()
+	if ok {
+		r.notify()
+	}
+}
+
+// MarkNoApiAccess flags a commandcode account as plan-gated (the gateway
+// answered 403 upgrade_required). The account is NOT marked invalid — the key
+// is genuine, just not entitled to the Provider API — so routing/state
+// machinery is untouched; the flag only informs the UI ("no API access").
+func (r *Registry) MarkNoApiAccess(id string) {
+	r.mu.Lock()
+	a, ok := r.accounts[id]
+	if ok {
+		a.NoApiAccess = true
 		a.UpdatedAt = time.Now().UTC()
 	}
 	r.mu.Unlock()
@@ -556,6 +610,7 @@ func (r *Registry) SnapshotForState() []SnapshotAccount {
 				Quota:         a.Quota,
 				CooldownUntil: a.CooldownUntil,
 				Invalid:       a.Invalid,
+				NoApiAccess:   a.NoApiAccess,
 			})
 		}
 	}
@@ -573,6 +628,7 @@ type SnapshotAccount struct {
 	Quota         quota.Usage         `json:"quota"`
 	CooldownUntil time.Time           `json:"cooldownUntil,omitempty"`
 	Invalid       bool                `json:"invalid,omitempty"`
+	NoApiAccess   bool                `json:"noApiAccess,omitempty"`
 }
 
 // RestoreState applies a persisted state snapshot to accounts whose quota is
@@ -587,6 +643,7 @@ func (r *Registry) RestoreState(snaps []SnapshotAccount) {
 				a.CooldownUntil = s.CooldownUntil
 				a.State = quota.StateRateLimited
 			}
+			a.NoApiAccess = s.NoApiAccess
 		}
 	}
 	r.mu.Unlock()

@@ -552,7 +552,7 @@
   function accountCard(a, d) {
     var cls = 'account-card';
     var stateName = accountStatus(a);
-    if (stateName === 'rate-limited' || stateName === 'invalid key') cls += ' card-red';
+    if (stateName === 'rate-limited' || stateName === 'invalid key' || stateName === 'no api access') cls += ' card-red';
     else if (stateName === 'active') cls += ' card-green';
 
     var providerLabel = (a.provider === 'commandcode') ? 'Command Code' : 'OpenCode Go';
@@ -586,6 +586,7 @@
   function accountStatus(a) {
     if (!a.enabled) return 'paused';
     if (a.invalid) return 'invalid key';
+    if (a.noApiAccess) return 'no api access';
     if (a.state === 'rate-limited') return 'rate-limited';
     if (a.state === 'near-limit') return 'near limit';
     return 'active';
@@ -596,6 +597,7 @@
       case 'active': return 'badge-green';
       case 'near limit': return 'badge-amber';
       case 'paused': return 'badge-grey';
+      case 'no api access': return 'badge-amber';
       default: return 'badge-red';
     }
   }
@@ -710,10 +712,12 @@
     }
     var st = accountStatus(a);
     if (st === 'rate-limited') chips += '<span class="chip chip-red">rate-limited</span>';
+    else if (st === 'no api access') chips += '<span class="chip chip-amber">no api access</span>';
 
     var labels = '';
     if (!a.enabled) labels += '<span class="dt-sub muted">paused</span>';
     if (a.invalid) labels += '<span class="dt-sub err">invalid key</span>';
+    if (a.noApiAccess) labels += '<span class="dt-sub err">no API access (Go plan)</span>';
 
     return '<div class="account-row" draggable="true" data-id="' + escapeHtml(a.id) + '" data-i="' + i + '">' +
       '<span class="drag-handle">' + icon('drag', 18) + '</span>' +

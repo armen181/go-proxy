@@ -165,6 +165,7 @@ class AccountView {
     required this.invalid,
     this.lastChecked,
     this.provider = ProviderKind.opencode,
+    this.noApiAccess = false,
   });
 
   final String id;
@@ -183,6 +184,12 @@ class AccountView {
   final String cooldownLimit;
   final bool invalid;
   final DateTime? lastChecked;
+
+  /// True when the Command Code gateway remembered this account's plan as
+  /// lacking Provider API access ("Your Go plan doesn't include API access").
+  /// Informational — the key is genuine, just not entitled; the account is not
+  /// marked invalid and can still be probed/re-probed.
+  final bool noApiAccess;
 
   bool get rateLimited => state == 'rate-limited' || quota.rolling.rateLimited ||
       quota.weekly.rateLimited || quota.monthly.rateLimited;
@@ -204,6 +211,7 @@ class AccountView {
         cooldownLimit: json['cooldownLimit'] as String? ?? '',
         invalid: json['invalid'] as bool? ?? false,
         lastChecked: DateTime.tryParse(json['lastChecked'] as String? ?? ''),
+        noApiAccess: json['noApiAccess'] as bool? ?? false,
       );
 
   Map<String, dynamic> toJson() => {
@@ -219,6 +227,7 @@ class AccountView {
         'cooldownLimit': cooldownLimit,
         'invalid': invalid,
         if (lastChecked != null) 'lastChecked': lastChecked!.toIso8601String(),
+        'noApiAccess': noApiAccess,
       };
 
   AccountView copyWith({
@@ -234,6 +243,7 @@ class AccountView {
     String? cooldownLimit,
     bool? invalid,
     DateTime? lastChecked,
+    bool? noApiAccess,
   }) =>
       AccountView(
         id: id ?? this.id,
@@ -248,6 +258,7 @@ class AccountView {
         cooldownLimit: cooldownLimit ?? this.cooldownLimit,
         invalid: invalid ?? this.invalid,
         lastChecked: lastChecked ?? this.lastChecked,
+        noApiAccess: noApiAccess ?? this.noApiAccess,
       );
 }
 

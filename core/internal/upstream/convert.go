@@ -58,6 +58,16 @@ type gatewayPart struct {
 	Output   json.RawMessage `json:"output,omitempty"`
 }
 
+// neutralSystemPrompt is sent as the system prompt when the caller sends none.
+// An empty system field makes the gateway splice in the Command Code CLI's own
+// agent preamble (measured 7.6k prompt tokens vs 92 with a system prompt).
+const neutralSystemPrompt = "You are a helpful assistant."
+
+// defaultMaxOutputTokens is applied when the caller sends no max_tokens. The
+// gateway has no default of its own, so omitting it leaves the CLI's ceiling
+// in force.
+const defaultMaxOutputTokens = 64000
+
 // gatewayTool is a gateway tool definition.
 type gatewayTool struct {
 	Name        string          `json:"name"`
@@ -93,7 +103,9 @@ type openAIMessage struct {
 	Role       string `json:"role"`
 	Content    any    `json:"content"` // string | []part | nil
 	ToolCallID string `json:"tool_call_id"`
-	ToolCalls  []struct {
+	// Name is the tool name some callers carry on a tool (result) message.
+	Name      string `json:"name"`
+	ToolCalls []struct {
 		ID       string `json:"id"`
 		Function struct {
 			Name      string `json:"name"`
@@ -186,6 +198,7 @@ func ConvertOpenAIRequest(body []byte) ([]byte, string, error) {
 		return nil, "", err
 	}
 
+	msg, hasSystem := convertMessages(doc.Messages)
 	gb := gatewayBody{
 		Config: gatewayConfig{
 			WorkingDir:    "/",
@@ -206,12 +219,22 @@ func ConvertOpenAIRequest(body []byte) ([]byte, string, error) {
 		Mode:           "agent",
 		Params: gatewayParams{
 			Model:    doc.Model,
-			Messages: convertMessages(doc.Messages),
+			Messages: msg,
 			Stream:   true,
 		},
 	}
+	// No caller system prompt → send the neutral one, never an empty system
+	// (an empty system makes the gateway splice in its own CLI preamble).
+	if !hasSystem {
+		gb.Params.System = neutralSystemPrompt
+	}
 	if doc.MaxTokens > 0 {
 		gb.Params.MaxTokens = doc.MaxTokens
+	} else {
+		// The gateway has no max_tokens default of its own; send the CLI's
+		// 64k ceiling so the caller's turn is not capped by whatever the
+		// gateway's default happens to be (codex-router parity).
+		gb.Params.MaxTokens = defaultMaxOutputTokens
 	}
 	if doc.Temperature != nil {
 		gb.Params.Temperature = doc.Temperature
@@ -232,12 +255,20 @@ func ConvertOpenAIRequest(body []byte) ([]byte, string, error) {
 
 // convertMessages maps OpenAI messages to gateway wire messages. System
 // messages are folded into the first user turn (the gateway assembles its own
-// system prompt server-side).
-func convertMessages(msgs []openAIMessage) []gatewayMessage {
+// system prompt server-side). The returned hasSystem reports whether any
+// system message was present, so the caller can send the neutral prompt when
+// there is none (the gateway splices its own CLI preamble otherwise).
+func convertMessages(msgs []openAIMessage) ([]gatewayMessage, bool) {
 	out := make([]gatewayMessage, 0, len(msgs))
+	hasSystem := false
+	// toolNames remembers assistant tool_call ids → names so tool results can
+	// carry the name (the gateway schema wants it on the result too, and a
+	// tool message often only names the call id).
+	toolNames := make(map[string]string)
 	for _, m := range msgs {
 		switch m.Role {
 		case "system":
+			hasSystem = true
 			text := contentText(m.Content)
 			if len(out) > 0 && out[len(out)-1].Role == "user" {
 				prependSystem(&out[len(out)-1], text)
@@ -250,12 +281,25 @@ func convertMessages(msgs []openAIMessage) []gatewayMessage {
 		case "user":
 			out = append(out, gatewayMessage{Role: "user", Content: convertUserParts(m.Content)})
 		case "assistant":
+			for _, tc := range m.ToolCalls {
+				if tc.ID != "" && tc.Function.Name != "" {
+					toolNames[tc.ID] = tc.Function.Name
+				}
+			}
 			out = append(out, gatewayMessage{Role: "assistant", Content: convertAssistantParts(m)})
 		case "tool":
-			out = append(out, gatewayMessage{Role: "tool", Content: convertToolResultParts(m)})
+			parts := convertToolResultParts(m, toolNames)
+			if len(out) > 0 && out[len(out)-1].Role == "tool" {
+				// Consecutive tool results belong to one gateway tool message
+				// (codex-router parity): separate messages would read to the
+				// model as a series of distinct turns.
+				out[len(out)-1].Content = append(out[len(out)-1].Content, parts...)
+			} else {
+				out = append(out, gatewayMessage{Role: "tool", Content: parts})
+			}
 		}
 	}
-	return out
+	return out, hasSystem
 }
 
 func convertUserParts(c any) []gatewayPart {
@@ -280,10 +324,44 @@ func convertUserParts(c any) []gatewayPart {
 			if img, ok := pm["image_url"].(map[string]any); ok {
 				url = strAny(img["url"])
 			}
-			parts = append(parts, gatewayPart{Type: "image", Image: url, MimeType: "image/png"})
+			parts = append(parts, gatewayPart{Type: "image", Image: url, MimeType: mediaTypeForImage(url)})
 		}
 	}
 	return parts
+}
+
+// mediaTypeForImage derives an image media type from a data: URL prefix or the
+// file extension, so the gateway does not receive a hardcoded (and often
+// wrong) image/png. Falls back to "image/png" only when nothing is derivable.
+func mediaTypeForImage(url string) string {
+	if url == "" {
+		return "image/png"
+	}
+	// data:image/png;base64,... → image/png
+	if i := strings.Index(url, ":"); i >= 0 {
+		rest := url[i+1:]
+		if j := strings.IndexAny(rest, ";,"); j >= 0 {
+			mt := rest[:j]
+			if strings.HasPrefix(mt, "image/") {
+				return mt
+			}
+		}
+	}
+	// .png / .jpg / .jpeg / .gif / .webp → image/*
+	for _, ext := range []string{".png", ".jpg", ".jpeg", ".gif", ".webp"} {
+		if idx := strings.Index(url, ext); idx >= 0 {
+			// The extension counts when it ends the URL or is followed by a
+			// query/fragment (e.g. https://x.com/a.png?size=1).
+			if idx+len(ext) >= len(url) || url[idx+len(ext)] == '?' || url[idx+len(ext)] == '#' {
+				kind := ext[1:]
+				if kind == "jpg" {
+					kind = "jpeg"
+				}
+				return "image/" + kind
+			}
+		}
+	}
+	return "image/png"
 }
 
 func convertAssistantParts(m openAIMessage) []gatewayPart {
@@ -314,7 +392,26 @@ func convertAssistantParts(m openAIMessage) []gatewayPart {
 	return parts
 }
 
-func convertToolResultParts(m openAIMessage) []gatewayPart {
+// toolResultOutput renders one tool result as the gateway's tagged output
+// object. A failed tool is reported with type "error-text" so the turn does
+// not read as if the tool had succeeded with that text. The failure signal:
+// opencode prefixes failed tool results with "Error:" (also used for tool
+// lookup failures, parse failures and exceptions); the Anthropic-shaped
+// {"is_error": true} marker is honored too.
+func toolResultOutput(text string) json.RawMessage {
+	kind := "text"
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if strings.HasPrefix(lower, "error:") || strings.Contains(lower, `"is_error":true`) {
+		kind = "error-text"
+	}
+	return json.RawMessage(mustJSON(map[string]any{"type": kind, "value": text}))
+}
+
+func convertToolResultParts(m openAIMessage, toolNames map[string]string) []gatewayPart {
+	name := m.Name
+	if name == "" {
+		name = toolNames[m.ToolCallID]
+	}
 	parts := []gatewayPart{}
 	content, ok := m.Content.([]any)
 	if !ok {
@@ -322,8 +419,8 @@ func convertToolResultParts(m openAIMessage) []gatewayPart {
 		parts = append(parts, gatewayPart{
 			Type:       "tool-result",
 			ToolCallID: m.ToolCallID,
-			ToolName:   "",
-			Output:     json.RawMessage(mustJSON(map[string]any{"type": "text", "value": text})),
+			ToolName:   name,
+			Output:     toolResultOutput(text),
 		})
 		return parts
 	}
@@ -336,8 +433,8 @@ func convertToolResultParts(m openAIMessage) []gatewayPart {
 		parts = append(parts, gatewayPart{
 			Type:       "tool-result",
 			ToolCallID: m.ToolCallID,
-			ToolName:   "",
-			Output:     json.RawMessage(mustJSON(map[string]any{"type": "text", "value": text})),
+			ToolName:   name,
+			Output:     toolResultOutput(text),
 		})
 	}
 	return parts

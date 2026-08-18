@@ -969,6 +969,7 @@ p { margin: 0; }
 .chip-green { background: rgba(46, 125, 50, .12); color: var(--green); }
 .chip-red { background: rgba(198, 40, 40, .12); color: var(--red); }
 .chip-grey { background: rgba(100, 116, 139, .12); color: var(--muted); }
+.chip-amber { background: rgba(255, 160, 0, .14); color: #b26a00; }
 
 /* subtitle labels */
 .dt-sub { font-size: 12px; }

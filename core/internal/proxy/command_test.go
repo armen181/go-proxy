@@ -88,6 +88,9 @@ func (m *commandMock) handler() http.Handler {
 			}
 			w.WriteHeader(res.status)
 			_, _ = w.Write([]byte(res.body))
+		case "/provider/v1/models":
+			// Entitlement probe: GOAT-plan credential → 200 (entitled).
+			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 		default:
 			m.t.Fatalf("unexpected path %q", r.URL.Path)
 		}
@@ -284,6 +287,46 @@ func TestCommandCodeAuthInvalid(t *testing.T) {
 	}
 	if !a.Invalid {
 		t.Fatalf("acct-a should be marked invalid after 401")
+	}
+}
+
+// TestCommandCodePlanGateRemembers: a /alpha/generate 403 with the plan-gate
+// shape (upgrade_required) marks the account NoApiAccess (NOT invalid) and
+// remembers the key's entitlement, so the next attempt can short-circuit
+// without burning another generate call (surfaced via the account flag).
+func TestCommandCodePlanGateRemembers(t *testing.T) {
+	cm := newCommandMock(t)
+	cm.usageBy["sk-a"] = commandCreditsBody
+	cm.usageBy["sk-b"] = commandCreditsBody
+	// A returns the plan-gate 403 on generate; B serves fine.
+	cm.streamBy["sk-a"] = commandResult{status: 403, body: `{"error":{"type":"upgrade_required","message":"Your Go plan doesn't include API access"}}`}
+	cm.streamBy["sk-b"] = commandResult{status: 200, body: commandStreamOK}
+
+	accts := []config.Account{
+		{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true, Provider: config.ProviderCommandCode},
+		{ID: "acct-b", Name: "B", Key: "sk-b", Enabled: true, Provider: config.ProviderCommandCode},
+	}
+	srv, reg, _, _ := buildCommandProxy(t, cm, accts)
+	ts := setupServer(t, srv)
+
+	resp := doChat(t, ts.URL, `{"model":"commandcode/deepseek/deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d: %s", resp.StatusCode, body)
+	}
+	a, ok := reg.Get("acct-a")
+	if !ok {
+		t.Fatalf("acct-a missing")
+	}
+	if !a.NoApiAccess {
+		t.Fatalf("acct-a should be flagged NoApiAccess after plan-gate 403")
+	}
+	if a.Invalid {
+		t.Fatalf("acct-a must NOT be marked invalid (plan gate ≠ bad key)")
+	}
+	if entitled, known := srv.opts.Command.Entitlement("sk-a"); !known || entitled {
+		t.Fatalf("sk-a should be remembered as not entitled (entitled=%v known=%v)", entitled, known)
 	}
 }
 

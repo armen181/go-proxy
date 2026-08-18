@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -589,7 +590,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 
 		// Success (or stream): pass through, no further retries.
 		if resp.StatusCode < 400 {
-			tokens := s.pipeResponse(w, resp, acct.Provider == config.ProviderCommandCode)
+			tokens := s.pipeResponse(w, resp, acct.Provider == config.ProviderCommandCode, requestIsStreaming(body), model)
 			return resp.StatusCode, acctID, nil, tokens
 		}
 
@@ -599,6 +600,14 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		var uerr *upstream.Error
 		if acct.Provider == config.ProviderCommandCode {
 			uerr = upstream.ParseCommandError(resp, errBody)
+			// A 403 with the plan-gate shape ("upgrade_required" / "Your Go
+			// plan doesn't include API access") is the gateway's honest
+			// entitlement answer: remember it so the UI surfaces the account
+			// as "no API access" and later requests can short-circuit.
+			if s.opts.Command != nil && resp.StatusCode == http.StatusForbidden && upstream.IsPlanGatedError(uerr) {
+				s.opts.Command.RememberNotEntitled(acct.Key)
+				s.opts.Accounts.MarkNoApiAccess(acctID)
+			}
 		} else {
 			uerr = upstream.ParseError(resp, errBody)
 		}
@@ -642,6 +651,17 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 					Message: "AuthError: account key rejected by upstream",
 				})
 			}
+			if i < len(candidates)-1 {
+				continue
+			}
+			writeUpstreamError(w, resp, uerr, errBody)
+			return resp.StatusCode, acctID, uerr, store.Tokens{}
+
+		case acct.Provider == config.ProviderCommandCode && upstream.IsPlanGatedError(uerr):
+			// The gateway says this account's plan has no API access: it can
+			// never serve /alpha/generate, so fail over to the next candidate
+			// (the entitlement was already remembered above). All candidates
+			// plan-gated → pass the last 403 through.
 			if i < len(candidates)-1 {
 				continue
 			}
@@ -779,10 +799,18 @@ func applyAuth(req *http.Request, key string, style upstream.AuthStyle) {
 // pipeResponse streams an upstream response to the client byte-for-byte,
 // flushing after every chunk. It returns parsed token usage if available.
 // Command Code responses (gateway NDJSON) are converted to OpenAI SSE on the
-// fly.
-func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isCommand bool) store.Tokens {
+// fly; a caller that asked for a whole response (stream:false) gets one JSON
+// body assembled from the stream instead of an SSE stream it never asked for.
+func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isCommand bool, streaming bool, model string) store.Tokens {
 	defer resp.Body.Close()
 	copyInferenceHeaders(w.Header(), resp.Header)
+	if isCommand && !streaming {
+		// Non-streaming caller: assemble the chat.completions body from the
+		// converted chunks and write it once, with a real Content-Length
+		// (codex-router relay.mjs:111-130). Headers are not yet committed,
+		// so a mid-stream gateway error can still surface as a 502.
+		return s.pipeCommandNonStreaming(w, resp.StatusCode, model, resp.Body)
+	}
 	if isCommand {
 		w.Header().Set("Content-Type", "text/event-stream")
 	}
@@ -792,9 +820,10 @@ func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isComm
 	if flusher, ok := w.(http.Flusher); ok {
 		fw := &flushWriter{w: w, f: flusher}
 		if isCommand {
-			// Convert gateway NDJSON → OpenAI SSE and sniff usage from the
+			// Convert gateway NDJSON → OpenAI SSE incrementally (first
+			// frame before upstream EOF) and sniff usage from the
 			// converted stream (usage arrives in the finish event).
-			pr := &sniffReader{r: &commandToSSEReader{src: resp.Body}}
+			pr := &sniffReader{r: &commandToSSEReader{src: resp.Body, conv: &upstream.CommandStreamConverter{}}}
 			_, _ = io.Copy(fw, pr)
 			tokens = pr.tokens
 			return tokens
@@ -810,57 +839,315 @@ func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isComm
 	return tokens
 }
 
-// commandToSSEReader adapts the gateway NDJSON stream into an io.Reader of
-// OpenAI SSE frames (data: {...}\n\n ... data: [DONE]). The conversion runs
-// exactly once (on the first Read); subsequent reads drain the buffer.
-type commandToSSEReader struct {
-	src  io.Reader
-	buf  []byte // converted SSE bytes pending delivery
-	done bool
-}
-
-func (r *commandToSSEReader) Read(p []byte) (int, error) {
-	if len(r.buf) > 0 {
-		n := copy(p, r.buf)
-		r.buf = r.buf[n:]
-		return n, nil
-	}
-	if r.done {
-		return 0, io.EOF
-	}
-	r.done = true
-	var sb strings.Builder
+// pipeCommandNonStreaming drains the gateway NDJSON stream, converts it to
+// OpenAI chunks, assembles a single chat.completions body and writes it with
+// Content-Type: application/json + a real Content-Length. A mid-stream
+// gateway error aborts the assembly and surfaces as a 502 JSON error (headers
+// are not yet committed here, so an HTTP error status is still possible).
+func (s *Server) pipeCommandNonStreaming(w http.ResponseWriter, status int, model string, r io.Reader) store.Tokens {
+	// Read the whole gateway stream, converting chunk-by-chunk.
 	conv := &upstream.CommandStreamConverter{}
-	sc := &lineScanner{r: r.src}
+	var content string
+	var finishReason string
+	var usage store.Tokens
+	var toolCalls []map[string]any
+	var errMsg string
+
+	sc := &lineScanner{r: r}
 	sc.scan(func(line string) bool {
 		for _, ev := range conv.FeedLine(line) {
-			sb.WriteString(sseFrame(ev))
+			if e, ok := ev["error"].(map[string]any); ok {
+				errMsg = strAny(e["message"])
+				return true // stop conversion on error
+			}
+			choices, _ := ev["choices"].([]any)
+			if len(choices) == 0 {
+				continue
+			}
+			c0, _ := choices[0].(map[string]any)
+			delta, _ := c0["delta"].(map[string]any)
+			if t, ok := delta["content"].(string); ok {
+				content += t
+			}
+			if t, ok := delta["reasoning_content"].(string); ok {
+				content += t
+			}
+			if tcs, ok := delta["tool_calls"].([]any); ok {
+				for _, tc := range tcs {
+					tm, _ := tc.(map[string]any)
+					args, _ := tm["function"].(map[string]any)
+					toolCalls = append(toolCalls, map[string]any{
+						"id":   strAny(tm["id"]),
+						"type": "function",
+						"function": map[string]any{
+							"name":      strAny(args["name"]),
+							"arguments": strAny(args["arguments"]),
+						},
+					})
+				}
+			}
+			if fr, ok := c0["finish_reason"].(string); ok && fr != "" {
+				finishReason = fr
+			}
+			if u, ok := ev["usage"].(map[string]any); ok {
+				usage = store.Tokens{
+					Input:  intAny(u["prompt_tokens"]),
+					Output: intAny(u["completion_tokens"]),
+					Total:  intAny(u["total_tokens"]),
+				}
+				if d, ok := u["prompt_tokens_details"].(map[string]any); ok {
+					usage.Cached = intAny(d["cached_tokens"])
+				}
+			}
 		}
 		return false
 	})
+	// Any unconverted remainder is a finish chunk.
 	for _, ev := range conv.Finish() {
-		sb.WriteString(sseFrame(ev))
+		choices, _ := ev["choices"].([]any)
+		if len(choices) == 0 {
+			continue
+		}
+		c0, _ := choices[0].(map[string]any)
+		if fr, ok := c0["finish_reason"].(string); ok && fr != "" {
+			finishReason = fr
+		}
+		if u, ok := ev["usage"].(map[string]any); ok {
+			usage = store.Tokens{
+				Input:  intAny(u["prompt_tokens"]),
+				Output: intAny(u["completion_tokens"]),
+				Total:  intAny(u["total_tokens"]),
+			}
+		}
 	}
-	sb.WriteString("data: [DONE]\n\n")
-	out := sb.String()
-	if out == "" {
+	if errMsg != "" {
+		body := map[string]any{"error": map[string]any{"type": "commandcode_generate_error", "message": errMsg}}
+		b, _ := json.Marshal(body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write(b)
+		return store.Tokens{}
+	}
+	if finishReason == "" {
+		finishReason = "stop"
+	}
+	message := map[string]any{"role": "assistant", "content": content}
+	if content == "" && len(toolCalls) == 0 {
+		message["content"] = nil
+	}
+	if len(toolCalls) > 0 {
+		message["tool_calls"] = toolCalls
+	}
+	body := map[string]any{
+		"id":      "chatcmpl-commandcode",
+		"object":  "chat.completion",
+		"model":   model,
+		"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": finishReason}},
+	}
+	if usage.Total > 0 || usage.Input > 0 || usage.Output > 0 {
+		body["usage"] = map[string]any{
+			"prompt_tokens":     usage.Input,
+			"completion_tokens": usage.Output,
+			"total_tokens":      usage.Total,
+		}
+		if usage.Cached > 0 {
+			body["usage"].(map[string]any)["prompt_tokens_details"] = map[string]any{"cached_tokens": usage.Cached}
+		}
+	}
+	b, err := json.Marshal(body)
+	if err != nil {
+		http.Error(w, "failed to assemble response", http.StatusInternalServerError)
+		return store.Tokens{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+	return usage
+}
+
+// commandToSSEReader adapts the gateway NDJSON stream into an io.Reader of
+// OpenAI SSE frames (data: {...}\n\n ... data: [DONE]). It is an incremental
+// pull-reader: each Read consumes only as many upstream bytes as needed to
+// produce the next SSE frame, so the first token reaches the client before
+// the upstream stream has finished (codex-router's readGenerateEvents
+// behavior). A partial line at a chunk boundary is carried in the partial
+// buffer across reads. When the upstream reports EOF the remaining buffer is
+// drained, the converter is finished and the stream terminates with
+// data: [DONE].
+type commandToSSEReader struct {
+	src io.Reader
+	// partial holds bytes that do not yet form a complete NDJSON line.
+	partial []byte
+	conv    *upstream.CommandStreamConverter
+	// frames is the queue of pre-rendered SSE frames pending delivery.
+	frames []string
+	// errMsg is a mid-stream gateway error (emitted as an error frame before
+	// the stream ends, codex-router relay.mjs:138-151).
+	errMsg string
+	// errorFrameQueued reports whether the error frame came from a gateway
+	// error line (as opposed to being synthesized at EOF in drain).
+	errorFrameQueued bool
+	// done is set once upstream EOF has been seen and the terminal frames
+	// have been queued; finished marks that Read returned io.EOF.
+	done     bool
+	finished bool
+}
+
+func (r *commandToSSEReader) Read(p []byte) (int, error) {
+	if r.conv == nil {
+		r.conv = &upstream.CommandStreamConverter{}
+	}
+	if len(r.frames) > 0 {
+		return r.frameNext(p)
+	}
+	if r.finished {
 		return 0, io.EOF
 	}
-	n := copy(p, out)
-	r.buf = []byte(out[n:])
+	for {
+		if r.done {
+			r.finished = true
+			if len(r.frames) == 0 {
+				return 0, io.EOF
+			}
+			return r.frameNext(p)
+		}
+		// Pull the next upstream chunk (4KB) — blocking read.
+		chunk := make([]byte, 4096)
+		n, err := r.src.Read(chunk)
+		if n > 0 {
+			r.ingest(chunk[:n])
+		}
+		if err == io.EOF {
+			r.drain()
+			continue // loop back: pending now has the terminal frames
+		}
+		if err != nil {
+			// Upstream transport error mid-stream: surface an error frame,
+			// then terminate cleanly (codex-router relay.mjs:138-151).
+			if r.errMsg == "" {
+				r.errMsg = err.Error()
+			}
+			r.drain()
+			continue
+		}
+		if len(r.frames) > 0 {
+			return r.frameNext(p)
+		}
+	}
+}
+
+// ingest feeds one upstream chunk into the partial-line buffer and the
+// converter, queueing any produced frames.
+func (r *commandToSSEReader) ingest(chunk []byte) {
+	r.partial = append(r.partial, chunk...)
+	for {
+		idx := bytes.IndexByte(r.partial, '\n')
+		if idx < 0 {
+			break
+		}
+		line := strings.TrimSpace(string(r.partial[:idx]))
+		r.partial = r.partial[idx+1:]
+		if line == "" {
+			continue
+		}
+		for _, ev := range r.conv.FeedLine(line) {
+			r.queue(ev)
+		}
+		if r.errMsg != "" {
+			// A gateway error line was seen: stop consuming further lines.
+			r.partial = nil
+			return
+		}
+	}
+}
+
+// drain handles upstream EOF: convert any trailing partial line, finish the
+// converter (terminal chunk + usage) and append data: [DONE].
+func (r *commandToSSEReader) drain() {
+	if r.done {
+		return
+	}
+	r.done = true
+	if len(r.partial) > 0 {
+		line := strings.TrimSpace(string(r.partial))
+		r.partial = nil
+		if line != "" {
+			for _, ev := range r.conv.FeedLine(line) {
+				r.queue(ev)
+			}
+		}
+	}
+	if r.errMsg == "" {
+		for _, ev := range r.conv.Finish() {
+			r.queue(ev)
+		}
+		r.frames = append(r.frames, "data: [DONE]\n\n")
+		return
+	}
+	if !r.errorFrameQueued {
+		// Mid-stream gateway error: emit an error frame instead of the
+		// normal finish chunk + [DONE]. The AI SDK surfaces error.message to
+		// the caller. (When the gateway error line itself already queued an
+		// error chunk, that one is delivered and nothing more is appended.)
+		r.queue(map[string]any{
+			"error": map[string]any{"type": "api_error", "message": r.errMsg},
+		})
+	}
+}
+
+// queue appends a converted chunk as a pending SSE frame, tracking a
+// mid-stream gateway error so the stream can terminate with an error frame.
+func (r *commandToSSEReader) queue(ev map[string]any) {
+	if e, ok := ev["error"].(map[string]any); ok {
+		if r.errMsg == "" {
+			r.errMsg = strAny(e["message"])
+		}
+		r.errorFrameQueued = true
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	r.frames = append(r.frames, "data: "+string(b)+"\n\n")
+}
+
+// frameNext copies the next pending frame into p, splitting delivery when the
+// frame is larger than p.
+func (r *commandToSSEReader) frameNext(p []byte) (int, error) {
+	frame := r.frames[0]
+	if len(frame) <= len(p) {
+		r.frames = r.frames[1:]
+		return copy(p, frame), nil
+	}
+	// Frame larger than p: deliver a prefix, keep the rest queued.
+	n := copy(p, frame)
+	r.frames[0] = frame[n:]
 	return n, nil
 }
 
-// sseFrame renders one chunk as a data: frame.
-func sseFrame(chunk map[string]any) string {
-	b, err := json.Marshal(chunk)
-	if err != nil {
-		return ""
+// strAny returns v as a string ("" for non-strings).
+func strAny(v any) string {
+	if s, ok := v.(string); ok {
+		return s
 	}
-	return "data: " + string(b) + "\n\n"
+	return ""
 }
 
-// lineScanner splits an io.Reader into lines.
+// intAny returns v as an int (0 for non-numeric).
+func intAny(v any) int {
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	default:
+		return 0
+	}
+}
+
+// lineScanner splits an io.Reader into lines, calling fn per non-empty
+// trimmed line. It returns true as soon as fn returns true.
 type lineScanner struct {
 	r   io.Reader
 	buf []byte

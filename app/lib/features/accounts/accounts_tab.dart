@@ -197,6 +197,17 @@ class _AccountTile extends ConsumerWidget {
                 child: Text('rate-limited',
                     style: TextStyle(fontSize: 10, color: Colors.red.shade800)),
               ),
+            if (account.noApiAccess)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                margin: const EdgeInsets.only(left: 4),
+                decoration: BoxDecoration(
+                  color: Colors.orange.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text('no API access',
+                    style: TextStyle(fontSize: 10, color: Colors.orange.shade900)),
+              ),
           ],
         ),
         subtitle: Row(
@@ -208,6 +219,9 @@ class _AccountTile extends ConsumerWidget {
             if (account.invalid)
               Text('invalid key',
                   style: theme.textTheme.labelSmall?.copyWith(color: Colors.red)),
+            if (account.noApiAccess)
+              Text('no API access (Go plan)',
+                  style: theme.textTheme.labelSmall?.copyWith(color: Colors.orange.shade900)),
           ],
         ),
         trailing: Row(

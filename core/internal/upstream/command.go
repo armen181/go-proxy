@@ -38,6 +38,9 @@ type CommandClient struct {
 	modelsMu sync.RWMutex
 	models   []Model
 	modelsAt time.Time
+	// plan is the per-key entitlement (plan) memory (command_plan.go):
+	// SHA-256 key fingerprints → remembered /provider/v1 entitlement.
+	plan *planCache
 }
 
 // NewCommandClient builds a client with default settings (TLS, no overall
@@ -57,6 +60,7 @@ func NewCommandClient(baseURL string) *CommandClient {
 		http: &http.Client{
 			Transport: tr,
 		},
+		plan: newPlanCache(),
 	}
 }
 
@@ -67,7 +71,7 @@ func NewCommandClientWithClient(baseURL string, hc *http.Client) *CommandClient 
 		baseURL = CommandBaseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	return &CommandClient{baseURL: baseURL, http: hc}
+	return &CommandClient{baseURL: baseURL, http: hc, plan: newPlanCache()}
 }
 
 // BaseURL returns the configured base URL.

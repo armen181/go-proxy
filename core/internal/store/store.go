@@ -59,6 +59,9 @@ type StateAccount struct {
 	Quota         quota.Usage         `json:"quota"`
 	CooldownUntil time.Time           `json:"cooldownUntil,omitempty"`
 	Invalid       bool                `json:"invalid,omitempty"`
+	// NoApiAccess remembers the Command Code plan-gate flag across restarts
+	// (informational; the account is not invalid).
+	NoApiAccess bool `json:"noApiAccess,omitempty"`
 }
 
 // RequestRecord is one proxied request outcome. It never contains prompt

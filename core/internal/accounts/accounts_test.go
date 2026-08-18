@@ -188,6 +188,12 @@ func TestRegistryCommandCodeAdd(t *testing.T) {
 			  "weekly":{"used":2,"cap":35,"exceeded":false,"resetAt":1787552731514}}}`))
 		case "/alpha/usage/summary":
 			_, _ = w.Write([]byte(`{"totalCost":1.5}`))
+		case "/provider/v1/models":
+			// GOAT-plan credential: 200 → entitled (noApiAccess stays false).
+			if r.Header.Get("Authorization") != "Bearer sk-cmd" {
+				t.Fatalf("entitlement auth = %q", r.Header.Get("Authorization"))
+			}
+			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 		default:
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
@@ -206,9 +212,51 @@ func TestRegistryCommandCodeAdd(t *testing.T) {
 	if acct.Quota.Rolling.Percent < 14.2 || acct.Quota.Rolling.Percent > 14.3 {
 		t.Fatalf("rolling percent = %v (want ~14.3)", acct.Quota.Rolling.Percent)
 	}
+	if acct.NoApiAccess {
+		t.Fatalf("entitled key must not be flagged noApiAccess")
+	}
 	refs := reg.PollerAccounts()
 	if len(refs) != 1 || refs[0].Provider != config.ProviderCommandCode {
 		t.Fatalf("PollerAccounts: %+v", refs)
+	}
+}
+
+// TestRegistryCommandCodeAddPlanGated: a commandcode key whose entitlement
+// probe answers 403 upgrade_required is added fine but flagged NoApiAccess.
+func TestRegistryCommandCodeAddPlanGated(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/alpha/billing/credits":
+			_, _ = w.Write([]byte(`{"credits":{"belowThreshold":false,"monthlyCredits":60,"purchasedCredits":0,"freeCredits":0},
+			  "windowLimits":{"limited":true,"fiveHour":{"used":2,"cap":14,"exceeded":false,"resetAt":1786965931514},
+			  "weekly":{"used":2,"cap":35,"exceeded":false,"resetAt":1787552731514}}}`))
+		case "/alpha/usage/summary":
+			_, _ = w.Write([]byte(`{"totalCost":1.5}`))
+		case "/provider/v1/models":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"type":"upgrade_required","message":"Your Go plan doesn't include API access"}}`))
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	command := upstream.NewCommandClientWithClient(srv.URL, &http.Client{})
+	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+
+	acct, err := reg.Add(context.Background(), "GoPlan", "sk-go", true, config.ProviderCommandCode)
+	if err != nil {
+		t.Fatalf("Add commandcode: %v", err)
+	}
+	if !acct.NoApiAccess {
+		t.Fatalf("plan-gated key must be flagged noApiAccess")
+	}
+	if acct.Invalid {
+		t.Fatalf("plan-gated key must NOT be marked invalid")
+	}
+	// The flag also surfaces on List (consulted from the remembered memory).
+	listed, ok := reg.Get(acct.ID)
+	if !ok || !listed.NoApiAccess {
+		t.Fatalf("List/Get must surface NoApiAccess: %+v", listed)
 	}
 }
 

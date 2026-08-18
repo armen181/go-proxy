@@ -782,6 +782,38 @@ void main() {
       // Round-trip through toJson.
       expect(a.toJson()['provider'], 'commandcode');
     });
+
+    test('parses noApiAccess (plan-gated Command Code account)', () {
+      final a = AccountView.fromJson({
+        'id': 'a3',
+        'name': 'GoPlan',
+        'keyMasked': 'cc_…go',
+        'enabled': true,
+        'provider': 'commandcode',
+        'state': 'ok',
+        'noApiAccess': true,
+        'quota': {
+          'rolling': {'status': 'ok', 'percent': 0, 'resetsAt': '2026-08-16T00:00:00Z'},
+          'weekly': {'status': 'ok', 'percent': 0, 'resetsAt': '2026-08-16T00:00:00Z'},
+          'monthly': {'status': 'ok', 'percent': 0, 'resetsAt': '2026-08-16T00:00:00Z'},
+        },
+      });
+      expect(a.noApiAccess, isTrue);
+      // Absent field defaults to false.
+      final b = AccountView.fromJson({
+        'id': 'a4',
+        'name': 'Ok',
+        'keyMasked': 'cc_…ok',
+        'enabled': true,
+        'provider': 'commandcode',
+        'state': 'ok',
+      });
+      expect(b.noApiAccess, isFalse);
+      // Round-trips.
+      expect(a.toJson()['noApiAccess'], isTrue);
+      final c = a.copyWith(noApiAccess: false);
+      expect(c.noApiAccess, isFalse);
+    });
   });
 
   group('AppState CommandCode price resolution', () {

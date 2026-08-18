@@ -161,6 +161,9 @@ func (m *e2eCmdMock) handler() http.Handler {
 				w.WriteHeader(status)
 			}
 			_, _ = w.Write([]byte(stream))
+		case "/provider/v1/models":
+			// Entitlement probe: GOAT-plan credential → 200 (entitled).
+			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 		default:
 			m.t.Fatalf("unexpected path %q", r.URL.Path)
 		}

@@ -138,6 +138,7 @@ func run() error {
 			restore = append(restore, accounts.SnapshotAccount{
 				ID: a.ID, Name: a.Name, Enabled: a.Enabled, Provider: a.Provider,
 				State: a.State, Quota: a.Quota, CooldownUntil: a.CooldownUntil, Invalid: a.Invalid,
+				NoApiAccess: a.NoApiAccess,
 			})
 		}
 		reg.RestoreState(restore)
@@ -309,6 +310,7 @@ func saveState(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
 		out.Accounts = append(out.Accounts, store.StateAccount{
 			ID: s.ID, Name: s.Name, Enabled: s.Enabled, Provider: s.Provider,
 			State: s.State, Quota: s.Quota, CooldownUntil: s.CooldownUntil, Invalid: s.Invalid,
+			NoApiAccess: s.NoApiAccess,
 		})
 	}
 	if err := st.SaveState(out); err != nil {

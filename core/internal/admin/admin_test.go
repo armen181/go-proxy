@@ -1194,6 +1194,12 @@ func TestAdminCommandCodeAccountRoundTrip(t *testing.T) {
 			  "weekly":{"used":2,"cap":35,"exceeded":false,"resetAt":1787552731514}}}`))
 		case "/alpha/usage/summary":
 			_, _ = w.Write([]byte(`{"totalCost":1.5}`))
+		case "/provider/v1/models":
+			// Entitlement probe (plan-gated): GOAT-plan credential → 200.
+			if r.Header.Get("Authorization") != "Bearer sk-cmd" {
+				t.Fatalf("entitlement auth = %q", r.Header.Get("Authorization"))
+			}
+			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 		default:
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
@@ -1258,6 +1264,95 @@ func TestAdminCommandCodeAccountRoundTrip(t *testing.T) {
 	body3 := bodyOf(t, resp3)
 	if !strings.Contains(body3, `"provider":"commandcode"`) {
 		t.Fatalf("state lacks provider field: %s", body3)
+	}
+}
+
+// TestAdminStateNoApiAccess verifies a commandcode account whose entitlement
+// probe answers plan-gated (403 upgrade_required) surfaces noApiAccess in
+// /api/state (and GET account), without being marked invalid.
+func TestAdminStateNoApiAccess(t *testing.T) {
+	cmdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/alpha/billing/credits":
+			_, _ = w.Write([]byte(`{"credits":{"belowThreshold":false,"monthlyCredits":60,"purchasedCredits":0,"freeCredits":0},
+			  "windowLimits":{"limited":true,"fiveHour":{"used":2,"cap":14,"exceeded":false,"resetAt":1786965931514},
+			  "weekly":{"used":2,"cap":35,"exceeded":false,"resetAt":1787552731514}}}`))
+		case "/alpha/usage/summary":
+			_, _ = w.Write([]byte(`{"totalCost":1.5}`))
+		case "/provider/v1/models":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"type":"upgrade_required","message":"Your Go plan doesn't include API access"}}`))
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	t.Cleanup(cmdSrv.Close)
+
+	client := upstream.New(upstream.DefaultBaseURL)
+	command := upstream.NewCommandClientWithClient(cmdSrv.URL, &http.Client{})
+
+	cfg := config.New()
+	live := config.NewLiveConfig(cfg)
+	reg := accounts.NewRegistry(client, command)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	bus := proxy.NewEventBus()
+	srv := New(Options{
+		Token:    testToken,
+		Registry: reg,
+		Router:   rtr,
+		Client:   client,
+		Command:  command,
+		Store:    st,
+		Bus:      bus,
+		Live:     live,
+		Version:  "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/accounts", testToken, map[string]any{
+		"name": "GoPlan", "key": "sk-go-plan", "enabled": true, "provider": "commandcode",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status = %d: %s", resp.StatusCode, bodyOf(t, resp))
+	}
+	created := bodyOf(t, resp)
+	if !strings.Contains(created, `"noApiAccess":true`) {
+		t.Fatalf("created account lacks noApiAccess: %s", created)
+	}
+	if strings.Contains(created, `"invalid":true`) {
+		t.Fatalf("plan-gated account must not be invalid: %s", created)
+	}
+	var id struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal([]byte(created), &id)
+
+	// /api/state must surface it too.
+	resp2 := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	body2 := bodyOf(t, resp2)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("state status = %d", resp2.StatusCode)
+	}
+	if !strings.Contains(body2, `"noApiAccess":true`) {
+		t.Fatalf("state lacks noApiAccess: %.400s", body2)
+	}
+	if strings.Contains(body2, `"invalid":true`) {
+		t.Fatalf("state flags plan-gated account invalid: %.400s", body2)
+	}
+
+	// GET account (single) too.
+	resp3 := authReq(t, http.MethodGet, ts.URL+"/api/accounts/"+id.ID, testToken, nil)
+	body3 := bodyOf(t, resp3)
+	if !strings.Contains(body3, `"noApiAccess":true`) {
+		t.Fatalf("GET account lacks noApiAccess: %s", body3)
 	}
 }
 

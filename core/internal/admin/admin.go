@@ -194,6 +194,11 @@ type AccountView struct {
 	CooldownLimit quota.WindowName    `json:"cooldownLimit"`
 	Invalid       bool                `json:"invalid"`
 	LastChecked   time.Time           `json:"lastChecked"`
+	// NoApiAccess is true when the Command Code gateway remembered this
+	// account's credential as plan-gated ("Your Go plan doesn't include API
+	// access") — the app surfaces it as "no API access" instead of failing at
+	// generation time. Absent for opencode accounts.
+	NoApiAccess bool `json:"noApiAccess,omitempty"`
 }
 
 // accountView renders an account for admin responses. The raw key is included
@@ -211,6 +216,7 @@ func (s *Server) accountView(a accounts.Account, showKeys bool) AccountView {
 		CooldownLimit: a.CooldownLimit,
 		Invalid:       a.Invalid,
 		LastChecked:   a.LastChecked,
+		NoApiAccess:   a.NoApiAccess,
 	}
 	if showKeys {
 		v.Key = a.Key
