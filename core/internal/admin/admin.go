@@ -696,6 +696,10 @@ type userView struct {
 	Token     string    `json:"token,omitempty"`
 	// MonthlyBudget is the user's monthly spend cap in USD (0 = unlimited).
 	MonthlyBudget float64 `json:"monthlyBudget"`
+	// RPM is the user's requests-per-minute cap (0 = unlimited).
+	RPM int `json:"rpm"`
+	// TPM is the user's tokens-per-minute cap (0 = unlimited).
+	TPM int `json:"tpm"`
 }
 
 func (s *Server) userView(u users.User, withToken string) userView {
@@ -703,6 +707,8 @@ func (s *Server) userView(u users.User, withToken string) userView {
 		ID: u.ID, Name: u.Name, Enabled: u.Enabled,
 		CreatedAt: u.CreatedAt, LastSeen: u.LastSeen,
 		MonthlyBudget: u.MonthlyBudget,
+		RPM:           u.RPM,
+		TPM:           u.TPM,
 	}
 	if withToken != "" {
 		v.Token = withToken
@@ -729,6 +735,8 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 			Name          string   `json:"name"`
 			Enabled       *bool    `json:"enabled"`
 			MonthlyBudget *float64 `json:"monthlyBudget"`
+			RPM           *int     `json:"rpm"`
+			TPM           *int     `json:"tpm"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -742,7 +750,14 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		if body.MonthlyBudget != nil && *body.MonthlyBudget > 0 {
 			budget = *body.MonthlyBudget
 		}
-		u, token, err := s.opts.Users.Create(body.Name, enabled, budget)
+		rpm, tpm := 0, 0
+		if body.RPM != nil {
+			rpm = *body.RPM
+		}
+		if body.TPM != nil {
+			tpm = *body.TPM
+		}
+		u, token, err := s.opts.Users.Create(body.Name, enabled, budget, rpm, tpm)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -808,12 +823,14 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 			Name          *string  `json:"name"`
 			Enabled       *bool    `json:"enabled"`
 			MonthlyBudget *float64 `json:"monthlyBudget"`
+			RPM           *int     `json:"rpm"`
+			TPM           *int     `json:"tpm"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		u, err := s.opts.Users.Update(id, body.Name, body.Enabled, body.MonthlyBudget)
+		u, err := s.opts.Users.Update(id, body.Name, body.Enabled, body.MonthlyBudget, body.RPM, body.TPM)
 		if err != nil {
 			if errors.Is(err, users.ErrNotFound) {
 				http.NotFound(w, r)

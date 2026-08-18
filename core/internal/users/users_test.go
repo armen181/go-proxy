@@ -12,7 +12,7 @@ func TestRegistryCRUDAndTokens(t *testing.T) {
 	reg := NewRegistry()
 
 	// Create returns the plaintext token once.
-	u, token, err := reg.Create("Alice", true, 0)
+	u, token, err := reg.Create("Alice", true, 0, 0, 0)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -45,7 +45,7 @@ func TestRegistryCRUDAndTokens(t *testing.T) {
 	}
 
 	// Update toggles enabled.
-	if _, err := reg.Update(u.ID, nil, boolPtr(false), nil); err != nil {
+	if _, err := reg.Update(u.ID, nil, boolPtr(false), nil, nil, nil); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	if id := reg.ByToken(token); id != "" {
@@ -58,7 +58,7 @@ func TestRegistryCRUDAndTokens(t *testing.T) {
 
 	// Regenerate invalidates the old token.
 	// (Re-enable first — the user was disabled above.)
-	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil); err != nil {
+	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil, nil, nil); err != nil {
 		t.Fatalf("re-enable: %v", err)
 	}
 	newTok, err := reg.RegenerateToken(u.ID)
@@ -114,7 +114,7 @@ func TestMonthlyBudgetWiring(t *testing.T) {
 	reg := NewRegistry()
 
 	// Create with a budget.
-	u, _, err := reg.Create("Budgeted", true, 25.0)
+	u, _, err := reg.Create("Budgeted", true, 25.0, 0, 0)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestMonthlyBudgetWiring(t *testing.T) {
 	}
 
 	// Create without a budget defaults to 0 (unlimited).
-	free, _, err := reg.Create("Free", true, 0)
+	free, _, err := reg.Create("Free", true, 0, 0, 0)
 	if err != nil {
 		t.Fatalf("create free: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestMonthlyBudgetWiring(t *testing.T) {
 	}
 
 	// Update patches the budget.
-	if _, err := reg.Update(u.ID, nil, nil, floatPtr(40)); err != nil {
+	if _, err := reg.Update(u.ID, nil, nil, floatPtr(40), nil, nil); err != nil {
 		t.Fatalf("update budget: %v", err)
 	}
 	got, _ = reg.Get(u.ID)
@@ -145,7 +145,7 @@ func TestMonthlyBudgetWiring(t *testing.T) {
 	}
 
 	// nil keeps the current value.
-	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil); err != nil {
+	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil, nil, nil); err != nil {
 		t.Fatalf("update nil budget: %v", err)
 	}
 	got, _ = reg.Get(u.ID)
@@ -154,7 +154,7 @@ func TestMonthlyBudgetWiring(t *testing.T) {
 	}
 
 	// Negative clamps to 0 (unlimited).
-	if _, err := reg.Update(u.ID, nil, nil, floatPtr(-5)); err != nil {
+	if _, err := reg.Update(u.ID, nil, nil, floatPtr(-5), nil, nil); err != nil {
 		t.Fatalf("update negative budget: %v", err)
 	}
 	got, _ = reg.Get(u.ID)
@@ -212,3 +212,172 @@ func TestMonthlySpend(t *testing.T) {
 func boolPtr(b bool) *bool { return &b }
 
 func floatPtr(f float64) *float64 { return &f }
+
+func intPtr(i int) *int { return &i }
+
+// TestRateLimitAllow covers the Allow rate limiter: under-limit requests are
+// allowed and counted, at-limit requests are rejected with retry-after, TPM
+// accumulates token estimates, and the RPM bucket resets across a minute
+// boundary (deterministic via the injected clock).
+func TestRateLimitAllow(t *testing.T) {
+	reg := NewRegistry()
+	reg.ApplyConfig(&config.Config{Users: []config.User{
+		{ID: "u1", Name: "RPM1", TokenHash: HashToken("tok-1"), Enabled: true, RPM: 2},
+		{ID: "u2", Name: "TPM", TokenHash: HashToken("tok-2"), Enabled: true, TPM: 100},
+		{ID: "u3", Name: "Free", TokenHash: HashToken("tok-3"), Enabled: true},
+	}})
+
+	base := time.Date(2026, 8, 18, 12, 0, 30, 0, time.UTC) // :30 → retryAfter 30
+
+	// Under the RPM cap → allowed.
+	if ok, ra := reg.allowAt("u1", 0, base); !ok || ra != 0 {
+		t.Fatalf("1st rpm: ok=%v ra=%d, want true/0", ok, ra)
+	}
+	if ok, _ := reg.allowAt("u1", 0, base); !ok {
+		t.Fatalf("2nd rpm: want allowed")
+	}
+	// At the cap → rejected with seconds until rollover (30s in).
+	if ok, ra := reg.allowAt("u1", 0, base); ok || ra != 30 {
+		t.Fatalf("3rd rpm: ok=%v ra=%d, want false/30", ok, ra)
+	}
+
+	// TPM accumulates estimates: 2×50 allowed, third (50) pushes past 100.
+	if ok, _ := reg.allowAt("u2", 50, base); !ok {
+		t.Fatalf("tpm 1st: want allowed")
+	}
+	if ok, _ := reg.allowAt("u2", 50, base); !ok {
+		t.Fatalf("tpm 2nd: want allowed")
+	}
+	if ok, ra := reg.allowAt("u2", 50, base); ok || ra != 30 {
+		t.Fatalf("tpm 3rd: ok=%v ra=%d, want false/30", ok, ra)
+	}
+	// Rejected requests must NOT increment the token count.
+	if ok, _ := reg.allowAt("u2", 50, base); ok {
+		t.Fatalf("tpm after reject: still allowed")
+	}
+
+	// Unlimited user is always allowed.
+	for i := 0; i < 5; i++ {
+		if ok, _ := reg.allowAt("u3", 100000, base); !ok {
+			t.Fatalf("free user rejected")
+		}
+	}
+	// Unknown user is always allowed.
+	if ok, _ := reg.allowAt("ghost", 999, base); !ok {
+		t.Fatalf("unknown user rejected")
+	}
+
+	// Minute boundary: the RPM bucket resets (same second, next minute).
+	next := base.Add(time.Minute)
+	if ok, _ := reg.allowAt("u1", 0, next); !ok {
+		t.Fatalf("rpm after minute rollover: want allowed")
+	}
+	if ok, _ := reg.allowAt("u1", 0, next); !ok {
+		t.Fatalf("rpm 2nd after rollover: want allowed")
+	}
+	if ok, ra := reg.allowAt("u1", 0, next); ok || ra != 30 {
+		t.Fatalf("rpm 3rd after rollover: ok=%v ra=%d, want false/30", ok, ra)
+	}
+
+	// Retry-after varies with the second within the minute (u2's TPM bucket
+	// still sits in the 12:00 minute from the checks above: 100 tokens used).
+	towardEnd := time.Date(2026, 8, 18, 12, 0, 59, 0, time.UTC)
+	if ok, ra := reg.allowAt("u2", 1, towardEnd); ok || ra != 1 {
+		t.Fatalf("tpm toward end of minute: ok=%v ra=%d, want false/1", ok, ra)
+	}
+}
+
+// TestRateLimitWiring covers the rpm/tpm round trip through Create, Update
+// (nil keeps, negative clamps), ApplyConfig and ConfigUsers.
+func TestRateLimitWiring(t *testing.T) {
+	reg := NewRegistry()
+
+	// Create with limits.
+	u, _, err := reg.Create("Limited", true, 0, 10, 10000)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if u.RPM != 10 || u.TPM != 10000 {
+		t.Fatalf("created limits rpm=%d tpm=%d, want 10/10000", u.RPM, u.TPM)
+	}
+	got, _ := reg.Get(u.ID)
+	if got.RPM != 10 || got.TPM != 10000 {
+		t.Fatalf("stored limits rpm=%d tpm=%d", got.RPM, got.TPM)
+	}
+
+	// Create without limits defaults to 0 (unlimited).
+	free, _, err := reg.Create("Free", true, 0, 0, 0)
+	if err != nil {
+		t.Fatalf("create free: %v", err)
+	}
+	if free.RPM != 0 || free.TPM != 0 {
+		t.Fatalf("default limits rpm=%d tpm=%d, want 0/0", free.RPM, free.TPM)
+	}
+
+	// Update patches the limits.
+	if _, err := reg.Update(u.ID, nil, nil, nil, intPtr(20), intPtr(20000)); err != nil {
+		t.Fatalf("update limits: %v", err)
+	}
+	got, _ = reg.Get(u.ID)
+	if got.RPM != 20 || got.TPM != 20000 {
+		t.Fatalf("updated limits rpm=%d tpm=%d, want 20/20000", got.RPM, got.TPM)
+	}
+
+	// nil keeps the current values.
+	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil, nil, nil); err != nil {
+		t.Fatalf("update nil limits: %v", err)
+	}
+	got, _ = reg.Get(u.ID)
+	if got.RPM != 20 || got.TPM != 20000 {
+		t.Fatalf("nil limits clobbered: rpm=%d tpm=%d", got.RPM, got.TPM)
+	}
+
+	// Negative clamps to 0 (unlimited).
+	if _, err := reg.Update(u.ID, nil, nil, nil, intPtr(-5), intPtr(-1)); err != nil {
+		t.Fatalf("update negative limits: %v", err)
+	}
+	got, _ = reg.Get(u.ID)
+	if got.RPM != 0 || got.TPM != 0 {
+		t.Fatalf("negative limits = rpm=%d tpm=%d, want 0/0", got.RPM, got.TPM)
+	}
+
+	// ApplyConfig reads the limits from config.User.
+	cfg := config.New()
+	cfg.Users = []config.User{
+		{ID: "c1", Name: "Cfg", TokenHash: HashToken("tok-cfg"), Enabled: true, RPM: 7, TPM: 700},
+	}
+	reg2 := NewRegistry()
+	reg2.ApplyConfig(cfg)
+	c1, ok := reg2.Get("c1")
+	if !ok || c1.RPM != 7 || c1.TPM != 700 {
+		t.Fatalf("ApplyConfig limits = %+v, ok=%v", c1, ok)
+	}
+
+	// ConfigUsers writes them back.
+	out := reg2.ConfigUsers()
+	if len(out) != 1 || out[0].RPM != 7 || out[0].TPM != 700 {
+		t.Fatalf("ConfigUsers limits = %+v", out)
+	}
+
+	// Delete resets the limiter state (a fresh Allow is granted).
+	reg3 := NewRegistry()
+	reg3.ApplyConfig(&config.Config{Users: []config.User{
+		{ID: "d1", Name: "D", TokenHash: HashToken("tok-d"), Enabled: true, RPM: 1},
+	}})
+	if ok, _ := reg3.allowAt("d1", 0, base()); !ok {
+		t.Fatalf("first allow rejected")
+	}
+	if ok, _ := reg3.allowAt("d1", 0, base()); ok {
+		t.Fatalf("second allow should be rejected at rpm=1")
+	}
+	if err := reg3.Delete("d1"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if ok, _ := reg3.allowAt("d1", 0, base()); !ok {
+		t.Fatalf("allow after delete should pass (unknown user)")
+	}
+}
+
+func base() time.Time {
+	return time.Date(2026, 8, 18, 12, 0, 30, 0, time.UTC)
+}

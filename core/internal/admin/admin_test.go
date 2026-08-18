@@ -1356,14 +1356,14 @@ func TestAdminStatsOverlaysMonthlyBudget(t *testing.T) {
 	// Give u1 a budget in the registry.
 	u1, _ := userReg.Get("u1")
 	if u1.ID == "" {
-		u, _, err := userReg.Create("Alice", true, 30.0)
+		u, _, err := userReg.Create("Alice", true, 30.0, 0, 0)
 		if err != nil {
 			t.Fatalf("create u1: %v", err)
 		}
 		u1 = u
 	}
 	// Ensure u1 exists in the registry with the budget.
-	if _, err := userReg.Update(u1.ID, nil, nil, float64Ptr(30.0)); err != nil {
+	if _, err := userReg.Update(u1.ID, nil, nil, float64Ptr(30.0), nil, nil); err != nil {
 		t.Fatalf("set budget: %v", err)
 	}
 
@@ -1397,6 +1397,74 @@ func TestAdminStatsOverlaysMonthlyBudget(t *testing.T) {
 	}
 	if us.MonthlyBudget != 30.0 {
 		t.Fatalf("monthlyBudget = %v, want 30", us.MonthlyBudget)
+	}
+}
+
+// TestAdminUsersRateLimits covers the rpm/tpm wire path: create with limits,
+// update them (absent field keeps the current value), and presence in the
+// /api/users list.
+func TestAdminUsersRateLimits(t *testing.T) {
+	srv, _ := buildAdminWithUsers(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Create with rate limits.
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/users", testToken, map[string]any{
+		"name": "Limited", "rpm": 10, "tpm": 10000,
+	})
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status %d: %s", resp.StatusCode, body)
+	}
+	var created struct {
+		ID  string `json:"id"`
+		RPM int    `json:"rpm"`
+		TPM int    `json:"tpm"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if created.RPM != 10 || created.TPM != 10000 {
+		t.Fatalf("created rpm/tpm = %d/%d, want 10/10000", created.RPM, created.TPM)
+	}
+
+	// Create without limits defaults to 0.
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/users", testToken, map[string]any{
+		"name": "Free",
+	})
+	body = bodyOf(t, resp)
+	var free struct {
+		RPM int `json:"rpm"`
+		TPM int `json:"tpm"`
+	}
+	_ = json.Unmarshal([]byte(body), &free)
+	if free.RPM != 0 || free.TPM != 0 {
+		t.Fatalf("default rpm/tpm = %d/%d, want 0/0", free.RPM, free.TPM)
+	}
+
+	// List includes the limits.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/users", testToken, nil)
+	body = bodyOf(t, resp)
+	if !strings.Contains(body, `"rpm":10`) || !strings.Contains(body, `"tpm":10000`) {
+		t.Fatalf("list missing limits: %.800s", body)
+	}
+
+	// PATCH updates the limits.
+	resp = authReq(t, http.MethodPatch, ts.URL+"/api/users/"+created.ID, testToken, map[string]any{
+		"rpm": 20, "tpm": 20000,
+	})
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 || !strings.Contains(body, `"rpm":20`) || !strings.Contains(body, `"tpm":20000`) {
+		t.Fatalf("patch limits failed: %d %s", resp.StatusCode, body)
+	}
+
+	// Absent fields keep the current values.
+	resp = authReq(t, http.MethodPatch, ts.URL+"/api/users/"+created.ID, testToken, map[string]any{
+		"enabled": true,
+	})
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 || !strings.Contains(body, `"rpm":20`) || !strings.Contains(body, `"tpm":20000`) {
+		t.Fatalf("patch without limits clobbered them: %d %s", resp.StatusCode, body)
 	}
 }
 

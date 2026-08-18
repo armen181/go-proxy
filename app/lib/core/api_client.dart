@@ -319,28 +319,40 @@ class AdminApiClient {
   }
 
   /// Creates a user; the plaintext [token] is returned exactly once.
-  /// [monthlyBudget] is the user's monthly spend cap in USD (0 = unlimited).
+  /// [monthlyBudget] is the user's monthly spend cap in USD (0 = unlimited);
+  /// [rpm]/[tpm] are the requests-per-minute and tokens-per-minute caps
+  /// (0 = unlimited).
   Future<UserView> createUser({
     required String name,
     bool enabled = true,
     double monthlyBudget = 0,
+    int rpm = 0,
+    int tpm = 0,
   }) async {
     final data = await _request(() => _dio.post('/api/users', data: {
           'name': name,
           'enabled': enabled,
           if (monthlyBudget > 0) 'monthlyBudget': monthlyBudget,
+          if (rpm > 0) 'rpm': rpm,
+          if (tpm > 0) 'tpm': tpm,
         }));
     return UserView.fromJson(data as Map<String, dynamic>);
   }
 
-  /// Updates a user (name / enabled / monthlyBudget). A non-null
-  /// [monthlyBudget] is sent so the core can clear it to 0 (unlimited).
+  /// Updates a user (name / enabled / monthlyBudget / rpm / tpm). A non-null
+  /// value is sent so the core can clear it to 0 (unlimited).
   Future<UserView> updateUser(String id,
-      {String? name, bool? enabled, double? monthlyBudget}) async {
+      {String? name,
+      bool? enabled,
+      double? monthlyBudget,
+      int? rpm,
+      int? tpm}) async {
     final data = await _request(() => _dio.patch('/api/users/$id', data: {
           'name': ?name,
           'enabled': ?enabled,
           'monthlyBudget': ?monthlyBudget,
+          'rpm': ?rpm,
+          'tpm': ?tpm,
         }));
     return UserView.fromJson(data as Map<String, dynamic>);
   }

@@ -453,6 +453,87 @@ func TestIntegrationBudgetNotReached(t *testing.T) {
 	}
 }
 
+// TestIntegrationRateLimit verifies the per-user requests-per-minute
+// enforcement: a user with RPM=1 is served on the first request and rejected
+// with 429 + Retry-After on the second, with no upstream call for the blocked
+// request.
+func TestIntegrationRateLimit(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, st, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+
+	userReg := users.NewRegistry()
+	userReg.ApplyConfig(&config.Config{Users: []config.User{{
+		ID: "u1", Name: "Limited", TokenHash: users.HashToken("limit-token"),
+		Enabled: true, RPM: 1,
+	}}})
+	srv.opts.Users = userReg
+
+	ts := setupServer(t, srv)
+
+	do := func() *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer limit-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("proxy request: %v", err)
+		}
+		return resp
+	}
+
+	// First request: within the limit → 200.
+	resp := do()
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("first status = %d, want 200: %s", resp.StatusCode, body)
+	}
+	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
+		t.Fatalf("upstream calls = %d, want 1 for the allowed request", z.callsFor("/v1/chat/completions:sk-a"))
+	}
+
+	// Second request: over the limit → 429, Retry-After set, no upstream call.
+	resp = do()
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second status = %d, want 429: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "RateLimitExceededError") {
+		t.Fatalf("body missing RateLimitExceededError: %s", body)
+	}
+	if !strings.Contains(string(body), "user rate limit exceeded") {
+		t.Fatalf("body missing rate-limit message: %s", body)
+	}
+	if ra := resp.Header.Get("Retry-After"); ra == "" {
+		t.Fatalf("retry-after header missing on 429")
+	}
+	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
+		t.Fatalf("upstream called despite rate-limit block: %d", z.callsFor("/v1/chat/completions:sk-a"))
+	}
+
+	// The blocked request is recorded (429 + error, attributed to u1).
+	recs, err := st.Log.Recent(0)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	blocked := recs[0]
+	if blocked.Status != http.StatusTooManyRequests {
+		t.Fatalf("blocked record status = %d, want 429", blocked.Status)
+	}
+	if blocked.UserID != "u1" {
+		t.Fatalf("blocked record user = %q, want u1", blocked.UserID)
+	}
+	if !strings.Contains(blocked.Error, "user rate limit exceeded") {
+		t.Fatalf("blocked record error = %q", blocked.Error)
+	}
+}
+
 // TestIntegrationModelsServed verifies the model catalog passes through.
 func TestIntegrationModelsServed(t *testing.T) {
 	z := newZenMock(t)

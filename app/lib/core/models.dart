@@ -671,6 +671,8 @@ class UserView {
     this.lastSeen,
     this.token,
     this.monthlyBudget = 0,
+    this.rpm = 0,
+    this.tpm = 0,
   });
 
   final String id;
@@ -683,6 +685,12 @@ class UserView {
   /// The user's monthly spend cap in USD (0 = unlimited).
   final double monthlyBudget;
 
+  /// The user's requests-per-minute cap (0 = unlimited).
+  final int rpm;
+
+  /// The user's tokens-per-minute cap (0 = unlimited).
+  final int tpm;
+
   factory UserView.fromJson(Map<String, dynamic> json) => UserView(
         id: json['id'] as String? ?? '',
         name: json['name'] as String? ?? '',
@@ -691,6 +699,8 @@ class UserView {
         lastSeen: DateTime.tryParse(json['lastSeen'] as String? ?? ''),
         token: json['token'] as String?,
         monthlyBudget: (json['monthlyBudget'] as num?)?.toDouble() ?? 0,
+        rpm: (json['rpm'] as num?)?.toInt() ?? 0,
+        tpm: (json['tpm'] as num?)?.toInt() ?? 0,
       );
 
   Map<String, dynamic> toJson() => {
@@ -701,9 +711,18 @@ class UserView {
         if (lastSeen != null) 'lastSeen': lastSeen!.toIso8601String(),
         if (token != null) 'token': token,
         if (monthlyBudget > 0) 'monthlyBudget': monthlyBudget,
+        if (rpm > 0) 'rpm': rpm,
+        if (tpm > 0) 'tpm': tpm,
       };
 
-  UserView copyWith({String? name, bool? enabled, String? token, double? monthlyBudget}) =>
+  UserView copyWith({
+    String? name,
+    bool? enabled,
+    String? token,
+    double? monthlyBudget,
+    int? rpm,
+    int? tpm,
+  }) =>
       UserView(
         id: id,
         name: name ?? this.name,
@@ -712,6 +731,8 @@ class UserView {
         lastSeen: lastSeen,
         token: token ?? this.token,
         monthlyBudget: monthlyBudget ?? this.monthlyBudget,
+        rpm: rpm ?? this.rpm,
+        tpm: tpm ?? this.tpm,
       );
 }
 

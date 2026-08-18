@@ -92,6 +92,20 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 		}
 	}
 
+	// 3b. Per-user rate limits (requests/minute + tokens/minute): the request
+	// is rejected with 429 before routing when the user's RPM or TPM cap for
+	// the current minute is exhausted. The token count is a cheap estimate
+	// derived from the request body (see estimateInputTokens).
+	if rec.UserID != "" && s.opts.Users != nil {
+		if allowed, retryAfter := s.opts.Users.Allow(rec.UserID, estimateInputTokens(body)); !allowed {
+			writeRateLimitExceeded(w, retryAfter)
+			rec.Status = http.StatusTooManyRequests
+			rec.Error = fmt.Sprintf("user rate limit exceeded (retry in %ds)", retryAfter)
+			s.finish(rec, start)
+			return
+		}
+	}
+
 	// 4. Pick the first candidate.
 	pick := s.opts.Router.Pick(routeModel)
 	if pick.AccountID == "" {
@@ -553,6 +567,57 @@ func writeBudgetExceeded(w http.ResponseWriter) {
 			"message": "user monthly budget exceeded",
 		},
 	})
+}
+
+// writeRateLimitExceeded renders the per-user rate-limit rejection as a 429
+// JSON error with a Retry-After header (seconds until the minute bucket
+// rolls over).
+func writeRateLimitExceeded(w http.ResponseWriter, retryAfterSecs int) {
+	if retryAfterSecs < 1 {
+		retryAfterSecs = 1
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfterSecs))
+	w.WriteHeader(http.StatusTooManyRequests)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"type":    "RateLimitExceededError",
+			"message": fmt.Sprintf("user rate limit exceeded (retry in %ds)", retryAfterSecs),
+		},
+	})
+}
+
+// estimateInputTokens returns a cheap estimate of the request's input tokens
+// for the TPM rate limit: the JSON message content lengths (chars) divided by
+// 4, capped at 1000 so a single request can never dominate the whole minute.
+// When the body has no parseable messages the estimate falls back to 1000.
+func estimateInputTokens(body []byte) int {
+	var doc struct {
+		Messages []struct {
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return 1000
+	}
+	if len(doc.Messages) == 0 {
+		return 1000
+	}
+	var chars int
+	for _, m := range doc.Messages {
+		chars += len(m.Content)
+	}
+	if chars == 0 {
+		return 1000
+	}
+	tokens := chars / 4
+	if tokens > 1000 {
+		tokens = 1000
+	}
+	if tokens < 1 {
+		tokens = 1
+	}
+	return tokens
 }
 
 // proxyToken returns the optional enforcement token.

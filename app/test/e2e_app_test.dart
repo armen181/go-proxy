@@ -258,12 +258,18 @@ class _FakeNotifier extends AppStateNotifier {
 
   @override
   Future<UserView> createUser(
-      {required String name, bool enabled = true, double monthlyBudget = 0}) async {
+      {required String name,
+      bool enabled = true,
+      double monthlyBudget = 0,
+      int rpm = 0,
+      int tpm = 0}) async {
     final created = UserView(
         id: 'u-new',
         name: name,
         enabled: enabled,
         monthlyBudget: monthlyBudget,
+        rpm: rpm,
+        tpm: tpm,
         token: 'tok-new-xyz');
     _set(cur.copyWith(users: [created, ...cur.users]));
     return created;
@@ -279,11 +285,20 @@ class _FakeNotifier extends AppStateNotifier {
 
   @override
   Future<void> updateUser(String id,
-      {String? name, bool? enabled, double? monthlyBudget}) async {
+      {String? name,
+      bool? enabled,
+      double? monthlyBudget,
+      int? rpm,
+      int? tpm}) async {
     _set(cur.copyWith(
         users: cur.users
             .map((u) => u.id == id
-                ? u.copyWith(name: name, enabled: enabled, monthlyBudget: monthlyBudget)
+                ? u.copyWith(
+                    name: name,
+                    enabled: enabled,
+                    monthlyBudget: monthlyBudget,
+                    rpm: rpm,
+                    tpm: tpm)
                 : u)
             .toList()));
   }

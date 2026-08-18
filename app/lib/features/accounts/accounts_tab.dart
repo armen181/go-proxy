@@ -410,6 +410,65 @@ class _UsersPane extends ConsumerWidget {
     }
   }
 
+  /// Edits the user's rate limits (RPM / TPM; 0 = unlimited).
+  Future<void> _editLimits(BuildContext context, WidgetRef ref, UserView user) async {
+    final rpmController =
+        TextEditingController(text: user.rpm > 0 ? '${user.rpm}' : '');
+    final tpmController =
+        TextEditingController(text: user.tpm > 0 ? '${user.tpm}' : '');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Rate limits — ${user.name}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: rpmController,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: 'Requests per minute (RPM)',
+                hintText: '0 = unlimited',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: tpmController,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: 'Tokens per minute (TPM)',
+                hintText: '0 = unlimited',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final rpm = int.tryParse(rpmController.text.trim()) ?? 0;
+    final tpm = int.tryParse(tpmController.text.trim()) ?? 0;
+    try {
+      await ref
+          .read(stateProvider.notifier)
+          .updateUser(user.id, rpm: rpm < 0 ? 0 : rpm, tpm: tpm < 0 ? 0 : tpm);
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Save failed: $e')));
+      }
+    }
+  }
+
   Future<void> _regenerate(BuildContext context, WidgetRef ref, UserView user) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -520,7 +579,8 @@ class _UsersPane extends ConsumerWidget {
                             subtitle: Text(
                               '${u.lastSeen == null ? 'never used' : 'last seen ${u.lastSeen!.toLocal()}'
                                   } · created ${u.createdAt?.toLocal().toIso8601String() ?? '—'}'
-                              '${u.monthlyBudget > 0 ? ' · budget \$${u.monthlyBudget.toStringAsFixed(0)}/mo' : ''}',
+                              '${u.monthlyBudget > 0 ? ' · budget \$${u.monthlyBudget.toStringAsFixed(0)}/mo' : ''}'
+                              '${u.rpm > 0 || u.tpm > 0 ? ' · rpm ${u.rpm} · tpm ${u.tpm}' : ''}',
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                             trailing: PopupMenuButton<String>(
@@ -532,6 +592,8 @@ class _UsersPane extends ConsumerWidget {
                                         enabled: !u.enabled);
                                   case 'budget':
                                     await _editBudget(context, ref, u);
+                                  case 'limits':
+                                    await _editLimits(context, ref, u);
                                   case 'regenerate':
                                     await _regenerate(context, ref, u);
                                   case 'delete':
@@ -566,6 +628,11 @@ class _UsersPane extends ConsumerWidget {
                                     child: Text(u.monthlyBudget > 0
                                         ? 'Edit budget (\$${u.monthlyBudget.toStringAsFixed(0)})'
                                         : 'Set monthly budget')),
+                                PopupMenuItem(
+                                    value: 'limits',
+                                    child: Text(u.rpm > 0 || u.tpm > 0
+                                        ? 'Edit limits (rpm ${u.rpm} · tpm ${u.tpm})'
+                                        : 'Set rate limits')),
                                 const PopupMenuItem(
                                     value: 'regenerate',
                                     child: Text('Regenerate token')),

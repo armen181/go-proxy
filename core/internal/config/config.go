@@ -90,6 +90,10 @@ type User struct {
 	CreatedAt string `json:"createdAt,omitempty"`
 	// MonthlyBudget is the user's monthly spend cap in USD (0 = unlimited).
 	MonthlyBudget float64 `json:"monthlyBudget,omitempty"`
+	// RPM is the user's requests-per-minute cap (0 = unlimited).
+	RPM int `json:"rpm,omitempty"`
+	// TPM is the user's tokens-per-minute cap (0 = unlimited).
+	TPM int `json:"tpm,omitempty"`
 }
 
 // RoutingRule pins a model (or "*" for the wildcard rule) to an ordered

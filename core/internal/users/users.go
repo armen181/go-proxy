@@ -33,6 +33,19 @@ type User struct {
 	LastSeen time.Time `json:"lastSeen,omitempty"`
 	// MonthlyBudget is the user's monthly spend cap in USD (0 = unlimited).
 	MonthlyBudget float64 `json:"monthlyBudget"`
+	// RPM is the user's requests-per-minute cap (0 = unlimited).
+	RPM int `json:"rpm"`
+	// TPM is the user's tokens-per-minute cap (0 = unlimited).
+	TPM int `json:"tpm"`
+}
+
+// limiter is the in-memory per-user rate-limit state: one minute bucket
+// holding the request count and token count. Only the current minute is kept.
+type limiter struct {
+	mu        sync.Mutex
+	minute    int64 // unix/60 of the bucket below
+	rpmHits   int
+	tpmTokens int
 }
 
 // Registry is the concurrency-safe user store.
@@ -44,6 +57,8 @@ type Registry struct {
 	// attribution on the proxy path.
 	tokenIndex map[string]string
 	onChange   func()
+	// limits holds one limiter per user id (created lazily, small).
+	limits map[string]*limiter
 }
 
 // NewRegistry builds an empty user registry.
@@ -51,6 +66,7 @@ func NewRegistry() *Registry {
 	return &Registry{
 		users:      map[string]*User{},
 		tokenIndex: map[string]string{},
+		limits:     map[string]*limiter{},
 	}
 }
 
@@ -77,6 +93,7 @@ func (r *Registry) ApplyConfig(cfg *config.Config) {
 	r.users = make(map[string]*User, len(cfg.Users))
 	r.order = r.order[:0]
 	r.tokenIndex = make(map[string]string, len(cfg.Users))
+	r.limits = map[string]*limiter{}
 	for _, u := range cfg.Users {
 		ru := &User{
 			ID:            u.ID,
@@ -84,6 +101,8 @@ func (r *Registry) ApplyConfig(cfg *config.Config) {
 			TokenHash:     u.TokenHash,
 			Enabled:       u.Enabled,
 			MonthlyBudget: u.MonthlyBudget,
+			RPM:           u.RPM,
+			TPM:           u.TPM,
 		}
 		if t, err := time.Parse(time.RFC3339, u.CreatedAt); err == nil {
 			ru.CreatedAt = t
@@ -107,6 +126,8 @@ func (r *Registry) ConfigUsers() []config.User {
 				ID: u.ID, Name: u.Name, TokenHash: u.TokenHash, Enabled: u.Enabled,
 				CreatedAt:     u.CreatedAt.UTC().Format(time.RFC3339),
 				MonthlyBudget: u.MonthlyBudget,
+				RPM:           u.RPM,
+				TPM:           u.TPM,
 			})
 		}
 	}
@@ -130,8 +151,9 @@ func GenerateToken() (string, error) {
 
 // Create validates the name, generates a token, and stores the user. The
 // plaintext token is returned exactly once. monthlyBudget is the user's
-// monthly spend cap in USD (0 = unlimited).
-func (r *Registry) Create(name string, enabled bool, monthlyBudget float64) (User, string, error) {
+// monthly spend cap in USD (0 = unlimited); rpm/tpm are the requests-per-minute
+// and tokens-per-minute caps (negative clamps to 0).
+func (r *Registry) Create(name string, enabled bool, monthlyBudget float64, rpm, tpm int) (User, string, error) {
 	if strings.TrimSpace(name) == "" {
 		return User{}, "", errors.New("name is required")
 	}
@@ -145,6 +167,8 @@ func (r *Registry) Create(name string, enabled bool, monthlyBudget float64) (Use
 		ID: id, Name: strings.TrimSpace(name), TokenHash: hash,
 		Enabled: enabled, CreatedAt: time.Now().UTC(),
 		MonthlyBudget: monthlyBudget,
+		RPM:           clampInt(rpm),
+		TPM:           clampInt(tpm),
 	}
 	r.mu.Lock()
 	r.users[id] = u
@@ -157,8 +181,9 @@ func (r *Registry) Create(name string, enabled bool, monthlyBudget float64) (Use
 
 // Update patches a user. Enabled can be toggled; Name and MonthlyBudget may
 // change (nil keeps the current value; a non-nil monthlyBudget clamps negative
-// values to 0).
-func (r *Registry) Update(id string, name *string, enabled *bool, monthlyBudget *float64) (User, error) {
+// values to 0). rpm/tpm follow the same pointer convention (nil keeps the
+// current value; negative clamps to 0).
+func (r *Registry) Update(id string, name *string, enabled *bool, monthlyBudget *float64, rpm, tpm *int) (User, error) {
 	r.mu.Lock()
 	u, ok := r.users[id]
 	if !ok {
@@ -177,6 +202,12 @@ func (r *Registry) Update(id string, name *string, enabled *bool, monthlyBudget 
 		} else {
 			u.MonthlyBudget = *monthlyBudget
 		}
+	}
+	if rpm != nil {
+		u.RPM = clampInt(*rpm)
+	}
+	if tpm != nil {
+		u.TPM = clampInt(*tpm)
 	}
 	out := *clone(u)
 	r.mu.Unlock()
@@ -216,6 +247,7 @@ func (r *Registry) Delete(id string) error {
 	}
 	delete(r.users, id)
 	delete(r.tokenIndex, u.TokenHash)
+	delete(r.limits, id)
 	for i, x := range r.order {
 		if x == id {
 			r.order = append(r.order[:i], r.order[i+1:]...)
@@ -277,6 +309,70 @@ func (r *Registry) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.users)
+}
+
+// Allow checks the user's rate limits for the current minute: RPM caps the
+// number of allowed requests, TPM caps the sum of estTokens. When allowed the
+// request (and its estimated tokens) are counted. When rejected,
+// retryAfterSecs is the seconds until the minute bucket rolls over. Unknown or
+// unlimited users are always allowed.
+func (r *Registry) Allow(id string, estTokens int) (allowed bool, retryAfterSecs int) {
+	return r.allowAt(id, estTokens, time.Now())
+}
+
+// allowAt is Allow with an injectable clock (deterministic tests).
+func (r *Registry) allowAt(id string, estTokens int, now time.Time) (allowed bool, retryAfterSecs int) {
+	r.mu.RLock()
+	u, ok := r.users[id]
+	if !ok {
+		r.mu.RUnlock()
+		return true, 0
+	}
+	rpm, tpm := u.RPM, u.TPM
+	lim := r.limits[id]
+	r.mu.RUnlock()
+
+	if rpm <= 0 && tpm <= 0 {
+		return true, 0
+	}
+	minute := now.Unix() / 60
+	retryAfterSecs = 60 - now.Second()
+
+	// Take the per-user limiter lock (a new limiter when none exists).
+	if lim == nil {
+		r.mu.Lock()
+		lim = r.limits[id]
+		if lim == nil {
+			lim = &limiter{}
+			r.limits[id] = lim
+		}
+		r.mu.Unlock()
+	}
+	lim.mu.Lock()
+	defer lim.mu.Unlock()
+	if lim.minute != minute {
+		// New minute bucket: reset both counters.
+		lim.minute = minute
+		lim.rpmHits = 0
+		lim.tpmTokens = 0
+	}
+	if rpm > 0 && lim.rpmHits >= rpm {
+		return false, retryAfterSecs
+	}
+	if tpm > 0 && lim.tpmTokens+estTokens > tpm {
+		return false, retryAfterSecs
+	}
+	lim.rpmHits++
+	lim.tpmTokens += estTokens
+	return true, 0
+}
+
+// clampInt clamps negative values to 0 (unlimited).
+func clampInt(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
 }
 
 // MonthlySpend sums the estimated USD cost of the user's proxied requests in

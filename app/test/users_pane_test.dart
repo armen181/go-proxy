@@ -35,12 +35,18 @@ class _FakeNotifier extends AppStateNotifier {
 
   @override
   Future<UserView> createUser(
-      {required String name, bool enabled = true, double monthlyBudget = 0}) async {
+      {required String name,
+      bool enabled = true,
+      double monthlyBudget = 0,
+      int rpm = 0,
+      int tpm = 0}) async {
     final created = UserView(
         id: 'u-new',
         name: name,
         enabled: enabled,
         monthlyBudget: monthlyBudget,
+        rpm: rpm,
+        tpm: tpm,
         token: 'tok-new');
     final prev = state.value;
     if (prev != null) {
@@ -51,13 +57,22 @@ class _FakeNotifier extends AppStateNotifier {
 
   @override
   Future<void> updateUser(String id,
-      {String? name, bool? enabled, double? monthlyBudget}) async {
+      {String? name,
+      bool? enabled,
+      double? monthlyBudget,
+      int? rpm,
+      int? tpm}) async {
     final prev = state.value;
     if (prev != null) {
       state = AsyncData(prev.copyWith(
           users: prev.users
               .map((u) => u.id == id
-                  ? u.copyWith(name: name, enabled: enabled, monthlyBudget: monthlyBudget)
+                  ? u.copyWith(
+                      name: name,
+                      enabled: enabled,
+                      monthlyBudget: monthlyBudget,
+                      rpm: rpm,
+                      tpm: tpm)
                   : u)
               .toList()));
     }
@@ -198,5 +213,66 @@ void main() {
 
     // The subtitle now shows the new budget.
     expect(find.textContaining('budget \$60/mo'), findsOneWidget);
+  });
+
+  testWidgets('User row menu edits the rate limits', (tester) async {
+    final now = DateTime.now();
+    final users = [
+      UserView(id: 'u1', name: 'Alice', enabled: true, createdAt: now,
+          lastSeen: now, rpm: 10, tpm: 10000),
+    ];
+    await tester.pumpWidget(_wrap(users));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Users'));
+    await tester.pumpAndSettle();
+
+    // Subtitle shows the saved limits.
+    expect(find.textContaining('rpm 10 · tpm 10000'), findsOneWidget);
+
+    // Open the row menu → "Edit limits (rpm 10 · tpm 10000)".
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit limits (rpm 10 · tpm 10000)'), findsOneWidget);
+    await tester.tap(find.text('Edit limits (rpm 10 · tpm 10000)'));
+    await tester.pumpAndSettle();
+
+    // The dialog pre-fills the saved values.
+    expect(find.text('Rate limits — Alice'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '10'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '10000'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).first, '20');
+    await tester.enterText(find.byType(TextField).at(1), '20000');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    // The subtitle now shows the new limits.
+    expect(find.textContaining('rpm 20 · tpm 20000'), findsOneWidget);
+  });
+
+  testWidgets('User row menu sets rate limits from unlimited', (tester) async {
+    final now = DateTime.now();
+    final users = [
+      UserView(id: 'u1', name: 'Alice', enabled: true, createdAt: now),
+    ];
+    await tester.pumpWidget(_wrap(users));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Users'));
+    await tester.pumpAndSettle();
+
+    // No limits in the subtitle.
+    expect(find.textContaining('rpm'), findsNothing);
+
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.pumpAndSettle();
+    expect(find.text('Set rate limits'), findsOneWidget);
+    await tester.tap(find.text('Set rate limits'));
+    await tester.pumpAndSettle();
+
+    // Empty fields default to 0 (unlimited).
+    expect(find.text('Rate limits — Alice'), findsOneWidget);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('rpm'), findsNothing);
   });
 }
