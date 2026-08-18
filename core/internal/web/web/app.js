@@ -378,19 +378,7 @@
   }
 
   // --- Phase 3 stub views (full renderers land in later phases) ---
-  function stubView(phase, title) {
-    return function () {
-      viewEl.innerHTML =
-        '<div class="view-header">' +
-        '<div><h2>' + escapeHtml(title) + '</h2></div>' +
-        '<div class="view-actions"></div></div>' +
-        '<div class="placeholder-card">' +
-        '<div class="placeholder-icon">' + icon('bolt', 22) + '</div>' +
-        '<h3>' + escapeHtml(title) + '</h3>' +
-        '<p>Coming in phase ' + phase + '. The shell, routing, login and live state are already wired.</p>' +
-        '</div>';
-    };
-  }
+  // (Removed in Phase 6: every view has a real renderer now.)
 
   // Dashboard: stub with live status line + account card placeholders. Full
   // gauges/live-line land in Phase 4; this already renders per-account
@@ -637,8 +625,8 @@
   registerView('statistics', renderStatisticsView);
   registerView('accounts', renderAccountsView);
   registerView('routing', renderRoutingView);
-  registerView('settings', stubView(8, 'Settings'));
-  registerView('models', stubView(9, 'Models'));
+  registerView('settings', renderSettingsView);
+  registerView('models', renderModelsView);
 
   // ------------------------------------------------------------------
   // Accounts (Phase 5): Providers + Users panes.
@@ -1577,6 +1565,999 @@
     }
 
     render();
+  }
+
+  // ------------------------------------------------------------------
+  // Settings (Phase 6): all sections save via PUT /api/settings with the
+  // full current settings object (state.data.settings) as the base.
+  // ------------------------------------------------------------------
+  function renderSettingsView(d) {
+    var s = (d && d.settings) || {};
+    var accounts = (d && d.accounts) || [];
+    var paused = !!(d && d.routing && d.routing.paused);
+    var adminPort = s.adminPort || 4881;
+    var proxyPort = s.proxyPort || 4880;
+
+    var html = '<div class="view-header">' +
+      '<div><h2>Settings</h2>' +
+      '<p class="view-sub">Core daemon configuration \u2014 changes apply immediately (except the proxy port)</p></div></div>';
+    html += '<div class="settings-grid">';
+
+    // 1. Proxy
+    html += settingsCard('Proxy', 'network', '<div class="setting-row">' +
+      '<div class="setting-label">Proxy port' +
+      '<span class="setting-sub">Requires a core restart to take effect</span></div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-proxy-port" ' +
+      'min="1" max="65535" value="' + (proxyPort) + '"></div></div>' +
+      '<div class="mono-hint" id="set-baseurl-hint">&quot;baseURL&quot;: &quot;http://127.0.0.1:' + proxyPort + '&quot;' +
+      '<button class="icon-btn mono-copy" data-copy="http://127.0.0.1:' + proxyPort + '" title="Copy base URL" aria-label="Copy base URL">' + icon('copy', 14) + '</button></div>');
+
+    // 2. Switching
+    var pct = Math.round((s.switchThreshold != null ? s.switchThreshold : 0.8) * 100);
+    html += settingsCard('Switching', 'refresh', '<div class="slider-row">' +
+      '<div class="slider-head"><span class="th-label">Switch threshold</span>' +
+      '<span class="th-value" id="set-threshold-val">' + pct + '%</span></div>' +
+      '<input type="range" class="range" id="set-threshold" min="0.50" max="1.00" step="0.01" ' +
+      'value="' + (s.switchThreshold != null ? s.switchThreshold : 0.8) + '"></div>' +
+      '<div class="setting-note">An account is skipped once any quota window reaches this percentage.</div>' +
+      '<div class="setting-row" style="margin-top:8px">' +
+      '<div class="setting-label">Quota poll interval</div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-poll-interval">' +
+      pollOptions(s.pollIntervalSec || 60) + '</select></div></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Refresh account quotas now</div>' +
+      '<button class="btn btn-secondary btn-sm" id="set-recheck"><span>' + icon('bolt', 14) + '</span> Re-check quotas</button>' +
+      '</div>');
+
+    // 3. Startup
+    html += settingsCard('Startup', 'power', settingsSwitchRow('set-autostart', 'Launch at login', 'Linux autostart .desktop entry; on the web this still controls the daemon setting.', s.autostart));
+
+    // 4. Notifications
+    html += settingsCard('Notifications', 'clock', settingsSwitchRow('set-notifications', 'Desktop notifications', 'Web UI shows in-app toasts; this controls the desktop app.', s.notifications));
+
+    // 5. Response cache
+    html += settingsCard('Response cache', 'tag', settingsSwitchRow('set-cache', 'Cache responses locally', 'Serve identical non-streaming requests from memory instead of re-billing upstream.', s.responseCache) +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Max cache size (MB)</div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-cache-mb" min="1" value="' + (s.responseCacheMaxMB || 64) + '"></div></div>');
+
+    // 6. Request capture & mirroring
+    var mirrorOpts = '<option value="">None</option>';
+    accounts.forEach(function (a) {
+      mirrorOpts += '<option value="' + escapeHtml(a.id) + '"' + (s.mirrorAccountId === a.id ? ' selected' : '') + '>' +
+        escapeHtml(a.name + ' (' + (a.provider === 'commandcode' ? 'Command Code' : 'OpenCode Go') + ')') + '</option>';
+    });
+    html += settingsCard('Request capture & mirroring', 'split', settingsSwitchRow('set-capture', 'Capture request bodies', 'Store request bodies locally so they can be replayed. Off keeps the request log content-free.', s.captureBodies) +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Max bodies (MB)</div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-bodies-mb" min="1" value="' + (s.replayMaxBodiesMB || 64) + '"></div></div>' +
+      '<hr class="setting-divider">' +
+      settingsSwitchRow('set-mirror', 'Mirror requests', 'Forward a copy of every non-streaming request to another account (best-effort).', s.mirrorEnabled) +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Mirror account</div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-mirror-account">' + mirrorOpts + '</select></div></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Mirror model override</div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-mirror-model" placeholder="Empty = same model" value="' + escapeHtml(s.mirrorModelOverride || '') + '"></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Mirror endpoint</div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-mirror-endpoint" placeholder="Empty = mirror account upstream" value="' + escapeHtml(s.mirrorEndpoint || '') + '"></div></div>');
+
+    // 7. Webhook alerts
+    html += settingsCard('Webhook alerts', 'bolt', '<div class="setting-row">' +
+      '<div class="setting-label">Webhook URL<span class="setting-sub">Empty = webhook alerts disabled</span></div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-webhook-url" placeholder="https://hooks.example.com/goproxy" value="' + escapeHtml(s.webhookURL || '') + '"></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Secret<span class="setting-sub">' + (s.webhookSecretSet ? 'Leave blank to keep the current secret' : 'Optional shared secret (X-Webhook-Secret)') + '</span></div>' +
+      '<div class="setting-control"><input type="password" class="field-input" id="set-webhook-secret" placeholder="' + (s.webhookSecretSet ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (set)' : '') + '"></div></div>' +
+      '<div class="setting-note" style="margin-top:4px">Events</div>' +
+      '<div class="events-row" data-role="webhook-events">' + webhookEventChips(s) + '</div>');
+
+    // 8. Redaction
+    html += settingsCard('Redaction', 'eyeoff', settingsSwitchRow('set-redact', 'Redact captured data', 'Scrub API keys, emails, IPs and matching patterns from captured request bodies and error messages.', s.redactEnabled) +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Replacement</div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-redact-repl" value="' + escapeHtml(s.redactReplacement || '[REDACTED]') + '"></div></div>' +
+      '<div class="setting-stack">' +
+      '<div class="setting-label">Patterns (one regex per line)<span class="setting-sub">Extra RE2 patterns; built-ins (keys, emails, IPs) always apply</span></div>' +
+      '<textarea class="field-textarea" id="set-redact-patterns" rows="3">' + escapeHtml(((s.redactPatterns || []).join('\n'))) + '</textarea></div>');
+
+    // 9. Kill switch
+    html += settingsCard('Kill switch', 'power', '<div class="kill-switch">' +
+      '<span class="kill-switch-label">' + (paused ? 'Routing paused \u2014 proxy rejects all requests' : 'Pause routing (emergency stop)') + '</span>' +
+      '<span class="switch"><input type="checkbox" id="set-killswitch"' + (paused ? ' checked' : '') + '><span class="track"></span></span></div>');
+
+    // 10. Backup
+    html += settingsCard('Backup', 'download', '<div class="backup-list">' +
+      backupBtn('set-export-config', 'Export config', 'Accounts, routing, settings, prices (no keys)', 'download') +
+      backupBtn('set-export-config-keys', 'Export config with keys', 'Full restore: includes account keys', 'eye') +
+      backupBtn('set-import-config', 'Import config', 'Replace the current config from a JSON file', 'upload') +
+      backupBtn('set-export-requests', 'Export request log', 'Request history as JSONL', 'menu') +
+      backupBtn('set-export-stats', 'Export stats', 'Full usage stats snapshot as JSON', 'chart') +
+      '</div>' +
+      '<input type="file" id="set-import-file" accept=".json,application/json" hidden>');
+
+    // 11. Observability
+    var metricsUrl = 'http://127.0.0.1:' + adminPort + (d && d.metricsPath || '/api/metrics') + '?token=' + (api.getSession() || '<session>');
+    html += settingsCard('Observability', 'chart', '<div class="setting-row">' +
+      '<div class="setting-label">Metrics endpoint<span class="setting-sub">Read-only \u2014 copy to scrape</span></div>' +
+      '<button class="btn btn-secondary btn-sm" data-copy="' + escapeHtml(metricsUrl) + '" title="Copy metrics URL">' + icon('copy', 13) + ' Copy</button></div>' +
+      '<div class="mono-hint" style="margin-top:4px" id="set-metrics-url">' + escapeHtml(metricsUrl) + '</div>' +
+      '<div class="setting-note">Prometheus scrape config:</div>' +
+      '<div class="scrape-snippet">scrape_configs:\n  - job_name: goproxy\n    metrics_path: ' + (d && d.metricsPath || '/api/metrics') + '\n    scheme: http\n    static_configs:\n      - targets: ["127.0.0.1:' + adminPort + '"]\n    params:\n      token: ["&lt;admin-token&gt;"]</div>');
+
+    // 12. Core
+    html += settingsCard('Core', 'gear', '<div class="dl-row">' +
+      '<span class="dl-label">Core daemon</span>' +
+      '<span class="dl-value mono">goproxyd v' + escapeHtml(d && d.version || 'dev') + ' \u00b7 admin ' + adminPort + '</span></div>' +
+      '<div class="dl-row">' +
+      '<span class="dl-label">Data directory</span>' +
+      '<span class="dl-value mono" style="word-break:break-all" id="set-data-dir">' + escapeHtml(dataDirLabel()) + '</span>' +
+      '<button class="icon-btn" data-copy="' + escapeHtml(dataDirLabel()) + '" title="Copy data directory" aria-label="Copy data directory">' + icon('copy', 14) + '</button></div>');
+
+    html += '</div>';
+    viewEl.innerHTML = html;
+    wireSettingsView(d);
+  }
+
+  // settingsCard wraps a section title + body in a card.
+  function settingsCard(title, iconName, body) {
+    return '<div class="settings-card">' +
+      '<h3>' + icon(iconName, 15) + escapeHtml(title) + '</h3>' + body + '</div>';
+  }
+
+  // settingsSwitchRow renders a labelled switch row (setting-row layout).
+  function settingsSwitchRow(id, label, sub, checked) {
+    return '<div class="setting-row">' +
+      '<div class="setting-label">' + escapeHtml(label) + (sub ? '<span class="setting-sub">' + escapeHtml(sub) + '</span>' : '') + '</div>' +
+      '<div class="setting-control"><span class="switch"><input type="checkbox" id="' + id + '"' + (checked ? ' checked' : '') + '><span class="track"></span></span></div></div>';
+  }
+
+  // pollOptions renders the poll-interval <option> list.
+  function pollOptions(current) {
+    var opts = [
+      { v: 15, label: '15 s' }, { v: 30, label: '30 s' }, { v: 60, label: '60 s' },
+      { v: 120, label: '2 min' }, { v: 300, label: '5 min' }
+    ];
+    return opts.map(function (o) {
+      return '<option value="' + o.v + '"' + (current === o.v ? ' selected' : '') + '>' + o.label + '</option>';
+    }).join('');
+  }
+
+  // webhookEventChips renders the webhook event toggle chips.
+  var WEBHOOK_EVENT_NAMES = ['all.limited', 'account.state', 'quota.updated', 'config.changed'];
+  var WEBHOOK_EVENT_LABELS = {
+    'all.limited': 'All accounts limited',
+    'account.state': 'Account state (limited/invalid)',
+    'quota.updated': 'Quota updated (state change)',
+    'config.changed': 'Config changed'
+  };
+  var DEFAULT_WEBHOOK_EVENTS = ['all.limited', 'account.state'];
+
+  function webhookEventChips(s) {
+    var active = (s.webhookEvents && s.webhookEvents.length) ? s.webhookEvents : DEFAULT_WEBHOOK_EVENTS;
+    return WEBHOOK_EVENT_NAMES.map(function (name) {
+      var on = active.indexOf(name) >= 0;
+      return '<button type="button" class="chip' + (on ? ' active' : '') + '" data-event="' + name + '">' +
+        escapeHtml(WEBHOOK_EVENT_LABELS[name] || name) + '</button>';
+    }).join('');
+  }
+
+  // backupBtn renders a backup action row.
+  function backupBtn(id, title, sub, iconName) {
+    return '<button type="button" class="backup-btn" id="' + id + '">' + icon(iconName || 'download', 16) +
+      '<span><span class="backup-title">' + escapeHtml(title) + '</span>' +
+      '<span class="backup-sub">' + escapeHtml(sub) + '</span></span></button>';
+  }
+
+  // dataDirLabel: the core's data directory. The web app is same-origin with
+  // the daemon; the standard path is ~/.config/goproxy (the snapshot does not
+  // expose it). There is no xdg-open on the web.
+  function dataDirLabel() {
+    if (state.data && state.data.dataDir) return state.data.dataDir;
+    return '~/.config/goproxy';
+  }
+
+  // wireSettingsView binds every settings control. All saves PUT the FULL
+  // current settings object with the changed field, then refresh + toast.
+  function wireSettingsView(d) {
+    var s = (d && d.settings) || {};
+
+    function baseSettings() {
+      return JSON.parse(JSON.stringify((state.data && state.data.settings) || s));
+    }
+
+    // saveSettings: deep-copy the current settings, apply a patch, PUT,
+    // refresh, toast. Returns a promise.
+    function saveSettings(patch) {
+      var next = baseSettings();
+      Object.keys(patch).forEach(function (k) { next[k] = patch[k]; });
+      return api.put('/api/settings', next).then(function () {
+        return state.refresh();
+      }).then(function () {
+        toast('Saved', 'success');
+      }).catch(function (err) {
+        toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+      });
+    }
+
+    // --- proxy port ---
+    var portField = $('#set-proxy-port');
+    if (portField) portField.addEventListener('change', function () {
+      var v = parseInt(portField.value, 10);
+      if (isNaN(v) || v < 1 || v > 65535) {
+        toast('Port must be 1\u201365535', 'error');
+        portField.value = (state.data && state.data.settings && state.data.settings.proxyPort) || 4880;
+        return;
+      }
+      saveSettings({ proxyPort: v }).then(function () {
+        var p = (state.data && state.data.settings && state.data.settings.proxyPort) || v;
+        var hint = $('#set-baseurl-hint');
+        if (hint) {
+          hint.childNodes[0].nodeValue = '"baseURL": "http://127.0.0.1:' + p + '" ';
+          var copyBtn = $('.mono-copy', hint);
+          if (copyBtn) copyBtn.setAttribute('data-copy', 'http://127.0.0.1:' + p);
+        }
+      });
+    });
+
+    // --- switch threshold slider (save on release) ---
+    var slider = $('#set-threshold');
+    if (slider) {
+      var thVal = $('#set-threshold-val');
+      slider.addEventListener('input', function () {
+        var p = Math.round(parseFloat(slider.value) * 100);
+        slider.style.setProperty('--range-pct', ((parseFloat(slider.value) - 0.50) / 0.50 * 100) + '%');
+        if (thVal) thVal.textContent = p + '%';
+      });
+      slider.addEventListener('change', function () {
+        var v = parseFloat(slider.value);
+        if (isFinite(v)) saveSettings({ switchThreshold: v });
+      });
+      // set the initial fill
+      slider.style.setProperty('--range-pct', ((parseFloat(slider.value) - 0.50) / 0.50 * 100) + '%');
+    }
+
+    // --- poll interval ---
+    var pollSel = $('#set-poll-interval');
+    if (pollSel) pollSel.addEventListener('change', function () {
+      var v = parseInt(pollSel.value, 10);
+      if (!isNaN(v)) saveSettings({ pollIntervalSec: v });
+    });
+
+    // --- re-check quotas ---
+    var recheck = $('#set-recheck');
+    if (recheck) recheck.addEventListener('click', function () {
+      recheck.classList.add('is-loading');
+      recheck.disabled = true;
+      api.post('/api/actions/recheck').then(function () {
+        return state.refresh();
+      }).then(function () {
+        toast('Quota re-check scheduled', 'success');
+      }).catch(function () {
+        toast('Re-check failed', 'error');
+      }).finally(function () {
+        recheck.classList.remove('is-loading');
+        recheck.disabled = false;
+      });
+    });
+
+    // --- generic switches ---
+    var switchIds = {
+      'set-autostart': 'autostart',
+      'set-notifications': 'notifications',
+      'set-cache': 'responseCache',
+      'set-capture': 'captureBodies',
+      'set-mirror': 'mirrorEnabled',
+      'set-redact': 'redactEnabled'
+    };
+    Object.keys(switchIds).forEach(function (id) {
+      var el = $('#' + id);
+      if (!el) return;
+      el.addEventListener('change', function () {
+        var patch = {};
+        patch[switchIds[id]] = el.checked;
+        saveSettings(patch);
+      });
+    });
+
+    // --- numeric fields (cache MB / bodies MB) ---
+    ['set-cache-mb', 'set-bodies-mb'].forEach(function (id) {
+      var el = $('#' + id);
+      if (!el) return;
+      el.addEventListener('change', function () {
+        var v = parseInt(el.value, 10);
+        if (isNaN(v) || v < 1) {
+          toast('Value must be at least 1 MB', 'error');
+          return;
+        }
+        saveSettings(id === 'set-cache-mb' ? { responseCacheMaxMB: v } : { replayMaxBodiesMB: v });
+      });
+    });
+
+    // --- mirror fields ---
+    var mirrorAcct = $('#set-mirror-account');
+    if (mirrorAcct) mirrorAcct.addEventListener('change', function () {
+      saveSettings({ mirrorAccountId: mirrorAcct.value });
+    });
+    var mirrorModel = $('#set-mirror-model');
+    if (mirrorModel) mirrorModel.addEventListener('change', function () {
+      saveSettings({ mirrorModelOverride: mirrorModel.value.trim() });
+    });
+    var mirrorEp = $('#set-mirror-endpoint');
+    if (mirrorEp) mirrorEp.addEventListener('change', function () {
+      saveSettings({ mirrorEndpoint: mirrorEp.value.trim() });
+    });
+
+    // --- webhook URL / secret ---
+    var webhookUrl = $('#set-webhook-url');
+    if (webhookUrl) webhookUrl.addEventListener('change', function () {
+      saveSettings({ webhookURL: webhookUrl.value.trim() });
+    });
+    var webhookSecret = $('#set-webhook-secret');
+    if (webhookSecret) webhookSecret.addEventListener('change', function () {
+      var v = webhookSecret.value.trim();
+      // Empty submit keeps the current secret (server-side preservation); only
+      // send a non-empty value explicitly.
+      if (v) {
+        saveSettings({ webhookSecret: v }).then(function () {
+          webhookSecret.value = '';
+        });
+      }
+    });
+
+    // --- webhook event chips ---
+    $$('.events-row[data-role="webhook-events"] .chip').forEach(function (chip) {
+      chip.addEventListener('click', function () {
+        var cur = (state.data && state.data.settings && state.data.settings.webhookEvents);
+        var base = (cur && cur.length) ? cur.slice() : DEFAULT_WEBHOOK_EVENTS.slice();
+        var name = chip.getAttribute('data-event');
+        var idx = base.indexOf(name);
+        if (idx >= 0) base.splice(idx, 1);
+        else base.push(name);
+        saveSettings({ webhookEvents: base });
+      });
+    });
+
+    // --- redaction replacement + patterns ---
+    var redactRepl = $('#set-redact-repl');
+    if (redactRepl) redactRepl.addEventListener('change', function () {
+      saveSettings({ redactReplacement: redactRepl.value });
+    });
+    var redactPats = $('#set-redact-patterns');
+    if (redactPats) redactPats.addEventListener('change', function () {
+      var pats = redactPats.value.split('\n').map(function (l) { return l.trim(); })
+        .filter(function (l) { return l; });
+      saveSettings({ redactPatterns: pats });
+    });
+
+    // --- kill switch (pause/resume) ---
+    var kill = $('#set-killswitch');
+    if (kill) kill.addEventListener('change', function () {
+      var target = kill.checked ? '/api/actions/pause' : '/api/actions/resume';
+      api.post(target).then(function () {
+        state.refresh();
+        toast(kill.checked ? 'Routing paused' : 'Routing resumed', 'success');
+      }).catch(function () {
+        toast('Pause toggle failed', 'error');
+        kill.checked = !kill.checked;
+      });
+    });
+
+    // --- copy buttons (delegated) ---
+    $$('#view .mono-copy, #view [data-copy]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var val = btn.getAttribute('data-copy') || '';
+        navigator.clipboard.writeText(val).then(function () {
+          toast('Copied', 'success');
+        }).catch(function () {
+          toast('Copy failed', 'error');
+        });
+      });
+    });
+    // --- backup: export config (Blob download) ---
+    var expConfig = $('#set-export-config');
+    if (expConfig) expConfig.addEventListener('click', function () {
+      exportDownload('/api/export/config?keys=0', 'goproxy-config-' + Date.now() + '.json', expConfig);
+    });
+    var expConfigKeys = $('#set-export-config-keys');
+    if (expConfigKeys) expConfigKeys.addEventListener('click', function () {
+      exportDownload('/api/export/config?keys=1', 'goproxy-config-' + Date.now() + '.json', expConfigKeys);
+    });
+
+    // --- backup: import config ---
+    var importBtn = $('#set-import-config');
+    var importFile = $('#set-import-file');
+    if (importBtn && importFile) {
+      importBtn.addEventListener('click', function () { importFile.click(); });
+      importFile.addEventListener('change', function () {
+        var file = importFile.files && importFile.files[0];
+        if (!file) return;
+        var reader = new FileReader();
+        reader.onload = function () {
+          var raw = String(reader.result || '');
+          importBtn.classList.add('is-loading');
+          importBtn.disabled = true;
+          api.post('/api/import/config', raw).then(function () {
+            return state.refresh();
+          }).then(function () {
+            toast('Config imported', 'success');
+          }).catch(function (err) {
+            toast('Import failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+          }).finally(function () {
+            importBtn.classList.remove('is-loading');
+            importBtn.disabled = false;
+            importFile.value = '';
+          });
+        };
+        reader.readAsText(file);
+      });
+    }
+
+    // --- backup: export request log + stats ---
+    var expReq = $('#set-export-requests');
+    if (expReq) expReq.addEventListener('click', function () {
+      exportDownload('/api/export/requests?n=0', 'goproxy-requests-' + Date.now() + '.jsonl', expReq);
+    });
+    var expStats = $('#set-export-stats');
+    if (expStats) expStats.addEventListener('click', function () {
+      exportDownload('/api/export/stats.json', 'goproxy-stats-' + Date.now() + '.json', expStats);
+    });
+  }
+
+  // exportDownload fetches an admin export and triggers a Blob download.
+  function exportDownload(url, filename, btn) {
+    btn.classList.add('is-loading');
+    btn.disabled = true;
+    fetch(url, {
+      headers: { Authorization: 'Bearer ' + api.getSession() }
+    }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.blob();
+    }).then(function (blob) {
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+      toast('Downloaded ' + filename, 'success');
+    }).catch(function () {
+      toast('Export failed', 'error');
+    }).finally(function () {
+      btn.classList.remove('is-loading');
+      btn.disabled = false;
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Models (Phase 6): Best Price | OpenCode Go | Command Code views.
+  // ------------------------------------------------------------------
+  var modelsPane = 'best'; // 'best' | 'opencode' | 'commandcode' (persisted)
+
+  var MODEL_DISPLAY_NAMES = {
+    'grok-4.5': 'Grok 4.5', 'gpt-5.6-luna': 'GPT 5.6 Luna', 'glm-5.3': 'GLM-5.3',
+    'glm-5.2': 'GLM-5.2', 'glm-5.1': 'GLM-5.1', 'glm-5': 'GLM-5',
+    'kimi-k3': 'Kimi K3', 'kimi-k2.7-code': 'Kimi K2.7 Code', 'kimi-k2.6': 'Kimi K2.6',
+    'kimi-k2.5': 'Kimi K2.5', 'deepseek-v4-pro': 'DeepSeek V4 Pro',
+    'deepseek-v4-flash': 'DeepSeek V4 Flash', 'mimo-v2.5': 'MiMo V2.5',
+    'mimo-v2.5-pro': 'MiMo V2.5 Pro', 'minimax-m3': 'MiniMax M3',
+    'minimax-m2.7': 'MiniMax M2.7', 'minimax-m2.5': 'MiniMax M2.5',
+    'qwen3.8-max': 'Qwen3.8 Max', 'qwen3.7-max': 'Qwen3.7 Max',
+    'qwen3.7-plus': 'Qwen3.7 Plus', 'qwen3.6-plus': 'Qwen3.6 Plus', 'hy3': 'Hy3'
+  };
+
+  function modelDisplayName(model) {
+    return MODEL_DISPLAY_NAMES[model] || model;
+  }
+
+  // modelProtocol: the upstream protocol for a model id.
+  function modelProtocol(model) {
+    var d = state.data;
+    if (!d) return 'chat';
+    var mc = (d.modelCatalog || {})[model];
+    if (mc && mc.protocol) return mc.protocol;
+    return (d.modelProtocols && d.modelProtocols[model]) || 'chat';
+  }
+
+  // modelEndpoint: the docs catalog upstream endpoint for a model, or the
+  // protocol-derived default.
+  function modelEndpoint(model, protocol) {
+    var d = state.data;
+    var mc = d && d.modelCatalog && d.modelCatalog[model];
+    if (mc && mc.endpoint) return mc.endpoint;
+    var paths = { responses: '/v1/responses', chat: '/v1/chat/completions', messages: '/v1/messages' };
+    return 'https://opencode.ai/zen/go' + (paths[protocol] || paths.chat);
+  }
+
+  function modelSdkPackage(model) {
+    var d = state.data;
+    var mc = d && d.modelCatalog && d.modelCatalog[model];
+    return (mc && mc.sdkPackage) || null;
+  }
+
+  // openPriceFor: the OpenCode price row for a model id (docs first tier
+  // wins, then the flat table).
+  function openPriceFor(model) {
+    var d = state.data;
+    if (!d) return null;
+    var mc = d.modelCatalog && d.modelCatalog[model];
+    if (mc && mc.tiers && mc.tiers.length) {
+      var t = mc.tiers[0];
+      return { input: t.in, output: t.out, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, u: t.u };
+    }
+    return (d.prices && d.prices[model]) || null;
+  }
+
+  // ccEntryFor: the Command Code catalog entry for a slug.
+  function ccEntryFor(slug) {
+    var d = state.data;
+    var list = (d && d.commandCatalog) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].slug === slug) return list[i];
+    }
+    return null;
+  }
+
+  // ccPriceFor: the Command Code price as a {input,output,cacheRead,u} row
+  // (null when the model is unpriced, e.g. the free tier).
+  function ccPriceFor(slug) {
+    var e = ccEntryFor(slug);
+    if (!e || (e.input <= 0 && e.output <= 0)) return null;
+    return { input: e.input, output: e.output, cacheRead: e.cacheRead, cacheWrite: e.cacheWrite || 0, u: e.monthly };
+  }
+
+  // ccSlugForOpen: normalized-name match of an OpenCode id to a CC slug.
+  function ccSlugForOpen(openModel) {
+    var d = state.data;
+    var list = (d && d.commandCatalog) || [];
+    var target = state.normalizeModel(openModel);
+    for (var i = 0; i < list.length; i++) {
+      if (state.normalizeModel(list[i].slug) === target) return list[i].slug;
+    }
+    return null;
+  }
+
+  // openModelForCommand: normalized-name match of a CC slug to an OpenCode id.
+  function openModelForCommand(slug) {
+    var d = state.data;
+    var models = (d && d.models) || [];
+    var target = state.normalizeModel(slug);
+    for (var i = 0; i < models.length; i++) {
+      if (state.normalizeModel(models[i]) === target) return models[i];
+    }
+    return null;
+  }
+
+  // cheaperFor picks the winning provider: lower input+output wins; a tie is
+  // broken by the higher monthly allowance; un-priced never wins.
+  function cheaperFor(openPrice, ccPrice) {
+    if (!openPrice && !ccPrice) return null;
+    if (!openPrice) return 'cc';
+    if (!ccPrice) return 'oc';
+    var a = Number(openPrice.input) + Number(openPrice.output);
+    var b = Number(ccPrice.input) + Number(ccPrice.output);
+    if (Math.abs(a - b) > 0.001) return a < b ? 'oc' : 'cc';
+    // Tie on per-token price: the higher monthly allowance is the better deal.
+    return (Number(openPrice.u) >= Number(ccPrice.u)) ? 'oc' : 'cc';
+  }
+
+  // routingForModel: the routing rule for a model id (exact or normalized
+  // match, with the wildcard fallback) → {pinned, chainNames, wildcard}.
+  function routingForModel(model, d) {
+    d = d || state.data;
+    var rules = (d && d.routing && d.routing.rules) || [];
+    var names = {};
+    ((d && d.accounts) || []).forEach(function (a) { names[a.id] = a.name; });
+    var wildcard = null;
+    var pinned = null;
+    var target = state.normalizeModel(model);
+    rules.forEach(function (r) {
+      if (r.model === '*') wildcard = r;
+      else if (r.model === model || state.normalizeModel(r.model) === target) pinned = r;
+    });
+    if (pinned && pinned.chain && pinned.chain.length) {
+      return {
+        pinned: true,
+        chain: pinned.chain.map(function (id) { return names[id] || id; }),
+        label: 'Pinned to: ' + pinned.chain.map(function (id) { return names[id] || id; }).join(', '),
+        wildcard: false
+      };
+    }
+    return {
+      pinned: false,
+      chain: [],
+      label: wildcard ? 'Global order (*)' : 'Global order',
+      wildcard: !!wildcard
+    };
+  }
+
+  // servingAccountFor: the account currently serving a model (first healthy
+  // candidate of a pinned chain; else preferred, else global order).
+  function servingAccountFor(model, d) {
+    d = d || state.data;
+    var rules = (d && d.routing && d.routing.rules) || [];
+    var pinned = null;
+    var target = state.normalizeModel(model);
+    rules.forEach(function (r) {
+      if (r.model !== '*' && (r.model === model || state.normalizeModel(r.model) === target)) pinned = r;
+    });
+    var healthy = function (id) {
+      var a = state.accountById(id);
+      return a && a.enabled && !a.invalid && a.state !== 'rate-limited';
+    };
+    if (pinned && pinned.chain && pinned.chain.length) {
+      for (var i = 0; i < pinned.chain.length; i++) {
+        if (healthy(pinned.chain[i])) {
+          var ac = state.accountById(pinned.chain[i]);
+          return ac ? (ac.name || ac.id) : pinned.chain[i];
+        }
+      }
+      var first = state.accountById(pinned.chain[0]);
+      return first ? (first.name || first.id) : pinned.chain[0];
+    }
+    var pref = d && d.routing && d.routing.preferred;
+    if (pref) {
+      var p = state.accountById(pref);
+      if (p) return p.name || p.id;
+    }
+    var order = (d && d.routing && d.routing.order) || [];
+    for (var j = 0; j < order.length; j++) {
+      var a2 = state.accountById(order[j]);
+      if (a2) return a2.name || a2.id;
+    }
+    return null;
+  }
+
+  // configHintFor: the "How to configure" column text.
+  function configHintFor(model, d) {
+    var r = routingForModel(model, d);
+    if (r.pinned) return 'pinned \u2192 ' + r.chain.join(', ');
+    return r.label === 'Global order (*)' ? 'global order (*)' : 'global order';
+  }
+
+  // fmtPrice: $2.00 / $15 / $0.0028 / — (zero or missing).
+  function fmtPrice(v) {
+    var x = Number(v);
+    if (!isFinite(x) || x <= 0) return '\u2014';
+    if (x % 1 === 0 && x < 100) return '$' + x;
+    if (x < 0.01) return '$' + x;
+    return '$' + x.toFixed(2);
+  }
+
+  // renderModelsView: the Models tab with the three-view toggle.
+  function renderModelsView(d) {
+    var models = (d && d.models) || [];
+    var cc = (d && d.commandCatalog) || [];
+    var rows = buildModelRows(d);
+
+    var html = '<div class="view-header">' +
+      '<div><h2>Models &amp; pricing \u00b7 ' + rows.length + ' models</h2>' +
+      '<p class="view-sub">' +
+      (modelsPane === 'best' ? 'cheapest per model (incl. monthly allowance)' :
+        modelsPane === 'commandcode' ? 'api.commandcode.ai GOAT pricing' : 'opencode.ai/zen/go pricing') +
+      '</p></div>' +
+      '<div class="view-actions">' +
+      '<button class="btn btn-secondary" id="models-refresh"><span>' + icon('refresh', 15) + '</span> Refresh catalog</button>' +
+      '</div></div>' +
+      '<div class="pane-toggle models-seg" data-role="models-pane">' +
+      '<button class="pane-btn' + (modelsPane === 'best' ? ' active' : '') + '" data-pane="best">Best Price</button>' +
+      '<button class="pane-btn' + (modelsPane === 'opencode' ? ' active' : '') + '" data-pane="opencode">OpenCode Go</button>' +
+      '<button class="pane-btn' + (modelsPane === 'commandcode' ? ' active' : '') + '" data-pane="commandcode">Command Code</button>' +
+      '</div>';
+
+    if (!rows.length) {
+      html += '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
+        '<h3>No models in the catalog yet</h3>' +
+        '<p>Refresh the catalog to load model pricing data.</p></div>';
+      viewEl.innerHTML = html;
+      wireModelsView(d);
+      return;
+    }
+
+    html += '<div class="price-table-wrap"><table class="price-table">' +
+      '<thead><tr>' +
+      '<th>Model</th>' +
+      '<th class="num">Input $/1M</th>' +
+      '<th class="num">Output $/1M</th>' +
+      '<th class="num">Cache $/1M</th>' +
+      '<th class="num">Monthly</th>' +
+      '<th>How to configure</th>' +
+      '</tr></thead><tbody>';
+    rows.forEach(function (row) {
+      html += modelRowHtml(row, d);
+    });
+    html += '</tbody></table></div>';
+    viewEl.innerHTML = html;
+    wireModelsView(d);
+  }
+
+  // buildModelRows assembles the sorted rows for the active pane.
+  function buildModelRows(d) {
+    d = d || state.data;
+    var models = (d && d.models) || [];
+    var cc = (d && d.commandCatalog) || [];
+    var shared = [];
+    var sharedCc = {};
+    models.forEach(function (m) {
+      var slug = ccSlugForOpen(m);
+      if (slug != null) {
+        shared.push(m);
+        sharedCc[m] = slug;
+      }
+    });
+    shared.sort(function (a, b) { return state.normalizeModel(a) < state.normalizeModel(b) ? -1 : 1; });
+
+    var openOnly = models.filter(function (m) { return ccSlugForOpen(m) == null; });
+    openOnly.sort(function (a, b) { return state.normalizeModel(a) < state.normalizeModel(b) ? -1 : 1; });
+
+    var ccOnly = cc.filter(function (e) { return openModelForCommand(e.slug) == null; });
+    ccOnly.sort(function (a, b) { return state.normalizeModel(a.slug) < state.normalizeModel(b.slug) ? -1 : 1; });
+
+    var rows = [];
+
+    if (modelsPane === 'opencode') {
+      shared.concat(openOnly).forEach(function (m) {
+        rows.push({ model: m, isCc: false, openPrice: openPriceFor(m), shared: shared.indexOf(m) >= 0 });
+      });
+      return rows;
+    }
+    if (modelsPane === 'commandcode') {
+      var sharedSlugs = shared.map(function (m) { return sharedCc[m]; });
+      sharedSlugs.concat(ccOnly.map(function (e) { return e.slug; })).forEach(function (slug) {
+        var e = ccEntryFor(slug);
+        rows.push({
+          model: slug, isCc: true, ccPrice: ccPriceFor(slug),
+          ccEntry: e, shared: sharedSlugs.indexOf(slug) >= 0
+        });
+      });
+      return rows;
+    }
+
+    // Best Price: shared first (dual cells), then open-only, then cc-only.
+    shared.forEach(function (m) {
+      var slug = sharedCc[m];
+      var openP = openPriceFor(m);
+      var ccP = ccPriceFor(slug);
+      if (!openP && !ccP) return; // un-priced on both sides: skip the row
+      rows.push({
+        model: m, isCc: false, shared: true, ccSlug: slug,
+        openPrice: openP, ccPrice: ccP,
+        ccEntry: ccEntryFor(slug),
+        winner: cheaperFor(openP, ccP)
+      });
+    });
+    openOnly.forEach(function (m) {
+      var p = openPriceFor(m);
+      rows.push({ model: m, isCc: false, shared: false, openPrice: p, ccPrice: null, winner: 'oc' });
+    });
+    ccOnly.forEach(function (e) {
+      var p = ccPriceFor(e.slug);
+      rows.push({ model: e.slug, isCc: true, shared: false, openPrice: null, ccPrice: p, ccEntry: e, winner: 'cc' });
+    });
+    return rows;
+  }
+
+  // modelRowHtml renders one table row (or a group label row).
+  function modelRowHtml(row, d) {
+    var d2 = d || state.data;
+    var proxyPort = (d2 && d2.settings && d2.settings.proxyPort) || 4880;
+
+    // group label rows between shared / provider-only blocks
+    if (row.groupLabel) {
+      return '<tr class="price-group-label"><td colspan="6">' + escapeHtml(row.groupLabel) + '</td></tr>';
+    }
+
+    var isBest = modelsPane === 'best';
+    var isCc = row.isCc;
+    var model = row.model;
+    var displayName = isCc
+      ? ((row.ccEntry && row.ccEntry.name) || modelDisplayName(state.bareModel(model)) || model)
+      : modelDisplayName(model);
+    if (!isCc) {
+      var mc = d2.modelCatalog && d2.modelCatalog[model];
+      if (mc && mc.displayName) displayName = mc.displayName;
+    }
+
+    var proto = isCc ? modelProtocol(state.bareModel(model)) : modelProtocol(model);
+    var tierCount = isCc ? 0 : (((d2.modelCatalog && d2.modelCatalog[model]) || {}).tiers || []).length;
+    var hint = configHintFor(model, d2);
+    var hasPrice = isBest
+      ? !!(row.openPrice || row.ccPrice)
+      : !!(isCc ? row.ccPrice : row.openPrice);
+
+    var badge = '';
+    if (isBest && row.shared && row.winner) {
+      badge = '<span class="' + (row.winner === 'cc' ? 'winner-cc' : 'winner-oc') + '">' +
+        (row.winner === 'cc' ? 'CC' : 'OC') + '</span>';
+    }
+    var tiersChip = (tierCount > 1)
+      ? '<span class="tier-chip">' + tierCount + ' tiers</span>'
+      : '';
+
+    var html = '<tr data-model="' + escapeHtml(model) + '" data-pane="' + modelsPane + '">' +
+      '<td><div class="pm-cell">' +
+      '<div><div class="pm-name">' + escapeHtml(displayName) + '</div>' +
+      '<div class="pm-id">' + escapeHtml(model) + '</div></div>' +
+      badge + tiersChip + '</div></td>';
+
+    // Input / Output / Cache / Monthly cells.
+    var cells = ['input', 'output', 'cacheRead'];
+    cells.forEach(function (key) {
+      if (isBest) {
+        var openV = row.openPrice ? fmtPrice(row.openPrice[key]) : '\u2014';
+        var ccV = row.ccPrice ? fmtPrice(row.ccPrice[key]) : '\u2014';
+        html += '<td class="num">' + dualCell(openV, ccV, row) + '</td>';
+      } else if (isCc) {
+        var ccVal = row.ccPrice ? fmtPrice(row.ccPrice[key]) : '\u2014';
+        var peak = key === 'input' ? (row.ccEntry && row.ccEntry.peakInput || 0)
+          : key === 'output' ? (row.ccEntry && row.ccEntry.peakOutput || 0) : 0;
+        html += '<td class="num">' + singleCell(ccVal, peak) + '</td>';
+      } else {
+        var openVal = row.openPrice ? fmtPrice(row.openPrice[key]) : '\u2014';
+        html += '<td class="num">' + escapeHtml(openVal) + '</td>';
+      }
+    });
+
+    // Monthly cell.
+    if (isBest) {
+      var mOpen = row.openPrice ? fmtPrice(row.openPrice.u) : '\u2014';
+      var mCc = row.ccPrice ? fmtPrice(row.ccPrice.u) : '\u2014';
+      html += '<td class="num">' + dualCell(mOpen, mCc, row) + '</td>';
+    } else if (isCc) {
+      html += '<td class="num">' + escapeHtml(fmtPrice((row.ccEntry && row.ccEntry.monthly) || 0)) + '</td>';
+    } else {
+      html += '<td class="num">' + escapeHtml(fmtPrice((row.openPrice && row.openPrice.u) || 0)) + '</td>';
+    }
+
+    html += '<td class="hint-cell">' + escapeHtml(hasPrice ? hint : hint + ' \u00b7 (no public pricing)') + '</td>';
+    html += '</tr>';
+    return html;
+  }
+
+  // dualCell renders the stacked OC/CC value pair with the winner bolded.
+  function dualCell(openVal, ccVal, row) {
+    var win = row.winner;
+    return '<div class="dual-price" data-oc="' + escapeHtml(openVal) + '" data-cc="' + escapeHtml(ccVal) + '">' +
+      '<span class="dp-row' + (openVal === '\u2014' ? ' dp-none' : (win === 'oc' ? ' dp-win' : ' dp-lose')) + '">' +
+      '<span class="dp-tag oc">OC</span>' + escapeHtml(openVal) + '</span>' +
+      '<span class="dp-row' + (ccVal === '\u2014' ? ' dp-none' : (win === 'cc' ? ' dp-win' : ' dp-lose')) + '">' +
+      '<span class="dp-tag cc">CC</span>' + escapeHtml(ccVal) + '</span></div>';
+  }
+
+  // singleCell renders a single-provider value with an optional peak sub-line.
+  function singleCell(val, peak) {
+    var peakLine = (peak > 0) ? '<span class="sp-peak">peak ' + fmtPrice(peak) + '</span>' : '';
+    return '<div class="single-price"><span class="sp-val">' + escapeHtml(val) + '</span>' + peakLine + '</div>';
+  }
+
+  // wireModelsView binds the pane toggle, refresh button and row clicks.
+  function wireModelsView(d) {
+    $$('.pane-toggle[data-role="models-pane"] .pane-btn').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        modelsPane = btn.getAttribute('data-pane');
+        renderView();
+      });
+    });
+
+    var refresh = $('#models-refresh');
+    if (refresh) refresh.addEventListener('click', function () {
+      refresh.classList.add('is-loading');
+      refresh.disabled = true;
+      api.post('/api/actions/refresh-models').then(function (res) {
+        return state.refresh();
+      }).then(function () {
+        toast('Catalog refreshed', 'success');
+      }).catch(function (err) {
+        toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+      }).finally(function () {
+        refresh.classList.remove('is-loading');
+        refresh.disabled = false;
+      });
+    });
+
+    $$('.price-table tbody tr[data-model]').forEach(function (row) {
+      row.addEventListener('click', function () {
+        openModelDetail(row.getAttribute('data-model'), row.getAttribute('data-pane'));
+      });
+    });
+  }
+
+  // openModelDetail renders the model detail dialog (per WEB_UI_SPEC §6.6).
+  function openModelDetail(model, pane) {
+    var d = state.data;
+    var proxyPort = (d && d.settings && d.settings.proxyPort) || 4880;
+    var isCc = pane === 'commandcode' || (pane === 'best' && ccSlugForOpen(model) == null && ccEntryFor(model));
+    var entry = ccEntryFor(model);
+    var displayName = isCc && entry
+      ? entry.name
+      : (modelDisplayName(model));
+    if (!isCc) {
+      var mc = d.modelCatalog && d.modelCatalog[model];
+      if (mc && mc.displayName) displayName = mc.displayName;
+    }
+
+    var proto = isCc ? modelProtocol(state.bareModel(model)) : modelProtocol(model);
+    var sdk = isCc ? null : modelSdkPackage(model);
+    var endpoint = isCc ? '' : modelEndpoint(model, proto);
+    var tiers = isCc ? [] : (((d.modelCatalog && d.modelCatalog[model]) || {}).tiers || []);
+    var openP = openPriceFor(model);
+    var ccP = ccPriceFor(model);
+    var price = isCc ? ccP : (openP || ccP);
+    var routing = routingForModel(model, d);
+    var serving = servingAccountFor(model, d);
+
+    var holder = document.createElement('div');
+    holder.className = 'detail-dlg';
+    var html = '';
+
+    // title: display name + monospace id
+    html += '<div class="dl-title-row">' +
+      '<span class="dl-model-name">' + escapeHtml(displayName) + '</span>' +
+      '<span class="dl-model-id">' + escapeHtml(model) + '</span></div>';
+
+    // protocol & endpoints
+    html += '<div class="dl-section"><div class="dl-section-label">Protocol &amp; endpoints</div>' +
+      '<div class="dl-row" style="border:none;padding-top:0">' +
+      '<span class="dl-label">Protocol</span>' +
+      '<span class="dl-value"><span class="protocol-chip proto-' + (proto === 'responses' ? 'indigo' : proto === 'messages' ? 'amber' : 'blueGrey') + '">' +
+      escapeHtml(proto) + '</span>' + (sdk ? ' <span class="tier-chip" style="background:var(--surface-2)">' + escapeHtml(sdk) + '</span>' : '') + '</span></div>' +
+      '<div class="dl-row" style="border:none;padding-top:0"><span class="dl-label">Local (this proxy)</span>' +
+      '<span class="dl-value mono dl-endpoint">http://127.0.0.1:' + proxyPort + '/v1/' +
+      (proto === 'responses' ? 'responses' : proto === 'messages' ? 'messages' : 'chat/completions') + '</span></div>' +
+      '<div class="dl-row" style="border:none;padding-top:0"><span class="dl-label">Upstream</span>' +
+      '<span class="dl-value mono dl-endpoint">' + escapeHtml(endpoint || 'https://api.commandcode.ai/alpha/generate') + '</span></div></div>';
+
+    // pricing
+    html += '<div class="dl-section"><div class="dl-section-label">Pricing</div>';
+    if (tiers && tiers.length) {
+      html += '<div class="detail-tier-table">';
+      tiers.forEach(function (t) {
+        var label = t.label || 'Default';
+        var isPeak = label.toLowerCase() === 'peak';
+        var peakNote = isPeak
+          ? ' \u00b7 peak hours 01:00\u201304:00 &amp; 06:00\u201310:00 UTC' : '';
+        html += '<div class="detail-tier">' +
+          '<div class="dt-head"><span class="dt-label">' + escapeHtml(label) + '</span>' +
+          '<span class="dt-price">in ' + fmtPrice(t.in) + ' / out ' + fmtPrice(t.out) + '</span></div>' +
+          ((t.cacheRead > 0 || t.cacheWrite > 0)
+            ? '<div class="dt-sub">cache read ' + fmtPrice(t.cacheRead) + ' \u00b7 cache write ' + fmtPrice(t.cacheWrite) + ' / 1M</div>' : '') +
+          (peakNote ? '<div class="dt-sub">' + peakNote + '</div>' : '') +
+          '</div>';
+      });
+      html += '</div>';
+      var u = (tiers[0] && tiers[0].u) || 0;
+      html += '<div class="dl-row dl-em-row" style="border-top:1px solid var(--border);margin-top:6px">' +
+        '<span class="dl-label">Monthly usage allowance</span>' +
+        '<span class="dl-value dl-em">' + fmtPrice(u) + '</span></div>';
+    } else if (price) {
+      html += '<div class="dl-row"><span class="dl-label">Input</span><span class="dl-value">' + fmtPrice(price.input) + '</span></div>' +
+        '<div class="dl-row"><span class="dl-label">Output</span><span class="dl-value">' + fmtPrice(price.output) + '</span></div>' +
+        '<div class="dl-row"><span class="dl-label">Cache read</span><span class="dl-value">' + fmtPrice(price.cacheRead) + '</span></div>' +
+        '<div class="dl-row"><span class="dl-label">Cache write</span><span class="dl-value">' + fmtPrice(price.cacheWrite) + '</span></div>' +
+        '<div class="dl-row dl-em-row" style="border-top:1px solid var(--border);margin-top:6px">' +
+        '<span class="dl-label">Monthly usage allowance</span>' +
+        '<span class="dl-value dl-em">' + fmtPrice(price.u) + '</span></div>';
+    } else {
+      html += '<div class="dl-note">No documented public pricing.</div>';
+    }
+    html += '</div>';
+
+    // how to configure in opencode
+    html += '<div class="dl-section"><div class="dl-section-label">How to configure in opencode</div>' +
+      '<div class="code-block">{\n  "provider": {\n    "opencode-go": {\n      "options": {\n        "baseURL": "http://127.0.0.1:' + proxyPort + '"\n      }\n    }\n  }\n}</div>' +
+      '<div class="dl-note">Select model <code style="font-family:ui-monospace,Menlo,Consolas,monospace;background:var(--surface-2);padding:1px 5px;border-radius:5px;font-size:12px">opencode-go/' + escapeHtml(model) + '</code> in opencode.</div></div>';
+
+    // routing
+    html += '<div class="dl-section"><div class="dl-section-label">Routing</div>' +
+      '<div class="dl-row" style="border:none;padding-top:0"><span class="dl-label">Route</span>' +
+      '<span class="dl-value" id="dl-routing-label">' + escapeHtml(routing.label) + '</span></div>' +
+      (serving ? '<div class="dl-row" style="border:none;padding-top:0"><span class="dl-label">Currently served by</span>' +
+        '<span class="dl-value" id="dl-serving">' + escapeHtml(serving) + '</span></div>' : '') +
+      '</div>';
+
+    holder.innerHTML = html;
+    openModal(displayName, holder, { width: '560px' });
   }
 
   // ------------------------------------------------------------------
