@@ -1683,6 +1683,27 @@
       '<div class="setting-label">Patterns (one regex per line)<span class="setting-sub">Extra RE2 patterns; built-ins (keys, emails, IPs) always apply</span></div>' +
       '<textarea class="field-textarea" id="set-redact-patterns" rows="3">' + escapeHtml(((s.redactPatterns || []).join('\n'))) + '</textarea></div>');
 
+    // 8.5 Vision bridge
+    var vb = (s.visionBridge && typeof s.visionBridge === 'object') ? s.visionBridge : {};
+    html += settingsCard('Vision bridge', 'eye', settingsSwitchRow('set-vb-enabled', 'Read images for text-only models', 'Images sent to text-only models are read by a vision engine and replaced with a text transcript (opt-in \u2014 reads spend quota).', !!vb.enabled) +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Engine<span class="setting-sub">Account id or model id; empty = automatic (cheapest vision-capable account)</span></div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-vb-engine" placeholder="gpt-5.6-luna" value="' + escapeHtml(vb.engine || '') + '" autocomplete="off"></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Effort</div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-vb-effort">' +
+      '<option value=""' + (!vb.effort ? ' selected' : '') + '>Auto</option>' +
+      '<option value="low"' + (vb.effort === 'low' ? ' selected' : '') + '>Low</option>' +
+      '<option value="medium"' + (vb.effort === 'medium' ? ' selected' : '') + '>Medium</option>' +
+      '<option value="high"' + (vb.effort === 'high' ? ' selected' : '') + '>High</option>' +
+      '</select></div></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Local engine base URL<span class="setting-sub">Optional Ollama/LM Studio endpoint</span></div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-vb-local-url" placeholder="http://127.0.0.1:11434/v1" value="' + escapeHtml((vb.local && vb.local.baseUrl) || '') + '" autocomplete="off"></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Local model</div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-vb-local-model" placeholder="qwen2.5vl:3b" value="' + escapeHtml((vb.local && vb.local.model) || '') + '" autocomplete="off"></div></div>');
+
     // 9. Kill switch
     html += settingsCard('Kill switch', 'power', '<div class="kill-switch">' +
       '<span class="kill-switch-label">' + (paused ? 'Routing paused \u2014 proxy rejects all requests' : 'Pause routing (emergency stop)') + '</span>' +
@@ -1803,7 +1824,7 @@
       'mirrorAccountId', 'mirrorModelOverride', 'mirrorEndpoint',
       'replayMaxBodiesMB', 'redactEnabled', 'redactPatterns',
       'redactReplacement', 'webhookURL', 'webhookSecret', 'webhookEvents',
-      'proxyBind'
+      'proxyBind', 'visionBridge'
     ];
     function settingsPayload() {
       var src = baseSettings();
@@ -1988,6 +2009,43 @@
         .filter(function (l) { return l; });
       saveSettings({ redactPatterns: pats });
     });
+
+    // --- vision bridge (nested block: merge, don't replace) ---
+    function vbBase() {
+      var cur = (state.data && state.data.settings && state.data.settings.visionBridge) || {};
+      return {
+        enabled: !!cur.enabled,
+        engine: cur.engine || '',
+        effort: cur.effort || '',
+        local: (cur.local && cur.local.baseUrl) ? { baseUrl: cur.local.baseUrl, model: cur.local.model || '' } : undefined
+      };
+    }
+    function saveVb(patch) {
+      var next = vbBase();
+      Object.keys(patch).forEach(function (k) { next[k] = patch[k]; });
+      saveSettings({ visionBridge: next });
+    }
+    var vbEnabled = $('#set-vb-enabled');
+    if (vbEnabled) vbEnabled.addEventListener('change', function () {
+      saveVb({ enabled: vbEnabled.checked });
+    });
+    var vbEngine = $('#set-vb-engine');
+    if (vbEngine) vbEngine.addEventListener('change', function () {
+      saveVb({ engine: vbEngine.value.trim() });
+    });
+    var vbEffort = $('#set-vb-effort');
+    if (vbEffort) vbEffort.addEventListener('change', function () {
+      saveVb({ effort: vbEffort.value });
+    });
+    var vbLocalUrl = $('#set-vb-local-url');
+    var vbLocalModel = $('#set-vb-local-model');
+    function saveLocal() {
+      var url = vbLocalUrl ? vbLocalUrl.value.trim() : '';
+      var model = vbLocalModel ? vbLocalModel.value.trim() : '';
+      saveVb({ local: url ? { baseUrl: url, model: model } : undefined });
+    }
+    if (vbLocalUrl) vbLocalUrl.addEventListener('change', saveLocal);
+    if (vbLocalModel) vbLocalModel.addEventListener('change', saveLocal);
 
     // --- kill switch (pause/resume) ---
     var kill = $('#set-killswitch');

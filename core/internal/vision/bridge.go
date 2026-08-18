@@ -40,6 +40,9 @@ type BridgeStats struct {
 	Reads int
 	// ReadErrors is the number of failed reads (degraded to placeholders).
 	ReadErrors int
+	// CacheHits is the number of reads served from the evidence cache
+	// (no engine call, no billing).
+	CacheHits int
 }
 
 // CapabilityFunc reports whether a bare model id (vendor prefix stripped,
@@ -76,6 +79,9 @@ type Bridge struct {
 	// enabled account ("" when none). Injected by the caller; when nil the
 	// bridge cannot auto-resolve.
 	CheapestVision func() (accountID, model string)
+	// Cache is the evidence record cache (may be nil — reads then always
+	// call the engine).
+	Cache *RecordCache
 }
 
 // LocalVision mirrors config.LocalVision (avoid importing config here).
@@ -127,7 +133,9 @@ func (b *Bridge) MaybeBridge(ctx context.Context, routeModel string, body []byte
 }
 
 // readAndBridge resolves the engine, reads every image, and substitutes fenced
-// evidence. A failed read degrades that one image to a placeholder.
+// evidence. A failed read degrades that one image to a placeholder. Reads are
+// cached per (engine, effort, account, image-url) + question; concurrent
+// identical reads share one in-flight call.
 func (b *Bridge) readAndBridge(ctx context.Context, body []byte, stats *BridgeStats) ([]byte, BridgeStats) {
 	engine, err := b.resolveEngine()
 	if err != nil || engine.Model == "" {
@@ -142,11 +150,38 @@ func (b *Bridge) readAndBridge(ctx context.Context, body []byte, stats *BridgeSt
 	}
 	stats.Engine = engine.Model
 
+	// Question semantics (§4.4): only the newest image follows the newest
+	// question; older images keep the question of the message they're in.
+	questions := imageQuestions(body)
+
 	out, err := replaceImages(body, func(n int, imageURL string) string {
+		question := questions[imageURL]
+		// Cache hit → no engine call, no billing (R4.5).
+		if b.Cache != nil {
+			if ev := b.Cache.Get(engine.Model, b.Effort, engine.AccountID, imageURL, question); ev != "" {
+				stats.CacheHits++
+				return ev
+			}
+		}
 		stats.Reads++
-		question := questionForImage(body, imageURL)
+		// In-flight dedup: concurrent identical reads share one call.
+		var ent *inflightEntry
+		var leader bool
+		if b.Cache != nil {
+			ent, leader = b.Cache.ReadOrWait(engine.Model, b.Effort, engine.AccountID, imageURL, question)
+			if !leader {
+				ev := b.Cache.WaitResult(ent)
+				if ev != "" {
+					return ev
+				}
+				return placeholder(n, "vision read failed")
+			}
+		}
 		desc, rerr := b.Reader.Read(ctx, engine, BuildPrompt(question), imageURL)
 		if rerr != nil {
+			if b.Cache != nil {
+				b.Cache.Finish(engine.Model, b.Effort, engine.AccountID, imageURL, question, "")
+			}
 			stats.ReadErrors++
 			return placeholder(n, "vision read failed: "+rerr.Error())
 		}
@@ -157,12 +192,85 @@ func (b *Bridge) readAndBridge(ctx context.Context, body []byte, stats *BridgeSt
 		}
 		stats.EvidenceReplaced++
 		stats.Bridged = true
-		return FenceEvidence(TruncateEvidence(desc, DefaultEvidenceCap))
+		ev := FenceEvidence(TruncateEvidence(desc, DefaultEvidenceCap))
+		if b.Cache != nil {
+			// Cache the FINAL fenced text so a later turn is byte-identical.
+			b.Cache.Put(engine.Model, b.Effort, engine.AccountID, imageURL, question, ev)
+			b.Cache.Finish(engine.Model, b.Effort, engine.AccountID, imageURL, question, ev)
+		}
+		return ev
 	})
 	if err != nil {
 		return body, *stats
 	}
 	return out, *stats
+}
+
+// imageQuestions maps each image URL in the request to the question it should
+// be read for: the newest image follows the newest user text; older images
+// keep the question of the message they appear in ("" when none).
+func imageQuestions(body []byte) map[string]string {
+	var doc struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	// Pass 1: newest user text (the current question).
+	latest := ""
+	for _, m := range doc.Messages {
+		if m.Role != "user" || len(m.Content) == 0 || m.Content[0] != '[' {
+			continue
+		}
+		var parts []map[string]any
+		if json.Unmarshal(m.Content, &parts) != nil {
+			continue
+		}
+		for _, p := range parts {
+			if t, _ := p["type"].(string); t == "text" {
+				if s, _ := p["text"].(string); s != "" {
+					latest = s
+				}
+			}
+		}
+	}
+	// Pass 2: assign — the LAST image in the whole request gets the newest
+	// question; earlier images get their message's own text.
+	for _, m := range doc.Messages {
+		if m.Role != "user" || len(m.Content) == 0 || m.Content[0] != '[' {
+			continue
+		}
+		var parts []map[string]any
+		if json.Unmarshal(m.Content, &parts) != nil {
+			continue
+		}
+		var msgText string
+		for _, p := range parts {
+			if t, _ := p["type"].(string); t == "text" {
+				if s, _ := p["text"].(string); s != "" {
+					msgText = s
+				}
+			}
+		}
+		for _, p := range parts {
+			if t, _ := p["type"].(string); t == "image_url" {
+				url := imageURLOf(p)
+				if url == "" {
+					continue
+				}
+				q := msgText
+				if q == "" {
+					q = latest // newest image follows the newest question
+				}
+				out[url] = q
+			}
+		}
+	}
+	return out
 }
 
 // resolveEngine picks the engine: pinned local, pinned account, or cheapest
@@ -300,45 +408,6 @@ func imageURLOf(part map[string]any) string {
 	}
 	if u, _ := part["image_url"].(string); u != "" {
 		return u
-	}
-	return ""
-}
-
-// questionForImage returns the last user text part that precedes the image in
-// the same message (the user's question). Phase C refines this (newest image
-// follows newest question); Phase B uses the same-message precedent text.
-func questionForImage(body []byte, imageURL string) string {
-	var doc struct {
-		Messages []struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
-		return ""
-	}
-	for _, m := range doc.Messages {
-		if m.Role != "user" || len(m.Content) == 0 || m.Content[0] != '[' {
-			continue
-		}
-		var parts []map[string]any
-		if json.Unmarshal(m.Content, &parts) != nil {
-			continue
-		}
-		var text string
-		for _, p := range parts {
-			t, _ := p["type"].(string)
-			if t == "text" {
-				if s, _ := p["text"].(string); s != "" {
-					text = s
-				}
-			}
-			if t == "image_url" {
-				if imageURLOf(p) == imageURL {
-					return text
-				}
-			}
-		}
 	}
 	return ""
 }
