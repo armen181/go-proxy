@@ -94,6 +94,12 @@ type User struct {
 	RPM int `json:"rpm,omitempty"`
 	// TPM is the user's tokens-per-minute cap (0 = unlimited).
 	TPM int `json:"tpm,omitempty"`
+	// AllowedModels restricts the user to these models (normalized match;
+	// empty = all models allowed).
+	AllowedModels []string `json:"allowedModels,omitempty"`
+	// DeniedModels blocks these models regardless of AllowedModels
+	// (normalized match; denied wins over allowed).
+	DeniedModels []string `json:"deniedModels,omitempty"`
 }
 
 // RoutingRule pins a model (or "*" for the wildcard rule) to an ordered

@@ -431,7 +431,9 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
       bool enabled = true,
       double monthlyBudget = 0,
       int rpm = 0,
-      int tpm = 0}) async {
+      int tpm = 0,
+      List<String> allowedModels = const [],
+      List<String> deniedModels = const []}) async {
     final prev = state.value;
     try {
       final created = await ref.read(adminClientProvider).createUser(
@@ -439,7 +441,9 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
           enabled: enabled,
           monthlyBudget: monthlyBudget,
           rpm: rpm,
-          tpm: tpm);
+          tpm: tpm,
+          allowedModels: allowedModels,
+          deniedModels: deniedModels);
       if (prev != null) {
         state = AsyncData(prev.copyWith(users: [created, ...prev.users]));
       }
@@ -452,11 +456,23 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
 
   /// Updates a user and refreshes the local list.
   Future<void> updateUser(String id,
-      {String? name, bool? enabled, double? monthlyBudget, int? rpm, int? tpm}) async {
+      {String? name,
+      bool? enabled,
+      double? monthlyBudget,
+      int? rpm,
+      int? tpm,
+      List<String>? allowedModels,
+      List<String>? deniedModels}) async {
     final prev = state.value;
     try {
       final updated = await ref.read(adminClientProvider).updateUser(id,
-          name: name, enabled: enabled, monthlyBudget: monthlyBudget, rpm: rpm, tpm: tpm);
+          name: name,
+          enabled: enabled,
+          monthlyBudget: monthlyBudget,
+          rpm: rpm,
+          tpm: tpm,
+          allowedModels: allowedModels,
+          deniedModels: deniedModels);
       if (prev != null) {
         state = AsyncData(prev.copyWith(
             users: prev.users.map((u) => u.id == id ? updated : u).toList()));

@@ -37,6 +37,12 @@ type User struct {
 	RPM int `json:"rpm"`
 	// TPM is the user's tokens-per-minute cap (0 = unlimited).
 	TPM int `json:"tpm"`
+	// AllowedModels restricts the user to these models (normalized match;
+	// empty = all models allowed).
+	AllowedModels []string `json:"allowedModels,omitempty"`
+	// DeniedModels blocks these models regardless of AllowedModels
+	// (normalized match; denied wins over allowed).
+	DeniedModels []string `json:"deniedModels,omitempty"`
 }
 
 // limiter is the in-memory per-user rate-limit state: one minute bucket
@@ -103,6 +109,8 @@ func (r *Registry) ApplyConfig(cfg *config.Config) {
 			MonthlyBudget: u.MonthlyBudget,
 			RPM:           u.RPM,
 			TPM:           u.TPM,
+			AllowedModels: append([]string(nil), u.AllowedModels...),
+			DeniedModels:  append([]string(nil), u.DeniedModels...),
 		}
 		if t, err := time.Parse(time.RFC3339, u.CreatedAt); err == nil {
 			ru.CreatedAt = t
@@ -128,6 +136,8 @@ func (r *Registry) ConfigUsers() []config.User {
 				MonthlyBudget: u.MonthlyBudget,
 				RPM:           u.RPM,
 				TPM:           u.TPM,
+				AllowedModels: append([]string(nil), u.AllowedModels...),
+				DeniedModels:  append([]string(nil), u.DeniedModels...),
 			})
 		}
 	}
@@ -152,8 +162,9 @@ func GenerateToken() (string, error) {
 // Create validates the name, generates a token, and stores the user. The
 // plaintext token is returned exactly once. monthlyBudget is the user's
 // monthly spend cap in USD (0 = unlimited); rpm/tpm are the requests-per-minute
-// and tokens-per-minute caps (negative clamps to 0).
-func (r *Registry) Create(name string, enabled bool, monthlyBudget float64, rpm, tpm int) (User, string, error) {
+// and tokens-per-minute caps (negative clamps to 0). allowedModels /
+// deniedModels are the per-user model access lists (nil = all allowed).
+func (r *Registry) Create(name string, enabled bool, monthlyBudget float64, rpm, tpm int, allowedModels, deniedModels *[]string) (User, string, error) {
 	if strings.TrimSpace(name) == "" {
 		return User{}, "", errors.New("name is required")
 	}
@@ -170,6 +181,12 @@ func (r *Registry) Create(name string, enabled bool, monthlyBudget float64, rpm,
 		RPM:           clampInt(rpm),
 		TPM:           clampInt(tpm),
 	}
+	if allowedModels != nil {
+		u.AllowedModels = append([]string(nil), *allowedModels...)
+	}
+	if deniedModels != nil {
+		u.DeniedModels = append([]string(nil), *deniedModels...)
+	}
 	r.mu.Lock()
 	r.users[id] = u
 	r.order = append(r.order, id)
@@ -182,8 +199,9 @@ func (r *Registry) Create(name string, enabled bool, monthlyBudget float64, rpm,
 // Update patches a user. Enabled can be toggled; Name and MonthlyBudget may
 // change (nil keeps the current value; a non-nil monthlyBudget clamps negative
 // values to 0). rpm/tpm follow the same pointer convention (nil keeps the
-// current value; negative clamps to 0).
-func (r *Registry) Update(id string, name *string, enabled *bool, monthlyBudget *float64, rpm, tpm *int) (User, error) {
+// current value; negative clamps to 0). allowedModels / deniedModels replace
+// the lists when non-nil (nil keeps the current value).
+func (r *Registry) Update(id string, name *string, enabled *bool, monthlyBudget *float64, rpm, tpm *int, allowedModels, deniedModels *[]string) (User, error) {
 	r.mu.Lock()
 	u, ok := r.users[id]
 	if !ok {
@@ -208,6 +226,12 @@ func (r *Registry) Update(id string, name *string, enabled *bool, monthlyBudget 
 	}
 	if tpm != nil {
 		u.TPM = clampInt(*tpm)
+	}
+	if allowedModels != nil {
+		u.AllowedModels = append([]string(nil), *allowedModels...)
+	}
+	if deniedModels != nil {
+		u.DeniedModels = append([]string(nil), *deniedModels...)
 	}
 	out := *clone(u)
 	r.mu.Unlock()
@@ -311,6 +335,71 @@ func (r *Registry) Count() int {
 	return len(r.users)
 }
 
+// ModelAllowed reports whether a user may use a model under their allow/deny
+// lists. Matching is normalized (vendor prefix stripped, lowercase,
+// non-alphanumerics removed — see normalizeModelName), so "deepseek-v4-flash"
+// matches "commandcode/deepseek/deepseek-v4-flash". A model is allowed when
+// (AllowedModels is empty OR the normalized model ∈ normalized AllowedModels)
+// AND the normalized model ∉ normalized DeniedModels — denied wins over
+// allowed. Unknown users are always allowed.
+func (r *Registry) ModelAllowed(userID, model string) bool {
+	r.mu.RLock()
+	u, ok := r.users[userID]
+	if !ok {
+		r.mu.RUnlock()
+		return true
+	}
+	allowed, denied := u.AllowedModels, u.DeniedModels
+	r.mu.RUnlock()
+
+	norm := normalizeModelName(model)
+	deniedSet := map[string]bool{}
+	for _, m := range denied {
+		deniedSet[normalizeModelName(m)] = true
+	}
+	if deniedSet[norm] {
+		return false
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, m := range allowed {
+		if normalizeModelName(m) == norm {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeModelName canonicalizes a model id for cross-provider matching:
+// strips any vendor prefix (after the last "/"), lowercases and removes
+// non-alphanumerics, so "deepseek-v4-flash" matches
+// "deepseek/deepseek-v4-flash".
+func normalizeModelName(s string) string {
+	// Strip vendor prefix: keep only the part after the last "/".
+	idx := -1
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '/' {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		s = s[idx+1:]
+	}
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b = append(b, c)
+		}
+	}
+	return string(b)
+}
+
 // Allow checks the user's rate limits for the current minute: RPM caps the
 // number of allowed requests, TPM caps the sum of estTokens. When allowed the
 // request (and its estimated tokens) are counted. When rejected,
@@ -395,5 +484,7 @@ func (r *Registry) MonthlySpend(recs []store.RequestRecord, userID string, now t
 
 func clone(u *User) *User {
 	cp := *u
+	cp.AllowedModels = append([]string(nil), u.AllowedModels...)
+	cp.DeniedModels = append([]string(nil), u.DeniedModels...)
 	return &cp
 }

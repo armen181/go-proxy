@@ -700,6 +700,10 @@ type userView struct {
 	RPM int `json:"rpm"`
 	// TPM is the user's tokens-per-minute cap (0 = unlimited).
 	TPM int `json:"tpm"`
+	// AllowedModels restricts the user to these models (empty = all allowed).
+	AllowedModels []string `json:"allowedModels,omitempty"`
+	// DeniedModels blocks these models regardless of AllowedModels.
+	DeniedModels []string `json:"deniedModels,omitempty"`
 }
 
 func (s *Server) userView(u users.User, withToken string) userView {
@@ -709,6 +713,8 @@ func (s *Server) userView(u users.User, withToken string) userView {
 		MonthlyBudget: u.MonthlyBudget,
 		RPM:           u.RPM,
 		TPM:           u.TPM,
+		AllowedModels: append([]string(nil), u.AllowedModels...),
+		DeniedModels:  append([]string(nil), u.DeniedModels...),
 	}
 	if withToken != "" {
 		v.Token = withToken
@@ -732,11 +738,13 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"users": out})
 	case http.MethodPost:
 		var body struct {
-			Name          string   `json:"name"`
-			Enabled       *bool    `json:"enabled"`
-			MonthlyBudget *float64 `json:"monthlyBudget"`
-			RPM           *int     `json:"rpm"`
-			TPM           *int     `json:"tpm"`
+			Name          string    `json:"name"`
+			Enabled       *bool     `json:"enabled"`
+			MonthlyBudget *float64  `json:"monthlyBudget"`
+			RPM           *int      `json:"rpm"`
+			TPM           *int      `json:"tpm"`
+			AllowedModels *[]string `json:"allowedModels"`
+			DeniedModels  *[]string `json:"deniedModels"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -757,7 +765,7 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		if body.TPM != nil {
 			tpm = *body.TPM
 		}
-		u, token, err := s.opts.Users.Create(body.Name, enabled, budget, rpm, tpm)
+		u, token, err := s.opts.Users.Create(body.Name, enabled, budget, rpm, tpm, body.AllowedModels, body.DeniedModels)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -820,17 +828,19 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.userView(u, ""))
 	case http.MethodPatch, http.MethodPut:
 		var body struct {
-			Name          *string  `json:"name"`
-			Enabled       *bool    `json:"enabled"`
-			MonthlyBudget *float64 `json:"monthlyBudget"`
-			RPM           *int     `json:"rpm"`
-			TPM           *int     `json:"tpm"`
+			Name          *string   `json:"name"`
+			Enabled       *bool     `json:"enabled"`
+			MonthlyBudget *float64  `json:"monthlyBudget"`
+			RPM           *int      `json:"rpm"`
+			TPM           *int      `json:"tpm"`
+			AllowedModels *[]string `json:"allowedModels"`
+			DeniedModels  *[]string `json:"deniedModels"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		u, err := s.opts.Users.Update(id, body.Name, body.Enabled, body.MonthlyBudget, body.RPM, body.TPM)
+		u, err := s.opts.Users.Update(id, body.Name, body.Enabled, body.MonthlyBudget, body.RPM, body.TPM, body.AllowedModels, body.DeniedModels)
 		if err != nil {
 			if errors.Is(err, users.ErrNotFound) {
 				http.NotFound(w, r)

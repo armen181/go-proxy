@@ -106,6 +106,23 @@ func (s *Server) routeInference(w http.ResponseWriter, r *http.Request, path str
 		}
 	}
 
+	// 3c. Per-user model access control: a user whose allow/deny model lists
+	// reject the requested model is refused with 403 before any routing or
+	// upstream call. routeModel keeps the provider-scoped id (e.g.
+	// "commandcode/deepseek/deepseek-v4-flash"); the registry matches it
+	// normalized (vendor prefix stripped, lowercase, non-alphanumerics
+	// removed), so a bare "deepseek-v4-flash" entry covers it. Unknown users
+	// are always allowed (no model lists on an unattributed request).
+	if rec.UserID != "" && s.opts.Users != nil {
+		if !s.opts.Users.ModelAllowed(rec.UserID, routeModel) {
+			writeModelAccessDenied(w)
+			rec.Status = http.StatusForbidden
+			rec.Error = "model not allowed for this user"
+			s.finish(rec, start)
+			return
+		}
+	}
+
 	// 4. Pick the first candidate.
 	pick := s.opts.Router.Pick(routeModel)
 	if pick.AccountID == "" {
@@ -583,6 +600,19 @@ func writeRateLimitExceeded(w http.ResponseWriter, retryAfterSecs int) {
 		"error": map[string]any{
 			"type":    "RateLimitExceededError",
 			"message": fmt.Sprintf("user rate limit exceeded (retry in %ds)", retryAfterSecs),
+		},
+	})
+}
+
+// writeModelAccessDenied renders the per-user model access rejection as a 403
+// JSON error (opencode surfaces the message to the user).
+func writeModelAccessDenied(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"type":    "ModelAccessDeniedError",
+			"message": "model not allowed for this user",
 		},
 	})
 }

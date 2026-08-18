@@ -788,3 +788,149 @@ func TestEventBusFanout(t *testing.T) {
 		t.Fatalf("subscribers after cancel = %d, want 1", bus.Subscribers())
 	}
 }
+
+// TestIntegrationModelAccessDenied verifies the per-user model access control:
+// a user whose denied list blocks the requested model gets 403 before any
+// routing/upstream call, with a ModelAccessDeniedError JSON body.
+func TestIntegrationModelAccessDenied(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, st, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+
+	userReg := users.NewRegistry()
+	userReg.ApplyConfig(&config.Config{Users: []config.User{{
+		ID: "u1", Name: "Denied", TokenHash: users.HashToken("deny-token"),
+		Enabled: true, DeniedModels: []string{"deepseek-v4-flash"},
+	}}})
+	srv.opts.Users = userReg
+
+	ts := setupServer(t, srv)
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer deny-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "ModelAccessDeniedError") {
+		t.Fatalf("body missing ModelAccessDeniedError: %s", body)
+	}
+	if !strings.Contains(string(body), "model not allowed for this user") {
+		t.Fatalf("body missing denial message: %s", body)
+	}
+	// No upstream call happened (blocked before routing).
+	if z.callsFor("/v1/chat/completions:sk-a") != 0 {
+		t.Fatalf("upstream called despite model-access block")
+	}
+
+	// The blocked request is recorded (403 + error, attributed to u1).
+	recs, err := st.Log.Recent(0)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("request log len = %d, want 1", len(recs))
+	}
+	if recs[0].Status != http.StatusForbidden || recs[0].Error != "model not allowed for this user" {
+		t.Fatalf("blocked record wrong: %+v", recs[0])
+	}
+	if recs[0].UserID != "u1" {
+		t.Fatalf("blocked record user = %q, want u1", recs[0].UserID)
+	}
+}
+
+// TestIntegrationModelAccessAllowed verifies a user on the allowed list routes
+// normally (200), and an allowed list that does not cover the model yields 403.
+func TestIntegrationModelAccessAllowed(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, _, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+
+	userReg := users.NewRegistry()
+	userReg.ApplyConfig(&config.Config{Users: []config.User{{
+		ID: "u1", Name: "Only", TokenHash: users.HashToken("only-token"),
+		Enabled: true, AllowedModels: []string{"deepseek-v4-flash"},
+	}}})
+	srv.opts.Users = userReg
+
+	ts := setupServer(t, srv)
+
+	do := func(model string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer only-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("proxy request: %v", err)
+		}
+		return resp
+	}
+
+	// Allowed model → 200 and upstream called.
+	resp := do("deepseek-v4-flash")
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("allowed model status = %d, want 200", resp.StatusCode)
+	}
+	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
+		t.Fatalf("upstream calls = %d, want 1 for the allowed request", z.callsFor("/v1/chat/completions:sk-a"))
+	}
+
+	// Not-on-the-list model → 403, no additional upstream call.
+	resp = do("gpt-5.6-luna")
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unlisted model status = %d, want 403: %s", resp.StatusCode, body)
+	}
+	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
+		t.Fatalf("upstream called for unlisted model: %d", z.callsFor("/v1/chat/completions:sk-a"))
+	}
+}
+
+// TestIntegrationModelAccessUnknownUser verifies requests without a matching
+// (enabled) user token route normally — model access control only applies to
+// attributed users.
+func TestIntegrationModelAccessUnknownUser(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, _, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+
+	// A user with an allowed list, but the request uses no matching token.
+	userReg := users.NewRegistry()
+	userReg.ApplyConfig(&config.Config{Users: []config.User{{
+		ID: "u1", Name: "Restricted", TokenHash: users.HashToken("restricted-token"),
+		Enabled: true, AllowedModels: []string{"deepseek-v4-flash"},
+	}}})
+	srv.opts.Users = userReg
+
+	ts := setupServer(t, srv)
+	resp := doChat(t, ts.URL, `{"model":"gpt-5.6-luna","messages":[{"role":"user","content":"hi"}]}`)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("unattributed request status = %d, want 200 (normal routing)", resp.StatusCode)
+	}
+	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
+		t.Fatalf("upstream not called for unattributed request")
+	}
+}

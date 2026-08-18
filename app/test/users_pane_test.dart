@@ -39,7 +39,9 @@ class _FakeNotifier extends AppStateNotifier {
       bool enabled = true,
       double monthlyBudget = 0,
       int rpm = 0,
-      int tpm = 0}) async {
+      int tpm = 0,
+      List<String> allowedModels = const [],
+      List<String> deniedModels = const []}) async {
     final created = UserView(
         id: 'u-new',
         name: name,
@@ -47,6 +49,8 @@ class _FakeNotifier extends AppStateNotifier {
         monthlyBudget: monthlyBudget,
         rpm: rpm,
         tpm: tpm,
+        allowedModels: allowedModels,
+        deniedModels: deniedModels,
         token: 'tok-new');
     final prev = state.value;
     if (prev != null) {
@@ -61,7 +65,9 @@ class _FakeNotifier extends AppStateNotifier {
       bool? enabled,
       double? monthlyBudget,
       int? rpm,
-      int? tpm}) async {
+      int? tpm,
+      List<String>? allowedModels,
+      List<String>? deniedModels}) async {
     final prev = state.value;
     if (prev != null) {
       state = AsyncData(prev.copyWith(
@@ -72,7 +78,9 @@ class _FakeNotifier extends AppStateNotifier {
                       enabled: enabled,
                       monthlyBudget: monthlyBudget,
                       rpm: rpm,
-                      tpm: tpm)
+                      tpm: tpm,
+                      allowedModels: allowedModels,
+                      deniedModels: deniedModels)
                   : u)
               .toList()));
     }
@@ -274,5 +282,101 @@ void main() {
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
     expect(find.textContaining('rpm'), findsNothing);
+  });
+
+  testWidgets('User row menu edits model access', (tester) async {
+    final now = DateTime.now();
+    final users = [
+      UserView(id: 'u1', name: 'Alice', enabled: true, createdAt: now,
+          lastSeen: now, allowedModels: ['deepseek-v4-flash'],
+          deniedModels: ['gpt-5.6-luna']),
+    ];
+    await tester.pumpWidget(_wrap(users));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Users'));
+    await tester.pumpAndSettle();
+
+    // Subtitle shows the saved model lists.
+    expect(find.textContaining('only: deepseek-v4-flash'), findsOneWidget);
+    expect(find.textContaining('deny: gpt-5.6-luna'), findsOneWidget);
+
+    // Open the row menu → "Edit model access".
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit model access'), findsOneWidget);
+    await tester.tap(find.text('Edit model access'));
+    await tester.pumpAndSettle();
+
+    // The dialog pre-fills the saved values.
+    expect(find.text('Model access — Alice'), findsOneWidget);
+    expect(find.widgetWithText(TextField, 'deepseek-v4-flash'), findsOneWidget);
+    expect(find.widgetWithText(TextField, 'gpt-5.6-luna'), findsOneWidget);
+
+    // Change the lists (comma/space separated parsing) and save.
+    await tester.enterText(find.byType(TextField).first, 'deepseek-v4-flash, kimi-k3');
+    await tester.enterText(find.byType(TextField).at(1), 'gpt-5.6-luna');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    // The subtitle now shows the new lists.
+    expect(find.textContaining('only: deepseek-v4-flash, kimi-k3'), findsOneWidget);
+    expect(find.textContaining('deny: gpt-5.6-luna'), findsOneWidget);
+  });
+
+  testWidgets('User row menu sets model access from unrestricted',
+      (tester) async {
+    final now = DateTime.now();
+    final users = [
+      UserView(id: 'u1', name: 'Alice', enabled: true, createdAt: now),
+    ];
+    await tester.pumpWidget(_wrap(users));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Users'));
+    await tester.pumpAndSettle();
+
+    // No model lists in the subtitle.
+    expect(find.textContaining('only:'), findsNothing);
+    expect(find.textContaining('deny:'), findsNothing);
+
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.pumpAndSettle();
+    expect(find.text('Set model access'), findsOneWidget);
+    await tester.tap(find.text('Set model access'));
+    await tester.pumpAndSettle();
+
+    // Enter an allowed list and save.
+    await tester.enterText(find.byType(TextField).first, 'deepseek-v4-flash');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('only: deepseek-v4-flash'), findsOneWidget);
+    expect(find.textContaining('deny:'), findsNothing);
+  });
+
+  testWidgets('User row menu clears model access lists', (tester) async {
+    final now = DateTime.now();
+    final users = [
+      UserView(id: 'u1', name: 'Alice', enabled: true, createdAt: now,
+          allowedModels: ['deepseek-v4-flash'], deniedModels: ['gpt-5.6-luna']),
+    ];
+    await tester.pumpWidget(_wrap(users));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Users'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('only: deepseek-v4-flash'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Edit model access'));
+    await tester.pumpAndSettle();
+
+    // Empty both fields → all models allowed again.
+    await tester.enterText(find.byType(TextField).first, '');
+    await tester.enterText(find.byType(TextField).at(1), '');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('only:'), findsNothing);
+    expect(find.textContaining('deny:'), findsNothing);
   });
 }

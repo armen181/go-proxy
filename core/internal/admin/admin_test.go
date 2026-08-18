@@ -1356,14 +1356,14 @@ func TestAdminStatsOverlaysMonthlyBudget(t *testing.T) {
 	// Give u1 a budget in the registry.
 	u1, _ := userReg.Get("u1")
 	if u1.ID == "" {
-		u, _, err := userReg.Create("Alice", true, 30.0, 0, 0)
+		u, _, err := userReg.Create("Alice", true, 30.0, 0, 0, nil, nil)
 		if err != nil {
 			t.Fatalf("create u1: %v", err)
 		}
 		u1 = u
 	}
 	// Ensure u1 exists in the registry with the budget.
-	if _, err := userReg.Update(u1.ID, nil, nil, float64Ptr(30.0), nil, nil); err != nil {
+	if _, err := userReg.Update(u1.ID, nil, nil, float64Ptr(30.0), nil, nil, nil, nil); err != nil {
 		t.Fatalf("set budget: %v", err)
 	}
 
@@ -1469,6 +1469,110 @@ func TestAdminUsersRateLimits(t *testing.T) {
 }
 
 func float64Ptr(f float64) *float64 { return &f }
+
+// TestAdminUsersModelAccess covers the allowedModels/deniedModels wire path:
+// create with lists, update them (absent fields keep the current value), and
+// presence in the /api/users list and /api/state snapshot.
+func TestAdminUsersModelAccess(t *testing.T) {
+	srv, _ := buildAdminWithUsers(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Create with model lists.
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/users", testToken, map[string]any{
+		"name": "Restricted", "allowedModels": []string{"deepseek-v4-flash"},
+		"deniedModels": []string{"gpt-5.6-luna"},
+	})
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status %d: %s", resp.StatusCode, body)
+	}
+	var created struct {
+		ID            string   `json:"id"`
+		AllowedModels []string `json:"allowedModels"`
+		DeniedModels  []string `json:"deniedModels"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if created.ID == "" {
+		t.Fatalf("create missing id: %s", body)
+	}
+	if len(created.AllowedModels) != 1 || created.AllowedModels[0] != "deepseek-v4-flash" {
+		t.Fatalf("created allowedModels = %v", created.AllowedModels)
+	}
+	if len(created.DeniedModels) != 1 || created.DeniedModels[0] != "gpt-5.6-luna" {
+		t.Fatalf("created deniedModels = %v", created.DeniedModels)
+	}
+
+	// Create without lists defaults to empty (all allowed).
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/users", testToken, map[string]any{
+		"name": "Free",
+	})
+	body = bodyOf(t, resp)
+	var free struct {
+		AllowedModels []string `json:"allowedModels"`
+		DeniedModels  []string `json:"deniedModels"`
+	}
+	_ = json.Unmarshal([]byte(body), &free)
+	if len(free.AllowedModels) != 0 || len(free.DeniedModels) != 0 {
+		t.Fatalf("default lists = %+v / %+v", free.AllowedModels, free.DeniedModels)
+	}
+
+	// List includes the lists.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/users", testToken, nil)
+	body = bodyOf(t, resp)
+	if !strings.Contains(body, `"allowedModels":["deepseek-v4-flash"]`) || !strings.Contains(body, `"deniedModels":["gpt-5.6-luna"]`) {
+		t.Fatalf("list missing model lists: %.800s", body)
+	}
+
+	// /api/state snapshot carries them too.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	body = bodyOf(t, resp)
+	if !strings.Contains(body, `"id":"`+created.ID+`"`) || !strings.Contains(body, `"allowedModels":["deepseek-v4-flash"]`) {
+		t.Fatalf("state missing restricted user: %.800s", body)
+	}
+
+	// PATCH replaces the lists.
+	resp = authReq(t, http.MethodPatch, ts.URL+"/api/users/"+created.ID, testToken, map[string]any{
+		"allowedModels": []string{"kimi-k3"},
+		"deniedModels":  []string{},
+	})
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 || !strings.Contains(body, `"allowedModels":["kimi-k3"]`) {
+		t.Fatalf("patch lists failed: %d %s", resp.StatusCode, body)
+	}
+	var patched struct {
+		AllowedModels []string `json:"allowedModels"`
+		DeniedModels  []string `json:"deniedModels"`
+	}
+	_ = json.Unmarshal([]byte(body), &patched)
+	if len(patched.DeniedModels) != 0 {
+		t.Fatalf("patch deniedModels = %v, want empty", patched.DeniedModels)
+	}
+
+	// Absent fields keep the current values.
+	resp = authReq(t, http.MethodPatch, ts.URL+"/api/users/"+created.ID, testToken, map[string]any{
+		"enabled": true,
+	})
+	body = bodyOf(t, resp)
+	if resp.StatusCode != 200 || !strings.Contains(body, `"allowedModels":["kimi-k3"]`) {
+		t.Fatalf("patch without lists clobbered them: %d %s", resp.StatusCode, body)
+	}
+
+	// Clearing a list via an explicit empty array works.
+	resp = authReq(t, http.MethodPatch, ts.URL+"/api/users/"+created.ID, testToken, map[string]any{
+		"allowedModels": []string{},
+	})
+	body = bodyOf(t, resp)
+	var cleared struct {
+		AllowedModels []string `json:"allowedModels"`
+	}
+	_ = json.Unmarshal([]byte(body), &cleared)
+	if len(cleared.AllowedModels) != 0 {
+		t.Fatalf("cleared allowedModels = %v, want empty", cleared.AllowedModels)
+	}
+}
 
 // TestAdminStats verifies /api/stats aggregates the request log content-free.
 func TestAdminStats(t *testing.T) {

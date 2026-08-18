@@ -321,13 +321,16 @@ class AdminApiClient {
   /// Creates a user; the plaintext [token] is returned exactly once.
   /// [monthlyBudget] is the user's monthly spend cap in USD (0 = unlimited);
   /// [rpm]/[tpm] are the requests-per-minute and tokens-per-minute caps
-  /// (0 = unlimited).
+  /// (0 = unlimited). [allowedModels] restricts the user to those models
+  /// (empty = all allowed); [deniedModels] blocks them regardless.
   Future<UserView> createUser({
     required String name,
     bool enabled = true,
     double monthlyBudget = 0,
     int rpm = 0,
     int tpm = 0,
+    List<String> allowedModels = const [],
+    List<String> deniedModels = const [],
   }) async {
     final data = await _request(() => _dio.post('/api/users', data: {
           'name': name,
@@ -335,24 +338,31 @@ class AdminApiClient {
           if (monthlyBudget > 0) 'monthlyBudget': monthlyBudget,
           if (rpm > 0) 'rpm': rpm,
           if (tpm > 0) 'tpm': tpm,
+          if (allowedModels.isNotEmpty) 'allowedModels': allowedModels,
+          if (deniedModels.isNotEmpty) 'deniedModels': deniedModels,
         }));
     return UserView.fromJson(data as Map<String, dynamic>);
   }
 
-  /// Updates a user (name / enabled / monthlyBudget / rpm / tpm). A non-null
-  /// value is sent so the core can clear it to 0 (unlimited).
+  /// Updates a user (name / enabled / monthlyBudget / rpm / tpm / model
+  /// access lists). A non-null value is sent so the core can clear it to 0
+  /// (unlimited) or to empty (all models allowed).
   Future<UserView> updateUser(String id,
       {String? name,
       bool? enabled,
       double? monthlyBudget,
       int? rpm,
-      int? tpm}) async {
+      int? tpm,
+      List<String>? allowedModels,
+      List<String>? deniedModels}) async {
     final data = await _request(() => _dio.patch('/api/users/$id', data: {
           'name': ?name,
           'enabled': ?enabled,
           'monthlyBudget': ?monthlyBudget,
           'rpm': ?rpm,
           'tpm': ?tpm,
+          'allowedModels': ?allowedModels,
+          'deniedModels': ?deniedModels,
         }));
     return UserView.fromJson(data as Map<String, dynamic>);
   }

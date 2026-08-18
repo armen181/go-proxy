@@ -12,7 +12,7 @@ func TestRegistryCRUDAndTokens(t *testing.T) {
 	reg := NewRegistry()
 
 	// Create returns the plaintext token once.
-	u, token, err := reg.Create("Alice", true, 0, 0, 0)
+	u, token, err := reg.Create("Alice", true, 0, 0, 0, nil, nil)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -45,7 +45,7 @@ func TestRegistryCRUDAndTokens(t *testing.T) {
 	}
 
 	// Update toggles enabled.
-	if _, err := reg.Update(u.ID, nil, boolPtr(false), nil, nil, nil); err != nil {
+	if _, err := reg.Update(u.ID, nil, boolPtr(false), nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	if id := reg.ByToken(token); id != "" {
@@ -58,7 +58,7 @@ func TestRegistryCRUDAndTokens(t *testing.T) {
 
 	// Regenerate invalidates the old token.
 	// (Re-enable first — the user was disabled above.)
-	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil, nil, nil); err != nil {
+	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("re-enable: %v", err)
 	}
 	newTok, err := reg.RegenerateToken(u.ID)
@@ -114,7 +114,7 @@ func TestMonthlyBudgetWiring(t *testing.T) {
 	reg := NewRegistry()
 
 	// Create with a budget.
-	u, _, err := reg.Create("Budgeted", true, 25.0, 0, 0)
+	u, _, err := reg.Create("Budgeted", true, 25.0, 0, 0, nil, nil)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestMonthlyBudgetWiring(t *testing.T) {
 	}
 
 	// Create without a budget defaults to 0 (unlimited).
-	free, _, err := reg.Create("Free", true, 0, 0, 0)
+	free, _, err := reg.Create("Free", true, 0, 0, 0, nil, nil)
 	if err != nil {
 		t.Fatalf("create free: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestMonthlyBudgetWiring(t *testing.T) {
 	}
 
 	// Update patches the budget.
-	if _, err := reg.Update(u.ID, nil, nil, floatPtr(40), nil, nil); err != nil {
+	if _, err := reg.Update(u.ID, nil, nil, floatPtr(40), nil, nil, nil, nil); err != nil {
 		t.Fatalf("update budget: %v", err)
 	}
 	got, _ = reg.Get(u.ID)
@@ -145,7 +145,7 @@ func TestMonthlyBudgetWiring(t *testing.T) {
 	}
 
 	// nil keeps the current value.
-	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil, nil, nil); err != nil {
+	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("update nil budget: %v", err)
 	}
 	got, _ = reg.Get(u.ID)
@@ -154,7 +154,7 @@ func TestMonthlyBudgetWiring(t *testing.T) {
 	}
 
 	// Negative clamps to 0 (unlimited).
-	if _, err := reg.Update(u.ID, nil, nil, floatPtr(-5), nil, nil); err != nil {
+	if _, err := reg.Update(u.ID, nil, nil, floatPtr(-5), nil, nil, nil, nil); err != nil {
 		t.Fatalf("update negative budget: %v", err)
 	}
 	got, _ = reg.Get(u.ID)
@@ -293,7 +293,7 @@ func TestRateLimitWiring(t *testing.T) {
 	reg := NewRegistry()
 
 	// Create with limits.
-	u, _, err := reg.Create("Limited", true, 0, 10, 10000)
+	u, _, err := reg.Create("Limited", true, 0, 10, 10000, nil, nil)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -306,7 +306,7 @@ func TestRateLimitWiring(t *testing.T) {
 	}
 
 	// Create without limits defaults to 0 (unlimited).
-	free, _, err := reg.Create("Free", true, 0, 0, 0)
+	free, _, err := reg.Create("Free", true, 0, 0, 0, nil, nil)
 	if err != nil {
 		t.Fatalf("create free: %v", err)
 	}
@@ -315,7 +315,7 @@ func TestRateLimitWiring(t *testing.T) {
 	}
 
 	// Update patches the limits.
-	if _, err := reg.Update(u.ID, nil, nil, nil, intPtr(20), intPtr(20000)); err != nil {
+	if _, err := reg.Update(u.ID, nil, nil, nil, intPtr(20), intPtr(20000), nil, nil); err != nil {
 		t.Fatalf("update limits: %v", err)
 	}
 	got, _ = reg.Get(u.ID)
@@ -324,7 +324,7 @@ func TestRateLimitWiring(t *testing.T) {
 	}
 
 	// nil keeps the current values.
-	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil, nil, nil); err != nil {
+	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("update nil limits: %v", err)
 	}
 	got, _ = reg.Get(u.ID)
@@ -333,7 +333,7 @@ func TestRateLimitWiring(t *testing.T) {
 	}
 
 	// Negative clamps to 0 (unlimited).
-	if _, err := reg.Update(u.ID, nil, nil, nil, intPtr(-5), intPtr(-1)); err != nil {
+	if _, err := reg.Update(u.ID, nil, nil, nil, intPtr(-5), intPtr(-1), nil, nil); err != nil {
 		t.Fatalf("update negative limits: %v", err)
 	}
 	got, _ = reg.Get(u.ID)
@@ -380,4 +380,160 @@ func TestRateLimitWiring(t *testing.T) {
 
 func base() time.Time {
 	return time.Date(2026, 8, 18, 12, 0, 30, 0, time.UTC)
+}
+
+// TestModelAllowed covers the per-user model access check: an empty allowed
+// list permits every model, denied models block regardless of allowed, denied
+// wins over allowed, and vendor-prefixed ids match their bare normalized form.
+func TestModelAllowed(t *testing.T) {
+	reg := NewRegistry()
+	reg.ApplyConfig(&config.Config{Users: []config.User{
+		{ID: "u1", Name: "All", TokenHash: HashToken("tok-1"), Enabled: true},
+		{ID: "u2", Name: "Only", TokenHash: HashToken("tok-2"), Enabled: true,
+			AllowedModels: []string{"deepseek-v4-flash"}},
+		{ID: "u3", Name: "NoLuna", TokenHash: HashToken("tok-3"), Enabled: true,
+			DeniedModels: []string{"gpt-5.6-luna"}},
+		{ID: "u4", Name: "Conflict", TokenHash: HashToken("tok-4"), Enabled: true,
+			AllowedModels: []string{"deepseek-v4-flash", "gpt-5.6-luna"},
+			DeniedModels:  []string{"gpt-5.6-luna"}},
+		{ID: "u5", Name: "Prefixed", TokenHash: HashToken("tok-5"), Enabled: true,
+			AllowedModels: []string{"deepseek/deepseek-v4-flash"}},
+		{ID: "u6", Name: "DeniedPrefixed", TokenHash: HashToken("tok-6"), Enabled: true,
+			DeniedModels: []string{"commandcode/deepseek/deepseek-v4-flash"}},
+	}})
+
+	// u1: empty allowed → every model allowed.
+	for _, m := range []string{"deepseek-v4-flash", "gpt-5.6-luna", "anything-else"} {
+		if !reg.ModelAllowed("u1", m) {
+			t.Fatalf("u1 (%q) should be allowed (empty allowed list)", m)
+		}
+	}
+
+	// u2: allowed list restricts.
+	if !reg.ModelAllowed("u2", "deepseek-v4-flash") {
+		t.Fatalf("u2 should be allowed deepseek-v4-flash (on the allowed list)")
+	}
+	if reg.ModelAllowed("u2", "gpt-5.6-luna") {
+		t.Fatalf("u2 should be denied gpt-5.6-luna (not on the allowed list)")
+	}
+
+	// u3: denied list blocks.
+	if reg.ModelAllowed("u3", "gpt-5.6-luna") {
+		t.Fatalf("u3 should be denied gpt-5.6-luna")
+	}
+	if !reg.ModelAllowed("u3", "deepseek-v4-flash") {
+		t.Fatalf("u3 should be allowed deepseek-v4-flash (only denied gpt-5.6-luna)")
+	}
+
+	// u4: denied wins over allowed.
+	if reg.ModelAllowed("u4", "gpt-5.6-luna") {
+		t.Fatalf("u4 should be denied gpt-5.6-luna (denied wins over allowed)")
+	}
+	if !reg.ModelAllowed("u4", "deepseek-v4-flash") {
+		t.Fatalf("u4 should be allowed deepseek-v4-flash")
+	}
+
+	// u5/u6: vendor-prefixed entries match bare ids and vice versa.
+	if !reg.ModelAllowed("u5", "deepseek-v4-flash") {
+		t.Fatalf("u5 bare model should match prefixed allowed entry")
+	}
+	if reg.ModelAllowed("u6", "deepseek-v4-flash") {
+		t.Fatalf("u6 bare model should be denied by prefixed denied entry")
+	}
+	if !reg.ModelAllowed("u5", "commandcode/deepseek/deepseek-v4-flash") {
+		t.Fatalf("u5 provider-scoped model should match prefixed allowed entry")
+	}
+
+	// Unknown user → always allowed.
+	if !reg.ModelAllowed("ghost", "anything") {
+		t.Fatalf("unknown user should be allowed")
+	}
+}
+
+// TestModelAccessWiring covers the allowed/denied round trip through Create,
+// Update (nil keeps the current lists), ApplyConfig and ConfigUsers.
+func TestModelAccessWiring(t *testing.T) {
+	reg := NewRegistry()
+
+	// Create with lists.
+	allowed := []string{"deepseek-v4-flash"}
+	denied := []string{"gpt-5.6-luna"}
+	u, _, err := reg.Create("Models", true, 0, 0, 0, &allowed, &denied)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if len(u.AllowedModels) != 1 || u.AllowedModels[0] != "deepseek-v4-flash" {
+		t.Fatalf("created allowedModels = %v", u.AllowedModels)
+	}
+	if len(u.DeniedModels) != 1 || u.DeniedModels[0] != "gpt-5.6-luna" {
+		t.Fatalf("created deniedModels = %v", u.DeniedModels)
+	}
+	got, _ := reg.Get(u.ID)
+	if len(got.AllowedModels) != 1 || len(got.DeniedModels) != 1 {
+		t.Fatalf("stored lists = %+v", got)
+	}
+
+	// Create without lists defaults to empty (all allowed).
+	free, _, err := reg.Create("Free", true, 0, 0, 0, nil, nil)
+	if err != nil {
+		t.Fatalf("create free: %v", err)
+	}
+	if len(free.AllowedModels) != 0 || len(free.DeniedModels) != 0 {
+		t.Fatalf("default lists = %+v", free)
+	}
+
+	// Update replaces the lists.
+	newAllowed := []string{"gpt-5.6-luna"}
+	newDenied := []string{"kimi-k3"}
+	if _, err := reg.Update(u.ID, nil, nil, nil, nil, nil, &newAllowed, &newDenied); err != nil {
+		t.Fatalf("update lists: %v", err)
+	}
+	got, _ = reg.Get(u.ID)
+	if len(got.AllowedModels) != 1 || got.AllowedModels[0] != "gpt-5.6-luna" {
+		t.Fatalf("updated allowedModels = %v", got.AllowedModels)
+	}
+	if len(got.DeniedModels) != 1 || got.DeniedModels[0] != "kimi-k3" {
+		t.Fatalf("updated deniedModels = %v", got.DeniedModels)
+	}
+	if !reg.ModelAllowed(u.ID, "gpt-5.6-luna") || reg.ModelAllowed(u.ID, "kimi-k3") {
+		t.Fatalf("updated model access wrong")
+	}
+
+	// nil keeps the current lists.
+	if _, err := reg.Update(u.ID, nil, boolPtr(true), nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("update nil lists: %v", err)
+	}
+	got, _ = reg.Get(u.ID)
+	if len(got.AllowedModels) != 1 || got.AllowedModels[0] != "gpt-5.6-luna" {
+		t.Fatalf("nil lists clobbered allowed: %v", got.AllowedModels)
+	}
+	if len(got.DeniedModels) != 1 || got.DeniedModels[0] != "kimi-k3" {
+		t.Fatalf("nil lists clobbered denied: %v", got.DeniedModels)
+	}
+
+	// ApplyConfig reads the lists from config.User.
+	cfg := config.New()
+	cfg.Users = []config.User{
+		{ID: "c1", Name: "Cfg", TokenHash: HashToken("tok-cfg"), Enabled: true,
+			AllowedModels: []string{"deepseek-v4-flash"},
+			DeniedModels:  []string{"gpt-5.6-luna"}},
+	}
+	reg2 := NewRegistry()
+	reg2.ApplyConfig(cfg)
+	c1, ok := reg2.Get("c1")
+	if !ok || len(c1.AllowedModels) != 1 || c1.AllowedModels[0] != "deepseek-v4-flash" {
+		t.Fatalf("ApplyConfig allowed = %+v, ok=%v", c1, ok)
+	}
+	if len(c1.DeniedModels) != 1 || c1.DeniedModels[0] != "gpt-5.6-luna" {
+		t.Fatalf("ApplyConfig denied = %+v", c1.DeniedModels)
+	}
+
+	// ConfigUsers writes them back.
+	out := reg2.ConfigUsers()
+	if len(out) != 1 || len(out[0].AllowedModels) != 1 || out[0].AllowedModels[0] != "deepseek-v4-flash" {
+		t.Fatalf("ConfigUsers allowed = %+v", out)
+	}
+	if len(out[0].DeniedModels) != 1 || out[0].DeniedModels[0] != "gpt-5.6-luna" {
+		t.Fatalf("ConfigUsers denied = %+v", out[0].DeniedModels)
+	}
 }

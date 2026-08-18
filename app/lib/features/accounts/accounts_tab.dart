@@ -469,6 +469,73 @@ class _UsersPane extends ConsumerWidget {
     }
   }
 
+  /// Edits the user's model access lists (empty allowed = all models; denied
+  /// wins over allowed). Models may be comma or space separated.
+  Future<void> _editModels(BuildContext context, WidgetRef ref, UserView user) async {
+    final allowedController = TextEditingController(text: user.allowedModels.join(', '));
+    final deniedController = TextEditingController(text: user.deniedModels.join(', '));
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Model access — ${user.name}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: allowedController,
+              autofocus: true,
+              maxLines: 3,
+              decoration: const InputDecoration(
+                labelText: 'Allowed models',
+                hintText: 'Comma/space separated. Empty = all models.',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: deniedController,
+              maxLines: 3,
+              decoration: const InputDecoration(
+                labelText: 'Denied models',
+                hintText: 'Comma/space separated. Denied wins over allowed.',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final allowed = _splitModels(allowedController.text);
+    final denied = _splitModels(deniedController.text);
+    try {
+      await ref
+          .read(stateProvider.notifier)
+          .updateUser(user.id, allowedModels: allowed, deniedModels: denied);
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Save failed: $e')));
+      }
+    }
+  }
+
+  /// Splits a comma/space separated model list, trimming empties.
+  List<String> _splitModels(String text) {
+    return text
+        .split(RegExp(r'[,\s]+'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+  }
+
   Future<void> _regenerate(BuildContext context, WidgetRef ref, UserView user) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -580,7 +647,9 @@ class _UsersPane extends ConsumerWidget {
                               '${u.lastSeen == null ? 'never used' : 'last seen ${u.lastSeen!.toLocal()}'
                                   } · created ${u.createdAt?.toLocal().toIso8601String() ?? '—'}'
                               '${u.monthlyBudget > 0 ? ' · budget \$${u.monthlyBudget.toStringAsFixed(0)}/mo' : ''}'
-                              '${u.rpm > 0 || u.tpm > 0 ? ' · rpm ${u.rpm} · tpm ${u.tpm}' : ''}',
+                              '${u.rpm > 0 || u.tpm > 0 ? ' · rpm ${u.rpm} · tpm ${u.tpm}' : ''}'
+                              '${u.allowedModels.isNotEmpty ? ' · only: ${u.allowedModels.join(', ')}' : ''}'
+                              '${u.deniedModels.isNotEmpty ? ' · deny: ${u.deniedModels.join(', ')}' : ''}',
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                             trailing: PopupMenuButton<String>(
@@ -594,6 +663,8 @@ class _UsersPane extends ConsumerWidget {
                                     await _editBudget(context, ref, u);
                                   case 'limits':
                                     await _editLimits(context, ref, u);
+                                  case 'models':
+                                    await _editModels(context, ref, u);
                                   case 'regenerate':
                                     await _regenerate(context, ref, u);
                                   case 'delete':
@@ -633,6 +704,12 @@ class _UsersPane extends ConsumerWidget {
                                     child: Text(u.rpm > 0 || u.tpm > 0
                                         ? 'Edit limits (rpm ${u.rpm} · tpm ${u.tpm})'
                                         : 'Set rate limits')),
+                                PopupMenuItem(
+                                    value: 'models',
+                                    child: Text(
+                                        u.allowedModels.isNotEmpty || u.deniedModels.isNotEmpty
+                                            ? 'Edit model access'
+                                            : 'Set model access')),
                                 const PopupMenuItem(
                                     value: 'regenerate',
                                     child: Text('Regenerate token')),

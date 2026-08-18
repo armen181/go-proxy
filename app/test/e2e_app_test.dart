@@ -262,7 +262,9 @@ class _FakeNotifier extends AppStateNotifier {
       bool enabled = true,
       double monthlyBudget = 0,
       int rpm = 0,
-      int tpm = 0}) async {
+      int tpm = 0,
+      List<String> allowedModels = const [],
+      List<String> deniedModels = const []}) async {
     final created = UserView(
         id: 'u-new',
         name: name,
@@ -270,6 +272,8 @@ class _FakeNotifier extends AppStateNotifier {
         monthlyBudget: monthlyBudget,
         rpm: rpm,
         tpm: tpm,
+        allowedModels: allowedModels,
+        deniedModels: deniedModels,
         token: 'tok-new-xyz');
     _set(cur.copyWith(users: [created, ...cur.users]));
     return created;
@@ -289,7 +293,9 @@ class _FakeNotifier extends AppStateNotifier {
       bool? enabled,
       double? monthlyBudget,
       int? rpm,
-      int? tpm}) async {
+      int? tpm,
+      List<String>? allowedModels,
+      List<String>? deniedModels}) async {
     _set(cur.copyWith(
         users: cur.users
             .map((u) => u.id == id
@@ -298,7 +304,9 @@ class _FakeNotifier extends AppStateNotifier {
                     enabled: enabled,
                     monthlyBudget: monthlyBudget,
                     rpm: rpm,
-                    tpm: tpm)
+                    tpm: tpm,
+                    allowedModels: allowedModels,
+                    deniedModels: deniedModels)
                 : u)
             .toList()));
   }

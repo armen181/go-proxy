@@ -673,6 +673,8 @@ class UserView {
     this.monthlyBudget = 0,
     this.rpm = 0,
     this.tpm = 0,
+    this.allowedModels = const [],
+    this.deniedModels = const [],
   });
 
   final String id;
@@ -691,6 +693,14 @@ class UserView {
   /// The user's tokens-per-minute cap (0 = unlimited).
   final int tpm;
 
+  /// Models this user may use (empty = all allowed). Matched normalized
+  /// (vendor prefix stripped, lowercase, non-alphanumerics removed), so a
+  /// bare "deepseek-v4-flash" covers "commandcode/deepseek/deepseek-v4-flash".
+  final List<String> allowedModels;
+
+  /// Models blocked for this user regardless of [allowedModels].
+  final List<String> deniedModels;
+
   factory UserView.fromJson(Map<String, dynamic> json) => UserView(
         id: json['id'] as String? ?? '',
         name: json['name'] as String? ?? '',
@@ -701,6 +711,14 @@ class UserView {
         monthlyBudget: (json['monthlyBudget'] as num?)?.toDouble() ?? 0,
         rpm: (json['rpm'] as num?)?.toInt() ?? 0,
         tpm: (json['tpm'] as num?)?.toInt() ?? 0,
+        allowedModels: (json['allowedModels'] as List?)
+                ?.map((e) => e as String)
+                .toList() ??
+            const [],
+        deniedModels: (json['deniedModels'] as List?)
+                ?.map((e) => e as String)
+                .toList() ??
+            const [],
       );
 
   Map<String, dynamic> toJson() => {
@@ -713,6 +731,8 @@ class UserView {
         if (monthlyBudget > 0) 'monthlyBudget': monthlyBudget,
         if (rpm > 0) 'rpm': rpm,
         if (tpm > 0) 'tpm': tpm,
+        if (allowedModels.isNotEmpty) 'allowedModels': allowedModels,
+        if (deniedModels.isNotEmpty) 'deniedModels': deniedModels,
       };
 
   UserView copyWith({
@@ -722,6 +742,8 @@ class UserView {
     double? monthlyBudget,
     int? rpm,
     int? tpm,
+    List<String>? allowedModels,
+    List<String>? deniedModels,
   }) =>
       UserView(
         id: id,
@@ -733,6 +755,8 @@ class UserView {
         monthlyBudget: monthlyBudget ?? this.monthlyBudget,
         rpm: rpm ?? this.rpm,
         tpm: tpm ?? this.tpm,
+        allowedModels: allowedModels ?? this.allowedModels,
+        deniedModels: deniedModels ?? this.deniedModels,
       );
 }
 
