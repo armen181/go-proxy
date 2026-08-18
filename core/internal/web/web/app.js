@@ -1655,15 +1655,15 @@
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-mirror-account">' + mirrorOpts + '</select></div></div></div>' +
       '<div class="setting-row">' +
       '<div class="setting-label">Mirror model override</div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-mirror-model" placeholder="Empty = same model" value="' + escapeHtml(s.mirrorModelOverride || '') + '"></div></div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-mirror-model" placeholder="Empty = same model" value="' + escapeHtml(s.mirrorModelOverride || '') + '" autocomplete="off"></div></div>' +
       '<div class="setting-row">' +
       '<div class="setting-label">Mirror endpoint</div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-mirror-endpoint" placeholder="Empty = mirror account upstream" value="' + escapeHtml(s.mirrorEndpoint || '') + '"></div></div>');
+      '<div class="setting-control"><input type="text" class="field-input" id="set-mirror-endpoint" placeholder="Empty = mirror account upstream" value="' + escapeHtml(s.mirrorEndpoint || '') + '" autocomplete="off"></div></div>');
 
     // 7. Webhook alerts
     html += settingsCard('Webhook alerts', 'bolt', '<div class="setting-row">' +
       '<div class="setting-label">Webhook URL<span class="setting-sub">Empty = webhook alerts disabled</span></div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-webhook-url" placeholder="https://hooks.example.com/goproxy" value="' + escapeHtml(s.webhookURL || '') + '"></div></div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-webhook-url" placeholder="https://hooks.example.com/goproxy" value="' + escapeHtml(s.webhookURL || '') + '" autocomplete="off"></div></div>' +
       '<div class="setting-row">' +
       '<div class="setting-label">Secret<span class="setting-sub">' + (s.webhookSecretSet ? 'Leave blank to keep the current secret' : 'Optional shared secret (X-Webhook-Secret)') + '</span></div>' +
       '<div class="setting-control"><input type="password" class="field-input" id="set-webhook-secret" placeholder="' + (s.webhookSecretSet ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (set)' : '') + '"></div></div>' +
@@ -1674,7 +1674,7 @@
     html += settingsCard('Redaction', 'eyeoff', settingsSwitchRow('set-redact', 'Redact captured data', 'Scrub API keys, emails, IPs and matching patterns from captured request bodies and error messages.', s.redactEnabled) +
       '<div class="setting-row">' +
       '<div class="setting-label">Replacement</div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-redact-repl" value="' + escapeHtml(s.redactReplacement || '[REDACTED]') + '"></div></div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-redact-repl" value="' + escapeHtml(s.redactReplacement || '[REDACTED]') + '" autocomplete="off"></div></div>' +
       '<div class="setting-stack">' +
       '<div class="setting-label">Patterns (one regex per line)<span class="setting-sub">Extra RE2 patterns; built-ins (keys, emails, IPs) always apply</span></div>' +
       '<textarea class="field-textarea" id="set-redact-patterns" rows="3">' + escapeHtml(((s.redactPatterns || []).join('\n'))) + '</textarea></div>');
@@ -1908,9 +1908,23 @@
 
     // --- webhook URL / secret ---
     var webhookUrl = $('#set-webhook-url');
-    if (webhookUrl) webhookUrl.addEventListener('change', function () {
-      saveSettings({ webhookURL: webhookUrl.value.trim() });
-    });
+    if (webhookUrl) {
+      // The rendered value is the server truth; a change event with the SAME
+      // value is autofill noise (browsers can stuff saved usernames into the
+      // first text field), so only save real edits. Empty = disable webhooks.
+      var initUrl = webhookUrl.value.trim();
+      webhookUrl.addEventListener('change', function () {
+        var v = webhookUrl.value.trim();
+        if (v === initUrl) return; // autofill/no-op: nothing to save
+        if (v && !/^https?:\/\//i.test(v)) {
+          toast('Webhook URL must start with http(s)://', 'error');
+          webhookUrl.value = initUrl;
+          return;
+        }
+        initUrl = v;
+        saveSettings({ webhookURL: v });
+      });
+    }
     var webhookSecret = $('#set-webhook-secret');
     if (webhookSecret) webhookSecret.addEventListener('change', function () {
       var v = webhookSecret.value.trim();
