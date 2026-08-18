@@ -1,0 +1,296 @@
+// Package web serves the embedded GoProxy web UI (SPA) on the admin port.
+//
+// The SPA handler serves real files from the embedded tree (with type-based
+// cache headers) and falls back to index.html for unknown paths so client-side
+// routing works. The Gzip middleware compresses compressible responses when
+// the client asks for it, caching the compressed bytes per path so repeated
+// requests are served straight from memory.
+package web
+
+import (
+	"bytes"
+	"compress/gzip"
+	"embed"
+	"io/fs"
+	"net/http"
+	"path"
+	"strings"
+	"sync"
+)
+
+//go:embed all:web
+var webFS embed.FS
+
+// Handler returns the SPA handler for the embedded app.
+func Handler() http.Handler {
+	sub, err := fs.Sub(webFS, "web")
+	if err != nil {
+		// Cannot happen: the embed includes the "web" directory.
+		panic(err)
+	}
+	fileServer := http.FileServer(http.FS(sub))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Path cleaning: trim the leading slash, clean, and map "" → index.
+		name := path.Clean(strings.TrimPrefix(r.URL.Path, "/"))
+		if name == "." || name == "" {
+			name = "index.html"
+		}
+		// Guard against path traversal: a cleaned path that still starts with
+		// ".." (or contains a "/../" segment) tried to escape the embed root.
+		// ServeMux cleans "/../x" to "/x" before we ever see it, so this
+		// catches the remaining raw forms (e.g. %2e%2e%2f).
+		if strings.HasPrefix(name, "..") || strings.Contains(name, "/../") {
+			http.NotFound(w, r)
+			return
+		}
+
+		// Real file? Serve it with its natural MIME type and a type-based
+		// cache policy. The existence check comes FIRST so the SPA fallback
+		// below never mislabels a real file as text/html.
+		if info, err := fs.Stat(sub, name); err == nil && !info.IsDir() {
+			w.Header().Set("Cache-Control", cacheControl(name))
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+
+		// SPA fallback: serve index.html. The index page is revalidated
+		// (no-cache) so a new app build is picked up; the client's own
+		// localStorage session survives navigation.
+		index, err := fs.ReadFile(sub, "index.html")
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(index)
+	})
+}
+
+// cacheControl maps a file name to its Cache-Control header.
+func cacheControl(name string) string {
+	switch path.Ext(name) {
+	case ".js", ".wasm", ".json":
+		return "max-age=0"
+	case ".css", ".svg", ".png", ".jpg", ".jpeg", ".woff2", ".ttf":
+		return "max-age=3600"
+	default:
+		return "no-cache"
+	}
+}
+
+// gzipExtensions are the request-path extensions worth compressing.
+var gzipExtensions = map[string]bool{
+	".js": true, ".wasm": true, ".json": true, ".html": true,
+	".css": true, ".svg": true, ".map": true,
+}
+
+// gzipContentTypes are the response content types worth compressing.
+var gzipContentTypes = []string{
+	"text/javascript", "application/javascript", "application/wasm",
+	"application/json", "text/html", "text/css", "image/svg+xml",
+}
+
+// cachedResponse is one fully-compressed response body plus the headers that
+// must accompany it. Because the embed is static, entries are never
+// invalidated.
+type cachedResponse struct {
+	body         []byte
+	contentType  string
+	cacheControl string
+}
+
+// gzipCache holds pre-compressed responses keyed by the request path.
+var gzipCache sync.Map // map[string]cachedResponse
+
+// Gzip compresses compressible responses when the client accepts gzip. The
+// compressed bytes are cached per path so repeated requests are served from
+// memory without recompressing. Clients that do not ask for gzip always get
+// the identity encoding; responses already carrying a Content-Encoding are
+// never double-compressed.
+func Gzip(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !acceptsGzip(r) || r.Method == http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		key := r.URL.Path
+		if v, ok := gzipCache.Load(key); ok {
+			c := v.(cachedResponse)
+			h := w.Header()
+			h.Set("Content-Encoding", "gzip")
+			h.Add("Vary", "Accept-Encoding")
+			h.Set("Content-Type", c.contentType)
+			h.Set("Cache-Control", c.cacheControl)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(c.body)
+			return
+		}
+		gw := &gzipResponseWriter{
+			w:             w,
+			key:           key,
+			pathGzippable: gzipExtensions[strings.ToLower(path.Ext(r.URL.Path))],
+		}
+		defer gw.Close() // finalize the gzip stream once the handler returns
+		next.ServeHTTP(gw, r)
+	})
+}
+
+// acceptsGzip reports whether the client asked for gzip encoding.
+func acceptsGzip(r *http.Request) bool {
+	for _, v := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(v, ",") {
+			enc := strings.TrimSpace(strings.ToLower(part))
+			if enc == "gzip" || strings.HasPrefix(enc, "gzip;") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// gzipResponseWriter decides at WriteHeader time whether to compress, based
+// on the request-path extension (the SPA fallback serves index.html for
+// unknown paths) or the response content type, then delegates to a gzipWriter
+// that caches the compressed bytes under the path key.
+type gzipResponseWriter struct {
+	w             http.ResponseWriter
+	key           string
+	pathGzippable bool
+	wroteHeader   bool
+}
+
+func (g *gzipResponseWriter) Header() http.Header { return g.w.Header() }
+
+func (g *gzipResponseWriter) WriteHeader(status int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	h := g.w.Header()
+	ct := strings.ToLower(h.Get("Content-Type"))
+	compress := status >= 200 && status < 300 &&
+		h.Get("Content-Encoding") == "" &&
+		(g.pathGzippable || gzipContentType(ct))
+	if compress {
+		h.Set("Content-Encoding", "gzip")
+		h.Add("Vary", "Accept-Encoding")
+		h.Del("Content-Length")
+		g.w = &gzipWriter{
+			w:            g.w,
+			key:          g.key,
+			contentType:  h.Get("Content-Type"),
+			cacheControl: h.Get("Cache-Control"),
+		}
+	}
+	g.w.WriteHeader(status)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	// Handlers that never call WriteHeader implicitly get 200 on the first
+	// Write — run the compression decision here too.
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	return g.w.Write(p)
+}
+
+// Flush implements http.Flusher so streaming responses still work when
+// wrapped (the admin SSE endpoint is mounted separately, but be safe).
+func (g *gzipResponseWriter) Flush() {
+	if f, ok := g.w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Close finalizes the gzip stream (if one was started) and flushes the
+// compressed bytes to the underlying writer.
+func (g *gzipResponseWriter) Close() error {
+	if c, ok := g.w.(*gzipWriter); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+// gzipContentType reports whether a content type is worth gzipping.
+func gzipContentType(ct string) bool {
+	for _, prefix := range gzipContentTypes {
+		if strings.HasPrefix(ct, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// gzipWriter compresses writes into a buffer, caches the compressed bytes
+// under the path key, and flushes the buffer to the underlying writer when
+// the response completes.
+type gzipWriter struct {
+	w            http.ResponseWriter
+	key          string
+	contentType  string
+	cacheControl string
+
+	buf  bytes.Buffer
+	gz   *gzip.Writer
+	done bool
+}
+
+func (g *gzipWriter) Header() http.Header { return g.w.Header() }
+
+func (g *gzipWriter) WriteHeader(status int) { g.w.WriteHeader(status) }
+
+func (g *gzipWriter) Write(p []byte) (int, error) {
+	if g.gz == nil {
+		g.gz = gzip.NewWriter(&g.buf)
+	}
+	return g.gz.Write(p)
+}
+
+// cache snapshots the current compressed buffer into the cache. It must be
+// called after the gzip stream is fully closed: flate buffers internally, so
+// the buffer is only complete once gz.Close() has flushed it.
+func (g *gzipWriter) cache() {
+	if g.done {
+		return
+	}
+	g.done = true
+	out := make([]byte, g.buf.Len())
+	copy(out, g.buf.Bytes())
+	gzipCache.Store(g.key, cachedResponse{
+		body:         out,
+		contentType:  g.contentType,
+		cacheControl: g.cacheControl,
+	})
+}
+
+// Close finalizes the gzip stream, snapshots the compressed bytes into the
+// cache (so the next request is served from memory), and writes them through.
+func (g *gzipWriter) Close() error {
+	if g.gz == nil {
+		return nil
+	}
+	if err := g.gz.Close(); err != nil {
+		return err
+	}
+	g.cache()
+	_, err := g.w.Write(g.buf.Bytes())
+	g.buf.Reset()
+	g.gz = nil
+	return err
+}
+
+// Flush implements http.Flusher for the wrapped writer.
+func (g *gzipWriter) Flush() {
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.w.(http.Flusher); ok {
+		f.Flush()
+	}
+}

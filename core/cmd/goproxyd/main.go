@@ -39,6 +39,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
+	"github.com/goproxy/goproxy-core/internal/web"
 )
 
 // Version is stamped at build time.
@@ -216,6 +217,11 @@ func run() error {
 		WebhookURL:    cfg.Settings.WebhookURL,
 		WebhookSecret: cfg.Settings.WebhookSecret,
 		WebhookEvents: cfg.Settings.WebhookEventsResolved(),
+		// Embedded static web UI (phase 2): served on the admin port, same
+		// origin as /api (no CORS). Gzip wraps the SPA handler so static
+		// assets and the index fallback are served compressed (cached per
+		// path); both live in core/internal/web.
+		WebUI: web.Gzip(web.Handler()),
 	})
 
 	// Listeners (loopback only).

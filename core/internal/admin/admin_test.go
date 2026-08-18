@@ -22,6 +22,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
+	"github.com/goproxy/goproxy-core/internal/web"
 )
 
 const testToken = "test-token-123"
@@ -171,6 +172,63 @@ func TestAdminTokenRequired(t *testing.T) {
 	defer resp3.Body.Close()
 	if resp3.StatusCode != http.StatusOK {
 		t.Fatalf("ok-token status = %d, want 200", resp3.StatusCode)
+	}
+}
+
+// TestAdminWebUIWiring verifies the embedded SPA is mounted on the admin mux:
+// non-/api paths serve the web UI, /api/* stays authoritative, and /api
+// endpoints still require auth. The web handler is injected via Options.WebUI
+// exactly as the daemon does.
+func TestAdminWebUIWiring(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+
+	// Without WebUI configured the root path must not serve the SPA.
+	plain := httptest.NewServer(srv.Handler())
+	resp, err := http.Get(plain.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	resp.Body.Close()
+	plain.Close()
+	if resp.StatusCode == http.StatusOK && strings.Contains(resp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("GET / served web UI before WebUI was configured")
+	}
+
+	// Wire the web UI in (as the daemon does) and rebuild the handler.
+	srv.opts.WebUI = web.Handler()
+	srv.handler = srv.routes()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// GET / → 200 html with the placeholder title.
+	resp, err = http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET / (web): %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / (web) = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "GoProxy Web UI") {
+		t.Fatalf("GET / (web) body missing placeholder title")
+	}
+
+	// /api/state still requires auth even with the SPA mounted.
+	resp, err = http.Get(ts.URL + "/api/state")
+	if err != nil {
+		t.Fatalf("GET /api/state: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/state with WebUI = %d, want 401", resp.StatusCode)
+	}
+
+	// And the admin token still succeeds.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated /api/state with WebUI = %d, want 200", resp.StatusCode)
 	}
 }
 

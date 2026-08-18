@@ -59,6 +59,11 @@ type Options struct {
 	WebhookSecret   string
 	WebhookEvents   []string
 	WebhookNotifier *notify.WebhookNotifier
+	// WebUI is the embedded static SPA handler (core/internal/web). When nil
+	// the web UI is disabled and every non-/api path 404s. It is mounted on
+	// "/" so the /api/* prefixes stay authoritative (the mux picks the most
+	// specific pattern) and everything else falls to the SPA.
+	WebUI http.Handler
 }
 
 // Server is the admin HTTP server.
@@ -119,6 +124,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/export/bodies", s.auth(s.handleExportBodies))
 	mux.HandleFunc("/api/export/stats.json", s.auth(s.handleExportStats))
 	mux.HandleFunc("/api/metrics", s.auth(s.handleMetrics))
+	if s.opts.WebUI != nil {
+		// The web UI (embedded SPA) serves everything outside /api. ServeMux
+		// routes by most-specific prefix, so the /api/* patterns above win and
+		// only non-API paths reach the SPA.
+		mux.Handle("/", s.opts.WebUI)
+	}
 	return mux
 }
 
