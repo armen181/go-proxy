@@ -1,0 +1,243 @@
+package aging
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func hashOf(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestStateReceiptsOnlyZeroIO: with dir "" / ttl 0 the state does no writes
+// and MaybeRetain always returns true.
+func TestStateReceiptsOnlyZeroIO(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retained-tool-results")
+	s := NewState("", 0)
+	if s.RetentionEnabled() {
+		t.Fatalf("receipts-only state must not report retention enabled")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("receipts-only state must not create a directory")
+	}
+	big := strings.Repeat("y", 40<<10)
+	if !s.MaybeRetain(big) {
+		t.Fatalf("MaybeRetain must return true in receipts-only mode")
+	}
+	if f, b := s.Stats(); f != 0 || b != 0 {
+		t.Fatalf("receipts-only stats = %d files, %d bytes", f, b)
+	}
+	if p, b, err := s.Purge(false); err != nil || p != 0 || b != 0 {
+		t.Fatalf("receipts-only purge = %d/%d/%v", p, b, err)
+	}
+}
+
+// TestStateRetentionWritesOncePerDistinctHash: 30 identical replays → 1 file.
+func TestStateRetentionWritesOncePerDistinctHash(t *testing.T) {
+	s := NewState(filepath.Join(t.TempDir(), "retained-tool-results"), 7)
+	if !s.RetentionEnabled() {
+		t.Fatalf("retention must be enabled")
+	}
+	big := strings.Repeat("z", 40<<10)
+	for i := 0; i < 30; i++ {
+		if !s.MaybeRetain(big) {
+			t.Fatalf("MaybeRetain(%d) returned false", i)
+		}
+	}
+	// 30 identical → exactly 1 file.
+	files, bytes := s.Stats()
+	if files != 1 {
+		t.Fatalf("files = %d, want 1 (dedup)", files)
+	}
+	if bytes != int64(len(big)) {
+		t.Fatalf("bytes = %d, want %d", bytes, len(big))
+	}
+	name := hashOf(big) + ".result"
+	if _, err := os.Stat(filepath.Join(s.dir, name)); err != nil {
+		t.Fatalf("expected file %s: %v", name, err)
+	}
+	// A different result → second file.
+	if !s.MaybeRetain(big + "!") {
+		t.Fatalf("distinct result not retained")
+	}
+	if files, _ := s.Stats(); files != 2 {
+		t.Fatalf("files = %d, want 2 after distinct write", files)
+	}
+}
+
+// TestStateAtomicWriteMode: files are 0600, written atomically (no stray
+// .stage files).
+func TestStateAtomicWriteMode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retained-tool-results")
+	s := NewState(dir, 7)
+	big := strings.Repeat("w", 40<<10)
+	if !s.MaybeRetain(big) {
+		t.Fatalf("MaybeRetain returned false")
+	}
+	full := filepath.Join(dir, hashOf(big)+".result")
+	info, err := os.Stat(full)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("mode = %o, want 600", perm)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".stage.") {
+			t.Fatalf("stray staging file left behind: %s", e.Name())
+		}
+	}
+	if dirInfo, _ := os.Stat(dir); dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("dir mode = %o, want 700", dirInfo.Mode().Perm())
+	}
+}
+
+// TestStateWriteFailureStillReturnsTrue: a non-writable dir degrades to
+// receipts-only and never fails the turn.
+func TestStateWriteFailureStillReturnsTrue(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("running as root: permission checks are bypassed")
+	}
+	dir := filepath.Join(t.TempDir(), "ro")
+	if err := os.MkdirAll(dir, 0o500); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	s := NewState(dir, 7)
+	if !s.MaybeRetain(strings.Repeat("v", 40<<10)) {
+		t.Fatalf("MaybeRetain must return true even when the write fails")
+	}
+	if f, _ := s.Stats(); f != 0 {
+		t.Fatalf("write failure must not produce files, got %d", f)
+	}
+}
+
+// TestStatePurgeReportFirst: dry-run counts, real purge deletes only matching
+// .result files.
+func TestStatePurgeReportFirst(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retained-tool-results")
+	s := NewState(dir, 7)
+	big := strings.Repeat("u", 40<<10)
+	other := strings.Repeat("t", 20<<10)
+	s.MaybeRetain(big)
+	s.MaybeRetain(other)
+	// A foreign file must never be touched.
+	foreign := filepath.Join(dir, "not-a-store-file.txt")
+	if err := os.WriteFile(foreign, []byte("mine"), 0o600); err != nil {
+		t.Fatalf("write foreign: %v", err)
+	}
+	// Non-matching .result (bad hash length) is also not ours.
+	badName := filepath.Join(dir, "abc.result")
+	if err := os.WriteFile(badName, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write bad: %v", err)
+	}
+
+	// Dry run: counts but does not delete.
+	purged, bytes, err := s.Purge(true)
+	if err != nil || purged != 2 || bytes != int64(len(big))+int64(len(other)) {
+		t.Fatalf("dry-run purge = %d files, %d bytes, %v; want 2, %d", purged, bytes, err, len(big)+len(other))
+	}
+	if f, _ := s.Stats(); f != 2 {
+		t.Fatalf("dry run must not delete: files = %d, want 2", f)
+	}
+	if _, err := os.Stat(foreign); err != nil {
+		t.Fatalf("dry run touched a foreign file")
+	}
+
+	// Real purge: deletes only store-owned files.
+	purged, bytes, err = s.Purge(false)
+	if err != nil || purged != 2 {
+		t.Fatalf("purge = %d files, %d bytes, %v", purged, bytes, err)
+	}
+	if f, _ := s.Stats(); f != 0 {
+		t.Fatalf("files after purge = %d, want 0", f)
+	}
+	if _, err := os.Stat(foreign); err != nil {
+		t.Fatalf("foreign file deleted by purge")
+	}
+	if _, err := os.Stat(badName); err != nil {
+		t.Fatalf("non-matching .result deleted by purge")
+	}
+	// Re-purge after delete reports 0/0.
+	if p, b, err := s.Purge(false); err != nil || p != 0 || b != 0 {
+		t.Fatalf("re-purge = %d/%d/%v, want 0/0", p, b, err)
+	}
+}
+
+// TestStateSeenCapped: the seen set is bounded — beyond seenMax distinct
+// writes, the oldest hashes are dropped (files remain, dedup for those drops
+// off).
+func TestStateSeenCapped(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retained-tool-results")
+	s := NewState(dir, 7)
+	// Write seenMax+10 distinct results. Each is > 32 KiB? No — the state
+	// does not enforce a size floor (the policy does); small distinct writes
+	// are fine for this test.
+	for i := 0; i < seenMax+10; i++ {
+		if !s.MaybeRetain(strings.Repeat("a", 100) + itoa(i)) {
+			t.Fatalf("MaybeRetain(%d) returned false", i)
+		}
+	}
+	if len(s.seen) > seenMax {
+		t.Fatalf("seen set = %d, want <= %d", len(s.seen), seenMax)
+	}
+	if files, _ := s.Stats(); files != seenMax+10 {
+		t.Fatalf("files = %d, want %d (files are never evicted)", files, seenMax+10)
+	}
+	// Re-writing the oldest (evicted from the set) writes a NEW file — dedup
+	// dropped, but nothing is destroyed or silently skipped.
+	s.MaybeRetain(strings.Repeat("a", 100))
+	if files, _ := s.Stats(); files != seenMax+11 {
+		t.Fatalf("files after oldest re-write = %d, want %d", files, seenMax+11)
+	}
+}
+
+// TestStateSeedSeenFromDisk: a fresh state over an existing dir does not
+// re-write an existing distinct result.
+func TestStateSeedSeenFromDisk(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retained-tool-results")
+	first := NewState(dir, 7)
+	big := strings.Repeat("s", 40<<10)
+	first.MaybeRetain(big)
+	first.MaybeRetain(big + "2")
+
+	second := NewState(dir, 7)
+	if !second.MaybeRetain(big) {
+		t.Fatalf("re-retain after restart returned false")
+	}
+	if f, _ := second.Stats(); f != 2 {
+		t.Fatalf("restart dedup failed: files = %d, want 2", f)
+	}
+}
+
+// TestStateTTLExpiry: files older than the TTL are removed on the next write.
+func TestStateTTLExpiry(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retained-tool-results")
+	s := NewState(dir, 1)
+	a := strings.Repeat("r", 40<<10)
+	if !s.MaybeRetain(a) {
+		t.Fatalf("retain a failed")
+	}
+	old := filepath.Join(dir, hashOf(a)+".result")
+	// Age the file beyond the 1-day TTL.
+	past := time.Now().AddDate(0, 0, -2)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	// The next write triggers expiry.
+	if !s.MaybeRetain(strings.Repeat("q", 40<<10)) {
+		t.Fatalf("retain b failed")
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("expired file still present")
+	}
+	if f, _ := s.Stats(); f != 1 {
+		t.Fatalf("files after expiry = %d, want 1 (only the new one)", f)
+	}
+}

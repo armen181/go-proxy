@@ -34,6 +34,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/admin"
+	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/quota"
@@ -212,6 +213,16 @@ func run() error {
 			},
 		})
 	}
+	// Tool-result aging retention store (TOOL_RESULT_AGING_REQUIREMENTS.md
+	// §3.6): when retentionTTLDays > 0, original bytes of aged results are
+	// parked under <data-dir>/retained-tool-results/ (0700, files 0600, one
+	// per distinct sha256). Default (0 / absent) = receipts only — the state
+	// is nil and the aging hook runs with zero disk I/O.
+	var agingState *aging.State
+	if cfg.Settings.ToolResultAging != nil && cfg.Settings.ToolResultAging.RetentionTTLDays > 0 {
+		agingState = aging.NewState(filepath.Join(*dataDir, "retained-tool-results"), cfg.Settings.ToolResultAging.RetentionTTLDays)
+	}
+
 	proxySrv := proxy.New(proxy.Options{
 		Accounts: reg,
 		Router:   rtr,
@@ -223,6 +234,7 @@ func run() error {
 		Live:     live.Get,
 		Poller:   poller,
 		Vision:   visionBridge,
+		Aging:    agingState,
 	})
 
 	// Admin server.

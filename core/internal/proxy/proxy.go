@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
@@ -45,6 +46,11 @@ type Options struct {
 	// Vision is the vision bridge (Phase A: strip-only). May be nil — the
 	// proxy then never touches image parts.
 	Vision *vision.Bridge
+	// Aging is the tool-result aging retention state (TOOL_RESULT_AGING_
+	// REQUIREMENTS.md). May be nil — aging is then inert regardless of the
+	// settings. The settings themselves (enabled/minBytes/frontier) come from
+	// Live().Settings.ToolResultAging on each request (live config).
+	Aging *aging.State
 }
 
 // Server is the loopback HTTP proxy.

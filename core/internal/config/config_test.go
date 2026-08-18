@@ -660,3 +660,142 @@ func TestVisionBridgeRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip local mismatch: %+v", vb.Local)
 	}
 }
+
+// --- Tool-result aging settings (TOOL_RESULT_AGING_REQUIREMENTS.md §3.5) ---
+
+func TestToolResultAgingNormalizeNilStaysNil(t *testing.T) {
+	cfg := New()
+	cfg.Normalize()
+	if cfg.Settings.ToolResultAging != nil {
+		t.Fatalf("Normalize must keep a nil ToolResultAging nil, got %+v", cfg.Settings.ToolResultAging)
+	}
+}
+
+func TestToolResultAgingNormalizeClamps(t *testing.T) {
+	// Out-of-range values are clamped to the sane ranges.
+	cfg := &Config{Settings: Settings{ToolResultAging: &ToolResultAgingSettings{
+		Enabled:          true,
+		MinBytes:         64, // < 1 KiB floor → clamped up
+		Frontier:         -2, // < 1 → 0 (aging package default, 4)
+		RetentionTTLDays: 9999,
+	}}}
+	cfg.Normalize()
+	tr := cfg.Settings.ToolResultAging
+	if tr == nil || !tr.Enabled {
+		t.Fatalf("block lost: %+v", tr)
+	}
+	if tr.MinBytes != MinToolResultAgingBytes {
+		t.Fatalf("MinBytes = %d, want clamped %d", tr.MinBytes, MinToolResultAgingBytes)
+	}
+	if tr.Frontier != 0 {
+		t.Fatalf("Frontier = %d, want 0 (default)", tr.Frontier)
+	}
+	if tr.RetentionTTLDays != MaxToolResultAgingTTLDays {
+		t.Fatalf("RetentionTTLDays = %d, want clamped %d", tr.RetentionTTLDays, MaxToolResultAgingTTLDays)
+	}
+	// Zero values stay zero (aging package defaults apply at the hook).
+	cfg = &Config{Settings: Settings{ToolResultAging: &ToolResultAgingSettings{Enabled: true}}}
+	cfg.Normalize()
+	tr = cfg.Settings.ToolResultAging
+	if tr.MinBytes != 0 || tr.Frontier != 0 || tr.RetentionTTLDays != 0 {
+		t.Fatalf("zero values not preserved: %+v", tr)
+	}
+	// Negative TTL → 0 (receipts only).
+	cfg = &Config{Settings: Settings{ToolResultAging: &ToolResultAgingSettings{RetentionTTLDays: -5}}}
+	cfg.Normalize()
+	if tr = cfg.Settings.ToolResultAging; tr.RetentionTTLDays != 0 {
+		t.Fatalf("negative TTL = %d, want 0", tr.RetentionTTLDays)
+	}
+}
+
+func TestToolResultAgingValidate(t *testing.T) {
+	base := func() *Config {
+		cfg := New()
+		cfg.Accounts = []Account{{ID: "a1", Name: "x", Key: "sk-1", Enabled: true}}
+		return cfg
+	}
+	// Absent block: never validated.
+	cfg := base()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("absent block rejected: %v", err)
+	}
+	// Valid block passes.
+	cfg = base()
+	cfg.Settings.ToolResultAging = &ToolResultAgingSettings{Enabled: true, MinBytes: 4096, Frontier: 4, RetentionTTLDays: 7}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid block rejected: %v", err)
+	}
+	// Out-of-range values rejected (what Normalize would clamp).
+	bad := []struct {
+		name string
+		mut  func(tr *ToolResultAgingSettings)
+	}{
+		{"minBytes too small", func(tr *ToolResultAgingSettings) { tr.MinBytes = 100 }},
+		{"frontier too small", func(tr *ToolResultAgingSettings) { tr.Frontier = 0 }},
+		{"ttl too large", func(tr *ToolResultAgingSettings) { tr.RetentionTTLDays = 999 }},
+		{"ttl negative", func(tr *ToolResultAgingSettings) { tr.RetentionTTLDays = -1 }},
+	}
+	for _, b := range bad {
+		c := base()
+		c.Settings.ToolResultAging = &ToolResultAgingSettings{Enabled: true, MinBytes: 4096, Frontier: 4, RetentionTTLDays: 7}
+		b.mut(c.Settings.ToolResultAging)
+		if err := c.Validate(); err == nil {
+			t.Fatalf("%s: accepted", b.name)
+		}
+	}
+}
+
+func TestToolResultAgingCloneDeepCopies(t *testing.T) {
+	cfg := New()
+	cfg.Settings.ToolResultAging = &ToolResultAgingSettings{Enabled: true, MinBytes: 8192, Frontier: 6, RetentionTTLDays: 30}
+	live := NewLiveConfig(cfg)
+	got := live.Get()
+	if got.Settings.ToolResultAging == nil {
+		t.Fatalf("clone lost the toolResultAging block")
+	}
+	if got.Settings.ToolResultAging == cfg.Settings.ToolResultAging {
+		t.Fatalf("clone must deep-copy the ToolResultAging pointer")
+	}
+	if got.Settings.ToolResultAging.MinBytes != 8192 || got.Settings.ToolResultAging.RetentionTTLDays != 30 {
+		t.Fatalf("clone content wrong: %+v", got.Settings.ToolResultAging)
+	}
+	got.Settings.ToolResultAging.Enabled = false
+	if !cfg.Settings.ToolResultAging.Enabled {
+		t.Fatalf("clone mutation leaked into the original")
+	}
+	// Nil block stays nil across clones.
+	if NewLiveConfig(New()).Get().Settings.ToolResultAging != nil {
+		t.Fatalf("nil ToolResultAging must stay nil across clone")
+	}
+}
+
+func TestToolResultAgingRoundTrip(t *testing.T) {
+	cfg := New()
+	cfg.Settings.ToolResultAging = &ToolResultAgingSettings{Enabled: true, MinBytes: 4096, Frontier: 3, RetentionTTLDays: 14}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := cfg.Save(path, "pw"); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path, "pw")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	tr := loaded.Settings.ToolResultAging
+	if tr == nil || !tr.Enabled || tr.MinBytes != 4096 || tr.Frontier != 3 || tr.RetentionTTLDays != 14 {
+		t.Fatalf("round-trip mismatch: %+v", tr)
+	}
+	// Absent block stays nil after Load (three-case semantics).
+	path2 := filepath.Join(t.TempDir(), "config.json")
+	plain := New()
+	if err := plain.Save(path2, ""); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded2, err := Load(path2, "")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded2.Settings.ToolResultAging != nil {
+		t.Fatalf("absent block must stay nil: %+v", loaded2.Settings.ToolResultAging)
+	}
+}

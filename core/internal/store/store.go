@@ -110,6 +110,12 @@ type RequestRecord struct {
 	// vision reads for this request (vision bridge). Empty when no bridge
 	// turn.
 	VisionEngine string `json:"visionEngine,omitempty"`
+	// ToolResultsAged is the number of tool results compacted to receipts in
+	// this request's forwarded body (tool-result aging). 0 = no aging.
+	ToolResultsAged int `json:"toolResultsAged,omitempty"`
+	// ToolResultBytesSaved is the estimated input bytes removed from the
+	// body by tool-result aging.
+	ToolResultBytesSaved int64 `json:"toolResultBytesSaved,omitempty"`
 }
 
 // Tokens is the parsed usage token breakdown when available.

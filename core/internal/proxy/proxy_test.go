@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
@@ -1202,5 +1203,130 @@ func TestIntegrationVisionBridgeNoImagePassthrough(t *testing.T) {
 	// bare id is untouched, so the forwarded body must equal the input.
 	if got := z.lastBody("/v1/chat/completions"); got != reqBody {
 		t.Fatalf("no-image body changed upstream:\n got %s\nwant %s", got, reqBody)
+	}
+}
+
+// agingToolTurn renders a multi-turn tool body: user → assistant tool_calls →
+// large tool result → assistant reply. The tool result is > 32 KiB so it
+// qualifies for aging when enabled.
+func agingToolTurn(toolID, toolName, content string) string {
+	big, _ := json.Marshal(content)
+	return `{"role":"assistant","tool_calls":[{"id":"` + toolID + `","type":"function","function":{"name":"` + toolName + `","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"` + toolID + `","content":` + string(big) + `}`
+}
+
+func agingToolBody() (string, string) {
+	big := strings.Repeat("big-tool-output-", 3000) // ~48 KiB
+	return `{"model":"deepseek-v4-flash","stream":false,"messages":[` +
+			`{"role":"user","content":"run it"},` +
+			agingToolTurn("call-1", "bash", big) +
+			`,{"role":"assistant","content":"done"}]}`,
+		big
+}
+
+// TestIntegrationToolResultAging verifies Phase B end to end: with aging
+// enabled, a multi-turn tool body is aged before forwarding — the upstream
+// receives the receipt (not the original), tool_call_id is preserved, and the
+// request log carries toolResultsAged + toolResultBytesSaved. With aging
+// disabled the SAME body flows through unaged.
+func TestIntegrationToolResultAging(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	srv, _, st, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+	// Wire the aging retention state (receipts-only: no originals persisted).
+	srv.opts.Aging = aging.NewState("", 0)
+	ts := setupServer(t, srv)
+
+	reqBody, big := agingToolBody()
+
+	// Disabled (default): the SAME body reaches upstream unaged.
+	resp := doChat(t, ts.URL, reqBody)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("disabled status = %d", resp.StatusCode)
+	}
+	if got := z.lastBody("/v1/chat/completions"); got != reqBody {
+		t.Fatalf("disabled: upstream body changed:\n got %s", got)
+	}
+
+	// Enable aging via the live config (settings change without restart).
+	lc := config.NewLiveConfig(&config.Config{Settings: func() config.Settings {
+		s := config.DefaultSettings()
+		s.ToolResultAging = &config.ToolResultAgingSettings{Enabled: true, MinBytes: 32 << 10, Frontier: 4}
+		return s
+	}()})
+	srv.opts.Live = lc.Get
+
+	resp = doChat(t, ts.URL, reqBody)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("enabled status = %d", resp.StatusCode)
+	}
+
+	upstreamBody := z.lastBody("/v1/chat/completions")
+	if !strings.Contains(upstreamBody, "Older tool result compacted by GoProxy") {
+		t.Fatalf("enabled: upstream body missing receipt: %s", upstreamBody)
+	}
+	// The receipt's previews carry the first/last ~1 KiB of the original, so
+	// check the FULL original string is not present (not just a prefix).
+	if strings.Contains(upstreamBody, big) {
+		t.Fatalf("enabled: upstream body still carries the full original bytes")
+	}
+	if !strings.Contains(upstreamBody, `"tool_call_id":"call-1"`) {
+		t.Fatalf("enabled: tool_call_id lost: %s", upstreamBody)
+	}
+	if !strings.Contains(upstreamBody, `"content":"done"`) {
+		t.Fatalf("enabled: later assistant message lost: %s", upstreamBody)
+	}
+
+	// The request log records the aging counters on the aged request.
+	recs, err := st.Log.Recent(0)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	aged := recs[0]
+	if aged.ToolResultsAged != 1 {
+		t.Fatalf("aged record toolResultsAged = %d, want 1: %+v", aged.ToolResultsAged, aged)
+	}
+	if aged.ToolResultBytesSaved <= 0 {
+		t.Fatalf("aged record toolResultBytesSaved = %d, want > 0", aged.ToolResultBytesSaved)
+	}
+	// The unaged (disabled) record has zero aging counters.
+	if recs[len(recs)-1].ToolResultsAged != 0 || recs[len(recs)-1].ToolResultBytesSaved != 0 {
+		t.Fatalf("disabled record must have zero aging counters: %+v", recs[len(recs)-1])
+	}
+}
+
+// TestIntegrationToolResultAgingDisabledSetting verifies the three-case
+// semantics end to end: an explicit block with Enabled=false (not absent)
+// leaves the body untouched.
+func TestIntegrationToolResultAgingDisabledSetting(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	settings := config.DefaultSettings()
+	settings.ToolResultAging = &config.ToolResultAgingSettings{Enabled: false}
+	srv, _, _, _ := buildProxy(t, z, accts, nil, settings)
+	// Wire the aging state so the hook is live; the disabled setting must
+	// keep the body untouched.
+	srv.opts.Aging = aging.NewState("", 0)
+	ts := setupServer(t, srv)
+
+	reqBody, _ := agingToolBody()
+	resp := doChat(t, ts.URL, reqBody)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if got := z.lastBody("/v1/chat/completions"); got != reqBody {
+		t.Fatalf("explicit-off: upstream body changed:\n got %s\nwant %s", got, reqBody)
 	}
 }

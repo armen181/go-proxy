@@ -204,6 +204,28 @@ type Settings struct {
 	// the bridge is enabled but no engine is configured, image parts are
 	// stripped into a readable placeholder instead of a raw upstream 400.
 	VisionBridge *VisionBridgeSettings `json:"visionBridge,omitempty"`
+	// ToolResultAging enables compacting old, large tool results in the
+	// forwarded body after the model has acted on them (default OFF — opt-in,
+	// TOOL_RESULT_AGING_REQUIREMENTS.md). Pointer + omitempty (three-case:
+	// never configured / off / on).
+	ToolResultAging *ToolResultAgingSettings `json:"toolResultAging,omitempty"`
+}
+
+// ToolResultAgingSettings configures tool-result aging. Enabled=false (with
+// the block present) is the operator's explicit "off"; nil (block absent)
+// means never configured (default applies: OFF).
+type ToolResultAgingSettings struct {
+	Enabled bool `json:"enabled"`
+	// MinBytes is the size floor for aging (0 → the aging package default,
+	// 32 KiB).
+	MinBytes int `json:"minBytes,omitempty"`
+	// Frontier is the number of newest tool results always left intact
+	// (0 → the aging package default, 4).
+	Frontier int `json:"frontier,omitempty"`
+	// RetentionTTLDays is how long original bytes are kept in the private
+	// retention store (0 = receipts only, no originals persisted; else
+	// clamped to [1,365]).
+	RetentionTTLDays int `json:"retentionTTLDays,omitempty"`
 }
 
 // VisionBridgeSettings configures the vision bridge (reading images for
@@ -274,6 +296,17 @@ const DefaultReplayMaxBodiesMB = 64
 
 // DefaultRedactReplacement is the substitution text for redaction matches.
 const DefaultRedactReplacement = "[REDACTED]"
+
+// Tool-result aging clamp bounds (TOOL_RESULT_AGING_REQUIREMENTS.md §3.5):
+// MinBytes below 1 KiB is rejected/clamped up; RetentionTTLDays lives in
+// {0} ∪ [1,365] (0 = receipts only — no originals persisted).
+const (
+	// MinToolResultAgingBytes is the floor for a configured MinBytes
+	// (1 KiB; 0 always means "use the aging package default", 32 KiB).
+	MinToolResultAgingBytes = 1 << 10
+	// MaxToolResultAgingTTLDays is the ceiling for RetentionTTLDays.
+	MaxToolResultAgingTTLDays = 365
+)
 
 // NotificationsEnabled resolves the notifications toggle with the default.
 func (s Settings) NotificationsEnabled() bool {
@@ -434,6 +467,24 @@ func (c *Config) Normalize() *Config {
 			vb.Local = nil
 		}
 	}
+	// Tool-result aging: three-case semantics — a nil block stays nil (never
+	// configured → default OFF), an explicit block is clamped. 0 values are
+	// kept as "use the aging package default"; out-of-range values are
+	// clamped to the sane ranges.
+	if tr := c.Settings.ToolResultAging; tr != nil {
+		if tr.MinBytes != 0 && tr.MinBytes < MinToolResultAgingBytes {
+			tr.MinBytes = MinToolResultAgingBytes
+		}
+		if tr.Frontier < 1 {
+			tr.Frontier = 0 // 0 → aging package default (4)
+		}
+		if tr.RetentionTTLDays < 0 {
+			tr.RetentionTTLDays = 0
+		}
+		if tr.RetentionTTLDays > MaxToolResultAgingTTLDays {
+			tr.RetentionTTLDays = MaxToolResultAgingTTLDays
+		}
+	}
 	if c.Prices == nil {
 		c.Prices = DefaultPriceTable()
 	}
@@ -561,6 +612,19 @@ func (c *Config) Validate() error {
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 				return fmt.Errorf("visionBridge local baseUrl %q must be a valid http(s) URL", vb.Local.BaseURL)
 			}
+		}
+	}
+	// Tool-result aging: enforced when the block is present (an absent block
+	// is never validated). Values that Normalize would clamp are rejected.
+	if tr := c.Settings.ToolResultAging; tr != nil {
+		if tr.MinBytes != 0 && tr.MinBytes < MinToolResultAgingBytes {
+			return fmt.Errorf("toolResultAging.minBytes %d too small (min %d)", tr.MinBytes, MinToolResultAgingBytes)
+		}
+		if tr.Frontier < 1 {
+			return fmt.Errorf("toolResultAging.frontier %d too small (min 1)", tr.Frontier)
+		}
+		if tr.RetentionTTLDays < 0 || tr.RetentionTTLDays > MaxToolResultAgingTTLDays {
+			return fmt.Errorf("toolResultAging.retentionTTLDays %d out of range [0, %d]", tr.RetentionTTLDays, MaxToolResultAgingTTLDays)
 		}
 	}
 	ids := map[string]bool{}
@@ -712,6 +776,10 @@ func cloneConfig(c *Config) *Config {
 			vb.Local = &lv
 		}
 		cp.Settings.VisionBridge = &vb
+	}
+	if c.Settings.ToolResultAging != nil {
+		tr := *c.Settings.ToolResultAging
+		cp.Settings.ToolResultAging = &tr
 	}
 	prices := make(PriceTable, len(c.Prices))
 	for k, v := range c.Prices {

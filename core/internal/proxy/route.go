@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/store"
@@ -144,7 +145,27 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
-	// 3d. Response cache (M1): when enabled, a non-streaming request with an
+	// 3d. Tool-result aging (TOOL_RESULT_AGING_REQUIREMENTS.md §3.2): after
+	// the user checks (a 403/429 must not be preceded by work) and BEFORE the
+	// vision bridge (order per the doc: aging first, bridge second — aged
+	// receipts are plain text, so the bridge sees smaller payloads). When
+	// enabled, old large tool results the model already acted on are replaced
+	// by compact receipts in the forwarded body; the aged body flows through
+	// the retry/failover machinery unchanged (one aging pass per request, not
+	// per candidate). Disabled / never-configured → no-op, body unchanged.
+	if s.opts.Aging != nil {
+		st := s.opts.Live().Settings.ToolResultAging
+		if st != nil && st.Enabled {
+			out, ast, changed := aging.MaybeAge(body, aging.Options{MinBytes: st.MinBytes, Frontier: st.Frontier}, s.opts.Aging.MaybeRetain)
+			if changed {
+				body = out
+				rec.ToolResultsAged = ast.Aged
+				rec.ToolResultBytesSaved = ast.BytesSaved
+			}
+		}
+	}
+
+	// 3e. Response cache (M1): when enabled, a non-streaming request with an
 	// identical normalized identity is served from memory — no upstream call,
 	// no token usage, no re-billing. Cache hits are recorded with Status=200
 	// and CacheHit=true; tokens stay zero (unknown). The cache stays nil for
@@ -167,7 +188,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
-	// 3e. Capture the request body (M2) when enabled: assign the record a
+	// 3f. Capture the request body (M2) when enabled: assign the record a
 	// unique id and write {id, time, method, path, requestJSON} to the bodies
 	// ring. requests.log itself stays content-free. When the M4 redaction
 	// layer is enabled the stored JSON is scrubbed first (the forwarded body
@@ -193,7 +214,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
-	// 3f. Vision bridge: run the decision ladder after the user checks (a 403
+	// 3g. Vision bridge: run the decision ladder after the user checks (a 403
 	// for a disallowed model must not spend a vision read) and before
 	// Pick/forward. When the target model cannot see images and the request
 	// carries image parts, the bridge either reads each image with a vision
