@@ -63,9 +63,10 @@ type Options struct {
 
 // Server is the admin HTTP server.
 type Server struct {
-	opts    Options
-	handler http.Handler
-	log     *log.Logger
+	opts     Options
+	handler  http.Handler
+	log      *log.Logger
+	sessions *sessionStore
 }
 
 // New builds the admin server.
@@ -73,7 +74,7 @@ func New(opts Options) *Server {
 	if opts.Logger == nil {
 		opts.Logger = log.Default()
 	}
-	s := &Server{opts: opts, log: opts.Logger}
+	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore()}
 	s.handler = s.routes()
 	// Own the webhook notifier (M5): constructed from the initial settings.
 	// It is rebuilt from the live config inside handleSettings PUT.
@@ -89,6 +90,11 @@ func (s *Server) Handler() http.Handler { return s.handler }
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
+	// Web UI session auth (Phase 1): these are the only routes reachable
+	// without an admin token / session.
+	mux.HandleFunc("/api/auth/login", s.handleLogin)
+	mux.HandleFunc("/api/auth/logout", s.handleLogout)
+	mux.HandleFunc("/api/auth/session", s.handleSession)
 	mux.HandleFunc("/api/state", s.auth(s.handleState))
 	mux.HandleFunc("/api/events", s.auth(s.handleEvents))
 	mux.HandleFunc("/api/accounts", s.auth(s.handleAccounts))
@@ -116,23 +122,25 @@ func (s *Server) routes() http.Handler {
 	return mux
 }
 
-// auth wraps a handler with bearer-token (or ?token=) enforcement.
+// auth wraps a handler with bearer-token (or ?token=) enforcement. The admin
+// token wins; a valid web session (Phase 1) is equally accepted.
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := r.URL.Query().Get("token")
 		if tok == "" {
-			h := r.Header.Get("Authorization")
-			if strings.HasPrefix(strings.ToLower(h), "bearer ") {
-				tok = strings.TrimSpace(h[len("bearer "):])
-			}
+			tok = bearer(r.Header.Get("Authorization"))
 		}
-		if s.opts.Token == "" || tok != s.opts.Token {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"error": map[string]any{"type": "AuthError", "message": "Invalid admin token."},
-			})
+		if s.opts.Token != "" && equal(tok, s.opts.Token) {
+			next(w, r)
 			return
 		}
-		next(w, r)
+		if s.sessions.valid(tok) {
+			next(w, r)
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": map[string]any{"type": "AuthError", "message": "Invalid admin token."},
+		})
 	}
 }
 
