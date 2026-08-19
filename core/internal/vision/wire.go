@@ -2,6 +2,7 @@ package vision
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
@@ -46,20 +47,28 @@ func NewBridge(o Options) *Bridge {
 	b.Capability = o.VisionCapable
 	if o.Accounts != nil {
 		b.Reader = NewReader(o.Client, o.Command, o.Accounts)
-		b.CheapestVision = cheapestVision(o.Accounts, o.VisionCapable)
+		b.RankedVision = rankedVision(o.Accounts, o.VisionCapable)
+		// Backward-compatible single-engine form of RankedVision.
+		b.CheapestVision = func() (string, string) {
+			if chain := b.RankedVision(); len(chain) > 0 {
+				return chain[0].AccountID, chain[0].Model
+			}
+			return "", ""
+		}
 	}
 	return b
 }
 
-// cheapestVision returns the account id + model of the cheapest vision-capable
-// enabled account ("" when none). Ranking uses the cheap-tier hint regex on
-// the model id, mirroring codex-router's engineCostRank.
-func cheapestVision(reg *accounts.Registry, capable func(bareModel string) bool) func() (string, string) {
-	return func() (string, string) {
+// rankedVision returns the ranked chain of vision-capable enabled accounts
+// (cheapest first, up to 3). Ranking uses the cheap-tier hint regex on the
+// model id, mirroring codex-router's engineCostRank; ties keep the registry
+// order (stable sort).
+func rankedVision(reg *accounts.Registry, capable func(bareModel string) bool) func() []Engine {
+	return func() []Engine {
 		if reg == nil {
-			return "", ""
+			return nil
 		}
-		bestID, bestModel, bestScore := "", "", 999
+		var out []Engine
 		for _, a := range reg.List() {
 			if !a.Enabled {
 				continue
@@ -71,12 +80,20 @@ func cheapestVision(reg *accounts.Registry, capable func(bareModel string) bool)
 			if capable != nil && !capable(model) {
 				continue
 			}
-			score := engineCostRank(model)
-			if score < bestScore {
-				bestID, bestModel, bestScore = a.ID, model, score
-			}
+			out = append(out, Engine{AccountID: a.ID, Model: model})
 		}
-		return bestID, bestModel
+		if len(out) <= 1 {
+			return out
+		}
+		// Stable sort by cost rank (cheap hint first); ties keep registry
+		// order. The slice is fresh (built above), so sorting it is safe.
+		sort.SliceStable(out, func(i, j int) bool {
+			return engineCostRank(out[i].Model) < engineCostRank(out[j].Model)
+		})
+		if len(out) > 3 {
+			out = out[:3]
+		}
+		return out
 	}
 }
 

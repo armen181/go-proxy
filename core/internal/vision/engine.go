@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
@@ -66,14 +67,58 @@ func NewReader(client *upstream.Client, command *upstream.CommandClient, accts *
 
 // readResult is one attempt's outcome.
 type readResult struct {
-	text string
+	text   string
+	tokens store.Tokens
+}
+
+// ReadUsage is one vision-engine read's usage outcome (R6.3 / §4.8): model,
+// account, status, latency, tokens and the engine that served it. The proxy
+// uses it to append a synthetic request record so bridged reads appear in the
+// request log + dashboard like any other account usage.
+type ReadUsage struct {
+	// Model is the engine's model id.
+	Model string
+	// AccountID is the engine's account id ("" for local engines).
+	AccountID string
+	// Status is the HTTP-ish outcome (200 on success, 502 on error).
+	Status int
+	// LatencyMS is the read duration.
+	LatencyMS int64
+	// Tokens is the parsed usage tokens (estimator data).
+	Tokens store.Tokens
+	// Error is the read error message ("" on success).
+	Error string
+	// Engine is the provider kind of the engine account ("opencode" |
+	// "commandcode"; "" for local).
+	Engine string
+}
+
+// readerCtxKey carries the per-read usage recorder through the context.
+type readerCtxKey struct{}
+
+// WithReadRecorder attaches a per-turn usage callback to the context. The
+// bridge sets it before reading so each engine call reports its outcome for
+// the request log (R6.3).
+func WithReadRecorder(ctx context.Context, fn func(ReadUsage)) context.Context {
+	return context.WithValue(ctx, readerCtxKey{}, fn)
+}
+
+// readRecorder returns the per-turn usage callback attached to ctx (nil when
+// the caller never wired one).
+func readRecorder(ctx context.Context) func(ReadUsage) {
+	if fn, ok := ctx.Value(readerCtxKey{}).(func(ReadUsage)); ok {
+		return fn
+	}
+	return nil
 }
 
 // Read sends one vision-engine call for a single image and returns the
 // description text. Retries are transient-only (408/425/429/5xx/transport),
 // never on 401/403/404 and never on timeout — the per-read budget is the
-// budget. The response is capped at 8 MB.
-func (r *Reader) Read(ctx context.Context, e Engine, prompt, imageURL string) (string, error) {
+// budget. The response is capped at 8 MB. The optional onRead callback fires
+// once with the outcome (success or failure) so bridged reads can be recorded
+// as their own request records (R6.3).
+func (r *Reader) Read(ctx context.Context, e Engine, prompt, imageURL string, onRead func(ReadUsage)) (string, error) {
 	if r == nil {
 		return "", fmt.Errorf("vision reader is nil")
 	}
@@ -85,12 +130,16 @@ func (r *Reader) Read(ctx context.Context, e Engine, prompt, imageURL string) (s
 	if attempts < 1 {
 		attempts = 1
 	}
+	start := time.Now()
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 		res, err := r.readOnce(attemptCtx, e, prompt, imageURL)
 		cancel()
 		if err == nil {
+			if onRead != nil {
+				onRead(r.usageFor(e, start, http.StatusOK, res.tokens, ""))
+			}
 			return res.text, nil
 		}
 		lastErr = err
@@ -98,17 +147,44 @@ func (r *Reader) Read(ctx context.Context, e Engine, prompt, imageURL string) (s
 		// never retried — the per-read budget is the budget.
 		var nre *nonRetryableErr
 		if errors.As(err, &nre) || errors.Is(err, context.DeadlineExceeded) {
+			if onRead != nil {
+				onRead(r.usageFor(e, start, http.StatusBadGateway, store.Tokens{}, err.Error()))
+			}
 			return "", lastErr
 		}
 		if i < attempts-1 && i < len(retryDelay) {
 			select {
 			case <-ctx.Done():
+				if onRead != nil {
+					onRead(r.usageFor(e, start, http.StatusBadGateway, store.Tokens{}, ctx.Err().Error()))
+				}
 				return "", ctx.Err()
 			case <-time.After(retryDelay[i]):
 			}
 		}
 	}
+	if onRead != nil {
+		onRead(r.usageFor(e, start, http.StatusBadGateway, store.Tokens{}, lastErr.Error()))
+	}
 	return "", lastErr
+}
+
+// usageFor renders the ReadUsage outcome for one read.
+func (r *Reader) usageFor(e Engine, start time.Time, status int, tokens store.Tokens, errMsg string) ReadUsage {
+	u := ReadUsage{
+		Model:     e.Model,
+		AccountID: e.AccountID,
+		Status:    status,
+		LatencyMS: time.Since(start).Milliseconds(),
+		Tokens:    tokens,
+		Error:     errMsg,
+	}
+	if e.LocalBase == "" && e.AccountID != "" && r.Accounts != nil {
+		if a, ok := r.Accounts.Get(e.AccountID); ok {
+			u.Engine = string(a.Provider)
+		}
+	}
+	return u
 }
 
 // readOnce performs a single attempt. It returns (result, nil) on success,
@@ -226,6 +302,11 @@ func (r *Reader) extractOpenAIBody(resp *http.Response) (readResult, error) {
 				Content any `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage *struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+			TotalTokens      int `json:"total_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return readResult{}, nonRetryable(fmt.Errorf("vision response parse: %w", err))
@@ -237,7 +318,15 @@ func (r *Reader) extractOpenAIBody(resp *http.Response) (readResult, error) {
 	if text == "" {
 		return readResult{}, fmt.Errorf("vision response has empty content")
 	}
-	return readResult{text: text}, nil
+	var toks store.Tokens
+	if doc.Usage != nil {
+		toks = store.Tokens{
+			Input:  doc.Usage.PromptTokens,
+			Output: doc.Usage.CompletionTokens,
+			Total:  doc.Usage.TotalTokens,
+		}
+	}
+	return readResult{text: text, tokens: toks}, nil
 }
 
 // readCommand calls the Command Code gateway (/alpha/generate is stream-only)
@@ -268,6 +357,7 @@ func (r *Reader) readCommand(ctx context.Context, e Engine, body []byte, key str
 		cap = DefaultVisionMaxResponse
 	}
 	var sb strings.Builder
+	var toks store.Tokens
 	sc := newLineReader(resp.Body)
 	for {
 		line, err := sc.Next()
@@ -297,13 +387,23 @@ func (r *Reader) readCommand(ctx context.Context, e Engine, body []byte, key str
 		case "error":
 			return readResult{}, nonRetryable(fmt.Errorf("vision engine: %s", strAny(ev["message"])))
 		case "finish":
-			// end of the description stream
+			// end of the description stream; totalUsage carries the tokens.
+			if tu, ok := ev["totalUsage"].(map[string]any); ok {
+				toks = store.Tokens{
+					Input:  intAny(tu["inputTokens"]),
+					Output: intAny(tu["outputTokens"]),
+					Total:  intAny(tu["totalTokens"]),
+				}
+				if det, ok := tu["inputTokenDetails"].(map[string]any); ok {
+					toks.Cached = intAny(det["cacheReadTokens"])
+				}
+			}
 		}
 	}
 	if sb.Len() == 0 {
 		return readResult{}, fmt.Errorf("vision engine returned empty description")
 	}
-	return readResult{text: sb.String()}, nil
+	return readResult{text: sb.String(), tokens: toks}, nil
 }
 
 // nonRetryable wraps an error so Read knows not to retry.
@@ -347,6 +447,23 @@ func strAny(v any) string {
 		b, _ := json.Marshal(t)
 		return string(b)
 	}
+}
+
+// intAny coerces an any to int (0 for non-numeric).
+func intAny(v any) int {
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	case json.Number:
+		if n, err := t.Int64(); err == nil {
+			return int(n)
+		}
+	default:
+		return 0
+	}
+	return 0
 }
 
 // lineReader splits an io.Reader into lines, carrying partial lines across

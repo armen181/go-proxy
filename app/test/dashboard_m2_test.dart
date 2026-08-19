@@ -42,6 +42,8 @@ RequestRecord _rec({
   bool captured = false,
   String replayId = '',
   String id = '',
+  int visionReads = 0,
+  String visionEngine = '',
 }) {
   return RequestRecord(
     time: DateTime.fromMillisecondsSinceEpoch(0),
@@ -53,6 +55,8 @@ RequestRecord _rec({
     captured: captured,
     replayId: replayId,
     id: id,
+    visionReads: visionReads,
+    visionEngine: visionEngine,
   );
 }
 
@@ -145,6 +149,38 @@ void main() {
     expect(find.text('Replay'), findsNothing);
     expect(find.text('mirror'), findsNothing);
     expect(find.text('replay'), findsNothing);
+  });
+
+  testWidgets('Request log shows the vision badge with the engine tooltip '
+      'for bridged turns', (tester) async {
+    final api = _FakeApi();
+    await tester.pumpWidget(wrap([
+      _rec(visionReads: 2, visionEngine: 'acct-luna'),
+    ], api));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.textContaining('deepseek-v4-flash'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('vision'), findsOneWidget);
+    expect(
+      find.byTooltip('Image read by acct-luna'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('Request log shows no vision badge for non-bridged turns',
+      (tester) async {
+    final api = _FakeApi();
+    await tester.pumpWidget(wrap([
+      _rec(),
+    ], api));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.textContaining('deepseek-v4-flash'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('vision'), findsNothing);
   });
 }
 

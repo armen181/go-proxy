@@ -419,8 +419,162 @@ class SettingsTab extends ConsumerWidget {
               ],
             ),
             _Section(
+              title: 'Vision bridge',
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Read images for text-only models'),
+                  subtitle: const Text('Images sent to text-only models are '
+                      'read by a vision engine and replaced with a text '
+                      'transcript (opt-in — reads spend quota).'),
+                  value: _visionOf(settings).enabled,
+                  onChanged: (v) async {
+                    await _saveVision(context, ref, settings,
+                        {'enabled': v});
+                  },
+                ),
+                const SizedBox(height: 8),
+                _VisionTextField(
+                  label: 'Engine',
+                  hint: 'gpt-5.6-luna',
+                  helperText:
+                      'Account id or model id; empty = automatic (cheapest '
+                      'vision-capable account).',
+                  value: _visionOf(settings).engine,
+                  onSave: (v) => _saveVision(context, ref, settings, {'engine': v}),
+                ),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<String>(
+                  initialValue: _visionOf(settings).effort,
+                  decoration: const InputDecoration(
+                    labelText: 'Effort',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: '', child: Text('Auto')),
+                    DropdownMenuItem(value: 'low', child: Text('Low')),
+                    DropdownMenuItem(value: 'medium', child: Text('Medium')),
+                    DropdownMenuItem(value: 'high', child: Text('High')),
+                  ],
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    try {
+                      await _saveVision(context, ref, settings, {'effort': v});
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Save failed: $e')));
+                      }
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                _VisionTextField(
+                  label: 'Local engine base URL',
+                  hint: 'http://127.0.0.1:11434/v1',
+                  helperText: 'Optional Ollama/LM Studio endpoint.',
+                  value: _visionOf(settings).local?.baseUrl ?? '',
+                  onSave: (v) => _saveVisionLocal(context, ref, settings, url: v),
+                ),
+                const SizedBox(height: 8),
+                _VisionTextField(
+                  label: 'Local model',
+                  hint: 'qwen2.5vl:3b',
+                  helperText: 'Optional local vision model id.',
+                  value: _visionOf(settings).local?.model ?? '',
+                  onSave: (v) => _saveVisionLocal(context, ref, settings, model: v),
+                ),
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: () => _testEngine(context, ref, settings),
+                    icon: const Icon(Icons.visibility_outlined, size: 16),
+                    label: const Text('Test engine'),
+                  ),
+                ),
+              ],
+            ),
+            _Section(
+              title: 'Tool result aging',
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Compact old tool results'),
+                  subtitle: const Text('After the model has acted on a large '
+                      'tool result, replace it in the forwarded body with a '
+                      'compact receipt (size, sha256, preview) to cut '
+                      're-billed input tokens. Opt-in — receipts only by '
+                      'default; retentionTTLDays > 0 parks the originals '
+                      'privately (tool output content).'),
+                  value: _agingOf(settings)['enabled'],
+                  onChanged: (v) async {
+                    await _saveAging(context, ref, settings, {'enabled': v});
+                  },
+                ),
+                const SizedBox(height: 8),
+                _AgingField(
+                  label: 'Min bytes',
+                  hint: '32768',
+                  value: '${_agingOf(settings)['minBytes'] == 0 ? 32768 : _agingOf(settings)['minBytes']}',
+                  enabled: _agingOf(settings)['enabled'],
+                  validate: (v) {
+                    final n = int.tryParse(v);
+                    if (n == null || n < 1024) {
+                      return 'Min bytes must be >= 1024';
+                    }
+                    return null;
+                  },
+                  onSave: (v) => _saveAging(
+                      context, ref, settings, {'minBytes': int.parse(v)}),
+                ),
+                const SizedBox(height: 8),
+                _AgingField(
+                  label: 'Frontier',
+                  hint: '4',
+                  value: '${_agingOf(settings)['frontier'] == 0 ? 4 : _agingOf(settings)['frontier']}',
+                  enabled: _agingOf(settings)['enabled'],
+                  validate: (v) {
+                    final n = int.tryParse(v);
+                    if (n == null || n < 1) {
+                      return 'Frontier must be >= 1';
+                    }
+                    return null;
+                  },
+                  onSave: (v) => _saveAging(
+                      context, ref, settings, {'frontier': int.parse(v)}),
+                ),
+                const SizedBox(height: 8),
+                _AgingField(
+                  label: 'Retention TTL (days)',
+                  hint: '0 = receipts only',
+                  value:
+                      '${_agingOf(settings)['retentionTtlDays']}',
+                  enabled: _agingOf(settings)['enabled'],
+                  validate: (v) {
+                    final n = int.tryParse(v);
+                    if (n == null || n < 0 || n > 365) {
+                      return 'Retention must be 0..365 days';
+                    }
+                    return null;
+                  },
+                  onSave: (v) => _saveAging(context, ref, settings,
+                      {'retentionTtlDays': int.parse(v)}),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Retention originals are command/tool output — stored '
+                  'owner-private (0700), TTL\'d, and excluded from exports. '
+                  'The receipt itself carries the first/last 1 KiB of the '
+                  'original by design.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+            _Section(
               title: 'Redaction',
-              children: [                SwitchListTile(
+              children: [
+                SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Redact captured data'),
                   subtitle: const Text('Scrub API keys, emails, IPs and '
@@ -643,6 +797,132 @@ class SettingsTab extends ConsumerWidget {
       if (context.mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('Save failed: $e')));
+      }
+    }
+  }
+
+  /// The resolved tool-result aging settings map (mirrors the core's
+  /// toolResultAgingSnapshot defaults; the web UI owns the same merge).
+  static Map<String, dynamic> _agingOf(AppSettings settings) {
+    final cur = settings.toolResultAging ?? const <String, dynamic>{};
+    return {
+      'enabled': cur['enabled'] == true,
+      'minBytes': cur['minBytes'] is int ? cur['minBytes'] as int : 0,
+      'frontier': cur['frontier'] is int ? cur['frontier'] as int : 0,
+      'retentionTtlDays': cur['retentionTtlDays'] is int
+          ? cur['retentionTtlDays'] as int
+          : 0,
+    };
+  }
+
+  /// Saves a patch to the nested toolResultAging block — merge, never
+  /// replace (mirrors the web UI's saveTa). The block is sent explicitly so
+  /// the core persists the operator's answer (three-case semantics).
+  Future<void> _saveAging(BuildContext context, WidgetRef ref,
+      AppSettings settings, Map<String, dynamic> patch) async {
+    final next = _agingOf(settings)..addAll(patch);
+    try {
+      await ref
+          .read(stateProvider.notifier)
+          .saveSettings(settings.copyWith(toolResultAging: next));
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Save failed: $e')));
+      }
+    }
+  }
+
+  /// The resolved vision bridge settings from the nested map (mirrors the
+  /// web UI's vbBase() — defaults for absent sub-fields, wire-shape safe).
+  static VisionBridgeSettings _visionOf(AppSettings settings) {
+    final cur = settings.visionBridge;
+    if (cur == null) return const VisionBridgeSettings();
+    return VisionBridgeSettings.fromJson(cur);
+  }
+
+  /// Saves a patch to the nested visionBridge block — merge, never replace
+  /// (mirrors the web UI's saveVb and the desktop's own _saveAging). The full
+  /// nested map is sent explicitly so the core persists the operator's answer
+  /// (three-case semantics: never configured / configured off / on).
+  Future<void> _saveVision(BuildContext context, WidgetRef ref,
+      AppSettings settings, Map<String, dynamic> patch) async {
+    final base = _visionOf(settings);
+    LocalVision? local = base.local;
+    if (patch.containsKey('local')) {
+      final raw = patch['local'];
+      local = (raw is Map<String, dynamic> && raw.isNotEmpty)
+          ? LocalVision.fromJson(raw)
+          : null;
+    }
+    final next = VisionBridgeSettings(
+      enabled: patch['enabled'] as bool? ?? base.enabled,
+      engine: patch['engine'] as String? ?? base.engine,
+      effort: patch['effort'] as String? ?? base.effort,
+      local: local,
+    );
+    try {
+      await ref
+          .read(stateProvider.notifier)
+          .saveSettings(settings.copyWith(visionBridge: next.toJson()));
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Save failed: $e')));
+      }
+    }
+  }
+
+  /// Saves one local-endpoint field. The local block is replaced as a whole
+  /// from the two fields (like the web UI's saveLocal): an empty URL clears
+  /// the local engine.
+  Future<void> _saveVisionLocal(BuildContext context, WidgetRef ref,
+      AppSettings settings, {String? url, String? model}) async {
+    final base = _visionOf(settings);
+    final cur = base.local ?? const LocalVision();
+    final nextUrl = url ?? cur.baseUrl;
+    final nextModel = model ?? cur.model;
+    final local = nextUrl.trim().isEmpty
+        ? null
+        : LocalVision(baseUrl: nextUrl.trim(), model: nextModel.trim());
+    await _saveVision(context, ref, settings,
+        {'local': local?.toJson() ?? const {}});
+  }
+
+  /// Tests the configured vision engine. There is no dedicated test endpoint,
+  /// so this reuses the account probe (POST /api/accounts/{id}/test) when the
+  /// engine is an account id; a model-id engine (or empty) shows a hint.
+  Future<void> _testEngine(
+      BuildContext context, WidgetRef ref, AppSettings settings) async {
+    final engine = _visionOf(settings).engine.trim();
+    if (engine.isEmpty) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Set an engine first')));
+      }
+      return;
+    }
+    final state = ref.read(stateProvider).value;
+    final account = state?.accountById(engine);
+    try {
+      if (account != null) {
+        await ref.read(adminClientProvider).testAccount(engine);
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text('Engine "$engine" probed OK (account test).')));
+        }
+      } else {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(
+                  'Engine "$engine" is not a known account — the bridge '
+                  'resolves it as a model id on the next bridged request.')));
+        }
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Engine test failed: $e')));
       }
     }
   }
@@ -955,6 +1235,79 @@ class _BodiesSizeFieldState extends State<_BodiesSizeField> {
         border: OutlineInputBorder(),
       ),
       onSubmitted: (v) => widget.onSave(int.tryParse(v)),
+    );
+  }
+}
+
+/// A numeric field for tool-result aging settings (min bytes / frontier /
+/// retention TTL). Validates on submit; on validation failure a SnackBar is
+/// shown and nothing is saved (mirrors the web UI's toast behavior).
+class _AgingField extends StatefulWidget {
+  const _AgingField({
+    required this.label,
+    required this.hint,
+    required this.value,
+    required this.enabled,
+    required this.validate,
+    required this.onSave,
+  });
+
+  final String label;
+  final String hint;
+  final String value;
+  final bool enabled;
+  final String? Function(String v) validate;
+  final Future<void> Function(String v) onSave;
+
+  @override
+  State<_AgingField> createState() => _AgingFieldState();
+}
+
+class _AgingFieldState extends State<_AgingField> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.value);
+  }
+
+  @override
+  void didUpdateWidget(covariant _AgingField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value != widget.value && _controller.text != widget.value) {
+      _controller.text = widget.value;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      enabled: widget.enabled,
+      keyboardType: TextInputType.number,
+      decoration: InputDecoration(
+        labelText: widget.label,
+        hintText: widget.hint,
+        border: const OutlineInputBorder(),
+      ),
+      onSubmitted: (v) async {
+        final err = widget.validate(v);
+        if (err != null) {
+          if (context.mounted) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text(err)));
+          }
+          return;
+        }
+        await widget.onSave(v.trim());
+      },
     );
   }
 }
@@ -1343,6 +1696,66 @@ class _WebhookSecretFieldState extends State<_WebhookSecretField> {
         helperText: widget.secretSet
             ? 'Leave blank to keep the current secret.'
             : 'Optional shared secret sent as X-Webhook-Secret.',
+        border: const OutlineInputBorder(),
+      ),
+      onSubmitted: (v) => widget.onSave(v.trim()),
+    );
+  }
+}
+
+/// A labelled text field for the vision bridge section (engine / local URL /
+/// local model). Saves on submit, kept in sync with external settings
+/// changes (mirrors _MirrorTextField).
+class _VisionTextField extends StatefulWidget {
+  const _VisionTextField({
+    required this.label,
+    required this.hint,
+    required this.helperText,
+    required this.value,
+    required this.onSave,
+  });
+
+  final String label;
+  final String hint;
+  final String helperText;
+  final String value;
+  final Future<void> Function(String v) onSave;
+
+  @override
+  State<_VisionTextField> createState() => _VisionTextFieldState();
+}
+
+class _VisionTextFieldState extends State<_VisionTextField> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.value);
+  }
+
+  @override
+  void didUpdateWidget(covariant _VisionTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value != widget.value && _controller.text != widget.value) {
+      _controller.text = widget.value;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      decoration: InputDecoration(
+        labelText: widget.label,
+        hintText: widget.hint,
+        helperText: widget.helperText,
         border: const OutlineInputBorder(),
       ),
       onSubmitted: (v) => widget.onSave(v.trim()),

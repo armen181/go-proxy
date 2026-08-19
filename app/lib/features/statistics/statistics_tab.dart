@@ -220,6 +220,31 @@ class _StatsBody extends ConsumerWidget {
         ),
         const SizedBox(height: 12),
 
+        // --- Tool result aging (R5.3 / R7.2): shown when any aging counters
+        // are nonzero in the window. ---
+        if (stats.toolResultsAged > 0 || stats.toolResultBytesSaved > 0) ...[
+          _SectionTitle('Tool result aging'),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 12),
+              child: Row(
+                children: [
+                  Icon(Icons.compress, size: 18, color: Colors.green.shade700),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${stats.toolResultsAged} result(s) compacted to receipts · '
+                      '${_fmtBytes(stats.toolResultBytesSaved)} of input bytes saved',
+                      style: theme.textTheme.bodyMedium,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+
         // --- Per-user ---
         _SectionTitle('Per user'),
         if (usersList.isEmpty)
@@ -467,6 +492,12 @@ String _fmtInt(int v) {
   if (v >= 1_000_000) return '${(v / 1_000_000).toStringAsFixed(1)}M';
   if (v >= 1_000) return '${(v / 1_000).toStringAsFixed(1)}K';
   return '$v';
+}
+
+String _fmtBytes(int v) {
+  if (v >= 1 << 20) return '${(v / (1 << 20)).toStringAsFixed(1)} MiB';
+  if (v >= 1 << 10) return '${(v / (1 << 10)).toStringAsFixed(1)} KiB';
+  return '$v B';
 }
 
 String _fmtMs(double ms) {

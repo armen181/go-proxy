@@ -354,6 +354,7 @@ class _LiveLine extends ConsumerWidget {
                         '${request!.ok ? '✓' : '✗'} (${request!.status})'
                         '${request!.tokens != null ? ' · ${formatTokens(request!.tokens!.sum)}' : ''}'
                         '${request!.estimatedCost != null && request!.estimatedCost! > 0 ? ' · ${formatMoney(request!.estimatedCost!)}' : ''}'
+                        '${request!.bridged ? ' · vision:${request!.visionEngine.isEmpty ? 'auto' : request!.visionEngine}' : ''}'
                         '${request!.error != null ? ' · ${request!.error}' : ''}',
                         style: Theme.of(context).textTheme.bodySmall,
                         maxLines: 1,
@@ -414,6 +415,18 @@ class _LiveLine extends ConsumerWidget {
                           if (r.cacheHit) ...[
                             const SizedBox(width: 6),
                             const _Badge(label: 'cache', color: Colors.blueGrey),
+                          ],
+                          if (r.bridged) ...[
+                            const SizedBox(width: 6),
+                            Tooltip(
+                              message: r.visionEngine.isEmpty
+                                  ? 'Image read by an automatic vision engine'
+                                  : 'Image read by ${r.visionEngine}',
+                              child: _Badge(
+                                label: 'vision',
+                                color: Colors.orange.shade800,
+                              ),
+                            ),
                           ],
                         ],
                       ),

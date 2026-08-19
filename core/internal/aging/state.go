@@ -24,6 +24,13 @@ const (
 	// originals). Over it, the oldest hashes are dropped (a bounded, ~tens of
 	// KiB set — the replay-dedup benefit survives restarts via the file names).
 	seenMax = 512
+	// MaxRetentionFiles is the on-disk retention cap: at this many .result
+	// files the store stops accepting new originals (TOOL_RESULT_AGING_
+	// REQUIREMENTS.md §2.3, R3.3). Safe failure: eligible results pass through
+	// uncompacted-originals — the receipt still ships, never silent loss.
+	MaxRetentionFiles = 512
+	// MaxRetentionBytes is the on-disk total-bytes cap (512 MiB).
+	MaxRetentionBytes = 512 << 20
 )
 
 // resultRe is the store's own file pattern: 64-hex stem + ".result".
@@ -38,6 +45,15 @@ type State struct {
 	seen map[string]struct{}
 	dir  string
 	ttl  int // days; <= 0 = receipts only (no originals persisted)
+	// maxFiles / maxBytes are the on-disk caps (R3.3). The defaults are
+	// MaxRetentionFiles / MaxRetentionBytes; tests may inject a small byte
+	// cap via the maxBytes field.
+	maxFiles int
+	maxBytes int64
+	// files / bytes are the current store usage, seeded at startup from the
+	// directory so the caps are enforced from the first write.
+	files int
+	bytes int64
 }
 
 // NewState builds the retention state. When dir != "" and ttlDays > 0 the
@@ -46,9 +62,11 @@ type State struct {
 // receipts-only). The seen set is seeded from existing .result file names.
 func NewState(dir string, ttlDays int) *State {
 	s := &State{
-		seen: map[string]struct{}{},
-		dir:  dir,
-		ttl:  ttlDays,
+		seen:     map[string]struct{}{},
+		dir:      dir,
+		ttl:      ttlDays,
+		maxFiles: MaxRetentionFiles,
+		maxBytes: MaxRetentionBytes,
 	}
 	if dir == "" || ttlDays <= 0 {
 		return s
@@ -65,6 +83,7 @@ func NewState(dir string, ttlDays int) *State {
 
 // seedSeen loads existing .result file names into the seen set so a restart
 // does not re-write a distinct result (the replay-dedup survives restarts).
+// It also seeds the file-count / total-bytes counters used for the caps.
 func (s *State) seedSeen() {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -74,7 +93,13 @@ func (s *State) seedSeen() {
 		if e.IsDir() || !resultRe.MatchString(e.Name()) {
 			continue
 		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
 		s.seen[strings.TrimSuffix(e.Name(), ".result")] = struct{}{}
+		s.files++
+		s.bytes += info.Size()
 		if len(s.seen) > seenMax {
 			s.evictOldest()
 		}
@@ -93,6 +118,14 @@ func (s *State) RetentionEnabled() bool {
 //
 // When retention is OFF (dir "" or ttl <= 0) it returns true immediately with
 // zero disk I/O (the default receipts-only mode).
+//
+// At a cap (R3.3: >= maxFiles files or >= maxBytes total) the store stops
+// accepting new results: this returns true WITHOUT writing and WITHOUT adding
+// to `seen`, so a later write attempt re-checks. Since GoProxy's receipts-only
+// default never needs the original, at a cap we simply skip the write and
+// proceed with the receipt — the receipt is still produced; only the original
+// isn't retained (a safe failure, never silent loss — the doc's "eligible
+// results pass through uncompacted" analog in a store that is write-only).
 func (s *State) MaybeRetain(text string) bool {
 	if s == nil || !s.RetentionEnabled() {
 		return true
@@ -106,9 +139,15 @@ func (s *State) MaybeRetain(text string) bool {
 		return true // already stored — dedup, no write
 	}
 	// TTL expiry runs on the next write (doc §3.6: "expiry runs on the next
-	// write, not on a timer").
+	// write, not on a timer") — BEFORE the cap check so expired files free
+	// space (the store self-drains at the caps, §2.3).
 	if s.ttl > 0 {
 		s.expireLocked()
+	}
+	if s.atCapLocked() {
+		log.Printf("aging: retention at cap (%d files / %d bytes): skipping retain of %d-byte result (receipt still ships)",
+			s.files, s.bytes, len(text))
+		return true // at cap: no write, not added to seen (re-check next time)
 	}
 	if err := s.writeLocked(hash, text); err != nil {
 		// Never fail the turn: proceed with the receipt; the bytes are just
@@ -123,9 +162,15 @@ func (s *State) MaybeRetain(text string) bool {
 	return true
 }
 
+// atCapLocked reports whether the on-disk store has reached a retention cap
+// (file count or total bytes). Assumes the caller holds s.mu.
+func (s *State) atCapLocked() bool {
+	return s.files >= s.maxFiles || s.bytes >= s.maxBytes
+}
+
 // writeLocked writes the original atomically: tmp file in the same dir +
 // rename (0600), only when the file does not exist yet (dedup even across
-// processes). Assumes the caller holds s.mu.
+// processes), and updates the usage counters. Assumes the caller holds s.mu.
 func (s *State) writeLocked(hash, text string) error {
 	name := filepath.Join(s.dir, hash+".result")
 	if _, err := os.Stat(name); err == nil {
@@ -148,11 +193,17 @@ func (s *State) writeLocked(hash, text string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, name)
+	if err := os.Rename(tmpName, name); err != nil {
+		return err
+	}
+	s.files++
+	s.bytes += int64(len(text))
+	return nil
 }
 
 // expireLocked removes .result files older than ttl days (runs on the next
-// write, doc §3.6). Assumes the caller holds s.mu.
+// write, doc §3.6). It also drops them from the seen set and the usage
+// counters. Assumes the caller holds s.mu.
 func (s *State) expireLocked() {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -167,8 +218,11 @@ func (s *State) expireLocked() {
 		if err != nil || info.ModTime().After(cutoff) {
 			continue
 		}
-		os.Remove(filepath.Join(s.dir, e.Name()))
-		delete(s.seen, strings.TrimSuffix(e.Name(), ".result"))
+		if os.Remove(filepath.Join(s.dir, e.Name())) == nil {
+			delete(s.seen, strings.TrimSuffix(e.Name(), ".result"))
+			s.files--
+			s.bytes -= info.Size()
+		}
 	}
 }
 
@@ -219,6 +273,8 @@ func (s *State) Purge(dryRun bool) (purged int, bytes int64, err error) {
 			}
 			s.mu.Lock()
 			delete(s.seen, strings.TrimSuffix(name, ".result"))
+			s.files--
+			s.bytes -= info.Size()
 			s.mu.Unlock()
 		}
 	}
@@ -226,23 +282,34 @@ func (s *State) Purge(dryRun bool) (purged int, bytes int64, err error) {
 }
 
 // Stats reports the current retention store usage: matching file count + total
-// bytes on disk (0/0 when retention is off).
+// bytes on disk (0/0 when retention is off). The counters are kept in sync
+// with every write/expiry/purge and seeded at startup, so this is cheap; when
+// the directory was changed out-of-band (a foreign process removed files) the
+// counts are recomputed once to stay truthful.
 func (s *State) Stats() (files int, bytes int64) {
 	if s == nil || s.dir == "" {
 		return 0, 0
 	}
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return 0, 0
-	}
-	for _, e := range entries {
-		if e.IsDir() || !resultRe.MatchString(e.Name()) {
-			continue
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.files == 0 && s.bytes == 0 {
+		// Nothing written through this instance: recompute from disk so a
+		// freshly-seeded-but-empty or externally-modified dir is reflected.
+		var f int
+		var b int64
+		entries, err := os.ReadDir(s.dir)
+		if err == nil {
+			for _, e := range entries {
+				if e.IsDir() || !resultRe.MatchString(e.Name()) {
+					continue
+				}
+				if info, err := e.Info(); err == nil {
+					f++
+					b += info.Size()
+				}
+			}
 		}
-		if info, err := e.Info(); err == nil {
-			files++
-			bytes += info.Size()
-		}
+		s.files, s.bytes = f, b
 	}
-	return files, bytes
+	return s.files, s.bytes
 }

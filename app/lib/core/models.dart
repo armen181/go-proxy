@@ -331,6 +331,90 @@ class RoutingState {
       );
 }
 
+/// Local vision endpoint (Ollama/LM Studio) used by the vision bridge when
+/// set. Never auto-selected; when pinned it is the only engine used.
+class LocalVision {
+  const LocalVision({this.baseUrl = '', this.model = ''});
+
+  /// The local endpoint base URL (http(s) literal with host).
+  final String baseUrl;
+
+  /// The local vision model id (e.g. "qwen2.5vl:3b").
+  final String model;
+
+  bool get isSet => baseUrl.isNotEmpty;
+
+  factory LocalVision.fromJson(Map<String, dynamic> json) => LocalVision(
+        baseUrl: json['baseUrl'] as String? ?? '',
+        model: json['model'] as String? ?? '',
+      );
+
+  Map<String, dynamic> toJson() => {
+        if (baseUrl.isNotEmpty) 'baseUrl': baseUrl,
+        if (model.isNotEmpty) 'model': model,
+      };
+}
+
+/// The vision bridge settings block (reads images for text-only models).
+/// Mirrors `VisionBridgeSettings` in `core/internal/config/config.go`; the
+/// wire shape is the nested `settings.visionBridge` map.
+class VisionBridgeSettings {
+  const VisionBridgeSettings({
+    this.enabled = false,
+    this.engine = '',
+    this.effort = '',
+    this.local,
+  });
+
+  /// Master switch (default OFF — opt-in; reads spend the operator's quota).
+  final bool enabled;
+
+  /// Account id or model id used to read images. Empty = automatic (cheapest
+  /// vision-capable enabled model).
+  final String engine;
+
+  /// Reasoning effort: "" (auto) | "low" | "medium" | "high".
+  final String effort;
+
+  /// Operator-owned local vision endpoint (Ollama/LM Studio), optional.
+  final LocalVision? local;
+
+  static const allowedEfforts = ['', 'low', 'medium', 'high'];
+
+  factory VisionBridgeSettings.fromJson(Map<String, dynamic> json) =>
+      VisionBridgeSettings(
+        enabled: json['enabled'] == true,
+        engine: json['engine'] as String? ?? '',
+        effort: json['effort'] as String? ?? '',
+        local: json['local'] is Map<String, dynamic>
+            ? LocalVision.fromJson(json['local'] as Map<String, dynamic>)
+            : null,
+      );
+
+  /// The nested wire block. `local` is emitted only when set, so an absent
+  /// block stays absent on the wire (three-case semantics: never configured /
+  /// configured off / configured on).
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        if (engine.isNotEmpty) 'engine': engine,
+        if (effort.isNotEmpty) 'effort': effort,
+        if (local != null && local!.isSet) 'local': local!.toJson(),
+      };
+
+  VisionBridgeSettings copyWith({
+    bool? enabled,
+    String? engine,
+    String? effort,
+    LocalVision? local,
+  }) =>
+      VisionBridgeSettings(
+        enabled: enabled ?? this.enabled,
+        engine: engine ?? this.engine,
+        effort: effort ?? this.effort,
+        local: local ?? this.local,
+      );
+}
+
 /// Tunable runtime settings (PUT /api/settings).
 class AppSettings {
   const AppSettings({
@@ -360,7 +444,6 @@ class AppSettings {
     this.visionBridge,
     this.toolResultAging,
   });
-
   final int proxyPort;
   final int adminPort;
   final double switchThreshold;
@@ -596,6 +679,8 @@ class RequestRecord {
     this.captured = false,
     this.replayId = '',
     this.mirrored = false,
+    this.visionReads = 0,
+    this.visionEngine = '',
   });
 
   final DateTime time;
@@ -631,7 +716,18 @@ class RequestRecord {
   /// True when this request was traffic-mirrored (M2).
   final bool mirrored;
 
+  /// Number of vision-engine reads performed for this request (a bridged
+  /// turn on a text-only model). 0 = no bridging (R6.4).
+  final int visionReads;
+
+  /// The engine (account id or model id) that served the bridged reads.
+  final String visionEngine;
+
   bool get ok => status >= 200 && status < 400;
+
+  /// True when this turn was bridged: at least one vision read was performed
+  /// and replaced the image with a text transcript.
+  bool get bridged => visionReads > 0;
 
   factory RequestRecord.fromJson(Map<String, dynamic> json) => RequestRecord(
         time: DateTime.tryParse(json['time'] as String? ?? '') ??
@@ -654,6 +750,8 @@ class RequestRecord {
         captured: json['captured'] as bool? ?? false,
         replayId: json['replayId'] as String? ?? '',
         mirrored: json['mirrored'] as bool? ?? false,
+        visionReads: json['visionReads'] as int? ?? 0,
+        visionEngine: json['visionEngine'] as String? ?? '',
       );
 
   Map<String, dynamic> toJson() => {
@@ -671,6 +769,8 @@ class RequestRecord {
         if (captured) 'captured': captured,
         if (replayId.isNotEmpty) 'replayId': replayId,
         if (mirrored) 'mirrored': mirrored,
+        if (visionReads > 0) 'visionReads': visionReads,
+        if (visionEngine.isNotEmpty) 'visionEngine': visionEngine,
       };
 }
 
@@ -1067,6 +1167,8 @@ class UsageStats {
     this.totalTokensOut = 0,
     this.errorRequests = 0,
     this.avgLatencyMs = 0,
+    this.toolResultsAged = 0,
+    this.toolResultBytesSaved = 0,
     this.perUser = const {},
     this.perModel = const {},
     this.perUserModel = const {},
@@ -1079,6 +1181,14 @@ class UsageStats {
   final int totalTokensOut;
   final int errorRequests;
   final double avgLatencyMs;
+
+  /// Total tool results compacted to receipts across the window (tool-result
+  /// aging; 0 when disabled or nothing qualified).
+  final int toolResultsAged;
+
+  /// Estimated input bytes removed from forwarded bodies by aging.
+  final int toolResultBytesSaved;
+
   final Map<String, UserStats> perUser;
   final Map<String, ModelStats> perModel;
   final Map<String, Map<String, ModelStats>> perUserModel;
@@ -1091,6 +1201,8 @@ class UsageStats {
         totalTokensOut: json['totalTokensOut'] as int? ?? 0,
         errorRequests: json['errorRequests'] as int? ?? 0,
         avgLatencyMs: (json['avgLatencyMs'] as num?)?.toDouble() ?? 0,
+        toolResultsAged: json['toolResultsAged'] as int? ?? 0,
+        toolResultBytesSaved: json['toolResultBytesSaved'] as int? ?? 0,
         perUser: _parseUserStats(json['perUser']),
         perModel: UserStats._parseModelStats(json['perModel']),
         perUserModel: _parsePerUserModel(json['perUserModel']),
@@ -1209,6 +1321,8 @@ class AppState {
     this.commandCatalog = const [],
     this.users = const [],
     this.metricsPath = '/api/metrics',
+    this.visionModels = const {},
+    this.visionBridge = const VisionBridgeSettings(),
   });
 
   final String version;
@@ -1249,6 +1363,24 @@ class AppState {
   /// built by the UI as `http://127.0.0.1:<adminPort><metricsPath>?token=…`.
   /// The core never ships the admin token in the state snapshot.
   final String metricsPath;
+
+  /// Normalized bare model id → vision-capable ("can this model see images"),
+  /// merged from both providers by the core's /api/state (R6.2). A model
+  /// missing from the map is treated as text-only. Missing field → empty map
+  /// (wire-compat with older cores).
+  final Map<String, bool> visionModels;
+
+  /// The resolved vision bridge snapshot from /api/state: enabled + engine +
+  /// effort + local. The per-model capability lives in [visionModels].
+  final VisionBridgeSettings visionBridge;
+
+  /// True when the vision bridge is enabled and [model] (matched by
+  /// normalized bare name) is NOT vision-capable — i.e. images sent to it get
+  /// read by a vision engine and replaced with a text transcript.
+  bool bridgedModel(String model) {
+    if (!visionBridge.enabled) return false;
+    return visionModels[normalizeModelName(model)] != true;
+  }
 
   /// The price row for [model], or null when the model has no documented
   /// price. For Command Code slugs ("deepseek/deepseek-v4-flash") the GOAT
@@ -1404,11 +1536,21 @@ class AppState {
             .map(UserView.fromJson)
             .toList(),
         metricsPath: json['metricsPath'] as String? ?? '/api/metrics',
+        visionModels: _parseVisionModels(json['visionModels']),
+        visionBridge: json['visionBridge'] is Map<String, dynamic>
+            ? VisionBridgeSettings.fromJson(
+                json['visionBridge'] as Map<String, dynamic>)
+            : const VisionBridgeSettings(),
       );
 
   static Map<String, String> _parseProtocols(dynamic raw) {
     if (raw is! Map<String, dynamic>) return const {};
     return raw.map((k, v) => MapEntry(k, v.toString()));
+  }
+
+  static Map<String, bool> _parseVisionModels(dynamic raw) {
+    if (raw is! Map<String, dynamic>) return const {};
+    return raw.map((k, v) => MapEntry(k, v == true));
   }
 
   static Map<String, ModelPrice> _parsePrices(dynamic raw) {
@@ -1447,6 +1589,11 @@ class AppState {
         'commandCatalog': commandCatalog.map((e) => e.toJson()).toList(),
         'users': users.map((e) => e.toJson()).toList(),
         'metricsPath': metricsPath,
+        if (visionModels.isNotEmpty)
+          'visionModels': visionModels,
+        if (visionBridge.enabled || visionBridge.engine.isNotEmpty ||
+            visionBridge.effort.isNotEmpty || visionBridge.local?.isSet == true)
+          'visionBridge': visionBridge.toJson(),
       };
 
   AccountView? accountById(String id) {
@@ -1477,6 +1624,8 @@ class AppState {
     List<CommandCatalogEntry>? commandCatalog,
     List<UserView>? users,
     String? metricsPath,
+    Map<String, bool>? visionModels,
+    VisionBridgeSettings? visionBridge,
   }) =>
       AppState(
         version: version ?? this.version,
@@ -1492,6 +1641,8 @@ class AppState {
         commandCatalog: commandCatalog ?? this.commandCatalog,
         users: users ?? this.users,
         metricsPath: metricsPath ?? this.metricsPath,
+        visionModels: visionModels ?? this.visionModels,
+        visionBridge: visionBridge ?? this.visionBridge,
       );
 }
 

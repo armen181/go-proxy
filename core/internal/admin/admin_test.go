@@ -23,6 +23,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
+	"github.com/goproxy/goproxy-core/internal/vision"
 	"github.com/goproxy/goproxy-core/internal/web"
 )
 
@@ -1543,6 +1544,72 @@ func TestAdminStateVisionDisabled(t *testing.T) {
 	}
 	if vb["engine"] != "" || vb["effort"] != "" || vb["local"] != nil {
 		t.Fatalf("unconfigured bridge must ship empty engine/effort/local: %v", vb)
+	}
+}
+
+// TestAdminStateVisionPinError verifies the pinError surface of /api/state
+// (R3.2): a pinned engine that does not resolve ships a non-empty pinError so
+// the operator sees the misconfiguration; a resolvable pin ships no error.
+func TestAdminStateVisionPinError(t *testing.T) {
+	command := upstream.NewCommandClient("https://example.invalid")
+	cfg := config.New()
+	cfg.Settings.VisionBridge = &config.VisionBridgeSettings{
+		Enabled: true, Engine: "acct-ghost", Effort: "low",
+	}
+	live := config.NewLiveConfig(cfg)
+	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg.ApplyConfig(cfg)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	bus := proxy.NewEventBus()
+	vb := vision.NewBridge(vision.Options{
+		Enabled:  true,
+		Engine:   "acct-ghost",
+		Effort:   "low",
+		Accounts: reg,
+		VisionCapable: func(bare string) bool {
+			return upstream.NormalizeModelName(bare) == "gpt56luna"
+		},
+	})
+	srv := New(Options{
+		Token:    testToken,
+		Registry: reg,
+		Router:   rtr,
+		Client:   upstream.New(upstream.DefaultBaseURL),
+		Command:  command,
+		Store:    st,
+		Bus:      bus,
+		Live:     live,
+		Version:  "test",
+		Vision:   vb,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var state map[string]any
+	if err := json.Unmarshal([]byte(body), &state); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	vbs, ok := state["visionBridge"].(map[string]any)
+	if !ok {
+		t.Fatalf("visionBridge snapshot missing")
+	}
+	pe, _ := vbs["pinError"].(string)
+	if pe == "" {
+		t.Fatalf("bogus pin must ship a non-empty pinError, got %q", pe)
+	}
+	if !strings.Contains(pe, "acct-ghost") {
+		t.Fatalf("pinError must name the pin, got %q", pe)
 	}
 }
 

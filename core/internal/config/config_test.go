@@ -745,6 +745,45 @@ func TestToolResultAgingValidate(t *testing.T) {
 	}
 }
 
+// TestToolResultAgingTTLMinOneDayClamp verifies the {0} ∪ [1,365] range
+// (R3.4 / §3.5): 0 stays 0 (receipts only), 1 is the smallest positive day,
+// and values in between (not representable for int days — 0<v<1) are the
+// only "gap". Validate accepts 0 and >= 1, rejects out-of-range values.
+func TestToolResultAgingTTLMinOneDayClamp(t *testing.T) {
+	if MinRetentionTTLDays != 1 {
+		t.Fatalf("MinRetentionTTLDays = %d, want 1", MinRetentionTTLDays)
+	}
+	// 0 = receipts only: preserved by Normalize, accepted by Validate.
+	cfg := &Config{Settings: Settings{ToolResultAging: &ToolResultAgingSettings{RetentionTTLDays: 0}}}
+	cfg.Normalize()
+	if cfg.Settings.ToolResultAging.RetentionTTLDays != 0 {
+		t.Fatalf("TTL 0 must stay 0 (receipts only), got %d", cfg.Settings.ToolResultAging.RetentionTTLDays)
+	}
+	base := func() *Config {
+		c := New()
+		c.Accounts = []Account{{ID: "a1", Name: "x", Key: "sk-1", Enabled: true}}
+		return c
+	}
+	// 0 and 1 are valid; 0.5 is not representable (int days) — the range is
+	// {0} ∪ [1,365] and the gap is enforced structurally.
+	for _, ttl := range []int{0, 1} {
+		c := base()
+		c.Settings.ToolResultAging = &ToolResultAgingSettings{Frontier: 1, RetentionTTLDays: ttl}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("TTL %d rejected: %v", ttl, err)
+		}
+	}
+	// Out of range is rejected (the clamp rejects anything below 0 or above
+	// 365 — a positive value is always >= the 1-day floor).
+	for _, ttl := range []int{-1, 999} {
+		c := base()
+		c.Settings.ToolResultAging = &ToolResultAgingSettings{Frontier: 1, RetentionTTLDays: ttl}
+		if err := c.Validate(); err == nil {
+			t.Fatalf("TTL %d accepted, want rejection", ttl)
+		}
+	}
+}
+
 func TestToolResultAgingCloneDeepCopies(t *testing.T) {
 	cfg := New()
 	cfg.Settings.ToolResultAging = &ToolResultAgingSettings{Enabled: true, MinBytes: 8192, Frontier: 6, RetentionTTLDays: 30}

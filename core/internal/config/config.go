@@ -224,7 +224,7 @@ type ToolResultAgingSettings struct {
 	Frontier int `json:"frontier,omitempty"`
 	// RetentionTTLDays is how long original bytes are kept in the private
 	// retention store (0 = receipts only, no originals persisted; else
-	// clamped to [1,365]).
+	// clamped to [MinRetentionTTLDays, 365]).
 	RetentionTTLDays int `json:"retentionTTLDays,omitempty"`
 }
 
@@ -304,6 +304,10 @@ const (
 	// MinToolResultAgingBytes is the floor for a configured MinBytes
 	// (1 KiB; 0 always means "use the aging package default", 32 KiB).
 	MinToolResultAgingBytes = 1 << 10
+	// MinRetentionTTLDays is the smallest nonzero RetentionTTLDays: the valid
+	// range is {0} ∪ [1, 365] — 0 = receipts only (no originals persisted),
+	// any positive value is at least 1 day (doc §3.5, R3.4).
+	MinRetentionTTLDays = 1
 	// MaxToolResultAgingTTLDays is the ceiling for RetentionTTLDays.
 	MaxToolResultAgingTTLDays = 365
 )
@@ -616,6 +620,8 @@ func (c *Config) Validate() error {
 	}
 	// Tool-result aging: enforced when the block is present (an absent block
 	// is never validated). Values that Normalize would clamp are rejected.
+	// RetentionTTLDays lives in {0} ∪ [1, 365] (MinRetentionTTLDays — 0 =
+	// receipts only, no originals persisted).
 	if tr := c.Settings.ToolResultAging; tr != nil {
 		if tr.MinBytes != 0 && tr.MinBytes < MinToolResultAgingBytes {
 			return fmt.Errorf("toolResultAging.minBytes %d too small (min %d)", tr.MinBytes, MinToolResultAgingBytes)
@@ -624,7 +630,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("toolResultAging.frontier %d too small (min 1)", tr.Frontier)
 		}
 		if tr.RetentionTTLDays < 0 || tr.RetentionTTLDays > MaxToolResultAgingTTLDays {
-			return fmt.Errorf("toolResultAging.retentionTTLDays %d out of range [0, %d]", tr.RetentionTTLDays, MaxToolResultAgingTTLDays)
+			return fmt.Errorf("toolResultAging.retentionTTLDays %d out of range [%d, %d]", tr.RetentionTTLDays, 0, MaxToolResultAgingTTLDays)
 		}
 	}
 	ids := map[string]bool{}

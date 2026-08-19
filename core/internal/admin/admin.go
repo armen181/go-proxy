@@ -27,6 +27,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
+	"github.com/goproxy/goproxy-core/internal/vision"
 )
 
 // Options wires the admin API to the rest of the system.
@@ -63,6 +64,9 @@ type Options struct {
 	// Aging is the tool-result aging retention state (may be nil — aging then
 	// runs receipts-only or is disabled entirely; the purge action 400s).
 	Aging *aging.State
+	// Vision is the resolved vision bridge (may be nil — the bridge then
+	// strips and the /api/state visionBridge snapshot carries no pinError).
+	Vision *vision.Bridge
 	// WebUI is the embedded static SPA handler (core/internal/web). When nil
 	// the web UI is disabled and every non-/api path 404s. It is mounted on
 	// "/" so the /api/* prefixes stay authoritative (the mux picks the most
@@ -460,16 +464,19 @@ func (s *Server) visionModels() map[string]bool {
 }
 
 // visionBridgeSnapshot is the resolved vision bridge state shipped by
-// /api/state. Phase A resolves nothing: engines is always empty; enabled and
-// the engine/local config mirror the settings verbatim.
+// /api/state. engines lists the resolved engine chain (account id + model);
+// pinError carries a non-empty string when the operator pinned an engine that
+// does not resolve (the bridge strips rather than fail the turn, but the admin
+// must see the misconfiguration — R3.2).
 func (s *Server) visionBridgeSnapshot() map[string]any {
 	cfg := s.opts.Live.Get()
 	snap := map[string]any{
-		"enabled": false,
-		"engine":  "",
-		"effort":  "",
-		"local":   nil,
-		"engines": []any{},
+		"enabled":  false,
+		"engine":   "",
+		"effort":   "",
+		"local":    nil,
+		"engines":  []any{},
+		"pinError": "",
 	}
 	if vb := cfg.Settings.VisionBridge; vb != nil {
 		snap["enabled"] = vb.Enabled
@@ -480,6 +487,23 @@ func (s *Server) visionBridgeSnapshot() map[string]any {
 				"baseUrl": vb.Local.BaseURL,
 				"model":   vb.Local.Model,
 			}
+		}
+	}
+	if s.opts.Vision != nil {
+		if errMsg := s.opts.Vision.PinError(); errMsg != "" {
+			snap["pinError"] = errMsg
+		}
+		// Resolved engine chain (auto-ranked, cheapest first; up to 3).
+		if engines := s.opts.Vision.ResolvedEngines(); len(engines) > 0 {
+			list := make([]any, 0, len(engines))
+			for _, e := range engines {
+				list = append(list, map[string]any{
+					"accountId": e.AccountID,
+					"model":     e.Model,
+					"local":     e.LocalBase != "",
+				})
+			}
+			snap["engines"] = list
 		}
 	}
 	return snap

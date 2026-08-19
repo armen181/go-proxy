@@ -223,6 +223,8 @@ class _ModelsTabState extends ConsumerState<ModelsTab> {
               hasWildcard: hasWildcard, names: names),
           servingAccount: _servingAccount(model, state, ruleByModel[model],
               hasWildcard: hasWildcard),
+          bridged: state.bridgedModel(model),
+          visionEngine: state.visionBridge.engine,
         ),
     ];
     return rows;
@@ -272,6 +274,8 @@ class _ModelsTabState extends ConsumerState<ModelsTab> {
               hasWildcard: hasWildcard, names: names),
           servingAccount: _servingAccount(slug, state, ruleByModel[slug],
               hasWildcard: hasWildcard),
+          bridged: state.bridgedModel(slug),
+          visionEngine: state.visionBridge.engine,
         ),
     ];
     return rows;
@@ -337,6 +341,8 @@ class _ModelsTabState extends ConsumerState<ModelsTab> {
             hasWildcard: hasWildcard, names: names),
         servingAccount: _servingAccount(bare, state, ruleByModel[bare],
             hasWildcard: hasWildcard),
+        bridged: state.bridgedModel(bare),
+        visionEngine: state.visionBridge.engine,
       ));
     }
 
@@ -363,6 +369,8 @@ class _ModelsTabState extends ConsumerState<ModelsTab> {
             hasWildcard: hasWildcard, names: names),
         servingAccount: _servingAccount(m, state, ruleByModel[m],
             hasWildcard: hasWildcard),
+        bridged: state.bridgedModel(m),
+        visionEngine: state.visionBridge.engine,
       ));
     }
 
@@ -394,6 +402,8 @@ class _ModelsTabState extends ConsumerState<ModelsTab> {
             hasWildcard: hasWildcard, names: names),
         servingAccount: _servingAccount(slug, state, ruleByModel[slug],
             hasWildcard: hasWildcard),
+        bridged: state.bridgedModel(slug),
+        visionEngine: state.visionBridge.engine,
       ));
     }
 
@@ -517,6 +527,8 @@ class _ModelRow {
     this.ccPrice,
     this.openMonthly = 0,
     this.ccMonthly = 0,
+    this.bridged = false,
+    this.visionEngine = '',
   });
 
   final String model;
@@ -541,6 +553,13 @@ class _ModelRow {
   final ModelPrice? ccPrice;
   final double openMonthly;
   final double ccMonthly;
+
+  /// True when the bridge is enabled and this model cannot see images
+  /// (images are read by a vision engine and replaced with a transcript).
+  final bool bridged;
+
+  /// The configured vision engine (account or model id; empty = auto).
+  final String visionEngine;
 
   /// True when this row is part of the Best Price merged view (dual layout
   /// with both providers' columns, dashes for the missing provider).
@@ -642,6 +661,10 @@ class _ModelsTable extends StatelessWidget {
                     if (row.tierCount > 1) ...[
                       const SizedBox(width: 6),
                       _TiersChip(count: row.tierCount),
+                    ],
+                    if (row.bridged) ...[
+                      const SizedBox(width: 6),
+                      _VisionBridgeBadge(engine: row.visionEngine),
                     ],
                   ],
                 ),
@@ -833,6 +856,41 @@ class _TiersChip extends StatelessWidget {
           fontSize: 11,
           fontWeight: FontWeight.w600,
           color: theme.colorScheme.onSecondaryContainer,
+        ),
+      ),
+    );
+  }
+}
+
+/// "vision bridge" badge shown on text-only model rows when the bridge is
+/// enabled: images sent to this model are read by a vision engine and
+/// replaced with a text transcript.
+class _VisionBridgeBadge extends StatelessWidget {
+  const _VisionBridgeBadge({required this.engine});
+
+  final String engine;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = Colors.orange.shade800;
+    return Tooltip(
+      message: engine.isEmpty
+          ? 'Images are read by an automatic vision engine and replaced '
+              'with a text transcript'
+          : 'Images are read by $engine and replaced with a text transcript',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+        decoration: BoxDecoration(
+          color: Colors.orange.withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Text(
+          'vision bridge',
+          style: TextStyle(
+            fontSize: 10,
+            fontWeight: FontWeight.w700,
+            color: color,
+          ),
         ),
       ),
     );

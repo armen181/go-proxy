@@ -78,9 +78,9 @@ UsageStats _stats() {
 }
 
 void main() {
-  Widget wrap() {
+  Widget wrap({UsageStats? stats}) {
     final container = ProviderContainer(overrides: [
-      statsProvider.overrideWith((ref, hours) async => _stats()),
+      statsProvider.overrideWith((ref, hours) async => stats ?? _stats()),
       sidecarProvider.overrideWith(
           (ref) => throw UnimplementedError('no sidecar in tests')),
     ]);
@@ -124,5 +124,37 @@ void main() {
     // Per-user × model (shows the user display name, not the raw id).
     expect(find.text('Per user · per model'), findsOneWidget);
     expect(find.text('Alice'), findsWidgets);
+  });
+
+  testWidgets('Statistics tab hides the aging row when counters are zero',
+      (tester) async {
+    await tester.pumpWidget(wrap());
+    await tester.pumpAndSettle();
+
+    expect(find.text('Tool result aging'), findsNothing);
+  });
+
+  testWidgets('Statistics tab renders the tool result aging row when nonzero',
+      (tester) async {
+    const stats = UsageStats(
+      since: null,
+      totalRequests: 10,
+      totalTokens: 5000,
+      errorRequests: 0,
+      avgLatencyMs: 100,
+      toolResultsAged: 3,
+      toolResultBytesSaved: 200000,
+      perUser: {},
+      perModel: {},
+      perUserModel: {},
+    );
+    await tester.pumpWidget(wrap(stats: stats));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Tool result aging'), findsOneWidget);
+    expect(find.textContaining('3 result(s) compacted to receipts'), findsOneWidget);
+    // 200000 bytes → "195.3 KiB".
+    expect(find.textContaining('195.3 KiB'), findsOneWidget);
+    expect(find.textContaining('input bytes saved'), findsOneWidget);
   });
 }

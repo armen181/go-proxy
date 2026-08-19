@@ -172,29 +172,105 @@ func TestStatePurgeReportFirst(t *testing.T) {
 
 // TestStateSeenCapped: the seen set is bounded — beyond seenMax distinct
 // writes, the oldest hashes are dropped (files remain, dedup for those drops
-// off).
+// off). The on-disk store is separately capped at MaxRetentionFiles (R3.3), so
+// with 512 files on disk a new distinct result is NOT written (the cap is
+// checked before the write, and it also gates the seen set).
 func TestStateSeenCapped(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "retained-tool-results")
 	s := NewState(dir, 7)
-	// Write seenMax+10 distinct results. Each is > 32 KiB? No — the state
-	// does not enforce a size floor (the policy does); small distinct writes
-	// are fine for this test.
-	for i := 0; i < seenMax+10; i++ {
+	// Write seenMax distinct results (each small — the state has no size
+	// floor; the policy does).
+	for i := 0; i < seenMax; i++ {
 		if !s.MaybeRetain(strings.Repeat("a", 100) + itoa(i)) {
 			t.Fatalf("MaybeRetain(%d) returned false", i)
 		}
 	}
-	if len(s.seen) > seenMax {
-		t.Fatalf("seen set = %d, want <= %d", len(s.seen), seenMax)
+	if len(s.seen) != seenMax {
+		t.Fatalf("seen set = %d, want %d", len(s.seen), seenMax)
 	}
-	if files, _ := s.Stats(); files != seenMax+10 {
-		t.Fatalf("files = %d, want %d (files are never evicted)", files, seenMax+10)
+	if files, _ := s.Stats(); files != seenMax {
+		t.Fatalf("files = %d, want %d", files, seenMax)
 	}
-	// Re-writing the oldest (evicted from the set) writes a NEW file — dedup
-	// dropped, but nothing is destroyed or silently skipped.
-	s.MaybeRetain(strings.Repeat("a", 100))
-	if files, _ := s.Stats(); files != seenMax+11 {
-		t.Fatalf("files after oldest re-write = %d, want %d", files, seenMax+11)
+	// At the on-disk file cap (512 = seenMax) a NEW distinct result is
+	// refused: still returns true (the receipt ships), but no file is written
+	// and it is not added to seen.
+	if !s.MaybeRetain(strings.Repeat("b", 100) + "distinct-new") {
+		t.Fatalf("MaybeRetain at cap must still return true")
+	}
+	if files, _ := s.Stats(); files != seenMax {
+		t.Fatalf("files at cap = %d, want %d (no new file)", files, seenMax)
+	}
+	if len(s.seen) != seenMax {
+		t.Fatalf("seen at cap = %d, want %d", len(s.seen), seenMax)
+	}
+	// The same distinct re-write after eviction: the oldest hash is still in
+	// the seen set (nothing was evicted — no writes past the cap), so it is a
+	// dedup hit, not a new file.
+	if !s.MaybeRetain(strings.Repeat("a", 100)) {
+		t.Fatalf("oldest re-write must still return true")
+	}
+	if files, _ := s.Stats(); files != seenMax {
+		t.Fatalf("files after oldest re-write = %d, want %d", files, seenMax)
+	}
+}
+
+// TestStateFileCap: filling the store past MaxRetentionFiles refuses new
+// originals — no new file is written, the receipt path still succeeds, and a
+// later attempt re-checks (not added to seen).
+func TestStateFileCap(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retained-tool-results")
+	s := NewState(dir, 7)
+	// Fill to the cap.
+	for i := 0; i < MaxRetentionFiles; i++ {
+		if !s.MaybeRetain(strings.Repeat("f", 64) + itoa(i)) {
+			t.Fatalf("MaybeRetain(%d) returned false", i)
+		}
+	}
+	if files, _ := s.Stats(); files != MaxRetentionFiles {
+		t.Fatalf("files = %d, want %d", files, MaxRetentionFiles)
+	}
+	// One more distinct result: refused — no new file, still true.
+	if !s.MaybeRetain(strings.Repeat("g", 64) + "one-more") {
+		t.Fatalf("MaybeRetain past the file cap must still return true")
+	}
+	if files, _ := s.Stats(); files != MaxRetentionFiles {
+		t.Fatalf("files past cap = %d, want %d", files, MaxRetentionFiles)
+	}
+}
+
+// TestStateByteCap: a store at the total-bytes cap refuses new originals.
+// maxBytes is a test-only injectable; the production default is 512 MiB.
+func TestStateByteCap(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retained-tool-results")
+	s := NewState(dir, 7)
+	// Inject a small byte cap: 2 × (4 KiB + suffix) results fit, the 3rd does
+	// not.
+	s.maxBytes = 8 << 10
+	wantBytes := int64(0)
+	for i := 0; i < 2; i++ {
+		text := strings.Repeat("h", 4<<10) + itoa(i)
+		if !s.MaybeRetain(text) {
+			t.Fatalf("MaybeRetain(%d) returned false", i)
+		}
+		wantBytes += int64(len(text))
+	}
+	files, bytes := s.Stats()
+	if files != 2 || bytes != wantBytes {
+		t.Fatalf("usage = %d files / %d bytes, want 2 / %d", files, bytes, wantBytes)
+	}
+	// Third distinct result crosses the byte cap: refused (still true).
+	if !s.MaybeRetain(strings.Repeat("i", 4<<10) + "one-more") {
+		t.Fatalf("MaybeRetain past the byte cap must still return true")
+	}
+	if files, bytes = s.Stats(); files != 2 || bytes != wantBytes {
+		t.Fatalf("usage past cap = %d files / %d bytes, want 2 / %d", files, bytes, wantBytes)
+	}
+	// A hash already in seen is still a dedup hit at the cap (no re-check).
+	if !s.MaybeRetain(strings.Repeat("h", 4<<10) + "0") {
+		t.Fatalf("dedup hit at the byte cap must still return true")
+	}
+	if files, _ = s.Stats(); files != 2 {
+		t.Fatalf("files after dedup hit = %d, want 2", files)
 	}
 }
 

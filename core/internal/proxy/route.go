@@ -20,6 +20,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/vision"
 )
 
 // retryClassMax is the max extra attempts per request for the generic
@@ -223,7 +224,16 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// existing retry/failover machinery unchanged, so a failover retry reuses
 	// it (the vision read is never repeated per retry).
 	if s.opts.Vision != nil {
-		if bridged, stats := s.opts.Vision.MaybeBridge(ctx, routeModel, body); stats.Bridged || stats.Stripped {
+		// R6.3: each bridged read is recorded as its own request record
+		// (model = engine, account = engine's account, replayed:false) so the
+		// request log + dashboard show vision usage like any other account
+		// usage. The callback is attached to the context; the bridge invokes
+		// it once per engine call (success or failure). Synthetic records —
+		// never re-entered into the bridge.
+		vctx := vision.WithReadRecorder(ctx, func(ru vision.ReadUsage) {
+			s.recordVisionRead(*rec, ru)
+		})
+		if bridged, stats := s.opts.Vision.MaybeBridge(vctx, routeModel, body); stats.Bridged || stats.Stripped || stats.ReadErrors > 0 {
 			body = bridged
 			rec.VisionReads = stats.EvidenceReplaced
 			if stats.Bridged {
@@ -1377,6 +1387,40 @@ func quotaWindowName(name string) quota.WindowName {
 	default:
 		return quota.WindowMonthly
 	}
+}
+
+// recordVisionRead appends a synthetic request record for one bridged read
+// (R6.3 / VISION_BRIDGE_REQUIREMENTS.md §4.8): model = the engine's model,
+// account = the engine's account, status/latency/tokens from the read outcome.
+// The record is a normal request record (replayed:false) and never re-enters
+// the bridge. User attribution is copied from the main request.
+func (s *Server) recordVisionRead(main store.RequestRecord, ru vision.ReadUsage) {
+	// The record timestamp reflects when the read started (finish recomputes
+	// LatencyMS from the start we pass it).
+	start := time.Now().Add(-time.Duration(ru.LatencyMS) * time.Millisecond)
+	rec := store.RequestRecord{
+		Time:      start.UTC(),
+		Model:     ru.Model,
+		AccountID: ru.AccountID,
+		Provider:  ru.Engine,
+		UserID:    main.UserID,
+		UserName:  main.UserName,
+		Status:    ru.Status,
+		Tokens:    ru.Tokens,
+	}
+	if ru.Error != "" {
+		rec.Error = ru.Error
+	}
+	// Estimated cost from the parsed tokens via the per-model price table
+	// (estimator-only data, same as the main request path).
+	prices := config.DefaultPriceTable()
+	if s.opts.Live != nil {
+		if live := s.opts.Live(); live != nil && len(live.Prices) > 0 {
+			prices = live.Prices
+		}
+	}
+	rec.EstimatedCost = estimateCost(ru.Model, ru.Tokens, prices)
+	s.finish(rec, start)
 }
 
 // finish records the outcome to the store and SSE bus.

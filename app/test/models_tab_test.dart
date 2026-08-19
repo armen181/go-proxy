@@ -588,6 +588,52 @@ void main() {
       // Provider-only rows render a dash for the missing provider's monthly.
       expect(find.text('—'), findsWidgets);
     });
+
+    testWidgets('vision bridge badge renders for text-only models when the '
+        'bridge is enabled', (tester) async {
+      // The fixed harness state with the bridge enabled + gpt-5.6-luna
+      // vision-capable: deepseek-v4-flash (text-only) shows the badge.
+      final base = _fixedState();
+      final bridged = base.copyWith(
+        visionBridge: const VisionBridgeSettings(
+          enabled: true,
+          engine: 'gpt-5.6-luna',
+        ),
+        visionModels: const {'gpt56luna': true},
+      );
+      final container = ProviderContainer(overrides: [
+        stateProvider.overrideWith(() => _FixedStateWith(bridged)),
+        sidecarProvider.overrideWith((ref) => SidecarManager()),
+      ]);
+      addTearDown(container.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(home: Scaffold(body: ModelsTab())),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OpenCode Go'));
+      await tester.pumpAndSettle();
+
+      // deepseek-v4-flash is text-only → the badge shows.
+      expect(find.text('vision bridge'), findsWidgets);
+      // The badge tooltip names the engine.
+      expect(
+        find.byTooltip('Images are read by gpt-5.6-luna and replaced with a '
+            'text transcript'),
+        findsWidgets,
+      );
+    });
+
+    testWidgets('no vision bridge badge when the bridge is disabled',
+        (tester) async {
+      // The default harness state has the bridge off.
+      await tester.pumpWidget(_wrap(const ModelsTab()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OpenCode Go'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('vision bridge'), findsNothing);
+    });
   });
 }
 

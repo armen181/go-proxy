@@ -966,4 +966,153 @@ void main() {
     });
   });
 
+  group('AppState vision snapshot (R6.2 / R6.5)', () {
+    Map<String, dynamic> base() => {
+          'version': 'dev',
+          'time': '2026-08-16T12:00:00Z',
+          'settings': {
+            'proxyPort': 4880,
+            'adminPort': 4881,
+            'switchThreshold': 0.98,
+            'pollIntervalSec': 60,
+            'autostart': false,
+          },
+          'routing': {
+            'rules': [], 'order': [], 'preferred': '', 'paused': false,
+            'threshold': 0.98,
+          },
+          'accounts': [],
+          'requests': [],
+          'models': ['gpt-5.6-luna', 'deepseek-v4-flash'],
+        };
+
+    test('parses visionModels + visionBridge from the state snapshot', () {
+      final json = base()
+        ..['visionModels'] = {'gpt56luna': true}
+        ..['visionBridge'] = {
+          'enabled': true,
+          'engine': 'gpt-5.6-luna',
+          'effort': 'low',
+          'local': {'baseUrl': 'http://127.0.0.1:11434/v1', 'model': 'qwen2.5vl:3b'},
+        };
+      final state = AppState.fromJson(json);
+
+      expect(state.visionModels['gpt56luna'], isTrue);
+      expect(state.visionBridge.enabled, isTrue);
+      expect(state.visionBridge.engine, 'gpt-5.6-luna');
+      expect(state.visionBridge.effort, 'low');
+      expect(state.visionBridge.local!.baseUrl, 'http://127.0.0.1:11434/v1');
+      expect(state.visionBridge.local!.model, 'qwen2.5vl:3b');
+    });
+
+    test('bridgedModel: enabled bridge + text-only model → bridged; '
+        'vision-capable model → never bridged', () {
+      final state = AppState.fromJson(base()
+        ..['visionModels'] = {'gpt56luna': true}
+        ..['visionBridge'] = {'enabled': true, 'engine': 'gpt-5.6-luna'});
+
+      // gpt-5.6-luna can see images → not bridged.
+      expect(state.bridgedModel('gpt-5.6-luna'), isFalse);
+      // deepseek-v4-flash is text-only (absent from the map) → bridged.
+      expect(state.bridgedModel('deepseek-v4-flash'), isTrue);
+      // Matching is normalized (vendor prefix stripped).
+      expect(state.bridgedModel('commandcode/deepseek/deepseek-v4-flash'), isTrue);
+    });
+
+    test('bridge disabled → nothing is bridged regardless of capability', () {
+      final state = AppState.fromJson(base()
+        ..['visionModels'] = {'gpt56luna': true}
+        ..['visionBridge'] = {'enabled': false});
+      expect(state.bridgedModel('deepseek-v4-flash'), isFalse);
+      expect(state.bridgedModel('gpt-5.6-luna'), isFalse);
+    });
+
+    test('missing vision fields yield defaults (wire-compat)', () {
+      final state = AppState.fromJson(base());
+      expect(state.visionModels, isEmpty);
+      expect(state.visionBridge.enabled, isFalse);
+      expect(state.visionBridge.engine, isEmpty);
+      expect(state.visionBridge.local, isNull);
+      // Unknown capability → treated as text-only.
+      expect(state.bridgedModel('grok-4.5'), isFalse); // bridge off
+    });
+
+    test('non-object visionModels / visionBridge parse defensively', () {
+      final json = base()..['visionModels'] = null;
+      json['visionBridge'] = null;
+      final state = AppState.fromJson(json);
+      expect(state.visionModels, isEmpty);
+      expect(state.visionBridge.enabled, isFalse);
+    });
+
+    test('toJson round-trips the vision snapshot', () {
+      final json = base()
+        ..['visionModels'] = {'gpt56luna': true}
+        ..['visionBridge'] = {
+          'enabled': true,
+          'engine': 'gpt-5.6-luna',
+          'effort': 'medium',
+        };
+      final state = AppState.fromJson(json);
+      final rt = AppState.fromJson(state.toJson());
+      expect(rt.visionModels['gpt56luna'], isTrue);
+      expect(rt.visionBridge.enabled, isTrue);
+      expect(rt.visionBridge.engine, 'gpt-5.6-luna');
+      expect(rt.visionBridge.effort, 'medium');
+    });
+  });
+
+  group('RequestRecord vision fields (R6.4)', () {
+    test('parses visionReads + visionEngine from JSON', () {
+      final r = RequestRecord.fromJson({
+        'time': '2026-08-16T12:00:00Z',
+        'model': 'deepseek-v4-flash',
+        'accountId': 'acct-1',
+        'status': 200,
+        'latencyMs': 10,
+        'visionReads': 2,
+        'visionEngine': 'acct-luna',
+      });
+      expect(r.visionReads, 2);
+      expect(r.visionEngine, 'acct-luna');
+      expect(r.bridged, isTrue);
+    });
+
+    test('defaults to 0/empty when absent (wire-compat)', () {
+      final r = RequestRecord.fromJson({
+        'time': '2026-08-16T12:00:00Z',
+        'model': 'm',
+        'status': 200,
+        'latencyMs': 10,
+      });
+      expect(r.visionReads, 0);
+      expect(r.visionEngine, isEmpty);
+      expect(r.bridged, isFalse);
+    });
+
+    test('toJson round-trips the vision fields only when reads happened', () {
+      final r = RequestRecord(
+        time: DateTime.fromMillisecondsSinceEpoch(0),
+        model: 'm',
+        status: 200,
+        latencyMs: 10,
+        visionReads: 1,
+        visionEngine: 'acct-luna',
+      );
+      final json = r.toJson();
+      expect(json['visionReads'], 1);
+      expect(json['visionEngine'], 'acct-luna');
+      // A non-bridged record omits both fields.
+      final plain = RequestRecord(
+        time: DateTime.fromMillisecondsSinceEpoch(0),
+        model: 'm',
+        status: 200,
+        latencyMs: 10,
+      );
+      final plainJson = plain.toJson();
+      expect(plainJson.containsKey('visionReads'), isFalse);
+      expect(plainJson.containsKey('visionEngine'), isFalse);
+    });
+  });
+
 }

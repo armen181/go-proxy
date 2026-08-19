@@ -121,7 +121,7 @@ func TestReaderOpenAI(t *testing.T) {
 	// Build a bare reader with a client pointed at the fake.
 	cl := newTestOpenClient(t, srv.URL)
 	r, acctID := readerWithAccount(t, cl)
-	desc, err := r.Read(context.Background(), Engine{AccountID: acctID, Model: "m"}, "describe", "data:image/png;base64,xxx")
+	desc, err := r.Read(context.Background(), Engine{AccountID: acctID, Model: "m"}, "describe", "data:image/png;base64,xxx", nil)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestReaderRetryOn429(t *testing.T) {
 	cl := newTestOpenClient(t, srv.URL)
 	r, acctID := readerWithAccount(t, cl)
 	r.Timeout = 5 * time.Second
-	desc, err := r.Read(context.Background(), Engine{AccountID: acctID, Model: "m"}, "p", "u")
+	desc, err := r.Read(context.Background(), Engine{AccountID: acctID, Model: "m"}, "p", "u", nil)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -177,7 +177,7 @@ func TestReaderNoRetryOn401(t *testing.T) {
 	srv := fakeOpenAI(t, 401, `{"error":"nope"}`, func(_ *http.Request, _ []byte) { calls++ })
 	cl := newTestOpenClient(t, srv.URL)
 	r, acctID := readerWithAccount(t, cl)
-	_, err := r.Read(context.Background(), Engine{AccountID: acctID, Model: "m"}, "p", "u")
+	_, err := r.Read(context.Background(), Engine{AccountID: acctID, Model: "m"}, "p", "u", nil)
 	if err == nil {
 		t.Fatalf("expected error")
 	}
@@ -192,7 +192,7 @@ func TestReaderLocal(t *testing.T) {
 		gotAuth = r.Header.Get("Authorization")
 	})
 	r := NewReader(nil, nil, nil)
-	desc, err := r.Read(context.Background(), Engine{LocalBase: srv.URL, Model: "qwen2.5vl:3b"}, "p", "u")
+	desc, err := r.Read(context.Background(), Engine{LocalBase: srv.URL, Model: "qwen2.5vl:3b"}, "p", "u", nil)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestReaderTimeoutSingleAttempt(t *testing.T) {
 	r, acctID := readerWithAccount(t, cl)
 	r.Timeout = 50 * time.Millisecond
 	start := time.Now()
-	_, err := r.Read(context.Background(), Engine{AccountID: acctID, Model: "m"}, "p", "u")
+	_, err := r.Read(context.Background(), Engine{AccountID: acctID, Model: "m"}, "p", "u", nil)
 	if err == nil {
 		t.Fatalf("expected timeout error")
 	}

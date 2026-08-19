@@ -1206,6 +1206,152 @@ func TestIntegrationVisionBridgeNoImagePassthrough(t *testing.T) {
 	}
 }
 
+// visionReadBody renders a text-only chat body with an image part.
+func visionReadBody() string {
+	return `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}],"stream":false}`
+}
+
+// TestIntegrationVisionBridgeReadsAsRecords verifies R6.3 end to end: a
+// bridged turn produces the main request record PLUS one synthetic request
+// record per vision-engine read in the store log. The engine record carries
+// the engine's model/account (not the main model), replayed:false, and the
+// same user attribution as the main request. The vision engine call itself
+// hits the same upstream mock with the engine's account key.
+func TestIntegrationVisionBridgeReadsAsRecords(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.usageBy["sk-vision"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+	// The vision engine returns a conforming evidence transcript.
+	z.chatBy["sk-vision"] = zenResult{status: 200, body: `{"choices":[{"message":{"content":"## Summary\nchart\n## Identification\nbar chart\n## Text\n(no text)\n## Layout\n- chart, center\n## Data\nA: 1\n## Uncertain\n(nothing)"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`}
+
+	accts := []config.Account{
+		{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true},
+		// The vision engine account (named with the vision model so the
+		// auto-resolver picks it).
+		{ID: "acct-vision", Name: "gpt-5.6-luna", Key: "sk-vision", Enabled: true, Provider: config.ProviderOpenCode},
+	}
+	srv, _, st, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+	// Wire an auto-resolving bridge: engine account = acct-vision.
+	srv.opts.Vision = &vision.Bridge{
+		Enabled:    true,
+		Capability: func(string) bool { return false }, // text-only target
+		Reader:     vision.NewReader(srv.opts.Client, nil, srv.opts.Accounts),
+		RankedVision: func() []vision.Engine {
+			return []vision.Engine{{AccountID: "acct-vision", Model: "gpt-5.6-luna"}}
+		},
+	}
+	ts := setupServer(t, srv)
+
+	resp := doChat(t, ts.URL, visionReadBody())
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// The vision engine must have been called once with the engine account's
+	// key; the main upstream call once with acct-a.
+	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
+		t.Fatalf("main upstream calls = %d, want 1", z.callsFor("/v1/chat/completions:sk-a"))
+	}
+	if z.callsFor("/v1/chat/completions:sk-vision") != 1 {
+		t.Fatalf("vision engine calls = %d, want 1", z.callsFor("/v1/chat/completions:sk-vision"))
+	}
+
+	recs, err := st.Log.Recent(10)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("request log len = %d, want 2 (1 main + 1 vision read): %+v", len(recs), recs)
+	}
+	// Newest first (Recent returns newest-first): find both records.
+	var mainRec, visionRec *store.RequestRecord
+	for i := range recs {
+		if recs[i].Model == "deepseek-v4-flash" {
+			mainRec = &recs[i]
+		}
+		if recs[i].Model == "gpt-5.6-luna" && recs[i].AccountID == "acct-vision" {
+			visionRec = &recs[i]
+		}
+	}
+	if mainRec == nil || visionRec == nil {
+		t.Fatalf("expected 1 main + 1 vision record, got %d", len(recs))
+	}
+	if visionRec.Status != 200 {
+		t.Fatalf("vision record status = %d, want 200", visionRec.Status)
+	}
+	if visionRec.ReplayID != "" {
+		t.Fatalf("vision record must be replayed:false, got replayId=%q", visionRec.ReplayID)
+	}
+	if visionRec.Provider != string(config.ProviderOpenCode) {
+		t.Fatalf("vision record provider = %q, want opencode", visionRec.Provider)
+	}
+	if mainRec.VisionReads != 1 || mainRec.VisionEngine != "gpt-5.6-luna" {
+		t.Fatalf("main record vision fields = reads:%d engine:%q, want 1/gpt-5.6-luna", mainRec.VisionReads, mainRec.VisionEngine)
+	}
+}
+
+// TestIntegrationVisionBridgeReadFailsRecords502 verifies a failed vision read
+// still produces a synthetic 502 request record (R6.3: status + latency are
+// recorded even on failure) while the main request proceeds (the image
+// degrades to a placeholder).
+func TestIntegrationVisionBridgeReadFailsRecords502(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	z.usageBy["sk-vision"] = usageOK
+	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
+	z.chatBy["sk-vision"] = zenResult{status: 500, body: `{"error":"boom"}`}
+
+	accts := []config.Account{
+		{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true},
+		{ID: "acct-vision", Name: "gpt-5.6-luna", Key: "sk-vision", Enabled: true, Provider: config.ProviderOpenCode},
+	}
+	srv, _, st, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
+	srv.opts.Vision = &vision.Bridge{
+		Enabled:    true,
+		Capability: func(string) bool { return false },
+		Reader:     vision.NewReader(srv.opts.Client, nil, srv.opts.Accounts),
+		RankedVision: func() []vision.Engine {
+			return []vision.Engine{{AccountID: "acct-vision", Model: "gpt-5.6-luna"}}
+		},
+	}
+	ts := setupServer(t, srv)
+
+	resp := doChat(t, ts.URL, visionReadBody())
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200 (degraded image, turn proceeds)", resp.StatusCode)
+	}
+	// The upstream must receive the placeholder, not the raw image.
+	upstreamBody := z.lastBody("/v1/chat/completions")
+	if strings.Contains(upstreamBody, "image_url") {
+		t.Fatalf("upstream body still carries image_url: %s", upstreamBody)
+	}
+
+	recs, err := st.Log.Recent(10)
+	if err != nil {
+		t.Fatalf("request log: %v", err)
+	}
+	var visionRec *store.RequestRecord
+	for i := range recs {
+		if recs[i].Model == "gpt-5.6-luna" && recs[i].AccountID == "acct-vision" {
+			visionRec = &recs[i]
+		}
+	}
+	if visionRec == nil {
+		t.Fatalf("failed vision read must still be recorded, got %d records", len(recs))
+	}
+	if visionRec.Status != http.StatusBadGateway {
+		t.Fatalf("vision record status = %d, want 502", visionRec.Status)
+	}
+	if visionRec.Error == "" {
+		t.Fatalf("failed vision record must carry the error")
+	}
+}
+
 // agingToolTurn renders a multi-turn tool body: user → assistant tool_calls →
 // large tool result → assistant reply. The tool result is > 32 KiB so it
 // qualifies for aging when enabled.
