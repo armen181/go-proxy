@@ -423,13 +423,18 @@ class VisionBridgeSettings {
     this.engine = '',
     this.effort = '',
     this.local,
+    this.provider = '',
+    this.visionModel = '',
+    this.engines = const [],
+    this.pinError = '',
+    this.providerVisionModels = const {},
   });
 
   /// Master switch (default OFF — opt-in; reads spend the operator's quota).
   final bool enabled;
 
   /// Account id or model id used to read images. Empty = automatic (cheapest
-  /// vision-capable enabled model).
+  /// vision-capable enabled model). Kept for backward compat.
   final String engine;
 
   /// Reasoning effort: "" (auto) | "low" | "medium" | "high".
@@ -437,6 +442,21 @@ class VisionBridgeSettings {
 
   /// Operator-owned local vision endpoint (Ollama/LM Studio), optional.
   final LocalVision? local;
+
+  /// Preferred provider: "opencode" | "commandcode" | "" (auto).
+  final String provider;
+
+  /// Model id that supports images in that provider (e.g. "gpt-5.6-luna").
+  final String visionModel;
+
+  /// Resolved engine chain from /api/state visionBridge.engines.
+  final List<Map<String, dynamic>> engines;
+
+  /// Pin error from /api/state visionBridge.pinError.
+  final String pinError;
+
+  /// Per-provider vision-capable model lists for dropdown population.
+  final Map<String, List<String>> providerVisionModels;
 
   static const allowedEfforts = ['', 'low', 'medium', 'high'];
 
@@ -448,7 +468,23 @@ class VisionBridgeSettings {
         local: json['local'] is Map<String, dynamic>
             ? LocalVision.fromJson(json['local'] as Map<String, dynamic>)
             : null,
+        provider: json['provider'] as String? ?? '',
+        visionModel: json['visionModel'] as String? ?? '',
+        engines: (json['engines'] as List? ?? [])
+            .whereType<Map<String, dynamic>>()
+            .toList(),
+        pinError: json['pinError'] as String? ?? '',
+        providerVisionModels: _parsePVM(json['providerVisionModels']),
       );
+
+  static Map<String, List<String>> _parsePVM(dynamic raw) {
+    if (raw is! Map) return const {};
+    final out = <String, List<String>>{};
+    raw.forEach((k, v) {
+      if (v is List) out[k.toString()] = v.map((e) => e.toString()).toList();
+    });
+    return out;
+  }
 
   /// The nested wire block. `local` is emitted only when set, so an absent
   /// block stays absent on the wire (three-case semantics: never configured /
@@ -457,6 +493,8 @@ class VisionBridgeSettings {
         'enabled': enabled,
         if (engine.isNotEmpty) 'engine': engine,
         if (effort.isNotEmpty) 'effort': effort,
+        if (provider.isNotEmpty) 'provider': provider,
+        if (visionModel.isNotEmpty) 'visionModel': visionModel,
         if (local != null && local!.isSet) 'local': local!.toJson(),
       };
 
@@ -465,12 +503,22 @@ class VisionBridgeSettings {
     String? engine,
     String? effort,
     LocalVision? local,
+    String? provider,
+    String? visionModel,
+    List<Map<String, dynamic>>? engines,
+    String? pinError,
+    Map<String, List<String>>? providerVisionModels,
   }) =>
       VisionBridgeSettings(
         enabled: enabled ?? this.enabled,
         engine: engine ?? this.engine,
         effort: effort ?? this.effort,
         local: local ?? this.local,
+        provider: provider ?? this.provider,
+        visionModel: visionModel ?? this.visionModel,
+        engines: engines ?? this.engines,
+        pinError: pinError ?? this.pinError,
+        providerVisionModels: providerVisionModels ?? this.providerVisionModels,
       );
 }
 

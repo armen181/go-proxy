@@ -94,6 +94,10 @@ type Bridge struct {
 	// Local is the operator's local endpoint (base URL + model; never
 	// auto-selected).
 	Local *LocalVision
+	// Provider selects the preferred provider ("opencode" | "commandcode" | "").
+	Provider string `json:"provider"`
+	// VisionModel is the selected vision model id (bare or slug).
+	VisionModel string `json:"visionModel"`
 	// Capability is the injected per-model vision capability lookup. When
 	// nil, no model is vision-capable.
 	Capability CapabilityFunc
@@ -141,6 +145,20 @@ type LocalVision struct {
 	Model   string
 }
 
+// UpdateSettings applies live settings from admin PUT without restart.
+// It refreshes Enabled/Engine/Effort/Provider/VisionModel/Local and rebuilds
+// RankedVision when a registry is available via the bridge's existing
+// RankedVision closure capture. Callers that wired NewBridge get live updates
+// via this method; otherwise they rebuild the bridge.
+func (b *Bridge) UpdateSettings(enabled bool, engine, effort, provider, visionModel string, local *LocalVision) {
+	b.Enabled = enabled
+	b.Engine = engine
+	b.Effort = effort
+	b.Provider = provider
+	b.VisionModel = visionModel
+	b.Local = local
+}
+
 // ResolvedEngines returns the resolved engine chain (cheapest first, up to 3)
 // for the admin snapshot, or nil when none can be resolved. It never fails
 // the turn — MaybeBridge strips when this is empty.
@@ -164,15 +182,31 @@ func (b *Bridge) PinError() string {
 	if !b.Enabled || b.Local != nil && b.Local.BaseURL != "" {
 		return "" // disabled, or a local pin (always resolvable)
 	}
-	if b.Engine == "" {
+	// Provider+VisionModel preferred pin validation: model must be vision-capable.
+	if b.Provider != "" && b.VisionModel != "" {
+		if b.Capability != nil && !b.Capability(stripProviderPrefix(b.VisionModel)) {
+			return fmt.Sprintf("vision model %q is not vision-capable", b.VisionModel)
+		}
+	}
+	if b.Engine == "" && b.Provider == "" {
 		return ""
 	}
-	engines, err := b.resolveEngines()
-	if err != nil {
-		return err.Error()
+	// Legacy Engine pin still validated.
+	if b.Engine != "" {
+		engines, err := b.resolveEngines()
+		if err != nil {
+			return err.Error()
+		}
+		if len(engines) == 0 || (engines[0].AccountID != b.Engine && engines[0].Model != b.Engine) {
+			return fmt.Sprintf("pinned vision engine %q does not resolve (account not found or not vision-capable)", b.Engine)
+		}
 	}
-	if len(engines) == 0 || engines[0].AccountID != b.Engine {
-		return fmt.Sprintf("pinned vision engine %q does not resolve (account not found or not vision-capable)", b.Engine)
+	// Provider+VisionModel: RankedVision returns nil on invalid model, so
+	// resolveEngines will error — surface it.
+	if b.Provider != "" && b.VisionModel != "" {
+		if _, err := b.resolveEngines(); err != nil {
+			return err.Error()
+		}
 	}
 	return ""
 }

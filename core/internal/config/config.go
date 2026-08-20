@@ -234,13 +234,20 @@ type VisionBridgeSettings struct {
 	Enabled bool `json:"enabled"`
 	// Engine is an account id or model id used to read images. Empty =
 	// automatic (cheapest vision-capable enabled model) in Phase B; Phase A
-	// performs no resolution and no engine calls.
+	// performs no resolution and no engine calls. Kept for backward compat
+	// (Engine pin still supported).
 	Engine string `json:"engine,omitempty"`
 	// Effort maps to the vision model's reasoning effort when supported.
 	// Valid values: "" | "low" | "medium" | "high".
 	Effort string `json:"effort,omitempty"`
 	// Local points at an operator-owned vision endpoint (Ollama/LM Studio).
 	Local *LocalVision `json:"local,omitempty"`
+	// Provider selects the preferred provider for vision reads.
+	// "" = auto across providers (legacy), "opencode" | "commandcode".
+	Provider ProviderKind `json:"provider,omitempty"`
+	// VisionModel is the model id that supports images in that provider
+	// (e.g. "gpt-5.6-luna", normalized bare or slug). Empty = auto cheapest.
+	VisionModel string `json:"visionModel,omitempty"`
 }
 
 // LocalVision is an operator-owned vision endpoint (Ollama/LM Studio). It is
@@ -478,6 +485,10 @@ func (c *Config) Normalize() *Config {
 	// configured), an explicit block is the operator's answer taken verbatim.
 	// No default engine and no default effort are injected (opt-in).
 	if vb := c.Settings.VisionBridge; vb != nil {
+		vb.Provider = ProviderKind(strings.TrimSpace(string(vb.Provider)))
+		vb.VisionModel = strings.TrimSpace(vb.VisionModel)
+		vb.Engine = strings.TrimSpace(vb.Engine)
+		vb.Effort = strings.TrimSpace(vb.Effort)
 		// Normalize "off" → empty engine/local (a disabled bridge carries no
 		// stale engine config; an enabled one keeps whatever was set so an
 		// operator's explicit choice survives).
@@ -485,6 +496,12 @@ func (c *Config) Normalize() *Config {
 			vb.Engine = ""
 			vb.Effort = ""
 			vb.Local = nil
+			vb.Provider = ""
+			vb.VisionModel = ""
+		}
+		if vb.Local != nil {
+			vb.Local.BaseURL = strings.TrimSpace(vb.Local.BaseURL)
+			vb.Local.Model = strings.TrimSpace(vb.Local.Model)
 		}
 	}
 	// Tool-result aging: three-case semantics — a nil block stays nil (never
@@ -623,6 +640,11 @@ func (c *Config) Validate() error {
 		if vb.Engine != "" && strings.TrimSpace(vb.Engine) == "" {
 			return fmt.Errorf("visionBridge engine must be non-empty when set")
 		}
+		if vb.Provider != "" && !vb.Provider.Valid() {
+			return fmt.Errorf("visionBridge provider %q must be opencode or commandcode", vb.Provider)
+		}
+		// VisionModel is allowed to be any non-empty string; vision
+		// capability is checked at ranking time and surfaces as PinError.
 		if !ValidVisionEfforts[vb.Effort] {
 			return fmt.Errorf("visionBridge effort %q not in allow-list {low, medium, high}", vb.Effort)
 		}

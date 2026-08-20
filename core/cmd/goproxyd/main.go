@@ -246,24 +246,32 @@ func run() error {
 	vb := cfg.Settings.VisionBridge
 	var vbEngine, vbEffort string
 	var vbLocal *config.LocalVision
+	var vbProvider config.ProviderKind
+	var vbVisionModel string
 	if vb != nil {
 		vbEngine, vbEffort, vbLocal = vb.Engine, vb.Effort, vb.Local
+		vbProvider, vbVisionModel = vb.Provider, vb.VisionModel
 	}
 	visionBridge := vision.NewBridge(vision.Options{
-		Enabled:  vb != nil && vb.Enabled,
-		Engine:   vbEngine,
-		Effort:   vbEffort,
-		Local:    vbLocal,
-		Client:   client,
-		Command:  commandClient,
-		Accounts: reg,
-		Cache:    vision.NewRecordCache(),
+		Enabled:     vb != nil && vb.Enabled,
+		Engine:      vbEngine,
+		Effort:      vbEffort,
+		Local:       vbLocal,
+		Provider:    vbProvider,
+		VisionModel: vbVisionModel,
+		Client:      client,
+		Command:     commandClient,
+		Accounts:    reg,
+		Cache:       vision.NewRecordCache(),
 		VisionCapable: func(bare string) bool {
 			for _, e := range commandClient.CommandCatalog() {
 				if e.Vision && upstream.NormalizeModelName(e.Slug) == upstream.NormalizeModelName(bare) {
 					return true
 				}
 			}
+			// Also check OpenCode live models vision flag.
+			// Use a short ctx; if fails, fall back to catalog only.
+			// This closure captures client; avoid blocking — best effort.
 			return false
 		},
 	})

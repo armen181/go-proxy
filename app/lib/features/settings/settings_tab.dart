@@ -419,83 +419,7 @@ class SettingsTab extends ConsumerWidget {
                 ),
               ],
             ),
-            _Section(
-              title: 'Vision bridge',
-              children: [
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Read images for text-only models'),
-                  subtitle: const Text('Images sent to text-only models are '
-                      'read by a vision engine and replaced with a text '
-                      'transcript (opt-in — reads spend quota).'),
-                  value: _visionOf(settings).enabled,
-                  onChanged: (v) async {
-                    await _saveVision(context, ref, settings,
-                        {'enabled': v});
-                  },
-                ),
-                const SizedBox(height: 8),
-                _VisionTextField(
-                  label: 'Engine',
-                  hint: 'gpt-5.6-luna',
-                  helperText:
-                      'Account id or model id; empty = automatic (cheapest '
-                      'vision-capable account).',
-                  value: _visionOf(settings).engine,
-                  onSave: (v) => _saveVision(context, ref, settings, {'engine': v}),
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  initialValue: _visionOf(settings).effort,
-                  decoration: const InputDecoration(
-                    labelText: 'Effort',
-                    border: OutlineInputBorder(),
-                  ),
-                  items: const [
-                    DropdownMenuItem(value: '', child: Text('Auto')),
-                    DropdownMenuItem(value: 'low', child: Text('Low')),
-                    DropdownMenuItem(value: 'medium', child: Text('Medium')),
-                    DropdownMenuItem(value: 'high', child: Text('High')),
-                  ],
-                  onChanged: (v) async {
-                    if (v == null) return;
-                    try {
-                      await _saveVision(context, ref, settings, {'effort': v});
-                    } catch (e) {
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('Save failed: $e')));
-                      }
-                    }
-                  },
-                ),
-                const SizedBox(height: 8),
-                _VisionTextField(
-                  label: 'Local engine base URL',
-                  hint: 'http://127.0.0.1:11434/v1',
-                  helperText: 'Optional Ollama/LM Studio endpoint.',
-                  value: _visionOf(settings).local?.baseUrl ?? '',
-                  onSave: (v) => _saveVisionLocal(context, ref, settings, url: v),
-                ),
-                const SizedBox(height: 8),
-                _VisionTextField(
-                  label: 'Local model',
-                  hint: 'qwen2.5vl:3b',
-                  helperText: 'Optional local vision model id.',
-                  value: _visionOf(settings).local?.model ?? '',
-                  onSave: (v) => _saveVisionLocal(context, ref, settings, model: v),
-                ),
-                const SizedBox(height: 4),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    onPressed: () => _testEngine(context, ref, settings),
-                    icon: const Icon(Icons.visibility_outlined, size: 16),
-                    label: const Text('Test engine'),
-                  ),
-                ),
-              ],
-            ),
+            _VisionBridgeSection(state: state, settings: settings),
             _Section(
               title: 'Tool result aging',
               children: [
@@ -909,6 +833,8 @@ class SettingsTab extends ConsumerWidget {
       enabled: patch['enabled'] as bool? ?? base.enabled,
       engine: patch['engine'] as String? ?? base.engine,
       effort: patch['effort'] as String? ?? base.effort,
+      provider: patch['provider'] as String? ?? base.provider,
+      visionModel: patch['visionModel'] as String? ?? base.visionModel,
       local: local,
     );
     try {
@@ -921,6 +847,27 @@ class SettingsTab extends ConsumerWidget {
             SnackBar(content: Text('Save failed: $e')));
       }
     }
+  }
+
+  static Future<void> _saveVisionStatic(BuildContext context, WidgetRef ref,
+      AppSettings settings, Map<String, dynamic> patch) async {
+    final base = _visionOf(settings);
+    LocalVision? local = base.local;
+    if (patch.containsKey('local')) {
+      final raw = patch['local'];
+      local = (raw is Map<String, dynamic> && raw.isNotEmpty) ? LocalVision.fromJson(raw) : null;
+    }
+    final next = VisionBridgeSettings(enabled: patch['enabled'] as bool? ?? base.enabled, engine: patch['engine'] as String? ?? base.engine, effort: patch['effort'] as String? ?? base.effort, provider: patch['provider'] as String? ?? base.provider, visionModel: patch['visionModel'] as String? ?? base.visionModel, local: local);
+    try { await ref.read(stateProvider.notifier).saveSettings(settings.copyWith(visionBridge: next.toJson())); } catch (e) { if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Save failed: $e'))); }
+  }
+  static Future<void> _saveVisionLocalStatic(BuildContext context, WidgetRef ref,
+      AppSettings settings, {String? url, String? model}) async {
+    final base = _visionOf(settings);
+    final cur = base.local ?? const LocalVision();
+    final nextUrl = url ?? cur.baseUrl;
+    final nextModel = model ?? cur.model;
+    final local = nextUrl.trim().isEmpty ? null : LocalVision(baseUrl: nextUrl.trim(), model: nextModel.trim());
+    await _saveVisionStatic(context, ref, settings, {'local': local?.toJson() ?? const {}});
   }
 
   /// Saves one local-endpoint field. The local block is replaced as a whole
@@ -1749,6 +1696,100 @@ class _WebhookSecretFieldState extends State<_WebhookSecretField> {
         border: const OutlineInputBorder(),
       ),
       onSubmitted: (v) => widget.onSave(v.trim()),
+    );
+  }
+}
+
+class _VisionBridgeSection extends ConsumerWidget {
+  const _VisionBridgeSection({required this.state, required this.settings});
+  final AppState state;
+  final AppSettings settings;
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final vb = SettingsTab._visionOf(settings);
+    // Per-provider vision models from admin snapshot; fallback to gpt-5.6-luna.
+    final pvm = state.visionBridge.providerVisionModels.isNotEmpty
+        ? state.visionBridge.providerVisionModels
+        : {'opencode': ['gpt-5.6-luna'], 'commandcode': ['gpt-5.6-luna']};
+    List<String> modelListFor(String prov) {
+      if (prov.isNotEmpty) return pvm[prov] ?? ['gpt-5.6-luna'];
+      final all = <String>{...?pvm['opencode'], ...?pvm['commandcode']};
+      return all.isEmpty ? ['gpt-5.6-luna'] : all.toList();
+    }
+    var modelOptions = modelListFor(vb.provider);
+    if (vb.visionModel.isNotEmpty && !modelOptions.contains(vb.visionModel)) {
+      modelOptions = [...modelOptions, vb.visionModel];
+    }
+    final snapVb = state.visionBridge;
+    return _Section(
+      title: 'Vision bridge',
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Read images for text-only models'),
+          subtitle: const Text('Images sent to text-only models are read by a vision engine and replaced with a text transcript (opt-in — reads spend quota).'),
+          value: vb.enabled,
+          onChanged: (v) async => SettingsTab._saveVisionStatic(context, ref, settings, {'enabled': v}),
+        ),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          initialValue: vb.provider,
+          decoration: const InputDecoration(labelText: 'Provider', helperText: 'Provider limit reached → next same-provider account, then cross-provider', border: OutlineInputBorder()),
+          items: const [
+            DropdownMenuItem(value: '', child: Text('Auto')),
+            DropdownMenuItem(value: 'opencode', child: Text('Opencode')),
+            DropdownMenuItem(value: 'commandcode', child: Text('CommandCode')),
+          ],
+          onChanged: (v) async {
+            if (v == null) return;
+            await SettingsTab._saveVisionStatic(context, ref, settings, {'provider': v});
+          },
+        ),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          initialValue: modelOptions.contains(vb.visionModel) ? vb.visionModel : '',
+          decoration: const InputDecoration(labelText: 'Vision model', helperText: 'Model that supports images in that provider', border: OutlineInputBorder()),
+          items: [
+            const DropdownMenuItem(value: '', child: Text('Auto (cheapest)')),
+            for (final m in modelOptions) DropdownMenuItem(value: m, child: Text(m)),
+          ],
+          onChanged: (v) async {
+            if (v == null) return;
+            await SettingsTab._saveVisionStatic(context, ref, settings, {'visionModel': v});
+          },
+        ),
+        if (snapVb.pinError.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text(snapVb.pinError, style: TextStyle(color: Colors.red.shade700, fontSize: 12))),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          initialValue: vb.effort,
+          decoration: const InputDecoration(labelText: 'Effort', border: OutlineInputBorder()),
+          items: const [
+            DropdownMenuItem(value: '', child: Text('Auto')),
+            DropdownMenuItem(value: 'low', child: Text('Low')),
+            DropdownMenuItem(value: 'medium', child: Text('Medium')),
+            DropdownMenuItem(value: 'high', child: Text('High')),
+          ],
+          onChanged: (v) async {
+            if (v == null) return;
+            await SettingsTab._saveVisionStatic(context, ref, settings, {'effort': v});
+          },
+        ),
+        const SizedBox(height: 8),
+        _VisionTextField(label: 'Local engine base URL', hint: 'http://127.0.0.1:11434/v1', helperText: 'Optional Ollama/LM Studio endpoint.', value: vb.local?.baseUrl ?? '', onSave: (v) => SettingsTab._saveVisionLocalStatic(context, ref, settings, url: v)),
+        const SizedBox(height: 8),
+        _VisionTextField(label: 'Local model', hint: 'qwen2.5vl:3b', helperText: 'Optional local vision model id.', value: vb.local?.model ?? '', onSave: (v) => SettingsTab._saveVisionLocalStatic(context, ref, settings, model: v)),
+        const SizedBox(height: 4),
+        Align(alignment: Alignment.centerLeft, child: TextButton.icon(onPressed: () async {
+          final engine = vb.engine.trim().isNotEmpty ? vb.engine.trim() : vb.visionModel;
+          if (engine.isEmpty) { ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Set a provider+model first'))); return; }
+          final acct = state.accountById(engine);
+          try {
+            if (acct != null) { await ref.read(adminClientProvider).testAccount(engine); if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Engine "$engine" probed OK.'))); }
+            else if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Engine "$engine" resolves as model id on next bridged request.')));
+          } catch (e) { if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Engine test failed: $e'))); }
+        }, icon: const Icon(Icons.visibility_outlined, size: 16), label: const Text('Test engine'))),
+        if (vb.engines.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text('Engines: ${vb.engines.map((e) => "${e['accountId']}:${e['model']}").join(", ")}', style: Theme.of(context).textTheme.bodySmall)),
+      ],
     );
   }
 }

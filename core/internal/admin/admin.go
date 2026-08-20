@@ -517,17 +517,21 @@ func (s *Server) visionModels() map[string]bool {
 func (s *Server) visionBridgeSnapshot() map[string]any {
 	cfg := s.opts.Live.Get()
 	snap := map[string]any{
-		"enabled":  false,
-		"engine":   "",
-		"effort":   "",
-		"local":    nil,
-		"engines":  []any{},
-		"pinError": "",
+		"enabled":     false,
+		"engine":      "",
+		"effort":      "",
+		"local":       nil,
+		"provider":    "",
+		"visionModel": "",
+		"engines":     []any{},
+		"pinError":    "",
 	}
 	if vb := cfg.Settings.VisionBridge; vb != nil {
 		snap["enabled"] = vb.Enabled
 		snap["engine"] = vb.Engine
 		snap["effort"] = vb.Effort
+		snap["provider"] = string(vb.Provider)
+		snap["visionModel"] = vb.VisionModel
 		if vb.Local != nil {
 			snap["local"] = map[string]any{
 				"baseUrl": vb.Local.BaseURL,
@@ -539,20 +543,58 @@ func (s *Server) visionBridgeSnapshot() map[string]any {
 		if errMsg := s.opts.Vision.PinError(); errMsg != "" {
 			snap["pinError"] = errMsg
 		}
-		// Resolved engine chain (auto-ranked, cheapest first; up to 3).
+		// Resolved engine chain (auto-ranked, cheapest first; up to 3, provider-affine).
 		if engines := s.opts.Vision.ResolvedEngines(); len(engines) > 0 {
 			list := make([]any, 0, len(engines))
 			for _, e := range engines {
 				list = append(list, map[string]any{
 					"accountId": e.AccountID,
 					"model":     e.Model,
+					"provider":  e.Provider,
 					"local":     e.LocalBase != "",
 				})
 			}
 			snap["engines"] = list
 		}
 	}
+	// Per-provider vision-capable model lists for dropdown population.
+	snap["providerVisionModels"] = s.providerVisionModels()
 	return snap
+}
+
+// providerVisionModels builds per-provider vision-capable model lists.
+func (s *Server) providerVisionModels() map[string][]string {
+	out := map[string][]string{
+		"opencode":    {},
+		"commandcode": {},
+	}
+	if s.opts.Command != nil {
+		for _, e := range s.opts.Command.CommandCatalog() {
+			if e.Vision {
+				out["commandcode"] = append(out["commandcode"], e.Slug)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if models, err := s.opts.Client.Models(ctx); err == nil {
+		for _, m := range models {
+			if m.Vision {
+				out["opencode"] = append(out["opencode"], m.ID)
+			}
+		}
+	}
+	// Fallback: per-provider so an empty opencode catalog (e.g. Vision
+	// flag not yet shipped in /v1/models) still populates its dropdown when
+	// commandcode has data, and vice versa. At least gpt-5.6-luna per
+	// provider when that provider's catalog is empty.
+	if len(out["opencode"]) == 0 {
+		out["opencode"] = []string{"gpt-5.6-luna"}
+	}
+	if len(out["commandcode"]) == 0 {
+		out["commandcode"] = []string{"gpt-5.6-luna"}
+	}
+	return out
 }
 
 // toolResultAgingSnapshot is the resolved tool-result aging state shipped in
@@ -1024,6 +1066,26 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		s.opts.Registry.SetThreshold(cfg.Settings.SwitchThreshold)
 		s.opts.Router.Rebuild(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold)
+		// Live-update vision bridge without daemon restart: push new
+		// Provider/VisionModel fields (ranking recomputes on next
+		// ResolvedEngines/MaybeBridge from the provider-affine closure that
+		// captures provider via Bridge fields). Rebuild RankedVision via
+		// vision layer helper.
+		if s.opts.Vision != nil {
+			if vb := cfg.Settings.VisionBridge; vb != nil {
+				var local *vision.LocalVision
+				if vb.Local != nil {
+					local = &vision.LocalVision{BaseURL: vb.Local.BaseURL, Model: vb.Local.Model}
+				}
+				s.opts.Vision.UpdateSettings(vb.Enabled, vb.Engine, vb.Effort, string(vb.Provider), vb.VisionModel, local)
+				if s.opts.Registry != nil {
+					cap := s.opts.Vision.Capability
+					s.opts.Vision.RankedVision = vision.RankedVisionFor(s.opts.Registry, cap, vb.Provider, vb.VisionModel)
+				}
+			} else {
+				s.opts.Vision.UpdateSettings(false, "", "", "", "", nil)
+			}
+		}
 		s.rebuildWebhook(cfg)
 		// Global VPN: update docker factory and async reconcile.
 		if s.opts.DockerVPN != nil {

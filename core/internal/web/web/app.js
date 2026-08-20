@@ -2163,10 +2163,27 @@
 
     // 8.5 Vision bridge
     var vb = (s.visionBridge && typeof s.visionBridge === 'object') ? s.visionBridge : {};
+    var vbSnapshot = (d && d.visionBridge && typeof d.visionBridge === 'object') ? d.visionBridge : {};
+    var pvm = (vbSnapshot.providerVisionModels && typeof vbSnapshot.providerVisionModels === 'object') ? vbSnapshot.providerVisionModels : { opencode: ['gpt-5.6-luna'], commandcode: ['gpt-5.6-luna'] };
+    var selProvider = vb.provider || '';
+    var modelList = selProvider ? (pvm[selProvider] || []) : [].concat(pvm.opencode || []).concat(pvm.commandcode || []);
+    // Dedup modelList
+    var seen = {}; var uniq = []; for (var mi=0; mi<modelList.length; mi++) { if (!seen[modelList[mi]]) { seen[modelList[mi]]=1; uniq.push(modelList[mi]); } } modelList = uniq;
+    var modelOpts = '<option value=""' + (!vb.visionModel ? ' selected' : '') + '>Auto (cheapest)</option>' + modelList.map(function(m){ return '<option value="'+escapeHtml(m)+'"'+(vb.visionModel===m?' selected':'')+'>'+escapeHtml(m)+'</option>'; }).join('');
     html += settingsCard('Vision bridge', 'eye', settingsSwitchRow('set-vb-enabled', 'Read images for text-only models', 'Images sent to text-only models are read by a vision engine and replaced with a text transcript (opt-in \u2014 reads spend quota).', !!vb.enabled) +
       '<div class="setting-row">' +
-      '<div class="setting-label">Engine<span class="setting-sub">Account id or model id; empty = automatic (cheapest vision-capable account)</span></div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-vb-engine" placeholder="gpt-5.6-luna" value="' + escapeHtml(vb.engine || '') + '" autocomplete="off"></div></div>' +
+      '<div class="setting-label">Provider<span class="setting-sub">Provider limit reached → next same-provider account, then cross-provider</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-vb-provider">' +
+      '<option value=""' + (!selProvider ? ' selected' : '') + '>Auto</option>' +
+      '<option value="opencode"' + (selProvider==='opencode' ? ' selected' : '') + '>Opencode</option>' +
+      '<option value="commandcode"' + (selProvider==='commandcode' ? ' selected' : '') + '>CommandCode</option>' +
+      '</select></div></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Vision model<span class="setting-sub">Model that supports images in that provider</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-vb-visionmodel">' + modelOpts + '</select></div></div></div>' +
+      '<div class="setting-row">' +
+      '<div class="setting-label">Engine (legacy)<span class="setting-sub">Account id pin; empty = use Provider+Model above</span></div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-vb-engine" placeholder="account id or gpt-5.6-luna" value="' + escapeHtml(vb.engine || '') + '" autocomplete="off"></div></div>' +
       '<div class="setting-row">' +
       '<div class="setting-label">Effort</div>' +
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-vb-effort">' +
@@ -2597,6 +2614,8 @@
         enabled: !!cur.enabled,
         engine: cur.engine || '',
         effort: cur.effort || '',
+        provider: cur.provider || '',
+        visionModel: cur.visionModel || '',
         local: (cur.local && cur.local.baseUrl) ? { baseUrl: cur.local.baseUrl, model: cur.local.model || '' } : undefined
       };
     }
@@ -2608,6 +2627,28 @@
     var vbEnabled = $('#set-vb-enabled');
     if (vbEnabled) vbEnabled.addEventListener('change', function () {
       saveVb({ enabled: vbEnabled.checked });
+    });
+    var vbProvider = $('#set-vb-provider');
+    if (vbProvider) vbProvider.addEventListener('change', function () {
+      var prov = vbProvider.value;
+      // Repopulate model dropdown for new provider.
+      var snap = (state.data && state.data.visionBridge) || {};
+      var pvm2 = (snap.providerVisionModels) || { opencode: ['gpt-5.6-luna'], commandcode: ['gpt-5.6-luna'] };
+      var list2 = prov ? (pvm2[prov] || []) : [].concat(pvm2.opencode||[]).concat(pvm2.commandcode||[]);
+      var seen2={}; var uniq2=[]; for(var j=0;j<list2.length;j++){ if(!seen2[list2[j]]){seen2[list2[j]]=1; uniq2.push(list2[j]);}} list2=uniq2;
+      var sel = $('#set-vb-visionmodel');
+      if (sel) {
+        var curVal = sel.value;
+        sel.innerHTML = '<option value="">Auto (cheapest)</option>' + list2.map(function(m){ return '<option value="'+escapeHtml(m)+'">'+escapeHtml(m)+'</option>'; }).join('');
+        // Keep previous if still valid
+        var found=false; for(var k=0;k<list2.length;k++) if(list2[k]===curVal) found=true;
+        sel.value = found ? curVal : '';
+      }
+      saveVb({ provider: prov });
+    });
+    var vbVisionModel = $('#set-vb-visionmodel');
+    if (vbVisionModel) vbVisionModel.addEventListener('change', function () {
+      saveVb({ visionModel: vbVisionModel.value });
     });
     var vbEngine = $('#set-vb-engine');
     if (vbEngine) vbEngine.addEventListener('change', function () {

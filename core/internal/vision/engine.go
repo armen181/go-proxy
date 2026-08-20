@@ -25,6 +25,9 @@ type Engine struct {
 	Model string
 	// LocalBase is the local endpoint base URL ("" for account-backed).
 	LocalBase string
+	// Provider is the account's provider ("opencode" | "commandcode"), empty
+	// for local engines.
+	Provider string `json:"provider,omitempty"`
 }
 
 // Reader performs vision-engine calls: it builds a minimal chat.completions

@@ -24,6 +24,12 @@ type Options struct {
 	Effort string
 	// Local is the operator's local endpoint (optional).
 	Local *config.LocalVision
+	// Provider selects the preferred provider for vision reads
+	// ("opencode" | "commandcode" | "" = auto across providers).
+	Provider config.ProviderKind
+	// VisionModel is the model id that supports images in that provider
+	// (e.g. "gpt-5.6-luna", normalized bare or slug). Empty = auto cheapest.
+	VisionModel string
 	// Client/Command/Accounts are used for account-backed engine reads.
 	Client   *upstream.Client
 	Command  *upstream.CommandClient
@@ -41,10 +47,12 @@ type Options struct {
 // engine, no reader) still strips — the safe default.
 func NewBridge(o Options) *Bridge {
 	b := &Bridge{
-		Enabled: o.Enabled,
-		Engine:  o.Engine,
-		Effort:  o.Effort,
-		Cache:   o.Cache,
+		Enabled:     o.Enabled,
+		Engine:      o.Engine,
+		Effort:      o.Effort,
+		Provider:    string(o.Provider),
+		VisionModel: o.VisionModel,
+		Cache:       o.Cache,
 	}
 	if o.Local != nil && o.Local.BaseURL != "" {
 		b.Local = &LocalVision{BaseURL: o.Local.BaseURL, Model: o.Local.Model}
@@ -52,7 +60,7 @@ func NewBridge(o Options) *Bridge {
 	b.Capability = o.VisionCapable
 	if o.Accounts != nil {
 		b.Reader = NewReader(o.Client, o.Command, o.Accounts)
-		b.RankedVision = rankedVision(o.Accounts, o.VisionCapable)
+		b.RankedVision = rankedVisionWithProvider(o.Accounts, o.VisionCapable, o.Provider, o.VisionModel)
 		// Backward-compatible single-engine form of RankedVision.
 		b.CheapestVision = func() (string, string) {
 			if chain := b.RankedVision(); len(chain) > 0 {
@@ -76,39 +84,106 @@ func NewBridge(o Options) *Bridge {
 // (live accounts are command.181 / akna / hovhannis, so name-guessing always
 // returned "" and the bridge stripped).
 func rankedVision(reg *accounts.Registry, capable func(bareModel string) bool) func() []Engine {
+	return rankedVisionWithProvider(reg, capable, "", "")
+}
+
+// rankedVisionWithProvider is provider-affine: when preferredProvider != ""
+// the primary bucket (that provider's enabled accounts) is exhausted before
+// the secondary bucket (other providers). preferredModel, when vision-capable,
+// is used for all accounts of the preferred provider.
+func rankedVisionWithProvider(reg *accounts.Registry, capable func(bareModel string) bool, preferredProvider config.ProviderKind, preferredModel string) func() []Engine {
 	return func() []Engine {
 		if reg == nil {
 			return nil
 		}
+		// Validate preferred model: only use it when vision-capable.
+		usePreferredModel := ""
+		if preferredModel != "" && preferredProvider != "" {
+			// Normalize via upstream-style: strip provider prefix, check capable.
+			bare := strings.TrimSpace(preferredModel)
+			for _, p := range []string{"opencode-go/", "commandcode/"} {
+				bare = strings.TrimPrefix(bare, p)
+			}
+			if capable == nil || capable(bare) {
+				usePreferredModel = bare
+			} else {
+				// Preferred model not vision-capable: PinError surfaces this
+				// via resolveEngines; here we return nil so PinError triggers.
+				// Return empty to signal misconfiguration.
+				return nil
+			}
+		}
 		cheapest := cheapestVisionModel(capable)
-		if cheapest == "" {
+		if cheapest == "" && usePreferredModel == "" {
 			return nil
 		}
-		var out []Engine
+		modelForAccount := func(a accounts.Account) string {
+			if usePreferredModel != "" && a.Provider == preferredProvider {
+				return usePreferredModel
+			}
+			if m := visionModelForAccount(a.Name, capable); m != "" {
+				return m
+			}
+			if usePreferredModel != "" && a.Provider == preferredProvider {
+				return usePreferredModel
+			}
+			if cheapest != "" {
+				return cheapest
+			}
+			return usePreferredModel
+		}
+		if preferredProvider == "" {
+			// Legacy: global cheapest ordering.
+			var out []Engine
+			for _, a := range reg.List() {
+				if !a.Enabled {
+					continue
+				}
+				model := modelForAccount(a)
+				if model == "" {
+					continue
+				}
+				out = append(out, Engine{AccountID: a.ID, Model: model, Provider: string(a.Provider)})
+			}
+			if len(out) <= 1 {
+				return out
+			}
+			sort.SliceStable(out, func(i, j int) bool {
+				return engineCostRank(out[i].Model) < engineCostRank(out[j].Model)
+			})
+			if len(out) > 3 {
+				out = out[:3]
+			}
+			return out
+		}
+		// Provider-affine: two buckets.
+		var primary, secondary []Engine
 		for _, a := range reg.List() {
 			if !a.Enabled {
 				continue
 			}
-			model := visionModelForAccount(a.Name, capable)
-			if model == "" {
-				// Fallback to cheapest when name provides no capable signal.
-				model = cheapest
-			}
-			// Defensive: capable already filtered cheapest, but name override
-			// could have returned empty if name-mentioned model is not capable.
+			model := modelForAccount(a)
 			if model == "" {
 				continue
 			}
-			out = append(out, Engine{AccountID: a.ID, Model: model})
+			e := Engine{AccountID: a.ID, Model: model, Provider: string(a.Provider)}
+			if a.Provider == preferredProvider {
+				primary = append(primary, e)
+			} else {
+				secondary = append(secondary, e)
+			}
 		}
-		if len(out) <= 1 {
-			return out
+		sortBucket := func(bucket []Engine) {
+			if len(bucket) <= 1 {
+				return
+			}
+			sort.SliceStable(bucket, func(i, j int) bool {
+				return engineCostRank(bucket[i].Model) < engineCostRank(bucket[j].Model)
+			})
 		}
-		// Stable sort by cost rank (cheap hint first); ties keep registry
-		// order. The slice is fresh (built above), so sorting it is safe.
-		sort.SliceStable(out, func(i, j int) bool {
-			return engineCostRank(out[i].Model) < engineCostRank(out[j].Model)
-		})
+		sortBucket(primary)
+		sortBucket(secondary)
+		out := append(primary, secondary...)
 		if len(out) > 3 {
 			out = out[:3]
 		}
@@ -154,6 +229,11 @@ func visionModelForAccount(accountName string, capable func(bareModel string) bo
 // knownVisionModels is the set of vision-capable models the auto-resolver
 // recognizes. Kept in sync with the capability map in command_goat.go.
 var knownVisionModels = []string{"gpt-5.6-luna"}
+
+// RankedVisionFor is exported for live admin PUT rebuild.
+func RankedVisionFor(reg *accounts.Registry, capable func(string) bool, preferredProvider config.ProviderKind, preferredModel string) func() []Engine {
+	return rankedVisionWithProvider(reg, capable, preferredProvider, preferredModel)
+}
 
 // engineCostRank scores a model id: the cheap-tier hint regex ranks first
 // (transcription is mechanical — a small tier suffices). Lower is cheaper.
