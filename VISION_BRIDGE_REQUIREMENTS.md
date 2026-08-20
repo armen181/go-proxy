@@ -15,7 +15,7 @@
 >   in `convertUserParts` :261), `core/internal/config/config.go` (`Settings`
 >   :127), `core/internal/admin/admin.go` (state/settings surface).
 >
-> Status: **requirements only — nothing implemented.**
+> Status: implemented — landed in bf8e4d1..529f5d4/482534c — see `core/internal/vision/*`, `proxy/route.go` hook order (aging before bridge), admin state, app UI. Spec body retained as reference.
 
 ---
 

@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -73,30 +75,64 @@ func TestVerifyPasswordMalformed(t *testing.T) {
 	}
 }
 
-// TestNormalizeSeedsDefaultAdminAuth: a fresh/legacy config gets the default
-// login (username Armen, password AaRrMm$$882552 verifiable via the stored
-// hash+salt).
-func TestNormalizeSeedsDefaultAdminAuth(t *testing.T) {
-	cfg := &Config{}
+// TestEnsureAdminAuthCreatesFileAndHash: with no credentials file present,
+// EnsureAdminAuth generates admin-credentials.json (username admin + a random
+// password) and hashes it into AdminAuth. The stored password verifies.
+func TestEnsureAdminAuthCreatesFileAndHash(t *testing.T) {
+	dir := t.TempDir()
+	cfg := New()
 	cfg.Normalize()
+	if err := cfg.EnsureAdminAuth(dir); err != nil {
+		t.Fatalf("EnsureAdminAuth: %v", err)
+	}
 	if cfg.AdminAuth == nil {
-		t.Fatalf("Normalize did not seed the default AdminAuth")
+		t.Fatalf("EnsureAdminAuth did not set AdminAuth")
 	}
-	if cfg.AdminAuth.Username != DefaultAdminUsername {
-		t.Fatalf("default username = %q, want %q", cfg.AdminAuth.Username, DefaultAdminUsername)
+	if cfg.AdminAuth.Username != "admin" {
+		t.Fatalf("username = %q, want %q", cfg.AdminAuth.Username, "admin")
 	}
-	if !VerifyPassword(DefaultAdminPassword, cfg.AdminAuth.PasswordHash, cfg.AdminAuth.Salt) {
-		t.Fatalf("default password does not verify against the seeded hash")
+	data, err := os.ReadFile(dir + "/" + AdminCredentialsFile)
+	if err != nil {
+		t.Fatalf("credentials file not created: %v", err)
 	}
-	// Config with a pre-existing AdminAuth (changed password) must survive a
-	// re-Normalize.
+	var f adminCredentialsFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatalf("credentials file invalid JSON: %v", err)
+	}
+	if f.Password == "" {
+		t.Fatalf("generated password is empty")
+	}
+	if !VerifyPassword(f.Password, cfg.AdminAuth.PasswordHash, cfg.AdminAuth.Salt) {
+		t.Fatalf("file password does not verify against the hash")
+	}
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("normalized default config invalid: %v", err)
+		t.Fatalf("config with ensured AdminAuth invalid: %v", err)
 	}
 }
 
-// TestNormalizePreservesExistingAdminAuth: an existing AdminAuth (e.g. a user
-// changed the password) must NOT be overwritten by Normalize.
+// TestEnsureAdminAuthReadsExistingFile: an existing credentials file is the
+// source of truth — its password is re-hashed into AdminAuth on every call.
+func TestEnsureAdminAuthReadsExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte(`{"username":"operator","password":"s3cret-file-password"}`)
+	if err := os.WriteFile(dir+"/"+AdminCredentialsFile, payload, 0o600); err != nil {
+		t.Fatalf("write credentials file: %v", err)
+	}
+	cfg := &Config{}
+	if err := cfg.EnsureAdminAuth(dir); err != nil {
+		t.Fatalf("EnsureAdminAuth: %v", err)
+	}
+	if cfg.AdminAuth.Username != "operator" {
+		t.Fatalf("username = %q, want operator", cfg.AdminAuth.Username)
+	}
+	if !VerifyPassword("s3cret-file-password", cfg.AdminAuth.PasswordHash, cfg.AdminAuth.Salt) {
+		t.Fatalf("file password does not verify")
+	}
+}
+
+// TestNormalizePreservesExistingAdminAuth: Normalize must not touch an
+// existing AdminAuth (credentials are managed via EnsureAdminAuth / the
+// credentials file, not Normalize).
 func TestNormalizePreservesExistingAdminAuth(t *testing.T) {
 	hash, salt, err := HashPassword("new-password")
 	if err != nil {
@@ -116,9 +152,6 @@ func TestNormalizePreservesExistingAdminAuth(t *testing.T) {
 	}
 	if !VerifyPassword("new-password", cfg.AdminAuth.PasswordHash, cfg.AdminAuth.Salt) {
 		t.Fatalf("existing password hash was overwritten")
-	}
-	if VerifyPassword(DefaultAdminPassword, cfg.AdminAuth.PasswordHash, cfg.AdminAuth.Salt) {
-		t.Fatalf("existing hash now matches the default password (overwritten)")
 	}
 }
 
@@ -160,6 +193,12 @@ func TestAdminAuthValidate(t *testing.T) {
 func TestAdminAuthRoundTripThroughConfig(t *testing.T) {
 	cfg := New()
 	cfg.Normalize()
+	const pw = "round-trip-password"
+	hash, salt, err := HashPassword(pw)
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	cfg.AdminAuth = &AdminAuth{Username: "rt-user", PasswordHash: hash, Salt: salt}
 	dir := t.TempDir()
 	path := dir + "/config.json"
 	if err := cfg.Save(path, "pw"); err != nil {
@@ -169,10 +208,10 @@ func TestAdminAuthRoundTripThroughConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if loaded.AdminAuth == nil || loaded.AdminAuth.Username != DefaultAdminUsername {
+	if loaded.AdminAuth == nil || loaded.AdminAuth.Username != "rt-user" {
 		t.Fatalf("AdminAuth lost on round-trip: %+v", loaded.AdminAuth)
 	}
-	if !VerifyPassword(DefaultAdminPassword, loaded.AdminAuth.PasswordHash, loaded.AdminAuth.Salt) {
+	if !VerifyPassword(pw, loaded.AdminAuth.PasswordHash, loaded.AdminAuth.Salt) {
 		t.Fatalf("password no longer verifies after round-trip")
 	}
 }

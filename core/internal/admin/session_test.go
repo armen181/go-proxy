@@ -211,14 +211,17 @@ func TestSessionLockExpiresThenLoginSucceeds(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// Block is active.
-	if blocked, _ := srv.sessions.checkLock(jar[gpLockName]); !blocked {
+	// Block is active. The lockout key is cookie id + remote host (IP
+	// component makes the lock unbypassable by cookie-dropping clients);
+	// httptest clients connect from 127.0.0.1.
+	lockKey := jar[gpLockName] + "|127.0.0.1"
+	if blocked, _ := srv.sessions.checkLock(lockKey); !blocked {
 		t.Fatalf("expected client to be blocked")
 	}
 
 	// Backdate the lock window so the block is over.
 	srv.sessions.mu.Lock()
-	if st, ok := srv.sessions.locks[jar[gpLockName]]; ok {
+	if st, ok := srv.sessions.locks[lockKey]; ok {
 		st.until = time.Now().Add(-time.Second)
 	}
 	srv.sessions.mu.Unlock()
@@ -439,7 +442,7 @@ func TestSessionPasswordLogin(t *testing.T) {
 	jar := map[string]string{}
 
 	// Default login (Normalize seeded AdminAuth).
-	resp := passwordLoginReq(t, ts, "Armen", "AaRrMm$$882552", jar)
+	resp := passwordLoginReq(t, ts, testAdminUsername, testAdminPassword, jar)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("password login = %d, want 200", resp.StatusCode)
 	}
@@ -468,7 +471,7 @@ func TestSessionPasswordLoginWrongPassword(t *testing.T) {
 	defer ts.Close()
 	jar := map[string]string{}
 
-	resp := passwordLoginReq(t, ts, "Armen", "wrong-password", jar)
+	resp := passwordLoginReq(t, ts, testAdminUsername, "wrong-password", jar)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("wrong password = %d, want 401", resp.StatusCode)
 	}
@@ -486,7 +489,7 @@ func TestSessionPasswordLoginWrongUsername(t *testing.T) {
 	defer ts.Close()
 	jar := map[string]string{}
 
-	resp := passwordLoginReq(t, ts, "SomeoneElse", "AaRrMm$$882552", jar)
+	resp := passwordLoginReq(t, ts, "SomeoneElse", testAdminPassword, jar)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("wrong username = %d, want 401", resp.StatusCode)
 	}
@@ -502,21 +505,21 @@ func TestSessionPasswordLoginLockout(t *testing.T) {
 	jar := map[string]string{}
 
 	for i := 0; i < 2; i++ {
-		resp := passwordLoginReq(t, ts, "Armen", "wrong", jar)
+		resp := passwordLoginReq(t, ts, testAdminUsername, "wrong", jar)
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("wrong password %d = %d, want 401", i+1, resp.StatusCode)
 		}
 		resp.Body.Close()
 	}
 	// Third wrong → 429.
-	resp := passwordLoginReq(t, ts, "Armen", "wrong", jar)
+	resp := passwordLoginReq(t, ts, testAdminUsername, "wrong", jar)
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("3rd wrong password = %d, want 429", resp.StatusCode)
 	}
 	resp.Body.Close()
 
 	// Correct password during the block → still 429.
-	resp = passwordLoginReq(t, ts, "Armen", "AaRrMm$$882552", jar)
+	resp = passwordLoginReq(t, ts, testAdminUsername, testAdminPassword, jar)
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("correct password during block = %d, want 429", resp.StatusCode)
 	}
@@ -544,7 +547,7 @@ func TestSessionPasswordLoginWithoutAdminToken(t *testing.T) {
 	resp.Body.Close()
 
 	// Password path → 200.
-	resp = passwordLoginReq(t, ts, "Armen", "AaRrMm$$882552", jar)
+	resp = passwordLoginReq(t, ts, testAdminUsername, testAdminPassword, jar)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("password login with no admin token = %d, want 200", resp.StatusCode)
 	}

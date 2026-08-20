@@ -725,13 +725,20 @@ func TestToolResultAgingValidate(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid block rejected: %v", err)
 	}
+	// Frontier 0 means "use the aging package default" — valid (the app's
+	// enable-toggle sends frontier:0; rejecting it made aging un-enablable).
+	cfg = base()
+	cfg.Settings.ToolResultAging = &ToolResultAgingSettings{Enabled: true, MinBytes: 4096, Frontier: 0, RetentionTTLDays: 7}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("frontier 0 (default) rejected: %v", err)
+	}
 	// Out-of-range values rejected (what Normalize would clamp).
 	bad := []struct {
 		name string
 		mut  func(tr *ToolResultAgingSettings)
 	}{
 		{"minBytes too small", func(tr *ToolResultAgingSettings) { tr.MinBytes = 100 }},
-		{"frontier too small", func(tr *ToolResultAgingSettings) { tr.Frontier = 0 }},
+		{"frontier negative", func(tr *ToolResultAgingSettings) { tr.Frontier = -1 }},
 		{"ttl too large", func(tr *ToolResultAgingSettings) { tr.RetentionTTLDays = 999 }},
 		{"ttl negative", func(tr *ToolResultAgingSettings) { tr.RetentionTTLDays = -1 }},
 	}

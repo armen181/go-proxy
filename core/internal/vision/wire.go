@@ -31,6 +31,10 @@ type Options struct {
 	// VisionCapable reports whether a normalized bare model id can see images.
 	// When nil, nothing is vision-capable (all text-only models bridged).
 	VisionCapable func(bareModel string) bool
+	// Cache is the persistent evidence record cache (may be nil — reads then
+	// always call the engine). Production wiring sets NewRecordCache() so an
+	// image+question is read (and billed) once, not every turn (R4.1).
+	Cache *RecordCache
 }
 
 // NewBridge builds a bridge from daemon wiring. The zero/disabled case (no
@@ -40,6 +44,7 @@ func NewBridge(o Options) *Bridge {
 		Enabled: o.Enabled,
 		Engine:  o.Engine,
 		Effort:  o.Effort,
+		Cache:   o.Cache,
 	}
 	if o.Local != nil && o.Local.BaseURL != "" {
 		b.Local = &LocalVision{BaseURL: o.Local.BaseURL, Model: o.Local.Model}

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 const commandCreditsOK = `{
@@ -314,6 +315,54 @@ func TestParseCommandError(t *testing.T) {
 	e3 := ParseCommandError(resp3, []byte(`{"error":{"message":"rate limited"}}`))
 	if !e3.IsUsageLimit() {
 		t.Fatalf("429 should be usage limit: %+v", e3)
+	}
+
+	// Explicit-precedence guards: a stray "credits" mention must not force a
+	// usage-limit classification on statuses that are not quota reports.
+	resp500 := &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{}}
+	if got := ParseCommandError(resp500, []byte(`{"error":{"message":"internal error, credits service down"}}`)); got.IsUsageLimit() {
+		t.Fatalf("500 mentioning credits must not classify as usage limit: %+v", got)
+	}
+	resp500b := &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{}}
+	if got := ParseCommandError(resp500b, []byte(`{"error":{"message":"You have insufficient credits..."}}`)); got.IsUsageLimit() {
+		t.Fatalf("insufficient credits on 500 must not trigger failover: %+v", got)
+	}
+	// 402 + insufficient credits → usage limit.
+	resp402 := &http.Response{StatusCode: http.StatusPaymentRequired, Header: http.Header{}}
+	if got := ParseCommandError(resp402, []byte(`{"error":{"message":"insufficient credits"}}`)); !got.IsUsageLimit() {
+		t.Fatalf("402 insufficient credits should be usage limit: %+v", got)
+	}
+
+	// Raw is capped to a display snippet.
+	big := make([]byte, rawCap+1024)
+	for i := range big {
+		big[i] = 'x'
+	}
+	eRaw := ParseCommandError(resp, big)
+	if len(eRaw.Raw) != rawCap {
+		t.Fatalf("Raw length = %d, want capped %d", len(eRaw.Raw), rawCap)
+	}
+}
+
+// TestRetryAfterHTTPDate: the HTTP-date form of Retry-After is parsed into
+// seconds (some gateways send a date instead of an integer).
+func TestRetryAfterHTTPDate(t *testing.T) {
+	future := time.Now().Add(90 * time.Second).UTC().Format(http.TimeFormat)
+	resp := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{future}}}
+	e := ParseCommandError(resp, []byte(`{"error":{"message":"rate limited"}}`))
+	if e.RetryAfterSecs < 80 || e.RetryAfterSecs > 95 {
+		t.Fatalf("RetryAfterSecs = %d, want ~90 (from HTTP-date)", e.RetryAfterSecs)
+	}
+	// A date in the past yields 0 (never negative).
+	past := time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat)
+	resp2 := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{past}}}
+	if got := ParseCommandError(resp2, []byte(`{}`)); got.RetryAfterSecs != 0 {
+		t.Fatalf("past date RetryAfterSecs = %d, want 0", got.RetryAfterSecs)
+	}
+	// Garbage yields 0.
+	resp3 := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{"not-a-date"}}}
+	if got := ParseCommandError(resp3, []byte(`{}`)); got.RetryAfterSecs != 0 {
+		t.Fatalf("garbage RetryAfterSecs = %d, want 0", got.RetryAfterSecs)
 	}
 }
 

@@ -145,6 +145,14 @@ func (p *Poller) Stop() {
 	<-p.done
 }
 
+// SetFetchers swaps the usage fetchers (used when per-provider VPN dialers rebuild).
+func (p *Poller) SetFetchers(fetch UsageFetcher, commandFetch UsageFetcher) {
+	p.mu.Lock()
+	p.fetch = fetch
+	p.opts.CommandFetch = commandFetch
+	p.mu.Unlock()
+}
+
 // Trigger schedules an immediate poll for one account (used after a
 // GoUsageLimitError on a proxied request).
 func (p *Poller) Trigger(accountID string) {

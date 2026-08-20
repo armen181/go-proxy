@@ -88,7 +88,10 @@ func (r *Router) Rebuild(reg *accounts.Registry, rules []config.RoutingRule, thr
 			state:         a.State,
 		}
 	}
-	// Preserve the preferred override across rebuilds unless it vanished.
+	// Preserve the preferred override across rebuilds unless it vanished. The
+	// whole load→mutate→Store runs under r.mu so a concurrent SetPreferred/
+	// SetPaused cannot race the rebuild (a lost store could silently revert
+	// the kill-switch, a preferred account, or a cooldown mark).
 	r.mu.Lock()
 	prev := r.cur.Load()
 	if prev.preferred != "" {
@@ -97,12 +100,14 @@ func (r *Router) Rebuild(reg *accounts.Registry, rules []config.RoutingRule, thr
 		}
 	}
 	s.paused = prev.paused
-	r.mu.Unlock()
 	r.cur.Store(s)
+	r.mu.Unlock()
 }
 
 // SetPreferred overrides routing for un-pinned models (manual selection).
 func (r *Router) SetPreferred(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	s := r.cur.Load()
 	if id != "" {
 		if _, ok := s.accounts[id]; !ok {
@@ -123,6 +128,8 @@ func (r *Router) Preferred() string { return r.cur.Load().preferred }
 
 // SetPaused enables/disables the kill-switch: when paused, Pick always fails.
 func (r *Router) SetPaused(paused bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	s := r.cur.Load()
 	s2 := *s
 	s2.paused = paused

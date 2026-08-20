@@ -50,7 +50,9 @@
         // Login/logout handle their own 401s; the global handler is for
         // authenticated calls whose session expired mid-session.
         if (!opts || !opts.quiet) api.onUnauthorized();
-        throw new Error('unauthorized');
+        var e401 = new Error('unauthorized');
+        e401.status = 401; // lets the catch below distinguish auth errors
+        throw e401;
       }
       // Try JSON; fall back to raw text for non-JSON responses.
       return res.text().then(function (text) {
@@ -74,6 +76,21 @@
       throw err;
     });
   }
+
+  // probeSession checks the current session server-side. Resolves true/false;
+  // a network failure resolves false with unreachable=true so callers can tell
+  // "core down" from "token dead".
+  api.probeSession = function () {
+    var tok = session();
+    if (!tok) return Promise.resolve({ valid: false, unreachable: false });
+    return fetch('/api/auth/session', { headers: { 'Authorization': 'Bearer ' + tok } })
+      .then(function (res) {
+        if (res.status === 401) return { valid: false, unreachable: false };
+        return res.json().then(function (j) { return { valid: !!(j && j.valid), unreachable: false }; })
+          .catch(function () { return { valid: false, unreachable: false }; });
+      })
+      .catch(function () { return { valid: false, unreachable: true }; });
+  };
 
   api.get = function (path, opts) {
     return request('GET', path, undefined, opts && opts.query, opts);
@@ -100,10 +117,13 @@
     return fetch(url, init).then(function (res) {
       if (res.status === 401) {
         api.onUnauthorized();
-        throw new Error('unauthorized');
+        var e401 = new Error('unauthorized');
+        e401.status = 401;
+        throw e401;
       }
       return res.text();
     }).catch(function (err) {
+      if (err && err.status === 401) throw err;
       if (!err || !err.status) api.onUnreachable();
       throw err;
     });

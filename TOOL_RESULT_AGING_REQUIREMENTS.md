@@ -20,7 +20,7 @@
 > codex-router parity fixes (incremental streaming / B1, wire conversion,
 > entitlement). This document builds on that tree (clean at time of writing).
 >
-> Status: **requirements only — nothing implemented.**
+> Status: implemented — landed in b1f1d14..482534c — see `core/internal/aging/{aging,receipt,state}.go`, `core/internal/proxy/route.go` `serveInference` hook, `store.RequestRecord` fields, admin purge endpoint, app settings/statistics surfaces. Spec body retained as reference.
 
 ---
 

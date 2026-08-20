@@ -99,9 +99,10 @@ func TestStateAtomicWriteMode(t *testing.T) {
 	}
 }
 
-// TestStateWriteFailureStillReturnsTrue: a non-writable dir degrades to
-// receipts-only and never fails the turn.
-func TestStateWriteFailureStillReturnsTrue(t *testing.T) {
+// TestStateWriteFailureReturnsFalse: a non-writable dir means retention is ON
+// but the original cannot be parked — the caller must forward the request
+// UNAGED (R3.8), so MaybeRetain returns false (never fails the turn itself).
+func TestStateWriteFailureReturnsFalse(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("running as root: permission checks are bypassed")
 	}
@@ -110,8 +111,8 @@ func TestStateWriteFailureStillReturnsTrue(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 	s := NewState(dir, 7)
-	if !s.MaybeRetain(strings.Repeat("v", 40<<10)) {
-		t.Fatalf("MaybeRetain must return true even when the write fails")
+	if s.MaybeRetain(strings.Repeat("v", 40<<10)) {
+		t.Fatalf("MaybeRetain must return false when the write fails (caller forwards unaged)")
 	}
 	if f, _ := s.Stats(); f != 0 {
 		t.Fatalf("write failure must not produce files, got %d", f)
@@ -192,10 +193,10 @@ func TestStateSeenCapped(t *testing.T) {
 		t.Fatalf("files = %d, want %d", files, seenMax)
 	}
 	// At the on-disk file cap (512 = seenMax) a NEW distinct result is
-	// refused: still returns true (the receipt ships), but no file is written
-	// and it is not added to seen.
-	if !s.MaybeRetain(strings.Repeat("b", 100) + "distinct-new") {
-		t.Fatalf("MaybeRetain at cap must still return true")
+	// refused: returns false (the caller forwards it uncompacted — R3.3), no
+	// file is written and it is not added to seen.
+	if s.MaybeRetain(strings.Repeat("b", 100) + "distinct-new") {
+		t.Fatalf("MaybeRetain at cap must return false (forward uncompacted)")
 	}
 	if files, _ := s.Stats(); files != seenMax {
 		t.Fatalf("files at cap = %d, want %d (no new file)", files, seenMax)
@@ -203,14 +204,13 @@ func TestStateSeenCapped(t *testing.T) {
 	if len(s.seen) != seenMax {
 		t.Fatalf("seen at cap = %d, want %d", len(s.seen), seenMax)
 	}
-	// The same distinct re-write after eviction: the oldest hash is still in
-	// the seen set (nothing was evicted — no writes past the cap), so it is a
-	// dedup hit, not a new file.
-	if !s.MaybeRetain(strings.Repeat("a", 100)) {
-		t.Fatalf("oldest re-write must still return true")
+	// A hash that IS in the seen set is still a dedup hit at the cap (no
+	// file write, returns true).
+	if !s.MaybeRetain(strings.Repeat("a", 100) + itoa(0)) {
+		t.Fatalf("dedup hit at cap must still return true")
 	}
 	if files, _ := s.Stats(); files != seenMax {
-		t.Fatalf("files after oldest re-write = %d, want %d", files, seenMax)
+		t.Fatalf("files after dedup hit = %d, want %d", files, seenMax)
 	}
 }
 
@@ -229,9 +229,10 @@ func TestStateFileCap(t *testing.T) {
 	if files, _ := s.Stats(); files != MaxRetentionFiles {
 		t.Fatalf("files = %d, want %d", files, MaxRetentionFiles)
 	}
-	// One more distinct result: refused — no new file, still true.
-	if !s.MaybeRetain(strings.Repeat("g", 64) + "one-more") {
-		t.Fatalf("MaybeRetain past the file cap must still return true")
+	// One more distinct result: refused — no new file, returns false so the
+	// caller forwards it uncompacted (R3.3).
+	if s.MaybeRetain(strings.Repeat("g", 64) + "one-more") {
+		t.Fatalf("MaybeRetain past the file cap must return false")
 	}
 	if files, _ := s.Stats(); files != MaxRetentionFiles {
 		t.Fatalf("files past cap = %d, want %d", files, MaxRetentionFiles)
@@ -258,9 +259,10 @@ func TestStateByteCap(t *testing.T) {
 	if files != 2 || bytes != wantBytes {
 		t.Fatalf("usage = %d files / %d bytes, want 2 / %d", files, bytes, wantBytes)
 	}
-	// Third distinct result crosses the byte cap: refused (still true).
-	if !s.MaybeRetain(strings.Repeat("i", 4<<10) + "one-more") {
-		t.Fatalf("MaybeRetain past the byte cap must still return true")
+	// Third distinct result crosses the byte cap: refused — returns false so
+	// the caller forwards it uncompacted (R3.3).
+	if s.MaybeRetain(strings.Repeat("i", 4<<10) + "one-more") {
+		t.Fatalf("MaybeRetain past the byte cap must return false")
 	}
 	if files, bytes = s.Stats(); files != 2 || bytes != wantBytes {
 		t.Fatalf("usage past cap = %d files / %d bytes, want 2 / %d", files, bytes, wantBytes)

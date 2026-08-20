@@ -10,7 +10,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -173,7 +172,14 @@ func (r *Registry) Create(name string, enabled bool, monthlyBudget float64, rpm,
 		return User{}, "", err
 	}
 	hash := HashToken(token)
-	id := fmt.Sprintf("user-%d", time.Now().UnixNano()%1000000)
+	// Collision-resistant id (crypto/rand): the old UnixNano%1e6 scheme wrapped
+	// every ms, so a collision silently overwrote the existing user while the
+	// OLD user's token hash still pointed at the id (cross-user attribution).
+	idb := make([]byte, 8)
+	if _, err := rand.Read(idb); err != nil {
+		return User{}, "", err
+	}
+	id := "user-" + hex.EncodeToString(idb)
 	u := &User{
 		ID: id, Name: strings.TrimSpace(name), TokenHash: hash,
 		Enabled: enabled, CreatedAt: time.Now().UTC(),

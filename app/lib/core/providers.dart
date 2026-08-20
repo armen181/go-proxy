@@ -272,6 +272,7 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
     String? key,
     bool? enabled,
     ProviderKind? provider,
+    Map<String, dynamic>? vpn,
   }) async {
     final prev = state.value;
     final api = ref.read(adminClientProvider);
@@ -288,7 +289,7 @@ class AppStateNotifier extends AsyncNotifier<AppState> {
       state = AsyncData(prev.copyWith(accounts: accounts));
     }
     try {
-      await api.updateAccount(id, name: name, key: key, enabled: enabled, provider: provider);
+      await api.updateAccount(id, name: name, key: key, enabled: enabled, provider: provider, vpn: vpn);
       await _refresh();
     } catch (e) {
       if (prev != null) state = AsyncData(prev);

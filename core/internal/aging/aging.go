@@ -98,10 +98,15 @@ func AgeMessages(msgs []Message, opts Options) ([]Message, Stats) {
 		}
 	}
 	protect := map[int]bool{}
-	if len(toolIdx) > frontier {
-		for _, i := range toolIdx[len(toolIdx)-frontier:] {
-			protect[i] = true
-		}
+	// Protect the LAST `frontier` tool messages. Use min(frontier, len) so the
+	// exactly-frontier case (len == frontier) protects ALL of them — the spec's
+	// "the last N are always intact" (R1.3), not only when there are more than N.
+	k := frontier
+	if k > len(toolIdx) {
+		k = len(toolIdx)
+	}
+	for _, i := range toolIdx[len(toolIdx)-k:] {
+		protect[i] = true
 	}
 
 	// 3. Tool name map: assistant tool_calls id → name (receipt says which
@@ -190,8 +195,13 @@ func MaybeAge(body []byte, opts Options, retain func(text string) bool) (out []b
 	if st.Aged == 0 {
 		return body, st, false // byte-identical; "on and nothing qualified"
 	}
-	// Retention hook: park the ORIGINALS of the aged tool messages only
-	// (best-effort; a failing retain never stops the pass).
+	// Retention hook: park the ORIGINALS of the aged tool messages only.
+	// When retention is ENABLED but a write fails or the store is at cap,
+	// retain returns false — in that case the receipt must NOT ship, because
+	// the original would be destroyed with no retained copy (R3.3/R3.8: the
+	// eligible result passes through uncompacted). We then return the original
+	// body unchanged. When retention is OFF retain is a no-op returning true.
+	retainOK := true
 	for i := range msgs {
 		orig := originals[i]
 		if orig == "" || msgs[i].Role != "tool" {
@@ -199,8 +209,13 @@ func MaybeAge(body []byte, opts Options, retain func(text string) bool) (out []b
 		}
 		after := msgs[i].Content
 		if rcpt, ok := after.(string); ok && rcpt != orig {
-			retain(orig)
+			if !retain(orig) {
+				retainOK = false
+			}
 		}
+	}
+	if !retainOK {
+		return body, st, false // retention on but failed/at-cap → forward unchanged
 	}
 	// Re-marshal messages back into the body preserving all other fields.
 	msgsJSON, err := json.Marshal(msgs)
@@ -240,8 +255,10 @@ func contentLen(c any) int {
 }
 
 // toolResultText extracts the textual content of a tool message: a string
-// content, or the joined text of [{type:"text",text}] parts. Binary parts are
-// skipped (a result with only non-text parts → "" → not aged).
+// content, or the joined text of [{type:"text",text}] parts. A part list that
+// contains ANY non-text (binary) part returns "" → the whole result is skipped
+// (R1.5): aging replaces the content array with a single string, which would
+// destroy non-text parts, so mixed text+binary results are never aged.
 func toolResultText(m *Message) string {
 	switch v := m.Content.(type) {
 	case string:
@@ -251,10 +268,10 @@ func toolResultText(m *Message) string {
 		for _, p := range v {
 			pm, ok := p.(map[string]any)
 			if !ok {
-				continue
+				return "" // malformed part → skip the result
 			}
 			if t, _ := pm["type"].(string); t != "text" {
-				continue
+				return "" // binary/non-text part present → skip the result
 			}
 			s, _ := pm["text"].(string)
 			sb.WriteString(s)

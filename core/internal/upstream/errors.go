@@ -7,7 +7,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// rawCap bounds how much of an upstream error body is kept in Error.Raw (the
+// struct is JSON-friendly and can surface over the admin API / SSE; error
+// bodies occasionally echo request material, so keep only a display snippet).
+const rawCap = 4096
 
 // Error is a structured upstream error extracted from an HTTP error response.
 // It is intentionally JSON-friendly so it can be surfaced over the admin API
@@ -37,19 +43,33 @@ func (e *Error) IsAuthError() bool {
 	return e.Type == "AuthError" || e.StatusCode == http.StatusUnauthorized
 }
 
-// retryAfterSecs parses the retry-after header. It accepts both a plain
-// integer number of seconds (as produced by the Zen API) and an HTTP-date.
+// retryAfterSecs parses the retry-after header. It accepts a plain integer
+// number of seconds (as produced by the Zen API) and an HTTP-date
+// (RFC 7231 §7.1.3), which some gateways send.
 func retryAfterSecs(h string) int {
 	if h == "" {
 		return 0
 	}
-	if n, err := strconv.Atoi(h); err == nil {
+	if n, err := strconv.Atoi(strings.TrimSpace(h)); err == nil {
 		if n < 0 {
 			return 0
 		}
 		return n
 	}
+	if t, err := http.ParseTime(strings.TrimSpace(h)); err == nil {
+		if d := int(time.Until(t).Seconds()); d > 0 {
+			return d
+		}
+	}
 	return 0
+}
+
+// rawSnippet caps the raw error body kept for display/export (rawCap).
+func rawSnippet(body []byte) string {
+	if len(body) > rawCap {
+		return string(body[:rawCap])
+	}
+	return string(body)
 }
 
 // ParseError consumes a full error response (status + headers + body) and
@@ -67,7 +87,7 @@ func ParseError(resp *http.Response, body []byte) *Error {
 		StatusCode:     resp.StatusCode,
 		Type:           http.StatusText(resp.StatusCode),
 		RetryAfterSecs: retryAfterSecs(resp.Header.Get("Retry-After")),
-		Raw:            string(body),
+		Raw:            rawSnippet(body),
 	}
 	trimmed := body
 	// Body may be huge; only inspect the first MB.
@@ -138,7 +158,7 @@ func ParseCommandError(resp *http.Response, body []byte) *Error {
 		StatusCode:     resp.StatusCode,
 		Type:           http.StatusText(resp.StatusCode),
 		RetryAfterSecs: retryAfterSecs(resp.Header.Get("Retry-After")),
-		Raw:            string(body),
+		Raw:            rawSnippet(body),
 	}
 	trimmed := body
 	if len(trimmed) > 1<<20 {
@@ -178,13 +198,23 @@ func ParseCommandError(resp *http.Response, body []byte) *Error {
 		e.Message = strings.TrimSpace(string(trimmed))
 	}
 
-	// Classify: 401 → auth; insufficient credits → usage limit; 429 →
-	// usage-ish rate limit (failover with retry-after).
+	// Classify (explicit precedence — a bare "credits" mention only counts on
+	// the statuses that actually report quota):
+	//   401                          → auth
+	//   "insufficient credits" + 402/403/429 → usage limit (cooldown/failover)
+	//   any "credits" mention + 403  → usage limit
+	//   429                          → usage-ish rate limit (failover, retry-after)
 	lower := strings.ToLower(e.Message)
+	insufficientCredits := strings.Contains(lower, "insufficient credits")
+	mentionsCredits := strings.Contains(lower, "credits")
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
 		e.Type = "AuthError"
-	case strings.Contains(lower, "insufficient credits") || strings.Contains(lower, "credits") && resp.StatusCode == http.StatusForbidden:
+	case insufficientCredits && (resp.StatusCode == http.StatusPaymentRequired ||
+		resp.StatusCode == http.StatusForbidden ||
+		resp.StatusCode == http.StatusTooManyRequests):
+		e.Type = "GoUsageLimitError"
+	case resp.StatusCode == http.StatusForbidden && mentionsCredits:
 		e.Type = "GoUsageLimitError"
 	case resp.StatusCode == http.StatusTooManyRequests:
 		e.Type = "GoUsageLimitError"

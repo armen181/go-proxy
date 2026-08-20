@@ -16,36 +16,40 @@
   };
 
   // --- pub/sub ---
+  // Listeners receive the update kind: 'full' (structural change — navigation,
+  // config/route/model changes, resync) requires a full re-render; 'live'
+  // (requests/quota/account-state deltas) only needs an in-place patch.
   state.onState = function (fn) {
     state.listeners.push(fn);
-    if (state.data) fn(state.data);
+    if (state.data) fn(state.data, 'full');
     return function () {
       var i = state.listeners.indexOf(fn);
       if (i >= 0) state.listeners.splice(i, 1);
     };
   };
 
-  function emit() {
+  function emit(kind) {
     state.listeners.forEach(function (fn) {
-      try { fn(state.data); } catch (e) { /* a broken view must not kill the loop */ }
+      try { fn(state.data, kind || 'full'); } catch (e) { /* a broken view must not kill the loop */ }
     });
   }
 
   // --- core reachability ---
   state.markUnreachable = function () {
     state.live = false;
-    emit();
+    emit('full');
   };
 
   // --- fetch ---
-  // refresh() GETs /api/state and replaces the snapshot. A 401 is handled
-  // globally by api.js (shows login); a network error marks the core
-  // unreachable but keeps the last good data.
-  state.refresh = function () {
+  // refresh() GETs /api/state and replaces the snapshot. kind ('full'|'live')
+  // tells listeners whether the update is structural or a live delta. A 401
+  // is handled globally by api.js (shows login); a network error marks the
+  // core unreachable but keeps the last good data.
+  state.refresh = function (kind) {
     return api.get('/api/state').then(function (snap) {
       state.data = snap;
       state.live = true;
-      emit();
+      emit(kind || 'full');
       return snap;
     }).catch(function (err) {
       if (err && err.status !== 401) state.live = false;
@@ -53,15 +57,26 @@
     });
   };
 
+  // refreshQuiet is refresh() for fire-and-forget background updates (SSE
+  // handlers, post-mutation syncs): failures keep the last good data + mark
+  // the core unreachable, and never become unhandled promise rejections.
+  state.refreshQuiet = function (kind) {
+    return state.refresh(kind).catch(function () {});
+  };
+
   // --- SSE wiring ---
-  // Debounce: quota.updated, account.state, route.changed, config.changed,
-  // models.refreshed, all.limited and reconnect-resync coalesce into one
-  // getState within a 300ms window.
-  function scheduleRefresh() {
+  // Debounce: events coalesce into one getState within a 300ms window. The
+  // pending kind ratchets to 'full' if any coalesced event is structural.
+  var pendingKind = null;
+  function scheduleRefresh(kind) {
+    if (kind === 'full') pendingKind = 'full';
+    else if (pendingKind !== 'full') pendingKind = kind || 'live';
     if (state.debounceTimer) clearTimeout(state.debounceTimer);
     state.debounceTimer = setTimeout(function () {
       state.debounceTimer = null;
-      state.refresh();
+      var k = pendingKind;
+      pendingKind = null;
+      state.refreshQuiet(k);
     }, 300);
   }
 
@@ -73,10 +88,12 @@
     try { ev = JSON.parse(raw); } catch (e) { ev = null; }
 
     if (type === 'state') {
-      // Full snapshot event: replace (used on connect-resync).
+      // Full snapshot event: replace (used on connect-resync). Guard against
+      // a malformed frame — nulling the cache would wipe the last good data.
+      if (!ev) return;
       state.data = ev;
       state.live = true;
-      emit();
+      emit('full');
       return;
     }
 
@@ -86,14 +103,14 @@
           var recs = (state.data && state.data.requests) || [];
           state.data = state.data || { requests: [] };
           state.data.requests = [ev.request].concat(recs).slice(0, 50);
-          emit();
+          emit('live'); // in-place patch: prepend the row, no full re-render
         } else {
-          scheduleRefresh();
+          scheduleRefresh('live');
         }
         break;
       case 'all.limited':
         state.toast('All accounts limited', 'error');
-        scheduleRefresh();
+        scheduleRefresh('full');
         break;
       case 'account.state':
         // Toast on rate-limited / invalid transitions (avoid spamming:
@@ -102,26 +119,44 @@
             (ev.state === 'rate-limited' || ev.state === 'invalid')) {
           state.toast('GoProxy: account limited — ' + (ev.accountId || '?'), 'error');
         }
-        scheduleRefresh();
+        scheduleRefresh('live');
         break;
       case 'quota.updated':
+        scheduleRefresh('live');
+        break;
       case 'route.changed':
       case 'config.changed':
       case 'models.refreshed':
-        scheduleRefresh();
+        scheduleRefresh('full');
         break;
       default:
-        scheduleRefresh();
+        scheduleRefresh('full');
     }
   }
 
   state.connect = function () {
     if (state.eventSource) state.eventSource.close();
+    var failures = 0;
     state.eventSource = api.sse.connect('/api/events', onEvent, function (readyState) {
       state.sseReady = readyState;
-      emit();
+      emit('live');
       // On (re)open: full refresh to resync after a disconnect gap.
-      if (readyState === EventSource.OPEN) state.refresh();
+      if (readyState === EventSource.OPEN) {
+        failures = 0;
+        state.refreshQuiet('full');
+        return;
+      }
+      // A dead session token makes /api/events 401 forever and the native
+      // EventSource just keeps retrying silently. After a few consecutive
+      // failures, probe the session: invalid → surface the login screen
+      // (onUnauthorized); core unreachable → keep the reconnecting pill.
+      failures++;
+      if (failures >= 3) {
+        failures = 0;
+        api.probeSession().then(function (r) {
+          if (!r.valid && !r.unreachable) api.onUnauthorized();
+        });
+      }
     });
     state.sseReady = state.eventSource ? EventSource.CONNECTING : 2;
     return state.eventSource;
@@ -198,6 +233,20 @@
     var names = rules.map(function (x) { return bareModel(x.model); }).join(', ');
     var def = (r.preferred && state.accountById(r.preferred)) ? state.accountById(r.preferred).name : 'global order';
     return 'Pinned: ' + names + ' \u00b7 default: ' + def;
+  };
+
+  // --- per-account VPN helpers (T6) ---
+  // vpnFor returns the VPN status entry for an account or provider id.
+  state.vpnFor = function (id) {
+    var m = state.data && state.data.vpn;
+    if (!m) return null;
+    return m[id] || null;
+  };
+  // vpnEgressIp returns egress IP string for an account id (or empty).
+  state.vpnEgressIp = function (id) {
+    var v = state.vpnFor(id);
+    if (!v) return '';
+    return v.egressIp || v.egressIP || '';
   };
 
   state.bareModel = bareModel;

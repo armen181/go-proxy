@@ -6,6 +6,8 @@ package accounts
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,19 +21,20 @@ import (
 
 // Account is one managed subscription.
 type Account struct {
-	ID            string              `json:"id"`
-	Name          string              `json:"name"`
-	Key           string              `json:"-"` // never serialized; in-memory only
-	Enabled       bool                `json:"enabled"`
-	Provider      config.ProviderKind `json:"provider,omitempty"`
-	State         quota.State         `json:"state"`
-	Quota         quota.Usage         `json:"quota"`
-	CooldownUntil time.Time           `json:"cooldownUntil"`
-	CooldownLimit quota.WindowName    `json:"cooldownLimit"`
-	Invalid       bool                `json:"invalid"`
-	InvalidMsg    string              `json:"invalidMsg"`
-	LastChecked   time.Time           `json:"lastChecked"`
-	UpdatedAt     time.Time           `json:"updatedAt"`
+	ID            string                      `json:"id"`
+	Name          string                      `json:"name"`
+	Key           string                      `json:"-"` // never serialized; in-memory only
+	Enabled       bool                        `json:"enabled"`
+	Provider      config.ProviderKind         `json:"provider,omitempty"`
+	VPN           *config.AccountVPNConfig    `json:"vpn,omitempty"`
+	State         quota.State                 `json:"state"`
+	Quota         quota.Usage                 `json:"quota"`
+	CooldownUntil time.Time                   `json:"cooldownUntil"`
+	CooldownLimit quota.WindowName            `json:"cooldownLimit"`
+	Invalid       bool                        `json:"invalid"`
+	InvalidMsg    string                      `json:"invalidMsg"`
+	LastChecked   time.Time                   `json:"lastChecked"`
+	UpdatedAt     time.Time                   `json:"updatedAt"`
 	// NoApiAccess is true when the Command Code gateway remembered this
 	// account's credential as plan-gated (a Go-plan key with no Provider API
 	// access, per the /provider/v1 entitlement probe). Only set for
@@ -99,6 +102,14 @@ func NewRegistry(client *upstream.Client, commandClient *upstream.CommandClient)
 	}
 }
 
+// SetClients swaps the upstream clients (used when per-provider VPN dialers rebuild).
+func (r *Registry) SetClients(client *upstream.Client, commandClient *upstream.CommandClient) {
+	r.mu.Lock()
+	r.client = client
+	r.command = commandClient
+	r.mu.Unlock()
+}
+
 // SetOnChange registers a callback fired after any mutation (used by the
 // daemon to rebuild the router's immutable snapshot).
 func (r *Registry) SetOnChange(fn func()) {
@@ -144,12 +155,18 @@ func (r *Registry) ApplyConfig(cfg *config.Config) {
 		if provider == "" {
 			provider = config.ProviderOpenCode
 		}
+		var vpnCopy *config.AccountVPNConfig
+		if ac.VPN != nil {
+			nv := *ac.VPN
+			vpnCopy = &nv
+		}
 		r.accounts[ac.ID] = &Account{
 			ID:       ac.ID,
 			Name:     ac.Name,
 			Key:      ac.Key,
 			Enabled:  ac.Enabled,
 			Provider: provider,
+			VPN:      vpnCopy,
 			State:    quota.StateUnknown,
 		}
 		r.order = append(r.order, ac.ID)
@@ -169,7 +186,12 @@ func (r *Registry) ConfigAccounts() []config.Account {
 		if a == nil {
 			continue
 		}
-		out = append(out, config.Account{ID: a.ID, Name: a.Name, Key: a.Key, Enabled: a.Enabled, Provider: a.Provider})
+		var vpnCopy *config.AccountVPNConfig
+		if a.VPN != nil {
+			nv := *a.VPN
+			vpnCopy = &nv
+		}
+		out = append(out, config.Account{ID: a.ID, Name: a.Name, Key: a.Key, Enabled: a.Enabled, Provider: a.Provider, VPN: vpnCopy})
 	}
 	return out
 }
@@ -254,6 +276,7 @@ type UpdatePatch struct {
 	Key           *string
 	Enabled       *bool
 	Provider      *config.ProviderKind
+	VPN           **config.AccountVPNConfig
 	Cooldown      *time.Time
 	ClearCooldown bool
 }
@@ -281,6 +304,14 @@ func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
 			return nil, fmt.Errorf("invalid provider %q", *patch.Provider)
 		}
 		a.Provider = *patch.Provider
+	}
+	if patch.VPN != nil {
+		if *patch.VPN == nil {
+			a.VPN = nil
+		} else {
+			nv := **patch.VPN
+			a.VPN = &nv
+		}
 	}
 	if patch.ClearCooldown {
 		a.CooldownUntil = time.Time{}
@@ -587,11 +618,22 @@ func (r *Registry) StateFor(id string) quota.State {
 
 func cloneAccount(a *Account) *Account {
 	cp := *a
+	if a.VPN != nil {
+		nv := *a.VPN
+		cp.VPN = &nv
+	}
 	return &cp
 }
 
+// newID returns a collision-resistant account id (crypto/rand-backed). The old
+// time-modulo scheme wrapped every ms — two accounts created in the same slice
+// collided and one silently overwrote the other (its key lost on save).
 func newID() string {
-	return fmt.Sprintf("acct-%d", time.Now().UnixNano()%1000000)
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("acct-%d", time.Now().UnixNano())
+	}
+	return "acct-" + hex.EncodeToString(b)
 }
 
 // SnapshotForState renders accounts for state.json (keys excluded).

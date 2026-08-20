@@ -103,12 +103,14 @@ class AdminApiClient {
   }
 
   /// Patches an account. A non-null [key] is validated upstream first.
+  /// [vpn] is the per-account VPN config (enabled/ovpn/authUser/authPass).
   Future<AccountView> updateAccount(
     String id, {
     String? name,
     String? key,
     bool? enabled,
     ProviderKind? provider,
+    Map<String, dynamic>? vpn,
   }) async {
     final data = await _request(() => _dio.put('/api/accounts', data: {
           'id': id,
@@ -116,6 +118,7 @@ class AdminApiClient {
           if (key != null && key.isNotEmpty) 'key': key,
           'enabled': ?enabled,
           if (provider != null) 'provider': provider.wire,
+          'vpn': ?vpn,
         }));
     return AccountView.fromJson(data as Map<String, dynamic>);
   }

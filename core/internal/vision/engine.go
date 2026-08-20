@@ -467,12 +467,16 @@ func intAny(v any) int {
 }
 
 // lineReader splits an io.Reader into lines, carrying partial lines across
-// reads (incremental — never assumes whole lines per chunk).
+// reads (incremental — never assumes whole lines per chunk). A single line is
+// bounded by maxLineBytes so a hostile/buggy engine stream (one huge line, or
+// no newlines) cannot grow memory without limit.
 type lineReader struct {
 	r    io.Reader
 	buf  []byte
 	done bool
 }
+
+const maxLineBytes = 8 << 20 // matches the vision response cap
 
 func newLineReader(r io.Reader) *lineReader { return &lineReader{r: r} }
 
@@ -492,6 +496,9 @@ func (s *lineReader) Next() (string, error) {
 			line := string(s.buf)
 			s.buf = nil
 			return line, nil
+		}
+		if len(s.buf) > maxLineBytes {
+			return "", errors.New("vision: engine stream line exceeds limit")
 		}
 		n, err := s.r.Read(chunk)
 		s.buf = append(s.buf, chunk[:n]...)

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -33,11 +34,12 @@ const commandModelsCacheTTL = 4 * time.Hour
 
 // CommandClient talks to one Command Code gateway base URL.
 type CommandClient struct {
-	baseURL  string
-	http     *http.Client
-	modelsMu sync.RWMutex
-	models   []Model
-	modelsAt time.Time
+	baseURL   string
+	transport *http.Transport
+	http      *http.Client
+	modelsMu  sync.RWMutex
+	models    []Model
+	modelsAt  time.Time
 	// plan is the per-key entitlement (plan) memory (command_plan.go):
 	// SHA-256 key fingerprints → remembered /provider/v1 entitlement.
 	plan *planCache
@@ -46,6 +48,12 @@ type CommandClient struct {
 // NewCommandClient builds a client with default settings (TLS, no overall
 // request timeout for streaming, 120s response-header timeout).
 func NewCommandClient(baseURL string) *CommandClient {
+	return NewCommandClientWithDialContext(baseURL, nil)
+}
+
+// NewCommandClientWithDialContext builds a client whose transport dials via
+// dialFn when non-nil (per-provider NetNS VPN — host network untouched).
+func NewCommandClientWithDialContext(baseURL string, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) *CommandClient {
 	if baseURL == "" {
 		baseURL = CommandBaseURL
 	}
@@ -55,12 +63,29 @@ func NewCommandClient(baseURL string) *CommandClient {
 		ResponseHeaderTimeout: 120 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
+	if dialFn != nil {
+		tr.DialContext = dialFn
+	}
 	return &CommandClient{
-		baseURL: baseURL,
+		baseURL:   baseURL,
+		transport: tr,
 		http: &http.Client{
 			Transport: tr,
 		},
 		plan: newPlanCache(),
+	}
+}
+
+// Transport returns the underlying http.Transport (for VPN per-provider cloning).
+func (c *CommandClient) Transport() *http.Transport { return c.transport }
+
+// SetDial swaps the transport's DialContext in-place (see Client.SetDial).
+func (c *CommandClient) SetDial(fn func(ctx context.Context, network, addr string) (net.Conn, error)) {
+	if c.transport != nil {
+		c.transport.DialContext = fn
+	}
+	if c.http != nil {
+		c.http.CloseIdleConnections()
 	}
 }
 
@@ -71,7 +96,11 @@ func NewCommandClientWithClient(baseURL string, hc *http.Client) *CommandClient 
 		baseURL = CommandBaseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	return &CommandClient{baseURL: baseURL, http: hc, plan: newPlanCache()}
+	var tr *http.Transport
+	if ht, ok := hc.Transport.(*http.Transport); ok {
+		tr = ht
+	}
+	return &CommandClient{baseURL: baseURL, transport: tr, http: hc, plan: newPlanCache()}
 }
 
 // BaseURL returns the configured base URL.

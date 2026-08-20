@@ -625,7 +625,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		if !ok {
 			continue
 		}
-		resp, err := s.doForwardMethod(ctx, &acct, body, path, method, style)
+		resp, err := s.forwardWithTransportRetry(ctx, &acct, body, path, method, style)
 		if err != nil {
 			// Network-level failure: treat like 5xx.
 			lastErr = err
@@ -639,6 +639,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 
 		// Success (or stream): pass through, no further retries.
 		if resp.StatusCode < 400 {
+			// Passive rate-limit harvesting: providers report remaining quota
+			// on every response — when a counter is exhausted with a known
+			// reset, cool the account down without waiting for the next poll
+			// or a 429 (zero extra requests).
+			s.harvestRateLimits(acctID, resp.Header)
 			tokens := s.pipeResponse(w, resp, acct.Provider == config.ProviderCommandCode, requestIsStreaming(body), model)
 			return resp.StatusCode, acctID, nil, tokens
 		}
@@ -729,9 +734,70 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		}
 	}
 
-	// Unreachable when candidates is non-empty; defensive.
+	// Unreachable when candidates is non-empty; defensive. Guard against a nil
+	// lastErr (every candidate vanished via Accounts.Get between resolving the
+	// chain and forwarding) so writeBadGateway never dereferences nil.
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no eligible account candidates")
+	}
 	writeBadGateway(w, lastErr)
 	return http.StatusBadGateway, "", lastErr, store.Tokens{}
+}
+
+// harvestRateLimits reads the upstream's rate-limit headers from a successful
+// response and, when a quota counter is exhausted with a known reset time,
+// places the account in cooldown until then. This reacts to an exhausted
+// window faster than the interval poller and without spending an extra
+// request. The window is attributed to the 5-hour rolling window (the
+// shortest shared-plan window these headers describe); the next poll
+// reconciles the exact per-window state.
+func (s *Server) harvestRateLimits(acctID string, h http.Header) {
+	if s.opts.Accounts == nil {
+		return
+	}
+	info := upstream.ParseRateLimitHeaders(h)
+	if !info.HasData || !info.Exhausted || info.Reset.IsZero() {
+		return
+	}
+	if !info.Reset.After(time.Now()) {
+		return
+	}
+	s.opts.Accounts.MarkCooldown(acctID, info.Reset, quota.WindowRolling)
+	if s.opts.Bus != nil {
+		s.opts.Bus.Publish(Event{
+			Type: EventAccountState, AccountID: acctID, State: "rate-limited",
+			Message: "rate-limit headers: cooldown until " + info.Reset.UTC().Format(time.RFC3339),
+		})
+	}
+}
+
+// forwardWithTransportRetry issues the upstream request and, on a
+// connection-level failure, retries the SAME account up to twice with a short
+// backoff (250 ms, then 750 ms) before reporting failure — a transient
+// connect reset then costs ~1 s instead of burning an account switch
+// (codex-router upstream-retry.mjs). Every error returned by doForwardMethod
+// happens before any response bytes are relayed to the client, so retrying is
+// structurally safe for the downstream side.
+func (s *Server) forwardWithTransportRetry(ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle) (*http.Response, error) {
+	resp, err := s.doForwardMethod(ctx, acct, body, path, method, style)
+	if err == nil {
+		return resp, nil
+	}
+	for _, backoff := range []time.Duration{250 * time.Millisecond, 750 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		resp, err = s.doForwardMethod(ctx, acct, body, path, method, style)
+		if err == nil {
+			return resp, nil
+		}
+	}
+	return resp, err
 }
 
 // doForward rewrites auth for the target format and issues the upstream
@@ -762,7 +828,7 @@ func (s *Server) doForwardMethod(ctx context.Context, acct *accounts.Account, bo
 		if err != nil {
 			return nil, err
 		}
-		return s.opts.Command.Do(req)
+		return s.doWithVPNForAccount(req, acct)
 	}
 	req, err := s.opts.Client.NewInferenceRequest(ctx, method, path, bytes.NewReader(body), acct.Key, style)
 	if err != nil {
@@ -771,7 +837,7 @@ func (s *Server) doForwardMethod(ctx context.Context, acct *accounts.Account, bo
 	copyForwardHeaders(req.Header, s.lastIncomingHeaders(ctx, path))
 	applyAuth(req, acct.Key, style)
 	req.Header.Set("Content-Type", "application/json")
-	return s.opts.Client.Do(req)
+	return s.doWithVPNForAccount(req, acct)
 }
 
 // mapModelToCommandSlug rewrites the request body's model field to the
@@ -797,6 +863,87 @@ func mapModelToCommandSlug(cmd *upstream.CommandClient, body []byte) ([]byte, er
 	m["model"] = slug
 	return json.Marshal(m)
 }
+
+// doWithVPNForAccount dispatches via Docker HTTP proxy (VPNProxy) when configured,
+// falling back to per-account NetNS dial, then per-provider dial, then direct.
+// Docker path clones the provider's transport and sets Proxy = ProxyURL.
+func (s *Server) doWithVPNForAccount(req *http.Request, acct *accounts.Account) (*http.Response, error) {
+	if s.opts.VPNProxy != nil {
+		if u, ok := s.opts.VPNProxy(acct.ID); ok && u != nil {
+			baseTr := s.clientTransportForProvider(acct.Provider)
+			if baseTr != nil {
+				tr := baseTr.Clone()
+				tr.Proxy = http.ProxyURL(u)
+				cli := &http.Client{Transport: tr}
+				resp, err := cli.Do(req)
+				if err == nil {
+					return resp, nil
+				}
+				// Fallback to direct on proxy failure (never crash the request).
+				s.logf("vpn proxy %s for %s failed (%v), falling back to direct", u, acct.ID, err)
+			}
+		}
+	}
+	if s.opts.VPNDialAccount != nil {
+		if dialFn := s.opts.VPNDialAccount(acct.ID); dialFn != nil {
+			baseTr := s.clientTransportForProvider(acct.Provider)
+			if baseTr != nil {
+				tr := baseTr.Clone()
+				tr.DialContext = dialFn
+				cli := &http.Client{Transport: tr}
+				return cli.Do(req)
+			}
+		}
+	}
+	return s.doWithVPN(req, string(acct.Provider))
+}
+
+func (s *Server) clientTransportForProvider(p config.ProviderKind) *http.Transport {
+	isCommand := p == config.ProviderCommandCode
+	if isCommand && s.opts.Command != nil {
+		return s.opts.Command.Transport()
+	}
+	if s.opts.Client != nil {
+		return s.opts.Client.Transport()
+	}
+	return nil
+}
+
+func (s *Server) logf(format string, args ...any) {
+	log.Printf("proxy: "+format, args...)
+}
+
+// doWithVPN dispatches via provider dial (deprecated per-provider path).
+// Kept for backward compat; doWithVPNForAccount is the preferred entry.
+func (s *Server) doWithVPN(req *http.Request, provider string) (*http.Response, error) {
+	// Honor VPNDial provider fallback if configured (e.g. tests or legacy).
+	if s.opts.VPNDial != nil {
+		if dialFn := s.opts.VPNDial(provider); dialFn != nil {
+			var baseTr *http.Transport
+			isCommand := provider == string(config.ProviderCommandCode)
+			if isCommand && s.opts.Command != nil {
+				baseTr = s.opts.Command.Transport()
+			} else if s.opts.Client != nil {
+				baseTr = s.opts.Client.Transport()
+			}
+			if baseTr != nil {
+				tr := baseTr.Clone()
+				tr.DialContext = dialFn
+				cli := &http.Client{Transport: tr}
+				return cli.Do(req)
+			}
+		}
+	}
+	if provider == string(config.ProviderCommandCode) && s.opts.Command != nil {
+		return s.opts.Command.Do(req)
+	}
+	if s.opts.Client != nil {
+		return s.opts.Client.Do(req)
+	}
+	return nil, fmt.Errorf("no upstream client for provider %q", provider)
+}
+
+
 
 // lastIncomingHeaders returns the client headers from the current request
 // stored on the context by the handler (see routeInference). Kept simple:
@@ -1037,6 +1184,11 @@ type commandToSSEReader struct {
 	// errorFrameQueued reports whether the error frame came from a gateway
 	// error line (as opposed to being synthesized at EOF in drain).
 	errorFrameQueued bool
+	// contentSeen is true once any converted chunk carried content,
+	// reasoning, or a tool call — the stream produced a real completion
+	// (the empty-completion guard synthesizes an error frame when a 200
+	// stream finishes with none).
+	contentSeen bool
 	// done is set once upstream EOF has been seen and the terminal frames
 	// have been queued; finished marks that Read returned io.EOF.
 	done     bool
@@ -1127,6 +1279,16 @@ func (r *commandToSSEReader) drain() {
 			}
 		}
 	}
+	if r.errMsg == "" && !r.contentSeen {
+		// Empty-completion guard: a 200 stream that produced no content would
+		// otherwise surface as a confusing empty success (some gateways do
+		// this). Synthesize an error frame instead (codex-router's
+		// empty-completion-guard) so the client reports a clean failure.
+		r.queue(map[string]any{
+			"error": map[string]any{"type": "api_error", "message": "upstream returned an empty completion"},
+		})
+		return
+	}
 	if r.errMsg == "" {
 		for _, ev := range r.conv.Finish() {
 			r.queue(ev)
@@ -1153,12 +1315,38 @@ func (r *commandToSSEReader) queue(ev map[string]any) {
 			r.errMsg = strAny(e["message"])
 		}
 		r.errorFrameQueued = true
+	} else if !r.contentSeen {
+		r.contentSeen = frameHasContent(ev)
 	}
 	b, err := json.Marshal(ev)
 	if err != nil {
 		return
 	}
 	r.frames = append(r.frames, "data: "+string(b)+"\n\n")
+}
+
+// frameHasContent reports whether a converted chunk carries any content,
+// reasoning text, or tool calls (the empty-completion guard's signal that the
+// stream produced a real completion).
+func frameHasContent(ev map[string]any) bool {
+	choices, _ := ev["choices"].([]any)
+	for _, c := range choices {
+		c0, _ := c.(map[string]any)
+		delta, _ := c0["delta"].(map[string]any)
+		if delta == nil {
+			continue
+		}
+		if s, _ := delta["content"].(string); s != "" {
+			return true
+		}
+		if s, _ := delta["reasoning_content"].(string); s != "" {
+			return true
+		}
+		if tcs, ok := delta["tool_calls"].([]any); ok && len(tcs) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // frameNext copies the next pending frame into p, splitting delivery when the
@@ -1241,19 +1429,18 @@ type sniffReader struct {
 func (s *sniffReader) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
 	if n > 0 {
-		head := len(s.buf) + n
-		if head > 64*1024 {
-			head = 64 * 1024
+		// Sliding TAIL window: usage (incl. cached tokens) arrives in the
+		// final SSE chunk / end of the JSON body, so keep the last 64 KB, not
+		// the first. (The old head window froze at 64 KB — once len(buf) hit
+		// the cap the append guard `len(buf) < head` stayed false forever and
+		// usage beyond 64 KB was never parsed, silently zeroing token counts
+		// and per-user budget enforcement for every non-trivial response.)
+		s.buf = append(s.buf, p[:n]...)
+		if len(s.buf) > 64*1024 {
+			s.buf = s.buf[len(s.buf)-64*1024:]
 		}
-		if len(s.buf) < head {
-			s.buf = append(s.buf, p[:n]...)
-			if len(s.buf) > head {
-				s.buf = s.buf[len(s.buf)-head:]
-			}
-		}
-		// Re-parse on every read: the usage (incl. cached tokens) arrives in
-		// the final SSE chunk, which only shows up once the stream progresses.
-		// Parsing once at 256 bytes misses it for any non-trivial response.
+		// Re-parse on every read: the usage chunk only shows up once the
+		// stream progresses. Parsing once at 256 bytes misses it.
 		if len(s.buf) >= 256 {
 			tokens := parseUsageTokens(s.buf)
 			if tokens.Input > 0 || tokens.Output > 0 || tokens.Total > 0 || tokens.Cached > 0 {

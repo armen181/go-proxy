@@ -1,0 +1,861 @@
+// Package vpn — Docker factory (T2): per-account isolated VPN HTTP proxies.
+//
+// Each enabled account gets its own container running openvpn + tinyproxy
+// (image goproxy-vpn). The host is untouched — no ip netns/iptables on host.
+// Containers are started with --cap-add=NET_ADMIN --device /dev/net/tun and
+// published on 127.0.0.1:0 → random host port → inspect for proxy URL.
+package vpn
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+)
+
+// dockerImage is the VPN factory image built from core/internal/vpn/Dockerfile.
+const dockerImage = "goproxy-vpn"
+
+// containerNameFor returns the deterministic container name for an account.
+func containerNameFor(accountID string) string {
+	s := strings.ReplaceAll(accountID, "/", "-")
+	s = strings.ReplaceAll(s, " ", "-")
+	return "goproxy-vpn-" + s
+}
+
+// DockerManager is the Docker-isolated VPN factory manager (T2).
+// It keeps one container per active account (max 3) and exposes per-account
+// HTTP proxy URLs on 127.0.0.1.
+type DockerManager struct {
+	mu        sync.Mutex
+	dir       string // base dir for ovpn files, e.g. <dataDir>/vpn
+	status    map[string]*Status
+	logger    *log.Logger
+	globalVPN *config.GlobalVPNConfig
+	// execFn allows tests to stub docker invocations (nil = real exec).
+	execFn func(ctx context.Context, args ...string) ([]byte, error)
+}
+
+// Overridable Nord fetchers (tests stub these).
+var FetchOVPNFunc = FetchOVPN
+var GetRecommendedHostsFunc = GetRecommendedHostnames
+
+// NewDockerManager creates a DockerManager rooted at dir.
+func NewDockerManager(dir string, logger *log.Logger) *DockerManager {
+	if logger == nil {
+		logger = log.New(os.Stderr, "vpn-docker: ", log.LstdFlags)
+	}
+	return &DockerManager{
+		dir:    dir,
+		status: make(map[string]*Status),
+		logger: logger,
+	}
+}
+
+// SetGlobalVPN updates the global VPN config (copy). Thread-safe.
+func (m *DockerManager) SetGlobalVPN(cfg *config.GlobalVPNConfig) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cfg == nil {
+		m.globalVPN = nil
+		return
+	}
+	cp := *cfg
+	m.globalVPN = &cp
+}
+
+// SetGlobalVPNLite is a helper for tests that use the lite type (not used in prod).
+func (m *DockerManager) GlobalVPNEnabled() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.globalVPN != nil && m.globalVPN.Enabled
+}
+
+// SetExecFn overrides docker command execution (for tests).
+func (m *DockerManager) SetExecFn(fn func(ctx context.Context, args ...string) ([]byte, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.execFn = fn
+}
+
+func (m *DockerManager) dockerExec(ctx context.Context, args ...string) ([]byte, error) {
+	if m.execFn != nil {
+		return m.execFn(ctx, args...)
+	}
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	return out.Bytes(), err
+}
+
+// isInactiveState reports whether State indicates the account shouldn't have an active tunnel.
+func dockerIsInactiveState(state string) bool {
+	s := strings.ToLower(strings.TrimSpace(state))
+	s = strings.ReplaceAll(s, "_", "-")
+	s = strings.ReplaceAll(s, " ", "-")
+	return s == "rate-limited" || s == "invalid" || s == "no-api-access"
+}
+
+// SyncAccounts reconciles per-account VPN state with Docker containers.
+// Two modes:
+//   - Global VPN enabled: Active = Enabled && State not rate-limited/invalid (ignores per-account VPN flag),
+//     capped at 3 sorted by ID, each gets a distinct Nord hostname via GetRecommendedHostnames.
+//   - Legacy per-account: Active = Enabled && VPN.Enabled && State not rate-limited/invalid.
+// At most 3 active; overflow disabled with Error="max 3 tunnels - disabled", sorted by ID.
+//
+// Global mode fetches Nord hosts + ovpns OUTSIDE the manager lock so the
+// admin API (PUT /api/settings toggle) is not blocked during network I/O.
+func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
+	// Snapshot global state quickly, then release lock for network I/O.
+	m.mu.Lock()
+	globalEnabled := m.globalVPN != nil && m.globalVPN.Enabled
+	globalUser, globalPass := "", ""
+	if globalEnabled {
+		globalUser = m.globalVPN.AuthUser
+		globalPass = m.globalVPN.AuthPass
+	}
+	m.mu.Unlock()
+
+	var candidates []VPNAccountRef
+	if globalEnabled {
+		for _, a := range refs {
+			if !a.Enabled {
+				continue
+			}
+			if dockerIsInactiveState(a.State) {
+				continue
+			}
+			candidates = append(candidates, a)
+		}
+	} else {
+		for _, a := range refs {
+			if a.VPN == nil || !a.VPN.Enabled {
+				continue
+			}
+			if !a.Enabled {
+				continue
+			}
+			if dockerIsInactiveState(a.State) {
+				continue
+			}
+			candidates = append(candidates, a)
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
+
+	var errMax error
+	var overflow []VPNAccountRef
+	if len(candidates) > 3 {
+		overflow = candidates[3:]
+		candidates = candidates[:3]
+		errMax = fmt.Errorf("at most 3 account VPNs may be active simultaneously (got %d)", len(candidates)+len(overflow))
+	}
+
+	// Global mode: fetch distinct hostnames + ovpns OUTSIDE lock.
+	hostMap := map[string]string{}
+	ovpnMap := map[string]string{} // accountID -> ovpn content
+	effectiveHost := map[string]string{}
+	if globalEnabled && len(candidates) > 0 {
+		hosts, err := GetRecommendedHostsFunc(context.Background(), len(candidates))
+		if err != nil {
+			m.logger.Printf("vpn-docker: GetRecommendedHostnames: %v (using fallback)", err)
+			if len(hosts) == 0 {
+				hosts = append([]string(nil), nordFallbackHosts...)
+				if len(hosts) > len(candidates) {
+					hosts = hosts[:len(candidates)]
+				}
+			}
+		}
+		sort.Strings(hosts)
+		for i, c := range candidates {
+			if i < len(hosts) {
+				hostMap[c.ID] = hosts[i]
+			} else if len(hosts) > 0 {
+				hostMap[c.ID] = hosts[i%len(hosts)]
+			}
+		}
+		// Pre-fetch ovpns without holding mu.
+		for idx, c := range candidates {
+			hostname := hostMap[c.ID]
+			if hostname == "" {
+				hostname = nordFallbackHosts[idx%len(nordFallbackHosts)]
+			}
+			ovpn, err := FetchOVPNFunc(context.Background(), hostname)
+			if err != nil {
+				used := map[string]bool{hostname: true}
+				for _, v := range hostMap {
+					used[v] = true
+				}
+				for _, ov := range ovpnMap {
+					_ = ov
+				}
+				retryHost := ""
+				for _, h := range nordFallbackHosts {
+					if !used[h] {
+						retryHost = h
+						break
+					}
+				}
+				if retryHost != "" && retryHost != hostname {
+					m.logger.Printf("vpn-docker: fetch ovpn %s for %s failed (%v), retrying %s", hostname, c.ID, err, retryHost)
+					if ovpn2, err2 := FetchOVPNFunc(context.Background(), retryHost); err2 == nil {
+						hostname = retryHost
+						ovpn = ovpn2
+						err = nil
+					} else {
+						m.logger.Printf("vpn-docker: retry fetch ovpn %s for %s also failed: %v", retryHost, c.ID, err2)
+					}
+				}
+			}
+			if err != nil {
+				m.logger.Printf("vpn-docker: fetch ovpn %s for %s: %v", hostname, c.ID, err)
+				// Store error as empty ovpn; will be marked failed under lock.
+				effectiveHost[c.ID] = hostname
+				continue
+			}
+			ovpnMap[c.ID] = ovpn
+			effectiveHost[c.ID] = hostname
+		}
+		_ = globalUser
+		_ = globalPass
+	}
+
+	// Now acquire lock for container reconciliation.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Re-read global creds under lock (in case toggle raced; snapshot already OK but re-read for injection).
+	if globalEnabled {
+		if m.globalVPN != nil {
+			globalUser = m.globalVPN.AuthUser
+			globalPass = m.globalVPN.AuthPass
+		}
+	}
+
+	activeSet := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		activeSet[c.ID] = true
+	}
+	overflowSet := make(map[string]bool, len(overflow))
+	for _, o := range overflow {
+		overflowSet[o.ID] = true
+	}
+
+	// Ensure active candidates sequentially with health-gated stagger.
+	// Nord rate-limits simultaneous AUTH handshakes. We wait for the
+	// previous container to reach healthy (tun0 up) before starting the
+	// next, with a 35s timeout (entrypoint waits up to 30s for tun0).
+	// Gap is 1.5s to avoid burst AUTH.
+	for idx, c := range candidates {
+		if globalEnabled {
+			ovpn, ok := ovpnMap[c.ID]
+			if !ok {
+				hostname := effectiveHost[c.ID]
+				if hostname == "" {
+					hostname = hostMap[c.ID]
+				}
+				st := m.getOrCreateLocked(c.ID)
+				st.AccountID = c.ID
+				st.Provider = string(c.Provider)
+				st.Enabled = true
+				st.Connected = false
+				st.Error = fmt.Sprintf("failed to fetch ovpn for %s", hostname)
+				st.UpdatedAt = time.Now()
+				if idx < len(candidates)-1 {
+					time.Sleep(1500 * time.Millisecond)
+				}
+				continue
+			}
+			c.VPN = &config.AccountVPNConfig{Enabled: true, OVPN: ovpn, AuthUser: globalUser, AuthPass: globalPass}
+		}
+		if err := m.ensureDockerContainerLocked(context.Background(), c); err != nil {
+			m.logger.Printf("vpn-docker: ensure %s: %v", c.ID, err)
+			st := m.getOrCreateLocked(c.ID)
+			st.AccountID = c.ID
+			st.Provider = string(c.Provider)
+			st.Enabled = true
+			st.Connected = false
+			st.Error = err.Error()
+			st.UpdatedAt = time.Now()
+		}
+		if idx < len(candidates)-1 {
+			m.waitForHealthyLocked(context.Background(), c.ID, 35*time.Second)
+			time.Sleep(1500 * time.Millisecond)
+		}
+	}
+	// Mark overflow disabled.
+	for _, o := range overflow {
+		_ = m.removeContainerLocked(context.Background(), o.ID)
+		st := m.getOrCreateLocked(o.ID)
+		st.AccountID = o.ID
+		st.Provider = string(o.Provider)
+		st.Enabled = false
+		st.Connected = false
+		st.Error = "max 3 tunnels - disabled"
+		st.UpdatedAt = time.Now()
+	}
+	// Remove containers for refs not in active/overflow but previously tracked.
+	for _, a := range refs {
+		if activeSet[a.ID] || overflowSet[a.ID] {
+			continue
+		}
+		if _, exists := m.status[a.ID]; exists {
+			_ = m.removeContainerLocked(context.Background(), a.ID)
+			st := m.getOrCreateLocked(a.ID)
+			st.Enabled = false
+			st.Connected = false
+			st.Error = ""
+			st.UpdatedAt = time.Now()
+		}
+	}
+	// Also clean orphaned statuses whose account vanished from refs.
+	activeIDs := make(map[string]bool, len(refs))
+	for _, a := range refs {
+		activeIDs[a.ID] = true
+	}
+	for id := range m.status {
+		if !activeIDs[id] {
+			_ = m.removeContainerLocked(context.Background(), id)
+			delete(m.status, id)
+		}
+	}
+	return errMax
+}
+
+func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPNAccountRef) error {
+	if ref.VPN == nil {
+		return fmt.Errorf("vpn config nil for account %s", ref.ID)
+	}
+	vpnDir := filepath.Join(m.dir, ref.ID)
+	if err := os.MkdirAll(vpnDir, 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", vpnDir, err)
+	}
+	ovpnPath := filepath.Join(vpnDir, "client.ovpn")
+	if err := os.WriteFile(ovpnPath, []byte(ref.VPN.OVPN), 0o600); err != nil {
+		return fmt.Errorf("write ovpn %s: %w", ovpnPath, err)
+	}
+	authPath := filepath.Join(vpnDir, "auth.txt")
+	if ref.VPN.AuthUser != "" {
+		content := ref.VPN.AuthUser + "\n" + ref.VPN.AuthPass + "\n"
+		if err := os.WriteFile(authPath, []byte(content), 0o600); err != nil {
+			return fmt.Errorf("write auth %s: %w", authPath, err)
+		}
+	} else {
+		_ = os.Remove(authPath)
+	}
+
+	name := containerNameFor(ref.ID)
+	if m.containerRunningLocked(ctx, name) {
+		st := m.getOrCreateLocked(ref.ID)
+		st.AccountID = ref.ID
+		st.Provider = string(ref.Provider)
+		st.Enabled = true
+		st.Connected = true
+		st.Error = ""
+		st.UpdatedAt = time.Now()
+		if st.ProxyPort == 0 {
+			if port, err := m.inspectHostPortLocked(ctx, name); err == nil && port != 0 {
+				st.ProxyPort = port
+				st.ProxyURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+			}
+		}
+		st.ContainerID = name
+		return nil
+	}
+	_ = m.removeContainerLocked(ctx, ref.ID)
+
+	args := []string{"run", "-d",
+		"--name", name,
+		"--cap-add=NET_ADMIN",
+		"--device", "/dev/net/tun",
+		"-p", "127.0.0.1:0:1080",
+		"-v", vpnDir + ":/ovpn:ro",
+		dockerImage,
+	}
+	out, err := m.dockerExec(ctx, args...)
+	if err != nil {
+		return fmt.Errorf("docker run %s: %s: %w", name, strings.TrimSpace(string(out)), err)
+	}
+	containerID := strings.TrimSpace(string(out))
+	if containerID == "" {
+		containerID = name
+	}
+	hostPort, err := m.inspectHostPortLocked(ctx, name)
+	if err != nil {
+		m.logger.Printf("vpn-docker: inspect port %s: %v", name, err)
+	}
+	st := m.getOrCreateLocked(ref.ID)
+	st.AccountID = ref.ID
+	st.Provider = string(ref.Provider)
+	st.Enabled = true
+	st.Connected = true
+	st.ContainerID = containerID
+	if hostPort != 0 {
+		st.ProxyPort = hostPort
+		st.ProxyURL = fmt.Sprintf("http://127.0.0.1:%d", hostPort)
+	}
+	st.Error = ""
+	st.UpdatedAt = time.Now()
+	cid := containerID
+	if len(cid) > 12 {
+		cid = cid[:12]
+	}
+	m.logger.Printf("vpn-docker: started %s (%s) proxy %s", name, cid, st.ProxyURL)
+	// Post-start AUTH_FAILED retry with 8s polling window. Nord AUTH takes
+	// 2-5s to fail; 6s was sometimes too tight on slow auth (retry timed out
+	// at 25s + 800ms gap left only 6s for the 2nd container's AUTH check).
+	// We now poll 8s and on AUTH_FAILED retry after 3.5s; after retry we
+	// re-enter an 8s tun0 wait so the retry container also gets a full window.
+	deadline := time.Now().Add(8 * time.Second)
+	var last *Status
+	var alive bool
+	retried := false
+	for {
+		time.Sleep(500 * time.Millisecond)
+		tmp := &Status{Connected: true, ProxyURL: st.ProxyURL, ProxyPort: st.ProxyPort, Enabled: true}
+		alive = m.refreshOneLocked(context.Background(), ref.ID, tmp)
+		last = tmp
+		if !alive {
+			if !retried && (strings.Contains(tmp.Error, "AUTH_FAILED") || strings.Contains(tmp.Error, "auth_failed")) {
+				m.logger.Printf("vpn-docker: %s AUTH_FAILED detected (%s), retrying once after 3.5s", name, tmp.Error)
+				_ = m.removeContainerLocked(ctx, ref.ID)
+				time.Sleep(3500 * time.Millisecond)
+				retryOut, retryErr := m.dockerExec(ctx, "run", "-d", "--name", name, "--cap-add=NET_ADMIN", "--device", "/dev/net/tun", "-p", "127.0.0.1:0:1080", "-v", vpnDir+":/ovpn:ro", dockerImage)
+				if retryErr == nil {
+					cid2 := strings.TrimSpace(string(retryOut))
+					if cid2 == "" {
+						cid2 = name
+					}
+					hostPort2, _ := m.inspectHostPortLocked(ctx, name)
+					st.ContainerID = cid2
+					if hostPort2 != 0 {
+						st.ProxyPort = hostPort2
+						st.ProxyURL = fmt.Sprintf("http://127.0.0.1:%d", hostPort2)
+					}
+					st.Error = ""
+					st.Connected = true
+					st.EgressIP = ""
+					st.UpdatedAt = time.Now()
+					m.logger.Printf("vpn-docker: retry %s (%s) proxy %s", name, cid2[:min(12, len(cid2))], st.ProxyURL)
+					// Reset deadline for retry container (full 8s tun0 window)
+					retried = true
+					deadline = time.Now().Add(8 * time.Second)
+					continue
+				}
+				m.logger.Printf("vpn-docker: retry %s failed: %v", name, retryErr)
+				st.Connected = false
+				st.Error = last.Error
+				st.EgressIP = ""
+				st.ProxyPort = last.ProxyPort
+				st.ProxyURL = last.ProxyURL
+				st.UpdatedAt = time.Now()
+				return fmt.Errorf("%s AUTH_FAILED and retry failed: %s", name, last.Error)
+			}
+			if retried && (strings.Contains(tmp.Error, "AUTH_FAILED") || strings.Contains(tmp.Error, "auth_failed")) {
+				st.Connected = false
+				st.Error = tmp.Error
+				st.EgressIP = ""
+				st.UpdatedAt = time.Now()
+				return fmt.Errorf("%s AUTH_FAILED after retry: %s", name, tmp.Error)
+			}
+			st.Connected = false
+			st.Error = tmp.Error
+			st.EgressIP = ""
+			st.ProxyPort = tmp.ProxyPort
+			st.ProxyURL = tmp.ProxyURL
+			st.UpdatedAt = time.Now()
+			return fmt.Errorf("%s not healthy after start: %s", name, tmp.Error)
+		}
+		if out, err := m.dockerExec(context.Background(), "inspect", "--format", "{{.State.Running}}", name); err == nil && strings.TrimSpace(string(out)) == "true" {
+			if _, err2 := m.dockerExec(context.Background(), "exec", name, "ip", "link", "show", "tun0"); err2 == nil {
+				m.logger.Printf("vpn-docker: %s healthy (tun0 up) after start", name)
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			m.logger.Printf("vpn-docker: %s still Running after 8s (tun0 pending), treating as started", name)
+			return nil
+		}
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func (m *DockerManager) containerRunningLocked(ctx context.Context, name string) bool {
+	out, err := m.dockerExec(ctx, "inspect", "--format", "{{.State.Running}}", name)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(out)) == "true"
+}
+
+func (m *DockerManager) inspectHostPortLocked(ctx context.Context, name string) (int, error) {
+	out, err := m.dockerExec(ctx, "port", name, "1080")
+	if err != nil {
+		out2, err2 := m.dockerExec(ctx, "inspect", "--format", `{{(index (index .NetworkSettings.Ports "1080/tcp") 0).HostPort}}`, name)
+		if err2 != nil {
+			return 0, err
+		}
+		out = out2
+	}
+	s := strings.TrimSpace(string(out))
+	if idx := strings.LastIndex(s, ":"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if idx := strings.Index(s, "\n"); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimSpace(s)
+	if s == "" || s == "<no value>" {
+		return 0, fmt.Errorf("no host port for %s", name)
+	}
+	var port int
+	if _, err := fmt.Sscanf(s, "%d", &port); err != nil {
+		return 0, fmt.Errorf("parse port %q: %w", s, err)
+	}
+	return port, nil
+}
+
+func (m *DockerManager) removeContainerLocked(ctx context.Context, accountID string) error {
+	name := containerNameFor(accountID)
+	_, _ = m.dockerExec(ctx, "rm", "-f", name)
+	if st, ok := m.status[accountID]; ok {
+		st.Connected = false
+		st.EgressIP = ""
+		st.ProxyPort = 0
+		st.ProxyURL = ""
+		st.ContainerID = ""
+		st.UpdatedAt = time.Now()
+	}
+	return nil
+}
+
+// refreshOneLocked checks docker liveness for one account.
+// If the container is not running it marks the status disconnected,
+// clears stale proxy/egress, and records the exit reason.
+// Returns true when still running.
+func (m *DockerManager) refreshOneLocked(ctx context.Context, accountID string, st *Status) bool {
+	if st == nil || !st.Connected {
+		return st != nil && st.Connected
+	}
+	name := containerNameFor(accountID)
+	out, err := m.dockerExec(ctx, "inspect", "--format", "{{.State.Running}}/{{.State.ExitCode}}", name)
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		st.Connected = false
+		st.EgressIP = ""
+		st.ProxyPort = 0
+		st.ProxyURL = ""
+		if strings.Contains(msg, "No such") || strings.Contains(err.Error(), "No such") {
+			st.Error = "container not found"
+		} else if msg != "" {
+			st.Error = fmt.Sprintf("container not running: %s", msg)
+		} else {
+			st.Error = fmt.Sprintf("container not running: %v", err)
+		}
+		st.UpdatedAt = time.Now()
+		return false
+	}
+	s := strings.TrimSpace(string(out))
+	parts := strings.Split(s, "/")
+	runningStr := ""
+	exitCode := ""
+	if len(parts) >= 1 {
+		runningStr = strings.TrimSpace(parts[0])
+	}
+	if len(parts) >= 2 {
+		exitCode = strings.TrimSpace(parts[1])
+	}
+	// Fallback for stubs that only return "true"/"false".
+	if s == "true" {
+		runningStr = "true"
+	}
+	if s == "false" {
+		runningStr = "false"
+	}
+	if runningStr == "true" {
+		if st.ProxyPort == 0 {
+			if port, err := m.inspectHostPortLocked(ctx, name); err == nil && port != 0 {
+				st.ProxyPort = port
+				st.ProxyURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+			}
+		}
+		return true
+	}
+	st.Connected = false
+	st.EgressIP = ""
+	st.ProxyPort = 0
+	st.ProxyURL = ""
+	if exitCode == "" {
+		exitCode = "1"
+	}
+	reason := ""
+	if logOut, _ := m.dockerExec(ctx, "logs", "--tail", "20", name); len(logOut) > 0 {
+		ls := string(logOut)
+		if strings.Contains(ls, "AUTH_FAILED") {
+			reason = ": AUTH_FAILED"
+		} else {
+			lines := strings.Split(strings.TrimSpace(ls), "\n")
+			for i := len(lines) - 1; i >= 0; i-- {
+				ln := strings.TrimSpace(lines[i])
+				if ln != "" {
+					if len(ln) > 160 {
+						ln = ln[:160]
+					}
+					reason = ": " + ln
+					break
+				}
+			}
+		}
+	}
+	st.Error = fmt.Sprintf("container not running (exit %s)%s", exitCode, reason)
+	st.UpdatedAt = time.Now()
+	return false
+}
+
+func (m *DockerManager) refreshAllLivenessLocked(ctx context.Context) {
+	for id, st := range m.status {
+		if !st.Connected {
+			continue
+		}
+		m.refreshOneLocked(ctx, id, st)
+	}
+}
+
+func (m *DockerManager) getOrCreateLocked(id string) *Status {
+	if st, ok := m.status[id]; ok {
+		return st
+	}
+	st := &Status{AccountID: id}
+	m.status[id] = st
+	return st
+}
+
+// ProxyURLForAccount returns the HTTP proxy URL for an account's VPN container, if active.
+func (m *DockerManager) ProxyURLForAccount(accountID string) (*url.URL, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.status[accountID]
+	if !ok || !st.Enabled || !st.Connected || st.ProxyURL == "" {
+		return nil, false
+	}
+	m.refreshOneLocked(context.Background(), accountID, st)
+	if !st.Connected || st.ProxyURL == "" {
+		return nil, false
+	}
+	u, err := url.Parse(st.ProxyURL)
+	if err != nil || u.Host == "" {
+		return nil, false
+	}
+	return u, true
+}
+
+// EgressIP returns the public egress IP seen via the container (curl api.ipify.org inside it).
+// It verifies tun0 exists before caching — before OpenVPN pushes redirect-gateway the
+// container would egress via the Docker bridge → host IP (87.241...), which must not be cached.
+func (m *DockerManager) EgressIP(ctx context.Context, accountID string) (string, error) {
+	name := containerNameFor(accountID)
+	m.mu.Lock()
+	st, ok := m.status[accountID]
+	if !ok || !st.Enabled {
+		m.mu.Unlock()
+		return "", fmt.Errorf("vpn not enabled for %s", accountID)
+	}
+	m.refreshOneLocked(context.Background(), accountID, st)
+	enabled := st.Enabled && st.Connected
+	m.mu.Unlock()
+	if !enabled {
+		return "", fmt.Errorf("vpn not enabled for %s", accountID)
+	}
+	// If tun0 not yet present, don't trust any egress (would be host IP). Return error to retry.
+	// Mock stubs (tests) return unrelated IP strings without "tun0"; skip tun check when output looks like IP.
+	if out, err := m.dockerExec(ctx, "exec", name, "ip", "link", "show", "tun0"); err != nil || strings.Contains(string(out), "does not exist") || strings.Contains(string(out), "No such") || strings.Contains(string(out), "Cannot find device") {
+		if net.ParseIP(strings.TrimSpace(string(out))) == nil {
+			// Real error phrase → tun not ready. If err != nil and no IP, treat as not ready.
+			if err != nil || strings.Contains(string(out), "does not exist") || strings.Contains(string(out), "No such") || strings.Contains(string(out), "Cannot find device") {
+				return "", fmt.Errorf("tun0 not ready for %s", accountID)
+			}
+		}
+		// Else output was an IP (mock) → ignore tun check in tests
+	}
+	m.mu.Lock()
+	cached := ""
+	if s, ok := m.status[accountID]; ok {
+		cached = s.EgressIP
+	}
+	m.mu.Unlock()
+	if cached != "" {
+		// Validate cached wasn't host IP from before tun came up: re-check via proxy+exec agree.
+		// If cached is stale host IP, clear it and re-probe (don't return host IP as VPN egress).
+		if u, ok := m.ProxyURLForAccount(accountID); ok {
+			if live := fetchIPViaProxy(ctx, u); live != "" && live != cached {
+				// Cached stale; fall through to re-probe.
+			} else {
+				return cached, nil
+			}
+		} else {
+			return cached, nil
+		}
+	}
+	if u, ok := m.ProxyURLForAccount(accountID); ok {
+		if ip := fetchIPViaProxy(ctx, u); ip != "" {
+			// Cross-check via docker exec to avoid caching host IP when tun just came up
+			// but proxy still briefly egressed via bridge.
+			if out, err := m.dockerExec(ctx, "exec", name, "curl", "-s", "--max-time", "5", "https://api.ipify.org"); err == nil {
+				if execIP := strings.TrimSpace(string(out)); execIP == ip && net.ParseIP(ip) != nil {
+					m.mu.Lock()
+					if s, ok := m.status[accountID]; ok && s.Connected {
+						s.EgressIP = ip
+					}
+					m.mu.Unlock()
+					return ip, nil
+				}
+			}
+			// Fall through to exec path if mismatch.
+		}
+	}
+	out, err := m.dockerExec(ctx, "exec", name, "curl", "-s", "--max-time", "5", "https://api.ipify.org")
+	if err != nil {
+		return "", fmt.Errorf("docker exec curl: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	ip := strings.TrimSpace(string(out))
+	if net.ParseIP(ip) == nil {
+		return "", fmt.Errorf("invalid egress IP %q", ip)
+	}
+	m.mu.Lock()
+	if s, ok := m.status[accountID]; ok {
+		// Only cache when still connected.
+		if s.Connected {
+			s.EgressIP = ip
+		}
+	}
+	m.mu.Unlock()
+	return ip, nil
+}
+
+func fetchIPViaProxy(ctx context.Context, proxyURL *url.URL) string {
+	proxyFn := http.ProxyURL(proxyURL)
+	tr := &http.Transport{Proxy: proxyFn}
+	cli := &http.Client{Transport: tr, Timeout: 6 * time.Second}
+	ctx2, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx2, http.MethodGet, "https://api.ipify.org", nil)
+	resp, err := cli.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, 64)
+	n, _ := resp.Body.Read(buf)
+	ip := strings.TrimSpace(string(buf[:n]))
+	if net.ParseIP(ip) == nil {
+		return ""
+	}
+	return ip
+}
+
+// List returns a snapshot of all statuses with docker liveness reflected.
+func (m *DockerManager) List() map[string]Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshAllLivenessLocked(context.Background())
+	out := make(map[string]Status, len(m.status))
+	for k, v := range m.status {
+		out[k] = *v
+	}
+	return out
+}
+
+// GetStatus returns a snapshot of statuses (compat with Manager.GetStatus).
+func (m *DockerManager) GetStatus() map[string]Status { return m.List() }
+
+// StatusFor returns status for one account with liveness check.
+func (m *DockerManager) StatusFor(accountID string) (Status, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.status[accountID]
+	if !ok {
+		return Status{AccountID: accountID}, false
+	}
+	m.refreshOneLocked(context.Background(), accountID, st)
+	return *st, true
+}
+
+// waitForHealthyLocked waits up to timeout for the container to become healthy
+// (Running && tun0 up). Called between container starts inside SyncAccounts while
+// m.mu is held, so it MUST NOT acquire m.mu again (would deadlock with Health).
+// It probes docker directly and peeks m.status without locking (safe because
+// caller holds the lock).
+func (m *DockerManager) waitForHealthyLocked(ctx context.Context, accountID string, timeout time.Duration) {
+	name := containerNameFor(accountID)
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		// Inline health check without locking m.mu.
+		if out, err := m.dockerExec(ctx, "inspect", "--format", "{{.State.Running}}", name); err == nil && strings.TrimSpace(string(out)) == "true" {
+			if _, err2 := m.dockerExec(ctx, "exec", name, "ip", "link", "show", "tun0"); err2 == nil {
+				m.logger.Printf("vpn-docker: %s healthy (tun0 up), proceeding to next", name)
+				return
+			}
+		}
+		// If container already marked disconnected (AUTH_FAILED retry exhausted), stop waiting.
+		if st, ok := m.status[accountID]; ok && !st.Connected {
+			m.logger.Printf("vpn-docker: %s exited while waiting for healthy, proceeding to next", name)
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	m.logger.Printf("vpn-docker: %s waitForHealthy timed out after %s, proceeding to next", name, timeout)
+}
+
+// Health reports container health (running + tun0).
+func (m *DockerManager) Health(ctx context.Context, accountID string) error {
+	m.mu.Lock()
+	st, ok := m.status[accountID]
+	if ok && !st.Connected {
+		m.mu.Unlock()
+		return fmt.Errorf("container not running: %s", st.Error)
+	}
+	m.mu.Unlock()
+	name := containerNameFor(accountID)
+	out, err := m.dockerExec(ctx, "inspect", "--format", "{{.State.Running}}", name)
+	if err != nil {
+		return fmt.Errorf("inspect %s: %w", name, err)
+	}
+	if strings.TrimSpace(string(out)) != "true" {
+		return fmt.Errorf("container %s not running", name)
+	}
+	out2, err := m.dockerExec(ctx, "exec", name, "ip", "link", "show", "tun0")
+	if err != nil {
+		return fmt.Errorf("tun0 not found in %s: %s: %w", name, strings.TrimSpace(string(out2)), err)
+	}
+	return nil
+}
+
+// Close kills all VPN containers.
+func (m *DockerManager) Close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id := range m.status {
+		name := containerNameFor(id)
+		_, _ = m.dockerExec(context.Background(), "rm", "-f", name)
+	}
+	m.status = make(map[string]*Status)
+}

@@ -113,11 +113,13 @@
 
   function currentRoute() {
     var h = location.hash.replace(/^#\/?/, '');
-    if (!views[h]) return 'dashboard';
+    // hasOwnProperty guard: #/constructor etc. would otherwise resolve to a
+    // prototype function.
+    if (!Object.prototype.hasOwnProperty.call(views, h)) return 'dashboard';
     return h;
   }
 
-  function renderView() {
+  function renderView(animated) {
     var name = currentRoute();
     var render = views[name];
     if (!render) name = 'dashboard';
@@ -129,10 +131,15 @@
       item.classList.toggle('active', active);
       item.setAttribute('aria-current', active ? 'page' : 'false');
     });
-    viewEl.classList.remove('fadeUp');
-    // Force reflow so the animation restarts on repeated navigations.
-    void viewEl.offsetWidth;
-    viewEl.classList.add('fadeUp');
+    // The fadeUp animation runs only on real navigation (hash change, boot).
+    // Data re-renders (the 2s stats refresh, SSE ticks) must NOT re-trigger
+    // it — that caused the UI to blink on every state update.
+    if (animated) {
+      viewEl.classList.remove('fadeUp');
+      // Force reflow so the animation restarts on repeated navigations.
+      void viewEl.offsetWidth;
+      viewEl.classList.add('fadeUp');
+    }
     try {
       render(state.data);
     } catch (e) {
@@ -221,17 +228,20 @@
   function showApp() {
     loginScreen.hidden = true;
     appShell.hidden = false;
-    renderView();
+    renderView(true); // initial paint: animate in once
     updateTopbar();
   }
 
   function doLogout() {
     var tok = api.getSession();
-    api.clearSession();
     state.disconnect();
     if (tok) {
+      // POST FIRST (Authorization: Bearer is read at call time) so the server
+      // actually invalidates the session; clearing the token before the POST
+      // would send it unauthenticated and leave the session alive until TTL.
       api.post('/api/auth/logout', null, { quiet: true }).catch(function () {});
     }
+    api.clearSession();
     state.data = null;
     state.live = true;
     showLogin();
@@ -301,6 +311,10 @@
       btn.disabled = true;
       api.post('/api/auth/login', { username: username, password: password }, { quiet: true }).then(function (res) {
         if (res && res.session) {
+          if (res.mustChangePassword) {
+            api.setSession(res.session);
+            return showForceChangeModal(username, res.session);
+          }
           api.setSession(res.session);
           // Remember the username so the next login screen prefills it.
           localStorage.setItem('goproxy.user', username);
@@ -349,18 +363,51 @@
     state.toast = toast;
 
     // --- state subscription: rerender current view + topbar ---
-    state.onState(function () {
+    // Two update modes (no more full-page flicker on every SSE event):
+    //  - 'live' deltas (requests/quota/account-state) → in-place patch of the
+    //    current view; views with nothing live to show are left untouched.
+    //  - 'full' (navigation, config/route/model changes, resync) → re-render.
+    state.onState(function (d, kind) {
       updateTopbar();
-      renderView();
+      if (kind === 'live') {
+        patchCurrentView();
+        return;
+      }
+      // Never wipe in-flight form input: while a text-like input/textarea/
+      // select in the view has focus (settings commit on change/blur), skip
+      // the full re-render — a state event would otherwise discard what the
+      // user is typing. Checkbox/radio toggles are exempt: they commit on
+      // change and must re-render immediately to show the new state.
+      var ae = document.activeElement;
+      if (ae && (
+        (ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT') ||
+        (ae.tagName === 'INPUT' && ae.type !== 'checkbox' && ae.type !== 'radio')
+      )) return;
+      renderView(false);
     });
 
+    // patchCurrentView applies an in-place update for the active view. Views
+    // without live content (routing, settings, models) are simply skipped —
+    // their data is unaffected by request/quota/account events. Returns true
+    // when a patch was applied.
+    function patchCurrentView() {
+      switch (CURRENT_VIEW) {
+        case 'dashboard': return patchDashboard(state.data);
+        case 'accounts': return patchAccounts(state.data);
+        case 'statistics': return patchStatistics();
+        default: return false;
+      }
+    }
+
     // --- hash router ---
-    window.addEventListener('hashchange', renderView);
+    window.addEventListener('hashchange', function () { renderView(true); });
 
     // --- boot: session check ---
     if (api.getSession()) {
-      // Validate against the server: valid → app; invalid → login.
-      api.get('/api/auth/session?token=' + encodeURIComponent(api.getSession())).then(function (res) {
+      // Validate against the server: valid → app; invalid → login. Use the
+      // Bearer header (api.get) instead of ?token= so the session never lands
+      // in a URL / query string.
+      api.get('/api/auth/session').then(function (res) {
         if (res && res.valid) {
           return state.refresh().then(function () {
             state.connect();
@@ -378,6 +425,48 @@
     } else {
       showLogin();
     }
+  }
+
+  function showForceChangeModal(username, session) {
+    var holder = document.createElement('div');
+    holder.innerHTML =
+      '<p class="confirm-text" style="margin-bottom:12px">Default password detected. You must change it before continuing.</p>' +
+      '<div class="field"><input type="password" id="force-current" class="field-input" value="admin" hidden></div>' +
+      '<div class="field"><label class="field-label">New password</label><input type="password" id="force-new" class="field-input" placeholder="At least 8 characters, not \'admin\'" autocomplete="new-password"></div>' +
+      '<div class="field"><label class="field-label">Confirm new password</label><input type="password" id="force-confirm" class="field-input" placeholder="Repeat new password" autocomplete="new-password"></div>' +
+      '<div class="field-error" id="force-error" hidden></div>';
+    var m = openModal('Change default password', holder, { dismissible: false, width: '420px' });
+    var errEl = $('#force-error', holder);
+    function submitForceChange() {
+      var np = $('#force-new', holder).value;
+      var cp = $('#force-confirm', holder).value;
+      errEl.hidden = true;
+      if (!np || np.length < 8) { errEl.textContent = 'New password must be at least 8 characters.'; errEl.hidden = false; return Promise.resolve(false); }
+      if (np === 'admin') { errEl.textContent = 'New password must not be \'admin\'.'; errEl.hidden = false; return Promise.resolve(false); }
+      if (np !== cp) { errEl.textContent = 'Passwords do not match.'; errEl.hidden = false; return Promise.resolve(false); }
+      return api.post('/api/auth/change-password', { currentPassword: 'admin', newPassword: np }).then(function () {
+        m.close();
+        localStorage.setItem('goproxy.user', username);
+        $('#login-password').value = '';
+        return state.refresh().then(function () { state.connect(); showApp(); toast('Password changed', 'success'); });
+      }).catch(function (e) {
+        var msg = (e && e.data && e.data.error) || 'Failed to change password';
+        errEl.textContent = msg; errEl.hidden = false;
+        return false;
+      });
+    }
+    // Wire footer actions manually (openModal with no actions).
+    var footer = document.createElement('div');
+    footer.className = 'modal-footer';
+    var btn = document.createElement('button');
+    btn.className = 'btn btn-primary';
+    btn.textContent = 'Change password';
+    btn.addEventListener('click', function () { submitForceChange(); });
+    holder.appendChild(footer);
+    footer.appendChild(btn);
+    // Allow Enter to submit.
+    holder.addEventListener('keydown', function (e) { if (e.key === 'Enter') submitForceChange(); });
+    return new Promise(function () {}); // block login chain — modal owns the flow
   }
 
   function fmtLockout(secs) {
@@ -401,10 +490,19 @@
   // gauges/live-line land in Phase 4; this already renders per-account
   // health so the shell has real data to chew on.
   function renderDashboard(d) {
+    var accounts0 = (d && d.accounts) || [];
+    var preferred = (d && d.routing && d.routing.preferred) || '';
+    var prefOptions = '<option value="">Auto (health + order)</option>' +
+      accounts0.map(function (a) {
+        return '<option value="' + escapeHtml(a.id) + '"' +
+          (a.id === preferred ? ' selected' : '') + '>' +
+          escapeHtml(a.name) + ' [' + escapeHtml(a.provider || 'opencode') + ']</option>';
+      }).join('');
     var html = '<div class="view-header">' +
       '<div><h2>Dashboard</h2>' +
       '<p class="view-sub">Live quota overview for your provider accounts</p></div>' +
-      '<div class="view-actions">' +
+      '<div class="view-actions" style="gap:8px">' +
+      '<select class="field-select" id="dash-preferred" title="Preferred account for un-pinned models" style="min-width:180px">' + prefOptions + '</select>' +
       '<button class="btn btn-secondary" id="dash-recheck"><span>' + icon('refresh', 15) + '</span> Re-check</button>' +
       '</div></div>';
 
@@ -433,7 +531,7 @@
     html += '<div class="card live-card"><div class="card-header">' +
       '<h3>' + icon('bolt', 16) + ' Live</h3>' +
       '<button class="btn btn-ghost btn-sm" data-action="open-log">Request log</button></div>' +
-      '<div class="live-rows" data-count="' + ((d.requests || []).length) + '"></div>' +
+      '<div class="live-rows" data-count="' + escapeHtml(String((d.requests || []).length)) + '"></div>' +
       liveRows(d) + '</div>';
     return html;
   }
@@ -456,18 +554,18 @@
   function liveRow(r, i) {
     var ok = r.status >= 200 && r.status < 400;
     var account = accountName(r);
-    var line = '<span class="live-lat">' + FMT.latency(r.latencyMs) + '</span> ' +
+    var line = '<span class="live-lat">' + escapeHtml(FMT.latency(r.latencyMs)) + '</span> ' +
       '<span class="live-model">' + escapeHtml(state.bareModel(r.model || '\u2014')) + '</span>' +
       ' \u2192 <span class="live-acct">' + escapeHtml(account) + '</span> ' +
       '<span class="live-mark ' + (ok ? 'ok' : 'err') + '">' + (ok ? '\u2713' : '\u2717') + '</span>' +
       ' <span class="live-status">(' + escapeHtml(String(r.status)) + ')</span>';
     var bits = [];
     if (r.tokens && (r.tokens.input || r.tokens.output)) {
-      bits.push('<span class="live-tokens">' + FMT.compact(r.tokens.input || 0) + ' in / ' +
-        FMT.compact(r.tokens.output || 0) + ' out</span>');
+      bits.push('<span class="live-tokens">' + escapeHtml(FMT.compact(r.tokens.input || 0)) + ' in / ' +
+        escapeHtml(FMT.compact(r.tokens.output || 0)) + ' out</span>');
     }
     if (r.estimatedCost) {
-      bits.push('<span class="live-cost">\u00b7 ' + FMT.money(r.estimatedCost) + '</span>');
+      bits.push('<span class="live-cost">\u00b7 ' + escapeHtml(FMT.money(r.estimatedCost)) + '</span>');
     }
     line += bits.join(' ');
     var badges = '';
@@ -476,7 +574,7 @@
     if (r.cacheHit) badges += '<span class="badge badge-blueGrey">cache</span>';
     if (badges) line += ' ' + badges;
     if (r.error) line += '<span class="live-err">' + escapeHtml(r.error) + '</span>';
-    return '<div class="live-row' + (i === 0 ? ' live-row-enter' : '') + '" data-i="' + i + '">' + line + '</div>';
+    return '<div class="live-row' + (i === 0 ? ' live-row-enter' : '') + '" data-key="' + escapeHtml(reqKey(r)) + '" data-i="' + i + '">' + line + '</div>';
   }
 
   // accountName resolves a request's accountId to the display name (fallback
@@ -539,7 +637,7 @@
         api.post('/api/requests/' + encodeURIComponent(r.id) + '/replay').then(function (res) {
           if (res && res.ok) toast('Replay ok (status ' + res.status + ')', 'success');
           else toast('Replay failed (status ' + (res && res.status || '?') + ')', 'error');
-          state.refresh();
+          state.refreshQuiet();
         }).catch(function (e) {
           toast('Replay failed: ' + ((e && e.data && e.data.error) || (e && e.message) || 'error'), 'error');
         }).finally(function () { btn.disabled = false; });
@@ -547,6 +645,35 @@
       row.appendChild(btn);
     }
     return row;
+  }
+
+  function vpnBadgeForAccount(a) {
+    // Reads state.vpn[account.id] → chip: error / egress / connected / connecting.
+    // Duplicate detection: same egress as another account → red badge.
+    var vs = null;
+    if (state.vpnFor) vs = state.vpnFor(a.id);
+    else if (state.data && state.data.vpn) vs = state.data.vpn[a.id];
+    if (!vs) return '';
+    var egress = vs.egressIp || vs.egressIP || '';
+    var errMsg = vs.error || '';
+    if (errMsg) return '<span class="badge badge-red" title="' + escapeHtml(errMsg) + '">VPN: error</span>';
+    if (egress) {
+      var dup = false;
+      var vpns = (state.data && state.data.vpn) || {};
+      var count = 0;
+      for (var k in vpns) if (Object.prototype.hasOwnProperty.call(vpns, k)) {
+        var v = vpns[k];
+        var ip = v && (v.egressIp || v.egressIP || '');
+        if (ip === egress) count++;
+      }
+      dup = count > 1;
+      var cls = dup ? 'badge-red' : 'badge-teal';
+      var title = dup ? 'Duplicate IP — VPNs should differ: ' + egress : egress;
+      return '<span class="badge ' + cls + '" title="' + escapeHtml(title) + '">' + escapeHtml(egress) + '</span>';
+    }
+    if (vs.connected) return '<span class="badge badge-green">VPN: connected</span>';
+    if (vs.enabled) return '<span class="badge badge-amber">VPN: connecting\u2026</span>';
+    return '';
   }
 
   function accountCard(a, d) {
@@ -557,11 +684,15 @@
 
     var providerLabel = (a.provider === 'commandcode') ? 'Command Code' : 'OpenCode Go';
     var providerCls = (a.provider === 'commandcode') ? 'badge-indigo' : 'badge-teal';
+    var gvEnabled = !!(d && d.settings && d.settings.globalVpn && d.settings.globalVpn.enabled);
+    var vpnBadge = '';
+    if (gvEnabled) vpnBadge = vpnBadgeForAccount(a);
+    else if (a.vpn && a.vpn.enabled) vpnBadge = vpnBadgeForAccount(a);
 
-    var html = '<div class="' + cls + '">';
+    var html = '<div class="' + cls + '" data-aid="' + escapeHtml(a.id) + '">';
     html += '<div class="account-head">';
     html += '<div class="account-name-wrap"><span class="account-name">' + escapeHtml(a.name) + '</span>';
-    html += ' <span class="badge ' + providerCls + '">' + escapeHtml(providerLabel) + '</span></div>';
+    html += ' <span class="badge ' + providerCls + '">' + escapeHtml(providerLabel) + '</span>' + (vpnBadge ? ' ' + vpnBadge : '') + '</div>';
     html += '<span class="badge ' + statusBadgeCls(stateName) + '">' + escapeHtml(stateName) + '</span></div>';
     html += '<div class="account-key">' + escapeHtml(a.keyMasked || '') + '</div>';
 
@@ -572,7 +703,7 @@
       var level = FMT.quotaLevel(win.percent, win.status);
       var est = FMT.dollarEstimate(win, name);
       html += '<div class="gauge-cell">';
-      html += '<div class="gauge-wrap" data-gauge="' + name + '" data-percent="' + (win.percent || 0) + '"></div>';
+      html += '<div class="gauge-wrap" data-gauge="' + name + '" data-percent="' + escapeHtml(String(win.percent || 0)) + '"></div>';
       html += '<div class="gauge-label">' + FMT.windowLabel(name) + '</div>';
       html += '<div class="gauge-est">' + (est ? escapeHtml(est) : '<span class="muted">\u2014</span>') + '</div>';
       html += '<div class="gauge-count">' + escapeHtml(FMT.countdown(win.resetsAt)) + '</div>';
@@ -606,6 +737,19 @@
   function wireDashboard() {
     var retry = $('#err-retry');
     if (retry) retry.addEventListener('click', function () { state.refresh(); });
+    var sel = $('#dash-preferred');
+    if (sel) sel.addEventListener('change', function () {
+      var v = sel.value;
+      var cur = state.data;
+      var rules = (cur && cur.routing && cur.routing.rules) || [];
+      api.put('/api/routing', { rules: rules, preferred: v }).then(function () {
+        return state.refresh();
+      }).then(function () {
+        toast(v ? 'Preferred set' : 'Preferred cleared \u2014 auto', 'success');
+      }).catch(function (e) {
+        toast('Preferred failed: ' + ((e && e.data && e.data.error) || 'error'), 'error');
+      });
+    });
     var recheck = $('#dash-recheck');
     if (recheck) recheck.addEventListener('click', function () {
       api.post('/api/actions/recheck').then(function () { return state.refresh(); })
@@ -615,11 +759,142 @@
     var openLog = $('[data-action="open-log"]');
     if (openLog) openLog.addEventListener('click', openRequestLog);
     // Mount gauges.
-    $$('#view .gauge-wrap').forEach(function (wrap) {
-      var pct = Number(wrap.getAttribute('data-percent')) || 0;
-      var g = Gauge(pct, { size: 72, stroke: 7, className: 'gauge-' + FMT.quotaLevel(pct, 'ok') });
-      wrap.appendChild(g);
+    $$('#view .gauge-wrap').forEach(mountGauge);
+  }
+
+  // mountGauge renders one gauge SVG into a .gauge-wrap from its data-percent.
+  function mountGauge(wrap) {
+    var pct = Number(wrap.getAttribute('data-percent')) || 0;
+    var g = Gauge(pct, { size: 72, stroke: 7, className: 'gauge-' + FMT.quotaLevel(pct, 'ok') });
+    wrap.appendChild(g);
+  }
+
+  // ------------------------------------------------------------------
+  // Dashboard in-place patch (live SSE updates without full re-render)
+  // ------------------------------------------------------------------
+
+  // reqKey is a stable identity for a request record (id when captured, else
+  // a composite of its immutable fields).
+  function reqKey(r) {
+    return r.id || (r.time + '|' + (r.model || '') + '|' + (r.accountId || '') + '|' + r.status + '|' + (r.latencyMs || 0));
+  }
+
+  // stampDashboardCards records each rendered account card's HTML fingerprint
+  // so the live patcher only swaps cards whose content actually changed.
+  function stampDashboardCards(d) {
+    var grid = $('.account-grid', viewEl);
+    if (!grid) return;
+    var accs = (d && d.accounts) || [];
+    $$('.account-card', grid).forEach(function (card, i) {
+      if (accs[i]) card._fp = accountCard(accs[i], d);
     });
+  }
+
+  // patchDashboard updates the dashboard in place: account cards are replaced
+  // only when their content actually changed, live rows are prepended
+  // incrementally, and the routing summary line is refreshed as text. Any
+  // structural mismatch (account added/removed/reordered) falls back to a
+  // full render. Returns true when patched.
+  function patchDashboard(d) {
+    var grid = $('.account-grid', viewEl);
+    var accs = (d && d.accounts) || [];
+    if (!grid) {
+      // Empty-state / error markup on screen but accounts exist now, or the
+      // view was never rendered — fall back to a full render.
+      if (accs.length) renderView(false);
+      return true;
+    }
+    var cards = $$('.account-card', grid);
+    var domIds = cards.map(function (c) { return c.getAttribute('data-aid'); });
+    var wantIds = accs.map(function (a) { return a.id; });
+    if (domIds.join('\u0000') !== wantIds.join('\u0000')) {
+      renderView(false); // membership/order changed → structural
+      return true;
+    }
+    accs.forEach(function (a, i) {
+      var html = accountCard(a, d);
+      var el = cards[i];
+      if (el._fp === html) return; // unchanged → don't touch the DOM
+      el._fp = html;
+      var tpl = document.createElement('template');
+      tpl.innerHTML = html.trim();
+      var fresh = tpl.content.firstChild;
+      if (!fresh) return;
+      fresh._fp = html;
+      el.replaceWith(fresh);
+      $$('.gauge-wrap', fresh).forEach(mountGauge);
+    });
+    patchLiveRows(d);
+    // Routing summary line (icon + text).
+    var rs = $('.routing-summary .muted', viewEl);
+    if (rs) {
+      var sum = icon('split', 16) + ' ' + escapeHtml(state.routingSummary(d));
+      if (rs._fp !== sum) {
+        rs._fp = sum;
+        rs.innerHTML = sum;
+      }
+    }
+    return true;
+  }
+
+  // patchLiveRows incrementally updates the live feed: new requests are
+  // prepended (with the enter animation), unchanged rows stay in place (no
+  // tear-down, no blink), rows beyond the visible 6 are dropped. When the
+  // record set changed in a non-prepend way, the rows are rebuilt.
+  function patchLiveRows(d) {
+    var card = $('.live-card', viewEl);
+    if (!card) return;
+    var marker = $('.live-rows', card);
+    var reqs = (d && d.requests) || [];
+    if (marker) marker.setAttribute('data-count', String(reqs.length));
+    var want = reqs.slice(0, 6);
+    var have = $$('.live-row', card);
+    var haveKeys = have.map(function (el) { return el.getAttribute('data-key'); });
+    var wantKeys = want.map(reqKey);
+    var tpl = document.createElement('template');
+
+    // Find the offset at which the existing rows line up with the new list
+    // (new arrivals shift existing rows down: want = [new..., have...]).
+    var offset = -1;
+    if (have.length > 0) {
+      for (var o = 0; o <= wantKeys.length - haveKeys.length && offset < 0; o++) {
+        var match = true;
+        for (var i = 0; i < haveKeys.length; i++) {
+          if (wantKeys[o + i] !== haveKeys[i]) { match = false; break; }
+        }
+        if (match) offset = o;
+      }
+    }
+
+    if (offset > 0 || (offset === 0 && haveKeys.length === wantKeys.length)) {
+      // Existing rows still valid: prepend only the newly arrived rows.
+      var newOnes = want.slice(0, offset);
+      if (newOnes.length && have[0]) {
+        var html = '';
+        newOnes.forEach(function (r, i) { html += liveRow(r, i); });
+        tpl.innerHTML = html;
+        var nodes = [].slice.call(tpl.content.childNodes);
+        nodes.reverse().forEach(function (n) { have[0].before(n); });
+        var first = $('.live-row', card);
+        if (first) first.classList.add('live-row-enter');
+      }
+      // Trim rows pushed beyond the visible cap.
+      $$('.live-row', card).slice(6).forEach(function (el) { el.remove(); });
+      lastLiveCount = reqs.length;
+      return;
+    }
+
+    // Empty feed or non-prepend change: rebuild all rows in place.
+    have.forEach(function (el) { el.remove(); });
+    var all = '';
+    want.forEach(function (r, i) { all += liveRow(r, i); });
+    if (all) {
+      tpl.innerHTML = all;
+      var fragNodes = [].slice.call(tpl.content.childNodes);
+      if (marker) fragNodes.forEach(function (n) { marker.after(n); marker = n; });
+      else fragNodes.forEach(function (n) { card.appendChild(n); });
+    }
+    lastLiveCount = reqs.length;
   }
 
   // The live-row enter animation fires only when a NEW request arrives (the
@@ -639,6 +914,7 @@
       if (first) first.classList.add('live-row-enter');
     }
     wireDashboard();
+    stampDashboardCards(d); // fingerprints for the live patcher
   });
 
   registerView('statistics', renderStatisticsView);
@@ -665,8 +941,56 @@
     html += accountsPane === 'users' ? usersPane(d) : providersPane(d);
     viewEl.innerHTML = html;
     wireAccountsPane();
-    if (accountsPane === 'providers') wireProvidersPane();
-    else wireUsersPane();
+    if (accountsPane === 'providers') {
+      wireProvidersPane();
+      stampAccountRows(d); // fingerprints for the live patcher
+    } else wireUsersPane();
+  }
+
+  // stampAccountRows records each rendered row's HTML fingerprint so the live
+  // patcher only replaces rows whose content actually changed.
+  function stampAccountRows(d) {
+    var list = $('[data-role="account-list"]', viewEl);
+    if (!list) return;
+    var accs = (d && d.accounts) || [];
+    var preferred = (d && d.routing && d.routing.preferred) || '';
+    $$('.account-row', list).forEach(function (row, i) {
+      if (accs[i]) row._fp = accountRow(accs[i], i, preferred);
+    });
+  }
+
+  // patchAccounts updates the providers pane in place: rows whose content
+  // (status chips, key mask, labels) is unchanged are left alone; changed
+  // rows are swapped and their drag handlers re-bound (click actions are
+  // delegated on the list container). Membership/order changes fall back to
+  // a full render. Returns true when patched.
+  function patchAccounts(d) {
+    if (accountsPane !== 'providers') return false; // users pane has no live data
+    var list = $('[data-role="account-list"]', viewEl);
+    if (!list) return false;
+    var accs = (d && d.accounts) || [];
+    var preferred = (d && d.routing && d.routing.preferred) || '';
+    var rows = $$('.account-row', list);
+    var domIds = rows.map(function (r) { return r.getAttribute('data-id'); });
+    var wantIds = accs.map(function (a) { return a.id; });
+    if (domIds.join('\u0000') !== wantIds.join('\u0000')) {
+      renderView(false); // structural change → full re-render
+      return true;
+    }
+    accs.forEach(function (a, i) {
+      var html = accountRow(a, i, preferred);
+      var el = rows[i];
+      if (el._fp === html) return; // unchanged → keep the node as-is
+      el._fp = html;
+      var tpl = document.createElement('template');
+      tpl.innerHTML = html.trim();
+      var fresh = tpl.content.firstChild;
+      if (!fresh) return;
+      fresh._fp = html;
+      el.replaceWith(fresh);
+      bindRowDrag(fresh, list);
+    });
+    return true;
   }
 
   function wireAccountsPane() {
@@ -713,12 +1037,27 @@
     var st = accountStatus(a);
     if (st === 'rate-limited') chips += '<span class="chip chip-red">rate-limited</span>';
     else if (st === 'no api access') chips += '<span class="chip chip-amber">no api access</span>';
+    // VPN chip: global mode → all accounts show VPN status; legacy per-account mode → only a.vpn.enabled.
+    var gvOn = !!(state.data && state.data.settings && state.data.settings.globalVpn && state.data.settings.globalVpn.enabled);
+    if (gvOn || (a.vpn && a.vpn.enabled)) {
+      var vs = (state.vpnFor ? state.vpnFor(a.id) : null) || (state.data && state.data.vpn ? state.data.vpn[a.id] : null);
+      var egress = vs ? (vs.egressIp || vs.egressIP || '') : '';
+      var errMsg = vs ? (vs.error || '') : '';
+      if (errMsg) chips += '<span class="chip chip-red" title="' + escapeHtml(errMsg) + '">VPN: error</span>';
+      else if (egress) chips += '<span class="chip chip-teal" title="' + escapeHtml(egress) + '">VPN: ' + escapeHtml(egress) + '</span>';
+      else if (vs && vs.connected) chips += '<span class="chip chip-green">VPN: connected</span>';
+      else if (vs && vs.enabled) chips += '<span class="chip chip-amber">VPN: connecting\u2026</span>';
+      else chips += '<span class="chip chip-teal">VPN</span>';
+    }
 
     var labels = '';
     if (!a.enabled) labels += '<span class="dt-sub muted">paused</span>';
     if (a.invalid) labels += '<span class="dt-sub err">invalid key</span>';
     if (a.noApiAccess) labels += '<span class="dt-sub err">no API access (Go plan)</span>';
 
+    // When global VPN is enabled, per-account VPN controls are hidden
+    // (tunnel is managed centrally). Keep one shield to inspect egress.
+    var showPerAccountVpn = !gvOn;
     return '<div class="account-row" draggable="true" data-id="' + escapeHtml(a.id) + '" data-i="' + i + '">' +
       '<span class="drag-handle">' + icon('drag', 18) + '</span>' +
       '<div class="ar-main">' +
@@ -726,10 +1065,12 @@
       '<div class="ar-sub"><span class="mono">' + escapeHtml(a.keyMasked || '') + '</span> ' + labels + '</div>' +
       '</div>' +
       '<div class="ar-actions">' +
+      (showPerAccountVpn ? '<button class="icon-btn" data-action="vpn" data-id="' + escapeHtml(a.id) + '" title="VPN config" aria-label="VPN config">' + icon('shield', 16) + '</button>' : '<button class="icon-btn" data-action="vpn" data-id="' + escapeHtml(a.id) + '" title="Global VPN egress" aria-label="Global VPN egress">' + icon('shield', 16) + '</button>') +
       '<button class="icon-btn" data-action="reveal" data-id="' + escapeHtml(a.id) + '" title="Reveal key" aria-label="Reveal key">' + icon('eye', 16) + '</button>' +
       '<div class="kebab-wrap">' +
       '<button class="icon-btn kebab-btn" data-action="kebab" data-id="' + escapeHtml(a.id) + '" aria-label="Account menu">' + icon('dots', 16) + '</button>' +
       '<div class="kebab-menu" hidden>' +
+      '<button class="kebab-item" data-action="vpn">' + icon('shield', 14) + ' VPN</button>' +
       '<button class="kebab-item" data-action="edit">' + icon('edit', 14) + ' Edit</button>' +
       '<button class="kebab-item" data-action="pause">' + icon(a.enabled ? 'pause' : 'play', 14) + ' ' + (a.enabled ? 'Pause' : 'Resume') + '</button>' +
       '<button class="kebab-item kebab-danger" data-action="delete">' + icon('trash', 14) + ' Delete</button>' +
@@ -738,52 +1079,58 @@
   }
 
   // wireProvidersPane binds drag-and-drop, reveal, kebab + wizard triggers.
+  // Click actions use delegation (bound once on the list container), so rows
+  // replaced by the live patcher keep working without re-wiring.
+  var providerDragId = null;
+
+  // bindRowDrag attaches the drag-and-drop handlers to one account row. Used
+  // both at render time and when the live patcher replaces a row.
+  function bindRowDrag(row, list) {
+    row.addEventListener('dragstart', function (e) {
+      providerDragId = row.getAttribute('data-id');
+      row.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', providerDragId);
+    });
+    row.addEventListener('dragend', function () {
+      row.classList.remove('dragging');
+      $$('.account-row', list).forEach(function (r) { r.classList.remove('drag-over'); });
+    });
+    row.addEventListener('dragover', function (e) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      row.classList.add('drag-over');
+    });
+    row.addEventListener('dragleave', function () {
+      row.classList.remove('drag-over');
+    });
+    row.addEventListener('drop', function (e) {
+      e.preventDefault();
+      row.classList.remove('drag-over');
+      if (!providerDragId) return;
+      var rows = $$('.account-row', list);
+      var from = rows.map(function (r) { return r.getAttribute('data-id'); }).indexOf(providerDragId);
+      var to = rows.indexOf(row);
+      if (from < 0 || to < 0 || from === to) return;
+      var order = rows.map(function (r) { return r.getAttribute('data-id'); });
+      order.splice(to, 1);
+      order.splice(from, 0, providerDragId);
+      api.put('/api/accounts/order', { order: order }).then(function () {
+        state.refreshQuiet();
+        toast('Priority order saved', 'success');
+      }).catch(function (e) {
+        toast('Reorder failed: ' + ((e && e.data && e.data.error) || 'error'), 'error');
+      });
+    });
+  }
+
   function wireProvidersPane() {
     var add = $('#acct-add');
     if (add) add.addEventListener('click', function () { openAccountWizard(null); });
 
     var list = $('[data-role="account-list"]');
     if (!list) return;
-    var dragId = null;
-
-    $$('.account-row', list).forEach(function (row) {
-      row.addEventListener('dragstart', function (e) {
-        dragId = row.getAttribute('data-id');
-        row.classList.add('dragging');
-        e.dataTransfer.effectAllowed = 'move';
-        e.dataTransfer.setData('text/plain', dragId);
-      });
-      row.addEventListener('dragend', function () {
-        row.classList.remove('dragging');
-        $$('.account-row', list).forEach(function (r) { r.classList.remove('drag-over'); });
-      });
-      row.addEventListener('dragover', function (e) {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
-        row.classList.add('drag-over');
-      });
-      row.addEventListener('dragleave', function () {
-        row.classList.remove('drag-over');
-      });
-      row.addEventListener('drop', function (e) {
-        e.preventDefault();
-        row.classList.remove('drag-over');
-        if (!dragId) return;
-        var rows = $$('.account-row', list);
-        var from = rows.map(function (r) { return r.getAttribute('data-id'); }).indexOf(dragId);
-        var to = rows.indexOf(row);
-        if (from < 0 || to < 0 || from === to) return;
-        var order = rows.map(function (r) { return r.getAttribute('data-id'); });
-        order.splice(to, 1);
-        order.splice(from, 0, dragId);
-        api.put('/api/accounts/order', { order: order }).then(function () {
-          state.refresh();
-          toast('Priority order saved', 'success');
-        }).catch(function (e) {
-          toast('Reorder failed: ' + ((e && e.data && e.data.error) || 'error'), 'error');
-        });
-      });
-    });
+    $$('.account-row', list).forEach(function (row) { bindRowDrag(row, list); });
 
     // Row-level icon buttons (delegated — rows re-render on reorder).
     list.addEventListener('click', function (e) {
@@ -794,12 +1141,13 @@
       var action = btn.getAttribute('data-action');
       var acct = state.accountById(id);
       if (!acct) return;
-      if (action === 'reveal') revealKey(acct);
+      if (action === 'vpn') openAccountVPNConfig(acct);
+      else if (action === 'reveal') revealKey(acct);
       else if (action === 'kebab') toggleKebab(btn);
       else if (action === 'edit') openAccountWizard(acct);
       else if (action === 'pause') {
         api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
-          state.refresh();
+          state.refreshQuiet();
           toast(acct.enabled ? 'Account paused' : 'Account resumed', 'success');
         }).catch(function (err) {
           toast('Update failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
@@ -810,7 +1158,7 @@
         }).then(function (ok) {
           if (!ok) return;
           api.del('/api/accounts/' + encodeURIComponent(acct.id)).then(function () {
-            state.refresh();
+            state.refreshQuiet();
             toast('Account deleted', 'success');
           }).catch(function (err) {
             toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
@@ -830,10 +1178,11 @@
         if (!acct) return;
         menu.hidden = true;
         var action = item.getAttribute('data-action');
-        if (action === 'edit') openAccountWizard(acct);
+        if (action === 'vpn') openAccountVPNConfig(acct);
+        else if (action === 'edit') openAccountWizard(acct);
         else if (action === 'pause') {
           api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
-            state.refresh();
+            state.refreshQuiet();
             toast(acct.enabled ? 'Account paused' : 'Account resumed', 'success');
           }).catch(function (err) {
             toast('Update failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
@@ -844,7 +1193,7 @@
           }).then(function (ok) {
             if (!ok) return;
             api.del('/api/accounts/' + encodeURIComponent(acct.id)).then(function () {
-              state.refresh();
+              state.refreshQuiet();
               toast('Account deleted', 'success');
             }).catch(function (err) {
               toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
@@ -869,11 +1218,129 @@
     if (menu) menu.hidden = open;
   }
 
+  // ------------------------------------------------------------------
+  // Per-account VPN config modal (T6 — file picker via FileReader).
+  // Global VPN mode hijacks this: when globalVpn.enabled, the modal is
+  // read-only and explains that VPN is managed globally.
+  // ------------------------------------------------------------------
+  function openAccountVPNConfig(acct) {
+    var gv = (state.data && state.data.settings && state.data.settings.globalVpn) || null;
+    if (gv && gv.enabled) {
+      var note = document.createElement('div');
+      note.innerHTML = '<p class="confirm-text">VPN is managed globally. Disable Global VPN in Settings to configure per-account VPN.</p>' +
+        '<div class="setting-note muted" style="margin-top:8px">Global: ' + escapeHtml(gv.authUser || '') + ' \u00b7 ' + (gv.hasAuth ? 'credentials saved' : 'no credentials') + '</div>' +
+        (function () {
+          var vs2 = (state.vpnFor ? state.vpnFor(acct.id) : null) || (state.data && state.data.vpn ? state.data.vpn[acct.id] : null);
+          if (!vs2) return '';
+          if (vs2.error) return '<div class="field-error">' + escapeHtml(vs2.error) + '</div>';
+          var e = vs2.egressIp || vs2.egressIP || '';
+          if (e) return '<div class="setting-note">Egress: <span class="badge badge-teal">' + escapeHtml(e) + '</span></div>';
+          if (vs2.connected) return '<div class="setting-note"><span class="badge badge-green">connected</span></div>';
+          if (vs2.enabled) return '<div class="setting-note"><span class="badge badge-amber">connecting\u2026</span></div>';
+          return '';
+        }());
+      openModal('VPN \u2014 ' + acct.name, note, { width: '480px' });
+      return;
+    }
+    var vpn = acct.vpn || { enabled: false };
+    var ovpnText = null; // non-null when user picked a new file
+    var holder = document.createElement('div');
+    var vs = (state.vpnFor ? state.vpnFor(acct.id) : null) || (state.data && state.data.vpn ? state.data.vpn[acct.id] : null);
+    var statusHtml = (function () {
+      if (!vs) return '<span class="muted">disabled</span>';
+      if (vs.error) return '<span class="badge badge-red" title="' + escapeHtml(vs.error) + '">error: ' + escapeHtml(String(vs.error).slice(0, 80)) + '</span>';
+      var egress = vs.egressIp || vs.egressIP || '';
+      if (egress) return '<span class="badge badge-teal">' + escapeHtml(egress) + '</span> <span class="muted">connected</span>';
+      if (vs.connected) return '<span class="badge badge-green">connected</span>';
+      if (vs.enabled) return '<span class="badge badge-amber">connecting\u2026</span>';
+      return '<span class="muted">disabled</span>';
+    }());
+    var ovpnLabel = (vpn.ovpnSet || vpn.hasOvpn) ? 'configured on core (redacted)' : 'not set';
+    holder.innerHTML =
+      '<div class="field"><label class="field-label">VPN for ' + escapeHtml(acct.name) + ' — status: ' + statusHtml + '</label></div>' +
+      '<div class="field"><label class="field-label">Enabled</label>' +
+      '<label class="switch" style="display:inline-flex;align-items:center;gap:8px"><input type="checkbox" id="vpn-enabled"' + (vpn.enabled ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="field"><label class="field-label">OVPN file (.ovpn)</label>' +
+      '<div class="setting-note muted" id="vpn-ovpn-label">' + escapeHtml(ovpnLabel) + '</div>' +
+      '<input type="file" id="vpn-ovpn-file" accept=".ovpn" style="margin-top:6px;max-width:100%">' +
+      '<div class="setting-note muted" id="vpn-ovpn-picked" hidden></div></div>' +
+      '<div class="field"><label class="field-label">Auth user</label>' +
+      '<input type="text" class="field-input" id="vpn-auth-user" placeholder="Nord service username" autocomplete="off"></div>' +
+      '<div class="field"><label class="field-label">Auth pass</label>' +
+      '<input type="password" class="field-input" id="vpn-auth-pass" placeholder="Nord service password" autocomplete="new-password"></div>' +
+      '<div class="field-error" id="vpn-error" hidden></div>';
+
+    var dlg = openModal('VPN \u2014 ' + acct.name, holder, { width: '480px' });
+    var fileInput = $('#vpn-ovpn-file', holder);
+    var pickedNote = $('#vpn-ovpn-picked', holder);
+    fileInput.addEventListener('change', function () {
+      var f = fileInput.files && fileInput.files[0];
+      if (!f) { ovpnText = null; pickedNote.hidden = true; return; }
+      if (f.size > 64 * 1024) {
+        var e2 = $('#vpn-error', holder); e2.textContent = 'File too large (max 64KB)'; e2.hidden = false;
+        fileInput.value = ''; ovpnText = null; pickedNote.hidden = true; return;
+      }
+      var reader = new FileReader();
+      reader.onload = function () {
+        ovpnText = String(reader.result || '');
+        if (!ovpnText || ovpnText.indexOf('remote ') < 0 && ovpnText.indexOf('remote\t') < 0) {
+          var e3 = $('#vpn-error', holder); e3.textContent = 'OVPN must contain a remote directive'; e3.hidden = false;
+          ovpnText = null; pickedNote.hidden = true; return;
+        }
+        pickedNote.textContent = 'Picked: ' + f.name + ' (' + f.size + ' bytes)';
+        pickedNote.hidden = false;
+        var e4 = $('#vpn-error', holder); e4.hidden = true;
+      };
+      reader.onerror = function () {
+        var e5 = $('#vpn-error', holder); e5.textContent = 'Failed to read file'; e5.hidden = false;
+      };
+      reader.readAsText(f);
+    });
+
+    // Wire Save/Cancel footer.
+    var footer = document.createElement('div');
+    footer.className = 'modal-footer';
+    var cancel = document.createElement('button'); cancel.className = 'btn'; cancel.textContent = 'Cancel';
+    cancel.addEventListener('click', dlg.close);
+    var saveBtn = document.createElement('button'); saveBtn.className = 'btn btn-primary'; saveBtn.textContent = 'Save';
+    footer.appendChild(cancel); footer.appendChild(saveBtn);
+    holder.appendChild(footer);
+    saveBtn.addEventListener('click', function () {
+      var enabled = !!$('#vpn-enabled', holder).checked;
+      var authUser = ($('#vpn-auth-user', holder).value || '').trim();
+      var authPass = $('#vpn-auth-pass', holder).value || '';
+      var errEl = $('#vpn-error', holder);
+      errEl.hidden = true;
+      if (enabled) {
+        var hasExisting = !!(vpn.ovpnSet || vpn.hasOvpn);
+        var hasNew = ovpnText != null && String(ovpnText).trim() !== '';
+        if (!hasExisting && !hasNew) { errEl.textContent = 'OVPN file is required when VPN is enabled'; errEl.hidden = false; return; }
+      }
+      var payload = { id: acct.id, vpn: { enabled: enabled } };
+      if (ovpnText != null) payload.vpn.ovpn = ovvpnText;
+      if (authUser) payload.vpn.authUser = authUser;
+      if (authPass) payload.vpn.authPass = authPass;
+      // When no new OVPN was picked, omit ovpn so backend preserves the stored value (merge).
+      // Auth fields omitted when blank also preserve.
+      saveBtn.disabled = true; saveBtn.classList.add('is-loading');
+      api.put('/api/accounts', payload).then(function () {
+        dlg.close();
+        state.refreshQuiet();
+        toast('VPN saved: ' + acct.name, 'success');
+      }).catch(function (err) {
+        var msg = (err && err.data && err.data.error) || (err && err.message) || 'error';
+        errEl.textContent = 'Save failed: ' + msg; errEl.hidden = false;
+      }).finally(function () {
+        saveBtn.disabled = false; saveBtn.classList.remove('is-loading');
+      });
+    });
+  }
+
   // revealKey shows the raw key (GET /api/state?showKeys=1) or the masked form.
   function revealKey(acct) {
     var holder = document.createElement('div');
     holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
-    openModal('API key \u2014 ' + escapeHtml(acct.name), holder, { width: '480px' });
+    openModal('API key \u2014 ' + acct.name, holder, { width: '480px' });
     api.get('/api/state', { query: { showKeys: 1 } }).then(function (snap) {
       var found = null;
       (snap && snap.accounts || []).forEach(function (a) {
@@ -940,7 +1407,7 @@
           break;
         case 2:
           body = '<div class="wizard-step"><label class="field-label">API key</label>' +
-            '<input type="password" class="field-input" id="wiz-key" placeholder="' +
+            '<input type="password" class="field-input" id="wiz-key" autocomplete="new-password" placeholder="' +
             (isEdit ? 'Leave blank to keep the current key' : (state2.provider === 'commandcode' ? 'Command Code API key' : 'sk-\u2026 (OpenCode Go subscription key)')) +
             '" value="' + escapeHtml(state2.key) + '"></div>';
           break;
@@ -1066,7 +1533,7 @@
       }
       function onSaved() {
         dlg.close();
-        state.refresh();
+        state.refreshQuiet();
         toast(isEdit ? 'Account updated' : 'Account added', 'success');
       }
       function onSaveErr(err) {
@@ -1172,7 +1639,7 @@
   // patchUser PATCHes only the changed fields, then refreshes + toasts.
   function patchUser(id, fields) {
     return api.patch('/api/users/' + encodeURIComponent(id), fields).then(function () {
-      state.refresh();
+      state.refreshQuiet();
       return state.data;
     });
   }
@@ -1203,7 +1670,7 @@
           if (isNaN(budget) || budget < 0) budget = 0;
           api.post('/api/users', { name: name, monthlyBudget: budget }).then(function (created) {
             toast('User created', 'success');
-            state.refresh();
+            state.refreshQuiet();
             showTokenDialog(created && created.token, 'User created \u2014 save the token', created && created.name);
           }).catch(function (err) {
             toast('Create failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
@@ -1260,10 +1727,10 @@
     var holder = document.createElement('div');
     holder.innerHTML =
       '<div class="field"><label class="field-label">Requests per minute (RPM)</label>' +
-      '<input type="number" class="field-input" id="rpm-val" min="0" step="1" value="' + (u.rpm > 0 ? u.rpm : '') + '" placeholder="0 = unlimited"></div>' +
+      '<input type="number" class="field-input" id="rpm-val" min="0" step="1" value="' + escapeHtml(String(u.rpm > 0 ? u.rpm : '')) + '" placeholder="0 = unlimited"></div>' +
       '<div class="field"><label class="field-label">Tokens per minute (TPM)</label>' +
-      '<input type="number" class="field-input" id="tpm-val" min="0" step="1" value="' + (u.tpm > 0 ? u.tpm : '') + '" placeholder="0 = unlimited"></div>';
-    openModal('Rate limits \u2014 ' + escapeHtml(u.name), holder, {
+      '<input type="number" class="field-input" id="tpm-val" min="0" step="1" value="' + escapeHtml(String(u.tpm > 0 ? u.tpm : '')) + '" placeholder="0 = unlimited"></div>';
+    openModal('Rate limits \u2014 ' + u.name, holder, {
       width: '420px',
       actions: [
         { label: 'Cancel' },
@@ -1297,7 +1764,7 @@
       '<div class="field"><label class="field-label">Denied models</label>' +
       '<textarea class="field-textarea" id="denied-val" rows="3" placeholder="Comma/space separated. Denied wins over allowed.">' +
       escapeHtml((u.deniedModels || []).join(', ')) + '</textarea></div>';
-    openModal('Model access \u2014 ' + escapeHtml(u.name), holder, {
+    openModal('Model access \u2014 ' + u.name, holder, {
       width: '420px',
       actions: [
         { label: 'Cancel' },
@@ -1321,7 +1788,7 @@
     }).then(function (ok) {
       if (!ok) return;
       api.post('/api/users/' + encodeURIComponent(u.id) + '/regenerate-token').then(function (res) {
-        state.refresh();
+        state.refreshQuiet();
         toast('Token regenerated', 'success');
         showTokenDialog(res && res.token, 'New token \u2014 shown once', u.name);
       }).catch(function (err) {
@@ -1336,7 +1803,7 @@
     }).then(function (ok) {
       if (!ok) return;
       api.del('/api/users/' + encodeURIComponent(u.id)).then(function () {
-        state.refresh();
+        state.refreshQuiet();
         toast('User deleted', 'success');
       }).catch(function (err) {
         toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
@@ -1417,7 +1884,7 @@
     if (pause) pause.addEventListener('change', function () {
       var target = pause.checked ? '/api/actions/pause' : '/api/actions/resume';
       api.post(target).then(function () {
-        state.refresh();
+        state.refreshQuiet();
         toast(pause.checked ? 'Routing paused' : 'Routing resumed', 'success');
       }).catch(function () {
         toast('Pause toggle failed', 'error');
@@ -1430,7 +1897,7 @@
       refresh.classList.add('is-loading');
       refresh.disabled = true;
       api.post('/api/actions/refresh-models').then(function (res) {
-        state.refresh();
+        state.refreshQuiet();
         toast('Catalog refreshed: ' + (res && res.count || 0) + ' models', 'success');
       }).catch(function (err) {
         toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
@@ -1455,7 +1922,7 @@
           var next = rules.filter(function (x) { return x.model !== model; });
           api.put('/api/routing', { rules: next, preferred: (d.routing && d.routing.preferred) || '' })
             .then(function () {
-              state.refresh();
+              state.refreshQuiet();
               toast('Rule removed', 'success');
             }).catch(function (err) {
               toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
@@ -1535,7 +2002,7 @@
         var full = specific.concat(wildcards);
         api.put('/api/routing', { rules: full, preferred: preferred }).then(function () {
           dlg.close();
-          state.refresh();
+          state.refreshQuiet();
           toast('Routing saved', 'success');
         }).catch(function (err) {
           toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
@@ -1609,9 +2076,20 @@
       '<div class="setting-label">Proxy port' +
       '<span class="setting-sub">Requires a core restart to take effect</span></div>' +
       '<div class="setting-control"><input type="number" class="field-input num-input" id="set-proxy-port" ' +
-      'min="1" max="65535" value="' + (proxyPort) + '"></div></div>' +
-      '<div class="mono-hint" id="set-baseurl-hint">&quot;baseURL&quot;: &quot;http://127.0.0.1:' + proxyPort + '&quot;' +
-      '<button class="icon-btn mono-copy" data-copy="http://127.0.0.1:' + proxyPort + '" title="Copy base URL" aria-label="Copy base URL">' + icon('copy', 14) + '</button></div>');
+      'min="1" max="65535" value="' + escapeHtml(String(proxyPort)) + '"></div></div>' +
+      '<div class="mono-hint" id="set-baseurl-hint">&quot;baseURL&quot;: &quot;http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '&quot;' +
+      '<button class="icon-btn mono-copy" data-copy="http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '" title="Copy base URL" aria-label="Copy base URL">' + icon('copy', 14) + '</button></div>');
+
+    // 1.5 Global VPN
+    var gv = (s.globalVpn && typeof s.globalVpn === 'object') ? s.globalVpn : {};
+    var gvHasAuth = !!gv.hasAuth;
+    html += settingsCard('Global VPN', 'shield',
+      settingsSwitchRow('set-globalvpn-enabled', 'Enable VPN for all accounts', 'One Nord service credential pair — each enabled account gets a distinct Nord exit (auto-downloaded ovpn, Docker factory). Max 3 active.', !!gv.enabled) +
+      '<div class="setting-row"><div class="setting-label">Nord service username<span class="setting-sub">Service credentials (not email)</span></div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-globalvpn-user" placeholder="service username" value="' + escapeHtml(gv.authUser || '') + '" autocomplete="off"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Nord service password<span class="setting-sub">' + (gvHasAuth ? 'Leave blank to keep saved password' : 'Service password') + '</span></div>' +
+      '<div class="setting-control"><input type="password" class="field-input" id="set-globalvpn-pass" autocomplete="new-password" placeholder="' + (gvHasAuth ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved)' : '') + '"></div></div>' +
+      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-globalvpn-save">' + icon('check', 13) + ' Save VPN</button><span class="setting-sub ml-8" id="set-globalvpn-hint">' + (gvHasAuth ? 'Credentials saved' : 'Enter service credentials and enable') + '</span></div>');
 
     // 2. Switching
     var pct = Math.round((s.switchThreshold != null ? s.switchThreshold : 0.8) * 100);
@@ -1619,9 +2097,9 @@
       '<div class="slider-head"><span class="th-label">Switch threshold</span>' +
       '<span class="th-value" id="set-threshold-val">' + pct + '%</span></div>' +
       '<input type="range" class="range" id="set-threshold" min="0.50" max="1.00" step="0.01" ' +
-      'value="' + (s.switchThreshold != null ? s.switchThreshold : 0.8) + '"></div>' +
+      'value="' + escapeHtml(String(s.switchThreshold != null ? s.switchThreshold : 0.8)) + '"></div>' +
       '<div class="setting-note">An account is skipped once any quota window reaches this percentage.</div>' +
-      '<div class="setting-row" style="margin-top:8px">' +
+      '<div class="setting-row mt-8">' +
       '<div class="setting-label">Quota poll interval</div>' +
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-poll-interval">' +
       pollOptions(s.pollIntervalSec || 60) + '</select></div></div></div>' +
@@ -1640,7 +2118,7 @@
     html += settingsCard('Response cache', 'tag', settingsSwitchRow('set-cache', 'Cache responses locally', 'Serve identical non-streaming requests from memory instead of re-billing upstream.', s.responseCache) +
       '<div class="setting-row">' +
       '<div class="setting-label">Max cache size (MB)</div>' +
-      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-cache-mb" min="1" value="' + (s.responseCacheMaxMB || 64) + '"></div></div>');
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-cache-mb" min="1" value="' + escapeHtml(String(s.responseCacheMaxMB || 64)) + '"></div></div>');
 
     // 6. Request capture & mirroring
     var mirrorOpts = '<option value="">None</option>';
@@ -1651,7 +2129,7 @@
     html += settingsCard('Request capture & mirroring', 'split', settingsSwitchRow('set-capture', 'Capture request bodies', 'Store request bodies locally so they can be replayed. Off keeps the request log content-free.', s.captureBodies) +
       '<div class="setting-row">' +
       '<div class="setting-label">Max bodies (MB)</div>' +
-      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-bodies-mb" min="1" value="' + (s.replayMaxBodiesMB || 64) + '"></div></div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-bodies-mb" min="1" value="' + escapeHtml(String(s.replayMaxBodiesMB || 64)) + '"></div></div>' +
       '<hr class="setting-divider">' +
       settingsSwitchRow('set-mirror', 'Mirror requests', 'Forward a copy of every non-streaming request to another account (best-effort).', s.mirrorEnabled) +
       '<div class="setting-row">' +
@@ -1670,8 +2148,8 @@
       '<div class="setting-control"><input type="url" class="field-input" id="set-webhook-url" placeholder="https://hooks.example.com/goproxy" value="' + escapeHtml(s.webhookURL || '') + '" autocomplete="url" spellcheck="false"></div></div>' +
       '<div class="setting-row">' +
       '<div class="setting-label">Secret<span class="setting-sub">' + (s.webhookSecretSet ? 'Leave blank to keep the current secret' : 'Optional shared secret (X-Webhook-Secret)') + '</span></div>' +
-      '<div class="setting-control"><input type="password" class="field-input" id="set-webhook-secret" placeholder="' + (s.webhookSecretSet ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (set)' : '') + '"></div></div>' +
-      '<div class="setting-note" style="margin-top:4px">Events</div>' +
+      '<div class="setting-control"><input type="password" class="field-input" id="set-webhook-secret" autocomplete="new-password" placeholder="' + (s.webhookSecretSet ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (set)' : '') + '"></div></div>' +
+      '<div class="setting-note mt-4">Events</div>' +
       '<div class="events-row" data-role="webhook-events">' + webhookEventChips(s) + '</div>');
 
     // 8. Redaction
@@ -1718,7 +2196,7 @@
       '<div class="setting-control"><input type="number" class="field-input num-input" id="set-ta-ttl" min="0" max="365" placeholder="0" value="' + escapeHtml(ta.retentionTtlDays || 0) + '"></div></div>' +
       '<div class="setting-row">' +
       '<button type="button" class="btn btn-secondary btn-sm" id="set-ta-purge">' + icon('trash', 13) + ' Purge retained originals</button>' +
-      '<span class="setting-sub" style="margin-left:8px">Report-first; deletes only stored .result files</span></div>');
+      '<span class="setting-sub ml-8">Report-first; deletes only stored .result files</span></div>');
 
     // 9. Kill switch
     html += settingsCard('Kill switch', 'power', '<div class="kill-switch">' +
@@ -1736,21 +2214,27 @@
       '<input type="file" id="set-import-file" accept=".json,application/json" hidden>');
 
     // 11. Observability
-    var metricsUrl = 'http://127.0.0.1:' + adminPort + (d && d.metricsPath || '/api/metrics') + '?token=' + (api.getSession() || '<session>');
+    var metricsPath = escapeHtml((d && d.metricsPath) || '/api/metrics');
+    var metricsAdminPort = escapeHtml(String(adminPort));
+    // The full URL (with the live session token) is only used for copy-to-
+    // clipboard; the DISPLAYED url masks the token so it can't be shoulder-
+    // surfed off the settings screen.
+    var metricsUrlCopy = 'http://127.0.0.1:' + adminPort + ((d && d.metricsPath) || '/api/metrics') + '?token=' + (api.getSession() || '<session>');
+    var metricsUrlShown = 'http://127.0.0.1:' + adminPort + ((d && d.metricsPath) || '/api/metrics') + '?token=\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022';
     html += settingsCard('Observability', 'chart', '<div class="setting-row">' +
       '<div class="setting-label">Metrics endpoint<span class="setting-sub">Read-only \u2014 copy to scrape</span></div>' +
-      '<button class="btn btn-secondary btn-sm" data-copy="' + escapeHtml(metricsUrl) + '" title="Copy metrics URL">' + icon('copy', 13) + ' Copy</button></div>' +
-      '<div class="mono-hint" style="margin-top:4px" id="set-metrics-url">' + escapeHtml(metricsUrl) + '</div>' +
+      '<button class="btn btn-secondary btn-sm" data-copy="' + escapeHtml(metricsUrlCopy) + '" title="Copy metrics URL">' + icon('copy', 13) + ' Copy</button></div>' +
+      '<div class="mono-hint mt-4" id="set-metrics-url">' + escapeHtml(metricsUrlShown) + '</div>' +
       '<div class="setting-note">Prometheus scrape config:</div>' +
-      '<div class="scrape-snippet">scrape_configs:\n  - job_name: goproxy\n    metrics_path: ' + (d && d.metricsPath || '/api/metrics') + '\n    scheme: http\n    static_configs:\n      - targets: ["127.0.0.1:' + adminPort + '"]\n    params:\n      token: ["&lt;admin-token&gt;"]</div>');
+      '<div class="scrape-snippet">scrape_configs:\n  - job_name: goproxy\n    metrics_path: ' + metricsPath + '\n    scheme: http\n    static_configs:\n      - targets: ["127.0.0.1:' + metricsAdminPort + '"]\n    params:\n      token: ["&lt;admin-token&gt;"]</div>');
 
     // 12. Core
     html += settingsCard('Core', 'gear', '<div class="dl-row">' +
       '<span class="dl-label">Core daemon</span>' +
-      '<span class="dl-value mono">goproxyd v' + escapeHtml(d && d.version || 'dev') + ' \u00b7 admin ' + adminPort + '</span></div>' +
+      '<span class="dl-value mono">goproxyd v' + escapeHtml(d && d.version || 'dev') + ' \u00b7 admin ' + escapeHtml(String(adminPort)) + '</span></div>' +
       '<div class="dl-row">' +
       '<span class="dl-label">Data directory</span>' +
-      '<span class="dl-value mono" style="word-break:break-all" id="set-data-dir">' + escapeHtml(dataDirLabel()) + '</span>' +
+      '<span class="dl-value mono break-all" id="set-data-dir">' + escapeHtml(dataDirLabel()) + '</span>' +
       '<button class="icon-btn" data-copy="' + escapeHtml(dataDirLabel()) + '" title="Copy data directory" aria-label="Copy data directory">' + icon('copy', 14) + '</button></div>');
 
     html += '</div>';
@@ -1840,7 +2324,7 @@
       'mirrorAccountId', 'mirrorModelOverride', 'mirrorEndpoint',
       'replayMaxBodiesMB', 'redactEnabled', 'redactPatterns',
       'redactReplacement', 'webhookURL', 'webhookSecret', 'webhookEvents',
-      'proxyBind', 'visionBridge', 'toolResultAging'
+      'proxyBind', 'visionBridge', 'toolResultAging', 'globalVpn'
     ];
     function settingsPayload() {
       var src = baseSettings();
@@ -1854,6 +2338,13 @@
       var next = settingsPayload();
       Object.keys(patch).forEach(function (k) { next[k] = patch[k]; });
       return api.put('/api/settings', next).then(function () {
+        // Force re-render even if a toggle still has focus: the checkbox
+        // change must be visible immediately. The global onState guard now
+        // exempts checkbox/radio, but blurring here makes it explicit and
+        // also covers the save-via-button path.
+        try {
+          if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+        } catch (_) {}
         return state.refresh();
       }).then(function () {
         toast('Saved', 'success');
@@ -1950,6 +2441,10 @@
         var v = parseInt(el.value, 10);
         if (isNaN(v) || v < 1) {
           toast('Value must be at least 1 MB', 'error');
+          // Reset to the last good value (don't leave invalid input sitting
+          // in the field).
+          var s = (state.data && state.data.settings) || {};
+          el.value = (id === 'set-cache-mb' ? s.responseCacheMaxMB : s.replayMaxBodiesMB) || 64;
           return;
         }
         saveSettings(id === 'set-cache-mb' ? { responseCacheMaxMB: v } : { replayMaxBodiesMB: v });
@@ -1990,16 +2485,26 @@
       });
     }
     var webhookSecret = $('#set-webhook-secret');
-    if (webhookSecret) webhookSecret.addEventListener('change', function () {
-      var v = webhookSecret.value.trim();
-      // Empty submit keeps the current secret (server-side preservation); only
-      // send a non-empty value explicitly.
-      if (v) {
-        saveSettings({ webhookSecret: v }).then(function () {
-          webhookSecret.value = '';
-        });
-      }
-    });
+    if (webhookSecret) {
+      // Autofill armor: password managers can stuff this field without any
+      // user intent; only an actual keystroke (input event) marks it dirty,
+      // and only a dirty non-empty value is saved as the new secret.
+      var secretDirty = false;
+      webhookSecret.addEventListener('input', function () { secretDirty = true; });
+      webhookSecret.addEventListener('change', function () {
+        var v = webhookSecret.value.trim();
+        // Empty submit keeps the current secret (server-side preservation);
+        // only send a non-empty value that the user actually typed.
+        if (v && secretDirty) {
+          saveSettings({ webhookSecret: v }).then(function () {
+            webhookSecret.value = '';
+            secretDirty = false;
+          });
+        } else if (!v) {
+          secretDirty = false;
+        }
+      });
+    }
 
     // --- webhook event chips ---
     $$('.events-row[data-role="webhook-events"] .chip').forEach(function (chip) {
@@ -2013,6 +2518,65 @@
         saveSettings({ webhookEvents: base });
       });
     });
+
+    // --- global VPN ---
+    (function () {
+      var en = $('#set-globalvpn-enabled');
+      var user = $('#set-globalvpn-user');
+      var pass = $('#set-globalvpn-pass');
+      var save = $('#set-globalvpn-save');
+      var hint = $('#set-globalvpn-hint');
+      if (save) save.addEventListener('click', function () {
+        var enabled = en ? !!en.checked : false;
+        var u = user ? user.value.trim() : '';
+        var p = pass ? pass.value : '';
+        var cur = (state.data && state.data.settings && state.data.settings.globalVpn) || {};
+        var hasAuth = !!cur.hasAuth;
+        if (enabled && !u) { toast('Nord service username is required', 'error'); return; }
+        if (enabled && !p && !hasAuth) { toast('Nord service password is required', 'error'); return; }
+        var gv = { enabled: enabled };
+        if (u) gv.authUser = u;
+        else if (cur.authUser) gv.authUser = cur.authUser;
+        if (p) gv.authPass = p;
+        // blank pass + hasAuth → omit so server preserves
+        saveSettings({ globalVpn: gv }).then(function () {
+          if (hint) hint.textContent = 'Saved';
+          if (pass) { pass.value = ''; }
+        });
+      });
+      // Also save on toggle change alone (when creds already saved).
+      // Blur so the global onState full re-render isn't suppressed by the
+      // activeElement guard (it skips full renders while an INPUT has focus
+      // to preserve typing — correct for text fields but not for toggles).
+      if (en) en.addEventListener('change', function (ev) {
+        var checked = ev && ev.target ? !!ev.target.checked : !!en.checked;
+        var cur = (state.data && state.data.settings && state.data.settings.globalVpn) || {};
+        var hasAuth = !!cur.hasAuth;
+        var hasUser = !!(cur.authUser);
+        if (checked && (!hasAuth || !hasUser)) {
+          toast('Enter username and password first', 'error');
+          en.checked = false;
+          return;
+        }
+        // Release focus so the post-save state.refresh() can re-render
+        // the settings grid (showing enabled:false and teardown state).
+        // Capture checked first — blur does not change it but we read from
+        // the event to avoid any stale reference.
+        try { en.blur(); } catch (_) {}
+        if (document.activeElement && document.activeElement.blur) {
+          try { document.activeElement.blur(); } catch (_) {}
+        }
+        var u = user ? user.value.trim() : '';
+        var gv = { enabled: checked };
+        if (u) gv.authUser = u;
+        else if (cur.authUser) gv.authUser = cur.authUser;
+        var p = pass ? pass.value : '';
+        if (p) gv.authPass = p;
+        // blank pass → omit so server preserves saved secret (disable must
+        // not require re-typing)
+        saveSettings({ globalVpn: gv });
+      });
+    })();
 
     // --- redaction replacement + patterns ---
     var redactRepl = $('#set-redact-repl');
@@ -2121,7 +2685,7 @@
     if (kill) kill.addEventListener('change', function () {
       var target = kill.checked ? '/api/actions/pause' : '/api/actions/resume';
       api.post(target).then(function () {
-        state.refresh();
+        state.refreshQuiet();
         toast(kill.checked ? 'Routing paused' : 'Routing resumed', 'success');
       }).catch(function () {
         toast('Pause toggle failed', 'error');
@@ -2158,6 +2722,12 @@
       importFile.addEventListener('change', function () {
         var file = importFile.files && importFile.files[0];
         if (!file) return;
+        // Destructive: the import REPLACES the entire config. Confirm before
+        // reading/POSTing the file.
+        if (!window.confirm('Import "' + file.name + '"? This REPLACES the entire current config (accounts, routing, settings, prices).')) {
+          importFile.value = '';
+          return;
+        }
         var reader = new FileReader();
         reader.onload = function () {
           var raw = String(reader.result || '');
@@ -2683,14 +3253,14 @@
 
     // protocol & endpoints
     html += '<div class="dl-section"><div class="dl-section-label">Protocol &amp; endpoints</div>' +
-      '<div class="dl-row" style="border:none;padding-top:0">' +
+      '<div class="dl-row row-flat">' +
       '<span class="dl-label">Protocol</span>' +
       '<span class="dl-value"><span class="protocol-chip proto-' + (proto === 'responses' ? 'indigo' : proto === 'messages' ? 'amber' : 'blueGrey') + '">' +
-      escapeHtml(proto) + '</span>' + (sdk ? ' <span class="tier-chip" style="background:var(--surface-2)">' + escapeHtml(sdk) + '</span>' : '') + '</span></div>' +
-      '<div class="dl-row" style="border:none;padding-top:0"><span class="dl-label">Local (this proxy)</span>' +
-      '<span class="dl-value mono dl-endpoint">http://127.0.0.1:' + proxyPort + '/v1/' +
+      escapeHtml(proto) + '</span>' + (sdk ? ' <span class="tier-chip chip-muted">' + escapeHtml(sdk) + '</span>' : '') + '</span></div>' +
+      '<div class="dl-row row-flat"><span class="dl-label">Local (this proxy)</span>' +
+      '<span class="dl-value mono dl-endpoint">http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '/v1/' +
       (proto === 'responses' ? 'responses' : proto === 'messages' ? 'messages' : 'chat/completions') + '</span></div>' +
-      '<div class="dl-row" style="border:none;padding-top:0"><span class="dl-label">Upstream</span>' +
+      '<div class="dl-row row-flat"><span class="dl-label">Upstream</span>' +
       '<span class="dl-value mono dl-endpoint">' + escapeHtml(endpoint || 'https://api.commandcode.ai/alpha/generate') + '</span></div></div>';
 
     // pricing
@@ -2712,7 +3282,7 @@
       });
       html += '</div>';
       var u = (tiers[0] && tiers[0].u) || 0;
-      html += '<div class="dl-row dl-em-row" style="border-top:1px solid var(--border);margin-top:6px">' +
+      html += '<div class="dl-row dl-em-row dl-em-divider">' +
         '<span class="dl-label">Monthly usage allowance</span>' +
         '<span class="dl-value dl-em">' + fmtPrice(u) + '</span></div>';
     } else if (price) {
@@ -2720,7 +3290,7 @@
         '<div class="dl-row"><span class="dl-label">Output</span><span class="dl-value">' + fmtPrice(price.output) + '</span></div>' +
         '<div class="dl-row"><span class="dl-label">Cache read</span><span class="dl-value">' + fmtPrice(price.cacheRead) + '</span></div>' +
         '<div class="dl-row"><span class="dl-label">Cache write</span><span class="dl-value">' + fmtPrice(price.cacheWrite) + '</span></div>' +
-        '<div class="dl-row dl-em-row" style="border-top:1px solid var(--border);margin-top:6px">' +
+        '<div class="dl-row dl-em-row dl-em-divider">' +
         '<span class="dl-label">Monthly usage allowance</span>' +
         '<span class="dl-value dl-em">' + fmtPrice(price.u) + '</span></div>';
     } else {
@@ -2731,13 +3301,13 @@
     // how to configure in opencode
     html += '<div class="dl-section"><div class="dl-section-label">How to configure in opencode</div>' +
       '<div class="code-block">{\n  "provider": {\n    "opencode-go": {\n      "options": {\n        "baseURL": "http://127.0.0.1:' + proxyPort + '"\n      }\n    }\n  }\n}</div>' +
-      '<div class="dl-note">Select model <code style="font-family:ui-monospace,Menlo,Consolas,monospace;background:var(--surface-2);padding:1px 5px;border-radius:5px;font-size:12px">opencode-go/' + escapeHtml(model) + '</code> in opencode.</div></div>';
+      '<div class="dl-note">Select model <code class="inline-code">opencode-go/' + escapeHtml(model) + '</code> in opencode.</div></div>';
 
     // routing
     html += '<div class="dl-section"><div class="dl-section-label">Routing</div>' +
-      '<div class="dl-row" style="border:none;padding-top:0"><span class="dl-label">Route</span>' +
+      '<div class="dl-row row-flat"><span class="dl-label">Route</span>' +
       '<span class="dl-value" id="dl-routing-label">' + escapeHtml(routing.label) + '</span></div>' +
-      (serving ? '<div class="dl-row" style="border:none;padding-top:0"><span class="dl-label">Currently served by</span>' +
+      (serving ? '<div class="dl-row row-flat"><span class="dl-label">Currently served by</span>' +
         '<span class="dl-value" id="dl-serving">' + escapeHtml(serving) + '</span></div>' : '') +
       '</div>';
 
@@ -2794,13 +3364,73 @@
     }
 
     var s = statsState.data;
-    html += kpiGrid(s);
-    html += '<div class="stats-cols">' + perUserCard(s) + perModelCard(s) + '</div>';
-    html += perUserModelCard(s);
+    var kpiHtml = kpiGrid(s);
+    var colsHtml = '<div class="stats-cols">' + perUserCard(s) + perModelCard(s) + '</div>';
+    var umHtml = perUserModelCard(s);
+    html += '<div id="stats-kpi">' + kpiHtml + '</div>';
+    html += '<div id="stats-cols">' + colsHtml + '</div>';
+    html += '<div id="stats-um">' + umHtml + '</div>';
     viewEl.innerHTML = html;
+    // Fingerprints so the 2s patcher skips unchanged sections.
+    var k = $('#stats-kpi'), c = $('#stats-cols'), u = $('#stats-um');
+    if (k) k._fp = kpiHtml;
+    if (c) c._fp = colsHtml;
+    if (u) u._fp = umHtml;
     wireStatsSegmented();
-    wireStatsCards();
+    wireStatsCards(k, c, u);
     startStatsRefresh();
+  }
+
+  // wireStatsCards binds the interactive bits inside the stats sections,
+  // scoped per section so a partial update only re-wires what it replaced.
+  function wireStatsCards(kpiEl, colsEl, umEl) {
+    if (kpiEl) {
+      var errCard = $('.kpi-card[data-kpi="errors"]', kpiEl);
+      if (errCard) errCard.addEventListener('click', function () { openErrorLog(); });
+    }
+    if (colsEl) {
+      $$('.user-row', colsEl).forEach(function (row) {
+        row.addEventListener('click', function () {
+          openUserChart(row.getAttribute('data-user'));
+        });
+      });
+    }
+    if (umEl) {
+      $$('.user-row', umEl).forEach(function (row) {
+        row.addEventListener('click', function () {
+          openUserChart(row.getAttribute('data-user'));
+        });
+      });
+    }
+  }
+
+  // patchStatistics updates the statistics sections in place (2s refresh):
+  // a section's innerHTML is replaced only when its content changed, and only
+  // the replaced section is re-wired. No full-view tear-down → no blink.
+  function patchStatistics() {
+    var s = statsState.data;
+    if (!s) return false; // loading state — the full render handles it
+    var kpiEl = $('#stats-kpi'), colsEl = $('#stats-cols'), umEl = $('#stats-um');
+    if (!kpiEl || !colsEl || !umEl) return false;
+    var kpiHtml = kpiGrid(s);
+    if (kpiEl._fp !== kpiHtml) {
+      kpiEl._fp = kpiHtml;
+      kpiEl.innerHTML = kpiHtml;
+      wireStatsCards(kpiEl, null, null);
+    }
+    var colsHtml = '<div class="stats-cols">' + perUserCard(s) + perModelCard(s) + '</div>';
+    if (colsEl._fp !== colsHtml) {
+      colsEl._fp = colsHtml;
+      colsEl.innerHTML = colsHtml;
+      wireStatsCards(null, colsEl, null);
+    }
+    var umHtml = perUserModelCard(s);
+    if (umEl._fp !== umHtml) {
+      umEl._fp = umHtml;
+      umEl.innerHTML = umHtml;
+      wireStatsCards(null, null, umEl);
+    }
+    return true;
   }
 
   // statsSegmented renders the 1h | 24h | 7d | All segmented control.
@@ -2827,18 +3457,20 @@
           b.classList.toggle('active', b === btn);
         });
         fetchStats().then(function () {
-          renderStatisticsView(state.data);
+          if (!patchStatistics()) renderStatisticsView(state.data);
         }).catch(function () {});
       });
     });
   }
 
-  // startStatsRefresh starts (or restarts) the 2s auto-refresh.
+  // startStatsRefresh starts (or restarts) the 2s auto-refresh. It patches
+  // the sections in place (never a full-view rebuild), so the numbers tick
+  // without any flicker.
   function startStatsRefresh() {
     if (statsState.timer) clearInterval(statsState.timer);
     statsState.timer = setInterval(function () {
       fetchStats().then(function () {
-        renderStatisticsView(state.data);
+        if (!patchStatistics()) renderStatisticsView(state.data);
       }).catch(function () {});
     }, 2000);
   }
@@ -2867,16 +3499,6 @@
 
   // wireStatsCards binds KPI card actions (errors → error log dialog) and
   // per-user rows (click → user usage chart dialog).
-  function wireStatsCards() {
-    var errCard = $('.kpi-card[data-kpi="errors"]');
-    if (errCard) errCard.addEventListener('click', function () { openErrorLog(); });
-    $$('#view .user-row').forEach(function (row) {
-      row.addEventListener('click', function () {
-        openUserChart(row.getAttribute('data-user'));
-      });
-    });
-  }
-
   // perUserCard renders the per-user card (sorted by requests desc).
   function perUserCard(s) {
     var users = Object.keys(s.perUser || {}).map(function (id) { return s.perUser[id]; })
@@ -2900,7 +3522,7 @@
         '<div class="avatar">' + escapeHtml((name.charAt(0) || '?').toUpperCase()) + '</div>' +
         '<div class="stat-info"><div class="stat-name">' + escapeHtml(name) + '</div>' +
         '<div class="stat-sub">' + escapeHtml(sub) + '</div></div>' +
-        '<span class="stat-trail">' + modelCount + ' models \u203a</span></div>';
+        '<span class="stat-trail">' + escapeHtml(String(modelCount)) + ' models \u203a</span></div>';
     });
     html += '</div></div>';
     return html;
@@ -2919,7 +3541,7 @@
     html += '<div class="stat-rows">';
     models.forEach(function (m) {
       var prov = providerLabel(m.provider);
-      var sub = m.requests + ' req \u00b7 ' + FMT.compact(m.tokens) + ' tok (in ' +
+      var sub = escapeHtml(String(m.requests)) + ' req \u00b7 ' + FMT.compact(m.tokens) + ' tok (in ' +
         FMT.compact(m.tokensIn) + ' / out ' + FMT.compact(m.tokensOut) + ') \u00b7 ' +
         FMT.latency(m.avgLatencyMs) + ' avg \u00b7 ' + m.errorRequests + ' errors';
       html += '<div class="stat-row model-row">' +
@@ -2958,7 +3580,7 @@
         html += '<div class="um-row">' +
           '<span class="um-model">' + escapeHtml(state.bareModel(m.model)) + '</span>' +
           '<span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span>' +
-          '<span class="um-meta">' + m.requests + ' req \u00b7 ' + FMT.compact(m.tokens) +
+          '<span class="um-meta">' + escapeHtml(String(m.requests)) + ' req \u00b7 ' + FMT.compact(m.tokens) +
           ' tok \u00b7 ' + FMT.compact(Math.round(m.tps || 0)) + ' tok/s</span></div>';
       });
       html += '</div></details>';

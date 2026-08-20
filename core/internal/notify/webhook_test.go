@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -278,5 +279,78 @@ func TestInertWithoutURL(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n.Enabled() {
 		t.Fatalf("still enabled")
+	}
+}
+
+// TestValidateWebhookURL: scheme/host validation + link-local/unspecified IP
+// literals rejected (SSRF), loopback and private targets allowed (a local
+// notification server is legitimate; only an authenticated admin sets this).
+func TestValidateWebhookURL(t *testing.T) {
+	valid := []string{
+		"https://hooks.example.com/goproxy",
+		"http://127.0.0.1:8080/hook",
+		"http://192.168.1.10/notify",
+		"http://ntfy.local/topic",
+	}
+	for _, u := range valid {
+		if err := ValidateWebhookURL(u); err != nil {
+			t.Fatalf("valid URL %q rejected: %v", u, err)
+		}
+	}
+	invalid := []string{
+		"",
+		"ftp://example.com",
+		"not a url",
+		"http://169.254.169.254/latest/meta-data/", // cloud metadata
+		"http://0.0.0.0/hook",
+		"https://[::]/hook",
+	}
+	for _, u := range invalid {
+		if err := ValidateWebhookURL(u); err == nil {
+			t.Fatalf("invalid URL %q accepted", u)
+		}
+	}
+}
+
+// TestWebhookRefusesRedirects: the client never follows redirects — the
+// X-Webhook-Secret header must not be forwarded to a redirect target.
+func TestWebhookRefusesRedirects(t *testing.T) {
+	var leaked atomic.Int32
+	// The redirect target counts arrivals (it must never be reached).
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Webhook-Secret") != "" {
+			leaked.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(target.Close)
+	// The configured endpoint 302s to the target.
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	t.Cleanup(redirector.Close)
+
+	n := New(proxy.NewEventBus(), redirector.URL, "whsec", []string{"all.limited"}, nil)
+	t.Cleanup(n.Stop)
+	if err := n.post([]byte(`{}`)); err == nil {
+		t.Fatalf("post to a redirector succeeded, want failure (redirects not followed)")
+	}
+	if leaked.Load() != 0 {
+		t.Fatalf("secret leaked to the redirect target")
+	}
+}
+
+// TestWebhookDialGuardBlocksLinkLocal: even if a link-local target slips past
+// config validation (e.g. a hostname), the dial-time guard refuses it before
+// any connection is made.
+func TestWebhookDialGuardBlocksLinkLocal(t *testing.T) {
+	n := New(proxy.NewEventBus(), "http://169.254.169.254/latest/meta-data/", "", []string{"all.limited"}, nil)
+	t.Cleanup(n.Stop)
+	err := n.post([]byte(`{}`))
+	if err == nil {
+		t.Fatalf("post to a link-local address succeeded")
+	}
+	if !strings.Contains(err.Error(), "disallowed") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

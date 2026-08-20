@@ -173,6 +173,61 @@ class _AccountCard extends ConsumerWidget {
                     padding: const EdgeInsets.only(right: 6),
                     child: _Badge(label: 'Command Code', color: Colors.indigo),
                   ),
+                // Egress IP per-account VPN NetNS — distinct IP per account.
+                // Reads from top-level state.vpn[account.id] (account-keyed,
+                // T7), falls back to provider-keyed for legacy cores.
+                Builder(builder: (context) {
+                  Map? entry = state.vpn[account.id] as Map?;
+                  entry ??= state.vpn[account.provider.wire] as Map?;
+                  entry ??= state.settings.vpn[account.provider.wire] as Map?;
+                  final ip = entry?['egressIp'] as String? ?? '';
+                  final connected = entry?['connected'] == true;
+                  final enabled = entry?['enabled'] == true;
+                  final err = entry?['error'] as String? ?? '';
+                  if (ip.isNotEmpty) {
+                    // Distinct IP per account — highlight duplicates.
+                    final allIps = <String>[
+                      for (final m in state.vpn.values)
+                        if (m is Map && (m['egressIp'] as String?)?.isNotEmpty == true) m['egressIp'] as String,
+                      for (final m in state.settings.vpn.values)
+                        if (m is Map && (m['egressIp'] as String?)?.isNotEmpty == true) m['egressIp'] as String,
+                    ];
+                    final dup = allIps.where((x) => x == ip).length > 1;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Tooltip(
+                        message: dup ? 'Duplicate IP — VPNs should differ' : 'Egress IP for ${account.name}',
+                        child: _Badge(
+                          label: ip,
+                          color: dup ? Colors.red : Colors.teal,
+                          filled: dup,
+                        ),
+                      ),
+                    );
+                  }
+                  if (connected && ip.isEmpty) {
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: _Badge(label: 'connecting…', color: Colors.orange),
+                    );
+                  }
+                  if (err.isNotEmpty) {
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Tooltip(
+                        message: err,
+                        child: _Badge(label: 'VPN error', color: Colors.red),
+                      ),
+                    );
+                  }
+                  if (enabled) {
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: _Badge(label: 'VPN off', color: Colors.grey),
+                    );
+                  }
+                  return const SizedBox.shrink();
+                }),
                 Text(account.keyMasked,
                     style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey.shade700)),
                 const SizedBox(width: 8),

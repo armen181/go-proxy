@@ -111,21 +111,16 @@ func (s *State) RetentionEnabled() bool {
 	return s != nil && s.dir != "" && s.ttl > 0
 }
 
-// MaybeRetain decides whether the aging pass should still proceed with the
-// receipt for text and, when retention is ON, stores the original bytes.
-// It always returns true: aging must never fail a turn — on write failure the
-// original is just not retained (logged) and the receipt still ships.
+// MaybeRetain decides whether the aging pass should proceed with the receipt
+// for text and, when retention is ON, stores the original bytes.
 //
-// When retention is OFF (dir "" or ttl <= 0) it returns true immediately with
-// zero disk I/O (the default receipts-only mode).
-//
-// At a cap (R3.3: >= maxFiles files or >= maxBytes total) the store stops
-// accepting new results: this returns true WITHOUT writing and WITHOUT adding
-// to `seen`, so a later write attempt re-checks. Since GoProxy's receipts-only
-// default never needs the original, at a cap we simply skip the write and
-// proceed with the receipt — the receipt is still produced; only the original
-// isn't retained (a safe failure, never silent loss — the doc's "eligible
-// results pass through uncompacted" analog in a store that is write-only).
+// Returns true when it is safe to ship the receipt: retention is OFF (default
+// receipts-only mode — zero disk I/O), the original was already retained
+// (dedup), or it was just written successfully. Returns FALSE when retention
+// is ON but the write failed or the store is at cap — the caller must then
+// forward the request UNAGED, because shipping the receipt would destroy the
+// only copy of the original with nothing retained (R3.3/R3.8: an eligible
+// result passes through uncompacted rather than being silently lost).
 func (s *State) MaybeRetain(text string) bool {
 	if s == nil || !s.RetentionEnabled() {
 		return true
@@ -145,15 +140,13 @@ func (s *State) MaybeRetain(text string) bool {
 		s.expireLocked()
 	}
 	if s.atCapLocked() {
-		log.Printf("aging: retention at cap (%d files / %d bytes): skipping retain of %d-byte result (receipt still ships)",
+		log.Printf("aging: retention at cap (%d files / %d bytes): not retaining %d-byte result (forwarding unaged)",
 			s.files, s.bytes, len(text))
-		return true // at cap: no write, not added to seen (re-check next time)
+		return false // at cap: caller forwards uncompacted
 	}
 	if err := s.writeLocked(hash, text); err != nil {
-		// Never fail the turn: proceed with the receipt; the bytes are just
-		// not retained.
-		log.Printf("aging: retain %s: %v (proceeding with receipt)", hash, err)
-		return true
+		log.Printf("aging: retain %s: %v (forwarding unaged)", hash, err)
+		return false // write failure: caller forwards uncompacted
 	}
 	s.seen[hash] = struct{}{}
 	if len(s.seen) > seenMax {

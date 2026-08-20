@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -305,5 +306,46 @@ func TestNoAssetVersionWithoutStamp(t *testing.T) {
 	rec := do(t, Handler(), http.MethodGet, "/", "")
 	if strings.Contains(rec.Body.String(), "?v=") {
 		t.Fatalf("no ?v= expected when Version is empty")
+	}
+}
+
+// TestSecurityHeaders: every UI response carries the hardening headers (CSP,
+// nosniff, anti-framing, referrer policy).
+func TestSecurityHeaders(t *testing.T) {
+	ResetGzipCacheForTest()
+	ts := httptest.NewServer(Handler())
+	t.Cleanup(ts.Close)
+	for _, p := range []string{"/", "/index.html", "/app.js", "/some/spa/route"} {
+		resp, err := http.Get(ts.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		resp.Body.Close()
+		if got := resp.Header.Get("Content-Security-Policy"); !strings.Contains(got, "default-src 'self'") || !strings.Contains(got, "frame-ancestors 'none'") {
+			t.Fatalf("%s: CSP = %q", p, got)
+		}
+		if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("%s: missing X-Content-Type-Options", p)
+		}
+		if resp.Header.Get("X-Frame-Options") != "DENY" {
+			t.Fatalf("%s: missing X-Frame-Options", p)
+		}
+	}
+}
+
+// TestGzipCacheBounded: the per-path gzip cache cannot grow without bound —
+// the SPA fallback serves index.html for arbitrary paths, so unauthenticated
+// random-path requests must not accumulate cache entries past the cap.
+func TestGzipCacheBounded(t *testing.T) {
+	ResetGzipCacheForTest()
+	h := Gzip(Handler())
+	for i := 0; i < maxGzipCacheEntries+64; i++ {
+		r := httptest.NewRequest(http.MethodGet, "/random-path-"+strconv.Itoa(i), nil)
+		r.Header.Set("Accept-Encoding", "gzip")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+	}
+	if got := gzipCacheCount.Load(); got > maxGzipCacheEntries {
+		t.Fatalf("gzip cache entries = %d, want <= %d", got, maxGzipCacheEntries)
 	}
 }

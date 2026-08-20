@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -53,16 +54,37 @@ const modelsCacheTTL = 24 * time.Hour
 
 // Client talks to one Zen base URL.
 type Client struct {
-	baseURL  string
-	http     *http.Client
-	modelsMu sync.RWMutex
-	models   []Model
-	modelsAt time.Time
+	baseURL   string
+	transport *http.Transport
+	http      *http.Client
+	modelsMu  sync.RWMutex
+	models    []Model
+	modelsAt  time.Time
+}
+
+// Transport returns the underlying http.Transport (for VPN per-provider cloning).
+func (c *Client) Transport() *http.Transport { return c.transport }
+
+// SetDial swaps the transport's DialContext in-place and closes idle conns so
+// the next dial uses the new per-provider VPN (or direct when fn is nil).
+func (c *Client) SetDial(fn func(ctx context.Context, network, addr string) (net.Conn, error)) {
+	if c.transport != nil {
+		c.transport.DialContext = fn
+	}
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
 }
 
 // New builds a client with default settings: TLS, no overall request timeout
 // (streaming), and a 120s response-header timeout.
 func New(baseURL string) *Client {
+	return NewWithDialContext(baseURL, nil)
+}
+
+// NewWithDialContext builds a client whose transport dials via dialFn when
+// non-nil (used for per-provider NetNS VPN — host network untouched).
+func NewWithDialContext(baseURL string, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) *Client {
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
@@ -72,8 +94,12 @@ func New(baseURL string) *Client {
 		ResponseHeaderTimeout: 120 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
+	if dialFn != nil {
+		tr.DialContext = dialFn
+	}
 	return &Client{
-		baseURL: baseURL,
+		baseURL:   baseURL,
+		transport: tr,
 		http: &http.Client{
 			Transport: tr,
 		},
@@ -86,7 +112,11 @@ func NewWithClient(baseURL string, hc *http.Client) *Client {
 		baseURL = DefaultBaseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	return &Client{baseURL: baseURL, http: hc}
+	var tr *http.Transport
+	if ht, ok := hc.Transport.(*http.Transport); ok {
+		tr = ht
+	}
+	return &Client{baseURL: baseURL, transport: tr, http: hc}
 }
 
 // BaseURL returns the configured base URL.

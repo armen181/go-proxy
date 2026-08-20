@@ -291,3 +291,42 @@ func itoa(n int) string {
 	}
 	return string(digits)
 }
+
+// TestCommandToSSEReaderEmptyCompletionGuard: a 200 stream that finishes
+// without producing any content terminates with a synthesized error frame —
+// never a clean [DONE] (codex-router's empty-completion-guard; a contentless
+// success would otherwise confuse the client).
+func TestCommandToSSEReaderEmptyCompletionGuard(t *testing.T) {
+	src := strings.NewReader(`{"type":"finish","finishReason":"end_turn","totalUsage":{"inputTokens":1,"outputTokens":0}}` + "\n")
+	reader := &commandToSSEReader{src: src, conv: &upstream.CommandStreamConverter{}}
+	out, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	s := string(out)
+	if !strings.Contains(s, "empty completion") {
+		t.Fatalf("missing synthesized empty-completion error frame: %s", s)
+	}
+	if strings.Contains(s, "[DONE]") {
+		t.Fatalf("empty stream must not terminate with [DONE]: %s", s)
+	}
+}
+
+// TestCommandToSSEReaderContentStreamStillDones: a stream WITH content is
+// unaffected by the guard and terminates normally with [DONE].
+func TestCommandToSSEReaderContentStreamStillDones(t *testing.T) {
+	src := strings.NewReader(`{"type":"text-delta","text":"hi"}` + "\n" +
+		`{"type":"finish","finishReason":"end_turn","totalUsage":{"inputTokens":1,"outputTokens":1}}` + "\n")
+	reader := &commandToSSEReader{src: src, conv: &upstream.CommandStreamConverter{}}
+	out, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	s := string(out)
+	if strings.Contains(s, "empty completion") {
+		t.Fatalf("guard fired on a stream with content: %s", s)
+	}
+	if !strings.Contains(s, "data: [DONE]") {
+		t.Fatalf("content stream missing terminal [DONE]: %s", s)
+	}
+}

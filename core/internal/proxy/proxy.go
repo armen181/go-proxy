@@ -1,10 +1,13 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +54,13 @@ type Options struct {
 	// settings. The settings themselves (enabled/minBytes/frontier) come from
 	// Live().Settings.ToolResultAging on each request (live config).
 	Aging *aging.State
+	// VPNDial is deprecated per-provider fallback (kept for backward compat).
+	VPNDial func(provider string) func(ctx context.Context, network, addr string) (net.Conn, error)
+	// VPNDialAccount dials per-account VPN NetNS (per-account isolation, legacy).
+	VPNDialAccount func(accountID string) func(ctx context.Context, network, addr string) (net.Conn, error)
+	// VPNProxy returns the Docker-isolated HTTP proxy URL for an account (T1-T3 factory).
+	// When non-nil and returning (URL, true), the request goes via that proxy (Transport.Proxy).
+	VPNProxy func(accountID string) (*url.URL, bool)
 }
 
 // Server is the loopback HTTP proxy.

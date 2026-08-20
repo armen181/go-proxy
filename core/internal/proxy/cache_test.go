@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -213,5 +214,53 @@ func TestCacheToolCallsNeverStored(t *testing.T) {
 	c.Put(key, 200, "application/json", []byte(`{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`))
 	if c.Len() != 1 {
 		t.Fatalf("normal response not stored: len = %d", c.Len())
+	}
+}
+
+// TestClassifyBodyPrefix: SSE framing is decisive even when the Content-Type
+// lies; JSON bodies are decisive non-SSE; BOM/blank-line noise is tolerated;
+// inconclusive prefixes stay undecided until the budget.
+func TestClassifyBodyPrefix(t *testing.T) {
+	cases := []struct {
+		in    string
+		sse   bool
+		decis bool
+	}{
+		{"data: {\"x\":1}\n\n", true, true},
+		{"event: message\n", true, true},
+		{": keep-alive\n", true, true},
+		{"\r\n\ndata: hi\n", true, true},
+		{"\xef\xbb\xbfdata: bom\n", true, true},
+		{"{\"id\":\"chatcmpl-1\"}", false, true},
+		{"[{\"a\":1}]", false, true},
+		{"  \n\t ", false, false},
+		{"??", false, false},
+	}
+	for _, c := range cases {
+		sse, decis := classifyBodyPrefix([]byte(c.in))
+		if sse != c.sse || decis != c.decis {
+			t.Fatalf("classifyBodyPrefix(%q) = (%v,%v), want (%v,%v)", c.in, sse, decis, c.sse, c.decis)
+		}
+	}
+}
+
+// TestCacheCaptureRejectsMislabeledSSE: a 200 response claiming
+// application/json but streaming SSE frames is never cached.
+func TestCacheCaptureRejectsMislabeledSSE(t *testing.T) {
+	rec := httptest.NewRecorder()
+	cw := &cacheCaptureWriter{ResponseWriter: rec}
+	cw.Header().Set("Content-Type", "application/json")
+	cw.WriteHeader(http.StatusOK)
+	_, _ = cw.Write([]byte("data: {\"token\":\"a\"}\n\n"))
+	_, _ = cw.Write([]byte("data: [DONE]\n\n"))
+	if cw.cacheable {
+		t.Fatalf("mislabeled SSE response must not be cacheable")
+	}
+	if len(cw.body) != 0 {
+		t.Fatalf("body captured for an SSE stream: %q", cw.body)
+	}
+	// The client still received everything.
+	if !bytes.Contains(rec.Body.Bytes(), []byte("data: [DONE]")) {
+		t.Fatalf("client missed bytes: %q", rec.Body.String())
 	}
 }

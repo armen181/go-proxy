@@ -149,6 +149,55 @@ class AccountQuota {
       };
 }
 
+/// Redacted per-account VPN view (enabled + whether an OVPN is stored).
+class AccountVpnView {
+  const AccountVpnView({this.enabled = false, this.ovpnSet = false, this.authSet = false});
+
+  final bool enabled;
+  final bool ovpnSet;
+  final bool authSet;
+
+  factory AccountVpnView.fromJson(Map<String, dynamic> json) => AccountVpnView(
+        enabled: json['enabled'] as bool? ?? false,
+        ovpnSet: (json['ovpnSet'] as bool? ?? false) || (json['hasOvpn'] as bool? ?? false),
+        authSet: json['authSet'] as bool? ?? false,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        if (ovpnSet) 'ovpnSet': ovpnSet,
+        if (authSet) 'authSet': authSet,
+      };
+}
+
+/// Global VPN master toggle (one Nord service credential pair for all accounts).
+class GlobalVpnView {
+  const GlobalVpnView(
+      {this.enabled = false, this.authUser = '', this.hasAuth = false, this.authPass = ''});
+  final bool enabled;
+  final String authUser;
+  final bool hasAuth;
+  /// Transient write-only: sent on PUT when user typed a new password.
+  final String authPass;
+  factory GlobalVpnView.fromJson(Map<String, dynamic> json) => GlobalVpnView(
+        enabled: json['enabled'] as bool? ?? false,
+        authUser: json['authUser'] as String? ?? '',
+        hasAuth: json['hasAuth'] as bool? ?? false,
+      );
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        if (authUser.isNotEmpty) 'authUser': authUser,
+        if (authPass.isNotEmpty) 'authPass': authPass,
+      };
+  GlobalVpnView copyWith({bool? enabled, String? authUser, bool? hasAuth, String? authPass}) =>
+      GlobalVpnView(
+        enabled: enabled ?? this.enabled,
+        authUser: authUser ?? this.authUser,
+        hasAuth: hasAuth ?? this.hasAuth,
+        authPass: authPass ?? this.authPass,
+      );
+}
+
 /// One account as returned by the admin API. The raw key is only present when
 /// the request passed `?showKeys=1`.
 class AccountView {
@@ -166,6 +215,7 @@ class AccountView {
     this.lastChecked,
     this.provider = ProviderKind.opencode,
     this.noApiAccess = false,
+    this.vpn,
   });
 
   final String id;
@@ -197,6 +247,9 @@ class AccountView {
   /// True when the router currently prefers this account for un-pinned models.
   bool isPreferred(String? preferredId) => preferredId != null && preferredId == id;
 
+  /// Redacted VPN view for this account (enabled + ovpn/auth presence).
+  final AccountVpnView? vpn;
+
   factory AccountView.fromJson(Map<String, dynamic> json) => AccountView(
         id: json['id'] as String? ?? '',
         name: json['name'] as String? ?? '',
@@ -212,6 +265,9 @@ class AccountView {
         invalid: json['invalid'] as bool? ?? false,
         lastChecked: DateTime.tryParse(json['lastChecked'] as String? ?? ''),
         noApiAccess: json['noApiAccess'] as bool? ?? false,
+        vpn: json['vpn'] is Map<String, dynamic>
+            ? AccountVpnView.fromJson(json['vpn'] as Map<String, dynamic>)
+            : null,
       );
 
   Map<String, dynamic> toJson() => {
@@ -228,6 +284,7 @@ class AccountView {
         'invalid': invalid,
         if (lastChecked != null) 'lastChecked': lastChecked!.toIso8601String(),
         'noApiAccess': noApiAccess,
+        if (vpn != null) 'vpn': vpn!.toJson(),
       };
 
   AccountView copyWith({
@@ -244,6 +301,7 @@ class AccountView {
     bool? invalid,
     DateTime? lastChecked,
     bool? noApiAccess,
+    AccountVpnView? vpn,
   }) =>
       AccountView(
         id: id ?? this.id,
@@ -259,6 +317,7 @@ class AccountView {
         invalid: invalid ?? this.invalid,
         lastChecked: lastChecked ?? this.lastChecked,
         noApiAccess: noApiAccess ?? this.noApiAccess,
+        vpn: vpn ?? this.vpn,
       );
 }
 
@@ -441,6 +500,8 @@ class AppSettings {
     this.webhookSecretSet = false,
     this.webhookSecret = '',
     this.webhookEvents = const [],
+    this.vpn = const {},
+    this.globalVpn,
     this.visionBridge,
     this.toolResultAging,
   });
@@ -516,6 +577,11 @@ class AppSettings {
   /// account.state).
   final List<String> webhookEvents;
 
+  /// Per-provider VPN (NetNS isolated). Key is provider wire string.
+  final Map<String, dynamic> vpn;
+
+  final GlobalVpnView? globalVpn;
+
   /// Nested settings blocks the desktop app round-trips without editing
   /// (the web UI owns them). Null = absent (never configured).
   final Map<String, dynamic>? visionBridge;
@@ -530,6 +596,9 @@ class AppSettings {
         proxyBind: json['proxyBind'] as String? ?? '127.0.0.1',
         proxyTokenSet: json['proxyTokenSet'] as bool? ?? false,
         notifications: json['notifications'] as bool? ?? true,
+        globalVpn: json['globalVpn'] is Map<String, dynamic>
+            ? GlobalVpnView.fromJson(json['globalVpn'] as Map<String, dynamic>)
+            : null,
         responseCache: json['responseCache'] as bool? ?? false,
         responseCacheMaxMB: json['responseCacheMaxMB'] as int? ?? 64,
         captureBodies: json['captureBodies'] as bool? ?? false,
@@ -548,6 +617,8 @@ class AppSettings {
         webhookEvents: (json['webhookEvents'] as List? ?? [])
             .map((e) => e.toString())
             .toList(),
+        vpn: (json['vpn'] as Map? ?? {})
+            .map((k, v) => MapEntry(k.toString(), v)),
         visionBridge: json['visionBridge'] as Map<String, dynamic>?,
         toolResultAging: json['toolResultAging'] as Map<String, dynamic>?,
       );
@@ -576,6 +647,8 @@ class AppSettings {
         // clears it).
         if (webhookSecret.isNotEmpty) 'webhookSecret': webhookSecret,
         'webhookEvents': webhookEvents,
+        if (vpn.isNotEmpty) 'vpn': vpn,
+        if (globalVpn != null) 'globalVpn': globalVpn!.toJson(),
         if (visionBridge != null) 'visionBridge': visionBridge,
         if (toolResultAging != null) 'toolResultAging': toolResultAging,
       };
@@ -604,6 +677,8 @@ class AppSettings {
     bool? webhookSecretSet,
     String? webhookSecret,
     List<String>? webhookEvents,
+    Map<String, dynamic>? vpn,
+    GlobalVpnView? globalVpn,
     Map<String, dynamic>? visionBridge,
     Map<String, dynamic>? toolResultAging,
   }) =>
@@ -631,6 +706,8 @@ class AppSettings {
         webhookSecretSet: webhookSecretSet ?? this.webhookSecretSet,
         webhookSecret: webhookSecret ?? this.webhookSecret,
         webhookEvents: webhookEvents ?? this.webhookEvents,
+        vpn: vpn ?? this.vpn,
+        globalVpn: globalVpn ?? this.globalVpn,
         visionBridge: visionBridge ?? this.visionBridge,
         toolResultAging: toolResultAging ?? this.toolResultAging,
       );
@@ -1323,6 +1400,7 @@ class AppState {
     this.metricsPath = '/api/metrics',
     this.visionModels = const {},
     this.visionBridge = const VisionBridgeSettings(),
+    this.vpn = const {},
   });
 
   final String version;
@@ -1512,6 +1590,12 @@ class AppState {
           ? modelCatalog[model]!.sdkPackage
           : null;
 
+  /// Per-account (T7) + legacy per-provider VPN egress status map, keyed by
+  /// account ID (e.g. "acct-xxx" → {egressIp, connected, enabled, error}) with
+  /// fallback provider-wire keys for old cores. Mirrors /api/state top-level
+  /// "vpn" from admin vpnStatus().
+  final Map<String, dynamic> vpn;
+
   factory AppState.fromJson(Map<String, dynamic> json) => AppState(
         version: json['version'] as String? ?? 'dev',
         time: DateTime.tryParse(json['time'] as String? ?? '') ?? DateTime.now(),
@@ -1541,6 +1625,7 @@ class AppState {
             ? VisionBridgeSettings.fromJson(
                 json['visionBridge'] as Map<String, dynamic>)
             : const VisionBridgeSettings(),
+        vpn: (json['vpn'] as Map? ?? {}).map((k, v) => MapEntry(k.toString(), v)),
       );
 
   static Map<String, String> _parseProtocols(dynamic raw) {
@@ -1594,6 +1679,7 @@ class AppState {
         if (visionBridge.enabled || visionBridge.engine.isNotEmpty ||
             visionBridge.effort.isNotEmpty || visionBridge.local?.isSet == true)
           'visionBridge': visionBridge.toJson(),
+        if (vpn.isNotEmpty) 'vpn': vpn,
       };
 
   AccountView? accountById(String id) {
@@ -1626,6 +1712,7 @@ class AppState {
     String? metricsPath,
     Map<String, bool>? visionModels,
     VisionBridgeSettings? visionBridge,
+    Map<String, dynamic>? vpn,
   }) =>
       AppState(
         version: version ?? this.version,
@@ -1643,6 +1730,7 @@ class AppState {
         metricsPath: metricsPath ?? this.metricsPath,
         visionModels: visionModels ?? this.visionModels,
         visionBridge: visionBridge ?? this.visionBridge,
+        vpn: vpn ?? this.vpn,
       );
 }
 

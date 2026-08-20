@@ -1,14 +1,14 @@
 # GoProxy — Bug Log
 
 > Live record of investigated bugs: reproduction, root cause, evidence, and
-> proposed fix. Entries are appended as found; nothing here is fixed until a
-> code change lands and is verified.
+> proposed fix. Entries are appended as found; fixed entries are marked
+> **fixed (verified)**.
 
 ---
 
 ## B1 — Command Code responses are fully buffered: no streaming to the client
 
-**Status:** investigated (root cause identified), **not fixed**
+**Status:** fixed in bc044a9 (verified 2026-08-19) — incremental commandToSSEReader
 
 **Severity:** high (kills time-to-first-token for all Command Code accounts)
 
@@ -76,24 +76,23 @@ By contrast, the **OpenCode** (non-Command) path (`pipeResponse` route.go:804)
 copies `resp.Body` directly with `io.Copy` + per-write flush, which streams
 correctly. Only the Command Code conversion path buffers.
 
-### Fix direction (not applied)
+### Fix applied (bc044a9 — verified 2026-08-19)
 
-`commandToSSEReader.Read()` should convert **incrementally**: read one NDJSON
-line from the upstream, convert it via `CommandStreamConverter.FeedLine`
-(convert.go:420), and return those SSE bytes from `Read()` — instead of
-draining the whole stream upfront. The building blocks already exist and are
-incremental:
+`commandToSSEReader.Read()` is now incremental (`core/internal/proxy/route.go:1018-1180`):
 
-- `lineScanner` (route.go:869) reads in 4096-byte chunks and yields lines one
-  at a time.
-- `CommandStreamConverter.FeedLine` (convert.go:420) converts one line into
-  zero-or-more OpenAI chunks.
-- `Finish()` (convert.go:451) emits the terminal `finish` chunk + usage once
-  EOF is reached.
-- `writeSSE`/`sseFrame` already render a chunk as a `data: ...` frame.
+- Holds `CommandStreamConverter` state across `Read()` calls (`r.conv` lazily
+  initialized, reused).
+- Per `Read()`: pulls one upstream chunk (4 KiB blocking `r.src.Read`), feeds
+  it through `ingest` (partial-line buffer → `conv.FeedLine` per NDJSON line
+  → `queue` SSE frames), and returns the next frame via `frameNext` as soon
+  as any frame is queued — **before** upstream EOF.
+- `drain()` (EOF) handles the trailing partial line, calls `conv.Finish()` to
+  emit the terminal `finish` chunk + usage, and appends `data: [DONE]`.
+- `partial` carries an incomplete line across chunk boundaries; `frames` queues
+  pre-rendered SSE frames; `done`/`finished` gate termination.
 
-The change is confined to `core/internal/proxy/route.go:822-852`; the
-conversion state (`CommandStreamConverter`) must be held across `Read()` calls
-instead of being re-created and fully consumed on the first call. After the
-fix, verify `starttransfer` drops to ~1s (first chunk) for a Command Code
-streaming request.
+The OpenCode (non-Command) path is unchanged: `pipeResponse` still does a
+direct `io.Copy` + `flushWriter` flush (route.go:880-884).
+
+Expected post-fix: `starttransfer` drops to ~1s (first chunk) for a Command
+Code streaming request instead of `starttransfer ≈ total` (~4 ms gap).

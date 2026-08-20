@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
@@ -28,6 +29,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
 	"github.com/goproxy/goproxy-core/internal/vision"
+	"github.com/goproxy/goproxy-core/internal/vpn"
 )
 
 // Options wires the admin API to the rest of the system.
@@ -54,6 +56,14 @@ type Options struct {
 	Save    func() error
 	Version string
 	Logger  *log.Logger
+	// DataDir is the goproxy data directory (for admin-credentials.json).
+	DataDir string
+	// VPN is the per-provider isolated VPN manager (host network untouched).
+	// Nil = VPN disabled.
+	VPN *vpn.Manager
+	// DockerVPN is the Docker-isolated per-account VPN factory (T2). When set,
+	// it is the source of truth for per-account tunnels; VPN is the legacy NetNS fallback.
+	DockerVPN *vpn.DockerManager
 	// WebhookURL / WebhookSecret / WebhookEvents are the initial M5 webhook
 	// settings (read at startup). The notifier is rebuilt from the live
 	// config on every settings PUT.
@@ -80,6 +90,9 @@ type Server struct {
 	handler  http.Handler
 	log      *log.Logger
 	sessions *sessionStore
+	// webhookMu serializes rebuildWebhook (settings PUT vs config import can
+	// run concurrently; both stop/replace opts.WebhookNotifier).
+	webhookMu sync.Mutex
 }
 
 // New builds the admin server.
@@ -108,6 +121,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/auth/login", s.handleLogin)
 	mux.HandleFunc("/api/auth/logout", s.handleLogout)
 	mux.HandleFunc("/api/auth/session", s.handleSession)
+	mux.HandleFunc("/api/auth/change-password", s.handleChangePassword)
+	mux.HandleFunc("/api/vpn/status", s.auth(s.handleVPNStatus))
 	mux.HandleFunc("/api/state", s.auth(s.handleState))
 	mux.HandleFunc("/api/events", s.auth(s.handleEvents))
 	mux.HandleFunc("/api/accounts", s.auth(s.handleAccounts))
@@ -187,6 +202,15 @@ type PriceView struct {
 	U          float64 `json:"u"`
 }
 
+// AccountVPNView is the redacted VPN shape for one account: only safe fields
+// (enabled/connected) are shipped — ovpn/auth creds never leave the core.
+type AccountVPNView struct {
+	Enabled  bool   `json:"enabled"`
+	OVPNSet  bool   `json:"ovpnSet,omitempty"`
+	HasOVPN  bool   `json:"hasOvpn,omitempty"`
+	AuthSet  bool   `json:"authSet,omitempty"`
+}
+
 // AccountView is the JSON shape for one account in every admin API response.
 // The raw key is only included when ShowKeys is set (explicit ?showKeys=1);
 // otherwise clients receive the masked form (keyMasked).
@@ -197,6 +221,7 @@ type AccountView struct {
 	Key           string              `json:"key,omitempty"`
 	Enabled       bool                `json:"enabled"`
 	Provider      config.ProviderKind `json:"provider,omitempty"`
+	VPN           *AccountVPNView     `json:"vpn,omitempty"`
 	State         quota.State         `json:"state"`
 	Quota         quota.Usage         `json:"quota"`
 	CooldownUntil time.Time           `json:"cooldownUntil"`
@@ -227,6 +252,14 @@ func (s *Server) accountView(a accounts.Account, showKeys bool) AccountView {
 		LastChecked:   a.LastChecked,
 		NoApiAccess:   a.NoApiAccess,
 	}
+	if a.VPN != nil {
+		v.VPN = &AccountVPNView{
+			Enabled: a.VPN.Enabled,
+			OVPNSet: a.VPN.OVPN != "",
+			HasOVPN: a.VPN.OVPN != "",
+			AuthSet: a.VPN.AuthUser != "" || a.VPN.AuthPass != "",
+		}
+	}
 	if showKeys {
 		v.Key = a.Key
 	}
@@ -245,35 +278,42 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 	return map[string]any{
 		"version": s.opts.Version,
 		"time":    time.Now().UTC(),
-		"settings": map[string]any{
-			"proxyPort":           cfg.Settings.ProxyPort,
-			"proxyBind":           cfg.Settings.ProxyBind,
-			"adminPort":           cfg.Settings.AdminPort,
-			"switchThreshold":     cfg.Settings.SwitchThreshold,
-			"pollIntervalSec":     cfg.Settings.PollIntervalSec,
-			"autostart":           cfg.Settings.Autostart,
-			"notifications":       cfg.Settings.NotificationsEnabled(),
-			"proxyTokenSet":       cfg.Settings.ProxyToken != "",
-			"responseCache":       cfg.Settings.ResponseCache,
-			"responseCacheMaxMB":  cfg.Settings.ResponseCacheMaxMB,
-			"captureBodies":       cfg.Settings.CaptureBodies,
-			"replayMaxBodiesMB":   cfg.Settings.ReplayMaxBodiesMB,
-			"mirrorEnabled":       cfg.Settings.MirrorEnabled,
-			"mirrorAccountId":     cfg.Settings.MirrorAccountID,
-			"mirrorModelOverride": cfg.Settings.MirrorModelOverride,
-			"mirrorEndpoint":      cfg.Settings.MirrorEndpoint,
-			"redactEnabled":       cfg.Settings.RedactEnabled,
-			"redactPatterns":      cfg.Settings.RedactPatterns,
-			"redactReplacement":   cfg.Settings.RedactReplacement,
-			// M5 webhook settings: the secret is never exposed — only whether
-			// one is set (mirrors proxyTokenSet).
-			"webhookURL":       cfg.Settings.WebhookURL,
-			"webhookSecretSet": cfg.Settings.WebhookSecret != "",
-			"webhookEvents":    cfg.Settings.WebhookEventsResolved(),
-			// Web UI login username (for prefill). The password hash/salt is
-			// never exposed.
-			"adminUsername": cfg.AdminAuthUsername(),
-		},
+		"settings": func() map[string]any {
+			m := map[string]any{
+				"proxyPort":           cfg.Settings.ProxyPort,
+				"proxyBind":           cfg.Settings.ProxyBind,
+				"adminPort":           cfg.Settings.AdminPort,
+				"switchThreshold":     cfg.Settings.SwitchThreshold,
+				"pollIntervalSec":     cfg.Settings.PollIntervalSec,
+				"autostart":           cfg.Settings.Autostart,
+				"notifications":       cfg.Settings.NotificationsEnabled(),
+				"proxyTokenSet":       cfg.Settings.ProxyToken != "",
+				"responseCache":       cfg.Settings.ResponseCache,
+				"responseCacheMaxMB":  cfg.Settings.ResponseCacheMaxMB,
+				"captureBodies":       cfg.Settings.CaptureBodies,
+				"replayMaxBodiesMB":   cfg.Settings.ReplayMaxBodiesMB,
+				"mirrorEnabled":       cfg.Settings.MirrorEnabled,
+				"mirrorAccountId":     cfg.Settings.MirrorAccountID,
+				"mirrorModelOverride": cfg.Settings.MirrorModelOverride,
+				"mirrorEndpoint":      cfg.Settings.MirrorEndpoint,
+				"redactEnabled":       cfg.Settings.RedactEnabled,
+				"redactPatterns":      cfg.Settings.RedactPatterns,
+				"redactReplacement":   cfg.Settings.RedactReplacement,
+				"webhookURL":       cfg.Settings.WebhookURL,
+				"webhookSecretSet": cfg.Settings.WebhookSecret != "",
+				"webhookEvents":    cfg.Settings.WebhookEventsResolved(),
+				"adminUsername": cfg.AdminAuthUsername(),
+			}
+			if cfg.Settings.GlobalVPN != nil {
+				m["globalVpn"] = map[string]any{
+					"enabled":  cfg.Settings.GlobalVPN.Enabled,
+					"authUser": cfg.Settings.GlobalVPN.AuthUser,
+					"hasAuth":  cfg.Settings.GlobalVPN.AuthPass != "",
+				}
+			}
+			return m
+		}(),
+		"vpn": s.vpnStatus(),
 		"routing": map[string]any{
 			"rules":     rs.Rules,
 			"order":     rs.Order,
@@ -588,6 +628,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	// Cap SSE subscribers: each connection is a goroutine + bus subscription,
+	// and the initial snapshot does upstream fetches — an unbounded count is a
+	// self-inflicted DoS vector.
+	if s.opts.Bus.Subscribers() >= 32 {
+		http.Error(w, "too many event subscribers", http.StatusTooManyRequests)
+		return
+	}
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -666,23 +713,82 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		showKeys := r.URL.Query().Get("showKeys") == "1"
 		var body struct {
-			ID       string               `json:"id"`
-			Name     *string              `json:"name"`
-			Key      *string              `json:"key"`
-			Enabled  *bool                `json:"enabled"`
-			Provider *config.ProviderKind `json:"provider"`
+			ID       string                   `json:"id"`
+			Name     *string                  `json:"name"`
+			Key      *string                  `json:"key"`
+			Enabled  *bool                    `json:"enabled"`
+			Provider *config.ProviderKind     `json:"provider"`
+			VPN      *config.AccountVPNConfig `json:"vpn"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		acct, err := s.updateAccount(r.Context(), body.ID, body.Name, body.Key, body.Enabled, body.Provider)
+		// Merge redacted VPN: blank OVPN/Auth* must not wipe stored secrets.
+		var vpnPatch **config.AccountVPNConfig
+		if body.VPN != nil {
+			merged := *body.VPN
+			if prevAcct, ok := s.opts.Registry.Get(body.ID); ok && prevAcct.VPN != nil {
+				prev := prevAcct.VPN
+				if merged.OVPN == "" && prev.OVPN != "" {
+					merged.OVPN = prev.OVPN
+				}
+				if merged.AuthUser == "" && prev.AuthUser != "" {
+					merged.AuthUser = prev.AuthUser
+				}
+				if merged.AuthPass == "" && prev.AuthPass != "" {
+					merged.AuthPass = prev.AuthPass
+				}
+			}
+			vp := &merged
+			vpnPatch = &vp
+		}
+		// Validate max 3 enabled account VPNs before applying.
+		if vpnPatch != nil && *vpnPatch != nil && (**vpnPatch).Enabled {
+			enabled := 0
+			for _, a := range s.opts.Registry.List() {
+				if a.ID == body.ID {
+					continue
+				}
+				if a.VPN != nil && a.VPN.Enabled {
+					enabled++
+				}
+			}
+			// This account would become enabled.
+			prevEnabled := false
+			if prev, ok := s.opts.Registry.Get(body.ID); ok && prev.VPN != nil && prev.VPN.Enabled {
+				prevEnabled = true
+			}
+			if !prevEnabled {
+				enabled++
+			}
+			if enabled > 3 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "at most 3 account VPNs may be enabled simultaneously"})
+				return
+			}
+		}
+		acct, err := s.updateAccount(r.Context(), body.ID, body.Name, body.Key, body.Enabled, body.Provider, vpnPatch)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
 		if err := s.persistConfig(); err != nil {
 			s.log.Printf("admin: persist config: %v", err)
+		}
+		// Sync per-account VPN when VPN changed: prefer Docker factory, fallback to NetNS.
+		if vpnPatch != nil {
+			refs := make([]vpn.VPNAccountRef, 0, len(s.opts.Registry.List()))
+			for _, a := range s.opts.Registry.List() {
+				refs = append(refs, vpn.VPNAccountRef{
+					ID: a.ID, Name: a.Name, Provider: a.Provider,
+					VPN: a.VPN, Enabled: a.Enabled, State: string(a.State),
+				})
+			}
+			if s.opts.DockerVPN != nil {
+				_ = s.opts.DockerVPN.SyncAccounts(refs)
+			} else if s.opts.VPN != nil {
+				_ = s.opts.VPN.SyncAccounts(refs)
+			}
 		}
 		s.publish(proxy.EventConfigChanged, acct.ID, "account updated")
 		writeJSON(w, http.StatusOK, s.accountView(*acct, showKeys))
@@ -693,7 +799,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 // updateAccount applies a patch; a new key is validated first.
-func (s *Server) updateAccount(ctx context.Context, id string, name, key *string, enabled *bool, provider *config.ProviderKind) (*accounts.Account, error) {
+func (s *Server) updateAccount(ctx context.Context, id string, name, key *string, enabled *bool, provider *config.ProviderKind, vpnPatch **config.AccountVPNConfig) (*accounts.Account, error) {
 	if key != nil && *key != "" {
 		// Validate against the account's provider (current or new).
 		p := config.ProviderOpenCode
@@ -706,7 +812,7 @@ func (s *Server) updateAccount(ctx context.Context, id string, name, key *string
 			return nil, fmt.Errorf("key validation failed: %w", err)
 		}
 	}
-	patch := accounts.UpdatePatch{Name: name, Key: key, Enabled: enabled, Provider: provider}
+	patch := accounts.UpdatePatch{Name: name, Key: key, Enabled: enabled, Provider: provider, VPN: vpnPatch}
 	acct, err := s.opts.Registry.Update(id, patch)
 	if err != nil {
 		return nil, err
@@ -851,7 +957,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		cfg := s.opts.Live.Get()
-		writeJSON(w, http.StatusOK, cfg.Settings)
+		writeJSON(w, http.StatusOK, redactSecretSettings(cfg.Settings))
 	case http.MethodPut:
 		var body config.Settings
 		if err := decodeJSON(r, &body); err != nil {
@@ -876,6 +982,15 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if body.WebhookSecret == "" && prevSettings.WebhookSecret != "" {
 			body.WebhookSecret = prevSettings.WebhookSecret
 		}
+		// Preserve GlobalVPN secrets when blank (redacted round-trip).
+		if body.GlobalVPN != nil && prevSettings.GlobalVPN != nil {
+			if body.GlobalVPN.AuthPass == "" && prevSettings.GlobalVPN.AuthPass != "" {
+				body.GlobalVPN.AuthPass = prevSettings.GlobalVPN.AuthPass
+			}
+			if body.GlobalVPN.AuthUser == "" && prevSettings.GlobalVPN.AuthUser != "" {
+				body.GlobalVPN.AuthUser = prevSettings.GlobalVPN.AuthUser
+			}
+		}
 		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
 			c.Settings = body
 			return nil
@@ -889,12 +1004,23 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		s.opts.Registry.SetThreshold(cfg.Settings.SwitchThreshold)
 		s.opts.Router.Rebuild(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold)
-		// Rebuild the webhook notifier (M5): a settings change takes effect
-		// immediately — a new URL/secret/events list is used on the next
-		// matching event.
 		s.rebuildWebhook(cfg)
+		// Global VPN: update docker factory and async reconcile.
+		if s.opts.DockerVPN != nil {
+			s.opts.DockerVPN.SetGlobalVPN(cfg.Settings.GlobalVPN)
+			go func() {
+				var refs []vpn.VPNAccountRef
+				for _, a := range s.opts.Registry.List() {
+					refs = append(refs, vpn.VPNAccountRef{
+						ID: a.ID, Name: a.Name, Provider: a.Provider,
+						VPN: a.VPN, Enabled: a.Enabled, State: string(a.State),
+					})
+				}
+				_ = s.opts.DockerVPN.SyncAccounts(refs)
+			}()
+		}
 		s.publish(proxy.EventConfigChanged, "", "settings updated")
-		writeJSON(w, http.StatusOK, cfg.Settings)
+		writeJSON(w, http.StatusOK, redactSecretSettings(cfg.Settings))
 	default:
 		w.Header().Set("Allow", "GET, PUT")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1425,7 +1551,7 @@ func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 	view := exportConfigView{
 		Version:      cfg.Version,
 		Routing:      cfg.Routing,
-		Settings:     cfg.Settings,
+		Settings:     redactSecretSettings(cfg.Settings),
 		Prices:       cfg.Prices,
 		Exported:     time.Now().UTC(),
 		KeysIncluded: includeKeys,
@@ -1472,8 +1598,9 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	// Accept both a bare config document and the export wrapper: extra fields
 	// (`exportedAt`/`keysIncluded`) are ignored by json.Unmarshal into
-	// config.Config.
-	body, err := io.ReadAll(r.Body)
+	// config.Config. Bound the body (import can be large with many accounts,
+	// but never unbounded).
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 10<<20))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body: " + err.Error()})
 		return
@@ -1489,6 +1616,12 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 	// deliberately omits token hashes, so those users cannot round-trip and
 	// are dropped rather than rejected.
 	incoming.Normalize()
+	// The sanitized export omits adminAuth — never let an import reset the
+	// web UI login: keep the current credentials unless the incoming document
+	// explicitly provides new ones.
+	if incoming.AdminAuth == nil {
+		incoming.AdminAuth = s.opts.Live.Get().AdminAuth
+	}
 	if err := incoming.Validate(); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid config: " + err.Error()})
 		return
@@ -1626,11 +1759,88 @@ func (s *Server) publish(eventType, accountID, msg string) {
 	})
 }
 
+// vpnStatus returns the VPN status map for /api/state. Docker factory entries
+// (account-keyed, with proxyUrl/proxyPort/containerId) take precedence; legacy
+// NetNS provider entries are merged underneath. GetStatus() already reflects
+// docker liveness (exited → connected:false), so no extra inspect here.
+// Egress IPs are probed async only when container is actually running.
+func (s *Server) vpnStatus() map[string]any {
+	hasDocker := s.opts.DockerVPN != nil
+	hasNetNS := s.opts.VPN != nil
+	if !hasDocker && !hasNetNS {
+		return nil
+	}
+	out := make(map[string]any)
+	if hasNetNS {
+		for k, v := range s.opts.VPN.GetStatus() {
+			if v.Connected && v.EgressIP == "" {
+				key := k
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+					defer cancel()
+					_ = s.opts.VPN.EgressIPForAccount(ctx, key)
+				}()
+			}
+			out[k] = v
+		}
+	}
+	if hasDocker {
+		for k, v := range s.opts.DockerVPN.GetStatus() {
+			// Docker liveness is already reflected in GetStatus(). Only probe
+			// egress when actually Connected and tun0 up; otherwise we'd cache
+			// host IP on a half-ready container.
+			// Fix stale host-IP cache: when egress equals host IP (tun not yet up at cache time), re-probe.
+			if v.Connected && (v.EgressIP == "" || v.EgressIP == hostEgressForFix()) {
+				key := k
+				need := v.EgressIP == ""
+				if v.EgressIP == hostEgressForFix() && v.EgressIP != "" {
+					need = true
+				}
+				if need {
+					if _, ok := s.opts.DockerVPN.ProxyURLForAccount(key); ok {
+						go func() {
+							ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+							defer cancel()
+							// Retry a few times until tun0 ready; ignore "tun0 not ready" errors.
+							for i := 0; i < 4; i++ {
+								if _, err := s.opts.DockerVPN.EgressIP(ctx, key); err == nil {
+									break
+								}
+								select {
+								case <-ctx.Done():
+									return
+								case <-time.After(2 * time.Second):
+								}
+							}
+						}()
+					}
+				}
+			}
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// handleVPNStatus implements GET /api/vpn/status (per-provider NetNS VPN).
+func (s *Server) handleVPNStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"vpn": s.vpnStatus()})
+}
+
 // rebuildWebhook stops the current webhook notifier and creates a new one
 // from the (already normalized) live settings. Config imports swap the whole
 // config — the same path keeps the notifier consistent with what was
 // persisted.
 func (s *Server) rebuildWebhook(cfg *config.Config) {
+	// Serialize concurrent rebuilds (settings PUT vs config import) so a
+	// Stop/new-notifier swap never races.
+	s.webhookMu.Lock()
+	defer s.webhookMu.Unlock()
 	if s.opts.WebhookNotifier != nil {
 		s.opts.WebhookNotifier.Stop()
 	}
@@ -1645,8 +1855,50 @@ func (s *Server) rebuildWebhook(cfg *config.Config) {
 
 func decodeJSON(r *http.Request, v any) error {
 	defer r.Body.Close()
+	// Bound the body (defense against multi-GB allocations); import uses its
+	// own larger limit.
+	r.Body = http.MaxBytesReader(nil, r.Body, 4<<20)
 	dec := json.NewDecoder(r.Body)
 	return dec.Decode(v)
+}
+
+// hostEgressForFix returns the cached host egress IP for stale-cache detection.
+// We fetch once at startup; if fetch fails, empty string means no filtering.
+var hostEgressOnce sync.Once
+var hostEgressIP string
+
+func hostEgressForFix() string {
+	hostEgressOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.ipify.org", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		buf := make([]byte, 64)
+		n, _ := resp.Body.Read(buf)
+		if ip := strings.TrimSpace(string(buf[:n])); ip != "" {
+			hostEgressIP = ip
+		}
+	})
+	return hostEgressIP
+}
+
+// redactSecretSettings returns a copy of the settings with shared secrets
+// blanked — the admin API never returns proxyToken/webhookSecret in
+// plaintext. PUTs with an empty value keep the stored secret.
+func redactSecretSettings(s config.Settings) config.Settings {
+	s.ProxyToken = ""
+	s.WebhookSecret = ""
+	if s.GlobalVPN != nil {
+		// Return a copy with AuthPass blanked; AuthUser stays for display.
+		cp := *s.GlobalVPN
+		cp.AuthPass = ""
+		s.GlobalVPN = &cp
+	}
+	return s
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -16,6 +16,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 //go:embed all:web
@@ -57,6 +58,18 @@ func Handler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+
+		// Security headers on every UI response: no inline code, no framing
+		// (clickjacking), no MIME sniffing, same-origin referrers only. The
+		// UI loads only same-origin assets (styles.css / app.js) plus a data:
+		// favicon, so a strict CSP applies.
+		h := w.Header()
+		h.Set("Content-Security-Policy",
+			"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "+
+				"connect-src 'self'; frame-ancestors 'none'; base-uri 'self'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
 
 		// Path cleaning: trim the leading slash, clean, and map "" → index.
 		name := path.Clean(strings.TrimPrefix(r.URL.Path, "/"))
@@ -169,14 +182,24 @@ type cachedResponse struct {
 	cacheControl string
 }
 
-// gzipCache holds pre-compressed responses keyed by the request path.
+// gzipCache holds pre-compressed responses keyed by the request path. The
+// SPA fallback serves index.html for ANY unknown path, and the cache key is
+// the raw request path — without a bound an attacker could loop random paths
+// with Accept-Encoding: gzip and grow this map without limit. Entries beyond
+// the cap are simply not cached (they still get served compressed).
 var gzipCache sync.Map // map[string]cachedResponse
+
+// gzipCacheCount tracks stored entries to enforce maxGzipCacheEntries.
+var gzipCacheCount atomic.Int64
+
+const maxGzipCacheEntries = 1024
 
 // ResetGzipCacheForTest clears the per-path compression cache (tests that
 // rebuild the handler with a different web.Version must not serve stale
 // cached bytes).
 func ResetGzipCacheForTest() {
 	gzipCache = sync.Map{}
+	gzipCacheCount.Store(0)
 }
 
 // Gzip compresses compressible responses when the client accepts gzip. The
@@ -331,6 +354,11 @@ func (g *gzipWriter) cache() {
 		return
 	}
 	g.done = true
+	// Bound the cache (see gzipCache): past the cap, responses are still
+	// compressed and served — just not memoized.
+	if gzipCacheCount.Load() >= maxGzipCacheEntries {
+		return
+	}
 	out := make([]byte, g.buf.Len())
 	copy(out, g.buf.Bytes())
 	gzipCache.Store(g.key, cachedResponse{
@@ -338,6 +366,7 @@ func (g *gzipWriter) cache() {
 		contentType:  g.contentType,
 		cacheControl: g.cacheControl,
 	})
+	gzipCacheCount.Add(1)
 }
 
 // Close finalizes the gzip stream, snapshots the compressed bytes into the

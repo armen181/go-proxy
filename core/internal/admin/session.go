@@ -2,8 +2,10 @@ package admin
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -135,13 +137,13 @@ func newLockID() string {
 	return hex.EncodeToString(b)
 }
 
-// equal reports whether a and b are equal in constant time (both fixed
-// hex-length so lengths are comparable).
+// equal reports whether a and b are equal in constant time. The inputs are
+// hashed first so the comparison length is fixed — a plain length
+// short-circuit would leak token length before the constant-time compare.
 func equal(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
 // --- auth handlers (registered without s.auth) ---
@@ -191,8 +193,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Lockout identity = cookie id AND remote host. Keying on the cookie alone
+	// is bypassable (a scripted client simply discards Set-Cookie and gets a
+	// fresh identity per request → unlimited brute force). The IP component
+	// keeps the counter effective against such clients.
+	lockKey := cookieID + "|" + remoteHost(r)
+
 	// Blocked clients are rejected before any credential comparison.
-	if blocked, retry := s.sessions.checkLock(cookieID); blocked {
+	if blocked, retry := s.sessions.checkLock(lockKey); blocked {
 		s.lockedOut(w, retry)
 		return
 	}
@@ -204,14 +212,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// against (the password path below still works — the web UI login
 		// does not need an admin token).
 		if s.opts.Token == "" {
-			s.authFail(w, cookieID)
+			s.authFail(w, lockKey)
 			return
 		}
 		if equal(body.Token, s.opts.Token) {
-			s.loginOK(w, cookieID)
+			s.loginOK(w, lockKey)
 			return
 		}
-		s.authFail(w, cookieID)
+		s.authFail(w, lockKey)
 		return
 	}
 
@@ -221,34 +229,51 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		cfg := s.opts.Live.Get()
 		aa := cfg.AdminAuth
 		if aa == nil || aa.Username == "" || len(aa.PasswordHash) == 0 || len(aa.Salt) == 0 {
-			s.authFail(w, cookieID)
+			s.authFail(w, lockKey)
 			return
 		}
 		if subtle.ConstantTimeCompare([]byte(body.Username), []byte(aa.Username)) != 1 ||
 			!config.VerifyPassword(body.Password, aa.PasswordHash, aa.Salt) {
-			s.authFail(w, cookieID)
+			s.authFail(w, lockKey)
 			return
 		}
-		s.loginOK(w, cookieID)
+		mustChange := body.Username == "admin" && body.Password == "admin" &&
+			aa.Username == "admin" && config.VerifyPassword("admin", aa.PasswordHash, aa.Salt)
+		s.loginOKWithMustChange(w, lockKey, mustChange)
 		return
 	}
 
 	// Neither token nor username → nothing to authenticate.
-	s.authFail(w, cookieID)
+	s.authFail(w, lockKey)
+}
+
+// remoteHost returns the client host (port stripped) for lockout keying.
+func remoteHost(r *http.Request) string {
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host
 }
 
 // loginOK clears the failure counter and issues a session (shared by the
 // token and password login paths).
 func (s *Server) loginOK(w http.ResponseWriter, cookieID string) {
+	s.loginOKWithMustChange(w, cookieID, false)
+}
+
+func (s *Server) loginOKWithMustChange(w http.ResponseWriter, cookieID string, mustChange bool) {
 	s.sessions.resetFails(cookieID)
 	tok := s.sessions.createSession()
 	if tok == "" {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "session allocation failed"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "session": tok, "expiresIn": sessionDays,
-	})
+	resp := map[string]any{"ok": true, "session": tok, "expiresIn": sessionDays}
+	if mustChange {
+		resp["mustChangePassword"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // authFail counts the failed attempt for a client; the third one blocks the
@@ -298,6 +323,77 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "valid": tok != "" && s.sessions.valid(tok),
 	})
+}
+
+// handleChangePassword implements POST /api/auth/change-password. The caller
+// must present a valid session (bearer or ?token=). Body: {currentPassword,
+// newPassword}. On success the admin-credentials.json file is rewritten and
+// the live config's AdminAuth is replaced.
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tok := r.URL.Query().Get("token")
+	if tok == "" {
+		tok = bearer(r.Header.Get("Authorization"))
+	}
+	if !s.sessions.valid(tok) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": map[string]any{"type": "AuthError", "message": "Invalid session."},
+		})
+		return
+	}
+	var body struct {
+		CurrentPassword string `json:"currentPassword"`
+		NewPassword     string `json:"newPassword"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	if len(body.NewPassword) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "new password must be at least 8 characters"})
+		return
+	}
+	if body.NewPassword == "admin" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "new password must not be 'admin'"})
+		return
+	}
+	cfg := s.opts.Live.Get()
+	aa := cfg.AdminAuth
+	if aa == nil || !config.VerifyPassword(body.CurrentPassword, aa.PasswordHash, aa.Salt) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "current password is incorrect"})
+		return
+	}
+	hash, salt, err := config.HashPassword(body.NewPassword)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to hash password"})
+		return
+	}
+	newAuth := &config.AdminAuth{Username: aa.Username, PasswordHash: hash, Salt: salt}
+	if _, err := s.opts.Live.Update(func(c *config.Config) error {
+		c.AdminAuth = newAuth
+		return nil
+	}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if s.opts.DataDir != "" {
+		if err := config.WriteAdminCredentials(s.opts.DataDir, aa.Username, body.NewPassword); err != nil {
+			// Config already updated — log but don't fail the request.
+			if s.opts.Logger != nil {
+				s.opts.Logger.Printf("admin: persist credentials file: %v", err)
+			}
+		}
+	}
+	if err := s.opts.Save(); err != nil {
+		if s.opts.Logger != nil {
+			s.opts.Logger.Printf("admin: persist config: %v", err)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // lockedOut writes the standard 429 lockout response.

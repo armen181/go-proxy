@@ -36,10 +36,30 @@ func buildAdmin(t *testing.T) (*Server, *accounts.Registry, *router.Router, *sto
 
 // buildAdminWithClient assembles the admin server against a custom upstream
 // client (used by tests that need a mock Zen server for key probes).
+// testAdminUsername / testAdminPassword are the credentials the admin test
+// helpers seed into AdminAuth (there is no compiled-in default credential; the
+// daemon sources it from admin-credentials.json, tests set it explicitly).
+const (
+	testAdminUsername = "test-admin"
+	testAdminPassword = "test-admin-password"
+)
+
+// seedTestAdminAuth sets a known username/password on the config so the
+// password-login tests have deterministic credentials.
+func seedTestAdminAuth(t *testing.T, cfg *config.Config) {
+	t.Helper()
+	hash, salt, err := config.HashPassword(testAdminPassword)
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	cfg.AdminAuth = &config.AdminAuth{Username: testAdminUsername, PasswordHash: hash, Salt: salt}
+}
+
 func buildAdminWithClient(t *testing.T, client *upstream.Client) (*Server, *accounts.Registry, *router.Router, *store.Store, *proxy.EventBus, *config.LiveConfig) {
 	t.Helper()
 	cfg := config.New()
 	cfg.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
+	seedTestAdminAuth(t, cfg)
 	live := config.NewLiveConfig(cfg)
 
 	reg := accounts.NewRegistry(client, nil)
@@ -2726,16 +2746,19 @@ func TestWebhookFiresOnAllLimited(t *testing.T) {
 	if _, leaks := st["webhookSecret"]; leaks {
 		t.Fatalf("state must never expose webhookSecret")
 	}
-	// GET /api/settings (raw config) — also carries no secret exposure in
-	// practice but must at least round-trip the fields.
+	// GET /api/settings — secrets (proxyToken/webhookSecret) are redacted and
+	// must NOT round-trip; non-secret fields do.
 	respS := authReq(t, http.MethodGet, ts.URL+"/api/settings", testToken, nil)
 	defer respS.Body.Close()
 	var settingsOut config.Settings
 	if err := json.NewDecoder(respS.Body).Decode(&settingsOut); err != nil {
 		t.Fatalf("decode settings: %v", err)
 	}
-	if settingsOut.WebhookURL != hookSrv.URL || settingsOut.WebhookSecret != "whsec-123" {
-		t.Fatalf("settings round-trip: %+v", settingsOut)
+	if settingsOut.WebhookURL != hookSrv.URL {
+		t.Fatalf("settings round-trip webhookURL: %+v", settingsOut)
+	}
+	if settingsOut.WebhookSecret != "" {
+		t.Fatalf("GET /api/settings leaked webhookSecret: %+v", settingsOut)
 	}
 
 	// Settings change → notifier rebuilt → new URL used.

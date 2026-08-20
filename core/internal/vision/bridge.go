@@ -288,6 +288,14 @@ func (b *Bridge) readAndBridge(ctx context.Context, body []byte, stats *BridgeSt
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			// A panic in the read path must degrade this one image, never
+			// crash the daemon (or hang the turn's wg.Wait).
+			defer func() {
+				if r := recover(); r != nil {
+					results[i] = placeholder(tasks[i].n, "vision read failed")
+					outcomes[i] = readOutcome{readErrors: 1}
+				}
+			}()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			t := tasks[i]
@@ -319,7 +327,7 @@ func (b *Bridge) readAndBridge(ctx context.Context, body []byte, stats *BridgeSt
 			stats.Engine = oc.engine // the engine that succeeded for image 1
 		}
 	}
-	stats.Bridged = stats.Bridged || stats.EvidenceReplaced > 0 || stats.Deduped > 0
+	stats.Bridged = stats.Bridged || stats.EvidenceReplaced > 0 || stats.Deduped > 0 || stats.CacheHits > 0
 
 	out, err := replaceImages(body, func(n int, _ string) string {
 		for i, t := range tasks {
@@ -356,19 +364,7 @@ func (b *Bridge) readOne(ctx context.Context, n int, imageURL, question string, 
 	}
 	if ent, ok := b.inflight[key]; ok {
 		b.inflightMu.Unlock()
-		// The leader sets ent.result BEFORE closing done (happens-before
-		// through the channel close), so reading it after <-done is safe.
-		<-ent.done
-		ev := ent.result
-		var oc readOutcome
-		oc.tried = []string{engines[0].Model}
-		if ev == "" {
-			oc.readErrors = 1
-			return placeholder(n, "vision read failed"), oc
-		}
-		oc.evidenceReplaced = 1
-		oc.engine = engines[0].Model // the leader's chain head (approximation)
-		return ev, oc
+		return b.waitInflight(ctx, ent, n, engines)
 	}
 	b.inflightMu.Unlock()
 
@@ -384,33 +380,53 @@ func (b *Bridge) readOne(ctx context.Context, n int, imageURL, question string, 
 	if ent, ok := b.inflight[key]; ok {
 		// Lost the race to another leader (registered between our checks).
 		b.inflightMu.Unlock()
-		<-ent.done
-		ev := ent.result
-		var oc readOutcome
-		oc.tried = []string{engines[0].Model}
-		if ev == "" {
-			oc.readErrors = 1
-			return placeholder(n, "vision read failed"), oc
-		}
-		oc.evidenceReplaced = 1
-		oc.engine = engines[0].Model
-		return ev, oc
+		return b.waitInflight(ctx, ent, n, engines)
 	}
 	ent := &turnInflight{done: make(chan struct{})}
 	b.inflight[key] = ent
 	b.inflightMu.Unlock()
 
-	// Leader: run the engine chain.
-	text, oc := b.runChain(ctx, n, imageURL, question, engines)
-	b.inflightMu.Lock()
-	ent.result = ""
-	if oc.evidenceReplaced > 0 {
-		ent.result = text
-	}
-	delete(b.inflight, key)
-	b.inflightMu.Unlock()
-	close(ent.done)
+	// Leader: run the engine chain. Cleanup runs from a defer so a panic in
+	// runChain can never wedge current/future waiters for this key or leak
+	// the inflight entry (a failed read degrades the image, never the turn).
+	var (
+		text string
+		oc   readOutcome
+	)
+	defer func() {
+		b.inflightMu.Lock()
+		if oc.evidenceReplaced > 0 {
+			ent.result = text
+		}
+		delete(b.inflight, key)
+		b.inflightMu.Unlock()
+		close(ent.done)
+	}()
+	text, oc = b.runChain(ctx, n, imageURL, question, engines)
 	return text, oc
+}
+
+// waitInflight blocks until the leader finishes or ctx is done (a waiter must
+// not stay pinned to a slow leader after its client disconnected). The leader
+// sets ent.result BEFORE close(ent.done), so reading it after the channel
+// closes is race-free.
+func (b *Bridge) waitInflight(ctx context.Context, ent *turnInflight, n int, engines []Engine) (string, readOutcome) {
+	var oc readOutcome
+	oc.tried = []string{engines[0].Model}
+	select {
+	case <-ent.done:
+	case <-ctx.Done():
+		oc.readErrors = 1
+		return placeholder(n, "vision read canceled"), oc
+	}
+	ev := ent.result
+	if ev == "" {
+		oc.readErrors = 1
+		return placeholder(n, "vision read failed"), oc
+	}
+	oc.evidenceReplaced = 1
+	oc.engine = engines[0].Model // the leader's chain head (approximation)
+	return ev, oc
 }
 
 // cacheHit consults the persistent record cache for each engine in chain

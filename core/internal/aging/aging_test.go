@@ -35,15 +35,40 @@ func asstToolMsg(id, name string) Message {
 
 func bigText(n int) string { return strings.Repeat("x", n) }
 
+// fillerPairs returns k small (assistant tool-call, tool-result) message pairs.
+// They push an earlier tool result out of the protected frontier window (the
+// last `frontier` tool messages are always intact), so tests targeting a single
+// large result can still observe aging.
+func fillerPairs(k int, prefix string) []Message {
+	var out []Message
+	for i := 0; i < k; i++ {
+		id := prefix + "-f" + itoa(i)
+		out = append(out, asstToolMsg(id, "bash"), toolMsg(id, "tiny"))
+	}
+	return out
+}
+
+// fillerTurnsStr is the JSON-string analog of fillerPairs for MaybeAge bodies
+// (comma-joined "asst,tool" turns, each with a leading comma).
+func fillerTurnsStr(k int, prefix string) string {
+	var sb strings.Builder
+	for i := 0; i < k; i++ {
+		sb.WriteString("," + toolTurn(prefix+"-f"+itoa(i), "bash", "tiny"))
+	}
+	return sb.String()
+}
+
 // TestAgeBasic qualifies: >32KiB, textual, followed by an assistant message.
+// Four filler tool turns follow it so it sits outside the protected frontier.
 func TestAgeBasic(t *testing.T) {
 	big := bigText(40 << 10)
 	msgs := []Message{
 		msg("user", "run git diff"),
 		asstToolMsg("call-1", "bash"),
 		toolMsg("call-1", big),
-		msg("assistant", "done"),
 	}
+	msgs = append(msgs, fillerPairs(4, "call")...)
+	msgs = append(msgs, msg("assistant", "done"))
 	out, st := AgeMessages(msgs, Options{})
 	if st.Aged != 1 {
 		t.Fatalf("aged = %d, want 1", st.Aged)
@@ -215,8 +240,9 @@ func TestToolCallIDPreservedAcrossAging(t *testing.T) {
 		msg("user", "run"),
 		asstToolMsg("call-xyz", "bash"),
 		toolMsg("call-xyz", big),
-		msg("assistant", "done"),
 	}
+	msgs = append(msgs, fillerPairs(4, "call")...)
+	msgs = append(msgs, msg("assistant", "done"))
 	out, _ := AgeMessages(msgs, Options{})
 	if out[2].ToolCallID != "call-xyz" {
 		t.Fatalf("tool_call_id lost: %q", out[2].ToolCallID)
@@ -248,7 +274,7 @@ func jsonString(s string) string {
 func TestMaybeAgeLargeToolResult(t *testing.T) {
 	big := bigText(40 << 10)
 	body := toolBody(`"custom":"field","tools":[{"type":"function","function":{"name":"bash"}}]`,
-		toolTurn("call-1", "bash", big)+`,{"role":"assistant","content":"done"}`)
+		toolTurn("call-1", "bash", big)+fillerTurnsStr(4, "call")+`,{"role":"assistant","content":"done"}`)
 
 	out, st, changed := MaybeAge(body, Options{}, nil)
 	if !changed {
@@ -307,7 +333,7 @@ func TestMaybeAgeNoQualifyingResult(t *testing.T) {
 // every aged result (and is not called when nothing is aged).
 func TestMaybeAgeRetentionHook(t *testing.T) {
 	big := bigText(40 << 10)
-	body := toolBody("", toolTurn("call-1", "bash", big)+`,{"role":"assistant","content":"done"}`)
+	body := toolBody("", toolTurn("call-1", "bash", big)+fillerTurnsStr(4, "call")+`,{"role":"assistant","content":"done"}`)
 
 	var retained []string
 	_, _, changed := MaybeAge(body, Options{}, func(text string) bool {
@@ -334,17 +360,80 @@ func TestMaybeAgeRetentionHook(t *testing.T) {
 	}
 }
 
-// TestMaybeAgeRetainFalseStillShipsReceipt: a retain hook returning false
-// must not stop the aging pass (the receipt still ships).
-func TestMaybeAgeRetainFalseStillShipsReceipt(t *testing.T) {
+// TestMaybeAgeRetainFalseForwardsUnaged: when retention is enabled but the
+// retain hook returns false (write failure / at cap), the request must be
+// forwarded UNAGED — shipping the receipt would destroy the only copy of the
+// original with nothing retained (R3.3/R3.8).
+func TestMaybeAgeRetainFalseForwardsUnaged(t *testing.T) {
 	big := bigText(40 << 10)
-	body := toolBody("", toolTurn("call-1", "bash", big)+`,{"role":"assistant","content":"done"}`)
-	out, st, changed := MaybeAge(body, Options{}, func(string) bool { return false })
-	if !changed || st.Aged != 1 {
-		t.Fatalf("changed=%v aged=%d, want true/1", changed, st.Aged)
+	body := toolBody("", toolTurn("call-1", "bash", big)+fillerTurnsStr(4, "call")+`,{"role":"assistant","content":"done"}`)
+	out, _, changed := MaybeAge(body, Options{}, func(string) bool { return false })
+	if changed {
+		t.Fatalf("changed = true, want false (forward uncompacted on retain failure)")
 	}
-	if !strings.Contains(string(out), "Older tool result compacted by GoProxy") {
-		t.Fatalf("receipt missing despite retain=false: %s", out)
+	if string(out) != string(body) {
+		t.Fatalf("body was modified despite retain failure")
+	}
+	if strings.Contains(string(out), "Older tool result compacted by GoProxy") {
+		t.Fatalf("receipt shipped despite retain failure (original would be lost)")
+	}
+}
+
+// TestFrontierExactlyNProtectsAll: with EXACTLY `frontier` tool messages, all
+// of them are protected (the spec's "the last N are always intact"). Guards
+// the > vs >= off-by-one.
+func TestFrontierExactlyNProtectsAll(t *testing.T) {
+	big := bigText(40 << 10)
+	msgs := []Message{msg("user", "go")}
+	for i := 0; i < 4; i++ { // exactly 4 tool messages, frontier default 4
+		id := "call-" + itoa(i)
+		msgs = append(msgs, asstToolMsg(id, "bash"), toolMsg(id, big))
+	}
+	msgs = append(msgs, msg("assistant", "all done"))
+	_, st := AgeMessages(msgs, Options{})
+	if st.Aged != 0 {
+		t.Fatalf("aged = %d, want 0 (exactly-frontier case protects all)", st.Aged)
+	}
+}
+
+// TestMixedContentSkipped: a tool result with text AND a binary part is never
+// aged (aging would replace the parts array with a string, destroying the
+// binary part) — R1.5.
+func TestMixedContentSkipped(t *testing.T) {
+	big := bigText(40 << 10)
+	parts := []any{
+		map[string]any{"type": "text", "text": big},
+		map[string]any{"type": "image", "image": "x"},
+	}
+	msgs := []Message{
+		msg("user", "run"),
+		asstToolMsg("call-1", "bash"),
+		{Role: "tool", ToolCallID: "call-1", Content: parts},
+		msg("assistant", "done"),
+	}
+	_, st := AgeMessages(msgs, Options{})
+	if st.Aged != 0 {
+		t.Fatalf("mixed text+binary result aged = %d, want 0", st.Aged)
+	}
+}
+
+// TestPreviewByteRuneMismatchNoPanic: a string with MORE bytes than runes but
+// fewer than n runes must not panic (the old byte-guard / rune-slice mismatch).
+func TestPreviewByteRuneMismatchNoPanic(t *testing.T) {
+	// 400 CJK chars = 1200 bytes (> 1024? no) — use enough to exceed the byte
+	// threshold while staying under n runes. 900 × 3-byte runes = 2700 bytes,
+	// 900 runes (< 1024).
+	text := strings.Repeat("中", 900)
+	if len(text) <= PreviewUnits {
+		t.Fatalf("test precondition broken: bytes %d should exceed %d", len(text), PreviewUnits)
+	}
+	if len([]rune(text)) >= PreviewUnits {
+		t.Fatalf("test precondition broken: runes %d should be under %d", len([]rune(text)), PreviewUnits)
+	}
+	head := preview(text, PreviewUnits, false) // would panic on the old code
+	tail := preview(text, PreviewUnits, true)
+	if head != text || tail != text {
+		t.Fatalf("short-rune string should be returned whole")
 	}
 }
 
@@ -353,7 +442,7 @@ func TestMaybeAgeRetainFalseStillShipsReceipt(t *testing.T) {
 func TestMaybeAgePartsContent(t *testing.T) {
 	big := bigText(40 << 10)
 	parts := `[{"type":"text","text":` + jsonString(big) + `}]`
-	body := toolBody("", toolTurn("call-1", "bash", parts)+`,{"role":"assistant","content":"done"}`)
+	body := toolBody("", toolTurn("call-1", "bash", parts)+fillerTurnsStr(4, "call")+`,{"role":"assistant","content":"done"}`)
 	out, st, changed := MaybeAge(body, Options{}, nil)
 	if !changed || st.Aged != 1 {
 		t.Fatalf("changed=%v aged=%d, want true/1", changed, st.Aged)

@@ -154,6 +154,7 @@ class SettingsTab extends ConsumerWidget {
                 ),
               ],
             ),
+            _GlobalVpnSection(settings: settings),
             _Section(
               title: 'Response cache',
               children: [
@@ -1759,6 +1760,124 @@ class _VisionTextFieldState extends State<_VisionTextField> {
         border: const OutlineInputBorder(),
       ),
       onSubmitted: (v) => widget.onSave(v.trim()),
+    );
+  }
+}
+
+class _GlobalVpnSection extends ConsumerStatefulWidget {
+  const _GlobalVpnSection({required this.settings});
+  final AppSettings settings;
+  @override
+  ConsumerState<_GlobalVpnSection> createState() => _GlobalVpnSectionState();
+}
+
+class _GlobalVpnSectionState extends ConsumerState<_GlobalVpnSection> {
+  late final TextEditingController _userCtrl;
+  late final TextEditingController _passCtrl;
+  @override
+  void initState() {
+    super.initState();
+    _userCtrl = TextEditingController(text: widget.settings.globalVpn?.authUser ?? '');
+    _passCtrl = TextEditingController();
+  }
+  @override
+  void didUpdateWidget(covariant _GlobalVpnSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final newUser = widget.settings.globalVpn?.authUser ?? '';
+    final oldUser = oldWidget.settings.globalVpn?.authUser ?? '';
+    if (newUser != oldUser && _userCtrl.text != newUser) {
+      // Preserve user typing when focused: only overwrite if the controller
+      // still holds the old server value or the enabled toggle changed.
+      final isFocused = FocusScope.of(context).hasFocus && _userCtrl.text == oldUser;
+      final enabledChanged = widget.settings.globalVpn?.enabled != oldWidget.settings.globalVpn?.enabled;
+      if (!FocusScope.of(context).hasFocus || isFocused || enabledChanged) {
+        _userCtrl.text = newUser;
+      }
+    } else if (widget.settings.globalVpn?.enabled != oldWidget.settings.globalVpn?.enabled) {
+      // Enabled toggled externally (e.g., web) — resync user field to server truth.
+      if (_userCtrl.text != newUser) _userCtrl.text = newUser;
+    }
+  }
+  @override
+  void dispose() {
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    super.dispose();
+  }
+  bool get _enabled => widget.settings.globalVpn?.enabled ?? false;
+  bool get _hasAuth => widget.settings.globalVpn?.hasAuth ?? false;
+
+  Future<void> _save({bool? enabled, String? user, String? pass}) async {
+    final cur = widget.settings.globalVpn ?? const GlobalVpnView();
+    final hasAuth = _hasAuth;
+    // Toggling OFF must not require typing credentials again. Derive the
+    // desired enabled separately and only enforce cred checks when turning ON
+    // or when already ON and keeping it on.
+    final nextEnabled = enabled ?? cur.enabled;
+    final nextUser = (user ?? _userCtrl.text.trim());
+    // Only treat the pass field as "new password" when the user actually
+    // typed one; a blank field means "preserve saved pass".
+    final rawNextPass = pass ?? _passCtrl.text;
+    final hasTypedPass = rawNextPass.isNotEmpty;
+    final nextPass = hasTypedPass ? rawNextPass : '';
+    final willBeEnabled = nextEnabled;
+    // Validation: enabling requires a username and either a freshly-typed
+    // password or an already-saved one (hasAuth).
+    if (willBeEnabled) {
+      final effectiveUser = nextUser.isNotEmpty ? nextUser : cur.authUser;
+      if (effectiveUser.isEmpty) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Nord service username is required')));
+        return;
+      }
+      if (!hasTypedPass && !hasAuth) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Nord service password is required')));
+        return;
+      }
+    }
+    // When disabling we must preserve the saved username. Never clear it to
+    // "" — the server's preserve logic only keeps non-blank. Explicitly carry
+    // the existing authUser through.
+    final authUserToSend = nextUser.isNotEmpty ? nextUser : cur.authUser;
+    // For the pass: only send it when the user typed a new one; otherwise
+    // omit (empty) so the admin preserve keeps the stored secret. GlobalVpnView
+    // omits authPass from JSON when empty, which is the preserve signal.
+    final gv = GlobalVpnView(enabled: nextEnabled, authUser: authUserToSend, authPass: nextPass);
+    try {
+      await ref.read(stateProvider.notifier).saveSettings(widget.settings.copyWith(globalVpn: gv));
+      if (hasTypedPass) _passCtrl.clear();
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Save failed: $e')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _Section(
+      title: 'Global VPN',
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable VPN for all accounts'),
+          subtitle: const Text('One Nord service credential pair — each enabled account gets a distinct Nord exit (auto-downloaded ovpn, Docker factory). Max 3 active.'),
+          value: _enabled,
+          onChanged: (v) => _save(enabled: v),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _userCtrl,
+          decoration: const InputDecoration(labelText: 'Nord service username', hintText: 'service username', helperText: 'Service credentials (not email)', border: OutlineInputBorder()),
+          onSubmitted: (_) => _save(),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _passCtrl,
+          obscureText: true,
+          decoration: InputDecoration(labelText: 'Nord service password', hintText: _hasAuth ? '•••••••• (saved)' : null, helperText: _hasAuth ? 'Leave blank to keep saved password' : 'Service password', border: const OutlineInputBorder()),
+          onSubmitted: (_) => _save(),
+        ),
+        const SizedBox(height: 8),
+        Align(alignment: Alignment.centerLeft, child: FilledButton.icon(onPressed: () => _save(), icon: const Icon(Icons.save, size: 16), label: const Text('Save VPN'))),
+      ],
     );
   }
 }

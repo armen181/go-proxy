@@ -39,12 +39,14 @@ func BuildReceipt(text, toolName string) string {
 
 // preview extracts the first (head) or last (tail) PreviewUnits characters of
 // text without splitting a UTF-8 rune (surrogate-safe: it operates on runes,
-// so multi-byte code points are never cut).
+// so multi-byte code points are never cut). The size guard compares RUNES (the
+// slicing unit), not bytes — a multi-byte string can have more bytes than runes
+// but fewer than n runes, in which case slicing runes[:n] would panic.
 func preview(text string, n int, tail bool) string {
-	if len(text) <= n {
+	runes := []rune(text)
+	if len(runes) <= n {
 		return text
 	}
-	runes := []rune(text)
 	if !tail {
 		return string(runes[:n])
 	}

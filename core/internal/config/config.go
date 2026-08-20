@@ -9,6 +9,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -41,15 +43,6 @@ const (
 	// threshold (50%–100%).
 	MinSwitchThreshold = 0.50
 	MaxSwitchThreshold = 1.00
-
-	// DefaultAdminUsername is the web UI login username seeded into a fresh
-	// config (Normalize), together with DefaultAdminPassword. An existing
-	// AdminAuth (changed password) is never overwritten.
-	DefaultAdminUsername = "Armen"
-	// DefaultAdminPassword is the web UI login password seeded into a fresh
-	// config. The user should change it in Settings; it is only hashed at
-	// Normalize time (the plaintext is never persisted).
-	DefaultAdminPassword = "AaRrMm$$882552"
 )
 
 // ProviderKind identifies the upstream provider an account belongs to.
@@ -83,11 +76,12 @@ func (p ProviderKind) String() string {
 
 // Account is one managed subscription (OpenCode Go or Command Code).
 type Account struct {
-	ID       string       `json:"id"`
-	Name     string       `json:"name"`
-	Key      string       `json:"key"`
-	Enabled  bool         `json:"enabled"`
-	Provider ProviderKind `json:"provider,omitempty"`
+	ID       string            `json:"id"`
+	Name     string            `json:"name"`
+	Key      string            `json:"key"`
+	Enabled  bool              `json:"enabled"`
+	Provider ProviderKind      `json:"provider,omitempty"`
+	VPN      *AccountVPNConfig `json:"vpn,omitempty"`
 }
 
 // User is one managed API user. Each user holds a bearer token (stored as a
@@ -209,6 +203,10 @@ type Settings struct {
 	// TOOL_RESULT_AGING_REQUIREMENTS.md). Pointer + omitempty (three-case:
 	// never configured / off / on).
 	ToolResultAging *ToolResultAgingSettings `json:"toolResultAging,omitempty"`
+	// GlobalVPN is the master VPN toggle (one Nord service credential pair
+	// applied to all enabled accounts with distinct egress). Nil/absent =
+	// never configured → OFF. Enabled requires AuthUser/AuthPass.
+	GlobalVPN *GlobalVPNConfig `json:"globalVpn,omitempty"`
 }
 
 // ToolResultAgingSettings configures tool-result aging. Enabled=false (with
@@ -253,6 +251,24 @@ type LocalVision struct {
 	// Model is the local vision model id (e.g. "qwen2.5vl:3b"). Required
 	// when BaseURL is set.
 	Model string `json:"model,omitempty"`
+}
+
+// AccountVPNConfig holds per-account isolated VPN egress (Docker, host
+// untouched).
+type AccountVPNConfig struct {
+	Enabled  bool   `json:"enabled"`
+	OVPN     string `json:"ovpn,omitempty"`
+	AuthUser string `json:"authUser,omitempty"`
+	AuthPass string `json:"authPass,omitempty"`
+}
+
+// GlobalVPNConfig holds the master VPN toggle — one Nord service credential
+// pair applied to all enabled accounts with distinct egress IPs (Docker
+// factory auto-downloads ovpn files). Kept in Settings as "globalVpn".
+type GlobalVPNConfig struct {
+	Enabled  bool   `json:"enabled"`
+	AuthUser string `json:"authUser,omitempty"`
+	AuthPass string `json:"authPass,omitempty"`
 }
 
 // ValidVisionEfforts is the fixed allow-list of effort values ("" = default).
@@ -492,21 +508,6 @@ func (c *Config) Normalize() *Config {
 	if c.Prices == nil {
 		c.Prices = DefaultPriceTable()
 	}
-	// Seed the default web UI login for fresh/legacy configs. Normalize runs
-	// on every load — the guard (AdminAuth == nil) keeps an existing config
-	// with a changed password intact. HashPassword cannot fail here (it only
-	// errors on rand.Read, which is not expected to); on failure the config
-	// simply has no admin auth and the web login stays token-only.
-	if c.AdminAuth == nil {
-		hash, salt, err := HashPassword(DefaultAdminPassword)
-		if err == nil {
-			c.AdminAuth = &AdminAuth{
-				Username:     DefaultAdminUsername,
-				PasswordHash: hash,
-				Salt:         salt,
-			}
-		}
-	}
 	// Deduplicate account IDs and fill missing IDs.
 	seen := map[string]bool{}
 	kept := c.Accounts[:0]
@@ -528,6 +529,20 @@ func (c *Config) Normalize() *Config {
 			c.Accounts[i].Provider = ProviderOpenCode
 		}
 	}
+	// Per-account VPN: truncate OVPN >64KB.
+	for i := range c.Accounts {
+		if c.Accounts[i].VPN != nil && len(c.Accounts[i].VPN.OVPN) > 64*1024 {
+			c.Accounts[i].VPN.OVPN = c.Accounts[i].VPN.OVPN[:64*1024]
+		}
+	}
+	// Global VPN: trim whitespace
+	if c.Settings.GlobalVPN != nil {
+		c.Settings.GlobalVPN.AuthUser = strings.TrimSpace(c.Settings.GlobalVPN.AuthUser)
+		c.Settings.GlobalVPN.AuthPass = strings.TrimSpace(c.Settings.GlobalVPN.AuthPass)
+		if !c.Settings.GlobalVPN.Enabled {
+			// keep creds but disabled — no validation
+		}
+	}
 	// Fill missing user IDs and drop users without a token hash.
 	seenUsers := map[string]bool{}
 	keptUsers := c.Users[:0]
@@ -544,7 +559,7 @@ func (c *Config) Normalize() *Config {
 	c.Users = keptUsers
 	for i := range c.Users {
 		if c.Users[i].ID == "" {
-			c.Users[i].ID = "user-" + newID()
+			c.Users[i].ID = "user-" + randHexID()
 		}
 	}
 	return c
@@ -589,11 +604,17 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("redactPatterns[%d] %q: %v", i, p, err)
 		}
 	}
-	// M5: a configured webhook URL must be http(s) with a host.
+	// M5: a configured webhook URL must be http(s) with a host. IP-literal
+	// hosts must not be link-local (SSRF: cloud metadata 169.254.x.x) or
+	// unspecified; hostname targets are re-checked at dial time by the
+	// notifier.
 	if c.Settings.WebhookURL != "" {
 		u, err := url.Parse(c.Settings.WebhookURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("webhookURL %q must be a valid http(s) URL", c.Settings.WebhookURL)
+		}
+		if ip := net.ParseIP(u.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsUnspecified()) {
+			return fmt.Errorf("webhookURL %q must not target a link-local or unspecified address", c.Settings.WebhookURL)
 		}
 	}
 	// Vision bridge validation: only enforced when the block is present AND
@@ -626,14 +647,26 @@ func (c *Config) Validate() error {
 		if tr.MinBytes != 0 && tr.MinBytes < MinToolResultAgingBytes {
 			return fmt.Errorf("toolResultAging.minBytes %d too small (min %d)", tr.MinBytes, MinToolResultAgingBytes)
 		}
-		if tr.Frontier < 1 {
-			return fmt.Errorf("toolResultAging.frontier %d too small (min 1)", tr.Frontier)
+		// Frontier 0 means "use the aging package default (4)" — valid. Only
+		// negative values are rejected.
+		if tr.Frontier < 0 {
+			return fmt.Errorf("toolResultAging.frontier %d must be >= 0 (0 = default)", tr.Frontier)
 		}
 		if tr.RetentionTTLDays < 0 || tr.RetentionTTLDays > MaxToolResultAgingTTLDays {
 			return fmt.Errorf("toolResultAging.retentionTTLDays %d out of range [%d, %d]", tr.RetentionTTLDays, 0, MaxToolResultAgingTTLDays)
 		}
 	}
+	// Global VPN: when enabled, service credentials required
+	if gv := c.Settings.GlobalVPN; gv != nil && gv.Enabled {
+		if strings.TrimSpace(gv.AuthUser) == "" {
+			return fmt.Errorf("globalVpn enabled but authUser is empty")
+		}
+		if strings.TrimSpace(gv.AuthPass) == "" {
+			return fmt.Errorf("globalVpn enabled but authPass is empty")
+		}
+	}
 	ids := map[string]bool{}
+	enabledAccountVPNs := 0
 	for _, a := range c.Accounts {
 		if ids[a.ID] {
 			return fmt.Errorf("duplicate account id %q", a.ID)
@@ -648,6 +681,22 @@ func (c *Config) Validate() error {
 		if !a.Provider.Valid() {
 			return fmt.Errorf("account %q has invalid provider %q", a.ID, a.Provider)
 		}
+		if a.VPN != nil && a.VPN.Enabled {
+			if strings.TrimSpace(a.VPN.OVPN) == "" {
+				return fmt.Errorf("account %q vpn enabled but ovpn is empty", a.ID)
+			}
+			if len(a.VPN.OVPN) > 64*1024 {
+				return fmt.Errorf("account %q vpn ovpn too large (%d > 65536)", a.ID, len(a.VPN.OVPN))
+			}
+			lower := strings.ToLower(a.VPN.OVPN)
+			if !strings.Contains(lower, "remote ") && !strings.Contains(lower, "remote\t") {
+				return fmt.Errorf("account %q vpn ovpn missing 'remote' directive", a.ID)
+			}
+			enabledAccountVPNs++
+		}
+	}
+	if enabledAccountVPNs > 3 {
+		return fmt.Errorf("at most 3 account VPNs may be enabled simultaneously (got %d)", enabledAccountVPNs)
 	}
 	for _, rule := range c.Routing {
 		if len(rule.Chain) == 0 {
@@ -696,7 +745,28 @@ func (c *Config) Save(path, password string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o600)
+	// Atomic write: temp file + fsync + rename. A crash/power loss mid-write
+	// must never leave a torn config.json (the only copy of the account keys).
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // Load reads the config at path. See Save for the plaintext/encrypted modes.
@@ -787,6 +857,16 @@ func cloneConfig(c *Config) *Config {
 		tr := *c.Settings.ToolResultAging
 		cp.Settings.ToolResultAging = &tr
 	}
+	if c.Settings.GlobalVPN != nil {
+		gv := *c.Settings.GlobalVPN
+		cp.Settings.GlobalVPN = &gv
+	}
+	for i := range cp.Accounts {
+		if c.Accounts[i].VPN != nil {
+			nv := *c.Accounts[i].VPN
+			cp.Accounts[i].VPN = &nv
+		}
+	}
 	prices := make(PriceTable, len(c.Prices))
 	for k, v := range c.Prices {
 		prices[k] = v
@@ -795,6 +875,20 @@ func cloneConfig(c *Config) *Config {
 	return &cp
 }
 
+// newID returns a collision-resistant account id. The old time-modulo scheme
+// wrapped every 0.1 ms — two accounts created in the same slice collided and
+// one silently overwrote the other (its key lost on the next save).
 func newID() string {
-	return fmt.Sprintf("acct-%d", time.Now().UnixNano()%100000)
+	return "acct-" + randHexID()
+}
+
+// randHexID returns 16 hex chars from crypto/rand.
+func randHexID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand failure is effectively impossible; fall back to time
+		// (still better than modulo collisions for a single process).
+		return fmt.Sprintf("%016x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
 }

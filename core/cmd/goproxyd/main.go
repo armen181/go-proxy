@@ -43,6 +43,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
 	"github.com/goproxy/goproxy-core/internal/vision"
+	"github.com/goproxy/goproxy-core/internal/vpn"
 	"github.com/goproxy/goproxy-core/internal/web"
 )
 
@@ -92,6 +93,17 @@ func run() error {
 		log.Printf("created default config at %s", *configPath)
 	}
 
+	// Web UI login: sourced from <data-dir>/admin-credentials.json (created
+	// with a random password on first start — there is no compiled-in default
+	// credential). The file is re-hashed into the config on every start; the
+	// plaintext never leaves the file (the config stores only the hash).
+	if err := cfg.EnsureAdminAuth(*dataDir); err != nil {
+		return fmt.Errorf("admin credentials: %w", err)
+	}
+	if err := cfg.Save(*configPath, *password); err != nil {
+		return fmt.Errorf("config save: %w", err)
+	}
+
 	// Admin token: flag, else first line of stdin (sidecar handoff).
 	token := *adminToken
 	if token == "" {
@@ -105,6 +117,35 @@ func run() error {
 	}
 
 	// --- wiring ---
+	// VPN Docker factory (host untouched, no ip netns/iptables on host).
+	// Legacy per-provider NetNS still exists as fallback but is not used for
+	// new per-account tunnels; Docker is the source of truth.
+	vpnMgr := vpn.NewManager(filepath.Join(*dataDir, "vpn"), nil)
+	dockerMgr := vpn.NewDockerManager(filepath.Join(*dataDir, "vpn"), nil)
+	dockerMgr.SetGlobalVPN(cfg.Settings.GlobalVPN)
+	shouldSyncVPN := false
+	if cfg.Settings.GlobalVPN != nil && cfg.Settings.GlobalVPN.Enabled {
+		shouldSyncVPN = true
+	} else {
+		for _, a := range cfg.Accounts {
+			if a.VPN != nil && a.VPN.Enabled {
+				shouldSyncVPN = true
+				break
+			}
+		}
+	}
+	if shouldSyncVPN {
+		go func() {
+			var refs []vpn.VPNAccountRef
+			for _, a := range cfg.Accounts {
+				refs = append(refs, vpn.VPNAccountRef{
+					ID: a.ID, Name: a.Name, Provider: a.Provider,
+					VPN: a.VPN, Enabled: a.Enabled,
+				})
+			}
+			_ = dockerMgr.SyncAccounts(refs)
+		}()
+	}
 	client := upstream.New(*upstreamBase)
 	commandClient := upstream.NewCommandClient(*commandcodeUpstream)
 	live := config.NewLiveConfig(cfg)
@@ -189,30 +230,37 @@ func run() error {
 	defer poller.Stop()
 
 	// Proxy server.
-	// Vision bridge (VISION_BRIDGE_REQUIREMENTS.md): reads images for
-	// text-only models when enabled. Capability comes from the Command Code
-	// catalog (Vision flags); auto-engine selection picks the cheapest
-	// vision-capable enabled account. Nil-safe — disabled = strip behavior.
-	var visionBridge *vision.Bridge
-	if vb := cfg.Settings.VisionBridge; vb != nil && vb.Enabled {
-		visionBridge = vision.NewBridge(vision.Options{
-			Enabled:  vb.Enabled,
-			Engine:   vb.Engine,
-			Effort:   vb.Effort,
-			Local:    vb.Local,
-			Client:   client,
-			Command:  commandClient,
-			Accounts: reg,
-			VisionCapable: func(bare string) bool {
-				for _, e := range commandClient.CommandCatalog() {
-					if e.Vision && upstream.NormalizeModelName(e.Slug) == upstream.NormalizeModelName(bare) {
-						return true
-					}
-				}
-				return false
-			},
-		})
+	// Vision bridge (VISION_BRIDGE_REQUIREMENTS.md): always constructed — when
+	// disabled/unconfigured it STRIPS image parts (placeholder text) so a
+	// text-only model never receives raw image bytes and the client never sees
+	// a raw 400 (R1.5). When enabled it reads images with a vision engine.
+	// Capability comes from the Command Code catalog (Vision flags);
+	// auto-engine selection picks the cheapest vision-capable enabled account.
+	// The evidence cache pays once per distinct (engine, image, question).
+	vb := cfg.Settings.VisionBridge
+	var vbEngine, vbEffort string
+	var vbLocal *config.LocalVision
+	if vb != nil {
+		vbEngine, vbEffort, vbLocal = vb.Engine, vb.Effort, vb.Local
 	}
+	visionBridge := vision.NewBridge(vision.Options{
+		Enabled:  vb != nil && vb.Enabled,
+		Engine:   vbEngine,
+		Effort:   vbEffort,
+		Local:    vbLocal,
+		Client:   client,
+		Command:  commandClient,
+		Accounts: reg,
+		Cache:    vision.NewRecordCache(),
+		VisionCapable: func(bare string) bool {
+			for _, e := range commandClient.CommandCatalog() {
+				if e.Vision && upstream.NormalizeModelName(e.Slug) == upstream.NormalizeModelName(bare) {
+					return true
+				}
+			}
+			return false
+		},
+	})
 	// Tool-result aging retention store (TOOL_RESULT_AGING_REQUIREMENTS.md
 	// §3.6): when retentionTTLDays > 0, original bytes of aged results are
 	// parked under <data-dir>/retained-tool-results/ (0700, files 0600, one
@@ -235,6 +283,8 @@ func run() error {
 		Poller:   poller,
 		Vision:   visionBridge,
 		Aging:    agingState,
+		VPNProxy: dockerMgr.ProxyURLForAccount,
+		VPNDialAccount: vpnMgr.DialContextForAccount,
 	})
 
 	// Admin server.
@@ -254,6 +304,9 @@ func run() error {
 		Live:     live,
 		Proxy:    proxySrv,
 		Save:     saveConfig,
+		DataDir:  *dataDir,
+		VPN:       vpnMgr,
+		DockerVPN: dockerMgr,
 		Version:  Version,
 		// M5: initial webhook settings. The admin server owns the notifier
 		// and rebuilds it on every settings PUT (config changes take effect
@@ -282,8 +335,16 @@ func run() error {
 		return fmt.Errorf("admin port %d: %w", cfg.Settings.AdminPort, err)
 	}
 
-	proxyHTTP := &http.Server{Handler: proxySrv.Handler()}
-	adminHTTP := &http.Server{Handler: adminSrv.Handler()}
+	proxyHTTP := &http.Server{
+		Handler:           proxySrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	adminHTTP := &http.Server{
+		Handler:           adminSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 
 	errCh := make(chan error, 2)
 	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
@@ -310,6 +371,8 @@ func run() error {
 	_ = proxyLn.Close()
 	_ = adminLn.Close()
 	saveState(st, reg, rtr)
+	vpnMgr.Close()
+	dockerMgr.Close()
 	log.Printf("bye")
 	return nil
 }

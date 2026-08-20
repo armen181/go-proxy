@@ -34,6 +34,7 @@ func buildWebUITestServer(t *testing.T) (*Server, *httptest.Server) {
 	t.Helper()
 	cfg := config.New()
 	cfg.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
+	seedTestAdminAuth(t, cfg)
 	live := config.NewLiveConfig(cfg)
 
 	client := upstream.New(upstream.DefaultBaseURL)
@@ -244,7 +245,7 @@ func TestWebUIE2E(t *testing.T) {
 
 		// 1st + 2nd wrong password → 401 (lock cookie rides the jar).
 		for i := 0; i < 2; i++ {
-			resp, body := login(`{"username":"Armen","password":"wrong"}`)
+			resp, body := login(`{"username":"test-admin","password":"wrong"}`)
 			if resp.StatusCode != http.StatusUnauthorized {
 				t.Fatalf("wrong password #%d = %d, want 401", i+1, resp.StatusCode)
 			}
@@ -254,7 +255,7 @@ func TestWebUIE2E(t *testing.T) {
 		}
 		// 3rd wrong password → 429 with retryAfterSecs (this is what the SPA
 		// shows as the lockout hint).
-		resp, body := login(`{"username":"Armen","password":"wrong"}`)
+		resp, body := login(`{"username":"test-admin","password":"wrong"}`)
 		if resp.StatusCode != http.StatusTooManyRequests {
 			t.Fatalf("3rd wrong password = %d, want 429: %s", resp.StatusCode, body)
 		}
@@ -274,7 +275,7 @@ func TestWebUIE2E(t *testing.T) {
 		}
 
 		// Correct password while blocked → still 429.
-		resp, body = login(`{"username":"Armen","password":"AaRrMm$$882552"}`)
+		resp, body = login(`{"username":"test-admin","password":"test-admin-password"}`)
 		if resp.StatusCode != http.StatusTooManyRequests {
 			t.Fatalf("correct password while blocked = %d, want 429: %s", resp.StatusCode, body)
 		}
@@ -286,7 +287,7 @@ func TestWebUIE2E(t *testing.T) {
 		}
 		client2 := &http.Client{Jar: jar2}
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
-			strings.NewReader(`{"username":"Armen","password":"AaRrMm$$882552"}`))
+			strings.NewReader(`{"username":"test-admin","password":"test-admin-password"}`))
 		req.Header.Set("Content-Type", "application/json")
 		resp2, err := client2.Do(req)
 		if err != nil {
@@ -321,7 +322,7 @@ func TestWebUIE2E(t *testing.T) {
 			}
 			// The state exposes the admin username for the login prefill (and
 			// never the password hash/salt).
-			if !strings.Contains(body3, `"adminUsername":"Armen"`) {
+			if !strings.Contains(body3, `"adminUsername":"test-admin"`) {
 				t.Fatalf("session state missing adminUsername: %.200s", body3)
 			}
 			if strings.Contains(body3, "passwordHash") || strings.Contains(body3, `"salt"`) {
@@ -378,7 +379,7 @@ func TestWebUIE2E(t *testing.T) {
 		}
 		client := &http.Client{Jar: jar}
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
-			strings.NewReader(`{"username":"Armen","password":"AaRrMm$$882552"}`))
+			strings.NewReader(`{"username":"test-admin","password":"test-admin-password"}`))
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
@@ -481,7 +482,7 @@ func TestWebUISSEFirstFrame(t *testing.T) {
 	}
 	client := &http.Client{Jar: jar}
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
-		strings.NewReader(`{"username":"Armen","password":"AaRrMm$$882552"}`))
+		strings.NewReader(`{"username":"test-admin","password":"test-admin-password"}`))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {

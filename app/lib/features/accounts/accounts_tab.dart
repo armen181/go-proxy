@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -228,6 +231,15 @@ class _AccountTile extends ConsumerWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             IconButton(
+              tooltip: account.vpn?.enabled == true ? 'VPN: enabled' : 'VPN: configure per-account VPN',
+              icon: Icon(
+                Icons.shield_outlined,
+                size: 18,
+                color: account.vpn?.enabled == true ? Colors.teal : null,
+              ),
+              onPressed: () => _openAccountVpnDialog(context, ref, account),
+            ),
+            IconButton(
               tooltip: 'Reveal key',
               icon: const Icon(Icons.visibility_outlined, size: 18),
               onPressed: () => _showKey(context),
@@ -286,6 +298,238 @@ class _AccountTile extends ConsumerWidget {
         ],
       ),
     );
+  }
+
+  void _openAccountVpnDialog(BuildContext context, WidgetRef ref, AccountView account) {
+    // When Global VPN is enabled, per-account VPN is managed centrally — show
+    // a read-only note instead of the file picker.
+    final state = ref.read(stateProvider).value;
+    if (state != null && (state.settings.globalVpn?.enabled ?? false)) {
+      showDialog<void>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: Text('VPN — ${account.name}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('VPN is managed globally. Disable Global VPN in Settings to configure per-account VPN.'),
+              const SizedBox(height: 8),
+              Text('Global: ${state.settings.globalVpn?.authUser ?? ''} · ${(state.settings.globalVpn?.hasAuth ?? false) ? 'credentials saved' : 'no credentials'}', style: Theme.of(context).textTheme.bodySmall),
+              const SizedBox(height: 8),
+              Builder(builder: (_) {
+                final entry = state.vpn[account.id] as Map?;
+                final eip = entry?['egressIp'] ?? entry?['egressIP'] ?? '';
+                final err = entry?['error'] ?? '';
+                if (err is String && err.isNotEmpty) return Text('Error: $err', style: const TextStyle(color: Colors.red, fontSize: 12));
+                if (eip is String && eip.isNotEmpty) return Chip(label: Text(eip), backgroundColor: Colors.teal.shade50);
+                final connected = entry?['connected'] == true;
+                if (connected) return const Chip(label: Text('connected'), backgroundColor: Color(0xFFE8F5E9));
+                return const SizedBox.shrink();
+              }),
+            ],
+          ),
+          actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('OK'))],
+        ),
+      );
+      return;
+    }
+    showDialog<void>(
+      context: context,
+      builder: (_) => _AccountVpnDialog(account: account),
+    );
+  }
+}
+
+Future<void> openAccountVpnDialog(BuildContext context, AccountView account) async {
+  await showDialog<void>(
+    context: context,
+    builder: (_) => _AccountVpnDialog(account: account),
+  );
+}
+
+class _AccountVpnDialog extends ConsumerStatefulWidget {
+  const _AccountVpnDialog({required this.account});
+
+  final AccountView account;
+
+  @override
+  ConsumerState<_AccountVpnDialog> createState() => _AccountVpnDialogState();
+}
+
+class _AccountVpnDialogState extends ConsumerState<_AccountVpnDialog> {
+  late bool _enabled;
+  String? _ovpn;
+  String? _ovpnName;
+  late final TextEditingController _user;
+  late final TextEditingController _pass;
+  bool _saving = false;
+  String? _error;
+  final bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _enabled = widget.account.vpn?.enabled ?? false;
+    _user = TextEditingController();
+    _pass = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    _user.dispose();
+    _pass.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final vpn = widget.account.vpn;
+    return AlertDialog(
+      title: Text('VPN — ${widget.account.name}'),
+      content: SizedBox(
+        width: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SwitchListTile(
+              value: _enabled,
+              onChanged: (v) => setState(() => _enabled = v),
+              title: const Text('Enabled'),
+              subtitle: Text(vpn?.ovpnSet == true ? 'OVPN stored' : 'No OVPN stored'),
+              contentPadding: EdgeInsets.zero,
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: _pickOvpn,
+                  icon: const Icon(Icons.file_open, size: 18),
+                  label: Text(_ovpnName ?? 'Pick .ovpn file'),
+                ),
+                const SizedBox(width: 8),
+                if (_ovpn != null)
+                  Expanded(
+                    child: Text(
+                      '${_ovpn!.length} bytes',
+                      style: Theme.of(context).textTheme.bodySmall,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  )
+                else if (vpn?.ovpnSet == true)
+                  Expanded(
+                    child: Text(
+                      'Existing OVPN kept (pick to replace)',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _user,
+              decoration: const InputDecoration(
+                labelText: 'Auth user (optional)',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _pass,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'Auth pass (optional)',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            if (!_loaded)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  'Leave OVPN empty to keep the stored file. At most 3 account VPNs may be enabled.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(_error!, style: const TextStyle(color: Colors.red, fontSize: 12)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: _saving ? null : () => Navigator.pop(context), child: const Text('Cancel')),
+        FilledButton(
+          onPressed: _saving ? null : _save,
+          child: _saving
+              ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+              : const Text('Save'),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _pickOvpn() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['ovpn', 'conf'],
+        dialogTitle: 'Select OVPN file',
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
+      final f = result.files.single;
+      String? content;
+      if (f.bytes != null) {
+        content = String.fromCharCodes(f.bytes!);
+      } else if (f.path != null) {
+        content = await File(f.path!).readAsString();
+      }
+      if (content == null || content.isEmpty) {
+        setState(() => _error = 'Could not read file');
+        return;
+      }
+      if (content.length > 64 * 1024) {
+        setState(() => _error = 'OVPN too large (>64KB)');
+        return;
+      }
+      setState(() {
+        _ovpn = content;
+        _ovpnName = f.name;
+        _error = null;
+      });
+    } catch (e) {
+      setState(() => _error = 'Pick failed: $e');
+    }
+  }
+
+  Future<void> _save() async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final vpn = <String, dynamic>{
+        'enabled': _enabled,
+        if (_ovpn != null) 'ovpn': _ovpn,
+        if (_user.text.isNotEmpty) 'authUser': _user.text.trim(),
+        if (_pass.text.isNotEmpty) 'authPass': _pass.text,
+      };
+      // When replacing, include stored OVPN semantics: empty means keep.
+      // For a new enable without an OVPN, the backend will validate.
+      await ref.read(stateProvider.notifier).updateAccount(widget.account.id, vpn: vpn);
+      if (mounted) Navigator.pop(context);
+    } catch (e) {
+      setState(() {
+        _saving = false;
+        _error = 'Save failed: $e';
+      });
+      return;
+    }
+    setState(() => _saving = false);
   }
 }
 
