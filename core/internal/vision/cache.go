@@ -1,6 +1,7 @@
 package vision
 
 import (
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -11,9 +12,11 @@ import (
 // bytes with LRU eviction and a 1h TTL. A cache hit never replays one
 // account's spend for another — the key includes the engine account.
 const (
-	cacheMaxEntries = 128
-	cacheMaxBytes   = 8 << 20 // 8 MB
-	cacheTTL        = time.Hour
+	cacheMaxEntries    = 128
+	cacheMaxBytes      = 8 << 20 // 8 MB
+	cacheTTL           = time.Hour
+	cacheSBCEntries    = 32
+	cacheSBCBytes      = 2 << 20 // 2 MB in SBC/low-RAM mode
 )
 
 // reading is one cached evidence transcript for a question.
@@ -147,6 +150,17 @@ func (c *RecordCache) removeOrder(key string) {
 	}
 }
 
+// cacheCaps returns the effective entry/byte caps (SBC-aware).
+func cacheCaps() (int, int) {
+	if v := strings.TrimSpace(os.Getenv("GOMEMLIMIT")); v != "" {
+		return cacheSBCEntries, cacheSBCBytes
+	}
+	if v := strings.TrimSpace(os.Getenv("GOPROXY_SBC")); v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") {
+		return cacheSBCEntries, cacheSBCBytes
+	}
+	return cacheMaxEntries, cacheMaxBytes
+}
+
 // evictLocked drops the oldest records until under both caps. Expired entries
 // are also dropped (TTL runs on access/put, not a timer).
 func (c *RecordCache) evictLocked() {
@@ -167,8 +181,9 @@ func (c *RecordCache) evictLocked() {
 			c.removeOrder(key)
 		}
 	}
+	maxEntries, maxBytes := cacheCaps()
 	// LRU eviction until under the caps.
-	for (len(c.entries) > cacheMaxEntries || c.bytes > cacheMaxBytes) && len(c.order) > 0 {
+	for (len(c.entries) > maxEntries || c.bytes > maxBytes) && len(c.order) > 0 {
 		key := c.order[0]
 		rec := c.entries[key]
 		if rec == nil {

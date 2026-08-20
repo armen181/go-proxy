@@ -1134,10 +1134,8 @@ p { margin: 0; }
 
 /* ---------- Phase 6: settings ---------- */
 .settings-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-  gap: 16px;
-  align-items: start;
+  column-count: 2;
+  column-gap: 16px;
 }
 .settings-card {
   background: var(--surface);
@@ -1145,6 +1143,19 @@ p { margin: 0; }
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   padding: 16px 18px;
+  break-inside: avoid;
+  margin-bottom: 16px;
+  display: inline-block;
+  width: 100%;
+  vertical-align: top;
+  transition: transform 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+.settings-card:hover { transform: translateY(-1px); box-shadow: var(--shadow-lift); }
+@media (max-width: 720px) {
+  .settings-grid { column-count: 1; }
+}
+@media (min-width: 1300px) {
+  .settings-grid { column-count: 3; }
 }
 .settings-card h3 {
   display: flex;
@@ -1496,7 +1507,7 @@ input[type="range"].range::-moz-range-thumb {
   .core-version { display: none; }
   .stats-cols { grid-template-columns: 1fr; }
   .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
-  .settings-grid { grid-template-columns: 1fr; }
+  .settings-grid { column-count: 1; }
   .price-table-wrap { max-width: calc(100vw - 40px); }
 }
 

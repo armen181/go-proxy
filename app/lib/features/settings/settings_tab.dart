@@ -27,9 +27,9 @@ class SettingsTab extends ConsumerWidget {
       data: (state) {
         final settings = state.settings;
         final paused = state.routing.paused;
-        return ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
+        // Masonry sections — keep all 15 cards with same children/behavior,
+        // just reflowed into column-packed layout to eliminate row-height gaps.
+        final sections = <Widget>[
             _Section(
               title: 'Proxy',
               children: [
@@ -776,7 +776,56 @@ class SettingsTab extends ConsumerWidget {
                 ),
               ],
             ),
-          ],
+          ];
+        // Column-balanced masonry: order by estimated height so tall cards
+        // (Vision bridge, Tool result aging, Request capture, Webhook) don't
+        // force empty space beside short cards (Startup, Notifications, Kill
+        // switch). No new dep — pure Flutter Row + Expanded columns.
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final w = constraints.maxWidth;
+            final cols = w < 700 ? 1 : w < 1100 ? 2 : 3;
+            if (cols == 1) {
+              return ListView(
+                padding: const EdgeInsets.all(16),
+                children: sections,
+              );
+            }
+            // Greedy shortest-column packing by estimated height.
+            const est = <int>[2, 3, 1, 1, 3, 2, 6, 4, 5, 5, 3, 1, 4, 3, 2];
+            final colHeights = List<int>.filled(cols, 0);
+            final colChildren = List<List<Widget>>.generate(cols, (_) => []);
+            for (var i = 0; i < sections.length; i++) {
+              final h = i < est.length ? est[i] : 2;
+              var min = 0;
+              for (var c = 1; c < cols; c++) {
+                if (colHeights[c] < colHeights[min]) min = c;
+              }
+              colChildren[min].add(sections[i]);
+              colHeights[min] += h;
+            }
+            return SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (var c = 0; c < cols; c++)
+                    Expanded(
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          left: c == 0 ? 0 : 6,
+                          right: c == cols - 1 ? 0 : 6,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: colChildren[c],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
         );
       },
     );

@@ -311,6 +311,12 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 					"hasAuth":  cfg.Settings.GlobalVPN.AuthPass != "",
 				}
 			}
+			if cfg.Settings.VisionBridge != nil {
+				m["visionBridge"] = cfg.Settings.VisionBridge
+			}
+			if cfg.Settings.ToolResultAging != nil {
+				m["toolResultAging"] = cfg.Settings.ToolResultAging
+			}
 			return m
 		}(),
 		"vpn": s.vpnStatus(),
@@ -990,6 +996,20 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			if body.GlobalVPN.AuthUser == "" && prevSettings.GlobalVPN.AuthUser != "" {
 				body.GlobalVPN.AuthUser = prevSettings.GlobalVPN.AuthUser
 			}
+		}
+		// Preserve nested visionBridge/toolResultAging/globalVpn when absent
+		// from the PUT payload (three-case semantics: nil = never configured).
+		// The settings screen's visionBridge toggle sends a full block, but
+		// other toggles (e.g. responseCache) send a minimal patch — absent
+		// blocks must not be wiped or validation fails and the toggle reverts.
+		if body.VisionBridge == nil {
+			body.VisionBridge = prevSettings.VisionBridge
+		}
+		if body.ToolResultAging == nil {
+			body.ToolResultAging = prevSettings.ToolResultAging
+		}
+		if body.GlobalVPN == nil {
+			body.GlobalVPN = prevSettings.GlobalVPN
 		}
 		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
 			c.Settings = body

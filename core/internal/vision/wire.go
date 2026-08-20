@@ -68,9 +68,20 @@ func NewBridge(o Options) *Bridge {
 // (cheapest first, up to 3). Ranking uses the cheap-tier hint regex on the
 // model id, mirroring codex-router's engineCostRank; ties keep the registry
 // order (stable sort).
+//
+// Provider-aware: every enabled account maps to the cheapest vision-capable
+// model (from knownVisionModels filtered by capable), not to a name guess.
+// A name-based override is kept only when the account name explicitly mentions
+// a known vision model that is also capable — otherwise the name is ignored
+// (live accounts are command.181 / akna / hovhannis, so name-guessing always
+// returned "" and the bridge stripped).
 func rankedVision(reg *accounts.Registry, capable func(bareModel string) bool) func() []Engine {
 	return func() []Engine {
 		if reg == nil {
+			return nil
+		}
+		cheapest := cheapestVisionModel(capable)
+		if cheapest == "" {
 			return nil
 		}
 		var out []Engine
@@ -78,11 +89,14 @@ func rankedVision(reg *accounts.Registry, capable func(bareModel string) bool) f
 			if !a.Enabled {
 				continue
 			}
-			model := visionModelForAccount(a.Name)
+			model := visionModelForAccount(a.Name, capable)
 			if model == "" {
-				continue
+				// Fallback to cheapest when name provides no capable signal.
+				model = cheapest
 			}
-			if capable != nil && !capable(model) {
+			// Defensive: capable already filtered cheapest, but name override
+			// could have returned empty if name-mentioned model is not capable.
+			if model == "" {
 				continue
 			}
 			out = append(out, Engine{AccountID: a.ID, Model: model})
@@ -102,19 +116,38 @@ func rankedVision(reg *accounts.Registry, capable func(bareModel string) bool) f
 	}
 }
 
-// visionModelForAccount guesses a vision model for an account. Accounts don't
-// carry a model binding, so this is best-effort: it checks whether the
-// account name mentions a known vision model id, else falls back to the
-// documented default vision model. Returns "" when nothing matches — the
-// auto path then finds nothing and the bridge strips (honest, never guesses).
-func visionModelForAccount(accountName string) string {
+// cheapestVisionModel returns the cheapest vision-capable model from
+// knownVisionModels that satisfies capable (nil means all are capable).
+// The cheapest is lowest engineCostRank; ties keep knownVisionModels order.
+func cheapestVisionModel(capable func(bareModel string) bool) string {
+	best := ""
+	bestRank := int(^uint(0) >> 1) // max int
+	for _, m := range knownVisionModels {
+		if capable != nil && !capable(m) {
+			continue
+		}
+		r := engineCostRank(m)
+		if r < bestRank {
+			bestRank = r
+			best = m
+		}
+	}
+	return best
+}
+
+// visionModelForAccount returns a vision model hinted by the account name
+// when the name explicitly mentions a known vision model that is also
+// capable. Otherwise it returns "" so the caller falls back to the cheapest
+// capable model (provider-aware, not name-guessing).
+func visionModelForAccount(accountName string, capable func(bareModel string) bool) string {
 	name := strings.ToLower(accountName)
 	for _, m := range knownVisionModels {
 		if strings.Contains(name, strings.ToLower(m)) {
-			return m
+			if capable == nil || capable(m) {
+				return m
+			}
 		}
 	}
-	// No account-name signal: no reliable model → "" (strip).
 	return ""
 }
 

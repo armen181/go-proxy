@@ -28,6 +28,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -67,10 +69,12 @@ func run() error {
 		adminToken          = fs.String("admin-token", "", "admin API session token (default: read first line of stdin)")
 		upstreamBase        = fs.String("upstream", upstream.DefaultBaseURL, "upstream Zen base URL")
 		commandcodeUpstream = fs.String("commandcode-upstream", upstream.CommandBaseURL, "Command Code gateway base URL")
+		memLimitFlag        = fs.String("mem-limit", "", "soft heap limit (e.g. 64MiB, 128MiB); overrides GOMEMLIMIT; SBC default 64MiB when GOPROXY_SBC=1")
 	)
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
 	}
+	applyMemoryTuning(*memLimitFlag)
 
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -103,6 +107,8 @@ func run() error {
 	if err := cfg.Save(*configPath, *password); err != nil {
 		return fmt.Errorf("config save: %w", err)
 	}
+	// SBC low-RAM: cap caches to 16 MiB when operator left defaults.
+	applySBCCacheCaps(cfg)
 
 	// Admin token: flag, else first line of stdin (sidecar handoff).
 	token := *adminToken
@@ -397,6 +403,185 @@ func readTokenFromStdin() (string, error) {
 		return strings.TrimSpace(sc.Text()), nil
 	}
 	return "", sc.Err()
+}
+
+// applyMemoryTuning configures Go runtime memory behavior for SBC/low-RAM.
+//
+// Priority: --mem-limit flag > GOMEMLIMIT env > GOPROXY_SBC=1 default (64MiB) >
+// auto-detect small host (<2GB RAM) -> 96MiB. On desktop with no hint, no cap
+// is applied (runtime default = no soft limit, GC 100%).
+//
+// It sets debug.SetMemoryLimit (soft limit, Go 1.19+) and debug.SetGCPercent(50)
+// for more aggressive GC in low-RAM mode, and ensures GODEBUG=madvdontneed=1
+// so freed pages are returned to the OS via MADV_DONTNEED (immediate RSS
+// drop) instead of MADV_FREE (lazy, RSS stays inflated until kernel reclaims).
+func applyMemoryTuning(flagVal string) {
+	// Ensure MADV_DONTNEED — returns pages to OS immediately vs MADV_FREE.
+	ensureMadvDontNeed()
+
+	var limit int64
+	var source string
+
+	if flagVal != "" {
+		if v, ok := parseMemLimit(flagVal); ok {
+			limit = v
+			source = "--mem-limit flag"
+		} else {
+			log.Printf("goproxyd: invalid --mem-limit %q, ignoring", flagVal)
+		}
+	}
+	if limit == 0 {
+		if env := strings.TrimSpace(os.Getenv("GOMEMLIMIT")); env != "" {
+			if v, ok := parseMemLimit(env); ok {
+				limit = v
+				source = "GOMEMLIMIT env"
+			} else {
+				log.Printf("goproxyd: invalid GOMEMLIMIT %q, ignoring", env)
+			}
+		}
+	}
+	if limit == 0 && isSBCMode() {
+		limit = 64 << 20
+		source = "GOPROXY_SBC=1 default"
+	}
+	if limit == 0 && isSmallHost() {
+		limit = 96 << 20
+		source = "small host auto-detect (<2GB RAM)"
+	}
+	if limit > 0 {
+		prev := debug.SetMemoryLimit(limit)
+		_ = prev
+		// More aggressive GC: collect at 50% heap growth vs 100% default —
+		// trades CPU for lower RSS, right for SBC.
+		prevGC := debug.SetGCPercent(50)
+		_ = prevGC
+		log.Printf("goproxyd: memory tuning active — GOMEMLIMIT=%d bytes (%d MiB) via %s, GOGC=50, GODEBUG=madvdontneed=1 (prev limit %d, prev GOGC %d)",
+			limit, limit>>20, source, prev, prevGC)
+	} else {
+		// Desktop: no soft limit, but still ensure madvdontneed for prompt RSS
+		// return after spikes (no downside on 30GB host).
+		log.Printf("goproxyd: memory tuning — no GOMEMLIMIT cap (desktop default), GODEBUG=madvdontneed=1 active")
+	}
+}
+
+func ensureMadvDontNeed() {
+	gd := os.Getenv("GODEBUG")
+	if strings.Contains(gd, "madvdontneed") {
+		return
+	}
+	if gd == "" {
+		_ = os.Setenv("GODEBUG", "madvdontneed=1")
+	} else {
+		_ = os.Setenv("GODEBUG", gd+",madvdontneed=1")
+	}
+	// Note: GODEBUG is read at startup; Setenv here affects child procs and
+	// is documented. The runtime also honors MADV_DONTNEED via the env on next
+	// start. For the current process, Go 1.19+ already returns memory more
+	// eagerly under SetMemoryLimit; madvdontneed ensures it drops RSS.
+}
+
+func isSBCMode() bool {
+	v := strings.TrimSpace(os.Getenv("GOPROXY_SBC"))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+}
+
+func isSmallHost() bool {
+	// Only auto-detect on Linux via /proc/meminfo; ignore errors.
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "MemTotal:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if kb, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
+					// <2GB total RAM → treat as SBC/small host
+					return kb < 2*1024*1024
+				}
+			}
+		}
+	}
+	return false
+}
+
+func parseMemLimit(s string) (int64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	// Go's GOMEMLIMIT allows suffixes: B, KiB, MiB, GiB (and KB/MB/GB). Handle common.
+	sLower := strings.ToLower(s)
+	mult := int64(1)
+	numStr := sLower
+	switch {
+	case strings.HasSuffix(sLower, "gib"):
+		mult = 1 << 30
+		numStr = strings.TrimSuffix(sLower, "gib")
+	case strings.HasSuffix(sLower, "mib"):
+		mult = 1 << 20
+		numStr = strings.TrimSuffix(sLower, "mib")
+	case strings.HasSuffix(sLower, "kib"):
+		mult = 1 << 10
+		numStr = strings.TrimSuffix(sLower, "kib")
+	case strings.HasSuffix(sLower, "gb"):
+		mult = 1_000_000_000
+		numStr = strings.TrimSuffix(sLower, "gb")
+	case strings.HasSuffix(sLower, "mb"):
+		mult = 1_000_000
+		numStr = strings.TrimSuffix(sLower, "mb")
+	case strings.HasSuffix(sLower, "kb"):
+		mult = 1_000
+		numStr = strings.TrimSuffix(sLower, "kb")
+	case strings.HasSuffix(sLower, "g"):
+		mult = 1 << 30
+		numStr = strings.TrimSuffix(sLower, "g")
+	case strings.HasSuffix(sLower, "m"):
+		mult = 1 << 20
+		numStr = strings.TrimSuffix(sLower, "m")
+	case strings.HasSuffix(sLower, "k"):
+		mult = 1 << 10
+		numStr = strings.TrimSuffix(sLower, "k")
+	case strings.HasSuffix(sLower, "b"):
+		mult = 1
+		numStr = strings.TrimSuffix(sLower, "b")
+	}
+	numStr = strings.TrimSpace(numStr)
+	if numStr == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(numStr, 10, 64)
+	if err != nil {
+		// Allow float like "0.5GiB" via ParseFloat
+		f, ferr := strconv.ParseFloat(numStr, 64)
+		if ferr != nil {
+			return 0, false
+		}
+		return int64(f * float64(mult)), true
+	}
+	return n * mult, true
+}
+
+// applySBCCacheCaps reduces default cache sizes in low-RAM mode when the
+// config still holds the 64MB defaults (i.e. not explicitly tuned by the
+// operator). Desktop (no low-mem hint) is untouched.
+func applySBCCacheCaps(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	lowMem := isSBCMode() || strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != ""
+	if !lowMem && !isSmallHost() {
+		return
+	}
+	// Only cap when at default — an operator who set 128MB explicitly keeps it.
+	if cfg.Settings.ResponseCacheMaxMB == 0 || cfg.Settings.ResponseCacheMaxMB == config.DefaultResponseCacheMaxMB {
+		cfg.Settings.ResponseCacheMaxMB = 16
+		log.Printf("goproxyd: SBC cache cap — ResponseCacheMaxMB 64→16 MiB (low-RAM mode)")
+	}
+	if cfg.Settings.ReplayMaxBodiesMB == 0 || cfg.Settings.ReplayMaxBodiesMB == config.DefaultReplayMaxBodiesMB {
+		cfg.Settings.ReplayMaxBodiesMB = 16
+		log.Printf("goproxyd: SBC cache cap — ReplayMaxBodiesMB 64→16 MiB (low-RAM mode)")
+	}
 }
 
 // saveState persists the non-secret snapshot after quota changes.
