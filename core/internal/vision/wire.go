@@ -228,7 +228,15 @@ func visionModelForAccount(accountName string, capable func(bareModel string) bo
 
 // knownVisionModels is the set of vision-capable models the auto-resolver
 // recognizes. Kept in sync with the capability map in command_goat.go.
-var knownVisionModels = []string{"gpt-5.6-luna"}
+// Bare ids (no vendor prefix) so they match both providers after
+// NormalizeModelName (e.g. "glm-5.3" ≡ "zai/glm-5.3").
+var knownVisionModels = []string{
+	"gpt-5.6-luna",
+	"gemini-3.7-flash",
+	"qwen3.7-flash",
+	"qwen3.8-max",
+	"glm-5.3",
+}
 
 // RankedVisionFor is exported for live admin PUT rebuild.
 func RankedVisionFor(reg *accounts.Registry, capable func(string) bool, preferredProvider config.ProviderKind, preferredModel string) func() []Engine {

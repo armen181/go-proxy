@@ -68,12 +68,16 @@ var goatCatalog = []goatModel{
 // visionModels marks the known vision-capable Command Code models. Keys are
 // NORMALIZED bare model ids (normalizeModelName: vendor prefix stripped,
 // lowercase, non-alphanumerics removed), so "gpt-5.6-luna" → "gpt56luna".
-// Static metadata: gpt-5.6-luna is the documented vision model; deepseek-v4-
-// flash and everything else default to false. A probe (Phase B, like
-// probeModel) can refine this later — the bridge's capability lookup is
-// injected, so refining the map here is safe.
+// gpt-5.6-luna is the primary documented vision model; gemini/qwen/glm are
+// additional multimodal GOAT models exposed via the same gateway. The map is
+// static metadata — a probe can refine it later and the bridge's capability
+// lookup is injected, so expanding here is safe.
 var visionModels = map[string]bool{
-	"gpt56luna": true,
+	"gpt56luna":     true,
+	"gemini37flash": true,
+	"qwen37flash":   true,
+	"qwen38max":     true,
+	"glm53":         true,
 }
 
 // catalogVision resolves the vision capability for one catalog model by its

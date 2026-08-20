@@ -586,14 +586,33 @@ func (s *Server) providerVisionModels() map[string][]string {
 	}
 	// Fallback: per-provider so an empty opencode catalog (e.g. Vision
 	// flag not yet shipped in /v1/models) still populates its dropdown when
-	// commandcode has data, and vice versa. At least gpt-5.6-luna per
-	// provider when that provider's catalog is empty.
-	if len(out["opencode"]) == 0 {
-		out["opencode"] = []string{"gpt-5.6-luna"}
+	// commandcode has data, and vice versa. Each provider gets the full
+	// known vision set (not just gpt-5.6-luna) so the dropdown is never a
+	// single-item list. Slugs keep catalog form per provider (bare for
+	// opencode, vendor-prefixed for commandcode).
+	fallbackOpencode := []string{"gpt-5.6-luna", "gemini-3.7-flash", "qwen3.7-flash", "qwen3.8-max", "glm-5.3"}
+	fallbackCommandcode := []string{"gpt-5.6-luna", "google/gemini-3.7-flash", "alibaba/qwen3.7-flash", "alibaba/qwen3.8-max", "zai/glm-5.3"}
+	ensureFallback := func(key string, fallback []string) {
+		if len(out[key]) >= len(fallback) {
+			return
+		}
+		if len(out[key]) == 0 {
+			out[key] = append([]string(nil), fallback...)
+			return
+		}
+		seen := make(map[string]bool, len(out[key])+len(fallback))
+		for _, v := range out[key] {
+			seen[v] = true
+		}
+		for _, v := range fallback {
+			if !seen[v] {
+				out[key] = append(out[key], v)
+				seen[v] = true
+			}
+		}
 	}
-	if len(out["commandcode"]) == 0 {
-		out["commandcode"] = []string{"gpt-5.6-luna"}
-	}
+	ensureFallback("opencode", fallbackOpencode)
+	ensureFallback("commandcode", fallbackCommandcode)
 	return out
 }
 

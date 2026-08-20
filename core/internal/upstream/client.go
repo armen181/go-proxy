@@ -44,9 +44,48 @@ type Model struct {
 	Created int64  `json:"created,omitempty"`
 	OwnedBy string `json:"owned_by,omitempty"`
 	// Vision is true when the model accepts image input. Parsed from
-	// /v1/models when present (the upstream may expose inputModalities);
-	// the docs/catalog path does not populate it.
+	// /v1/models when present (the upstream may expose inputModalities or a
+	// dedicated vision flag); the docs/catalog path does not populate it.
 	Vision bool `json:"vision,omitempty"`
+}
+
+// UnmarshalJSON supports multiple upstream shapes for the vision flag:
+// - {"vision": true}
+// - {"input_modalities": ["text","image"]} / {"inputModalities": [...]}
+// - {"modalities": ["image"]} as a fallback.
+// When none are present Vision stays false; the caller (admin
+// providerVisionModels) applies a per-provider fallback list.
+func (m *Model) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ID               string   `json:"id"`
+		Object           string   `json:"object"`
+		Created          int64    `json:"created"`
+		OwnedBy          string   `json:"owned_by"`
+		VisionRaw        *bool    `json:"vision"`
+		InputModalities  []string `json:"input_modalities"`
+		InputModalities2 []string `json:"inputModalities"`
+		Modalities       []string `json:"modalities"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.ID = raw.ID
+	m.Object = raw.Object
+	m.Created = raw.Created
+	m.OwnedBy = raw.OwnedBy
+	if raw.VisionRaw != nil {
+		m.Vision = *raw.VisionRaw
+	}
+	if m.Vision {
+		return nil
+	}
+	for _, v := range append(append(raw.InputModalities, raw.InputModalities2...), raw.Modalities...) {
+		if strings.EqualFold(v, "image") || strings.EqualFold(v, "vision") {
+			m.Vision = true
+			break
+		}
+	}
+	return nil
 }
 
 // modelsCacheTTL is how long the public catalog is cached (Section 5.1: 24h).

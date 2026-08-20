@@ -2164,7 +2164,7 @@
     // 8.5 Vision bridge
     var vb = (s.visionBridge && typeof s.visionBridge === 'object') ? s.visionBridge : {};
     var vbSnapshot = (d && d.visionBridge && typeof d.visionBridge === 'object') ? d.visionBridge : {};
-    var pvm = (vbSnapshot.providerVisionModels && typeof vbSnapshot.providerVisionModels === 'object') ? vbSnapshot.providerVisionModels : { opencode: ['gpt-5.6-luna'], commandcode: ['gpt-5.6-luna'] };
+    var pvm = (vbSnapshot.providerVisionModels && typeof vbSnapshot.providerVisionModels === 'object') ? vbSnapshot.providerVisionModels : { opencode: ['gpt-5.6-luna', 'gemini-3.7-flash', 'qwen3.7-flash', 'qwen3.8-max', 'glm-5.3'], commandcode: ['gpt-5.6-luna', 'google/gemini-3.7-flash', 'alibaba/qwen3.7-flash', 'alibaba/qwen3.8-max', 'zai/glm-5.3'] };
     var selProvider = vb.provider || '';
     var modelList = selProvider ? (pvm[selProvider] || []) : [].concat(pvm.opencode || []).concat(pvm.commandcode || []);
     // Dedup modelList
@@ -2633,7 +2633,7 @@
       var prov = vbProvider.value;
       // Repopulate model dropdown for new provider.
       var snap = (state.data && state.data.visionBridge) || {};
-      var pvm2 = (snap.providerVisionModels) || { opencode: ['gpt-5.6-luna'], commandcode: ['gpt-5.6-luna'] };
+      var pvm2 = (snap.providerVisionModels) || { opencode: ['gpt-5.6-luna', 'gemini-3.7-flash', 'qwen3.7-flash', 'qwen3.8-max', 'glm-5.3'], commandcode: ['gpt-5.6-luna', 'google/gemini-3.7-flash', 'alibaba/qwen3.7-flash', 'alibaba/qwen3.8-max', 'zai/glm-5.3'] };
       var list2 = prov ? (pvm2[prov] || []) : [].concat(pvm2.opencode||[]).concat(pvm2.commandcode||[]);
       var seen2={}; var uniq2=[]; for(var j=0;j<list2.length;j++){ if(!seen2[list2[j]]){seen2[list2[j]]=1; uniq2.push(list2[j]);}} list2=uniq2;
       var sel = $('#set-vb-visionmodel');
