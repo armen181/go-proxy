@@ -88,6 +88,9 @@ class _StatisticsTabState extends ConsumerState<StatisticsTab> {
               stats: stats,
               users: users,
               onErrorsTap: () => _showErrorLog(context),
+              onAllRequestsTap: () => _showAllRequests(context),
+              onTokensTap: () => _showTokensByModel(context, stats),
+              onLatencyTap: () => _showSpeedByModel(context, stats),
             ),
           ),
         ),
@@ -149,21 +152,242 @@ class _StatisticsTabState extends ConsumerState<StatisticsTab> {
       ),
     );
   }
+
+  Future<void> _showAllRequests(BuildContext context) async {
+    final reqsFuture = ref.read(recentRequestsProvider.future);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('All requests'),
+        content: SizedBox(
+          width: 720,
+          height: 520,
+          child: FutureBuilder<List<RequestRecord>>(
+            future: reqsFuture,
+            builder: (ctx, snap) {
+              if (snap.hasError) {
+                return Center(child: Text('Failed to load: ${snap.error}'));
+              }
+              if (!snap.hasData) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              final reqs = snap.data!;
+              if (reqs.isEmpty) {
+                return const Center(child: Text('No requests in the recent log.'));
+              }
+              // Recent requests are already newest-first; limit to ~50.
+              final display = reqs.take(50).toList();
+              return ListView.separated(
+                itemCount: display.length,
+                separatorBuilder: (_, _) => const Divider(height: 1),
+                itemBuilder: (_, i) {
+                  final r = display[i];
+                  final ok = r.ok;
+                  final tokens = r.tokens;
+                  final tokStr = tokens == null
+                      ? 'no tokens'
+                      : '${_fmtInt(tokens.total > 0 ? tokens.total : tokens.input + tokens.output)} tok'
+                          ' (${_fmtInt(tokens.input)} in / ${_fmtInt(tokens.output)} out)';
+                  final userLabel = r.userName?.isNotEmpty == true
+                      ? r.userName!
+                      : (r.userId ?? 'no user');
+                  final timeStr = r.time.toLocal().toIso8601String();
+                  return ListTile(
+                    dense: true,
+                    leading: Icon(
+                      ok ? Icons.check_circle_outline : Icons.error_outline,
+                      color: ok ? Colors.green.shade600 : Colors.red.shade600,
+                      size: 18,
+                    ),
+                    title: Text('${r.model} · ${_providerLabel(r.provider)}'),
+                    subtitle: Text(
+                      '$timeStr · status ${r.status} · $userLabel · '
+                      '${r.latencyMs}ms · $tokStr'
+                      '${r.error != null && r.error!.isNotEmpty ? '\n${r.error}' : ''}',
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showTokensByModel(BuildContext context, UsageStats stats) async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Tokens by model'),
+        content: SizedBox(
+          width: 640,
+          height: 520,
+          child: stats.totalTokens == 0 || stats.perModel.isEmpty
+              ? const Center(child: Text('No tokens in this window.'))
+              : Builder(
+                  builder: (context) {
+                    final models = stats.perModel.values.toList()
+                      ..sort((a, b) => b.tokens.compareTo(a.tokens));
+                    return ListView.separated(
+                      itemCount: models.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      itemBuilder: (_, i) {
+                        final m = models[i];
+                        final share = stats.totalTokens == 0
+                            ? 0.0
+                            : m.tokens / stats.totalTokens * 100;
+                        return ListTile(
+                          dense: true,
+                          leading: Icon(Icons.data_object,
+                              size: 18, color: Colors.teal.shade600),
+                          title: Text(
+                              '${_modelLabel(m.model)} · ${_providerLabel(m.provider)}'),
+                          subtitle: Text(
+                            '${_fmtInt(m.tokens)} tok '
+                            '(in ${_fmtInt(m.tokensIn)} / out ${_fmtInt(m.tokensOut)}) · '
+                            '${share.toStringAsFixed(1)}% · ${m.requests} req',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          trailing: Text(
+                            _fmtInt(m.tokens),
+                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                          ),
+                        );
+                      },
+                    );
+                  },
+                ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showSpeedByModel(BuildContext context, UsageStats stats) async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Speed by model'),
+        content: SizedBox(
+          width: 640,
+          height: 520,
+          child: Builder(
+            builder: (context) {
+              final models = stats.perModel.values.toList()
+                ..sort((a, b) {
+                  final aMs = a.avgLatencyMs <= 0 ? double.infinity : a.avgLatencyMs;
+                  final bMs = b.avgLatencyMs <= 0 ? double.infinity : b.avgLatencyMs;
+                  final c = aMs.compareTo(bMs);
+                  if (c != 0) return c;
+                  return b.tps.compareTo(a.tps);
+                });
+              if (models.isEmpty) {
+                return const Center(child: Text('No model usage in this window.'));
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+                    decoration: BoxDecoration(
+                      color: Colors.amber.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.timer_outlined, size: 18, color: Colors.amber.shade800),
+                        const SizedBox(width: 8),
+                        Text(
+                          'Overall avg: ${_fmtMs(stats.avgLatencyMs)}',
+                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                        ),
+                        const Spacer(),
+                        Text('${stats.totalRequests} total req',
+                            style: Theme.of(context).textTheme.bodySmall),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: ListView.separated(
+                      itemCount: models.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      itemBuilder: (_, i) {
+                        final m = models[i];
+                        return ListTile(
+                          dense: true,
+                          leading: Icon(Icons.speed, size: 18, color: Colors.indigo.shade400),
+                          title: Text('${_modelLabel(m.model)} · ${_providerLabel(m.provider)}'),
+                          subtitle: Text(
+                            'avg latency ${_fmtMs(m.avgLatencyMs)}',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          trailing: Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text('${m.tps.toStringAsFixed(1)} tok/s',
+                                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                        fontWeight: FontWeight.w700,
+                                      )),
+                              Text('${m.requests} req',
+                                  style: Theme.of(context).textTheme.bodySmall),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
 }
 
 String _providerLabel(String? p) =>
     p == 'commandcode' ? 'Command Code' : (p == 'opencode' ? 'OpenCode Go' : '—');
+
+String _modelLabel(String model) {
+  final idx = model.lastIndexOf('/');
+  return idx < 0 ? model : model.substring(idx + 1);
+}
 
 class _StatsBody extends ConsumerWidget {
   const _StatsBody({
     required this.stats,
     required this.users,
     required this.onErrorsTap,
+    this.onAllRequestsTap,
+    this.onTokensTap,
+    this.onLatencyTap,
   });
 
   final UsageStats stats;
   final List<UserView> users;
   final VoidCallback onErrorsTap;
+  final VoidCallback? onAllRequestsTap;
+  final VoidCallback? onTokensTap;
+  final VoidCallback? onLatencyTap;
 
   String _userName(String id) {
     for (final u in users) {
@@ -185,7 +409,7 @@ class _StatsBody extends ConsumerWidget {
     return ListView(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
       children: [
-        // --- KPI cards (Errors card opens the error log) ---
+        // --- KPI cards (each opens a drill-down) ---
         Row(
           children: [
             _KpiCard(
@@ -193,6 +417,7 @@ class _StatsBody extends ConsumerWidget {
               value: '${stats.totalRequests}',
               icon: Icons.http,
               color: Colors.blue,
+              onTap: onAllRequestsTap,
             ),
             const SizedBox(width: 8),
             _KpiCard(
@@ -200,6 +425,7 @@ class _StatsBody extends ConsumerWidget {
               value: _fmtInt(stats.totalTokens),
               icon: Icons.data_object,
               color: Colors.teal,
+              onTap: onTokensTap,
             ),
             const SizedBox(width: 8),
             _KpiCard(
@@ -215,6 +441,7 @@ class _StatsBody extends ConsumerWidget {
               value: _fmtMs(stats.avgLatencyMs),
               icon: Icons.timer_outlined,
               color: Colors.amber.shade800,
+              onTap: onLatencyTap,
             ),
           ],
         ),

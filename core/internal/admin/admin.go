@@ -590,8 +590,8 @@ func (s *Server) providerVisionModels() map[string][]string {
 	// known vision set (not just gpt-5.6-luna) so the dropdown is never a
 	// single-item list. Slugs keep catalog form per provider (bare for
 	// opencode, vendor-prefixed for commandcode).
-	fallbackOpencode := []string{"gpt-5.6-luna", "gemini-3.7-flash", "qwen3.7-flash", "qwen3.8-max", "glm-5.3"}
-	fallbackCommandcode := []string{"gpt-5.6-luna", "google/gemini-3.7-flash", "alibaba/qwen3.7-flash", "alibaba/qwen3.8-max", "zai/glm-5.3"}
+	fallbackOpencode := []string{"gpt-5.6-luna", "gemini-3.7-flash", "qwen3.7-flash", "qwen3.8-max", "glm-5.3", "mimo-v2.5", "mimo-v2.5-pro"}
+	fallbackCommandcode := []string{"gpt-5.6-luna", "google/gemini-3.7-flash", "alibaba/qwen3.7-flash", "alibaba/qwen3.8-max", "zai/glm-5.3", "xiaomi/mimo-v2.5", "xiaomi/mimo-v2.5-pro"}
 	ensureFallback := func(key string, fallback []string) {
 		if len(out[key]) >= len(fallback) {
 			return

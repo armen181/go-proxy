@@ -78,6 +78,8 @@ var visionModels = map[string]bool{
 	"qwen37flash":   true,
 	"qwen38max":     true,
 	"glm53":         true,
+	"mimov25":       true,
+	"mimov25pro":    true,
 }
 
 // catalogVision resolves the vision capability for one catalog model by its

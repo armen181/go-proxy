@@ -1711,8 +1711,8 @@ class _VisionBridgeSection extends ConsumerWidget {
     final pvm = state.visionBridge.providerVisionModels.isNotEmpty
         ? state.visionBridge.providerVisionModels
         : {
-            'opencode': ['gpt-5.6-luna', 'gemini-3.7-flash', 'qwen3.7-flash', 'qwen3.8-max', 'glm-5.3'],
-            'commandcode': ['gpt-5.6-luna', 'google/gemini-3.7-flash', 'alibaba/qwen3.7-flash', 'alibaba/qwen3.8-max', 'zai/glm-5.3'],
+            'opencode': ['gpt-5.6-luna', 'gemini-3.7-flash', 'qwen3.7-flash', 'qwen3.8-max', 'glm-5.3', 'mimo-v2.5', 'mimo-v2.5-pro'],
+            'commandcode': ['gpt-5.6-luna', 'google/gemini-3.7-flash', 'alibaba/qwen3.7-flash', 'alibaba/qwen3.8-max', 'zai/glm-5.3', 'xiaomi/mimo-v2.5', 'xiaomi/mimo-v2.5-pro'],
           };
     List<String> modelListFor(String prov) {
       if (prov.isNotEmpty) return pvm[prov] ?? ['gpt-5.6-luna'];

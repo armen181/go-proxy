@@ -236,6 +236,8 @@ var knownVisionModels = []string{
 	"qwen3.7-flash",
 	"qwen3.8-max",
 	"glm-5.3",
+	"mimo-v2.5",
+	"mimo-v2.5-pro",
 }
 
 // RankedVisionFor is exported for live admin PUT rebuild.
