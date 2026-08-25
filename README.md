@@ -1,22 +1,23 @@
 # GoProxy — OpenCode Go + Command Code Proxy
 
 Multi-account manager + smart routing proxy for **OpenCode Go** subscriptions
-**and Command Code** accounts, with a system-tray desktop app (clock icon)
-showing live quotas and configuration. Configure opencode **once** → the proxy
-swaps/rotates your subscriptions behind it.
+**and Command Code** accounts, with a web UI showing live quotas and
+configuration. Configure opencode **once** → the proxy swaps/rotates your
+subscriptions behind it.
 
 - **Core:** Go daemon (`goproxyd`) — loopback proxy, quota poller, admin
-  REST/SSE API, encrypted config. See [ARCHITECTURE.md](ARCHITECTURE.md) and
-  [core/RUNBOOK.md](core/RUNBOOK.md).
-- **App:** Flutter desktop app (Windows/macOS/Linux) — tray icon, quota
-  dashboard, accounts/routing/settings. Spawns the core as a sidecar.
+  REST/SSE API, encrypted config, **embedded web UI** (http://127.0.0.1:4881/).
+  See [ARCHITECTURE.md](ARCHITECTURE.md) and [core/RUNBOOK.md](core/RUNBOOK.md).
+- **Web UI:** vanilla-JS SPA embedded in the daemon (`core/internal/web`) —
+  dashboard, accounts, routing, settings, models, request log. No desktop app
+  or browser extension required; open `http://127.0.0.1:4881/` in any browser.
 - **Providers:** each account selects **OpenCode Go** (`opencode.ai/zen/go`,
   Bearer / x-api-key endpoints) or **Command Code** (`api.commandcode.ai`,
   gateway wire format converted to OpenAI chat.completions). Routing,
   failover, cooldowns and quota polling work identically for both.
 - **Security:** binds loopback only; keys encrypted at rest
-  (Argon2id → AES-256-GCM); per-launch admin token handed to the app via
-  stdin; prompts never logged. See §8 of ARCHITECTURE.md.
+  (Argon2id → AES-256-GCM); loopback-admin token + web UI username/password;
+  prompts never logged. See §8 of ARCHITECTURE.md.
 
 ## Repo layout
 
@@ -24,41 +25,54 @@ swaps/rotates your subscriptions behind it.
 go-proxy/
 ├── ARCHITECTURE.md        # full design doc (features, API, security, milestones)
 ├── core/                  # Go proxy core (module github.com/goproxy/goproxy-core)
-│   ├── cmd/goproxyd/      # daemon entry (proxy + admin API)
-│   ├── internal/          # config, accounts, quota, router, proxy, upstream, admin, store
+│   ├── cmd/goproxyd/      # daemon entry (proxy + admin API + embedded web UI)
+│   ├── internal/          # config, accounts, quota, router, proxy, upstream, admin, web, store
 │   └── RUNBOOK.md         # build, run headless, admin API reference, live smoke test
-├── app/                   # Flutter desktop app (goproxy_app)
-│   └── lib/               # api_client (REST+SSE), sidecar manager, tray, features
-├── packaging/             # .deb/AppImage (linux), .app/DMG (macos), NSIS (windows)
-├── .github/workflows/     # CI matrix (windows/macos/ubuntu) — build, test, artifacts
-└── Makefile               # convenience targets (core, app, linux-deb, clean)
+├── goproxy.sh             # service script — start/stop/restart/status/logs/build
+├── packaging/             # .deb/AppImage (linux)
+├── .github/workflows/     # CI matrix (windows/macos/ubuntu) — core build/test/artifacts
+└── Makefile               # convenience targets (core, core-test, linux-deb, clean)
 ```
 
 ## Quickstart
 
-Requirements: Go ≥ 1.22, Flutter ≥ 3.24 (desktop).
+Requirements: Go ≥ 1.22.
 
-### 1. Build the core
+### 1. Build
 
 ```bash
-cd core
-go build -o goproxyd ./cmd/goproxyd
+export PATH=/home/armen/.local/opt/go/bin:$PATH   # if go is not on PATH
+# Or with the helper script which builds if needed:
+./goproxy.sh build
+# Direct:
+cd core && go build -trimpath -ldflags '-s -w' -o goproxyd ./cmd/goproxyd
 go test ./... && go vet ./...
 ```
 
-### 2. Run the daemon (headless)
+### 2. Run the daemon (web UI at http://127.0.0.1:4881/)
 
 ```bash
+./goproxy.sh start        # build-if-needed, start in background, wait for /healthz
+# open http://127.0.0.1:4881/ in a browser
+
+./goproxy.sh status       # is it running? PID + uptime
+./goproxy.sh logs         # tail the daemon log
+./goproxy.sh stop         # graceful SIGTERM (SIGKILL fallback)
+./goproxy.sh restart      # stop + start
+
+# Direct run (no script, tokens passed explicitly):
 cd core
 ./goproxyd --config ~/.config/goproxy/config.json \
            --data-dir ~/.config/goproxy \
            --admin-token my-session-token
 ```
 
-First run creates a default config with zero accounts; add accounts via the
-admin API or the desktop app. Pass `--password <passphrase>` to store the
-config encrypted (see core/RUNBOOK.md). The daemon binds `127.0.0.1:4880`
-(proxy) and `127.0.0.1:4881` (admin API).
+First run creates a default config with zero accounts; add accounts in the
+web UI (Accounts tab) or via the admin API. Pass `--password <passphrase>` to
+store the config encrypted (see core/RUNBOOK.md). The daemon binds
+`127.0.0.1:4880` (proxy) and `127.0.0.1:4881` (web UI + admin API). If the
+service is already running, `./goproxy.sh start` restarts it cleanly
+(stop-before-start).
 
 ### 3. Point opencode at the proxy
 
@@ -89,7 +103,7 @@ See core/RUNBOOK.md for the live smoke test with a real key.
 
 ### Using Command Code accounts
 
-Add a **Command Code** account in the app's Accounts tab (or via the admin
+Add a **Command Code** account in the web UI's Accounts tab (or via the admin
 API with `"provider": "commandcode"`). The key is your Command Code API key
 (`~/.commandcode/auth.json` → `apiKey`). The proxy:
 
@@ -104,20 +118,6 @@ API with `"provider": "commandcode"`). The key is your Command Code API key
 Model ids are `commandcode/<gateway-slug>` (e.g.
 `commandcode/deepseek/deepseek-v4-flash`). Command Code models are probed at
 account-add time; only the models your plan can actually use are registered.
-
-### 4. Desktop app
-
-```bash
-cd app
-flutter pub get
-flutter run -d linux    # or -d macos / -d windows
-```
-
-The app spawns the core as a **sidecar**: it resolves `goproxyd` from
-`GOPROXY_CORE_BIN` (env override), next to the app executable (release
-bundles), or `../core/` (dev layout), passes a fresh admin token on stdin,
-health-checks `/healthz` + `/api/state`, and restarts it with backoff on
-crash. See `app/lib/core/sidecar_manager.dart`.
 
 ## Admin API (127.0.0.1:4881)
 
@@ -136,9 +136,10 @@ Authenticated with `Authorization: Bearer <admin-token>` (or `?token=`).
 | `POST /api/actions/recheck` | force quota poll of all accounts now |
 | `POST /api/actions/pause` / `resume` | routing kill-switch |
 
-Keys are masked (`sk_…abcd`) unless `?showKeys=1`. The proxy port itself
-(`/v1/models`, `/v1/responses`, `/v1/chat/completions`, `/v1/messages`,
-`/healthz`) is the opencode-facing surface.
+Keys are masked (`sk_…abcd`) unless `?showKeys=1`. The web UI itself lives at
+`GET /` (SPA) and `GET /healthz`. The proxy port (`/v1/models`,
+`/v1/responses`, `/v1/chat/completions`, `/v1/messages`, `/healthz`) is the
+opencode-facing surface.
 
 ## Security notes
 
@@ -146,8 +147,8 @@ Keys are masked (`sk_…abcd`) unless `?showKeys=1`. The proxy port itself
 - Config encrypted at rest: Argon2id(password) → AES-256-GCM; password never
   persisted; keys held in memory only. Forgetting the password means
   recreating the file (accounts lost).
-- Admin API requires a per-launch session token (handoff via stdin), so other
-  local processes can't steer your keys.
+- Admin API requires a per-launch token; the web UI has its own
+  username/password (`~/.config/goproxy/admin-credentials.json`).
 - Keys and prompt bodies are never logged; request log stores
   model/latency/status only.
 - TLS to upstream only (system trust store).
@@ -157,12 +158,10 @@ Keys are masked (`sk_…abcd`) unless `?showKeys=1`. The proxy port itself
 - **Core:** unit tests on recorded upstream fixtures (`core/testdata/`) via
   `httptest` — picker eligibility/threshold/cooldowns, auth rewrite per
   endpoint, retry state machine, SSE fan-out, config encrypt/decrypt.
-  `cd core && go test ./... && go vet ./...`
-- **App:** widget tests for quota bars/countdowns/settings.
-  `cd app && flutter analyze && flutter test`
+  `cd core && go test ./... && go vet ./...` (or `make core-test`).
 - **CI:** `.github/workflows/ci.yml` runs the above on
-  windows-latest/macos-latest/ubuntu-latest, builds release bundles with the
-  core sidecar embedded, and produces the Linux `.deb`.
+  windows-latest/macos-latest/ubuntu-latest, uploads the daemon binary, and
+  produces the Linux `.deb`.
 
 ## Milestones
 
@@ -172,10 +171,10 @@ Keys are masked (`sk_…abcd`) unless `?showKeys=1`. The proxy port itself
 | M2 | Quota poller + all 3 endpoint formats + auth rewrite incl. `x-api-key` | done |
 | M3 | Router: threshold, pins+chains, transparent retry, cooldowns | done |
 | M4 | Admin API + SSE + encrypted config | done |
-| M5 | Flutter app: tray + popup + dashboard + accounts CRUD | done |
+| M5 | Tray + popup + dashboard + accounts CRUD (→ web UI) | done |
 | M6 | Routing & settings tabs, request log, notifications | done |
 | M7 | Packaging (Win/mac/Linux), autostart, CI, docs | done |
-| M8 | Command Code provider: gateway conversion, credits-based usage, provider picker in the app | done |
+| M8 | Command Code provider: gateway conversion, credits-based usage, provider picker | done |
 
 ## Packaging
 
@@ -183,11 +182,4 @@ See `packaging/` for platform installers:
 
 - **Linux:** `packaging/linux/build-deb.sh` → `.deb` (also builds the
   AppImage via `build-appimage.sh`, best-effort). Autostart:
-  `~/.config/autostart/goproxy.desktop` (the app writes this from Settings).
-- **macOS:** `packaging/macos/build-macos.sh` → ad-hoc-signed `.app` in a
-  DMG (must run on macOS).
-- **Windows:** `packaging/windows/build-windows.ps1` → release bundle +
-  optional NSIS installer (must run on Windows).
-
-The core binary is embedded next to the app executable in every bundle, so
-the sidecar resolves without extra configuration.
+  `~/.config/autostart/goproxy.desktop` (desktop entry for the daemon).

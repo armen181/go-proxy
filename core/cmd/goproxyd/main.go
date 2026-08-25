@@ -44,6 +44,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
+	"github.com/goproxy/goproxy-core/internal/tray"
 	"github.com/goproxy/goproxy-core/internal/vision"
 	"github.com/goproxy/goproxy-core/internal/vpn"
 	"github.com/goproxy/goproxy-core/internal/web"
@@ -360,11 +361,19 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	trayCtl := tray.New(cfg.Settings.AdminPort)
+	trayCtl.Start(cfg.Settings.TrayEnabledResolved())
+	adminSrv.SetOnSettingsChanged(func(enabled *bool) {
+		if enabled != nil {
+			trayCtl.SetEnabled(*enabled)
+		}
+	})
+
 	errCh := make(chan error, 2)
 	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
 	go func() { errCh <- adminHTTP.Serve(adminLn) }()
-	log.Printf("goproxyd %s: proxy on %s:%d, admin on 127.0.0.1:%d, accounts=%d, poll=%ds",
-		Version, cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec)
+	log.Printf("goproxyd %s: proxy on %s:%d, admin on 127.0.0.1:%d, accounts=%d, poll=%ds tray=%v",
+		Version, cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec, cfg.Settings.TrayEnabledResolved())
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -378,6 +387,7 @@ func run() error {
 		}
 	}
 
+	trayCtl.Stop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = proxyHTTP.Shutdown(shutdownCtx)

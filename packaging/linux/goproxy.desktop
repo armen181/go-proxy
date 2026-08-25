@@ -2,8 +2,8 @@
 Type=Application
 Name=GoProxy
 GenericName=OpenCode Go proxy
-Comment=OpenCode Go subscription proxy with live quota tray
-Exec=/usr/lib/goproxy/goproxy_app
+Comment=OpenCode Go subscription proxy (web UI at http://127.0.0.1:4881/)
+Exec=/usr/lib/goproxy/goproxyd
 Icon=goproxy
 Terminal=false
 Categories=Network;Utility;

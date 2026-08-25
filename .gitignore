@@ -29,3 +29,5 @@ node_modules/
 
 # --- tooling/plugin dirs (planner plugin; not part of the product repo) ---
 .opencode/
+core/goproxy-tray
+core/goproxyd-tray

@@ -2111,6 +2111,9 @@
     // 3. Startup
     html += settingsCard('Startup', 'power', settingsSwitchRow('set-autostart', 'Launch at login', 'Linux autostart .desktop entry; on the web this still controls the daemon setting.', s.autostart));
 
+    // 3.5 Tray
+    html += settingsCard('Tray', 'clock', settingsSwitchRow('set-tray', 'Tray icon', 'Clock icon in the system tray; click opens the web dashboard. Disable to save ~10 MB RAM (daemon-only). Takes effect immediately.', s.trayEnabled !== false));
+
     // 4. Notifications
     html += settingsCard('Notifications', 'clock', settingsSwitchRow('set-notifications', 'Desktop notifications', 'Web UI shows in-app toasts; this controls the desktop app.', s.notifications));
 
@@ -2341,7 +2344,7 @@
       'mirrorAccountId', 'mirrorModelOverride', 'mirrorEndpoint',
       'replayMaxBodiesMB', 'redactEnabled', 'redactPatterns',
       'redactReplacement', 'webhookURL', 'webhookSecret', 'webhookEvents',
-      'proxyBind', 'visionBridge', 'toolResultAging', 'globalVpn'
+      'proxyBind', 'trayEnabled', 'visionBridge', 'toolResultAging', 'globalVpn'
     ];
     function settingsPayload() {
       var src = baseSettings();
@@ -2433,6 +2436,7 @@
 
     // --- generic switches ---
     var switchIds = {
+      'set-tray': 'trayEnabled',
       'set-autostart': 'autostart',
       'set-notifications': 'notifications',
       'set-cache': 'responseCache',

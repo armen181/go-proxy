@@ -1,0 +1,438 @@
+#!/usr/bin/env bash
+# goproxy.sh — manage the GoProxy daemon (goproxyd).
+#
+# The daemon already embeds the web UI (core/internal/web) and serves it at
+# http://127.0.0.1:4881/. This script builds goproxyd if needed and manages
+# its lifecycle in the background.
+#
+# Commands:
+#   ./goproxy.sh build           build goproxyd
+#   ./goproxy.sh start           start (or restart if already running)
+#   ./goproxy.sh stop            stop gracefully (SIGTERM → SIGKILL)
+#   ./goproxy.sh restart         stop then start
+#   ./goproxy.sh status          running/stopped + PID + uptime
+#   ./goproxy.sh logs [N|follow] tail N log lines (default 100), `follow` for -f
+#   ./goproxy.sh help            this help
+#
+# Respects: GOPROXY_CONFIG, GOPROXY_DATA_DIR, GOPROXY_SKIP_VET, GOPROXY_ADMIN_TOKEN.
+# User data under ~/.config/goproxy/ is never deleted by this script.
+
+set -euo pipefail
+
+# ----- paths / defaults ------------------------------------------------------
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CORE_DIR="$ROOT_DIR/core"
+BIN_PATH="$CORE_DIR/goproxyd"
+GO_BIN_DEFAULT="/home/armen/.local/opt/go/bin"
+if [[ ":$PATH:" != *":$GO_BIN_DEFAULT:"* ]]; then
+  export PATH="$GO_BIN_DEFAULT:$PATH"
+fi
+
+DEF_CONFIG="${GOPROXY_CONFIG:-$HOME/.config/goproxy/config.json}"
+DEF_DATA_DIR="${GOPROXY_DATA_DIR:-$HOME/.config/goproxy}"
+PID_FILE="$DEF_DATA_DIR/goproxyd.pid"
+LOG_FILE="$DEF_DATA_DIR/goproxyd.log"
+TOKEN_FILE="$DEF_DATA_DIR/admin-token"
+
+WEB_URL="http://127.0.0.1:4881/"
+HEALTH_URL="http://127.0.0.1:4881/healthz"
+
+# ----- helpers ---------------------------------------------------------------
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+is_running() {
+  local pid=""
+  if [[ -f "$PID_FILE" ]]; then
+    pid="$(tr -d ' \t\r\n' < "$PID_FILE" 2>/dev/null || true)"
+  fi
+  if [[ -n "${pid:-}" ]] && kill -0 "$pid" 2>/dev/null && _is_goproxyd "$pid"; then
+    printf '%s' "$pid"
+    return 0
+  fi
+  # Stale pid file — last-ditch fallback, but not authoritative without the file.
+  return 1
+}
+
+_is_goproxyd() {
+  local pid="$1"
+  local exe="" cmdline=""
+  if [[ -L "/proc/$pid/exe" ]]; then
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+    [[ "$exe" == *"goproxyd"* ]] && return 0
+  fi
+  if [[ -f "/proc/$pid/cmdline" ]]; then
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    echo "$cmdline" | grep -q "goproxyd" && return 0
+  fi
+  # Fallback: pgrep
+  pgrep -x goproxyd >/dev/null 2>&1 || return 1
+  local pg=""
+  pg="$(pgrep -x goproxyd 2>/dev/null | head -1 || true)"
+  [[ "$pg" == "$pid" ]]
+}
+
+get_token() {
+  if [[ -n "${GOPROXY_ADMIN_TOKEN:-}" ]]; then
+    printf '%s' "$GOPROXY_ADMIN_TOKEN"
+    return 0
+  fi
+  if [[ -f "$TOKEN_FILE" ]]; then
+    local t
+    t="$(tr -d ' \t\r\n' < "$TOKEN_FILE" 2>/dev/null || true)"
+    if [[ -n "$t" ]]; then
+      printf '%s' "$t"
+      return 0
+    fi
+  fi
+  # Generate a stable token and persist it (chmod 600).
+  local t=""
+  if command -v openssl >/dev/null 2>&1; then
+    t="$(openssl rand -base64 32 2>/dev/null || true)"
+  fi
+  if [[ -z "$t" ]] && [[ -r /dev/urandom ]]; then
+    t="$(head -c 32 /dev/urandom 2>/dev/null | base64 2>/dev/null || true)"
+  fi
+  if [[ -z "$t" ]]; then
+    t="$(head -c 32 /dev/zero 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
+    t="$(printf '%s' "$t" | head -c 44)"
+  fi
+  t="$(printf '%s' "$t" | tr -d ' \t\r\n')"
+  [[ -n "$t" ]] || die "failed to generate admin token"
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  printf '%s' "$t" > "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+  printf '%s' "$t"
+}
+
+needs_rebuild() {
+  [[ -x "$BIN_PATH" ]] || return 0
+  if find "$CORE_DIR" -name '*.go' -newer "$BIN_PATH" -print -quit 2>/dev/null | grep -q .; then
+    return 0
+  fi
+  return 1
+}
+
+cmd_build() {
+  echo "[goproxy] building goproxyd..."
+  if [[ "${GOPROXY_SKIP_VET:-0}" != "1" ]]; then
+    ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$CORE_DIR/internal/tray/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+      CGO_CFLAGS="-I/tmp/ayatana-compat" go vet ./... )
+  fi
+  ( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$BIN_PATH" ./cmd/goproxyd )
+  echo "[goproxy] built $BIN_PATH"
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0 2>&1 | head -1; then
+    echo "[goproxy] building tray (goproxyd-tray)..."
+    if ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$CORE_DIR/internal/tray/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+         CGO_CFLAGS="-I/tmp/ayatana-compat" go build -trimpath -ldflags '-s -w' -o "$CORE_DIR/goproxyd-tray" ./cmd/goproxy-tray ) 2>&1; then
+      cp "$CORE_DIR/goproxyd-tray" "$CORE_DIR/goproxy-tray" 2>&1 | head -5 || true
+      echo "[goproxy] built $CORE_DIR/goproxyd-tray"
+    else
+      echo "[goproxy] tray build skipped (no tray deps — run goproxy-tray manually with PKG_CONFIG_PATH/CGO_CFLAGS)"
+    fi
+  fi
+}
+
+cmd_run() {
+  if needs_rebuild; then
+    cmd_build
+  fi
+  [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
+  local tok
+  tok="$(get_token)"
+  mkdir -p "$DEF_DATA_DIR"
+  exec "$BIN_PATH" \
+    --config "$DEF_CONFIG" \
+    --data-dir "$DEF_DATA_DIR" \
+    --admin-token "$tok"
+}
+
+cmd_start() {
+  local existing
+  if existing="$(is_running 2>/dev/null)"; then
+    echo "[goproxy] already running (PID $existing), restarting..."
+    cmd_stop
+  fi
+  if needs_rebuild; then
+    cmd_build
+  fi
+  [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
+  local tok
+  tok="$(get_token)"
+  mkdir -p "$DEF_DATA_DIR"
+  echo "[goproxy] starting goproxyd..."
+  echo "[goproxy]   web UI:     $WEB_URL"
+  echo "[goproxy]   token file: $TOKEN_FILE"
+  echo "[goproxy]   data dir:   $DEF_DATA_DIR"
+  echo "[goproxy]   log:        $LOG_FILE"
+  # shellcheck disable=SC2086
+  nohup "$BIN_PATH" \
+    --config "$DEF_CONFIG" \
+    --data-dir "$DEF_DATA_DIR" \
+    --admin-token "$tok" \
+    >>"$LOG_FILE" 2>&1 &
+  local pid="$!"
+  printf '%s' "$pid" > "$PID_FILE"
+  # Wait for /healthz (up to ~10 s).
+  echo "[goproxy] waiting for $HEALTH_URL ..."
+  local i
+  for i in $(seq 1 20); do
+    if curl -fsS -o /dev/null "$HEALTH_URL" 2>/dev/null; then
+      echo "[goproxy] up (PID $pid) → $WEB_URL"
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "[goproxy] health check failed after 10s; last 20 log lines:" >&2
+  tail -n 20 "$LOG_FILE" >&2 || true
+  die "[goproxy] daemon did not become healthy (check $LOG_FILE)"
+}
+
+cmd_stop() {
+  local pid=""
+  if [[ -f "$PID_FILE" ]]; then
+    pid="$(tr -d ' \t\r\n' < "$PID_FILE" 2>/dev/null || true)"
+  fi
+  if [[ -z "${pid:-}" ]]; then
+    # Fallback: any goproxyd process for this user with this binary path or name.
+    pid="$(pgrep -x goproxyd 2>/dev/null | head -1 || true)"
+    if [[ -z "${pid:-}" ]]; then
+      echo "[goproxy] not running"
+      rm -f "$PID_FILE"
+      return 0
+    fi
+  fi
+  if ! kill -0 "$pid" 2>/dev/null || ! _is_goproxyd "$pid" 2>/dev/null; then
+    # Check direct pgrep match — another goproxyd may still be running beyond the stale pid.
+    local alt
+    alt="$(pgrep -x goproxyd 2>/dev/null | head -1 || true)"
+    if [[ -n "${alt:-}" ]]; then
+      pid="$alt"
+    else
+      echo "[goproxy] not running (stale pid $pid)"
+      rm -f "$PID_FILE"
+      return 0
+    fi
+  fi
+  echo "[goproxy] stopping (PID $pid)..."
+  kill -TERM "$pid" 2>/dev/null || true
+  local i
+  for i in $(seq 1 20); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.5
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "[goproxy] force-killing (PID $pid)..."
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 0.5
+  fi
+  # Sweep any orphan goproxyd (same name) left behind.
+  local leftover
+  leftover="$(pgrep -x goproxyd 2>/dev/null || true)"
+  if [[ -n "${leftover:-}" ]]; then
+    echo "[goproxy] stopping remaining goproxyd PIDs: $leftover"
+    # shellcheck disable=SC2086
+    kill -TERM $leftover 2>/dev/null || true
+    sleep 0.5
+    # shellcheck disable=SC2086
+    kill -KILL $leftover 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"
+  echo "[goproxy] stopped"
+}
+
+cmd_restart() {
+  cmd_stop || true
+  cmd_start
+}
+
+cmd_status() {
+  local pid
+  if pid="$(is_running 2>/dev/null)"; then
+    local up="unknown"
+    if [[ -f "/proc/$pid/stat" ]]; then
+      # Uptime via /proc uptime and process start time (jiffies) is more involved;
+      # a simple wall-clock approximation: etime via ps.
+      up="$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ' || echo "unknown")"
+    else
+      up="$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ' || echo "unknown")"
+    fi
+    echo "[goproxy] running (PID $pid, up $up)"
+    echo "[goproxy]   web UI: $WEB_URL"
+    echo "[goproxy]   proxy:  http://127.0.0.1:4880/"
+    return 0
+  fi
+  # Also report a pgrep hit without a matching pid file (e.g. manual launch).
+  local orphan
+  orphan="$(pgrep -x goproxyd 2>/dev/null | head -1 || true)"
+  if [[ -n "${orphan:-}" ]]; then
+    echo "[goproxy] running without pid file (PID $orphan, started manually?) — consider ./goproxy.sh stop"
+    return 0
+  fi
+  echo "[goproxy] not running"
+  return 3
+}
+
+cmd_logs() {
+  local arg="${1:-}"
+  local n="${2:-}"
+  if [[ "$arg" == "follow" || "$arg" == "-f" ]]; then
+    if [[ -f "$LOG_FILE" ]]; then
+      tail -n 100 -f "$LOG_FILE"
+    else
+      die "[goproxy] log not found at $LOG_FILE"
+    fi
+    return 0
+  fi
+  if [[ -n "$arg" ]] && [[ "$arg" =~ ^[0-9]+$ ]]; then
+    n="$arg"
+  fi
+  n="${n:-100}"
+  if [[ -f "$LOG_FILE" ]]; then
+    tail -n "$n" "$LOG_FILE"
+  else
+    die "[goproxy] log not found at $LOG_FILE"
+  fi
+}
+
+cmd_autostart() {
+  local action="${1:-status}"
+  case "$action" in
+    on|enable)
+      echo "[goproxy] enabling autostart..."
+      _autostart_enable
+      echo "[goproxy] autostart is now ON (systemd user service + XDG autostart)."
+      echo "[goproxy]   The daemon will start automatically on next login."
+      ;;
+    off|disable)
+      echo "[goproxy] disabling autostart..."
+      _autostart_disable
+      echo "[goproxy] autostart is now OFF."
+      ;;
+    status)
+      _autostart_status
+      ;;
+    *)
+      die "usage: goproxy.sh autostart [on|off|status]  (default: status)"
+      ;;
+  esac
+}
+
+_autostart_enable() {
+  _autostart_write_systemd
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload 2>/dev/null || true
+    systemctl --user enable goproxy.service 2>/dev/null || true
+  fi
+  _autostart_write_desktop
+}
+
+_autostart_disable() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable goproxy.service 2>/dev/null || true
+  fi
+  rm -f "$HOME/.config/systemd/user/goproxy.service"
+  rm -f "$HOME/.config/autostart/goproxy.desktop"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload 2>/dev/null || true
+  fi
+}
+
+_autostart_status() {
+  local on=0
+  if [[ -f "$HOME/.config/systemd/user/goproxy.service" ]]; then
+    echo "[goproxy] systemd user service: installed ($HOME/.config/systemd/user/goproxy.service)"
+    if command -v systemctl >/dev/null 2>&1; then
+      if systemctl --user is-enabled goproxy.service >/dev/null 2>&1; then
+        echo "[goproxy] systemd user service: enabled"
+        on=1
+      else
+        echo "[goproxy] systemd user service: disabled (file present but not enabled)"
+      fi
+      if systemctl --user is-active goproxy.service >/dev/null 2>&1; then
+        echo "[goproxy] systemd user service: active"
+      fi
+    fi
+  else
+    echo "[goproxy] systemd user service: not installed"
+  fi
+  if [[ -f "$HOME/.config/autostart/goproxy.desktop" ]]; then
+    echo "[goproxy] XDG autostart: installed ($HOME/.config/autostart/goproxy.desktop)"
+    on=1
+  else
+    echo "[goproxy] XDG autostart: not installed"
+  fi
+  if [[ "$on" -eq 1 ]]; then
+    echo "[goproxy] autostart: ON (daemon will start on next login)"
+  else
+    echo "[goproxy] autostart: OFF"
+  fi
+}
+
+_autostart_write_systemd() {
+  mkdir -p "$HOME/.config/systemd/user"
+  cat > "$HOME/.config/systemd/user/goproxy.service" <<SYSEOF
+[Unit]
+Description=GoProxy daemon (proxy + web UI at http://127.0.0.1:4881/)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$ROOT_DIR/goproxy.sh run
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+SYSEOF
+}
+
+_autostart_write_desktop() {
+  mkdir -p "$HOME/.config/autostart"
+  cat > "$HOME/.config/autostart/goproxy.desktop" <<DESKEOF
+[Desktop Entry]
+Type=Application
+Name=GoProxy
+Comment=OpenCode Go subscription proxy (web UI at http://127.0.0.1:4881)
+Exec=$ROOT_DIR/goproxy.sh start
+Terminal=false
+X-GNOME-Autostart-enabled=true
+DESKEOF
+}
+
+usage() {
+  cat <<'EOF'
+Usage: goproxy.sh <command> [args]
+
+Commands:
+  build             Build goproxyd (go vet + go build)
+  start             Start the daemon (restarts if already running); waits for /healthz
+  stop              Stop the daemon (SIGTERM → SIGKILL fallback)
+  restart           Stop then start
+  status            Show running/stopped, PID and uptime
+  logs [N|follow]   Tail the daemon log (default 100 lines; `follow` for -f)
+  autostart on|off  Enable/disable auto-start on login (systemd + XDG)
+  autostart status  Show whether autostart is enabled (default)
+  help              Show this help
+
+Env:
+  GOPROXY_CONFIG       Config path  (default: ~/.config/goproxy/config.json)
+  GOPROXY_DATA_DIR     Data dir     (default: ~/.config/goproxy)
+  GOPROXY_ADMIN_TOKEN  Admin token  (default: ~/.config/goproxy/admin-token, auto-created)
+  GOPROXY_SKIP_VET=1   Skip `go vet` during build
+EOF
+}
+
+case "${1:-help}" in
+  build)    cmd_build ;;
+  start)    cmd_start ;;
+  stop)     cmd_stop ;;
+  restart)  cmd_restart ;;
+  status)   cmd_status ;;
+  logs)     shift; cmd_logs "$@" ;;
+  autostart) shift; cmd_autostart "$@" ;;
+  help|--help|-h) usage ;;
+  *) die "unknown command: $1 (try ./goproxy.sh help)" ;;
+esac

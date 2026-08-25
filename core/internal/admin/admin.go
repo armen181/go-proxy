@@ -82,6 +82,10 @@ type Options struct {
 	// "/" so the /api/* prefixes stay authoritative (the mux picks the most
 	// specific pattern) and everything else falls to the SPA.
 	WebUI http.Handler
+	// OnSettingsChanged is called after a successful PUT /api/settings with the
+	// new trayEnabled value (nil when not applicable). The daemon wires it to
+	// the tray controller so toggling the switch takes effect without a restart.
+	OnSettingsChanged func(trayEnabled *bool)
 }
 
 // Server is the admin HTTP server.
@@ -113,6 +117,8 @@ func New(opts Options) *Server {
 
 // Handler returns the http.Handler (used by httptest and the daemon).
 func (s *Server) Handler() http.Handler { return s.handler }
+
+func (s *Server) SetOnSettingsChanged(fn func(trayEnabled *bool)) { s.opts.OnSettingsChanged = fn }
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
@@ -311,6 +317,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 					"hasAuth":  cfg.Settings.GlobalVPN.AuthPass != "",
 				}
 			}
+			m["trayEnabled"] = cfg.Settings.TrayEnabledResolved()
 			if cfg.Settings.VisionBridge != nil {
 				m["visionBridge"] = cfg.Settings.VisionBridge
 			}
@@ -1069,6 +1076,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if body.ToolResultAging == nil {
 			body.ToolResultAging = prevSettings.ToolResultAging
 		}
+		if body.TrayEnabled == nil {
+			body.TrayEnabled = prevSettings.TrayEnabled
+		}
 		if body.GlobalVPN == nil {
 			body.GlobalVPN = prevSettings.GlobalVPN
 		}
@@ -1119,6 +1129,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				}
 				_ = s.opts.DockerVPN.SyncAccounts(refs)
 			}()
+		}
+		if s.opts.OnSettingsChanged != nil {
+			te := cfg.Settings.TrayEnabled
+			s.opts.OnSettingsChanged(te)
 		}
 		s.publish(proxy.EventConfigChanged, "", "settings updated")
 		writeJSON(w, http.StatusOK, redactSecretSettings(cfg.Settings))

@@ -1,12 +1,9 @@
-# GoProxy CI — build + test matrix per ARCHITECTURE.md §10 (Cross-platform
-# Packaging & Autostart) and §11 (Testing Strategy):
+# GoProxy CI — Go core (goproxyd) build + test per ARCHITECTURE.md §10 and §11:
 #
 #   * matrix of windows-latest / macos-latest / ubuntu-latest
 #   * core: `go build -trimpath`, `go test ./...`, `go vet ./...`
 #     (unit + golden tests on recorded upstream fixtures in core/testdata)
-#   * Flutter app: `flutter pub get`, `flutter analyze`, `flutter test`,
-#     `flutter build --release` for the platform
-#   * artifacts: core binary + Flutter bundle per platform
+#   * artifacts: goproxyd binary per platform
 #
 # Linux additionally runs the .deb packaging (build-deb.sh) — needs dpkg-deb
 # which is preinstalled on ubuntu-latest.
@@ -30,22 +27,13 @@ jobs:
         include:
           - os: ubuntu-latest
             core_bin: goproxyd
-            app_asset: goproxy_app-linux.tar.gz
-            flutter_build: linux
-            bundle_dir: app/build/linux/x64/release/bundle
           - os: macos-latest
             core_bin: goproxyd
-            app_asset: goproxy_app-macos.tar.gz
-            flutter_build: macos
-            bundle_dir: app/build/macos/Build/Products/Release/goproxy_app.app
           - os: windows-latest
             core_bin: goproxyd.exe
-            app_asset: goproxy_app-windows.zip
-            flutter_build: windows
-            bundle_dir: app/build/windows/x64/runner/Release
 
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -56,12 +44,6 @@ jobs:
         with:
           go-version: ${{ env.GOPROXY_CORE_VERSION }}
           cache-dependency-path: core/go.sum
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
 
       # --- Go core ------------------------------------------------------
       - name: Core - vet
@@ -76,49 +58,12 @@ jobs:
         working-directory: core
         run: go build -trimpath -ldflags "-s -w" -o ${{ matrix.core_bin }} ./cmd/goproxyd
 
-      # --- Flutter app ----------------------------------------------------
-      - name: App - pub get
-        working-directory: app
-        run: flutter pub get
-
-      - name: App - analyze
-        working-directory: app
-        run: flutter analyze
-
-      - name: App - test
-        working-directory: app
-        run: flutter test
-
-      - name: App - build
-        working-directory: app
-        run: flutter build ${{ matrix.flutter_build }} --release
-
       # --- artifacts -----------------------------------------------------
-      # Embed the core sidecar next to the app executable (sidecar_manager.dart
-      # resolves the core binary next to the exe first), then package.
-      - name: Collect artifacts (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          cp core/${{ matrix.core_bin }} ${{ matrix.bundle_dir }}/${{ matrix.core_bin }}
-          tar -czf dist/${{ matrix.app_asset }} -C $(dirname ${{ matrix.bundle_dir }}) $(basename ${{ matrix.bundle_dir }})
-          cp ${{ matrix.bundle_dir }}/${{ matrix.core_bin }} dist/${{ matrix.core_bin }}
-
-      - name: Collect artifacts (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item ${{ matrix.bundle_dir }}\${{ matrix.core_bin }} dist\${{ matrix.core_bin }} -Force
-          Compress-Archive -Path ${{ matrix.bundle_dir }}\* -DestinationPath dist\${{ matrix.app_asset }} -Force
-
-      - name: Upload artifacts
+      - name: Upload daemon artifact
         uses: actions/upload-artifact@v4
         with:
-          name: goproxy-${{ matrix.os }}
-          path: dist/
+          name: goproxy-${{ matrix.os }}-${{ matrix.core_bin }}
+          path: core/${{ matrix.core_bin }}
 
       # --- Linux .deb packaging ------------------------------------------
       - name: Linux - build .deb
