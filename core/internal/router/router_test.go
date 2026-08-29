@@ -338,13 +338,54 @@ func TestGroupUnhandledModelFallsBackToUngrouped(t *testing.T) {
 	}
 	r := New()
 	r.RebuildFull(reg, nil, 0.98, groups)
-	// deepseek → grouped chain.
-	if cands := r.Candidates("deepseek-v4-flash"); len(cands) != 2 || cands[0] != "a" {
-		t.Fatalf("deepseek candidates = %v, want [a b]", cands)
+	// deepseek → group members first (a b), ungrouped as the fallback tier.
+	if cands := r.Candidates("deepseek-v4-flash"); len(cands) != 4 || cands[0] != "a" || cands[1] != "b" || cands[2] != "c" || cands[3] != "d" {
+		t.Fatalf("deepseek candidates = %v, want [a b c d] (group primary + ungrouped fallback)", cands)
 	}
-	// Unhandled model → ungrouped accounts (c, d) in global order.
+	// Unhandled model → ungrouped accounts only (c, d) in global order.
 	if cands := r.Candidates("kimi-k3"); len(cands) != 2 || cands[0] != "c" || cands[1] != "d" {
 		t.Fatalf("unhandled candidates = %v, want [c d]", cands)
+	}
+}
+
+// TestGroupPrimaryFallbackOnlyWhenExhausted verifies the primary/fallback
+// semantics: the group serves its allowed model while ANY member is healthy;
+// the ungrouped fallback accounts are only picked when ALL group members are
+// hard-limited.
+func TestGroupPrimaryFallbackOnlyWhenExhausted(t *testing.T) {
+	// a+b grouped (deepseek only); c ungrouped (the fallback).
+	reg := buildRegistry(t, []string{"a", "b", "c"}, map[string]quota.Usage{
+		"a": okUsage(10),
+		"b": okUsage(10),
+		"c": okUsage(10),
+	})
+	groups := []config.ProviderGroup{
+		{ID: "g1", Name: "DS", Accounts: []string{"a", "b"}, Models: []string{"deepseek-v4-flash"}, Enabled: true},
+	}
+	r := New()
+	r.RebuildFull(reg, nil, 0.98, groups)
+
+	// Both group members healthy → group member wins (not the ungrouped).
+	if pr := r.Pick("deepseek-v4-flash"); pr.AccountID != "a" || pr.GroupID != "g1" {
+		t.Fatalf("Pick = %+v, want a/g1 (group primary)", pr)
+	}
+	// Member a at limit → b serves (still the group).
+	reg.ApplyUsage("a", limitedUsage())
+	r.RebuildFull(reg, nil, 0.98, groups)
+	if pr := r.Pick("deepseek-v4-flash"); pr.AccountID != "b" || pr.GroupID != "g1" {
+		t.Fatalf("Pick = %+v, want b/g1 (failover within group)", pr)
+	}
+	// ALL group members at limit → ungrouped fallback serves.
+	reg.ApplyUsage("b", limitedUsage())
+	r.RebuildFull(reg, nil, 0.98, groups)
+	if pr := r.Pick("deepseek-v4-flash"); pr.AccountID != "c" || pr.GroupID != "" {
+		t.Fatalf("Pick = %+v, want c/no-group (fallback after all members exhausted)", pr)
+	}
+	// Fallback exhausted too → synthesized 429.
+	reg.ApplyUsage("c", limitedUsage())
+	r.RebuildFull(reg, nil, 0.98, groups)
+	if pr := r.Pick("deepseek-v4-flash"); pr.AccountID != "" || pr.Error == nil {
+		t.Fatalf("Pick = %+v, want synthesized 429", pr)
 	}
 }
 

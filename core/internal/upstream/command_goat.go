@@ -28,6 +28,9 @@ type goatModel struct {
 // goatCatalog is the GOAT-plan model list with official pricing.
 var goatCatalog = []goatModel{
 	{Slug: "zai/glm-5.3", Name: "GLM-5.3", Input: 1.40, Output: 4.40, CacheRead: 0.26, Monthly: 20},
+	// z-ai/glm-5.3-flash is the GLM-5.3 Flash gateway slug (verified live via
+	// GET /provider/v1/models; the GOAT docs list it under the z-ai vendor).
+	{Slug: "z-ai/glm-5.3-flash", Name: "GLM-5.3 Flash", Input: 0.15, Output: 0.50, CacheRead: 0.03, Monthly: 15},
 	{Slug: "google/gemini-3.7-flash", Name: "Gemini 3.7 Flash", Input: 0.75, Output: 3.75, CacheRead: 0.075, CacheWrite: 0.04167, Monthly: 40},
 	{Slug: "xai/grok-4.6", Name: "Grok 4.6", Input: 2.00, Output: 6.00, CacheRead: 0.50, Monthly: 20},
 	{Slug: "meta/muse-spark-1.2", Name: "Muse Spark 1.2", Input: 1.25, Output: 4.25, CacheRead: 0.15, Monthly: 20},

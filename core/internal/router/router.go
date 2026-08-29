@@ -243,12 +243,12 @@ func (r *Router) Candidates(model string) []string {
 
 // groupChain resolves the ordered account chain contributed by the provider
 // groups for a model: every enabled, un-paused group whose allow-list permits
-// the model contributes its member accounts (in group order). A model allowed
-// by no group falls back to the ungrouped accounts (accounts outside every
-// group, in global order) so traffic keeps flowing — the allow-list gates
-// which groups serve the model, it never hard-blocks a model entirely. When
-// every account is grouped, an unhandled model has no candidates (the
-// synthesized 429 path applies).
+// the model contributes its member accounts (in group order). The ungrouped
+// accounts (accounts outside every group, in global order) are appended as a
+// SECONDARY fallback chain: a group is the PRIMARY provider for its allowed
+// models, and other providers are only used when every member of every
+// matching group is at its limit (the picker walks group members first and
+// only reaches the fallback when they are all exhausted).
 func (s *snapshot) groupChain(model string) []string {
 	if len(s.groups) == 0 {
 		return nil
@@ -265,7 +265,8 @@ func (s *snapshot) groupChain(model string) []string {
 		out = append(out, g.Accounts...)
 	}
 	if len(out) > 0 {
-		return out
+		// Group members first; ungrouped accounts as the fallback tier.
+		return append(out, s.ungrouped...)
 	}
 	return s.ungrouped
 }
