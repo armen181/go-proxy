@@ -870,3 +870,183 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 		t.Fatalf("stats leaked prompt content: %s", statsBody)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Provider group e2e: a group of accounts acts as ONE provider — the router
+// picks the first eligible member, and when that member hits its usage limit
+// mid-traffic the proxy fails over to the next member transparently. The
+// group's model allow-list gates which models its accounts may serve.
+// ---------------------------------------------------------------------------
+
+func TestE2EProviderGroupFailover(t *testing.T) {
+	// One mock OpenCode upstream serving both account keys.
+	open := newE2EOpenMock(t)
+	open.usageBy["sk-a"] = e2eOpenUsageOK
+	open.chatBy["sk-a"] = e2eOpenChatOK
+	open.usageBy["sk-b"] = e2eOpenUsageOK
+	open.chatBy["sk-b"] = `{"id":"chatcmpl-2","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hello from b"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`
+	openSrv := httptest.NewServer(open.handler())
+	defer openSrv.Close()
+
+	client := upstream.NewWithClient(openSrv.URL, &http.Client{})
+	cfg := config.New()
+	live := config.NewLiveConfig(cfg)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer st.Close()
+
+	reg := accounts.NewRegistry(client, nil)
+	rtr := router.New()
+	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	reg.SetOnChange(func() {
+		c := live.Get()
+		rtr.RebuildFull(reg, c.Routing, c.Settings.SwitchThreshold, c.Groups)
+	})
+	bus := proxy.NewEventBus()
+
+	// Add the two accounts + create a group via the admin API.
+	saveConfig := func() error {
+		_, err := live.Update(func(c *config.Config) error {
+			c.Accounts = reg.ConfigAccounts()
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return live.Get().Save(t.TempDir()+"/config.json", "")
+	}
+	proxySrv := proxy.New(proxy.Options{
+		Accounts: reg, Router: rtr, Client: client, Store: st, Bus: bus, Live: live.Get,
+	})
+	proxyTS := httptest.NewServer(proxySrv.Handler())
+	defer proxyTS.Close()
+	adminSrv := admin.New(admin.Options{
+		Token: "tok", Registry: reg, Router: rtr, Client: client, Store: st,
+		Bus: bus, Live: live, Proxy: proxySrv, Save: saveConfig, Version: "e2e",
+	})
+	adminTS := httptest.NewServer(adminSrv.Handler())
+	defer adminTS.Close()
+
+	authReq := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = strings.NewReader(string(b))
+		}
+		req, _ := http.NewRequest(method, adminTS.URL+path, rd)
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+	readBody := func(resp *http.Response) string {
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+
+	addAcct := func(name, key string) string {
+		t.Helper()
+		resp := authReq("POST", "/api/accounts", map[string]any{
+			"name": name, "key": key, "enabled": true, "provider": "opencode",
+		})
+		body := readBody(resp)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("add %s: status %d: %s", name, resp.StatusCode, body)
+		}
+		var acct struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(body), &acct); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return acct.ID
+	}
+	idA := addAcct("Group A", "sk-a")
+	idB := addAcct("Group B", "sk-b")
+
+	// Create the provider group (both accounts, allow-list deepseek only).
+	resp := authReq("POST", "/api/groups", map[string]any{
+		"name": "DS Pool", "accounts": []string{idA, idB},
+		"models": []string{"deepseek-v4-flash"}, "enabled": true,
+	})
+	body := readBody(resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create group: %d: %s", resp.StatusCode, body)
+	}
+	var grp struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(body), &grp); err != nil {
+		t.Fatalf("unmarshal group: %v", err)
+	}
+
+	// The router resolves the group: deepseek → A first (group order).
+	if cands := rtr.Candidates("deepseek-v4-flash"); len(cands) != 2 || cands[0] != idA || cands[1] != idB {
+		t.Fatalf("group candidates = %v (want [%s %s])", cands, idA, idB)
+	}
+	// A model outside the allow-list is NOT served by the group (and the
+	// only accounts are grouped → no candidates).
+	if cands := rtr.Candidates("glm-5.2"); len(cands) != 0 {
+		t.Fatalf("out-of-allow-list candidates = %v, want empty", cands)
+	}
+
+	doChat := func(model string) (int, string) {
+		t.Helper()
+		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":false}`
+		req, _ := http.NewRequest(http.MethodPost, proxyTS.URL+"/v1/chat/completions",
+			strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer incoming")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("chat: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	// 1. In-scope model → served by the group's first member (A).
+	status, out := doChat("deepseek-v4-flash")
+	if status != 200 || !strings.Contains(out, "hello from open") {
+		t.Fatalf("group chat: status %d body %s", status, out)
+	}
+	if calls := open.chatCalls["/v1/chat/completions:sk-a"]; calls < 1 {
+		t.Fatalf("account A not used: %d", calls)
+	}
+
+	// 2. A hits its usage limit → transparent failover to B (same request).
+	open.mu.Lock()
+	open.golimitBy["sk-a"] = `{"type":"error","error":{"type":"GoUsageLimitError","message":"monthly limit reached"},"metadata":{"limitName":"monthly"}}`
+	open.mu.Unlock()
+	status, out = doChat("deepseek-v4-flash")
+	if status != 200 || !strings.Contains(out, "hello from b") {
+		t.Fatalf("failover chat: status %d body %s", status, out)
+	}
+	if open.chatCalls["/v1/chat/completions:sk-b"] < 1 {
+		t.Fatalf("account B not used after failover")
+	}
+
+	// 3. The picked record carries the group id (dashboard grouping).
+	recs, _ := st.Log.Recent(0)
+	if len(recs) == 0 {
+		t.Fatal("no request records")
+	}
+	groupSeen := false
+	for i := range recs {
+		if recs[i].GroupID == grp.ID {
+			groupSeen = true
+			break
+		}
+	}
+	if !groupSeen {
+		t.Fatalf("no request record carries group id %s", grp.ID)
+	}
+}

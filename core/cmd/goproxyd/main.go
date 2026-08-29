@@ -171,10 +171,10 @@ func run() error {
 	userReg.ApplyConfig(cfg)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
-	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	rtr.RebuildFull(reg, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
 	reg.SetOnChange(func() {
 		c := live.Get()
-		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
+		rtr.RebuildFull(reg, c.Routing, c.Settings.SwitchThreshold, c.Groups)
 		// Persist the non-secret snapshot on every registry mutation (quota
 		// polls, cooldown marks, CRUD) so the tray is correct even before the
 		// next poll.
@@ -204,7 +204,7 @@ func run() error {
 			return err
 		}
 		// Registry changes also need the router rebuilt.
-		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
+		rtr.RebuildFull(reg, c.Routing, c.Settings.SwitchThreshold, c.Groups)
 		return nil
 	}
 	userReg.SetOnChange(func() {

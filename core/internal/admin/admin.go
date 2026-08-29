@@ -7,6 +7,8 @@ package admin
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -135,6 +137,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/accounts/", s.auth(s.handleAccountItem))
 	mux.HandleFunc("/api/accounts/order", s.auth(s.handleOrder))
 	mux.HandleFunc("/api/routing", s.auth(s.handleRouting))
+	mux.HandleFunc("/api/groups", s.auth(s.handleGroups))
+	mux.HandleFunc("/api/groups/", s.auth(s.handleGroupItem))
 	mux.HandleFunc("/api/settings", s.auth(s.handleSettings))
 	mux.HandleFunc("/api/requests", s.auth(s.handleRequests))
 	mux.HandleFunc("/api/requests/", s.auth(s.handleRequestItem))
@@ -334,6 +338,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 			"paused":    rs.Paused,
 			"threshold": rs.Threshold,
 		},
+		"groups": rs.Groups,
 		"accounts": accView,
 		"requests": s.recentRequests(50),
 		"models":   s.modelIDs(),
@@ -1017,11 +1022,179 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 		if err := s.persistConfig(); err != nil {
 			s.log.Printf("admin: persist config: %v", err)
 		}
-		s.opts.Router.Rebuild(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold)
+		s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
 		s.publish(proxy.EventRouteChanged, "", "routing rules updated")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
 		w.Header().Set("Allow", "GET, PUT")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleGroups implements GET (list) / POST (create) / PUT (update) on
+// /api/groups.
+func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg := s.opts.Live.Get()
+		writeJSON(w, http.StatusOK, map[string]any{"groups": cfg.Groups})
+	case http.MethodPost:
+		var body config.ProviderGroup
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := s.validateGroupBody(body, ""); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if body.ID == "" {
+			body.ID = "grp-" + randID()
+		}
+		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
+			for _, g := range c.Groups {
+				if g.ID == body.ID {
+					return fmt.Errorf("provider group %q already exists", body.ID)
+				}
+				if strings.EqualFold(g.Name, body.Name) {
+					return fmt.Errorf("provider group name %q already in use", body.Name)
+				}
+			}
+			c.Groups = append(c.Groups, body)
+			return nil
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := s.persistConfig(); err != nil {
+			s.log.Printf("admin: persist config: %v", err)
+		}
+		s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
+		s.publish(proxy.EventGroupChanged, body.ID, "provider group created")
+		writeJSON(w, http.StatusCreated, body)
+	case http.MethodPut:
+		var body config.ProviderGroup
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if body.ID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "group id is required"})
+			return
+		}
+		if err := s.validateGroupBody(body, body.ID); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
+			for i := range c.Groups {
+				if c.Groups[i].ID == body.ID {
+					for j, other := range c.Groups {
+						if j != i && strings.EqualFold(other.Name, body.Name) {
+							return fmt.Errorf("provider group name %q already in use", body.Name)
+						}
+					}
+					c.Groups[i] = body
+					return nil
+				}
+			}
+			return fmt.Errorf("provider group %q not found", body.ID)
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := s.persistConfig(); err != nil {
+			s.log.Printf("admin: persist config: %v", err)
+		}
+		s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
+		s.publish(proxy.EventGroupChanged, body.ID, "provider group updated")
+		writeJSON(w, http.StatusOK, body)
+	default:
+		w.Header().Set("Allow", "GET, POST, PUT")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// validateGroupBody checks a group payload against the live account set
+// BEFORE Live.Update normalizes (which would silently drop unknown members).
+func (s *Server) validateGroupBody(g config.ProviderGroup, selfID string) error {
+	if strings.TrimSpace(g.Name) == "" {
+		return errors.New("provider group name is required")
+	}
+	if len(g.Accounts) == 0 {
+		return errors.New("provider group has no member accounts")
+	}
+	ids := map[string]bool{}
+	for _, a := range s.opts.Registry.List() {
+		ids[a.ID] = true
+	}
+	seen := map[string]bool{}
+	for _, id := range g.Accounts {
+		if !ids[id] {
+			return fmt.Errorf("provider group %q references unknown account %q", g.Name, id)
+		}
+		if seen[id] {
+			return fmt.Errorf("provider group %q has duplicate account %q", g.Name, id)
+		}
+		seen[id] = true
+	}
+	// Duplicate name (excluding self on update) is checked inside the
+	// Live.Update closure (it needs the current config).
+	return nil
+}
+
+// handleGroupItem implements GET / DELETE /api/groups/{id}.
+func (s *Server) handleGroupItem(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/groups/")
+	id := strings.TrimSuffix(rest, "/")
+	if id == "" {
+		http.NotFound(w, r)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		cfg := s.opts.Live.Get()
+		g, ok := cfg.GroupByID(id)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, g)
+	case http.MethodDelete:
+		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
+			kept := c.Groups[:0]
+			found := false
+			for _, g := range c.Groups {
+				if g.ID == id {
+					found = true
+					continue
+				}
+				kept = append(kept, g)
+			}
+			if !found {
+				return fmt.Errorf("provider group %q not found", id)
+			}
+			c.Groups = kept
+			return nil
+		})
+		if err != nil {
+			if strings.Contains(err.Error(), "not found") {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := s.persistConfig(); err != nil {
+			s.log.Printf("admin: persist config: %v", err)
+		}
+		s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
+		s.publish(proxy.EventGroupChanged, id, "provider group deleted")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		w.Header().Set("Allow", "GET, DELETE")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
@@ -1094,7 +1267,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			s.log.Printf("admin: persist config: %v", err)
 		}
 		s.opts.Registry.SetThreshold(cfg.Settings.SwitchThreshold)
-		s.opts.Router.Rebuild(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold)
+		s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
 		// Live-update vision bridge without daemon restart: push new
 		// Provider/VisionModel fields (ranking recomputes on next
 		// ResolvedEngines/MaybeBridge from the provider-affine closure that
@@ -1765,7 +1938,7 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 	if err := s.persistConfig(); err != nil {
 		s.log.Printf("admin: persist config: %v", err)
 	}
-	s.opts.Router.Rebuild(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold)
+	s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
 	s.rebuildWebhook(cfg)
 	s.publish(proxy.EventConfigChanged, "", "config imported")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": len(cfg.Accounts), "users": len(cfg.Users)})
@@ -2020,4 +2193,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// randID returns a crypto/rand-backed hex id for entities created via the
+// admin API (provider groups). Falls back to a time-based id on rand failure.
+func randID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%016x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
 }

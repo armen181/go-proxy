@@ -2952,3 +2952,121 @@ func TestAdminToolResultAgingPurgeDisabled(t *testing.T) {
 		t.Fatalf("status = %d, want 400", resp.StatusCode)
 	}
 }
+
+// --- Provider groups (admin API) ---
+
+func TestAdminGroupsCRUD(t *testing.T) {
+	srv, _, rtr, _, _, live := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Create.
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/groups", testToken, map[string]any{
+		"name": "Pool", "accounts": []string{"a1"}, "models": []string{"deepseek-v4-flash"}, "enabled": true,
+	})
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST group status = %d: %s", resp.StatusCode, body)
+	}
+	var created config.ProviderGroup
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("unmarshal group: %v", err)
+	}
+	if created.ID == "" || created.Name != "Pool" || len(created.Accounts) != 1 {
+		t.Fatalf("created group mismatch: %+v", created)
+	}
+	// Router snapshot picked it up live.
+	if rtr.GroupCount() != 1 {
+		t.Fatalf("router group count = %d, want 1", rtr.GroupCount())
+	}
+	// Routing through the group resolves to the member account.
+	if cands := rtr.Candidates("deepseek-v4-flash"); len(cands) != 1 || cands[0] != "a1" {
+		t.Fatalf("group candidates = %v, want [a1]", cands)
+	}
+	// /api/state exposes the group.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	stateBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(stateBody), `"name":"Pool"`) || !strings.Contains(string(stateBody), `"groups"`) {
+		t.Fatalf("state missing groups block: %.300s", stateBody)
+	}
+
+	// Update: rename + change members.
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/groups", testToken, map[string]any{
+		"id": created.ID, "name": "Renamed", "accounts": []string{"a1"}, "models": nil, "enabled": false,
+	})
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT group status = %d: %s", resp.StatusCode, body)
+	}
+	g, ok := live.Get().GroupByID(created.ID)
+	if !ok || g.Name != "Renamed" || g.Enabled {
+		t.Fatalf("group not updated: %+v", g)
+	}
+	// Disabled group is skipped in routing.
+	if cands := rtr.Candidates("deepseek-v4-flash"); len(cands) != 0 {
+		t.Fatalf("disabled group candidates = %v, want empty", cands)
+	}
+
+	// GET /api/groups/{id}.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/groups/"+created.ID, testToken, nil)
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET group status = %d", resp.StatusCode)
+	}
+
+	// Delete.
+	resp = authReq(t, http.MethodDelete, ts.URL+"/api/groups/"+created.ID, testToken, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE group status = %d", resp.StatusCode)
+	}
+	if rtr.GroupCount() != 0 {
+		t.Fatalf("router group count after delete = %d, want 0", rtr.GroupCount())
+	}
+	// 404 for missing.
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/groups/nope", testToken, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing group status = %d", resp.StatusCode)
+	}
+}
+
+func TestAdminGroupsValidation(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Unknown member account rejected.
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/groups", testToken, map[string]any{
+		"name": "Bad", "accounts": []string{"ghost"}, "enabled": true,
+	})
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST bad group status = %d: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "unknown account") {
+		t.Fatalf("expected unknown-account error, got: %s", body)
+	}
+
+	// Duplicate name rejected.
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/groups", testToken, map[string]any{
+		"name": "Dup", "accounts": []string{"a1"}, "enabled": true,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("first group: %d", resp.StatusCode)
+	}
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/groups", testToken, map[string]any{
+		"name": "Dup", "accounts": []string{"a1"}, "enabled": true,
+	})
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "already in use") {
+		t.Fatalf("duplicate name status = %d: %s", resp.StatusCode, body)
+	}
+}

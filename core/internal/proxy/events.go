@@ -20,6 +20,9 @@ const (
 	// because no account is eligible (ARCHITECTURE.md §7: "All accounts
 	// limited → … optional desktop notification").
 	EventAllLimited = "all.limited"
+	// EventGroupChanged fires when a provider group is created, updated or
+	// deleted (SSE clients resync the group list).
+	EventGroupChanged = "group.changed"
 )
 
 // Event is one bus event. Payload is kept small and JSON-friendly.

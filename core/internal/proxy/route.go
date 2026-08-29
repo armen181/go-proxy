@@ -301,6 +301,13 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, w, body, path, style, cands, model)
 	rec.AccountID = accountID
+	// Record which provider group served the request (the picked account's
+	// owning group; "" when the request resolved through flat routing).
+	if pick.GroupID != "" && pick.AccountID == accountID {
+		rec.GroupID = pick.GroupID
+	} else if accountID != "" {
+		rec.GroupID = s.opts.Router.GroupOf(accountID)
+	}
 	// Record which provider actually served the request (for stats).
 	if accountID != "" {
 		if a, ok := s.opts.Accounts.Get(accountID); ok {

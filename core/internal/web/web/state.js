@@ -127,6 +127,7 @@
       case 'route.changed':
       case 'config.changed':
       case 'models.refreshed':
+      case 'group.changed':
         scheduleRefresh('full');
         break;
       default:
@@ -176,6 +177,26 @@
       if (accs[i].id === id) return accs[i];
     }
     return null;
+  };
+
+  // groupById: the provider group with the given id (or null).
+  state.groupById = function (id) {
+    var groups = (state.data && state.data.groups) || [];
+    for (var i = 0; i < groups.length; i++) {
+      if (groups[i].id === id) return groups[i];
+    }
+    return null;
+  };
+
+  // groupsForModel: the provider groups whose model allow-list permits a
+  // model (normalized match; unrestricted groups always match).
+  state.groupsForModel = function (model) {
+    var groups = (state.data && state.data.groups) || [];
+    var norm = normalizeModel(model);
+    return groups.filter(function (g) {
+      if (!g.models || !g.models.length) return true;
+      return g.models.some(function (m) { return normalizeModel(m) === norm; });
+    });
   };
 
   state.userById = function (id) {

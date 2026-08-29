@@ -845,3 +845,105 @@ func TestToolResultAgingRoundTrip(t *testing.T) {
 		t.Fatalf("absent block must stay nil: %+v", loaded2.Settings.ToolResultAging)
 	}
 }
+
+// --- Provider groups ---
+
+func TestProviderGroupRoundTrip(t *testing.T) {
+	cfg := New()
+	cfg.Accounts = []Account{
+		{ID: "a1", Name: "Work", Key: "sk-1", Enabled: true},
+		{ID: "a2", Name: "Backup", Key: "sk-2", Enabled: true},
+	}
+	cfg.Groups = []ProviderGroup{
+		{ID: "grp-1", Name: "Pool", Accounts: []string{"a1", "a2"}, Models: []string{"deepseek-v4-flash", "glm-5.2"}, Enabled: true},
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := cfg.Save(path, ""); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path, "")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(loaded.Groups) != 1 {
+		t.Fatalf("groups lost in round-trip: %+v", loaded.Groups)
+	}
+	g := loaded.Groups[0]
+	if g.ID != "grp-1" || g.Name != "Pool" || len(g.Accounts) != 2 || len(g.Models) != 2 || !g.Enabled {
+		t.Fatalf("group round-trip mismatch: %+v", g)
+	}
+}
+
+func TestProviderGroupValidate(t *testing.T) {
+	base := func() *Config {
+		cfg := New()
+		cfg.Accounts = []Account{{ID: "a1", Name: "Work", Key: "sk-1", Enabled: true}}
+		return cfg
+	}
+	// Valid.
+	cfg := base()
+	cfg.Groups = []ProviderGroup{{ID: "g1", Name: "Pool", Accounts: []string{"a1"}, Enabled: true}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid group rejected: %v", err)
+	}
+	// Empty member list rejected.
+	cfg = base()
+	cfg.Groups = []ProviderGroup{{ID: "g1", Name: "Pool", Accounts: nil, Enabled: true}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected error for empty member list")
+	}
+	// Unknown account rejected.
+	cfg = base()
+	cfg.Groups = []ProviderGroup{{ID: "g1", Name: "Pool", Accounts: []string{"ghost"}, Enabled: true}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected error for unknown account")
+	}
+	// Duplicate name rejected.
+	cfg = base()
+	cfg.Groups = []ProviderGroup{
+		{ID: "g1", Name: "Pool", Accounts: []string{"a1"}, Enabled: true},
+		{ID: "g2", Name: "pool", Accounts: []string{"a1"}, Enabled: true},
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected error for duplicate group name")
+	}
+	// Duplicate id rejected.
+	cfg = base()
+	cfg.Groups = []ProviderGroup{
+		{ID: "g1", Name: "Pool", Accounts: []string{"a1"}, Enabled: true},
+		{ID: "g1", Name: "Other", Accounts: []string{"a1"}, Enabled: true},
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected error for duplicate group id")
+	}
+	// Duplicate member account rejected.
+	cfg = base()
+	cfg.Groups = []ProviderGroup{{ID: "g1", Name: "Pool", Accounts: []string{"a1", "a1"}, Enabled: true}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected error for duplicate member account")
+	}
+}
+
+func TestProviderGroupNormalize(t *testing.T) {
+	cfg := New()
+	cfg.Accounts = []Account{{ID: "a1", Name: "Work", Key: "sk-1", Enabled: true}}
+	// Missing id is filled; unknown members are dropped; names trimmed.
+	cfg.Groups = []ProviderGroup{
+		{Name: "  Pool  ", Accounts: []string{"a1", "ghost", "a1"}, Enabled: true},
+	}
+	cfg.Normalize()
+	if len(cfg.Groups) != 1 {
+		t.Fatalf("groups lost in normalize: %+v", cfg.Groups)
+	}
+	g := cfg.Groups[0]
+	if g.ID == "" {
+		t.Fatalf("missing group id not filled")
+	}
+	if g.Name != "Pool" {
+		t.Fatalf("name not trimmed: %q", g.Name)
+	}
+	if len(g.Accounts) != 1 || g.Accounts[0] != "a1" {
+		t.Fatalf("members not deduped/filtered: %v", g.Accounts)
+	}
+}

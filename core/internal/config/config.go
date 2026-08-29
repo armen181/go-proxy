@@ -117,6 +117,26 @@ type RoutingRule struct {
 	Chain []string `json:"chain"`
 }
 
+// ProviderGroup clusters accounts into a named pool that acts as a single
+// provider: the router treats a group's member accounts as one failover chain
+// (when one account nears its quota limit the next one serves), and the group
+// can be selected for specific model types via its model allow-list.
+type ProviderGroup struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Accounts is the ordered member account ids (trial order = account
+	// priority within the group, used as the stable tie-break).
+	Accounts []string `json:"accounts"`
+	// Models is the allow-list: the ONLY models this group may serve. Empty =
+	// all models allowed (unrestricted group).
+	Models []string `json:"models,omitempty"`
+	// Enabled selects the group for routing. Disabled groups are skipped.
+	Enabled bool `json:"enabled"`
+	// Paused suspends this group only (per-group kill-switch). The global
+	// routing pause still suspends everything.
+	Paused bool `json:"paused,omitempty"`
+}
+
 // Settings holds the tunable runtime settings.
 type Settings struct {
 	ProxyPort int `json:"proxyPort"`
@@ -417,6 +437,10 @@ type Config struct {
 	Accounts []Account     `json:"accounts"`
 	Users    []User        `json:"users,omitempty"`
 	Routing  []RoutingRule `json:"routing"`
+	// Groups clusters accounts into named provider pools (additive: an empty
+	// list keeps today's flat account routing). Each group acts as a single
+	// provider with internal failover; see ProviderGroup.
+	Groups  []ProviderGroup `json:"groups,omitempty"`
 	Settings Settings      `json:"settings"`
 	Prices   PriceTable    `json:"prices"`
 	// AdminAuth is the web UI login (username + Argon2id-hashed password).
@@ -602,6 +626,31 @@ func (c *Config) Normalize() *Config {
 			c.Users[i].ID = "user-" + randHexID()
 		}
 	}
+	// Provider groups: fill missing ids first (dedupe needs a stable key),
+	// then dedupe ids, trim names and drop empty/non-existent member accounts.
+	for i := range c.Groups {
+		if c.Groups[i].ID == "" {
+			c.Groups[i].ID = "grp-" + randHexID()
+		}
+	}
+	seenGroups := map[string]bool{}
+	keptGroups := c.Groups[:0]
+	for _, g := range c.Groups {
+		if seenGroups[g.ID] {
+			continue
+		}
+		g.Name = strings.TrimSpace(g.Name)
+		kept := g.Accounts[:0]
+		for _, id := range g.Accounts {
+			if seen[id] && !containsString(kept, id) {
+				kept = append(kept, id)
+			}
+		}
+		g.Accounts = kept
+		keptGroups = append(keptGroups, g)
+		seenGroups[g.ID] = true
+	}
+	c.Groups = keptGroups
 	return c
 }
 
@@ -753,6 +802,39 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	// Provider groups: unique ids, unique names, non-empty account members,
+	// every member must exist.
+	groupIDs := map[string]bool{}
+	groupNames := map[string]bool{}
+	for _, g := range c.Groups {
+		if g.ID == "" {
+			return fmt.Errorf("provider group has empty id")
+		}
+		if groupIDs[g.ID] {
+			return fmt.Errorf("duplicate provider group id %q", g.ID)
+		}
+		groupIDs[g.ID] = true
+		if strings.TrimSpace(g.Name) == "" {
+			return fmt.Errorf("provider group %q has empty name", g.ID)
+		}
+		if groupNames[strings.ToLower(g.Name)] {
+			return fmt.Errorf("duplicate provider group name %q", g.Name)
+		}
+		groupNames[strings.ToLower(g.Name)] = true
+		if len(g.Accounts) == 0 {
+			return fmt.Errorf("provider group %q has no member accounts", g.Name)
+		}
+		seenAcct := map[string]bool{}
+		for _, id := range g.Accounts {
+			if !ids[id] {
+				return fmt.Errorf("provider group %q references unknown account %q", g.Name, id)
+			}
+			if seenAcct[id] {
+				return fmt.Errorf("provider group %q has duplicate account %q", g.Name, id)
+			}
+			seenAcct[id] = true
+		}
+	}
 	userIDs := map[string]bool{}
 	for _, u := range c.Users {
 		if userIDs[u.ID] {
@@ -777,6 +859,26 @@ func (c *Config) AccountByID(id string) (Account, bool) {
 		}
 	}
 	return Account{}, false
+}
+
+// GroupByID returns the provider group with the given id.
+func (c *Config) GroupByID(id string) (ProviderGroup, bool) {
+	for _, g := range c.Groups {
+		if g.ID == id {
+			return g, true
+		}
+	}
+	return ProviderGroup{}, false
+}
+
+// containsString reports whether s is present in xs.
+func containsString(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 // Save writes the config to path. If password is non-empty the payload is
@@ -884,6 +986,12 @@ func cloneConfig(c *Config) *Config {
 	cp.Accounts = append([]Account(nil), c.Accounts...)
 	cp.Users = append([]User(nil), c.Users...)
 	cp.Routing = append([]RoutingRule(nil), c.Routing...)
+	cp.Groups = make([]ProviderGroup, len(c.Groups))
+	for i, g := range c.Groups {
+		cp.Groups[i] = g
+		cp.Groups[i].Accounts = append([]string(nil), g.Accounts...)
+		cp.Groups[i].Models = append([]string(nil), g.Models...)
+	}
 	if c.AdminAuth != nil {
 		aa := *c.AdminAuth
 		aa.PasswordHash = append([]byte(nil), c.AdminAuth.PasswordHash...)

@@ -513,17 +513,38 @@
     }
 
     var accounts = (d && d.accounts) || [];
-    if (!accounts.length) {
+    if (!accounts.length && !((d && d.groups) || []).length) {
       return html + '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
-        '<h3>No accounts yet</h3>' +
-        '<p>Add your first OpenCode Go or Command Code key in the Accounts tab.</p></div>';
+        '<h3>No providers yet</h3>' +
+        '<p>Add your first OpenCode Go or Command Code key, or a provider group, in the Accounts tab.</p></div>';
     }
 
-    html += '<div class="account-grid">';
-    accounts.forEach(function (a) {
-      html += accountCard(a, d);
+    // Provider group cards: aggregate quota across member accounts.
+    var groups = (d && d.groups) || [];
+    // Accounts that belong to a group are shown ONLY inside their group —
+    // hide them from the individual account grid (they're already covered by
+    // the group card's sum).
+    var groupedIds = {};
+    groups.forEach(function (g) {
+      (g.accounts || []).forEach(function (id) { groupedIds[id] = true; });
     });
-    html += '</div>';
+    var ungrouped = accounts.filter(function (a) { return !groupedIds[a.id]; });
+
+    if (groups.length) {
+      html += '<div class="group-grid">';
+      groups.forEach(function (g) {
+        html += groupCard(g, d);
+      });
+      html += '</div>';
+    }
+
+    if (ungrouped.length) {
+      html += '<div class="account-grid">';
+      ungrouped.forEach(function (a) {
+        html += accountCard(a, d);
+      });
+      html += '</div>';
+    }
     html += '<div class="card routing-summary"><span class="muted">' +
       icon('split', 16) + ' ' + escapeHtml(state.routingSummary(d)) + '</span></div>';
 
@@ -723,6 +744,88 @@
     return 'active';
   }
 
+  // groupCard renders one provider group's aggregate quota card: summed spend
+  // across member accounts, the max percent (the "most loaded" member matches
+  // the switch-threshold semantics), member count and enabled/paused state.
+  // Clicking the card opens a popup with each member provider shown
+  // separately (same layout as the dashboard account cards).
+  function groupCard(g, d) {
+    var members = (g.accounts || []).map(function (id) {
+      var a = state.accountById(id);
+      return a;
+    }).filter(Boolean);
+    var anyEnabled = members.some(function (a) { return a.enabled; });
+    var cls = 'account-card group-card';
+    if (!g.enabled || g.paused || !anyEnabled) cls += ' card-grey';
+    else if (members.some(function (a) { return a.state === 'rate-limited' || a.invalid; })) cls += ' card-red';
+    else if (members.some(function (a) { return a.state === 'near-limit'; })) cls += ' card-amber';
+
+    var chips = '<span class="badge badge-deepPurple">group</span>';
+    if (!g.enabled) chips += '<span class="badge badge-grey">disabled</span>';
+    else if (g.paused) chips += '<span class="badge badge-amber">paused</span>';
+    chips += '<span class="badge badge-blueGrey">' + members.length + ' acct' + (members.length === 1 ? '' : 's') + '</span>';
+
+    // Aggregate windows: summed spend per window (total across members) plus
+    // the max percent (most-loaded member — the switch-threshold view).
+    var windows = ['rolling', 'weekly', 'monthly'];
+    var html = '<div class="' + cls + '" data-gid="' + escapeHtml(g.id) + '" data-action="grp-open" title="Show group members" style="cursor:pointer">';
+    html += '<div class="account-head">' +
+      '<div class="account-name-wrap"><span class="account-name">' + escapeHtml(g.name) + '</span> ' + chips + '</div>' +
+      '<div class="account-head-right">' +
+      '<span class="badge ' + (g.enabled && !g.paused ? 'badge-green' : 'badge-grey') + '">' + (g.enabled && !g.paused ? 'active' : g.paused ? 'paused' : 'disabled') + '</span>' +
+      '<button class="icon-btn" data-action="grp-open" data-gid="' + escapeHtml(g.id) + '" title="Show group members" aria-label="Show group members">' + icon('chevron-down', 15) + '</button>' +
+      '</div></div>';
+    html += '<div class="account-key muted">' + members.length + ' account' + (members.length === 1 ? '' : 's') + ' \u2014 click to view each provider</div>';
+    html += '<div class="gauge-row">';
+    windows.forEach(function (name) {
+      var maxPct = 0;
+      var sumUsd = 0;
+      var sumAllowance = 0;
+      var reset = '';
+      members.forEach(function (a) {
+        var win = state.quotaWindow(a, name);
+        if (win.percent > maxPct) maxPct = win.percent;
+        if (win.allowance && win.percent) sumUsd += win.allowance * (win.percent / 100);
+        sumAllowance += win.allowance || 0;
+        if (win.resetsAt && (!reset || win.resetsAt < reset)) reset = win.resetsAt;
+      });
+      var level = FMT.quotaLevel(maxPct, maxPct >= 100 ? 'rate-limited' : 'ok');
+      html += '<div class="gauge-cell">' +
+        '<div class="gauge-wrap" data-gauge="' + name + '" data-percent="' + escapeHtml(String(maxPct)) + '"></div>' +
+        '<div class="gauge-label">' + FMT.windowLabel(name) + ' <span class="muted">(sum)</span></div>' +
+        '<div class="gauge-est">' + (sumUsd > 0 ? escapeHtml(FMT.money(sumUsd)) : '<span class="muted">\u2014</span>') + '</div>' +
+        '<div class="gauge-count">' + (reset ? escapeHtml(FMT.countdown(reset)) : '') + '</div>' +
+        '</div>';
+    });
+    html += '</div></div>';
+    return html;
+  }
+
+  // openGroupMembersPopup opens a modal listing every member account of a
+  // group as its own quota card (same rendering as the dashboard account
+  // cards), so grouped providers remain individually visible.
+  function openGroupMembersPopup(g) {
+    var members = (g.accounts || []).map(function (id) {
+      var a = state.accountById(id);
+      return a;
+    }).filter(Boolean);
+    var holder = document.createElement('div');
+    holder.className = 'grp-members-popup';
+    var html = '<div class="grp-popup-head">' +
+      '<span class="groups-title-icon">' + icon('layers', 18) + '</span>' +
+      '<div><div class="grp-popup-title">' + escapeHtml(g.name) + '</div>' +
+      '<div class="grp-popup-sub">' + members.length + ' provider' + (members.length === 1 ? '' : 's') +
+      ' \u00b7 failover pool: when one nears its limit the next serves</div></div></div>';
+    html += '<div class="grp-members-grid">';
+    members.forEach(function (a) {
+      html += accountCard(a, state.data);
+    });
+    html += '</div>';
+    holder.innerHTML = html;
+    openModal('Group \u2014 ' + g.name, holder, { width: '860px' });
+    $$('.gauge-wrap', holder).forEach(mountGauge);
+  }
+
   function statusBadgeCls(s) {
     switch (s) {
       case 'active': return 'badge-green';
@@ -758,6 +861,15 @@
     });
     var openLog = $('[data-action="open-log"]');
     if (openLog) openLog.addEventListener('click', openRequestLog);
+    // Group-card click / "open" → show the member providers popup.
+    $$('#view .group-card').forEach(function (card) {
+      card.addEventListener('click', function (e) {
+        if (e.target.closest('[data-action]') && !e.target.closest('[data-action="grp-open"]')) return;
+        var gid = card.getAttribute('data-gid');
+        var grp = state.groupById(gid);
+        if (grp) openGroupMembersPopup(grp);
+      });
+    });
     // Mount gauges.
     $$('#view .gauge-wrap').forEach(mountGauge);
   }
@@ -783,11 +895,25 @@
   // so the live patcher only swaps cards whose content actually changed.
   function stampDashboardCards(d) {
     var grid = $('.account-grid', viewEl);
-    if (!grid) return;
-    var accs = (d && d.accounts) || [];
-    $$('.account-card', grid).forEach(function (card, i) {
-      if (accs[i]) card._fp = accountCard(accs[i], d);
-    });
+    if (grid) {
+      var accs = (d && d.accounts) || [];
+      var groups = (d && d.groups) || [];
+      var groupedIds = {};
+      groups.forEach(function (g) {
+        (g.accounts || []).forEach(function (id) { groupedIds[id] = true; });
+      });
+      var ungrouped = accs.filter(function (a) { return !groupedIds[a.id]; });
+      $$('.account-card', grid).forEach(function (card, i) {
+        if (ungrouped[i]) card._fp = accountCard(ungrouped[i], d);
+      });
+    }
+    var ggrid = $('.group-grid', viewEl);
+    if (ggrid) {
+      var groups = (d && d.groups) || [];
+      $$('.group-card', ggrid).forEach(function (card, i) {
+        if (groups[i]) card._fp = groupCard(groups[i], d);
+      });
+    }
   }
 
   // patchDashboard updates the dashboard in place: account cards are replaced
@@ -801,17 +927,60 @@
     if (!grid) {
       // Empty-state / error markup on screen but accounts exist now, or the
       // view was never rendered — fall back to a full render.
-      if (accs.length) renderView(false);
+      if (accs.length || ((d && d.groups) || []).length) renderView(false);
       return true;
     }
+
+    // Patch the group cards (structural group membership → full re-render).
+    var ggrid = $('.group-grid', viewEl);
+    var groups = (d && d.groups) || [];
+    if (ggrid && groups.length) {
+      var gcards = $$('.group-card', ggrid);
+      var gIds = gcards.map(function (c) { return c.getAttribute('data-gid'); });
+      var wantIds = groups.map(function (g) { return g.id; });
+      if (gIds.join('\u0000') !== wantIds.join('\u0000')) {
+        renderView(false);
+        return true;
+      }
+      groups.forEach(function (g, i) {
+        var html = groupCard(g, d);
+        var el = gcards[i];
+        if (el._fp === html) return;
+        el._fp = html;
+        var tpl = document.createElement('template');
+        tpl.innerHTML = html.trim();
+        var fresh = tpl.content.firstChild;
+        if (!fresh) return;
+        fresh._fp = html;
+        el.replaceWith(fresh);
+        $$('.gauge-wrap', fresh).forEach(mountGauge);
+        fresh.addEventListener('click', function (e) {
+          if (e.target.closest('[data-action]') && !e.target.closest('[data-action="grp-open"]')) return;
+          var gid = fresh.getAttribute('data-gid');
+          var grp = state.groupById(gid);
+          if (grp) openGroupMembersPopup(grp);
+        });
+      });
+    } else if (groups.length && !ggrid) {
+      renderView(false);
+      return true;
+    }
+
+    // The account grid now shows ONLY ungrouped accounts — membership
+    // changes (account added/removed from a group) are structural.
+    var groupedIds = {};
+    groups.forEach(function (g) {
+      (g.accounts || []).forEach(function (id) { groupedIds[id] = true; });
+    });
+    var ungrouped = accs.filter(function (a) { return !groupedIds[a.id]; });
     var cards = $$('.account-card', grid);
     var domIds = cards.map(function (c) { return c.getAttribute('data-aid'); });
-    var wantIds = accs.map(function (a) { return a.id; });
+    var wantIds = ungrouped.map(function (a) { return a.id; });
     if (domIds.join('\u0000') !== wantIds.join('\u0000')) {
       renderView(false); // membership/order changed → structural
       return true;
     }
-    accs.forEach(function (a, i) {
+    ungrouped.forEach(function (a, i) {
       var html = accountCard(a, d);
       var el = cards[i];
       if (el._fp === html) return; // unchanged → don't touch the DOM
@@ -1007,16 +1176,49 @@
   // ------------------------------------------------------------------
   function providersPane(d) {
     var accounts = (d && d.accounts) || [];
+    var groups = (d && d.groups) || [];
     var preferred = (d && d.routing && d.routing.preferred) || '';
     var html = '<div class="view-header">' +
       '<div><h2>Priority order</h2><p class="view-sub">(drag to reorder)</p></div>' +
       '<div class="view-actions">' +
       '<button class="btn btn-primary" id="acct-add"><span>' + icon('plus', 15) + '</span> Add account</button>' +
       '</div></div>';
-    if (!accounts.length) {
+
+    // Provider groups section.
+    html += '<div class="groups-section">' +
+      '<div class="groups-header">' +
+      '<div class="groups-title">' +
+      '<span class="groups-title-icon">' + icon('layers', 18) + '</span>' +
+      '<div>' +
+      '<h3>Provider groups</h3>' +
+      '<p class="groups-sub">Group accounts into one provider \u2014 when one account nears its limit, the next serves automatically. A group serves only its allowed models.</p>' +
+      '</div>' +
+      '</div>' +
+      '<button class="btn btn-secondary" id="grp-add"><span>' + icon('plus', 15) + '</span> New group</button>' +
+      '</div>';
+    if (!groups.length) {
+      html += '<div class="groups-empty">' +
+        '<div class="groups-empty-icon">' + icon('layers', 22) + '</div>' +
+        '<div><strong>No provider groups yet</strong>' +
+        '<p>Create a group to pool accounts \u2014 e.g. all your Command Code keys for DeepSeek \u2014 and pick it once for a model type instead of managing each account.</p></div>' +
+        '</div>';
+    } else {
+      html += '<div class="group-list">';
+      groups.forEach(function (g) {
+        html += groupRow(g, d);
+      });
+      html += '</div>';
+    }
+    html += '</div>';
+
+    if (!accounts.length && !groups.length) {
       return html + '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
-        '<h3>No accounts yet</h3>' +
-        '<p>Add your first OpenCode Go or Command Code key. Accounts are probed and validated before they can serve traffic.</p></div>';
+        '<h3>No providers yet</h3>' +
+        '<p>Add your first OpenCode Go or Command Code key, or a provider group. Accounts are probed and validated before they can serve traffic.</p></div>';
+    }
+    if (groups.length) {
+      html += '<div class="section-divider"><h3>Provider accounts</h3>' +
+        '<p class="groups-sub">Individual subscriptions \u2014 not part of a group</p></div>';
     }
     html += '<div class="account-list" data-role="account-list">';
     accounts.forEach(function (a, i) {
@@ -1024,6 +1226,211 @@
     });
     html += '</div>';
     return html;
+  }
+
+  // groupRow renders one provider group row: name, member count, model
+  // allow-list, status chips and explicit labeled actions (edit / toggle /
+  // delete) so the group is clearly manageable.
+  function groupRow(g, d) {
+    var chips = '';
+    if (!g.enabled) chips += '<span class="chip chip-grey">disabled</span>';
+    else if (g.paused) chips += '<span class="chip chip-amber">paused</span>';
+    var memberNames = (g.accounts || []).map(function (id) {
+      var a = state.accountById(id);
+      return a ? a.name : id;
+    });
+    var modelLabel = (g.models && g.models.length)
+      ? g.models.map(function (m) { return bareModel(m); }).join(', ')
+      : 'all models';
+    var statusCls = !g.enabled ? 'group-state off' : g.paused ? 'group-state paused' : 'group-state on';
+    return '<div class="group-row" data-id="' + escapeHtml(g.id) + '">' +
+      '<span class="group-icon">' + icon('layers', 18) + '</span>' +
+      '<div class="ar-main">' +
+      '<div class="ar-title">' + escapeHtml(g.name) + ' ' + chips +
+      ' <span class="chip chip-teal">' + escapeHtml(String((g.accounts || []).length)) + ' acct' + ((g.accounts || []).length === 1 ? '' : 's') + '</span></div>' +
+      '<div class="ar-sub"><span class="muted">members:</span> ' + escapeHtml(memberNames.join(', ') || '\u2014') + '</div>' +
+      '<div class="ar-sub muted">' + (g.models && g.models.length
+        ? '<span class="muted">models:</span> ' + escapeHtml(modelLabel)
+        : '<span class="muted">models:</span> all models (unrestricted)') + '</div>' +
+      '</div>' +
+      '<div class="ar-actions">' +
+      '<span class="' + statusCls + '">' + (g.enabled ? (g.paused ? 'paused' : 'active') : 'disabled') + '</span>' +
+      '<button class="btn btn-ghost btn-sm" data-action="grp-edit" data-id="' + escapeHtml(g.id) + '" title="Edit group">' + icon('edit', 14) + ' Edit</button>' +
+      '<button class="btn btn-ghost btn-sm" data-action="grp-toggle" data-id="' + escapeHtml(g.id) + '" title="' + (g.enabled ? 'Disable group' : 'Enable group') + '">' + icon(g.enabled ? 'pause' : 'play', 14) + ' ' + (g.enabled ? 'Disable' : 'Enable') + '</button>' +
+      '<button class="btn btn-ghost btn-sm danger" data-action="grp-delete" data-id="' + escapeHtml(g.id) + '" title="Delete group">' + icon('trash', 14) + ' Delete</button>' +
+      '</div></div>';
+  }
+
+  // openGroupDialog creates or edits a provider group. The dialog shows a
+  // live summary ("this group will act as one provider for X") so the
+  // purpose is explicit, plus member/model pickers with clear labels.
+  //
+  // It always re-fetches /api/state on open so a freshly created account is
+  // immediately selectable (the account wizard's refreshQuiet is
+  // fire-and-forget and can land after the dialog opened with stale data).
+  function openGroupDialog(grp, d) {
+    var editing = !!grp;
+    var st = {
+      name: grp ? grp.name : '',
+      accounts: (grp && grp.accounts) ? grp.accounts.slice() : [],
+      models: (grp && grp.models) ? grp.models.slice() : [],
+      enabled: grp ? !!grp.enabled : true
+    };
+
+    var holder = document.createElement('div');
+    holder.className = 'rule-dialog grp-dialog';
+    holder.innerHTML = '<div class="dlg-empty">' + icon('bolt', 16) + ' Loading accounts\u2026</div>';
+    var dlg = openModal(editing ? 'Edit provider group' : 'New provider group', holder, { width: '640px' });
+
+    // Fetch the freshest state (accounts may have just been added).
+    state.refresh().then(function (fresh) {
+      var d2 = fresh || state.data;
+      var accs = (d2 && d2.accounts) || [];
+      if (editing) {
+        // Keep member accounts that may no longer be in state (defensive).
+        st.accounts.forEach(function (id) {
+          if (!accs.some(function (a) { return a.id === id; })) {
+            accs = accs.concat([{ id: id, name: id, provider: '' }]);
+          }
+        });
+      }
+      buildDialog(accs, (d2 && d2.models) || []);
+    }).catch(function () {
+      buildDialog((d && d.accounts) || [], (d && d.models) || []);
+    });
+
+    function buildDialog(accs, models) {
+
+    function summaryHtml() {
+      var members = st.accounts.map(function (id) {
+        var a = state.accountById(id);
+        return a ? a.name : id;
+      });
+      var modelTxt = st.models.length
+        ? st.models.map(function (m) { return bareModel(m); }).join(', ')
+        : 'all models (unrestricted)';
+      return '<div class="grp-summary">' +
+        '<div class="grp-summary-icon">' + icon('layers', 18) + '</div>' +
+        '<div class="grp-summary-body">' +
+        '<div class="grp-summary-title">' + (st.name ? escapeHtml(st.name) : 'Unnamed group') + '</div>' +
+        '<div class="grp-summary-line"><span class="muted">members:</span> ' +
+        escapeHtml(members.join(', ') || 'none selected') + '</div>' +
+        '<div class="grp-summary-line"><span class="muted">serves:</span> ' +
+        escapeHtml(modelTxt) + '</div>' +
+        '<div class="grp-summary-note">' +
+        (st.accounts.length > 1
+          ? 'When one account nears its limit, the next member serves automatically (failover pool).'
+          : 'With one member, this group behaves like that single account but stays ready for more.') +
+        '</div>' +
+        '</div></div>';
+    }
+
+    function captureName() {
+      var inp = $('#grp-name', holder);
+      if (inp) st.name = inp.value;
+    }
+
+    function render() {
+      captureName();
+      var html = summaryHtml() +
+        '<div class="field"><label class="field-label">Group name</label>' +
+        '<input type="text" class="field-input" id="grp-name" placeholder="e.g. DeepSeek pool, Backup keys" value="' + escapeHtml(st.name) + '"></div>' +
+        '<div class="field"><label class="field-label">Member accounts <span class="muted">(checked, top = preferred \u2014 failover order)</span></label>' +
+        '<div class="chain-list" id="grp-accounts">' +
+        (accs || []).map(function (a) {
+          var on = st.accounts.indexOf(a.id) >= 0;
+          return '<div class="chain-row' + (on ? ' checked' : '') + '" data-id="' + escapeHtml(a.id) + '">' +
+            '<label class="chain-check"><input type="checkbox" data-id="' + escapeHtml(a.id) + '"' + (on ? ' checked' : '') + '><span></span></label>' +
+            '<span class="chain-name">' + escapeHtml(a.name) + ' <span class="muted">[' + escapeHtml(a.provider || 'opencode') + ']</span></span>' +
+            '<span class="chain-actions">' +
+            '<button class="icon-btn chain-up" data-id="' + escapeHtml(a.id) + '" title="Move up (higher priority)">' + icon('chevron-up', 14) + '</button>' +
+            '<button class="icon-btn chain-down" data-id="' + escapeHtml(a.id) + '" title="Move down (lower priority)">' + icon('chevron-down', 14) + '</button>' +
+            '</span></div>';
+        }).join('') + '</div></div>' +
+        '<div class="field"><label class="field-label">Models this group may serve <span class="muted">(empty = all models)</span></label>' +
+        '<div class="chain-list" id="grp-models">' +
+        (models || []).map(function (m) {
+          var on = st.models.indexOf(m) >= 0;
+          return '<div class="chain-row' + (on ? ' checked' : '') + '" data-id="' + escapeHtml(m) + '">' +
+            '<label class="chain-check"><input type="checkbox" data-id="' + escapeHtml(m) + '"' + (on ? ' checked' : '') + '><span></span></label>' +
+            '<span class="chain-name">' + escapeHtml(m) + '</span></div>';
+        }).join('') + '</div>' +
+        '<p class="wiz-hint">Leave empty to let this group serve any model. When models are checked, the group serves ONLY those models \u2014 pick the model type this group is for.</p></div>';
+      holder.innerHTML = html;
+
+      var footer = document.createElement('div');
+      footer.className = 'modal-footer';
+      var cancel = document.createElement('button');
+      cancel.className = 'btn';
+      cancel.textContent = 'Cancel';
+      cancel.addEventListener('click', dlg.close);
+      footer.appendChild(cancel);
+      var save = document.createElement('button');
+      save.className = 'btn btn-primary';
+      save.textContent = editing ? 'Save changes' : 'Create group';
+      save.disabled = st.accounts.length === 0;
+      save.addEventListener('click', function () {
+        var name = ($('#grp-name').value || '').trim();
+        if (!name) { toast('Group name is required', 'error'); return; }
+        if (!st.accounts.length) { toast('Pick at least one member account', 'error'); return; }
+        var payload = { id: grp ? grp.id : undefined, name: name, accounts: st.accounts, models: st.models, enabled: st.enabled };
+        var req = editing ? api.put('/api/groups', payload) : api.post('/api/groups', payload);
+        req.then(function () {
+          dlg.close();
+          state.refreshQuiet();
+          toast(editing ? 'Group updated' : 'Group created', 'success');
+        }).catch(function (err) {
+          toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+        });
+      });
+      footer.appendChild(save);
+
+      var oldFooter = $('.modal-footer', dlg.body);
+      if (oldFooter) oldFooter.remove();
+      dlg.body.appendChild(footer);
+
+      $$('#grp-accounts .chain-check input', holder).forEach(function (cb) {
+        cb.addEventListener('change', function () {
+          var id = cb.getAttribute('data-id');
+          if (cb.checked) { if (st.accounts.indexOf(id) < 0) st.accounts.push(id); }
+          else st.accounts = st.accounts.filter(function (x) { return x !== id; });
+          render();
+        });
+      });
+      $$('#grp-accounts .chain-up', holder).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-id');
+          var i = st.accounts.indexOf(id);
+          if (i <= 0) return;
+          var t = st.accounts[i - 1];
+          st.accounts[i - 1] = id;
+          st.accounts[i] = t;
+          render();
+        });
+      });
+      $$('#grp-accounts .chain-down', holder).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-id');
+          var i = st.accounts.indexOf(id);
+          if (i < 0 || i >= st.accounts.length - 1) return;
+          var t = st.accounts[i + 1];
+          st.accounts[i + 1] = id;
+          st.accounts[i] = t;
+          render();
+        });
+      });
+      $$('#grp-models .chain-check input', holder).forEach(function (cb) {
+        cb.addEventListener('change', function () {
+          var m = cb.getAttribute('data-id');
+          if (cb.checked) { if (st.models.indexOf(m) < 0) st.models.push(m); }
+          else st.models = st.models.filter(function (x) { return x !== m; });
+          render();
+        });
+      });
+    }
+
+    render();
+    } // end buildDialog
   }
 
   function accountRow(a, i, preferredId) {
@@ -1129,8 +1536,48 @@
     if (add) add.addEventListener('click', function () { openAccountWizard(null); });
 
     var list = $('[data-role="account-list"]');
+    if (list) {
+      $$('.account-row', list).forEach(function (row) { bindRowDrag(row, list); });
+    }
+
+    // Group row actions (delegated on the groups section — explicit buttons).
+    var groupsSection = $('.groups-section', viewEl);
+    if (groupsSection) {
+      var grpAddBtn = $('#grp-add');
+      if (grpAddBtn) grpAddBtn.addEventListener('click', function () { openGroupDialog(null, state.data); });
+      groupsSection.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-action]');
+        if (!btn) return;
+        var id = btn.getAttribute('data-id');
+        var action = btn.getAttribute('data-action');
+        var grp = state.groupById(id);
+        if (!grp) return;
+        if (action === 'grp-toggle') {
+          var next = !grp.enabled;
+          api.put('/api/groups', { id: grp.id, name: grp.name, accounts: grp.accounts || [], models: grp.models || [], enabled: next }).then(function () {
+            state.refreshQuiet();
+            toast(next ? 'Group enabled' : 'Group disabled', 'success');
+          }).catch(function (err) {
+            toast('Update failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+          });
+        } else if (action === 'grp-edit') openGroupDialog(grp, state.data);
+        else if (action === 'grp-delete') {
+          confirmDialog('Delete group "' + grp.name + '"? Its accounts stay as individual providers.', {
+            title: 'Delete group?', confirmLabel: 'Delete', danger: true
+          }).then(function (ok) {
+            if (!ok) return;
+            api.del('/api/groups/' + encodeURIComponent(grp.id)).then(function () {
+              state.refreshQuiet();
+              toast('Group deleted', 'success');
+            }).catch(function (err) {
+              toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+            });
+          });
+        }
+      });
+    }
+
     if (!list) return;
-    $$('.account-row', list).forEach(function (row) { bindRowDrag(row, list); });
 
     // Row-level icon buttons (delegated — rows re-render on reorder).
     list.addEventListener('click', function (e) {
@@ -1371,9 +1818,13 @@
     var isEdit = !!acct;
     var state2 = {
       step: 0,
+      kind: 'account', // 'account' | 'group'
       provider: acct ? acct.provider : 'opencode',
       name: acct ? acct.name : '',
       key: '',
+      groupName: '',
+      groupAccounts: [],
+      groupModels: [],
       testing: false,
       testResult: null,
       error: null
@@ -1381,52 +1832,111 @@
 
     var holder = document.createElement('div');
     holder.className = 'wizard';
-    var dlg = openModal(isEdit ? 'Edit account' : 'Add account', holder, { width: '480px' });
+    var dlg = openModal(isEdit ? 'Edit account' : 'Add provider', holder, { width: '480px' });
 
     function render() {
-      var labels = ['Provider', 'Name', 'API key', 'Test', 'Save'];
+      var isGroup = state2.kind === 'group';
+      // Step 0 is always the kind selector (Account | Provider group).
+      // Account steps: 1=Provider, 2=Name, 3=API key, 4=Test, 5=Save.
+      // Group steps: 1=Group name, 2=Members, 3=Models, 4=Save.
+      var labels = isGroup
+        ? ['Provider type', 'Group name', 'Member accounts', 'Models', 'Save']
+        : ['Provider type', 'Provider', 'Name', 'API key', 'Test', 'Save'];
       var dots = '<div class="wizard-dots">' + labels.map(function (l, i) {
         return '<span class="wizard-dot' + (i <= state2.step ? ' active' : '') + '" title="' + escapeHtml(l) + '"></span>';
       }).join('') + '</div>';
 
       var body = '';
-      switch (state2.step) {
-        case 0:
-          body = '<div class="wizard-step">' +
-            '<label class="field-label">Provider</label>' +
-            '<div class="radio-card' + (state2.provider === 'opencode' ? ' selected' : '') + '" data-provider="opencode">' +
-            '<div class="rc-title">OpenCode Go</div>' +
-            '<div class="rc-sub">opencode.ai/zen/go</div></div>' +
-            '<div class="radio-card' + (state2.provider === 'commandcode' ? ' selected' : '') + '" data-provider="commandcode">' +
-            '<div class="rc-title">Command Code</div>' +
-            '<div class="rc-sub">api.commandcode.ai</div></div></div>';
-          break;
-        case 1:
-          body = '<div class="wizard-step"><label class="field-label">Account name</label>' +
-            '<input type="text" class="field-input" id="wiz-name" placeholder="e.g. Work, Personal" value="' + escapeHtml(state2.name) + '"></div>';
-          break;
-        case 2:
-          body = '<div class="wizard-step"><label class="field-label">API key</label>' +
-            '<input type="password" class="field-input" id="wiz-key" autocomplete="new-password" placeholder="' +
-            (isEdit ? 'Leave blank to keep the current key' : (state2.provider === 'commandcode' ? 'Command Code API key' : 'sk-\u2026 (OpenCode Go subscription key)')) +
-            '" value="' + escapeHtml(state2.key) + '"></div>';
-          break;
-        case 3:
-          if (isEdit && !state2.key) {
-            body = '<div class="wizard-step">' + (state2.testResult
-              ? '<div class="test-ok">' + icon('check', 16) + ' ' + escapeHtml(state2.testResult) + '</div>'
-              : '<p class="wiz-hint">Test the saved account against its provider usage API before saving.</p>') +
-              '<button class="btn btn-primary" id="wiz-test">' + icon('bolt', 15) + ' Test connection</button></div>';
-          } else {
-            // No server-side "probe arbitrary key" endpoint exists — the key
-            // is validated server-side on save, so the Test step just notes it.
-            body = '<div class="wizard-step"><p class="wiz-hint">Key will be validated on save.</p></div>';
-          }
-          break;
-        case 4:
-          body = '<div class="wizard-step"><p class="wiz-hint">Save \u201c' + escapeHtml(state2.name) +
-            '\u201d? The key is stored encrypted by the core.</p></div>';
-          break;
+      if (state2.step === 0) {
+        // Kind selector — always shown first.
+        body = '<div class="wizard-step">' +
+          '<label class="field-label">What are you adding?</label>' +
+          '<div class="radio-card' + (state2.kind === 'account' ? ' selected' : '') + '" data-kind="account">' +
+          '<div class="rc-title">Account</div>' +
+          '<div class="rc-sub">A single provider subscription (OpenCode Go or Command Code)</div></div>' +
+          '<div class="radio-card' + (state2.kind === 'group' ? ' selected' : '') + '" data-kind="group">' +
+          '<div class="rc-title">Provider group</div>' +
+          '<div class="rc-sub">Multiple accounts acting as one provider \u2014 automatic failover when one nears its limit</div></div></div>';
+      } else if (isGroup) {
+        switch (state2.step) {
+          case 1:
+            body = '<div class="wizard-step"><label class="field-label">Group name</label>' +
+              '<input type="text" class="field-input" id="wiz-group-name" placeholder="e.g. GOAT pool, Backup" value="' + escapeHtml(state2.groupName) + '"></div>';
+            break;
+          case 2:
+            // Refresh state so a freshly created account is selectable here.
+            if (!state2._refreshed) {
+              state2._refreshed = true;
+              state.refreshQuiet();
+            }
+            body = '<div class="wizard-step"><label class="field-label">Member accounts (checked, top = preferred)</label>' +
+              '<div class="chain-list" id="wiz-group-accounts">' +
+              (state.data.accounts || []).map(function (a) {
+                var on = state2.groupAccounts.indexOf(a.id) >= 0;
+                return '<div class="chain-row' + (on ? ' checked' : '') + '" data-id="' + escapeHtml(a.id) + '">' +
+                  '<label class="chain-check"><input type="checkbox" data-id="' + escapeHtml(a.id) + '"' + (on ? ' checked' : '') + '><span></span></label>' +
+                  '<span class="chain-name">' + escapeHtml(a.name) + ' <span class="muted">[' + escapeHtml(a.provider || 'opencode') + ']</span></span>' +
+                  '<span class="chain-actions">' +
+                  '<button class="icon-btn chain-up" data-id="' + escapeHtml(a.id) + '" title="Move up">' + icon('chevron-up', 14) + '</button>' +
+                  '<button class="icon-btn chain-down" data-id="' + escapeHtml(a.id) + '" title="Move down">' + icon('chevron-down', 14) + '</button>' +
+                  '</span></div>';
+              }).join('') + '</div>' +
+              '<p class="wiz-hint">A group needs at least 1 account.</p></div>';
+            break;
+          case 3:
+            body = '<div class="wizard-step"><label class="field-label">Model allow-list</label>' +
+              '<div class="chain-list" id="wiz-group-models">' +
+              (state.data.models || []).map(function (m) {
+                var on = state2.groupModels.indexOf(m) >= 0;
+                return '<div class="chain-row' + (on ? ' checked' : '') + '" data-id="' + escapeHtml(m) + '">' +
+                  '<label class="chain-check"><input type="checkbox" data-id="' + escapeHtml(m) + '"' + (on ? ' checked' : '') + '><span></span></label>' +
+                  '<span class="chain-name">' + escapeHtml(m) + '</span></div>';
+              }).join('') + '</div>' +
+              '<p class="wiz-hint">Leave empty = this group may serve any model. Checked models are the ONLY ones this group serves.</p></div>';
+            break;
+          case 4:
+            body = '<div class="wizard-step"><p class="wiz-hint">Save group \u201c' + escapeHtml(state2.groupName) +
+              '\u201d with ' + state2.groupAccounts.length + ' account(s)' +
+              (state2.groupModels.length ? ' restricted to ' + state2.groupModels.length + ' model(s)' : ' (all models)') + '?</p></div>';
+            break;
+        }
+      } else {
+        switch (state2.step) {
+          case 1:
+            body = '<div class="wizard-step">' +
+              '<label class="field-label">Provider</label>' +
+              '<div class="radio-card' + (state2.provider === 'opencode' ? ' selected' : '') + '" data-provider="opencode">' +
+              '<div class="rc-title">OpenCode Go</div>' +
+              '<div class="rc-sub">opencode.ai/zen/go</div></div>' +
+              '<div class="radio-card' + (state2.provider === 'commandcode' ? ' selected' : '') + '" data-provider="commandcode">' +
+              '<div class="rc-title">Command Code</div>' +
+              '<div class="rc-sub">api.commandcode.ai</div></div></div>';
+            break;
+          case 2:
+            body = '<div class="wizard-step"><label class="field-label">Account name</label>' +
+              '<input type="text" class="field-input" id="wiz-name" placeholder="e.g. Work, Personal" value="' + escapeHtml(state2.name) + '"></div>';
+            break;
+          case 3:
+            body = '<div class="wizard-step"><label class="field-label">API key</label>' +
+              '<input type="password" class="field-input" id="wiz-key" autocomplete="new-password" placeholder="' +
+              (isEdit ? 'Leave blank to keep the current key' : (state2.provider === 'commandcode' ? 'Command Code API key' : 'sk-\u2026 (OpenCode Go subscription key)')) +
+              '" value="' + escapeHtml(state2.key) + '"></div>';
+            break;
+          case 4:
+            if (isEdit && !state2.key) {
+              body = '<div class="wizard-step">' + (state2.testResult
+                ? '<div class="test-ok">' + icon('check', 16) + ' ' + escapeHtml(state2.testResult) + '</div>'
+                : '<p class="wiz-hint">Test the saved account against its provider usage API before saving.</p>') +
+                '<button class="btn btn-primary" id="wiz-test">' + icon('bolt', 15) + ' Test connection</button></div>';
+            } else {
+              body = '<div class="wizard-step"><p class="wiz-hint">Key will be validated on save.</p></div>';
+            }
+            break;
+          case 5:
+            body = '<div class="wizard-step"><p class="wiz-hint">Save \u201c' + escapeHtml(state2.name) +
+              '\u201d? The key is stored encrypted by the core.</p></div>';
+            break;
+        }
       }
       holder.innerHTML = dots + body + (state2.error ? '<div class="field-error">' + escapeHtml(state2.error) + '</div>' : '');
 
@@ -1443,44 +1953,64 @@
       });
       footer.appendChild(back);
 
+      if (isEdit && state2.step === 0 && state2.kind === 'account') {
+        // Editing an existing account: skip the kind selector entirely and
+        // start at the provider step (an account cannot change into a group).
+        state2.step = 1;
+      }
+      var totalSteps = isGroup ? 5 : 6;
       var next = document.createElement('button');
       next.className = 'btn btn-primary';
-      if (state2.step <= 2) {
+      if (state2.step === 0) {
+        // Kind selector: Next advances into the chosen flow's first step.
         next.textContent = 'Next';
         next.addEventListener('click', function () {
-          if (state2.step === 1 && !$('#wiz-name').value.trim()) {
+          state2.step = 1;
+          state2.error = null;
+          render();
+        });
+      } else if (state2.step < totalSteps - 1) {
+        next.textContent = 'Next';
+        next.addEventListener('click', function () {
+          if (isGroup) {
+            if (state2.step === 1 && !$('#wiz-group-name').value.trim()) {
+              state2.error = 'Group name is required';
+              render();
+              return;
+            }
+            if (state2.step === 2 && state2.groupAccounts.length === 0) {
+              state2.error = 'Pick at least one account';
+              render();
+              return;
+            }
+            if (state2.step === 1) state2.groupName = $('#wiz-group-name').value.trim();
+            state2.step += 1;
+            state2.error = null;
+            render();
+            return;
+          }
+          if (state2.step === 2 && !$('#wiz-name').value.trim()) {
             state2.error = 'Name is required';
             render();
             return;
           }
-          if (state2.step === 2 && !isEdit && !$('#wiz-key').value.trim()) {
+          if (state2.step === 3 && !isEdit && !$('#wiz-key').value.trim()) {
             state2.error = 'API key is required';
             render();
             return;
           }
-          // Capture the field values before advancing.
-          if (state2.step === 1) state2.name = $('#wiz-name').value.trim();
-          if (state2.step === 2) state2.key = $('#wiz-key').value.trim();
+          if (state2.step === 2) state2.name = $('#wiz-name').value.trim();
+          if (state2.step === 3) state2.key = $('#wiz-key').value.trim();
           state2.step += 1;
           state2.error = null;
           render();
         });
-      } else if (state2.step === 3) {
-        if (isEdit && !state2.key) {
-          // Existing account: Test connection (server probe) or Skip test.
-          next.textContent = state2.testResult ? 'Save' : 'Skip test';
-          next.addEventListener('click', function () {
-            if (state2.testResult) { state2.step = 4; state2.error = null; render(); }
-            else doSave();
-          });
-        } else {
-          // New account / new key: no live probe → straight to Save.
-          next.textContent = 'Save';
-          next.addEventListener('click', function () { doSave(); });
-        }
-      } else {
-        next.textContent = 'Save';
-        next.addEventListener('click', doSave);
+      } else if (state2.step === totalSteps - 1) {
+        next.textContent = isGroup ? 'Save group' : 'Save';
+        next.addEventListener('click', function () {
+          if (isGroup) saveGroup();
+          else doSave();
+        });
       }
       footer.appendChild(next);
 
@@ -1488,17 +2018,86 @@
       var cards = $$('.radio-card', holder);
       cards.forEach(function (c) {
         c.addEventListener('click', function () {
-          state2.provider = c.getAttribute('data-provider');
-          $$('.radio-card', holder).forEach(function (x) { x.classList.toggle('selected', x === c); });
+          var kind = c.getAttribute('data-kind');
+          if (kind) {
+            state2.kind = kind;
+            state2.step = 0;
+            state2.error = null;
+          } else {
+            state2.provider = c.getAttribute('data-provider');
+            $$('.radio-card', holder).forEach(function (x) { x.classList.toggle('selected', x === c); });
+          }
+          render();
         });
       });
       var testBtn = $('#wiz-test');
       if (testBtn) testBtn.addEventListener('click', doTest);
 
+      // Group account/model checklists.
+      $$('#wiz-group-accounts .chain-check input', holder).forEach(function (cb) {
+        cb.addEventListener('change', function () {
+          var id = cb.getAttribute('data-id');
+          var list = state2.groupAccounts;
+          if (cb.checked) { if (list.indexOf(id) < 0) list.push(id); }
+          else list = list.filter(function (x) { return x !== id; });
+          state2.groupAccounts = list;
+          render();
+        });
+      });
+      $$('#wiz-group-accounts .chain-up', holder).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-id');
+          var i = state2.groupAccounts.indexOf(id);
+          if (i <= 0) return;
+          var t = state2.groupAccounts[i - 1];
+          state2.groupAccounts[i - 1] = id;
+          state2.groupAccounts[i] = t;
+          render();
+        });
+      });
+      $$('#wiz-group-accounts .chain-down', holder).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-id');
+          var i = state2.groupAccounts.indexOf(id);
+          if (i < 0 || i >= state2.groupAccounts.length - 1) return;
+          var t = state2.groupAccounts[i + 1];
+          state2.groupAccounts[i + 1] = id;
+          state2.groupAccounts[i] = t;
+          render();
+        });
+      });
+      $$('#wiz-group-models .chain-check input', holder).forEach(function (cb) {
+        cb.addEventListener('change', function () {
+          var m = cb.getAttribute('data-id');
+          var list = state2.groupModels;
+          if (cb.checked) { if (list.indexOf(m) < 0) list.push(m); }
+          else list = list.filter(function (x) { return x !== m; });
+          state2.groupModels = list;
+          render();
+        });
+      });
+
       // Replace the previous footer (steps re-render inside the same modal).
       var oldFooter = $('.modal-footer', dlg.body);
       if (oldFooter) oldFooter.remove();
       dlg.body.appendChild(footer);
+    }
+
+    function saveGroup() {
+      var payload = {
+        name: state2.groupName,
+        accounts: state2.groupAccounts,
+        models: state2.groupModels,
+        enabled: true
+      };
+      api.post('/api/groups', payload).then(function () {
+        dlg.close();
+        state.refreshQuiet();
+        toast('Provider group created', 'success');
+      }).catch(function (err) {
+        state2.error = 'Save failed: ' + ((err && err.data && err.data.error) || (err && err.message) || 'error');
+        render();
+      });
     }
 
     function doTest() {
@@ -1863,13 +2462,18 @@
     var chainLabel = rule.chain && rule.chain.length
       ? rule.chain.map(function (id) { return names[id] || id; }).join(' \u2192 ')
       : 'global account order';
+    // Show provider groups covering this model (group-managed pools).
+    var groups = state.groupsForModel ? state.groupsForModel(model) : [];
+    var groupLabel = groups.length
+      ? ' <span class="muted">\u00b7 groups: ' + groups.map(function (g) { return escapeHtml(g.name); }).join(', ') + '</span>'
+      : '';
 
     return '<div class="rule-row" data-model="' + escapeHtml(model) + '">' +
       '<span class="rule-icon">' + icon(isWildcard ? 'infinity' : 'route', 18) + '</span>' +
       '<div class="rule-main">' +
       '<div class="rule-title">' + escapeHtml(isWildcard ? '* (default)' : model) +
       (protocol ? ' <span class="protocol-chip ' + protoCls + '">' + escapeHtml(protocol) + '</span>' : '') + '</div>' +
-      '<div class="rule-sub">' + escapeHtml(isWildcard ? 'Default chain: ' : 'Chain: ') + escapeHtml(chainLabel) + '</div>' +
+      '<div class="rule-sub">' + escapeHtml(isWildcard ? 'Default chain: ' : 'Chain: ') + escapeHtml(chainLabel) + groupLabel + '</div>' +
       '</div>' +
       '<div class="ar-actions">' +
       '<button class="icon-btn" data-action="edit" data-model="' + escapeHtml(model) + '" title="Edit rule">' + icon('edit', 16) + '</button>' +
@@ -2949,6 +3553,7 @@
     var rules = (d && d.routing && d.routing.rules) || [];
     var names = {};
     ((d && d.accounts) || []).forEach(function (a) { names[a.id] = a.name; });
+    var groups = state.groupsForModel ? state.groupsForModel(model) : [];
     var wildcard = null;
     var pinned = null;
     var target = state.normalizeModel(model);
@@ -2961,19 +3566,31 @@
         pinned: true,
         chain: pinned.chain.map(function (id) { return names[id] || id; }),
         label: 'Pinned to: ' + pinned.chain.map(function (id) { return names[id] || id; }).join(', '),
-        wildcard: false
+        wildcard: false,
+        groups: groups
+      };
+    }
+    if (groups.length) {
+      return {
+        pinned: false,
+        chain: [],
+        label: 'Provider group: ' + groups.map(function (g) { return g.name; }).join(', '),
+        wildcard: !!wildcard,
+        groups: groups
       };
     }
     return {
       pinned: false,
       chain: [],
       label: wildcard ? 'Global order (*)' : 'Global order',
-      wildcard: !!wildcard
+      wildcard: !!wildcard,
+      groups: []
     };
   }
 
   // servingAccountFor: the account currently serving a model (first healthy
-  // candidate of a pinned chain; else preferred, else global order).
+  // candidate of a pinned chain; else the first healthy account of the
+  // provider groups covering the model; else preferred, else global order).
   function servingAccountFor(model, d) {
     d = d || state.data;
     var rules = (d && d.routing && d.routing.rules) || [];
@@ -2995,6 +3612,17 @@
       }
       var first = state.accountById(pinned.chain[0]);
       return first ? (first.name || first.id) : pinned.chain[0];
+    }
+    // Provider groups: the first healthy member of the first matching group.
+    var groups = state.groupsForModel ? state.groupsForModel(model) : [];
+    for (var g = 0; g < groups.length; g++) {
+      var members = (groups[g].accounts || []);
+      for (var k = 0; k < members.length; k++) {
+        if (healthy(members[k])) {
+          var ga = state.accountById(members[k]);
+          return ga ? (ga.name || ga.id) : members[k];
+        }
+      }
     }
     var pref = d && d.routing && d.routing.preferred;
     if (pref) {

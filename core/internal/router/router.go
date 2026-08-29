@@ -1,7 +1,9 @@
 // Package router implements account selection for proxied requests: exact
-// model pins, wildcard pins, the global account order, switch-threshold
-// eligibility, cooldowns, the manual "preferred account" override, and the
-// best-effort / synthesized-429 fallbacks (Section 5.2/5.3 of ARCHITECTURE.md).
+// model pins, wildcard pins, the global account order, provider groups
+// (named pools of accounts acting as a single provider with internal
+// failover), switch-threshold eligibility, cooldowns, the manual "preferred
+// account" override, and the best-effort / synthesized-429 fallbacks
+// (Section 5.2/5.3 of ARCHITECTURE.md).
 //
 // The router keeps an immutable snapshot of routing state (rebuilt on any
 // registry/config mutation) so Pick never takes locks on the request path.
@@ -27,6 +29,9 @@ type PickResult struct {
 	// AccountID is the chosen account; empty when the pick synthesized an
 	// error (all candidates hard-limited).
 	AccountID string
+	// GroupID is the provider group that owns the chosen account ("" when
+	// routing resolved through flat account rules/order — no group).
+	GroupID string
 	// BestEffort is true when the account was over the switch threshold but
 	// no better candidate existed.
 	BestEffort bool
@@ -44,12 +49,24 @@ type account struct {
 	state         quota.State
 }
 
+// group mirrors config.ProviderGroup inside the immutable snapshot.
+type group struct {
+	enabled  bool
+	paused   bool
+	accounts []string            // ordered member account ids
+	allowed  map[string]bool     // allow-list (normalized model names); nil = unrestricted
+	order    []string            // allow-list order preserved (display + stable fallback)
+}
+
 type snapshot struct {
 	threshold float64
 	order     []string             // global priority order
 	rules     []config.RoutingRule // exact + wildcard pins
+	groups    []config.ProviderGroup
 	accounts  map[string]account
-	preferred string // manual override for un-pinned models
+	groupOf   map[string]string // account id → owning group id (first group wins)
+	ungrouped []string          // accounts not in any group (global order)
+	preferred string            // manual override for un-pinned models
 	paused    bool
 	builtAt   time.Time
 }
@@ -68,15 +85,23 @@ func New() *Router {
 }
 
 // Rebuild replaces the routing snapshot from the registry and config. Call it
-// whenever accounts, rules, threshold, cooldowns, or the preferred account
-// change (the daemon wires it to registry.SetOnChange).
+// whenever accounts, rules, groups, threshold, cooldowns, or the preferred
+// account change (the daemon wires it to registry.SetOnChange).
 func (r *Router) Rebuild(reg *accounts.Registry, rules []config.RoutingRule, threshold float64) {
+	r.RebuildFull(reg, rules, threshold, nil)
+}
+
+// RebuildFull replaces the routing snapshot including the provider-group
+// layer. groups may be nil (flat routing, unchanged behavior).
+func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule, threshold float64, groups []config.ProviderGroup) {
 	list := reg.List()
 	s := &snapshot{
 		threshold: threshold,
 		order:     reg.Order(),
 		rules:     append([]config.RoutingRule(nil), rules...),
+		groups:    append([]config.ProviderGroup(nil), groups...),
 		accounts:  make(map[string]account, len(list)),
+		groupOf:   make(map[string]string, len(list)),
 		builtAt:   time.Now(),
 	}
 	for _, a := range list {
@@ -86,6 +111,26 @@ func (r *Router) Rebuild(reg *accounts.Registry, rules []config.RoutingRule, thr
 			cooldownUntil: a.CooldownUntil,
 			quota:         a.Quota,
 			state:         a.State,
+		}
+	}
+	// Build the group layer: account → owning group (first group wins).
+	for _, g := range s.groups {
+		for _, id := range g.Accounts {
+			if _, ok := s.accounts[id]; !ok {
+				continue
+			}
+			if _, taken := s.groupOf[id]; !taken {
+				s.groupOf[id] = g.ID
+			}
+		}
+	}
+	// Ungrouped accounts (not claimed by any group) in global order — the
+	// fallback chain when no group permits a model.
+	for _, id := range s.order {
+		if _, ok := s.accounts[id]; ok {
+			if _, grouped := s.groupOf[id]; !grouped {
+				s.ungrouped = append(s.ungrouped, id)
+			}
 		}
 	}
 	// Preserve the preferred override across rebuilds unless it vanished. The
@@ -141,12 +186,17 @@ func (r *Router) Paused() bool { return r.cur.Load().paused }
 
 // Candidates returns the ordered candidate account ids for a model:
 // exact pin chain → wildcard "*" chain → global order (with the preferred
-// override lifted to the front for un-pinned models).
+// override lifted to the front for un-pinned models). When provider groups
+// are configured and no rule pins the model, the group order (config order)
+// supplies the chain: every enabled, un-paused group whose allow-list permits
+// the model contributes its member accounts in order.
 func (r *Router) Candidates(model string) []string {
 	s := r.cur.Load()
 	if len(s.accounts) == 0 {
 		return nil
 	}
+	// Rule pins (exact + wildcard) take precedence over groups — the
+	// account-level chain semantics are unchanged.
 	var chain []string
 	for _, rule := range s.rules {
 		if rule.Model == model {
@@ -163,13 +213,20 @@ func (r *Router) Candidates(model string) []string {
 		}
 	}
 	if chain == nil {
+		chain = s.groupChain(model)
+	}
+	// When groups are configured, the group chain is authoritative even when
+	// empty (no group permits the model → no candidates); the global order
+	// fallback applies only in flat routing (no groups).
+	if chain == nil && len(s.groups) == 0 {
 		chain = s.order
 	}
 	// Filter to accounts that exist, dedupe.
 	seen := map[string]bool{}
 	var out []string
-	if s.preferred != "" && !exactOrWildcardMatch(s.rules, model) {
-		// Preferred applies to un-pinned models only.
+	if s.preferred != "" && !exactOrWildcardMatch(s.rules, model) && len(s.groups) == 0 {
+		// Preferred applies to un-pinned models only (and only in flat
+		// routing; a group-managed account pool ignores the manual override).
 		if _, ok := s.accounts[s.preferred]; ok && !seen[s.preferred] {
 			out = append(out, s.preferred)
 			seen[s.preferred] = true
@@ -182,6 +239,49 @@ func (r *Router) Candidates(model string) []string {
 		}
 	}
 	return out
+}
+
+// groupChain resolves the ordered account chain contributed by the provider
+// groups for a model: every enabled, un-paused group whose allow-list permits
+// the model contributes its member accounts (in group order). A model allowed
+// by no group falls back to the ungrouped accounts (accounts outside every
+// group, in global order) so traffic keeps flowing — the allow-list gates
+// which groups serve the model, it never hard-blocks a model entirely. When
+// every account is grouped, an unhandled model has no candidates (the
+// synthesized 429 path applies).
+func (s *snapshot) groupChain(model string) []string {
+	if len(s.groups) == 0 {
+		return nil
+	}
+	norm := upstream.NormalizeModelName(model)
+	var out []string
+	for _, g := range s.groups {
+		if !g.Enabled || g.Paused {
+			continue
+		}
+		if !s.groupAllows(g, norm) {
+			continue
+		}
+		out = append(out, g.Accounts...)
+	}
+	if len(out) > 0 {
+		return out
+	}
+	return s.ungrouped
+}
+
+// groupAllows reports whether a group's model allow-list permits the model
+// (normalized match). An empty allow-list is unrestricted.
+func (s *snapshot) groupAllows(g config.ProviderGroup, norm string) bool {
+	if len(g.Models) == 0 {
+		return true
+	}
+	for _, m := range g.Models {
+		if upstream.NormalizeModelName(m) == norm {
+			return true
+		}
+	}
+	return false
 }
 
 func exactOrWildcardMatch(rules []config.RoutingRule, model string) bool {
@@ -211,7 +311,7 @@ func (r *Router) Pick(model string) PickResult {
 			continue
 		}
 		if r.eligible(s, a) {
-			return PickResult{AccountID: id}
+			return PickResult{AccountID: id, GroupID: s.groupOf[id]}
 		}
 	}
 	// Best effort: enabled, not hard-limited, not invalid, not in cooldown —
@@ -222,7 +322,7 @@ func (r *Router) Pick(model string) PickResult {
 			continue
 		}
 		if r.softEligible(s, a) {
-			return PickResult{AccountID: id, BestEffort: true}
+			return PickResult{AccountID: id, GroupID: s.groupOf[id], BestEffort: true}
 		}
 	}
 	return PickResult{Error: synthesizedLimit(s, "All Go subscription accounts are at their usage limit.")}
@@ -302,6 +402,7 @@ func (r *Router) Snapshot() Snapshot {
 		Threshold: s.threshold,
 		Order:     append([]string(nil), s.order...),
 		Rules:     append([]config.RoutingRule(nil), s.rules...),
+		Groups:    append([]config.ProviderGroup(nil), s.groups...),
 		Preferred: s.preferred,
 		Paused:    s.paused,
 		Accounts:  len(s.accounts),
@@ -309,11 +410,27 @@ func (r *Router) Snapshot() Snapshot {
 	}
 }
 
+// GroupCount returns the number of configured provider groups.
+func (r *Router) GroupCount() int {
+	return len(r.cur.Load().groups)
+}
+
+// GroupOf returns the provider group id that owns an account ("" when the
+// account is not in any group).
+func (r *Router) GroupOf(accountID string) string {
+	s := r.cur.Load()
+	if s == nil {
+		return ""
+	}
+	return s.groupOf[accountID]
+}
+
 // Snapshot is the admin-facing view of routing state.
 type Snapshot struct {
 	Threshold float64              `json:"threshold"`
 	Order     []string             `json:"order"`
 	Rules     []config.RoutingRule `json:"rules"`
+	Groups    []config.ProviderGroup `json:"groups,omitempty"`
 	Preferred string               `json:"preferred,omitempty"`
 	Paused    bool                 `json:"paused"`
 	Accounts  int                  `json:"accountCount"`

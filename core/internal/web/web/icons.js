@@ -38,6 +38,7 @@
     route: '<circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M8.5 19H14a4 4 0 0 0 0-8H10a4 4 0 0 1 0-8h5.5"/>',
     network: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M6.5 10v1a3 3 0 0 0 3 3h4a3 3 0 0 1 3 3v1"/><path d="M9.5 17.5a3 3 0 1 1-2 0"/>',
     shield: '<path d="M12 3 4.5 7v5c0 4.2 2.7 7.9 7.5 9 4.8-1.1 7.5-4.8 7.5-9V7z"/>',
+    layers: '<path d="M12 3 3 8l9 5 9-5z"/><path d="M3 13l9 5 9-5"/><path d="M3 18l9 5 9-5"/>',
     upload: '<path d="M12 15V3"/><path d="M7 8l5-5 5 5"/><path d="M4 21h16"/>'
   };
 

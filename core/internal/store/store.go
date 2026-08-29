@@ -76,6 +76,9 @@ type RequestRecord struct {
 	// ("opencode" | "commandcode"). Empty when the request failed before an
 	// account was chosen.
 	Provider string `json:"provider,omitempty"`
+	// GroupID is the provider group that served the request ("" when the
+	// request was served outside any group).
+	GroupID string `json:"groupId,omitempty"`
 	// UserID is the API user that presented the bearer token ("" when the
 	// request was unauthenticated / no user matched).
 	UserID    string `json:"userId,omitempty"`

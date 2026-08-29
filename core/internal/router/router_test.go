@@ -243,3 +243,217 @@ func TestSynthesizedRetryAfterUsesEarliestReset(t *testing.T) {
 		t.Fatalf("retry-after = %d, expected large (earliest reset)", pr.Error.RetryAfterSecs)
 	}
 }
+
+// --- Provider group tests ---
+
+func groupUsage(byID map[string]float64) map[string]quota.Usage {
+	out := make(map[string]quota.Usage, len(byID))
+	for id, pct := range byID {
+		out[id] = okUsage(pct)
+	}
+	return out
+}
+
+func TestGroupCandidatesWalkGroupOrder(t *testing.T) {
+	reg := buildRegistry(t, []string{"a", "b", "c", "d"}, map[string]quota.Usage{
+		"a": okUsage(10),
+		"b": okUsage(10),
+		"c": okUsage(10),
+		"d": okUsage(10),
+	})
+	groups := []config.ProviderGroup{
+		{ID: "grp-1", Name: "Primary", Accounts: []string{"a", "b"}, Enabled: true},
+		{ID: "grp-2", Name: "Backup", Accounts: []string{"c", "d"}, Enabled: true},
+	}
+	r := New()
+	r.RebuildFull(reg, nil, 0.98, groups)
+
+	// Group order (config order) supplies the candidate chain.
+	cands := r.Candidates("deepseek-v4-flash")
+	want := []string{"a", "b", "c", "d"}
+	if len(cands) != len(want) {
+		t.Fatalf("candidates = %v, want %v", cands, want)
+	}
+	for i := range want {
+		if cands[i] != want[i] {
+			t.Fatalf("candidates = %v, want %v", cands, want)
+		}
+	}
+
+	// Pick returns the first eligible account with its owning group.
+	pr := r.Pick("deepseek-v4-flash")
+	if pr.AccountID != "a" || pr.GroupID != "grp-1" {
+		t.Fatalf("Pick = %+v, want a/grp-1", pr)
+	}
+}
+
+func TestGroupAllowListGatesAccounts(t *testing.T) {
+	reg := buildRegistry(t, []string{"a", "b", "c"}, map[string]quota.Usage{
+		"a": okUsage(10),
+		"b": okUsage(10),
+		"c": okUsage(10),
+	})
+	// grp-1 only serves deepseek-v4-flash; grp-2 only glm-5.2.
+	groups := []config.ProviderGroup{
+		{ID: "g1", Name: "DS", Accounts: []string{"a"}, Models: []string{"deepseek-v4-flash"}, Enabled: true},
+		{ID: "g2", Name: "GLM", Accounts: []string{"b", "c"}, Models: []string{"glm-5.2"}, Enabled: true},
+	}
+	r := New()
+	r.RebuildFull(reg, nil, 0.98, groups)
+
+	// deepseek-v4-flash → only grp-1's account.
+	if cands := r.Candidates("deepseek-v4-flash"); len(cands) != 1 || cands[0] != "a" {
+		t.Fatalf("deepseek candidates = %v, want [a]", cands)
+	}
+	// Provider-scoped id normalizes to the same bare name (R2.1).
+	if cands := r.Candidates("commandcode/deepseek/deepseek-v4-flash"); len(cands) != 1 || cands[0] != "a" {
+		t.Fatalf("scoped deepseek candidates = %v, want [a]", cands)
+	}
+	// glm-5.2 → grp-2's accounts in order.
+	if cands := r.Candidates("glm-5.2"); len(cands) != 2 || cands[0] != "b" || cands[1] != "c" {
+		t.Fatalf("glm candidates = %v, want [b c]", cands)
+	}
+	// A model allowed by no group falls through to the UNGROUPED accounts
+	// only (redirection semantics). Here every account is grouped, so an
+	// unhandled model has no candidates → the synthesized 429 path applies.
+	if cands := r.Candidates("kimi-k3"); len(cands) != 0 {
+		t.Fatalf("unhandled model candidates = %v, want empty (all accounts grouped)", cands)
+	}
+	pr := r.Pick("kimi-k3")
+	if pr.AccountID != "" || pr.Error == nil || !pr.Error.IsUsageLimit() {
+		t.Fatalf("Pick = %+v, want synthesized 429 for unhandled model", pr)
+	}
+}
+
+func TestGroupUnhandledModelFallsBackToUngrouped(t *testing.T) {
+	reg := buildRegistry(t, []string{"a", "b", "c", "d"}, map[string]quota.Usage{
+		"a": okUsage(10),
+		"b": okUsage(10),
+		"c": okUsage(10),
+		"d": okUsage(10),
+	})
+	// a+b are grouped (deepseek only); c+d are ungrouped.
+	groups := []config.ProviderGroup{
+		{ID: "g1", Name: "DS", Accounts: []string{"a", "b"}, Models: []string{"deepseek-v4-flash"}, Enabled: true},
+	}
+	r := New()
+	r.RebuildFull(reg, nil, 0.98, groups)
+	// deepseek → grouped chain.
+	if cands := r.Candidates("deepseek-v4-flash"); len(cands) != 2 || cands[0] != "a" {
+		t.Fatalf("deepseek candidates = %v, want [a b]", cands)
+	}
+	// Unhandled model → ungrouped accounts (c, d) in global order.
+	if cands := r.Candidates("kimi-k3"); len(cands) != 2 || cands[0] != "c" || cands[1] != "d" {
+		t.Fatalf("unhandled candidates = %v, want [c d]", cands)
+	}
+}
+
+func TestGroupDisabledAndPausedSkipped(t *testing.T) {
+	reg := buildRegistry(t, []string{"a", "b", "c"}, map[string]quota.Usage{
+		"a": okUsage(10),
+		"b": okUsage(10),
+		"c": okUsage(10),
+	})
+	groups := []config.ProviderGroup{
+		{ID: "g1", Name: "Primary", Accounts: []string{"a"}, Enabled: true},
+		{ID: "g2", Name: "Disabled", Accounts: []string{"b"}, Enabled: false},
+		{ID: "g3", Name: "Paused", Accounts: []string{"c"}, Enabled: true, Paused: true},
+	}
+	r := New()
+	r.RebuildFull(reg, nil, 0.98, groups)
+	if cands := r.Candidates("m"); len(cands) != 1 || cands[0] != "a" {
+		t.Fatalf("candidates = %v, want [a] (disabled/paused groups skipped)", cands)
+	}
+}
+
+func TestGroupFailoverWhenMemberNearLimit(t *testing.T) {
+	reg := buildRegistry(t, []string{"a", "b", "c"}, groupUsage(map[string]float64{
+		"a": 99, // over threshold
+		"b": 5,
+		"c": 5,
+	}))
+	groups := []config.ProviderGroup{
+		{ID: "g1", Name: "Pool", Accounts: []string{"a", "b", "c"}, Enabled: true},
+	}
+	r := New()
+	r.RebuildFull(reg, nil, 0.98, groups)
+	pr := r.Pick("m")
+	// "a" is over the threshold (near-limit), so the group's next member wins.
+	if pr.AccountID != "b" || pr.GroupID != "g1" || pr.BestEffort {
+		t.Fatalf("Pick = %+v, want b/g1 (a over threshold)", pr)
+	}
+}
+
+func TestGroupAllMembersLimitedSynthesizes429(t *testing.T) {
+	reg := buildRegistry(t, []string{"a", "b"}, map[string]quota.Usage{
+		"a": limitedUsage(),
+		"b": limitedUsage(),
+	})
+	groups := []config.ProviderGroup{
+		{ID: "g1", Name: "Pool", Accounts: []string{"a", "b"}, Enabled: true},
+	}
+	r := New()
+	r.RebuildFull(reg, nil, 0.98, groups)
+	pr := r.Pick("m")
+	if pr.AccountID != "" || pr.Error == nil || !pr.Error.IsUsageLimit() {
+		t.Fatalf("Pick = %+v, want synthesized 429", pr)
+	}
+}
+
+func TestGroupBackwardCompatNoGroups(t *testing.T) {
+	// No groups configured → byte-for-byte today's behavior.
+	reg := buildRegistry(t, []string{"a", "b"}, map[string]quota.Usage{
+		"a": okUsage(10),
+		"b": okUsage(5),
+	})
+	rules := []config.RoutingRule{{Model: "pinned", Chain: []string{"b"}}}
+	r := New()
+	r.RebuildFull(reg, rules, 0.98, nil)
+	r.SetPreferred("b")
+	if pr := r.Pick("pinned"); pr.AccountID != "b" {
+		t.Fatalf("pinned: got %q, want b", pr.AccountID)
+	}
+	if pr := r.Pick("unpinned"); pr.AccountID != "b" {
+		t.Fatalf("unpinned: got %q, want b (preferred)", pr.AccountID)
+	}
+}
+
+func TestGroupRulePinTakesPrecedence(t *testing.T) {
+	reg := buildRegistry(t, []string{"a", "b", "c"}, map[string]quota.Usage{
+		"a": okUsage(10),
+		"b": okUsage(10),
+		"c": okUsage(10),
+	})
+	groups := []config.ProviderGroup{
+		{ID: "g1", Name: "Pool", Accounts: []string{"a", "b"}, Enabled: true},
+	}
+	rules := []config.RoutingRule{{Model: "pinned", Chain: []string{"c"}}}
+	r := New()
+	r.RebuildFull(reg, rules, 0.98, groups)
+	// A rule pin beats the group chain.
+	if pr := r.Pick("pinned"); pr.AccountID != "c" || pr.GroupID != "" {
+		t.Fatalf("Pick = %+v, want c/no-group (rule pin wins)", pr)
+	}
+	// Un-pinned models resolve through the group.
+	if pr := r.Pick("other"); pr.AccountID != "a" || pr.GroupID != "g1" {
+		t.Fatalf("Pick = %+v, want a/g1", pr)
+	}
+}
+
+func TestGroupOf(t *testing.T) {
+	reg := buildRegistry(t, []string{"a", "b"}, map[string]quota.Usage{
+		"a": okUsage(10),
+		"b": okUsage(10),
+	})
+	groups := []config.ProviderGroup{
+		{ID: "g1", Name: "Pool", Accounts: []string{"a", "b"}, Enabled: true},
+	}
+	r := New()
+	r.RebuildFull(reg, nil, 0.98, groups)
+	if got := r.GroupOf("a"); got != "g1" {
+		t.Fatalf("GroupOf(a) = %q, want g1", got)
+	}
+	if got := r.GroupOf("ghost"); got != "" {
+		t.Fatalf("GroupOf(ghost) = %q, want empty", got)
+	}
+}
