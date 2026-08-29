@@ -3,8 +3,11 @@
 // in web Settings). Click opens the web dashboard at
 // http://localhost:<adminPort>/. The daemon kills this process when the toggle
 // is turned off — zero extra RAM beyond the ~16 MB daemon when disabled.
+// During DeepSeek peak hours (01–04 & 06–10 UTC, 2× price on
+// deepseek-v4-flash/pro) the icon turns warm (amber/red) so you know it's
+// expensive to code then.
 //
-// Build with: go build -tags tray -o goproxy-tray ./cmd/goproxy-tray
+// Build with: go build -o goproxyd-tray ./cmd/goproxy-tray
 // (CGO_ENABLED=1, needs libgtk-3-dev + libappindicator3-dev). The headless
 // goproxyd build does NOT link it.
 
@@ -16,12 +19,16 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
+	"time"
 
 	"github.com/getlantern/systray"
 )
 
 //go:embed icon.png
 var clockPNG []byte
+
+//go:embed icon-peak.png
+var clockPeakPNG []byte
 
 func main() {
 	var adminPort int
@@ -33,18 +40,33 @@ func main() {
 	systray.Run(func() { onReady(adminPort) }, onExit)
 }
 
+func isDeepSeekPeak(t time.Time) bool {
+	h := t.UTC().Hour()
+	return (h >= 1 && h < 4) || (h >= 6 && h < 10)
+}
+
 func onReady(adminPort int) {
 	url := fmt.Sprintf("http://localhost:%d/", adminPort)
-	systray.SetIcon(clockPNG)
+	peak := isDeepSeekPeak(time.Now())
+	if peak {
+		systray.SetIcon(clockPeakPNG)
+	} else {
+		systray.SetIcon(clockPNG)
+	}
 	systray.SetTitle("GoProxy")
-	systray.SetTooltip(fmt.Sprintf("GoProxy — %s", url))
+	systray.SetTooltip(tooltip(url, peak))
 
 	mOpen := systray.AddMenuItem("Open dashboard", "Open web UI in browser")
+	mPeak := systray.AddMenuItemCheckbox("", "", false)
+	mPeak.Disable()
+	updatePeakMenu(mPeak, peak)
 	systray.AddSeparator()
 	mQuit := systray.AddMenuItem("Quit tray", "Close the tray icon (daemon keeps running; re-enable in web Settings)")
 	_ = runtime.GOOS
 
 	go func() {
+		tk := time.NewTicker(time.Minute)
+		defer tk.Stop()
 		for {
 			select {
 			case <-mOpen.ClickedCh:
@@ -52,9 +74,36 @@ func onReady(adminPort int) {
 			case <-mQuit.ClickedCh:
 				systray.Quit()
 				return
+			case now := <-tk.C:
+				next := isDeepSeekPeak(now)
+				if next != peak {
+					peak = next
+					if peak {
+						systray.SetIcon(clockPeakPNG)
+					} else {
+						systray.SetIcon(clockPNG)
+					}
+					systray.SetTooltip(tooltip(url, peak))
+					updatePeakMenu(mPeak, peak)
+				}
 			}
 		}
 	}()
+}
+
+func tooltip(url string, peak bool) string {
+	if peak {
+		return fmt.Sprintf("GoProxy — PEAK hours (DeepSeek 2×) — %s", url)
+	}
+	return fmt.Sprintf("GoProxy — %s", url)
+}
+
+func updatePeakMenu(m *systray.MenuItem, peak bool) {
+	if peak {
+		m.SetTitle("⚠ DeepSeek PEAK — expensive now (01–04 & 06–10 UTC)")
+	} else {
+		m.SetTitle("DeepSeek off-peak — cheaper now")
+	}
 }
 
 func onExit() {}
