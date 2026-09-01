@@ -3010,6 +3010,58 @@ func TestAdminGroupsCRUD(t *testing.T) {
 		t.Fatalf("disabled group candidates = %v, want empty", cands)
 	}
 
+	// Pause the group, then PUT again WITHOUT the paused field (legacy UI
+	// payloads): the pause must survive the edit instead of silently
+	// un-pausing. An explicit paused:false must still clear it.
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/groups", testToken, map[string]any{
+		"name": "Paused", "accounts": []string{"a1"}, "enabled": true,
+	})
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST paused-group status = %d: %s", resp.StatusCode, body)
+	}
+	var pg config.ProviderGroup
+	if err := json.Unmarshal(body, &pg); err != nil {
+		t.Fatalf("unmarshal paused group: %v", err)
+	}
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/groups", testToken, map[string]any{
+		"id": pg.ID, "name": "Paused", "accounts": []string{"a1"}, "enabled": true, "paused": true,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT paused=true status = %d", resp.StatusCode)
+	}
+	if g, ok := live.Get().GroupByID(pg.ID); !ok || !g.Paused {
+		t.Fatalf("group not paused: %+v", g)
+	}
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/groups", testToken, map[string]any{
+		"id": pg.ID, "name": "Paused-renamed", "accounts": []string{"a1"}, "enabled": true,
+	})
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT without paused status = %d: %s", resp.StatusCode, body)
+	}
+	if g, ok := live.Get().GroupByID(pg.ID); !ok || !g.Paused || g.Name != "Paused-renamed" {
+		t.Fatalf("paused not preserved on edit: %+v", g)
+	}
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/groups", testToken, map[string]any{
+		"id": pg.ID, "name": "Paused-renamed", "accounts": []string{"a1"}, "enabled": true, "paused": false,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT paused=false status = %d", resp.StatusCode)
+	}
+	if g, ok := live.Get().GroupByID(pg.ID); !ok || g.Paused {
+		t.Fatalf("explicit paused=false did not clear pause: %+v", g)
+	}
+	resp = authReq(t, http.MethodDelete, ts.URL+"/api/groups/"+pg.ID, testToken, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE paused group status = %d", resp.StatusCode)
+	}
+
 	// GET /api/groups/{id}.
 	resp = authReq(t, http.MethodGet, ts.URL+"/api/groups/"+created.ID, testToken, nil)
 	body, _ = io.ReadAll(resp.Body)

@@ -1174,6 +1174,57 @@
   // ------------------------------------------------------------------
   // Providers pane
   // ------------------------------------------------------------------
+  // ungroupedAccounts filters out accounts that belong to a provider group —
+  // they are managed (and displayed) inside their group, not as individual
+  // providers. The dashboard grid applies the same rule.
+  function ungroupedAccounts(d) {
+    var accounts = (d && d.accounts) || [];
+    var groupedIds = {};
+    ((d && d.groups) || []).forEach(function (g) {
+      (g.accounts || []).forEach(function (id) { groupedIds[id] = true; });
+    });
+    return accounts.filter(function (a) { return !groupedIds[a.id]; });
+  }
+
+  // groupModelChoices merges the model choices offered in group allow-lists:
+  // the OpenCode catalog (d.models) plus Command Code GOAT slugs
+  // (d.commandCatalog, stored as commandcode/<slug>). Entries are deduped by
+  // normalized id — the same bare model on both providers is one choice,
+  // matching how the router matches allow-lists.
+  function groupModelChoices(d) {
+    var out = [];
+    var seen = {};
+    ((d && d.models) || []).forEach(function (m) {
+      var k = normalizeModel(m);
+      if (seen[k]) return;
+      seen[k] = true;
+      out.push(m);
+    });
+    ((d && d.commandCatalog) || []).forEach(function (e) {
+      if (!e || !e.slug) return;
+      var slug = 'commandcode/' + e.slug;
+      var k = normalizeModel(slug);
+      if (seen[k]) return;
+      seen[k] = true;
+      out.push(slug);
+    });
+    return out;
+  }
+
+  // hasModel / removeModel: normalized membership tests for group model
+  // allow-lists. The router matches allow-list entries by normalized id, so
+  // the UI must too — exact-string checks render vendor-prefixed entries
+  // unchecked and silently drop them on save.
+  function hasModel(list, m) {
+    var n = normalizeModel(m);
+    return (list || []).some(function (x) { return normalizeModel(x) === n; });
+  }
+
+  function removeModel(list, m) {
+    var n = normalizeModel(m);
+    return (list || []).filter(function (x) { return normalizeModel(x) !== n; });
+  }
+
   function providersPane(d) {
     var accounts = (d && d.accounts) || [];
     var groups = (d && d.groups) || [];
@@ -1221,7 +1272,8 @@
         '<p class="groups-sub">Individual subscriptions \u2014 not part of a group</p></div>';
     }
     html += '<div class="account-list" data-role="account-list">';
-    accounts.forEach(function (a, i) {
+    var individuals = ungroupedAccounts(d);
+    individuals.forEach(function (a, i) {
       html += accountRow(a, i, preferred);
     });
     html += '</div>';
@@ -1274,7 +1326,10 @@
       name: grp ? grp.name : '',
       accounts: (grp && grp.accounts) ? grp.accounts.slice() : [],
       models: (grp && grp.models) ? grp.models.slice() : [],
-      enabled: grp ? !!grp.enabled : true
+      enabled: grp ? !!grp.enabled : true,
+      // Preserve the per-group pause across edits — the PUT replaces the
+      // whole group, so an omitted field would silently un-pause it.
+      paused: grp ? !!grp.paused : false
     };
 
     var holder = document.createElement('div');
@@ -1294,9 +1349,9 @@
           }
         });
       }
-      buildDialog(accs, (d2 && d2.models) || []);
+      buildDialog(accs, groupModelChoices(d2));
     }).catch(function () {
-      buildDialog((d && d.accounts) || [], (d && d.models) || []);
+      buildDialog((d && d.accounts) || [], groupModelChoices(d));
     });
 
     function buildDialog(accs, models) {
@@ -1349,12 +1404,13 @@
         }).join('') + '</div></div>' +
         '<div class="field"><label class="field-label">Models this group may serve <span class="muted">(empty = all models)</span></label>' +
         '<div class="chain-list" id="grp-models">' +
-        (models || []).map(function (m) {
-          var on = st.models.indexOf(m) >= 0;
+        ((models && models.length) ? models.map(function (m) {
+          var on = hasModel(st.models, m);
           return '<div class="chain-row' + (on ? ' checked' : '') + '" data-id="' + escapeHtml(m) + '">' +
             '<label class="chain-check"><input type="checkbox" data-id="' + escapeHtml(m) + '"' + (on ? ' checked' : '') + '><span></span></label>' +
             '<span class="chain-name">' + escapeHtml(m) + '</span></div>';
-        }).join('') + '</div>' +
+        }).join('') : '<div class="chain-empty">No models available \u2014 the upstream catalog is unreachable. You can still save the group (it will serve any model) or retry later.</div>') +
+        '</div>' +
         '<p class="wiz-hint">Leave empty to let this group serve any model. When models are checked, the group serves ONLY those models \u2014 pick the model type this group is for.</p></div>';
       holder.innerHTML = html;
 
@@ -1373,7 +1429,7 @@
         var name = ($('#grp-name').value || '').trim();
         if (!name) { toast('Group name is required', 'error'); return; }
         if (!st.accounts.length) { toast('Pick at least one member account', 'error'); return; }
-        var payload = { id: grp ? grp.id : undefined, name: name, accounts: st.accounts, models: st.models, enabled: st.enabled };
+        var payload = { id: grp ? grp.id : undefined, name: name, accounts: st.accounts, models: st.models, enabled: st.enabled, paused: st.paused };
         var req = editing ? api.put('/api/groups', payload) : api.post('/api/groups', payload);
         req.then(function () {
           dlg.close();
@@ -1422,8 +1478,8 @@
       $$('#grp-models .chain-check input', holder).forEach(function (cb) {
         cb.addEventListener('change', function () {
           var m = cb.getAttribute('data-id');
-          if (cb.checked) { if (st.models.indexOf(m) < 0) st.models.push(m); }
-          else st.models = st.models.filter(function (x) { return x !== m; });
+          if (cb.checked) { if (!hasModel(st.models, m)) st.models.push(m); }
+          else st.models = removeModel(st.models, m);
           render();
         });
       });
@@ -1519,9 +1575,18 @@
       var from = rows.map(function (r) { return r.getAttribute('data-id'); }).indexOf(providerDragId);
       var to = rows.indexOf(row);
       if (from < 0 || to < 0 || from === to) return;
-      var order = rows.map(function (r) { return r.getAttribute('data-id'); });
-      order.splice(to, 1);
-      order.splice(from, 0, providerDragId);
+      // Visible rows hold only ungrouped accounts — reorder them, then merge
+      // back into the full priority order (grouped accounts keep their
+      // positions). SetOrder requires every account id exactly once.
+      var visible = rows.map(function (r) { return r.getAttribute('data-id'); });
+      visible.splice(to, 1);
+      visible.splice(from, 0, providerDragId);
+      var inVisible = {};
+      visible.forEach(function (id) { inVisible[id] = true; });
+      var vi = 0;
+      var order = ((state.data && state.data.accounts) || []).map(function (a) {
+        return inVisible[a.id] ? visible[vi++] : a.id;
+      });
       api.put('/api/accounts/order', { order: order }).then(function () {
         state.refreshQuiet();
         toast('Priority order saved', 'success');
@@ -1554,7 +1619,7 @@
         if (!grp) return;
         if (action === 'grp-toggle') {
           var next = !grp.enabled;
-          api.put('/api/groups', { id: grp.id, name: grp.name, accounts: grp.accounts || [], models: grp.models || [], enabled: next }).then(function () {
+          api.put('/api/groups', { id: grp.id, name: grp.name, accounts: grp.accounts || [], models: grp.models || [], enabled: next, paused: !!grp.paused }).then(function () {
             state.refreshQuiet();
             toast(next ? 'Group enabled' : 'Group disabled', 'success');
           }).catch(function (err) {
@@ -1865,13 +1930,15 @@
             break;
           case 2:
             // Refresh state so a freshly created account is selectable here.
+            // The refresh is awaited once (the initial render re-runs when it
+            // lands) — a fire-and-forget refresh left this list stale.
             if (!state2._refreshed) {
               state2._refreshed = true;
-              state.refreshQuiet();
+              state.refresh().then(function () { render(); }).catch(function () {});
             }
             body = '<div class="wizard-step"><label class="field-label">Member accounts (checked, top = preferred)</label>' +
               '<div class="chain-list" id="wiz-group-accounts">' +
-              (state.data.accounts || []).map(function (a) {
+              ((state.data && state.data.accounts) || []).map(function (a) {
                 var on = state2.groupAccounts.indexOf(a.id) >= 0;
                 return '<div class="chain-row' + (on ? ' checked' : '') + '" data-id="' + escapeHtml(a.id) + '">' +
                   '<label class="chain-check"><input type="checkbox" data-id="' + escapeHtml(a.id) + '"' + (on ? ' checked' : '') + '><span></span></label>' +
@@ -1886,8 +1953,8 @@
           case 3:
             body = '<div class="wizard-step"><label class="field-label">Model allow-list</label>' +
               '<div class="chain-list" id="wiz-group-models">' +
-              (state.data.models || []).map(function (m) {
-                var on = state2.groupModels.indexOf(m) >= 0;
+              groupModelChoices(state.data).map(function (m) {
+                var on = hasModel(state2.groupModels, m);
                 return '<div class="chain-row' + (on ? ' checked' : '') + '" data-id="' + escapeHtml(m) + '">' +
                   '<label class="chain-check"><input type="checkbox" data-id="' + escapeHtml(m) + '"' + (on ? ' checked' : '') + '><span></span></label>' +
                   '<span class="chain-name">' + escapeHtml(m) + '</span></div>';
@@ -2070,8 +2137,8 @@
         cb.addEventListener('change', function () {
           var m = cb.getAttribute('data-id');
           var list = state2.groupModels;
-          if (cb.checked) { if (list.indexOf(m) < 0) list.push(m); }
-          else list = list.filter(function (x) { return x !== m; });
+          if (cb.checked) { if (!hasModel(list, m)) list.push(m); }
+          else list = removeModel(list, m);
           state2.groupModels = list;
           render();
         });

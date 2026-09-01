@@ -1276,6 +1276,7 @@ p { margin: 0; }
 .chain-name { flex: 1; font-size: 13.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chain-actions { display: flex; gap: 2px; flex: none; }
 .chain-actions .icon-btn { width: 26px; height: 26px; }
+.chain-empty { padding: 14px 12px; font-size: 13px; color: var(--muted); text-align: center; }
 
 /* ---------- Phase 6: settings ---------- */
 .settings-grid {

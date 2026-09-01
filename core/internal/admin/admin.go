@@ -1074,11 +1074,18 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 		s.publish(proxy.EventGroupChanged, body.ID, "provider group created")
 		writeJSON(w, http.StatusCreated, body)
 	case http.MethodPut:
-		var body config.ProviderGroup
-		if err := decodeJSON(r, &body); err != nil {
+		// Paused is optional on update: a nil value means "keep the current
+		// pause state" so clients that rebuild the payload without the field
+		// (older UIs, scripts) don't silently un-pause the group.
+		var raw struct {
+			config.ProviderGroup
+			Paused *bool `json:"paused"`
+		}
+		if err := decodeJSON(r, &raw); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		body := raw.ProviderGroup
 		if body.ID == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "group id is required"})
 			return
@@ -1094,6 +1101,11 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 						if j != i && strings.EqualFold(other.Name, body.Name) {
 							return fmt.Errorf("provider group name %q already in use", body.Name)
 						}
+					}
+					if raw.Paused != nil {
+						body.Paused = *raw.Paused
+					} else {
+						body.Paused = c.Groups[i].Paused
 					}
 					c.Groups[i] = body
 					return nil
