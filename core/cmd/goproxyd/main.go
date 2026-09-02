@@ -197,9 +197,19 @@ func run() error {
 	bus := proxy.NewEventBus()
 
 	saveConfig := func() error {
+		// Keep the live config's Accounts/Users in sync with the registries
+		// BEFORE saving: otherwise a newly created account is on disk and in
+		// the registry but not in live's in-memory Accounts, so the next
+		// Live.Update (e.g. adding that account to a provider group) normalizes
+		// the group and silently drops the new member (seen[id] is false).
+		if _, err := live.Update(func(c *config.Config) error {
+			c.Accounts = reg.ConfigAccounts()
+			c.Users = userReg.ConfigUsers()
+			return nil
+		}); err != nil {
+			return err
+		}
 		c := live.Get()
-		c.Accounts = reg.ConfigAccounts()
-		c.Users = userReg.ConfigUsers()
 		if err := c.Save(*configPath, *password); err != nil {
 			return err
 		}

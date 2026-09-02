@@ -301,6 +301,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 				"responseCache":       cfg.Settings.ResponseCache,
 				"responseCacheMaxMB":  cfg.Settings.ResponseCacheMaxMB,
 				"captureBodies":       cfg.Settings.CaptureBodies,
+				"captureResponses":    cfg.Settings.CaptureResponses,
 				"replayMaxBodiesMB":   cfg.Settings.ReplayMaxBodiesMB,
 				"mirrorEnabled":       cfg.Settings.MirrorEnabled,
 				"mirrorAccountId":     cfg.Settings.MirrorAccountID,
@@ -1363,6 +1364,13 @@ func (s *Server) handleRequestItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleRequestBody(w, id)
+	case "response":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleRequestResponse(w, id)
 	case "replay":
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", "POST")
@@ -1392,6 +1400,26 @@ func (s *Server) handleRequestBody(w http.ResponseWriter, id string) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body.RequestJSON)
+}
+
+// handleRequestResponse serves the captured response for a request id (Inspect
+// view). 404 when response capture was off at request time or the ring
+// evicted/truncated it.
+func (s *Server) handleRequestResponse(w http.ResponseWriter, id string) {
+	if s.opts.Proxy == nil || s.opts.Proxy.Responses == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": "response not captured (is captureResponses enabled?)",
+		})
+		return
+	}
+	resp, ok := s.opts.Proxy.Responses.Get(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": "response not captured (is captureResponses enabled?)",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleReplayRequest replays a captured request (M2): the body is re-forwarded

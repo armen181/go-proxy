@@ -936,6 +936,40 @@ p { margin: 0; }
 }
 .replay-btn { margin-left: auto; flex: none; }
 
+/* inspect dialog (request + response panes) */
+.inspect-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+@media (max-width: 700px) { .inspect-grid { grid-template-columns: 1fr; } }
+.inspect-pane { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.inspect-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.inspect-head .inspect-copy { margin-left: auto; text-transform: none; letter-spacing: 0; }
+.inspect-pre {
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow: auto;
+  max-height: 46vh;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* user usage chart dialog */
 .chart-dlg { display: flex; flex-direction: column; gap: 12px; }
 .chart-filters { display: flex; flex-wrap: wrap; gap: 6px; }

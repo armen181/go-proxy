@@ -130,7 +130,7 @@ func NewWithDialContext(baseURL string, dialFn func(ctx context.Context, network
 	baseURL = strings.TrimRight(baseURL, "/")
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		ResponseHeaderTimeout: 120 * time.Second,
+		ResponseHeaderTimeout: 300 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
 	if dialFn != nil {

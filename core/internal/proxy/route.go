@@ -65,6 +65,32 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	routeModel, model, body := extractModel(body)
 	rec.Model = model
 
+	// Auto-translate between chat and responses for muse-spark (responses-only)
+	// when a stale opencode provider still sends it via /v1/chat. This makes
+	// the proxy robust to provider configs that lag behind model moves
+	// (muse-spark moved chat→responses 2026-09-02). Other ProtocolResponses
+	// models (grok, gpt-5.6-luna) are intentionally not auto-translated to
+	// keep tests deterministic.
+	if strings.Contains(model, "muse-spark") {
+		if proto := config.ProtocolForModel(model); proto == config.ProtocolResponses && path == "/v1/chat/completions" {
+			origLen := len(body)
+			if nb, ok := chatToResponses(body); ok {
+				body = nb
+				path = "/v1/responses"
+				style = upstream.AuthBearer
+				log.Printf("proxy: translated chat->responses for model %s: %d->%d bytes", model, origLen, len(nb))
+			}
+		} else if proto == config.ProtocolChat && path == "/v1/responses" {
+			origLen := len(body)
+			if nb, ok := responsesToChat(body); ok {
+				body = nb
+				path = "/v1/chat/completions"
+				style = upstream.AuthBearer
+				log.Printf("proxy: translated responses->chat for model %s: %d->%d bytes", model, origLen, len(nb))
+			}
+		}
+	}
+
 	// Attribute the request to an API user by its bearer token (when the
 	// users registry is configured and the token matches an enabled user).
 	if s.opts.Users != nil && r != nil {
@@ -1534,21 +1560,51 @@ func writeModelAccessDenied(w http.ResponseWriter) {
 // for the TPM rate limit: the JSON message content lengths (chars) divided by
 // 4, capped at 1000 so a single request can never dominate the whole minute.
 // When the body has no parseable messages the estimate falls back to 1000.
+// It handles both chat.completions (messages) and responses (input) shapes.
 func estimateInputTokens(body []byte) int {
 	var doc struct {
 		Messages []struct {
-			Content string `json:"content"`
+			Content any `json:"content"`
 		} `json:"messages"`
+		Input []struct {
+			Content any `json:"content"`
+		} `json:"input"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return 1000
 	}
-	if len(doc.Messages) == 0 {
-		return 1000
-	}
 	var chars int
 	for _, m := range doc.Messages {
-		chars += len(m.Content)
+		switch v := m.Content.(type) {
+		case string:
+			chars += len(v)
+		case []any:
+			for _, p := range v {
+				if pm, ok := p.(map[string]any); ok {
+					if t, ok := pm["text"].(string); ok {
+						chars += len(t)
+					} else if t, ok := pm["input_text"].(string); ok {
+						chars += len(t)
+					}
+				}
+			}
+		}
+	}
+	for _, m := range doc.Input {
+		switch v := m.Content.(type) {
+		case string:
+			chars += len(v)
+		case []any:
+			for _, p := range v {
+				if pm, ok := p.(map[string]any); ok {
+					if t, ok := pm["text"].(string); ok {
+						chars += len(t)
+					} else if t, ok := pm["input_text"].(string); ok {
+						chars += len(t)
+					}
+				}
+			}
+		}
 	}
 	if chars == 0 {
 		return 1000
@@ -1581,6 +1637,294 @@ func quotaWindowName(name string) quota.WindowName {
 	default:
 		return quota.WindowMonthly
 	}
+}
+
+// chatToResponses converts a chat.completions body for a responses-only model
+// (e.g. muse-spark-1.2-contributor) into the responses wire shape. It returns
+// false when the body is not a chat shape or conversion fails — the caller
+// then forwards unchanged and lets upstream error honestly.
+func chatToResponses(body []byte) ([]byte, bool) {
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, false
+	}
+	msgsRaw, ok := doc["messages"]
+	if !ok {
+		return nil, false
+	}
+	msgs, ok := msgsRaw.([]any)
+	if !ok {
+		return nil, false
+	}
+	input := make([]any, 0, len(msgs))
+	for _, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := mm["role"].(string)
+		// tool role → function_call_output
+		if role == "tool" {
+			toolCallID, _ := mm["tool_call_id"].(string)
+			if toolCallID == "" {
+				toolCallID, _ = mm["toolCallId"].(string)
+			}
+			content := mm["content"]
+			text := ""
+			switch v := content.(type) {
+			case string:
+				text = v
+			case []any:
+				var sb strings.Builder
+				for _, p := range v {
+					if pm, ok := p.(map[string]any); ok {
+						if t, ok := pm["text"].(string); ok {
+							sb.WriteString(t)
+						}
+					}
+				}
+				text = sb.String()
+			}
+			input = append(input, map[string]any{
+				"type":   "function_call_output",
+				"call_id": toolCallID,
+				"output": text,
+			})
+			continue
+		}
+		// assistant with tool_calls → function_call items
+		if tcs, ok := mm["tool_calls"].([]any); ok && len(tcs) > 0 {
+			for _, tc := range tcs {
+				tm, ok := tc.(map[string]any)
+				if !ok {
+					continue
+				}
+				id, _ := tm["id"].(string)
+				fn, _ := tm["function"].(map[string]any)
+				name := ""
+				args := "{}"
+				if fn != nil {
+					name, _ = fn["name"].(string)
+					if a, ok := fn["arguments"].(string); ok && a != "" {
+						args = a
+					}
+				}
+				input = append(input, map[string]any{
+					"type":      "function_call",
+					"call_id":   id,
+					"name":      name,
+					"arguments": args,
+				})
+			}
+			// assistant content may also have text alongside tool calls
+			if content, ok := mm["content"]; ok && content != nil {
+				if s, ok := content.(string); ok && s != "" {
+					input = append(input, map[string]any{
+						"role":    "assistant",
+						"content": []any{map[string]any{"type": "output_text", "text": s}},
+					})
+				}
+			}
+			continue
+		}
+		// regular roles: system/user/assistant
+		content := mm["content"]
+		var parts []any
+		switch v := content.(type) {
+		case string:
+			if v != "" {
+				t := "input_text"
+				if role == "assistant" {
+					t = "output_text"
+				}
+				parts = []any{map[string]any{"type": t, "text": v}}
+			}
+		case []any:
+			for _, p := range v {
+				if pm, ok := p.(map[string]any); ok {
+					pt, _ := pm["type"].(string)
+					if pt == "text" {
+						t := "input_text"
+						if role == "assistant" {
+							t = "output_text"
+						}
+						parts = append(parts, map[string]any{"type": t, "text": pm["text"]})
+					} else if pt == "image_url" {
+						// preserve image as input_image for vision bridge later
+						if iu, ok := pm["image_url"].(map[string]any); ok {
+							if u, ok := iu["url"].(string); ok {
+								parts = append(parts, map[string]any{"type": "input_image", "image_url": u})
+							}
+						}
+					}
+				}
+			}
+		default:
+			continue
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		// system/user/assistant keep role
+		input = append(input, map[string]any{
+			"role":    role,
+			"content": parts,
+		})
+	}
+	// Build responses body, preserving model/tools/stream and mapping max_tokens
+	out := make(map[string]any, len(doc)+2)
+	for k, v := range doc {
+		switch k {
+		case "messages", "max_tokens", "max_completion_tokens":
+			continue
+		default:
+			out[k] = v
+		}
+	}
+	out["input"] = input
+	if v, ok := doc["max_tokens"]; ok {
+		out["max_output_tokens"] = v
+	} else if v, ok := doc["max_completion_tokens"]; ok {
+		out["max_output_tokens"] = v
+	}
+	// tools: chat wraps as {type:function,function:{name,description,parameters}}
+	// responses expects {type:function,name,description,parameters}
+	if t, ok := doc["tools"]; ok {
+		if arr, ok := t.([]any); ok {
+			converted := make([]any, 0, len(arr))
+			for _, tt := range arr {
+				if tm, ok := tt.(map[string]any); ok {
+					if fn, ok := tm["function"].(map[string]any); ok {
+						// chat shape
+						tool := map[string]any{
+							"type":        "function",
+							"name":        fn["name"],
+							"description": fn["description"],
+							"parameters":  fn["parameters"],
+						}
+						if strict, ok := tm["strict"]; ok {
+							tool["strict"] = strict
+						}
+						converted = append(converted, tool)
+					} else {
+						converted = append(converted, tt)
+					}
+				}
+			}
+			out["tools"] = converted
+		}
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+// responsesToChat converts a responses body for a chat-only model into the
+// chat.completions wire shape. It is the inverse of chatToResponses.
+func responsesToChat(body []byte) ([]byte, bool) {
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, false
+	}
+	inRaw, ok := doc["input"]
+	if !ok {
+		return nil, false
+	}
+	inArr, ok := inRaw.([]any)
+	if !ok {
+		return nil, false
+	}
+	messages := make([]any, 0, len(inArr))
+	for _, it := range inArr {
+		mm, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		// function_call → assistant tool_calls
+		if t, _ := mm["type"].(string); t == "function_call" {
+			callID, _ := mm["call_id"].(string)
+			name, _ := mm["name"].(string)
+			args, _ := mm["arguments"].(string)
+			if args == "" {
+				if a, ok := mm["arguments"].(map[string]any); ok {
+					if b, err := json.Marshal(a); err == nil {
+						args = string(b)
+					}
+				}
+			}
+			messages = append(messages, map[string]any{
+				"role": "assistant",
+				"tool_calls": []any{map[string]any{
+					"id":   callID,
+					"type": "function",
+					"function": map[string]any{
+						"name":      name,
+						"arguments": args,
+					},
+				}},
+			})
+			continue
+		}
+		if t, _ := mm["type"].(string); t == "function_call_output" {
+			callID, _ := mm["call_id"].(string)
+			output, _ := mm["output"].(string)
+			messages = append(messages, map[string]any{
+				"role":         "tool",
+				"tool_call_id": callID,
+				"content":      output,
+			})
+			continue
+		}
+		// regular role+content
+		if role, ok := mm["role"].(string); ok {
+			content := mm["content"]
+			// content may be []{type:input_text/output_text} → map to chat text
+			switch v := content.(type) {
+			case string:
+				messages = append(messages, map[string]any{
+					"role":    role,
+					"content": v,
+				})
+			case []any:
+				var textParts []string
+				for _, p := range v {
+					if pm, ok := p.(map[string]any); ok {
+						if t, ok := pm["text"].(string); ok {
+							textParts = append(textParts, t)
+						} else if t, ok := pm["input_text"].(string); ok {
+							textParts = append(textParts, t)
+						} else if t, ok := pm["output_text"].(string); ok {
+							textParts = append(textParts, t)
+						}
+					}
+				}
+				messages = append(messages, map[string]any{
+					"role":    role,
+					"content": strings.Join(textParts, "\n"),
+				})
+			}
+		}
+	}
+	out := make(map[string]any, len(doc)+2)
+	for k, v := range doc {
+		switch k {
+		case "input", "max_output_tokens":
+			continue
+		default:
+			out[k] = v
+		}
+	}
+	out["messages"] = messages
+	if v, ok := doc["max_output_tokens"]; ok {
+		out["max_tokens"] = v
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
 }
 
 // recordVisionRead appends a synthetic request record for one bridged read

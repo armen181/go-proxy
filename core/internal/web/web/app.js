@@ -649,6 +649,13 @@
     if (r.error) html += '<div class="dlg-err">' + escapeHtml(r.error) + '</div>';
     row.innerHTML = html;
 
+    if (r.id && state.data && state.data.settings && state.data.settings.captureResponses) {
+      var ib = document.createElement('button');
+      ib.className = 'btn btn-ghost btn-sm replay-btn';
+      ib.innerHTML = icon('search', 13) + ' Inspect';
+      ib.addEventListener('click', function () { openInspect(r.id, r); });
+      row.appendChild(ib);
+    }
     if (r.captured && r.id) {
       var btn = document.createElement('button');
       btn.className = 'btn btn-ghost btn-sm replay-btn';
@@ -666,6 +673,67 @@
       row.appendChild(btn);
     }
     return row;
+  }
+
+  // prettyJSON formats a JSON string (or raw text) for display; returns the
+  // original text when it isn't valid JSON.
+  function prettyJSON(text) {
+    try { return JSON.stringify(JSON.parse(text), null, 2); } catch (e) { return text; }
+  }
+
+  // openInspect shows the captured request + response content for one request
+  // id (Inspect view; both endpoints 404 when capture was off at request
+  // time).
+  function openInspect(id, r) {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+    openModal('Inspect request \u00b7 ' + (r && r.model ? state.bareModel(r.model) : id), holder, { width: '860px' });
+    Promise.all([
+      api.get('/api/requests/' + encodeURIComponent(id) + '/body').catch(function () { return null; }),
+      api.get('/api/requests/' + encodeURIComponent(id) + '/response').catch(function () { return null; })
+    ]).then(function (results) {
+      var reqBody = results[0];
+      var resp = results[1];
+      holder.innerHTML = '';
+
+      var okReq = reqBody && !(reqBody.error);
+      var paneReq = '<div class="inspect-pane"><div class="inspect-head">Request' +
+        (okReq ? ' <button class="btn btn-ghost btn-sm inspect-copy" data-pane="req">' + icon('copy', 12) + ' Copy</button>' : '') +
+        '</div>';
+      if (okReq) {
+        var reqText = typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody);
+        paneReq += '<pre class="inspect-pre">' + escapeHtml(prettyJSON(reqText)) + '</pre>';
+      } else {
+        paneReq += '<div class="dlg-empty">Request body not captured (enable "Capture request bodies")</div>';
+      }
+      paneReq += '</div>';
+
+      var okResp = resp && !(resp.error) && resp.body;
+      var paneResp = '<div class="inspect-pane"><div class="inspect-head">Response' +
+        (okResp ? ' <span class="dlg-meta">' + escapeHtml(String(resp.status || '')) +
+          (resp.truncated ? ' \u00b7 truncated' : '') + '</span>' +
+          ' <button class="btn btn-ghost btn-sm inspect-copy" data-pane="resp">' + icon('copy', 12) + ' Copy</button>' : '') +
+        '</div>';
+      if (okResp) {
+        var respText = '';
+        try { respText = atob(resp.body); } catch (e) { respText = String(resp.body); }
+        paneResp += '<pre class="inspect-pre">' + escapeHtml(prettyJSON(respText)) + '</pre>';
+      } else {
+        paneResp += '<div class="dlg-empty">Response not captured (enable "Capture responses (Inspect)")</div>';
+      }
+      paneResp += '</div>';
+
+      holder.innerHTML = '<div class="inspect-grid">' + paneReq + paneResp + '</div>';
+
+      holder.querySelectorAll('.inspect-copy').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var pre = btn.closest('.inspect-pane').querySelector('.inspect-pre');
+          if (pre) {
+            navigator.clipboard.writeText(pre.textContent).then(function () { toast('Copied', 'success'); });
+          }
+        });
+      });
+    });
   }
 
   function vpnBadgeForAccount(a) {
@@ -2805,6 +2873,8 @@
       '<div class="setting-label">Max bodies (MB)</div>' +
       '<div class="setting-control"><input type="number" class="field-input num-input" id="set-bodies-mb" min="1" value="' + escapeHtml(String(s.replayMaxBodiesMB || 64)) + '"></div></div>' +
       '<hr class="setting-divider">' +
+      settingsSwitchRow('set-capture-resp', 'Capture responses (Inspect)', 'Keep the last responses in memory so the request log can show full request + response content. Nothing is written to disk.', s.captureResponses) +
+      '<hr class="setting-divider">' +
       settingsSwitchRow('set-mirror', 'Mirror requests', 'Forward a copy of every non-streaming request to another account (best-effort).', s.mirrorEnabled) +
       '<div class="setting-row">' +
       '<div class="setting-label">Mirror account</div>' +
@@ -3011,7 +3081,7 @@
     var SETTINGS_SEND_KEYS = [
       'proxyPort', 'adminPort', 'switchThreshold', 'pollIntervalSec',
       'autostart', 'notifications', 'proxyToken', 'responseCache',
-      'responseCacheMaxMB', 'captureBodies', 'mirrorEnabled',
+      'responseCacheMaxMB', 'captureBodies', 'captureResponses', 'mirrorEnabled',
       'mirrorAccountId', 'mirrorModelOverride', 'mirrorEndpoint',
       'replayMaxBodiesMB', 'redactEnabled', 'redactPatterns',
       'redactReplacement', 'webhookURL', 'webhookSecret', 'webhookEvents',
@@ -3112,6 +3182,7 @@
       'set-notifications': 'notifications',
       'set-cache': 'responseCache',
       'set-capture': 'captureBodies',
+      'set-capture-resp': 'captureResponses',
       'set-mirror': 'mirrorEnabled',
       'set-redact': 'redactEnabled'
     };

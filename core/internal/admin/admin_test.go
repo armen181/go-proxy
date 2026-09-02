@@ -1447,9 +1447,9 @@ func TestAdminStateCommandCatalog(t *testing.T) {
 	if !found {
 		t.Fatalf("deepseek/deepseek-v4-flash missing from commandCatalog: %v", cc)
 	}
-	// GOAT catalog is 37 models (only GOAT-plan models are supported).
-	if len(cc) != 37 {
-		t.Fatalf("commandCatalog count = %d, want 37 (GOAT only)", len(cc))
+	// GOAT catalog is 38 models (only GOAT-plan models are supported).
+	if len(cc) != 38 {
+		t.Fatalf("commandCatalog count = %d, want 38 (GOAT only)", len(cc))
 	}
 }
 
@@ -2382,8 +2382,8 @@ func TestAdminImportConfigPreservesState(t *testing.T) {
 	before := live.Get().Accounts[0].Name
 	bad := config.Config{
 		Version:  1,
-		Accounts: []config.Account{{ID: "x1", Name: "X", Key: "sk-x", Enabled: true}},
-		Routing:  []config.RoutingRule{{Model: "kimi-k3", Chain: []string{"ghost"}}}, // unknown account
+		Accounts: []config.Account{{ID: "x1", Name: "", Key: "sk-x", Enabled: true}}, // empty name → invalid
+		Routing:  []config.RoutingRule{{Model: "kimi-k3", Chain: []string{"x1"}}},
 		Settings: config.DefaultSettings(),
 	}
 	resp := authReq(t, http.MethodPost, ts.URL+"/api/import/config", testToken, bad)

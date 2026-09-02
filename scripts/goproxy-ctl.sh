@@ -6,7 +6,7 @@ set -euo pipefail
 TOKEN='ZC1oY8QM+rsP4DdCtBwDDw6xwLq7tVWa/TvtbydSPRw='
 CONF='/home/armen/.config/goproxy/config.json'
 DATA='/home/armen/.config/goproxy'
-BINDIR="$(cd "$(dirname "$0")/.." && pwd)"
+BINDIR="$(cd "$(dirname "$0")/../core" && pwd)"
 PIDFILE="$BINDIR/goproxyd.pid"
 LOGFILE="$BINDIR/goproxyd.log"
 

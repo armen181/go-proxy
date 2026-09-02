@@ -37,6 +37,7 @@ var goatCatalog = []goatModel{
 	{Slug: "meta/muse-spark-1.2-contributor", Name: "Muse Spark 1.2 Contributor", Input: 0.10, Output: 0.20, CacheRead: 0.002, Monthly: 20},
 	{Slug: "alibaba/qwen3.8-max", Name: "Qwen 3.8 Max", Input: 2.00, Output: 6.00, CacheRead: 0.25, CacheWrite: 2.50, Monthly: 20},
 	{Slug: "deepseek/deepseek-v4-flash", Name: "DeepSeek V4 Flash", Input: 0.22, Output: 0.66, CacheRead: 0.007, Monthly: 60, PeakInput: 0.44, PeakOutput: 1.32},
+	{Slug: "deepseek/deepseek-v4-flash-vision-exp", Name: "DeepSeek V4 Flash Vision Exp", Input: 0.22, Output: 0.66, CacheRead: 0.007, Monthly: 60, PeakInput: 0.44, PeakOutput: 1.32},
 	{Slug: "thinkingmachines/inkling-small", Name: "Inkling Small", Input: 0.50, Output: 1.20, CacheRead: 0.10, Monthly: 20},
 	{Slug: "alibaba/qwen3.7-flash", Name: "Qwen 3.7 Flash", Input: 0.03, Output: 0.13, CacheRead: 0.006, CacheWrite: 0.038, Monthly: 20},
 	{Slug: "poolside/laguna-s-2.1-free", Name: "Laguna S 2.1 (Free)", Input: 0, Output: 0, CacheRead: 0, Monthly: 0},
@@ -76,13 +77,14 @@ var goatCatalog = []goatModel{
 // static metadata — a probe can refine it later and the bridge's capability
 // lookup is injected, so expanding here is safe.
 var visionModels = map[string]bool{
-	"gpt56luna":     true,
-	"gemini37flash": true,
-	"qwen37flash":   true,
-	"qwen38max":     true,
-	"glm53":         true,
-	"mimov25":       true,
-	"mimov25pro":    true,
+	"gpt56luna":                  true,
+	"gemini37flash":              true,
+	"qwen37flash":                true,
+	"qwen38max":                  true,
+	"glm53":                      true,
+	"mimov25":                    true,
+	"mimov25pro":                 true,
+	"deepseekv4flashvisionexp": true,
 }
 
 // catalogVision resolves the vision capability for one catalog model by its

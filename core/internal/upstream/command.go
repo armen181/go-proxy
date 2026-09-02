@@ -60,7 +60,7 @@ func NewCommandClientWithDialContext(baseURL string, dialFn func(ctx context.Con
 	baseURL = strings.TrimRight(baseURL, "/")
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		ResponseHeaderTimeout: 120 * time.Second,
+		ResponseHeaderTimeout: 300 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
 	if dialFn != nil {
@@ -109,6 +109,7 @@ func (c *CommandClient) BaseURL() string { return c.baseURL }
 // commandCredits is the live shape of GET /alpha/billing/credits (verified
 // against the gateway). The fiveHour/weekly windows are dollar-denominated
 // caps; credits holds the remaining monthly balance.
+// Exceeded fields tolerate bool or string ("true"/"false") from the gateway.
 type commandCredits struct {
 	Credits struct {
 		BelowThreshold   bool    `json:"belowThreshold"`
@@ -118,22 +119,54 @@ type commandCredits struct {
 		FreeCredits      float64 `json:"freeCredits"`
 	} `json:"credits"`
 	WindowLimits struct {
-		Limited  *bool `json:"limited"`
-		Exceeded *bool `json:"exceeded"`
+		Limited  *flexBool `json:"limited"`
+		Exceeded *flexBool `json:"exceeded"`
 		FiveHour struct {
 			Used     float64 `json:"used"`
 			Cap      float64 `json:"cap"`
-			Exceeded bool    `json:"exceeded"`
+			Exceeded flexBool `json:"exceeded"`
 			ResetAt  int64   `json:"resetAt"` // epoch milliseconds
 		} `json:"fiveHour"`
 		Weekly struct {
 			Used     float64 `json:"used"`
 			Cap      float64 `json:"cap"`
-			Exceeded bool    `json:"exceeded"`
+			Exceeded flexBool `json:"exceeded"`
 			ResetAt  int64   `json:"resetAt"` // epoch milliseconds
 		} `json:"weekly"`
 	} `json:"windowLimits"`
 }
+
+// flexBool tolerates bool or string ("true"/"false", "1"/"0") for gateway compatibility.
+type flexBool bool
+
+func (b *flexBool) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if data[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		switch s {
+		case "true", "True", "TRUE", "1":
+			*b = true
+		case "false", "False", "FALSE", "0", "":
+			*b = false
+		default:
+			*b = false
+		}
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*b = flexBool(v)
+	return nil
+}
+
+func (b flexBool) Bool() bool { return bool(b) }
 
 // commandWindow converts a dollar window (used/cap) to a quota.Window with a
 // percent 0–100, the reset time (epoch ms → time.Time) and the USD cap as the
@@ -196,13 +229,13 @@ func (c *CommandClient) Usage(ctx context.Context, key string) (quota.Usage, err
 		Rolling: commandWindow(
 			credits.WindowLimits.FiveHour.Used,
 			credits.WindowLimits.FiveHour.Cap,
-			credits.WindowLimits.FiveHour.Exceeded,
+			credits.WindowLimits.FiveHour.Exceeded.Bool(),
 			credits.WindowLimits.FiveHour.ResetAt,
 		),
 		Weekly: commandWindow(
 			credits.WindowLimits.Weekly.Used,
 			credits.WindowLimits.Weekly.Cap,
-			credits.WindowLimits.Weekly.Exceeded,
+			credits.WindowLimits.Weekly.Exceeded.Bool(),
 			credits.WindowLimits.Weekly.ResetAt,
 		),
 		Monthly: quota.Window{Status: monthlyStatus, Percent: monthlyPercent, Allowance: monthlyAllowance},

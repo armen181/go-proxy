@@ -78,11 +78,15 @@ type Server struct {
 	redactMu            sync.Mutex
 	redactCache         *config.Redactor
 	redactCacheSettings config.Settings
+	// Responses is the in-memory ring of recently captured response bodies
+	// (Inspect view). Populated only when CaptureResponses is on; entries are
+	// keyed by request record id.
+	Responses *ResponseCapture
 }
 
 // New builds the proxy server and its request handler.
 func New(opts Options) *Server {
-	s := &Server{opts: opts, started: time.Now()}
+	s := &Server{opts: opts, started: time.Now(), Responses: NewResponseCapture()}
 	s.handler = s.routes()
 	return s
 }

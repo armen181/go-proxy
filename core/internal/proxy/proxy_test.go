@@ -945,7 +945,7 @@ func TestIntegrationModelAccessUnknownUser(t *testing.T) {
 	srv.opts.Users = userReg
 
 	ts := setupServer(t, srv)
-	resp := doChat(t, ts.URL, `{"model":"gpt-5.6-luna","messages":[{"role":"user","content":"hi"}]}`)
+	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != 200 {

@@ -12,17 +12,27 @@ import (
 //   - JSON responses (Responses / Chat / Messages) with a "usage" object;
 //   - SSE streams where the usage arrives in the final data chunk
 //     (data: {...usage...}\n\n data: [DONE]).
-//
+//   - Responses SSE where usage is nested as response.usage or data.usage
+//     inside response.completed events.
 // It is estimator-only data (Section 5.5) — never used for routing.
 func parseUsageTokens(prefix []byte) store.Tokens {
 	var tokens store.Tokens
 
-	// Try full JSON first.
+	// Try full JSON first (covers non-streaming Responses with top-level usage
+	// and chat completions).
 	var doc struct {
 		Usage *tokenUsage `json:"usage"`
+		Response *struct {
+			Usage *tokenUsage `json:"usage"`
+		} `json:"response"`
 	}
-	if json.Unmarshal(prefix, &doc) == nil && doc.Usage != nil {
-		return doc.Usage.toRecord()
+	if json.Unmarshal(prefix, &doc) == nil {
+		if doc.Usage != nil {
+			return doc.Usage.toRecord()
+		}
+		if doc.Response != nil && doc.Response.Usage != nil {
+			return doc.Response.Usage.toRecord()
+		}
 	}
 
 	// SSE: scan for the last complete "data:" line containing a usage object.
@@ -37,10 +47,20 @@ func parseUsageTokens(prefix []byte) store.Tokens {
 		}
 		var d struct {
 			Usage *tokenUsage `json:"usage"`
+			Response *struct {
+				Usage *tokenUsage `json:"usage"`
+			} `json:"response"`
 		}
-		if json.Unmarshal([]byte(payload), &d) == nil && d.Usage != nil {
-			tokens = d.Usage.toRecord()
+		if json.Unmarshal([]byte(payload), &d) == nil {
+			if d.Usage != nil {
+				tokens = d.Usage.toRecord()
+			} else if d.Response != nil && d.Response.Usage != nil {
+				tokens = d.Response.Usage.toRecord()
+			}
 		}
+		// Responses API also nests usage inside response completions that are
+		// wrapped as data: {"type":"response.completed","response":{"usage":{...}}}
+		// already handled above via Response.Usage.
 	}
 	return tokens
 }

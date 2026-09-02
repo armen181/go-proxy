@@ -14,15 +14,16 @@ const (
 )
 
 // DefaultModelProtocols maps known model IDs to their upstream protocol
-// (ARCHITECTURE.md §2.1, verified against the live catalog 2026-08-16).
+// (ARCHITECTURE.md §2.1, verified against the live catalog 2026-08-16, updated 2026-09-02 for muse-spark).
 //
 // It ships as config data so it can be updated without a release. Unknown /
 // uncatalogued models default to "chat" (see ProtocolForModel).
 func DefaultModelProtocols() map[string]ModelProtocol {
 	return map[string]ModelProtocol{
 		// Responses API.
-		"grok-4.5":     ProtocolResponses,
-		"gpt-5.6-luna": ProtocolResponses,
+		"grok-4.5":                   ProtocolResponses,
+		"gpt-5.6-luna":               ProtocolResponses,
+		"muse-spark-1.2-contributor": ProtocolResponses,
 		// Anthropic Messages API.
 		"minimax-m3":   ProtocolMessages,
 		"minimax-m2.7": ProtocolMessages,

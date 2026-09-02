@@ -169,6 +169,11 @@ type Settings struct {
 	// log (request_bodies.log) so they can be replayed (M2). Default OFF —
 	// off keeps today's privacy behavior (requests.log stays content-free).
 	CaptureBodies bool `json:"captureBodies,omitempty"`
+	// CaptureResponses enables capturing the last N proxied responses in
+	// memory for the dashboard Inspect view (request + response content).
+	// Default OFF — opt-in like CaptureBodies. Bodies are capped per response
+	// and the ring holds only the most recent entries; nothing touches disk.
+	CaptureResponses bool `json:"captureResponses,omitempty"`
 	// MirrorEnabled enables traffic mirroring (M2): every non-streaming,
 	// non-replay request is also forwarded to MirrorAccountID. Mirror
 	// failures never affect the primary response.
@@ -651,6 +656,24 @@ func (c *Config) Normalize() *Config {
 		seenGroups[g.ID] = true
 	}
 	c.Groups = keptGroups
+	// Routing: drop unknown account ids from chains; drop empty chains.
+	// This prevents a deleted account from permanently blocking every
+	// Live.Update (Validate would reject the ghost).
+	keptRules := c.Routing[:0]
+	for _, r := range c.Routing {
+		kept := r.Chain[:0]
+		for _, id := range r.Chain {
+			if seen[id] && !containsString(kept, id) {
+				kept = append(kept, id)
+			}
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		r.Chain = kept
+		keptRules = append(keptRules, r)
+	}
+	c.Routing = keptRules
 	return c
 }
 
