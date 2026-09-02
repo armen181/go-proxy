@@ -207,6 +207,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			w.Header().Set("X-GoProxy-Cache", "hit")
 			w.WriteHeader(hit.status)
 			_, _ = w.Write(hit.body)
+			if s.captureResponsesEnabled() && rec.ID != "" {
+				s.captureResponse(rec.ID, hit.status, hit.ct, hit.body, false)
+			}
 			rec.Status = http.StatusOK
 			rec.CacheHit = true
 			rec.Error = ""
@@ -220,13 +223,22 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// ring. requests.log itself stays content-free. When the M4 redaction
 	// layer is enabled the stored JSON is scrubbed first (the forwarded body
 	// is never touched — redaction only affects what is persisted).
-	if s.captureBodies() && rec.ID == "" {
+	// Also assign an ID when response capture is enabled (so request and
+	// response can be correlated via Inspect even if request bodies are not
+	// captured — the ID is still needed for the response ring).
+	if rec.ID == "" && (s.captureBodies() || s.captureResponsesEnabled()) {
 		rec.ID = newRequestID()
+	}
+	if s.captureBodies() && rec.Captured == false && rec.ID != "" {
 		if s.opts.Store != nil {
 			stored := append([]byte(nil), body...)
 			if r := s.redactor(); r != nil {
 				stored = []byte(r.Redact(string(stored)))
 			}
+			// Only append the body once per request (first time we have an ID).
+			// Re-check that we haven't already captured for this ID by seeing
+			// if the body for this ID already exists — but simpler: just append
+			// if we just created the ID and captureBodies is on.
 			if err := s.opts.Store.AppendBody(store.BodyRecord{
 				ID:          rec.ID,
 				Time:        start.UTC(),
@@ -325,6 +337,13 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		cw = &cacheCaptureWriter{ResponseWriter: w}
 		w = cw
 	}
+	// Wrap for response capture (Inspect) when enabled — captures the final
+	// bytes sent to the client (including cache hits and streamed responses).
+	var rtw *respTeeWriter
+	if s.captureResponsesEnabled() && rec.ID != "" {
+		rtw = &respTeeWriter{ResponseWriter: w}
+		w = rtw
+	}
 	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, w, body, path, style, cands, model)
 	rec.AccountID = accountID
 	// Record which provider group served the request (the picked account's
@@ -362,6 +381,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// wrong).
 	if cache != nil && cw != nil && cw.cacheable && len(cw.body) > 0 {
 		cache.Put(cacheKey(method, path, routeModel, body), cw.status, cw.ct, cw.body)
+	}
+	if rtw != nil {
+		s.captureResponse(rec.ID, rtw.status, rtw.ct, rtw.body, rtw.truncated)
 	}
 	s.finish(*rec, start)
 }
