@@ -90,33 +90,32 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			}
 		}
 	}
-	// Correct muse-spark output limit 32k→64k (opencode go subscription is 64k,
-	// hovhannis: limit.output 64000). Some clients/proxies send 32000 (mimo
-	// default) and hit max_output_tokens → incomplete at 32k → stop.
+	// Correct muse-spark output limit 32k/64k→256k (opencode go subscription now 256k,
+	// hovhannis: limit.output 256000). Some clients/proxies send 32000/64000 and hit
+	// max_output_tokens → incomplete at 32k/64k → stop.
 	if strings.Contains(model, "muse-spark") {
 		var m map[string]any
 		if err := json.Unmarshal(body, &m); err == nil {
 			if v, ok := m["max_output_tokens"]; ok {
-				if n, ok := v.(float64); ok && n == 32000 {
-					m["max_output_tokens"] = 64000
+				if n, ok := v.(float64); ok && (n == 32000 || n == 64000) {
+					m["max_output_tokens"] = 256000
 					if b, err := json.Marshal(m); err == nil {
 						body = b
-						log.Printf("proxy: corrected max_output_tokens 32000->64000 for %s", model)
+						log.Printf("proxy: corrected max_output_tokens %.0f->256000 for %s", n, model)
 					}
 				}
 			} else if v, ok := m["max_tokens"]; ok {
-				if n, ok := v.(float64); ok && n == 32000 {
-					m["max_tokens"] = 64000
+				if n, ok := v.(float64); ok && (n == 32000 || n == 64000) {
+					m["max_tokens"] = 256000
 					if b, err := json.Marshal(m); err == nil {
 						body = b
-						log.Printf("proxy: corrected max_tokens 32000->64000 for %s", model)
+						log.Printf("proxy: corrected max_tokens %.0f->256000 for %s", n, model)
 					}
 				}
 			} else {
-				// No limit set → ensure 64k for muse-spark so it doesn't default to 32k.
-				// Only for responses path; chat will be handled via translation above.
+				// No limit set → ensure 256k for muse-spark.
 				if path == "/v1/responses" {
-					m["max_output_tokens"] = 64000
+					m["max_output_tokens"] = 256000
 					if b, err := json.Marshal(m); err == nil {
 						body = b
 					}
@@ -1843,16 +1842,16 @@ func chatToResponses(body []byte) ([]byte, bool) {
 	} else if v, ok := doc["max_completion_tokens"]; ok {
 		out["max_output_tokens"] = v
 	}
-	// Correct muse-spark output limit: opencode go subscription is 64k
-	// (hovhannis: limit.output 64000), but stale goproxy chat clients send
-	// 32000 (mimo limit) and hit max_output_tokens → stop at 32k.
+	// Correct muse-spark output limit: opencode go subscription now 256k
+	// (hovhannis: limit.output 256000), but stale goproxy chat clients send
+	// 32000/64000 (mimo/old) and hit max_output_tokens → stop.
 	if strings.Contains(fmt.Sprint(doc["model"]), "muse-spark") {
-		if v, ok := out["max_output_tokens"].(float64); ok && v == 32000 {
-			out["max_output_tokens"] = 64000
-		} else if v, ok := out["max_output_tokens"].(int); ok && v == 32000 {
-			out["max_output_tokens"] = 64000
+		if v, ok := out["max_output_tokens"].(float64); ok && (v == 32000 || v == 64000) {
+			out["max_output_tokens"] = 256000
+		} else if v, ok := out["max_output_tokens"].(int); ok && (v == 32000 || v == 64000) {
+			out["max_output_tokens"] = 256000
 		} else if out["max_output_tokens"] == nil {
-			out["max_output_tokens"] = 64000
+			out["max_output_tokens"] = 256000
 		}
 	}
 	// tools: chat wraps as {type:function,function:{name,description,parameters}}
