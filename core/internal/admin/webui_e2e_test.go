@@ -167,8 +167,8 @@ func TestWebUIE2E(t *testing.T) {
 		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/css") {
 			t.Fatalf("GET /styles.css Content-Type = %q, want text/css", ct)
 		}
-		if cc := resp.Header.Get("Cache-Control"); cc != "max-age=3600" {
-			t.Fatalf("styles Cache-Control = %q, want max-age=3600", cc)
+		if cc := resp.Header.Get("Cache-Control"); cc != "max-age=0" {
+			t.Fatalf("styles Cache-Control = %q, want max-age=0", cc)
 		}
 		if !strings.Contains(body, "prefers-reduced-motion") {
 			t.Fatalf("styles.css missing prefers-reduced-motion block")

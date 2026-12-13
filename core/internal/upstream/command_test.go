@@ -3,6 +3,8 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +27,14 @@ const commandCreditsOK = `{
 // commandSummaryOK: 2.5 spent → monthly percent = 2.5/(2.5+67.5) = 3.57%.
 const commandSummaryOK = `{"totalCost": 2.5}`
 
+// commandSubscriptionOK: an active GOAT plan ($70/month), so the monthly pool is
+// plan-anchored at $70 regardless of what the usage summary says.
+const commandSubscriptionOK = `{"success": true, "data": {
+  "status": "active", "planId": "individual-goat",
+  "currentPeriodStart": "2026-08-18T18:33:20.000Z",
+  "currentPeriodEnd": "2026-09-18T18:33:20.000Z"
+}}`
+
 func TestCommandUsage(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -33,6 +43,8 @@ func TestCommandUsage(t *testing.T) {
 				t.Fatalf("auth = %q", got)
 			}
 			_, _ = w.Write([]byte(commandCreditsOK))
+		case "/alpha/billing/subscriptions":
+			_, _ = w.Write([]byte(commandSubscriptionOK))
 		case "/alpha/usage/summary":
 			_, _ = w.Write([]byte(commandSummaryOK))
 		default:
@@ -55,7 +67,7 @@ func TestCommandUsage(t *testing.T) {
 	if u.Weekly.Percent < 7.0 || u.Weekly.Percent > 7.1 {
 		t.Fatalf("weekly percent = %v (want ~7.09)", u.Weekly.Percent)
 	}
-	// Monthly = spent/(spent+remaining) = 2.5/70 = 3.57%.
+	// Monthly: GOAT pool $70, remaining $67.50 → 2.5 spent = 3.57%.
 	if u.Monthly.Status != "ok" || u.Monthly.Percent < 3.5 || u.Monthly.Percent > 3.6 {
 		t.Fatalf("monthly = %+v (want ok ~3.57)", u.Monthly)
 	}
@@ -68,6 +80,105 @@ func TestCommandUsage(t *testing.T) {
 	}
 	if u.Rolling.ResetsAt.IsZero() {
 		t.Fatalf("rolling resetsAt missing")
+	}
+	// Monthly resets at the billing-period end, not at a usage-window reset.
+	if got, want := u.Monthly.ResetsAt.UTC().Format(time.RFC3339), "2026-09-18T18:33:20Z"; got != want {
+		t.Fatalf("monthly resetsAt = %v (want %v)", got, want)
+	}
+}
+
+// TestCommandUsagePlanAnchoredPool reproduces a live GOAT account (akna): the
+// gateway reports $15.76 of remaining monthly credits while the usage summary
+// shows $54.26 spent, so the true usage is 54.26/70 ≈ 77.5% — NOT 100%. The
+// pool must come from the plan, never from the balance alone.
+func TestCommandUsagePlanAnchoredPool(t *testing.T) {
+	const credits = `{"credits":{"belowThreshold":false,"creditThreshold":0,
+	  "monthlyCredits":15.7558549397,"purchasedCredits":0,"freeCredits":0},
+	  "windowLimits":{"limited":true,
+	    "fiveHour":{"used":0.047835893,"cap":14,"exceeded":false,"resetAt":1789536279058},
+	    "weekly":{"used":0.047835893,"cap":35,"exceeded":false,"resetAt":1790123079058}}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/alpha/billing/credits":
+			_, _ = w.Write([]byte(credits))
+		case "/alpha/billing/subscriptions":
+			_, _ = w.Write([]byte(commandSubscriptionOK))
+		case "/alpha/usage/summary":
+			_, _ = w.Write([]byte(`{"totalCost":54.24135546230001,"periodBasis":"billing-period"}`))
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewCommandClientWithClient(srv.URL, &http.Client{})
+	u, err := c.Usage(context.Background(), "k")
+	if err != nil {
+		t.Fatalf("Usage: %v", err)
+	}
+	if u.Monthly.Status != "ok" {
+		t.Fatalf("monthly status = %q (want ok)", u.Monthly.Status)
+	}
+	if u.Monthly.Percent < 77.4 || u.Monthly.Percent > 77.6 {
+		t.Fatalf("monthly percent = %v (want ~77.49)", u.Monthly.Percent)
+	}
+	if u.Monthly.Allowance < 69.9 || u.Monthly.Allowance > 70.1 {
+		t.Fatalf("monthly allowance = %v (want 70)", u.Monthly.Allowance)
+	}
+}
+
+// TestCommandUsageSummaryFallback: without a usable subscription the percent
+// falls back to billing-period spend + remaining balance.
+func TestCommandUsageSummaryFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/alpha/billing/credits":
+			_, _ = w.Write([]byte(commandCreditsOK))
+		case "/alpha/billing/subscriptions":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"type":"NotFound","message":"no subscription"}}`))
+		case "/alpha/usage/summary":
+			_, _ = w.Write([]byte(commandSummaryOK))
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewCommandClientWithClient(srv.URL, &http.Client{})
+	u, err := c.Usage(context.Background(), "k")
+	if err != nil {
+		t.Fatalf("Usage: %v", err)
+	}
+	if u.Monthly.Percent < 3.5 || u.Monthly.Percent > 3.6 {
+		t.Fatalf("monthly percent = %v (want ~3.57)", u.Monthly.Percent)
+	}
+	if u.Monthly.Allowance < 69.9 || u.Monthly.Allowance > 70.1 {
+		t.Fatalf("monthly allowance = %v (want ~70)", u.Monthly.Allowance)
+	}
+}
+
+func TestPlanMonthlyCredits(t *testing.T) {
+	cases := []struct {
+		plan string
+		want float64
+		ok   bool
+	}{
+		{"individual-goat", 70, true},
+		{"individual-go", 10, true},
+		{"individual_pro", 30, true},
+		{"INDIVIDUAL-GOAT", 70, true},
+		// Longest prefix wins: pro-v1 ($80) must not match as pro ($30).
+		{"individual-pro-v1", 80, true},
+		{"teams-pro", 40, true},
+		{"", 0, false},
+		{"enterprise", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := planMonthlyCredits(tc.plan)
+		if ok != tc.ok || (ok && got != tc.want) {
+			t.Fatalf("planMonthlyCredits(%q) = (%v, %v), want (%v, %v)", tc.plan, got, ok, tc.want, tc.ok)
+		}
 	}
 }
 
@@ -444,5 +555,215 @@ func TestConvertToolResultIncludesToolName(t *testing.T) {
 	// And the role tool + tool-result part must be present.
 	if !strings.Contains(s, `"role":"tool"`) || !strings.Contains(s, `"type":"tool-result"`) {
 		t.Fatalf("tool result not emitted: %s", s)
+	}
+}
+
+// TestConvertOpenAIRequestMalformedBody: an undecodable body is tagged
+// ErrMalformedBody so the proxy can answer 400 instead of reporting a 502 and
+// walking the failover chain.
+func TestConvertOpenAIRequestMalformedBody(t *testing.T) {
+	if _, _, err := ConvertOpenAIRequest([]byte(`{"model":"m","messages":[`)); !errors.Is(err, ErrMalformedBody) {
+		t.Fatalf("err = %v, want ErrMalformedBody", err)
+	}
+	if _, _, err := ConvertOpenAIRequest([]byte("not json")); !errors.Is(err, ErrMalformedBody) {
+		t.Fatalf("err = %v, want ErrMalformedBody", err)
+	}
+}
+
+// --- monthly window branches (F1/F2 of the usage-fidelity fix) ---
+
+func creditsFixture(monthly, purchased, free float64) string {
+	return fmt.Sprintf(`{"credits":{"belowThreshold":false,"creditThreshold":0,
+	  "monthlyCredits":%v,"purchasedCredits":%v,"freeCredits":%v},
+	  "windowLimits":{"limited":true,
+	    "fiveHour":{"used":0,"cap":14,"exceeded":false,"resetAt":1789536279058},
+	    "weekly":{"used":0,"cap":35,"exceeded":false,"resetAt":1790123079058}}}`, monthly, purchased, free)
+}
+
+func subFixture(status, plan, periodEnd string) string {
+	return fmt.Sprintf(`{"success":true,"data":{"status":%q,"planId":%q,"currentPeriodEnd":%q}}`,
+		status, plan, periodEnd)
+}
+
+// cmdStub serves a Command Code gateway from per-path handlers; an unhandled
+// path fails the test so a request is never silently absorbed.
+func cmdStub(t *testing.T, handlers map[string]http.HandlerFunc) *CommandClient {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h, ok := handlers[r.URL.Path]; ok {
+			h(w, r)
+			return
+		}
+		t.Fatalf("unexpected path %q", r.URL.Path)
+	}))
+	t.Cleanup(srv.Close)
+	return NewCommandClientWithClient(srv.URL, &http.Client{})
+}
+
+func jsonOK(body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }
+}
+
+func jsonErr(code int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+// TestMonthlyWindowPlanBranches walks every branch of the plan-anchored pool.
+func TestMonthlyWindowPlanBranches(t *testing.T) {
+	cases := []struct {
+		name       string
+		credits    string
+		periodEnd  string
+		wantStatus string
+		wantPctLo  float64
+		wantPctHi  float64
+		wantAllow  float64
+		wantReset  bool
+	}{
+		{
+			// Live GOAT shape: $15.76 of $70 remaining → 77.5% used.
+			name: "partially used", credits: creditsFixture(15.7558549397, 0, 0),
+			periodEnd:  "2026-09-18T18:33:20.000Z",
+			wantStatus: "ok", wantPctLo: 77.4, wantPctHi: 77.6, wantAllow: 70, wantReset: true,
+		},
+		{
+			// Nothing left → hard limited.
+			name: "exhausted", credits: creditsFixture(0, 0, 0),
+			periodEnd:  "2026-09-18T18:33:20.000Z",
+			wantStatus: "rate-limited", wantPctLo: 100, wantPctHi: 100, wantAllow: 70, wantReset: true,
+		},
+		{
+			// Balance above the plan pool (top-up): nothing spent.
+			name: "balance above plan", credits: creditsFixture(200, 0, 0),
+			periodEnd:  "2026-09-18T18:33:20.000Z",
+			wantStatus: "ok", wantPctLo: 0, wantPctHi: 0, wantAllow: 200, wantReset: true,
+		},
+		{
+			// Purchased + free credits extend the pool.
+			name: "purchased and free", credits: creditsFixture(60, 5, 1),
+			periodEnd:  "2026-09-18T18:33:20.000Z",
+			wantStatus: "ok", wantPctLo: 13.1, wantPctHi: 13.2, wantAllow: 76, wantReset: true,
+		},
+		{
+			// Unparseable period end → no reset time, everything else intact.
+			name: "bad period end", credits: creditsFixture(15.7558549397, 0, 0),
+			periodEnd:  "not-a-timestamp",
+			wantStatus: "ok", wantPctLo: 77.4, wantPctHi: 77.6, wantAllow: 70,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cmdStub(t, map[string]http.HandlerFunc{
+				"/alpha/billing/credits":       jsonOK(tc.credits),
+				"/alpha/billing/subscriptions": jsonOK(subFixture("active", "individual-goat", tc.periodEnd)),
+			})
+			u, err := c.Usage(context.Background(), "k")
+			if err != nil {
+				t.Fatalf("Usage: %v", err)
+			}
+			m := u.Monthly
+			if m.Status != tc.wantStatus {
+				t.Fatalf("status = %q, want %q", m.Status, tc.wantStatus)
+			}
+			if m.Percent < tc.wantPctLo || m.Percent > tc.wantPctHi {
+				t.Fatalf("percent = %v, want [%v, %v]", m.Percent, tc.wantPctLo, tc.wantPctHi)
+			}
+			if m.Allowance != tc.wantAllow {
+				t.Fatalf("allowance = %v, want %v", m.Allowance, tc.wantAllow)
+			}
+			if got := !m.ResetsAt.IsZero(); got != tc.wantReset {
+				t.Fatalf("resetsAt present = %v, want %v (%v)", got, tc.wantReset, m.ResetsAt)
+			}
+		})
+	}
+}
+
+// TestMonthlyWindowFallsBackToSummary: an unusable subscription (unknown plan,
+// inactive status, transport error, bad JSON, missing data) falls back to the
+// billing-period summary instead of reporting nothing.
+func TestMonthlyWindowFallsBackToSummary(t *testing.T) {
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"unknown plan", jsonOK(subFixture("active", "mystery-plan", "2026-09-18T18:33:20.000Z"))},
+		{"inactive", jsonOK(subFixture("canceled", "individual-goat", "2026-09-18T18:33:20.000Z"))},
+		{"server error", jsonErr(http.StatusInternalServerError, `{"error":{"type":"Internal","message":"boom"}}`)},
+		{"bad json", jsonOK(`{not json`)},
+		{"no data", jsonOK(`{"success":true}`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cmdStub(t, map[string]http.HandlerFunc{
+				"/alpha/billing/credits":       jsonOK(creditsFixture(15.7558549397, 0, 0)),
+				"/alpha/billing/subscriptions": tc.handler,
+				"/alpha/usage/summary":         jsonOK(`{"totalCost":54.24135546230001}`),
+			})
+			u, err := c.Usage(context.Background(), "k")
+			if err != nil {
+				t.Fatalf("Usage: %v", err)
+			}
+			// 54.24 / (54.24 + 15.76) ≈ 77.5%
+			if u.Monthly.Percent < 77.4 || u.Monthly.Percent > 77.6 {
+				t.Fatalf("percent = %v, want ~77.5", u.Monthly.Percent)
+			}
+			if u.Monthly.Allowance < 69.9 || u.Monthly.Allowance > 70.1 {
+				t.Fatalf("allowance = %v, want ~70", u.Monthly.Allowance)
+			}
+		})
+	}
+}
+
+// TestMonthlyWindowSummaryUnavailable: when the summary also fails the balance
+// alone is reported — an unknown percent, not a fabricated one.
+func TestMonthlyWindowSummaryUnavailable(t *testing.T) {
+	c := cmdStub(t, map[string]http.HandlerFunc{
+		"/alpha/billing/credits":       jsonOK(creditsFixture(15.7558549397, 0, 0)),
+		"/alpha/billing/subscriptions": jsonErr(http.StatusNotFound, `{"error":{"type":"NotFound","message":"none"}}`),
+		"/alpha/usage/summary":         jsonErr(http.StatusInternalServerError, `{"error":{"type":"Internal","message":"boom"}}`),
+	})
+	u, err := c.Usage(context.Background(), "k")
+	if err != nil {
+		t.Fatalf("Usage: %v", err)
+	}
+	if u.Monthly.Percent != 0 || u.Monthly.Status != "ok" {
+		t.Fatalf("monthly = %+v, want an unknown-but-ok window", u.Monthly)
+	}
+	if u.Monthly.Allowance < 15.7 || u.Monthly.Allowance > 15.8 {
+		t.Fatalf("allowance = %v, want the balance 15.76", u.Monthly.Allowance)
+	}
+}
+
+// TestMonthlyWindowSummaryExhausted: the fallback path also hard-limits a spent
+// account.
+func TestMonthlyWindowSummaryExhausted(t *testing.T) {
+	c := cmdStub(t, map[string]http.HandlerFunc{
+		"/alpha/billing/credits":       jsonOK(creditsFixture(0, 0, 0)),
+		"/alpha/billing/subscriptions": jsonErr(http.StatusNotFound, `{"error":{"type":"NotFound","message":"none"}}`),
+		"/alpha/usage/summary":         jsonOK(`{"totalCost":70}`),
+	})
+	u, err := c.Usage(context.Background(), "k")
+	if err != nil {
+		t.Fatalf("Usage: %v", err)
+	}
+	if u.Monthly.Status != "rate-limited" || u.Monthly.Percent != 100 {
+		t.Fatalf("monthly = %+v, want rate-limited 100", u.Monthly)
+	}
+}
+
+// TestFetchSubscriptionTransportError: an unreachable gateway is an error the
+// caller absorbs (it falls back to the summary), never a panic or a zero value.
+func TestFetchSubscriptionTransportError(t *testing.T) {
+	c := NewCommandClientWithClient("http://127.0.0.1:1", &http.Client{Timeout: 2 * time.Second})
+	if _, err := c.fetchSubscription(context.Background(), "k"); err == nil {
+		t.Fatal("expected a transport error")
+	}
+	// A malformed base URL fails before the request is even built.
+	bad := NewCommandClientWithClient("http://[::1", &http.Client{})
+	if _, err := bad.fetchSubscription(context.Background(), "k"); err == nil {
+		t.Fatal("expected a request-construction error")
 	}
 }

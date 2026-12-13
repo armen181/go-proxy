@@ -1,10 +1,11 @@
 package upstream
 
 // GOAT plan pricing (https://commandcode.ai/docs/plans/goat), verified
-// 2026-08-17. The GOAT plan costs $10/month → $70 of credits; per-model
+// 2026-10-02. The GOAT plan costs $10/month → $70 of credits; per-model
 // monthly allowances vary (boosted where Command Code negotiated capacity).
-// DeepSeek V4 Pro/Flash have off-peak/peak tiers (peak hours 01–04 & 06–10
-// UTC); the displayed price is the off-peak rate with the peak rate noted.
+// DeepSeek V4 Pro/Flash/4.1 have off-peak/peak tiers (peak hours 01–04 &
+// 06–10 UTC); the displayed price is the off-peak rate with the peak rate
+// noted.
 
 // goatModel is one GOAT-plan model with its per-1M-token USD prices and the
 // monthly credit allowance embedded on that model.
@@ -36,8 +37,11 @@ var goatCatalog = []goatModel{
 	{Slug: "meta/muse-spark-1.2", Name: "Muse Spark 1.2", Input: 1.25, Output: 4.25, CacheRead: 0.15, Monthly: 20},
 	{Slug: "meta/muse-spark-1.2-contributor", Name: "Muse Spark 1.2 Contributor", Input: 0.10, Output: 0.20, CacheRead: 0.002, Monthly: 20},
 	{Slug: "alibaba/qwen3.8-max", Name: "Qwen 3.8 Max", Input: 2.00, Output: 6.00, CacheRead: 0.25, CacheWrite: 2.50, Monthly: 20},
-	{Slug: "deepseek/deepseek-v4-flash", Name: "DeepSeek V4 Flash", Input: 0.22, Output: 0.66, CacheRead: 0.007, Monthly: 60, PeakInput: 0.44, PeakOutput: 1.32},
-	{Slug: "deepseek/deepseek-v4-flash-vision-exp", Name: "DeepSeek V4 Flash Vision Exp", Input: 0.22, Output: 0.66, CacheRead: 0.007, Monthly: 60, PeakInput: 0.44, PeakOutput: 1.32},
+	{Slug: "deepseek/deepseek-v4-flash", Name: "DeepSeek V4 Flash", Input: 0.15, Output: 0.60, CacheRead: 0.003, Monthly: 60, PeakInput: 0.30, PeakOutput: 1.20},
+	// V4.1 Flash is the 1M-context successor and is vision-capable on the
+	// gateway; Fast is a separate tier not carried in this catalog.
+	{Slug: "deepseek/deepseek-v4.1-flash", Name: "DeepSeek V4.1 Flash", Input: 0.15, Output: 0.60, CacheRead: 0.003, Monthly: 60, PeakInput: 0.30, PeakOutput: 1.20},
+	{Slug: "deepseek/deepseek-v4-flash-vision-exp", Name: "DeepSeek V4 Flash Vision Exp", Input: 0.15, Output: 0.60, CacheRead: 0.003, Monthly: 20, PeakInput: 0.30, PeakOutput: 1.20},
 	{Slug: "thinkingmachines/inkling-small", Name: "Inkling Small", Input: 0.50, Output: 1.20, CacheRead: 0.10, Monthly: 20},
 	{Slug: "alibaba/qwen3.7-flash", Name: "Qwen 3.7 Flash", Input: 0.03, Output: 0.13, CacheRead: 0.006, CacheWrite: 0.038, Monthly: 20},
 	{Slug: "poolside/laguna-s-2.1-free", Name: "Laguna S 2.1 (Free)", Input: 0, Output: 0, CacheRead: 0, Monthly: 0},
@@ -77,14 +81,59 @@ var goatCatalog = []goatModel{
 // static metadata — a probe can refine it later and the bridge's capability
 // lookup is injected, so expanding here is safe.
 var visionModels = map[string]bool{
-	"gpt56luna":                  true,
-	"gemini37flash":              true,
-	"qwen37flash":                true,
-	"qwen38max":                  true,
-	"glm53":                      true,
-	"mimov25":                    true,
-	"mimov25pro":                 true,
+	"gpt56luna":                true,
+	"gemini37flash":            true,
+	"qwen37flash":              true,
+	"qwen38max":                true,
+	"glm53":                    true,
+	"mimov25":                  true,
+	"mimov25pro":               true,
 	"deepseekv4flashvisionexp": true,
+	"deepseekv41flash":         true,
+}
+
+// goatContextWindows maps each GOAT slug to the upstream context window in
+// tokens (live GET /provider/v1/models, verified 2026-10-02).
+var goatContextWindows = map[string]int{
+	"zai/glm-5.3":                           1000000,
+	"z-ai/glm-5.3-flash":                    1000000,
+	"google/gemini-3.7-flash":               1000000,
+	"xai/grok-4.6":                          500000,
+	"meta/muse-spark-1.2":                   1000000,
+	"meta/muse-spark-1.2-contributor":       1000000,
+	"alibaba/qwen3.8-max":                   1000000,
+	"deepseek/deepseek-v4-flash":            1000000,
+	"deepseek/deepseek-v4.1-flash":          1000000,
+	"deepseek/deepseek-v4-flash-vision-exp": 1000000,
+	"thinkingmachines/inkling-small":        1000000,
+	"alibaba/qwen3.7-flash":                 1000000,
+	"poolside/laguna-s-2.1-free":            256000,
+	"thinkingmachines/inkling":              256000,
+	"moonshotai/kimi-k3":                    1000000,
+	"gpt-5.6-luna":                          1000000,
+	"xai/grok-4.5":                          500000,
+	"tencent/hy3":                           262144,
+	"zai/glm-5.2-fast":                      1000000,
+	"zai/glm-5.2":                           1000000,
+	"moonshotai/kimi-k2.7-code-highspeed":   262000,
+	"moonshotai/kimi-k2.7-code":             256000,
+	"nvidia/nemotron-3-ultra-550b-a55b":     1000000,
+	"minimax/minimax-m3":                    1000000,
+	"alibaba/qwen3.7-plus":                  1000000,
+	"stepfun/step-3.7-flash":                256000,
+	"xiaomi/mimo-v2.5":                      1000000,
+	"xiaomi/mimo-v2.5-pro":                  1000000,
+	"alibaba/qwen3.7-max":                   1000000,
+	"stepfun/step-3.5-flash":                262144,
+	"zai/glm-5.1":                           200000,
+	"minimax/minimax-m2.7":                  200000,
+	"alibaba/qwen-3.6-max-preview":          200000,
+	"alibaba/qwen3.6-plus":                  200000,
+	"deepseek/deepseek-v4-pro":              1000000,
+	"moonshotai/kimi-k2.6":                  256000,
+	"zai/glm-5":                             200000,
+	"moonshotai/kimi-k2.5":                  256000,
+	"minimax/minimax-m2.5":                  200000,
 }
 
 // catalogVision resolves the vision capability for one catalog model by its

@@ -38,12 +38,22 @@ type AccountRef struct {
 	Key      string
 	Enabled  bool
 	Provider config.ProviderKind
+	// ControlKey is the secondary credential some providers need to read the
+	// allowance (Open-Design: vela_ctrl_…). Empty for every other provider.
+	ControlKey string
 }
 
 // UsageFetcher fetches quota usage for a key. upstream.Client and
 // upstream.CommandClient implement it.
 type UsageFetcher interface {
 	Usage(ctx context.Context, key string) (Usage, error)
+}
+
+// AccountUsageFetcher is implemented by fetchers that need more than the
+// runtime key — currently Open-Design, whose allowance is read on a separate
+// control plane with a second credential. The poller prefers it when present.
+type AccountUsageFetcher interface {
+	UsageFor(ctx context.Context, acct AccountRef) (Usage, error)
 }
 
 // PollerOptions configures the quota poller.
@@ -63,6 +73,10 @@ type PollerOptions struct {
 	// CommandFetch fetches usage for Command Code accounts. When nil,
 	// commandcode accounts are skipped by the poller.
 	CommandFetch UsageFetcher
+	// OpenDesignFetch fetches usage for Open-Design accounts (the link API
+	// has no usage endpoint; the fetch validates the key and reports an empty
+	// quota). When nil, open-design accounts are skipped by the poller.
+	OpenDesignFetch UsageFetcher
 	// Logger receives poller log lines; default: log.Default().
 	Logger *log.Logger
 }
@@ -163,12 +177,11 @@ func (p *Poller) Trigger(accountID string) {
 	}
 }
 
-// TriggerAll schedules an immediate poll for every account.
+// TriggerAll schedules an immediate poll for every account, paused ones
+// included (see pollAll).
 func (p *Poller) TriggerAll() {
 	for _, a := range p.src.PollerAccounts() {
-		if a.Enabled {
-			p.Trigger(a.ID)
-		}
+		p.Trigger(a.ID)
 	}
 }
 
@@ -224,11 +237,16 @@ func (p *Poller) interval(fast bool) time.Duration {
 	return p.opts.Interval
 }
 
+// pollAll polls every account, paused ones included: the dashboard, the tray
+// and the group cards render a quota gauge for paused accounts too, so skipping
+// them leaves those gauges frozen at whatever value they held when the account
+// was paused — an account paused while exhausted kept reporting 100% for weeks
+// after its plan had refreshed. Disabled accounts are already excluded from
+// routing, so polling them costs one request per interval and keeps the display
+// honest.
 func (p *Poller) pollAll() {
 	for _, a := range p.src.PollerAccounts() {
-		if a.Enabled {
-			p.pollAccount(a.ID, false)
-		}
+		p.pollAccount(a.ID, false)
 	}
 }
 
@@ -236,7 +254,7 @@ func (p *Poller) pollAll() {
 // failures and emitting events on success/transition.
 func (p *Poller) pollAccount(id string, forced bool) {
 	acct, ok := p.findAccount(id)
-	if !ok || !acct.Enabled {
+	if !ok {
 		return
 	}
 
@@ -255,14 +273,23 @@ func (p *Poller) pollAccount(id string, forced bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	fetcher := p.fetch
-	if acct.Provider == config.ProviderCommandCode {
+	switch acct.Provider {
+	case config.ProviderCommandCode:
 		fetcher = p.opts.CommandFetch
+	case config.ProviderOpenDesign:
+		fetcher = p.opts.OpenDesignFetch
 	}
 	if fetcher == nil {
 		p.src.ApplyPollFailure(id, fmt.Errorf("no usage fetcher for provider %q", acct.Provider))
 		return
 	}
-	u, err := fetcher.Usage(ctx, acct.Key)
+	var u Usage
+	var err error
+	if af, ok := fetcher.(AccountUsageFetcher); ok {
+		u, err = af.UsageFor(ctx, acct)
+	} else {
+		u, err = fetcher.Usage(ctx, acct.Key)
+	}
 	if err != nil {
 		p.mu.Lock()
 		next := backoff * 2

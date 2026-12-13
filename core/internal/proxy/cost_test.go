@@ -11,9 +11,10 @@ func TestEstimateCostKnownModel(t *testing.T) {
 	prices := config.PriceTable{
 		"mimo-v2.5": {Model: "mimo-v2.5", In: 0.14, Out: 0.28, CacheRead: 0.0028, CacheWrite: 0},
 	}
-	// 1M input + 1M output + 1M cache-read on mimo-v2.5.
+	// 1M input (of which 1M is cache-read) + 1M output on mimo-v2.5: the cached
+	// subset is priced at the cache-read rate, the fresh remainder at input.
 	cost := estimateCost("mimo-v2.5", store.Tokens{Input: 1_000_000, Output: 1_000_000, Cached: 1_000_000}, prices)
-	if want := 0.14 + 0.28 + 0.0028; !closeEq(cost, want) {
+	if want := 0.28 + 0.0028; !closeEq(cost, want) {
 		t.Fatalf("estimateCost = %v, want %v", cost, want)
 	}
 
@@ -28,10 +29,20 @@ func TestEstimateCostCacheTokens(t *testing.T) {
 	prices := config.PriceTable{
 		"qwen3.8-max": {Model: "qwen3.8-max", In: 2.00, Out: 6.00, CacheRead: 0.25, CacheWrite: 2.50},
 	}
-	// Cached tokens price at the CacheRead rate (single merged bucket).
+	// Cached tokens price at the CacheRead rate (subset of input).
 	cost := estimateCost("qwen3.8-max", store.Tokens{Cached: 100_000}, prices)
 	if want := 100_000.0 / 1_000_000 * 0.25; !closeEq(cost, want) {
 		t.Fatalf("estimateCost cache = %v, want %v", cost, want)
+	}
+	// A cache-write bucket prices at the write rate, not the input rate.
+	cost = estimateCost("qwen3.8-max", store.Tokens{Input: 100_000, CacheWrite: 100_000}, prices)
+	if want := 100_000.0 / 1_000_000 * 2.50; !closeEq(cost, want) {
+		t.Fatalf("estimateCost cache-write = %v, want %v", cost, want)
+	}
+	// Mixed: 1M input of which 800k cached → fresh 200k at input + 800k at read.
+	cost = estimateCost("qwen3.8-max", store.Tokens{Input: 1_000_000, Cached: 800_000}, prices)
+	if want := 200_000.0/1_000_000*2.00 + 800_000.0/1_000_000*0.25; !closeEq(cost, want) {
+		t.Fatalf("estimateCost mixed = %v, want %v", cost, want)
 	}
 }
 

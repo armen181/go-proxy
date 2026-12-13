@@ -102,14 +102,15 @@ func TestServeStateJs(t *testing.T) {
 	}
 }
 
-// TestServeCssCacheHeader checks the 3600s policy for css/svg/font assets.
+// TestServeCssCacheHeader checks the revalidate-every-load policy for
+// css/svg/font assets (a cached stylesheet after an update shows stale UI).
 func TestServeCssCacheHeader(t *testing.T) {
 	rec := do(t, Handler(), http.MethodGet, "/styles.css", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /styles.css = %d, want 200", rec.Code)
 	}
-	if cc := rec.Header().Get("Cache-Control"); cc != "max-age=3600" {
-		t.Fatalf("Cache-Control = %q, want max-age=3600", cc)
+	if cc := rec.Header().Get("Cache-Control"); cc != "max-age=0" {
+		t.Fatalf("Cache-Control = %q, want max-age=0", cc)
 	}
 	if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/css") {
 		t.Fatalf("Content-Type = %q, want text/css", rec.Header().Get("Content-Type"))

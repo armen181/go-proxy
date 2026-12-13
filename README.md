@@ -183,3 +183,27 @@ See `packaging/` for platform installers:
 - **Linux:** `packaging/linux/build-deb.sh` → `.deb` (also builds the
   AppImage via `build-appimage.sh`, best-effort). Autostart:
   `~/.config/autostart/goproxy.desktop` (desktop entry for the daemon).
+
+## Agent skills API
+
+Any coding agent can discover GoProxy and configure itself with no human instructions:
+
+- `GET http://127.0.0.1:4880/skills` — machine-readable skill index (JSON)
+- `GET http://127.0.0.1:4880/skill.md` — the full Agent Skill document (markdown): base URL, auth,
+  model-id rules, discovery, endpoint map, retry semantics
+- `GET http://127.0.0.1:4880/llms.txt` — `llms.txt` pointer file
+
+Model catalogs (with `context_length`, `max_output_tokens`, `vision`, and Command Code `pricing`):
+
+- `GET http://127.0.0.1:4880/v1/models` — merged OpenCode + Command Code (scoped ids)
+- `GET http://127.0.0.1:4880/opencode-go/v1/models` — OpenCode Go only (bare ids)
+- `GET http://127.0.0.1:4880/commandcode/v1/models` — Command Code only (bare slugs)
+
+The provider-scoped base URLs (`…/opencode-go/v1`, `…/commandcode/v1`) also serve the three
+inference paths and pin routing to that provider, so each provider can get its own `baseURL` in a
+client config. A no-`/v1` alias (`…/opencode-go/models`, `…/commandcode/models`, `/models`) is
+served for legacy configs.
+
+The documents are generated from live settings (ports, proxy-token state, model catalogs), so they
+cannot go stale. They are intentionally fetchable without a proxy token — an agent needs to read
+them to learn how to authenticate.

@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"syscall"
+	"time"
 )
 
 // Controller optionally spawns a tray child process (core/cmd/goproxy-tray).
@@ -19,6 +21,7 @@ type Controller struct {
 	adminPort int
 	enabled   bool
 	cmd       *exec.Cmd
+	waitCh    chan struct{}
 	selfExe   string
 }
 
@@ -64,15 +67,23 @@ func (c *Controller) spawn() {
 	cmd.Env = append(os.Environ(), "GDK_BACKEND=x11")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	// The daemon is often started from a background shell where SIGINT is
+	// ignored, and children inherit that disposition; SIGTERM plus a
+	// parent-death signal guarantees the tray never outlives the daemon.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	if err := cmd.Start(); err != nil {
 		return
 	}
 	c.cmd = cmd
+	waitCh := make(chan struct{})
+	c.waitCh = waitCh
 	go func(proc *os.Process) {
 		_, _ = proc.Wait()
+		close(waitCh)
 		c.mu.Lock()
 		if c.cmd != nil && c.cmd.Process != nil && c.cmd.Process.Pid == proc.Pid {
 			c.cmd = nil
+			c.waitCh = nil
 		}
 		c.mu.Unlock()
 	}(cmd.Process)
@@ -81,10 +92,27 @@ func (c *Controller) spawn() {
 func (c *Controller) kill() {
 	c.mu.Lock()
 	cmd := c.cmd
+	waitCh := c.waitCh
 	c.cmd = nil
+	c.waitCh = nil
 	c.mu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(os.Interrupt)
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	if waitCh != nil {
+		select {
+		case <-waitCh:
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+	_ = cmd.Process.Kill()
+	if waitCh != nil {
+		select {
+		case <-waitCh:
+		case <-time.After(time.Second):
+		}
 	}
 }
 

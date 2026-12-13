@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,6 +10,11 @@ import (
 	"strings"
 	"time"
 )
+
+// ErrMalformedBody marks a client request body that cannot be used at all
+// (invalid JSON). It is a CLIENT error — a 400, never an upstream failure — so
+// the proxy must neither fail over to another account nor report a 502 for it.
+var ErrMalformedBody = errors.New("malformed request body")
 
 // rawCap bounds how much of an upstream error body is kept in Error.Raw (the
 // struct is JSON-friendly and can surface over the admin API / SSE; error
@@ -22,8 +28,12 @@ type Error struct {
 	StatusCode int    `json:"statusCode"`
 	Type       string `json:"type"`
 	Message    string `json:"message"`
-	LimitName  string `json:"limitName,omitempty"`
-	Workspace  string `json:"workspace,omitempty"`
+	// Cause separates an ordinary rate limit from quota exhaustion so failover
+	// policy, metrics and the UI can tell "wait" from "switch account".
+	// Values: "rate_limit", "quota_exhausted", "" (other).
+	Cause     string `json:"cause,omitempty"`
+	LimitName string `json:"limitName,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
 	// RetryAfterSecs is the value of the retry-after header, 0 if absent.
 	RetryAfterSecs int    `json:"retryAfterSecs,omitempty"`
 	Raw            string `json:"raw,omitempty"`
@@ -131,6 +141,14 @@ func ParseError(resp *http.Response, body []byte) *Error {
 	if e.Message == "" {
 		e.Message = strings.TrimSpace(string(trimmed))
 	}
+	// A GoUsageLimitError is the plan/quota wall; a bare 429 is an ordinary
+	// rate limit. Operators (and the retry policy) act differently on each.
+	switch {
+	case e.Type == "GoUsageLimitError":
+		e.Cause = "quota_exhausted"
+	case resp.StatusCode == http.StatusTooManyRequests:
+		e.Cause = "rate_limit"
+	}
 	return e
 }
 
@@ -218,6 +236,13 @@ func ParseCommandError(resp *http.Response, body []byte) *Error {
 		e.Type = "GoUsageLimitError"
 	case resp.StatusCode == http.StatusTooManyRequests:
 		e.Type = "GoUsageLimitError"
+	}
+	// Credit language marks the quota wall; a 429 without it is a plain rate
+	// limit that should be waited out rather than failed over blindly.
+	if insufficientCredits || (mentionsCredits && resp.StatusCode == http.StatusForbidden) {
+		e.Cause = "quota_exhausted"
+	} else if resp.StatusCode == http.StatusTooManyRequests {
+		e.Cause = "rate_limit"
 	}
 	return e
 }

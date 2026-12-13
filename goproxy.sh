@@ -7,6 +7,7 @@
 #
 # Commands:
 #   ./goproxy.sh build           build goproxyd
+#   ./goproxy.sh run             run in foreground (systemd ExecStart)
 #   ./goproxy.sh start           start (or restart if already running)
 #   ./goproxy.sh stop            stop gracefully (SIGTERM → SIGKILL)
 #   ./goproxy.sh restart         stop then start
@@ -33,12 +34,28 @@ DEF_DATA_DIR="${GOPROXY_DATA_DIR:-$HOME/.config/goproxy}"
 PID_FILE="$DEF_DATA_DIR/goproxyd.pid"
 LOG_FILE="$DEF_DATA_DIR/goproxyd.log"
 TOKEN_FILE="$DEF_DATA_DIR/admin-token"
+# Optional Open Design control-plane key written by scripts/open-design-login.sh.
+OD_CONTROL_KEY_FILE="$DEF_DATA_DIR/open-design-control-key"
 
 WEB_URL="http://127.0.0.1:4881/"
 HEALTH_URL="http://127.0.0.1:4881/healthz"
 
 # ----- helpers ---------------------------------------------------------------
 die() { printf '%s\n' "$*" >&2; exit 1; }
+
+# The systray C code includes <libayatana-appindicator/...>, but this host
+# ships classic libappindicator only; internal/tray/pkgconfig points at
+# /tmp/ayatana-compat with a forwarding header. /tmp is wiped on reboot, so
+# recreate the shim before every tray build.
+ensure_ayatana_shim() {
+  local shim="/tmp/ayatana-compat/libayatana-appindicator/app-indicator.h"
+  local classic="/usr/include/libappindicator3-0.1/libappindicator/app-indicator.h"
+  if [[ -f "$shim" || ! -f "$classic" ]]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$shim")"
+  printf '#pragma once\n#include <libappindicator/app-indicator.h>\n' > "$shim"
+}
 
 is_running() {
   local pid=""
@@ -49,7 +66,15 @@ is_running() {
     printf '%s' "$pid"
     return 0
   fi
-  # Stale pid file — last-ditch fallback, but not authoritative without the file.
+  # The pid file is missing or stale. Adopt a live daemon found by name so
+  # start/restart never launches a second instance (which would fail to bind
+  # while the health check happily reports the old one).
+  local alt
+  alt="$(pgrep -x goproxyd 2>/dev/null | head -1 || true)"
+  if [[ -n "${alt:-}" ]] && _is_goproxyd "$alt"; then
+    printf '%s' "$alt"
+    return 0
+  fi
   return 1
 }
 
@@ -104,15 +129,55 @@ get_token() {
   printf '%s' "$t"
 }
 
+# get_od_control_key returns the Open-Design control key from OD_CONTROL_TOKEN
+# or the file written by scripts/open-design-login.sh ("" when neither exists).
+# It is passed as a runtime flag (never persisted) and the per-account key in
+# the UI always wins over it.
+get_od_control_key() {
+  if [[ -n "${OD_CONTROL_TOKEN:-}" ]]; then
+    printf '%s' "$OD_CONTROL_TOKEN"
+    return 0
+  fi
+  if [[ -f "$OD_CONTROL_KEY_FILE" ]]; then
+    tr -d ' \t\r\n' < "$OD_CONTROL_KEY_FILE" 2>/dev/null || true
+  fi
+}
+
+# True when a usable systemd user instance exists AND the goproxy unit is
+# installed+enabled. In that case systemd is the single supervisor: start/stop
+# delegate to systemctl instead of spawning an unsupervised nohup process
+# (that race is how a daemon death used to go unnoticed).
+_systemd_owns() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl --user show-environment >/dev/null 2>&1 || return 1
+  [[ -f "$HOME/.config/systemd/user/goproxy.service" ]] || return 1
+  systemctl --user is-enabled goproxy.service >/dev/null 2>&1
+}
+
+_wait_health() {
+  local i
+  for i in $(seq 1 20); do
+    if curl -fsS -o /dev/null "$HEALTH_URL" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
 needs_rebuild() {
   [[ -x "$BIN_PATH" ]] || return 0
-  if find "$CORE_DIR" -name '*.go' -newer "$BIN_PATH" -print -quit 2>/dev/null | grep -q .; then
+  # Watch Go sources AND the embedded web assets (internal/web/web/*) — a
+  # change under web/ only takes effect after a rebuild because the SPA is
+  # embedded into the binary.
+  if find "$CORE_DIR" \( -name '*.go' -o -path '*/internal/web/web/*' \) -newer "$BIN_PATH" -print -quit 2>/dev/null | grep -q .; then
     return 0
   fi
   return 1
 }
 
 cmd_build() {
+  ensure_ayatana_shim
   echo "[goproxy] building goproxyd..."
   if [[ "${GOPROXY_SKIP_VET:-0}" != "1" ]]; then
     ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$CORE_DIR/internal/tray/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
@@ -137,13 +202,19 @@ cmd_run() {
     cmd_build
   fi
   [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
-  local tok
+  local tok od_key
   tok="$(get_token)"
+  od_key="$(get_od_control_key)"
   mkdir -p "$DEF_DATA_DIR"
+  local od_args=()
+  if [[ -n "$od_key" ]]; then
+    od_args=(--open-design-control-api-key "$od_key")
+  fi
   exec "$BIN_PATH" \
     --config "$DEF_CONFIG" \
     --data-dir "$DEF_DATA_DIR" \
-    --admin-token "$tok"
+    --admin-token "$tok" \
+    "${od_args[@]}"
 }
 
 cmd_start() {
@@ -156,19 +227,45 @@ cmd_start() {
     cmd_build
   fi
   [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
-  local tok
+  if _systemd_owns; then
+    # systemd supervises (Restart=always): route through it so the daemon is
+    # tracked and auto-restarted if it dies.
+    echo "[goproxy] starting via systemd (goproxy.service)..."
+    systemctl --user restart goproxy.service 2>/dev/null || systemctl --user start goproxy.service
+    echo "[goproxy] waiting for $HEALTH_URL ..."
+    if ! _wait_health; then
+      echo "[goproxy] systemd state:" >&2
+      systemctl --user status goproxy.service --no-pager -n 15 >&2 || true
+      tail -n 20 "$LOG_FILE" >&2 || true
+      die "[goproxy] daemon did not become healthy (check $LOG_FILE)"
+    fi
+    local sys_pid
+    sys_pid="$(systemctl --user show -p MainPID --value goproxy.service 2>/dev/null || true)"
+    echo "[goproxy] up (PID ${sys_pid:-?}, systemd) → $WEB_URL"
+    return 0
+  fi
+  local tok od_key
   tok="$(get_token)"
+  od_key="$(get_od_control_key)"
   mkdir -p "$DEF_DATA_DIR"
+  local od_args=()
+  if [[ -n "$od_key" ]]; then
+    od_args=(--open-design-control-api-key "$od_key")
+  fi
   echo "[goproxy] starting goproxyd..."
   echo "[goproxy]   web UI:     $WEB_URL"
   echo "[goproxy]   token file: $TOKEN_FILE"
   echo "[goproxy]   data dir:   $DEF_DATA_DIR"
   echo "[goproxy]   log:        $LOG_FILE"
+  if [[ -n "$od_key" ]]; then
+    echo "[goproxy]   open-design control key: $OD_CONTROL_KEY_FILE"
+  fi
   # shellcheck disable=SC2086
   nohup "$BIN_PATH" \
     --config "$DEF_CONFIG" \
     --data-dir "$DEF_DATA_DIR" \
     --admin-token "$tok" \
+    "${od_args[@]}" \
     >>"$LOG_FILE" 2>&1 &
   local pid="$!"
   printf '%s' "$pid" > "$PID_FILE"
@@ -177,17 +274,30 @@ cmd_start() {
   local i
   for i in $(seq 1 20); do
     if curl -fsS -o /dev/null "$HEALTH_URL" 2>/dev/null; then
+      if ! kill -0 "$pid" 2>/dev/null; then
+        echo "[goproxy] daemon exited during startup (PID $pid); last 20 log lines:" >&2
+        tail -n 20 "$LOG_FILE" >&2 || true
+        rm -f "$PID_FILE"
+        die "[goproxy] startup failed (check $LOG_FILE)"
+      fi
       echo "[goproxy] up (PID $pid) → $WEB_URL"
       return 0
     fi
     sleep 0.5
   done
+  if ! kill -0 "$pid" 2>/dev/null; then
+    rm -f "$PID_FILE"
+  fi
   echo "[goproxy] health check failed after 10s; last 20 log lines:" >&2
   tail -n 20 "$LOG_FILE" >&2 || true
   die "[goproxy] daemon did not become healthy (check $LOG_FILE)"
 }
 
 cmd_stop() {
+  if _systemd_owns; then
+    echo "[goproxy] stopping goproxy.service (systemd)..."
+    systemctl --user stop goproxy.service 2>/dev/null || true
+  fi
   local pid=""
   if [[ -f "$PID_FILE" ]]; then
     pid="$(tr -d ' \t\r\n' < "$PID_FILE" 2>/dev/null || true)"
@@ -196,8 +306,12 @@ cmd_stop() {
     # Fallback: any goproxyd process for this user with this binary path or name.
     pid="$(pgrep -x goproxyd 2>/dev/null | head -1 || true)"
     if [[ -z "${pid:-}" ]]; then
-      echo "[goproxy] not running"
       rm -f "$PID_FILE"
+      if _systemd_owns; then
+        echo "[goproxy] stopped"
+      else
+        echo "[goproxy] not running"
+      fi
       return 0
     fi
   fi
@@ -261,6 +375,9 @@ cmd_status() {
     echo "[goproxy] running (PID $pid, up $up)"
     echo "[goproxy]   web UI: $WEB_URL"
     echo "[goproxy]   proxy:  http://127.0.0.1:4880/"
+    if _systemd_owns && systemctl --user is-active goproxy.service >/dev/null 2>&1; then
+      echo "[goproxy]   systemd: goproxy.service active (Restart=always)"
+    fi
     return 0
   fi
   # Also report a pgrep hit without a matching pid file (e.g. manual launch).
@@ -271,6 +388,9 @@ cmd_status() {
     return 0
   fi
   echo "[goproxy] not running"
+  if _systemd_owns; then
+    echo "[goproxy] systemd: $(systemctl --user is-active goproxy.service 2>/dev/null || echo unknown) (goproxy.service)"
+  fi
   return 3
 }
 
@@ -321,9 +441,14 @@ cmd_autostart() {
 
 _autostart_enable() {
   _autostart_write_systemd
-  if command -v systemctl >/dev/null 2>&1; then
+  if systemctl --user show-environment >/dev/null 2>&1; then
     systemctl --user daemon-reload 2>/dev/null || true
     systemctl --user enable goproxy.service 2>/dev/null || true
+    # systemd supervises and restarts the daemon (Restart=always). An XDG
+    # autostart entry would race it with an unsupervised nohup instance, so
+    # drop it — two supervisors is how the daemon silently disappeared before.
+    rm -f "$HOME/.config/autostart/goproxy.desktop"
+    return 0
   fi
   _autostart_write_desktop
 }
@@ -361,7 +486,7 @@ _autostart_status() {
     echo "[goproxy] XDG autostart: installed ($HOME/.config/autostart/goproxy.desktop)"
     on=1
   else
-    echo "[goproxy] XDG autostart: not installed"
+    echo "[goproxy] XDG autostart: not installed (systemd supervises; none needed)"
   fi
   if [[ "$on" -eq 1 ]]; then
     echo "[goproxy] autostart: ON (daemon will start on next login)"
@@ -381,8 +506,12 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=$ROOT_DIR/goproxy.sh run
-Restart=on-failure
+Restart=always
 RestartSec=5s
+# Keep the daemon log where ./goproxy.sh logs expects it (journald would
+# otherwise capture it and leave the log file stale).
+StandardOutput=append:$LOG_FILE
+StandardError=append:$LOG_FILE
 
 [Install]
 WantedBy=default.target
@@ -408,12 +537,13 @@ Usage: goproxy.sh <command> [args]
 
 Commands:
   build             Build goproxyd (go vet + go build)
+  run               Run in foreground (for systemd ExecStart; builds if needed)
   start             Start the daemon (restarts if already running); waits for /healthz
   stop              Stop the daemon (SIGTERM → SIGKILL fallback)
   restart           Stop then start
   status            Show running/stopped, PID and uptime
   logs [N|follow]   Tail the daemon log (default 100 lines; `follow` for -f)
-  autostart on|off  Enable/disable auto-start on login (systemd + XDG)
+  autostart on|off  Enable/disable auto-start (systemd user service; Restart=always)
   autostart status  Show whether autostart is enabled (default)
   help              Show this help
 
@@ -421,12 +551,14 @@ Env:
   GOPROXY_CONFIG       Config path  (default: ~/.config/goproxy/config.json)
   GOPROXY_DATA_DIR     Data dir     (default: ~/.config/goproxy)
   GOPROXY_ADMIN_TOKEN  Admin token  (default: ~/.config/goproxy/admin-token, auto-created)
+  OD_CONTROL_TOKEN     Open-Design control key (vela_ctrl_…) passed to the daemon
   GOPROXY_SKIP_VET=1   Skip `go vet` during build
 EOF
 }
 
 case "${1:-help}" in
   build)    cmd_build ;;
+  run)      cmd_run ;;
   start)    cmd_start ;;
   stop)     cmd_stop ;;
   restart)  cmd_restart ;;

@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -26,8 +27,8 @@ const CommandBaseURL = "https://api.commandcode.ai"
 
 // CommandVersion is the x-command-code-version header value the gateway
 // requires (any value >= 0.18.10 works; below that it returns
-// upgrade_required).
-const CommandVersion = "1.14.1"
+// upgrade_required). Kept in lockstep with the installed Command Code CLI.
+const CommandVersion = "1.74.0"
 
 // commandModelsCacheTTL is how long the probed model catalog is cached.
 const commandModelsCacheTTL = 4 * time.Hour
@@ -122,16 +123,16 @@ type commandCredits struct {
 		Limited  *flexBool `json:"limited"`
 		Exceeded *flexBool `json:"exceeded"`
 		FiveHour struct {
-			Used     float64 `json:"used"`
-			Cap      float64 `json:"cap"`
+			Used     float64  `json:"used"`
+			Cap      float64  `json:"cap"`
 			Exceeded flexBool `json:"exceeded"`
-			ResetAt  int64   `json:"resetAt"` // epoch milliseconds
+			ResetAt  int64    `json:"resetAt"` // epoch milliseconds
 		} `json:"fiveHour"`
 		Weekly struct {
-			Used     float64 `json:"used"`
-			Cap      float64 `json:"cap"`
+			Used     float64  `json:"used"`
+			Cap      float64  `json:"cap"`
 			Exceeded flexBool `json:"exceeded"`
-			ResetAt  int64   `json:"resetAt"` // epoch milliseconds
+			ResetAt  int64    `json:"resetAt"` // epoch milliseconds
 		} `json:"weekly"`
 	} `json:"windowLimits"`
 }
@@ -189,40 +190,119 @@ func commandWindow(used, cap float64, exceeded bool, resetMs int64) quota.Window
 	return w
 }
 
-// Usage fetches the quota view for a key from GET /alpha/billing/credits.
+// commandSubscriptionData is the live shape of GET
+// /alpha/billing/subscriptions: the active plan and its billing period.
+type commandSubscriptionData struct {
+	Status           string `json:"status"`
+	PlanID           string `json:"planId"`
+	CurrentPeriodEnd string `json:"currentPeriodEnd"`
+}
+
+// commandSubscription wraps the subscriptions payload ({"success":true,
+// "data":{...}}).
+type commandSubscription struct {
+	Data *commandSubscriptionData `json:"data"`
+}
+
+// commandPlanMonthlyCredits maps a plan id to the plan's monthly credit
+// allowance, mirroring the CLI's plan table (dist/cli.mjs: Xn).
+var commandPlanMonthlyCredits = map[string]float64{
+	"individual-go":       10,
+	"individual-goat":     70,
+	"individual-pro":      30,
+	"individual-pro-v1":   80,
+	"individual-provider": 15,
+	"individual-max":      150,
+	"individual-ultra":    300,
+	"teams-pro":           40,
+}
+
+// planMonthlyCredits resolves a plan id to its monthly credit allowance the way
+// the CLI does: lowercase, underscores → dashes, then longest matching prefix
+// (so "individual-pro-v1" wins over "individual-pro").
+func planMonthlyCredits(planID string) (float64, bool) {
+	id := strings.ToLower(strings.ReplaceAll(planID, "_", "-"))
+	best := ""
+	for plan := range commandPlanMonthlyCredits {
+		if strings.HasPrefix(id, plan) && len(plan) > len(best) {
+			best = plan
+		}
+	}
+	if best == "" {
+		return 0, false
+	}
+	return commandPlanMonthlyCredits[best], true
+}
+
+// monthlyWindow derives the monthly window the way the CLI does
+// (projectUsageView in dist/cli.mjs). When the subscription is active and the
+// plan is known the pool is plan-anchored: max(plan monthly credits, remaining
+// monthly credits) + purchased + free, and the percent is
+// (pool − remaining) / pool — the gateway's monthlyCredits is the REMAINING
+// balance, not the allowance, so anchoring on it alone understates the pool
+// whenever spend history is unavailable. Otherwise it falls back to the usage
+// summary (billing-period spend + remaining).
+func (c *CommandClient) monthlyWindow(ctx context.Context, key string, credits *commandCredits) quota.Window {
+	remaining := credits.Credits.MonthlyCredits + credits.Credits.PurchasedCredits + credits.Credits.FreeCredits
+
+	if sub, err := c.fetchSubscription(ctx, key); err == nil && sub != nil {
+		planCredits, known := planMonthlyCredits(sub.PlanID)
+		if known && strings.EqualFold(sub.Status, "active") {
+			pool := planCredits
+			if credits.Credits.MonthlyCredits > pool {
+				// A balance above the plan's allowance (top-up credits) is the
+				// real pool, matching the CLI's max(planCredits, remaining).
+				pool = credits.Credits.MonthlyCredits
+			}
+			pool += credits.Credits.PurchasedCredits + credits.Credits.FreeCredits
+			w := quota.Window{Status: "ok", Allowance: pool}
+			switch {
+			case remaining <= 0:
+				w.Status = "rate-limited"
+				w.Percent = 100
+			case remaining >= pool:
+				// Balance at or above the pool: nothing spent yet.
+				w.Percent = 0
+			default:
+				w.Percent = (pool - remaining) / pool * 100
+			}
+			if end, err := time.Parse(time.RFC3339, sub.CurrentPeriodEnd); err == nil {
+				w.ResetsAt = end
+			}
+			return w
+		}
+	}
+
+	// No active, recognized subscription: billing-period spend from the usage
+	// summary against the remaining balance. Best-effort — if the summary fails
+	// the balance alone is all we can report.
+	spent, summaryErr := c.fetchMonthlySpend(ctx, key)
+	if remaining <= 0 {
+		return quota.Window{Status: "rate-limited", Percent: 100, Allowance: remaining}
+	}
+	w := quota.Window{Status: "ok", Allowance: remaining}
+	if summaryErr == nil {
+		w.Percent = spent / (spent + remaining) * 100
+		w.Allowance = spent + remaining
+	}
+	return w
+}
+
+// Usage fetches the quota view for a key from GET /alpha/billing/credits,
+// GET /alpha/billing/subscriptions and (as a fallback) GET /alpha/usage/summary.
 // Mapping (documented in ARCHITECTURE.md §2.2-equivalent):
 //
 //	rolling → fiveHour window (used/cap, reset at resetAt)
 //	weekly  → weekly window (used/cap, reset at resetAt)
-//	monthly → percent = spent / (spent + remaining) × 100 where spent comes
-//	          from GET /alpha/usage/summary (totalCost) and remaining from the
-//	          credits balance. Status "rate-limited"/100 when the balance is
-//	          exhausted or the account is below threshold.
+//	monthly → plan-anchored pool when the subscription is active (see
+//	          monthlyWindow), else billing-period spend + remaining balance.
 //
 // The fiveHour/weekly windows carry the real routing signal; the monthly
-// window reflects the billing-period spend against the total allowance.
+// window reflects the billing-period spend against the plan allowance.
 func (c *CommandClient) Usage(ctx context.Context, key string) (quota.Usage, error) {
 	credits, err := c.fetchCredits(ctx, key)
 	if err != nil {
 		return quota.Usage{}, err
-	}
-	// Monthly spend from the usage summary (billing-period basis). Best-effort:
-	// if the summary fails we fall back to the credits balance alone.
-	spent, summaryErr := c.fetchMonthlySpend(ctx, key)
-
-	remaining := credits.Credits.MonthlyCredits + credits.Credits.PurchasedCredits + credits.Credits.FreeCredits
-	monthlyStatus := "ok"
-	monthlyPercent := 0.0
-	monthlyAllowance := remaining // default: no spend info → allowance = remaining
-	if remaining <= 0 || credits.Credits.BelowThreshold {
-		monthlyStatus = "rate-limited"
-		monthlyPercent = 100
-	} else if summaryErr == nil && spent >= 0 {
-		total := spent + remaining
-		if total > 0 {
-			monthlyPercent = spent / total * 100
-			monthlyAllowance = total
-		}
 	}
 
 	return quota.Usage{
@@ -238,8 +318,35 @@ func (c *CommandClient) Usage(ctx context.Context, key string) (quota.Usage, err
 			credits.WindowLimits.Weekly.Exceeded.Bool(),
 			credits.WindowLimits.Weekly.ResetAt,
 		),
-		Monthly: quota.Window{Status: monthlyStatus, Percent: monthlyPercent, Allowance: monthlyAllowance},
+		Monthly: c.monthlyWindow(ctx, key, credits),
 	}, nil
+}
+
+// fetchSubscription returns GET /alpha/billing/subscriptions. Best-effort: the
+// monthly window falls back to the usage summary when it fails.
+func (c *CommandClient) fetchSubscription(ctx context.Context, key string) (*commandSubscriptionData, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/alpha/billing/subscriptions", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, ParseCommandError(resp, body)
+	}
+	var payload commandSubscription
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode commandcode subscription: %w", err)
+	}
+	if payload.Data == nil {
+		return nil, errors.New("commandcode subscription: no data")
+	}
+	return payload.Data, nil
 }
 
 // commandUsageSummary is the live shape of GET /alpha/usage/summary.
@@ -369,6 +476,12 @@ type CommandCatalogEntry struct {
 	// metadata (see visionModels in command_goat.go); a probe can refine it
 	// later.
 	Vision bool `json:"vision,omitempty"`
+	// ContextWindow is the upstream context window in tokens (0 = unknown);
+	// verified against the live provider catalog.
+	ContextWindow int `json:"contextWindow,omitempty"`
+	// MaxOutput is the default max_tokens this proxy sends when the caller
+	// omits one (the gateway has no default of its own).
+	MaxOutput int `json:"maxOutput,omitempty"`
 }
 
 // CommandCatalog returns the full GOAT-plan Command Code model catalog (all
@@ -378,16 +491,18 @@ func (c *CommandClient) CommandCatalog() []CommandCatalogEntry {
 	out := make([]CommandCatalogEntry, 0, len(commandCatalog))
 	for _, m := range commandCatalog {
 		out = append(out, CommandCatalogEntry{
-			Slug:       m.Slug,
-			Name:       m.Name,
-			Input:      m.Input,
-			Output:     m.Output,
-			CacheRead:  m.CacheRead,
-			CacheWrite: m.CacheWrite,
-			Monthly:    m.Monthly,
-			PeakInput:  m.PeakInput,
-			PeakOutput: m.PeakOutput,
-			Vision:     catalogVision(m.Slug),
+			Slug:          m.Slug,
+			Name:          m.Name,
+			Input:         m.Input,
+			Output:        m.Output,
+			CacheRead:     m.CacheRead,
+			CacheWrite:    m.CacheWrite,
+			Monthly:       m.Monthly,
+			PeakInput:     m.PeakInput,
+			PeakOutput:    m.PeakOutput,
+			Vision:        catalogVision(m.Slug),
+			ContextWindow: goatContextWindows[m.Slug],
+			MaxOutput:     defaultMaxOutputTokens,
 		})
 	}
 	return out
@@ -518,7 +633,7 @@ func (c *CommandClient) probeModel(ctx context.Context, key, slug string) bool {
 // CommandCode headers. The returned *http.Request is unexecuted; callers use
 // Do (the response body is the gateway NDJSON stream).
 func (c *CommandClient) NewGenerateRequest(ctx context.Context, body []byte, key string) (*http.Request, error) {
-	gatewayBody, threadID, err := ConvertOpenAIRequest(body)
+	gatewayBody, threadID, nameRestore, err := ConvertOpenAIRequestMapped(body)
 	if err != nil {
 		return nil, err
 	}
@@ -531,10 +646,29 @@ func (c *CommandClient) NewGenerateRequest(ctx context.Context, body []byte, key
 	req.Header.Set("User-Agent", "cli")
 	req.Header.Set("x-command-code-version", CommandVersion)
 	req.Header.Set("x-cli-environment", "prod")
+	// Parity with the Command Code CLI: proxied traffic must not enable
+	// server-side taste learning or co-flags.
+	req.Header.Set("x-taste-learning", "false")
+	req.Header.Set("x-co-flag", "false")
 	if threadID != "" {
 		req.Header.Set("x-session-id", threadID)
 	}
+	if len(nameRestore) > 0 {
+		req = req.WithContext(context.WithValue(req.Context(), toolNameRestoreKey{}, nameRestore))
+	}
 	return req, nil
+}
+
+type toolNameRestoreKey struct{}
+
+// ToolNameRestore returns the wire→client tool-name map attached to a request
+// built by NewGenerateRequest (nil when no tool name was bounded).
+func ToolNameRestore(req *http.Request) map[string]string {
+	if req == nil {
+		return nil
+	}
+	m, _ := req.Context().Value(toolNameRestoreKey{}).(map[string]string)
+	return m
 }
 
 // Do executes a prepared request (used by the proxy's inference path).

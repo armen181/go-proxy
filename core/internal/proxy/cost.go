@@ -27,8 +27,25 @@ func estimateCost(model string, tokens store.Tokens, prices config.PriceTable) f
 	if !ok {
 		return float64(tokens.Input+tokens.Output) / 1_000_000 * 0.5
 	}
+	// Cache reads/writes are SUBSETS of Input: price the fresh remainder at the
+	// input rate, the cache buckets at their own rates, so a cache-heavy turn is
+	// never billed twice. A missing cache price falls back to the input rate
+	// rather than silently making those tokens free.
+	fresh := tokens.Input - tokens.Cached - tokens.CacheWrite
+	if fresh < 0 {
+		fresh = 0
+	}
+	cacheReadPrice := row.CacheRead
+	if cacheReadPrice == 0 && tokens.Cached > 0 {
+		cacheReadPrice = row.In
+	}
+	cacheWritePrice := row.CacheWrite
+	if cacheWritePrice == 0 && tokens.CacheWrite > 0 {
+		cacheWritePrice = row.In
+	}
 	perM := 1_000_000.0
-	return float64(tokens.Input)/perM*row.In +
+	return float64(fresh)/perM*row.In +
 		float64(tokens.Output)/perM*row.Out +
-		float64(tokens.Cached)/perM*row.CacheRead
+		float64(tokens.Cached)/perM*cacheReadPrice +
+		float64(tokens.CacheWrite)/perM*cacheWritePrice
 }

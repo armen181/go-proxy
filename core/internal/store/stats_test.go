@@ -23,7 +23,7 @@ func TestBuildStats(t *testing.T) {
 	if s.TotalRequests != 3 {
 		t.Fatalf("TotalRequests = %d, want 3", s.TotalRequests)
 	}
-	if s.TotalTokens != 100+50+10+200+100+50+25 {
+	if s.TotalTokens != 100+50+200+100+50+25 {
 		t.Fatalf("TotalTokens = %d", s.TotalTokens)
 	}
 	if s.ErrorRequests != 1 {
@@ -73,6 +73,30 @@ func TestBuildStatsEmpty(t *testing.T) {
 	s := BuildStats(nil, time.Time{})
 	if s.TotalRequests != 0 || s.PerUser == nil || s.PerModel == nil {
 		t.Fatalf("empty stats = %+v", s)
+	}
+}
+
+// TestBuildStatsCacheAccounting: totals never double-count cached tokens, and
+// the hit rate averages only over cache-observed requests.
+func TestBuildStatsCacheAccounting(t *testing.T) {
+	base := time.Now().Add(-time.Minute)
+	recs := []RequestRecord{
+		{Time: base, Model: "m", Status: 200, Tokens: Tokens{Input: 1000, Output: 50, Cached: 800, Reported: true, CacheProvenance: CacheObserved}},
+		{Time: base.Add(time.Second), Model: "m", Status: 200, Tokens: Tokens{Input: 500, Output: 10, Reported: true, CacheProvenance: CacheSynthesized}},
+		{Time: base.Add(2 * time.Second), Model: "m", Status: 200, Tokens: Tokens{Input: 100, Output: 5, Reported: true, CacheProvenance: CacheUnknown}},
+	}
+	s := BuildStats(recs, time.Time{})
+	if s.TotalTokens != 1050+510+105 {
+		t.Fatalf("TotalTokens = %d, want %d (cached must not be re-added)", s.TotalTokens, 1050+510+105)
+	}
+	if s.CacheReadTokens != 800 || s.CacheWriteTokens != 0 {
+		t.Fatalf("cache decomposition = read %d write %d", s.CacheReadTokens, s.CacheWriteTokens)
+	}
+	if s.CacheObservedRequests != 1 || s.CacheSynthesizedRequests != 1 || s.CacheUnknownRequests != 1 {
+		t.Fatalf("provenance counts = %d/%d/%d", s.CacheObservedRequests, s.CacheSynthesizedRequests, s.CacheUnknownRequests)
+	}
+	if s.CacheHitRate == nil || *s.CacheHitRate != 0.8 {
+		t.Fatalf("CacheHitRate = %v, want 0.8 (800/1000, observed only)", s.CacheHitRate)
 	}
 }
 

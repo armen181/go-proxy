@@ -1585,3 +1585,94 @@ func TestTransportRetryExhausted(t *testing.T) {
 		t.Fatalf("upstream attempts = %d, want 3 (initial + 2 retries)", got)
 	}
 }
+
+// --- OpenCode identity headers (F4) ---
+
+// TestApplyOpenCodeIdentityFillsGaps: the Zen Go edge rejects a request with
+// `400 MissingSessionID` unless it carries x-opencode-session. Clients other
+// than the opencode CLI (Codex speaks the responses API) send none of the
+// x-opencode-* headers, so the proxy must supply them.
+func TestApplyOpenCodeIdentityFillsGaps(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodPost, "https://example.test/v1/chat/completions", nil)
+	applyOpenCodeIdentity(req, []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}]}`))
+
+	for _, h := range []string{"x-opencode-session", "x-opencode-project", "x-opencode-client", "x-opencode-request"} {
+		if req.Header.Get(h) == "" {
+			t.Fatalf("header %s not filled in", h)
+		}
+	}
+	if !strings.HasPrefix(req.Header.Get("x-opencode-session"), "goproxy-") {
+		t.Fatalf("session = %q, want a goproxy- prefix", req.Header.Get("x-opencode-session"))
+	}
+}
+
+// TestApplyOpenCodeIdentityPreservesClientHeaders: headers the opencode CLI
+// sent itself are passed through untouched; only gaps are filled.
+func TestApplyOpenCodeIdentityPreservesClientHeaders(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodPost, "https://example.test/v1/chat/completions", nil)
+	req.Header.Set("x-opencode-session", "sess-from-cli")
+	req.Header.Set("x-opencode-project", "my-project")
+	req.Header.Set("x-opencode-request", "req-from-cli")
+	req.Header.Set("x-opencode-client", "opencode-cli")
+
+	applyOpenCodeIdentity(req, []byte(`{"model":"m"}`))
+
+	for h, want := range map[string]string{
+		"x-opencode-session": "sess-from-cli",
+		"x-opencode-project": "my-project",
+		"x-opencode-request": "req-from-cli",
+		"x-opencode-client":  "opencode-cli",
+	} {
+		if got := req.Header.Get(h); got != want {
+			t.Fatalf("%s = %q, want %q", h, got, want)
+		}
+	}
+}
+
+// TestApplyOpenCodeIdentityFillsMissingOnly: a partially-populated request gets
+// exactly the missing headers.
+func TestApplyOpenCodeIdentityFillsMissingOnly(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodPost, "https://example.test/v1/chat/completions", nil)
+	req.Header.Set("x-opencode-project", "given")
+	applyOpenCodeIdentity(req, []byte(`{"model":"m"}`))
+	if got := req.Header.Get("x-opencode-project"); got != "given" {
+		t.Fatalf("project = %q, want given", got)
+	}
+	if req.Header.Get("x-opencode-session") == "" {
+		t.Fatal("session not filled")
+	}
+}
+
+// TestOpenCodeSessionIDStableAcrossTurns: the edge uses the session id for
+// prompt-cache routing, so it must stay identical as a conversation grows and
+// differ between conversations.
+func TestOpenCodeSessionIDStableAcrossTurns(t *testing.T) {
+	turn1 := `{"model":"m","messages":[{"role":"user","content":"hello"}]}`
+	turn2 := `{"model":"m","messages":[` +
+		`{"role":"user","content":"hello"},` +
+		`{"role":"assistant","content":"hi"},` +
+		`{"role":"user","content":"more"}]}`
+	if openCodeSessionID([]byte(turn1)) != openCodeSessionID([]byte(turn2)) {
+		t.Fatal("session id changed as the history grew")
+	}
+
+	other := `{"model":"m","messages":[{"role":"user","content":"a different conversation"}]}`
+	if openCodeSessionID([]byte(turn1)) == openCodeSessionID([]byte(other)) {
+		t.Fatal("different conversations share a session id")
+	}
+
+	// A different model is a different session too.
+	otherModel := `{"model":"other","messages":[{"role":"user","content":"hello"}]}`
+	if openCodeSessionID([]byte(turn1)) == openCodeSessionID([]byte(otherModel)) {
+		t.Fatal("different models share a session id")
+	}
+
+	// Responses shape (input array) is supported.
+	if id := openCodeSessionID([]byte(`{"model":"m","input":[{"role":"user","content":"hello"}]}`)); id == "" {
+		t.Fatal("responses-shaped body produced no id")
+	}
+	// Unparseable bodies still yield a usable id.
+	if id := openCodeSessionID([]byte("not json at all")); id == "" || !strings.HasPrefix(id, "goproxy-") {
+		t.Fatalf("garbage body produced %q", id)
+	}
+}

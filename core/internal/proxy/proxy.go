@@ -37,6 +37,9 @@ type Options struct {
 	// Command is the Command Code gateway client (nil disables the
 	// commandcode provider on the inference path).
 	Command *upstream.CommandClient
+	// OpenDesign is the Open-Design AMR link client (nil disables the
+	// open-design provider on the inference path).
+	OpenDesign *upstream.OpenDesignClient
 	// Users is the API user registry used to attribute requests to users by
 	// their bearer token (may be nil — requests then have no user).
 	Users *users.Registry
@@ -167,12 +170,177 @@ func (s *Server) Handler() http.Handler { return s.handler }
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
+	// Agent skills: discoverable documentation any coding agent can fetch to
+	// understand and configure itself against this proxy.
+	mux.HandleFunc("/skills", s.handleSkillsIndex)
+	mux.HandleFunc("/skills.json", s.handleSkillsIndex)
+	mux.HandleFunc("/skill.md", s.handleSkillMD)
+	mux.HandleFunc("/llms.txt", s.handleLLMsTxt)
+	// Provider-scoped base URLs: each provider gets its own /v1 surface (model
+	// list + inference) so a client can configure one base URL per provider and
+	// routing is pinned by the path. The merged /v1 surface stays for clients
+	// that want the whole catalog in one place.
+	mux.HandleFunc("/opencode-go/v1/models", s.handleProviderModels(config.ProviderOpenCode))
+	mux.HandleFunc("/opencode-go/models", s.handleProviderModels(config.ProviderOpenCode))
+	mux.HandleFunc("/opencode-go/v1/responses", s.handleProviderInference(config.ProviderOpenCode, upstream.AuthBearer))
+	mux.HandleFunc("/opencode-go/v1/chat/completions", s.handleProviderInference(config.ProviderOpenCode, upstream.AuthBearer))
+	mux.HandleFunc("/opencode-go/v1/messages", s.handleProviderInference(config.ProviderOpenCode, upstream.AuthXAPIKey))
+	mux.HandleFunc("/opencode-go/responses", s.handleProviderInference(config.ProviderOpenCode, upstream.AuthBearer))
+	mux.HandleFunc("/opencode-go/chat/completions", s.handleProviderInference(config.ProviderOpenCode, upstream.AuthBearer))
+	mux.HandleFunc("/opencode-go/messages", s.handleProviderInference(config.ProviderOpenCode, upstream.AuthXAPIKey))
+	mux.HandleFunc("/commandcode/v1/models", s.handleProviderModels(config.ProviderCommandCode))
+	mux.HandleFunc("/commandcode/models", s.handleProviderModels(config.ProviderCommandCode))
+	mux.HandleFunc("/commandcode/v1/responses", s.handleProviderInference(config.ProviderCommandCode, upstream.AuthBearer))
+	mux.HandleFunc("/commandcode/v1/chat/completions", s.handleProviderInference(config.ProviderCommandCode, upstream.AuthBearer))
+	mux.HandleFunc("/commandcode/v1/messages", s.handleProviderInference(config.ProviderCommandCode, upstream.AuthXAPIKey))
+	mux.HandleFunc("/commandcode/responses", s.handleProviderInference(config.ProviderCommandCode, upstream.AuthBearer))
+	mux.HandleFunc("/commandcode/chat/completions", s.handleProviderInference(config.ProviderCommandCode, upstream.AuthBearer))
+	mux.HandleFunc("/commandcode/messages", s.handleProviderInference(config.ProviderCommandCode, upstream.AuthXAPIKey))
+	mux.HandleFunc("/open-design/v1/models", s.handleProviderModels(config.ProviderOpenDesign))
+	mux.HandleFunc("/open-design/models", s.handleProviderModels(config.ProviderOpenDesign))
+	mux.HandleFunc("/open-design/v1/responses", s.handleProviderInference(config.ProviderOpenDesign, upstream.AuthBearer))
+	mux.HandleFunc("/open-design/v1/chat/completions", s.handleProviderInference(config.ProviderOpenDesign, upstream.AuthBearer))
+	mux.HandleFunc("/open-design/v1/messages", s.handleProviderInference(config.ProviderOpenDesign, upstream.AuthBearer))
+	mux.HandleFunc("/open-design/responses", s.handleProviderInference(config.ProviderOpenDesign, upstream.AuthBearer))
+	mux.HandleFunc("/open-design/chat/completions", s.handleProviderInference(config.ProviderOpenDesign, upstream.AuthBearer))
+	mux.HandleFunc("/open-design/messages", s.handleProviderInference(config.ProviderOpenDesign, upstream.AuthBearer))
 	mux.HandleFunc("/v1/models", s.handleModels)
+	// Legacy clients that point a provider baseURL at the proxy without /v1
+	// fetch <base>/models; serve the merged catalog instead of forwarding the
+	// unknown path upstream (which answered 404 HTML).
+	mux.HandleFunc("/models", s.handleModels)
 	mux.HandleFunc("/v1/responses", s.handleInference(upstream.AuthBearer, true))
 	mux.HandleFunc("/v1/chat/completions", s.handleInference(upstream.AuthBearer, true))
 	mux.HandleFunc("/v1/messages", s.handleInference(upstream.AuthXAPIKey, true))
 	mux.HandleFunc("/", s.handleInference(upstream.AuthBearer, false))
 	return mux
+}
+
+// providerPathPrefix is the URL prefix of a provider-scoped base URL.
+func providerPathPrefix(kind config.ProviderKind) string {
+	switch kind {
+	case config.ProviderCommandCode:
+		return "/commandcode"
+	case config.ProviderOpenDesign:
+		return "/open-design"
+	default:
+		return "/opencode-go"
+	}
+}
+
+// handleProviderModels serves GET {prefix}/v1/models: only that provider's
+// models, with bare ids (the base URL already pins the provider, so no scoped
+// prefix is needed and opencode displays clean ids).
+func (s *Server) handleProviderModels(kind config.ProviderKind) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var data []any
+		switch kind {
+		case config.ProviderCommandCode:
+			for _, row := range commandModelRowsForBaseURL(s.opts.Command) {
+				data = append(data, row)
+			}
+		case config.ProviderOpenDesign:
+			models, err := s.openDesignModels(r.Context())
+			if err != nil {
+				http.Error(w, "open-design model catalog unavailable: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			for _, row := range enrichOpenModelRows(models) {
+				data = append(data, row)
+			}
+		default:
+			models, err := s.opts.Client.Models(r.Context())
+			if err != nil {
+				http.Error(w, "upstream model catalog unavailable: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			for _, row := range enrichOpenModelRows(models) {
+				data = append(data, row)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
+	}
+}
+
+// handleProviderInference serves the inference paths under a provider-scoped
+// base URL: the provider prefix is stripped from the upstream path and the
+// request's model id is pinned to that provider so routing cannot fall through
+// to the other provider's accounts.
+func (s *Server) handleProviderInference(kind config.ProviderKind, style upstream.AuthStyle) http.HandlerFunc {
+	prefix := providerPathPrefix(kind)
+	return func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, prefix)
+		if !strings.HasPrefix(path, "/") {
+			path = r.URL.Path
+		}
+		s.routeInferencePinned(w, r, path, style, kind)
+	}
+}
+
+// openDesignModels fetches the Open-Design catalog using an enabled
+// open-design account's key, falling back to the client's configured default
+// token (--open-design-api-key / OD_API_TOKEN).
+func (s *Server) openDesignModels(ctx context.Context) ([]upstream.Model, error) {
+	if s.opts.OpenDesign == nil {
+		return nil, fmt.Errorf("open-design provider not configured")
+	}
+	return s.opts.OpenDesign.Models(ctx, s.openDesignKey())
+}
+
+// openDesignKey picks the credential for open-design catalog fetches: the
+// first enabled open-design account's key, else the client's default token.
+func (s *Server) openDesignKey() string {
+	if s.opts.Accounts != nil {
+		for _, a := range s.opts.Accounts.List() {
+			if a.Provider == config.ProviderOpenDesign && a.Key != "" {
+				return a.Key
+			}
+		}
+	}
+	if s.opts.OpenDesign != nil {
+		return s.opts.OpenDesign.DefaultKey()
+	}
+	return ""
+}
+
+// pinModel prefixes the request body's model with the provider-scoped prefix
+// (unless it already carries one) so the router resolves that provider's
+// accounts. The body keeps the bare id — each upstream maps it itself.
+func pinModel(body []byte, pin config.ProviderKind) []byte {
+	var doc struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &doc) != nil || doc.Model == "" {
+		return body
+	}
+	for _, p := range []string{"commandcode/", "opencode-go/", "open-design/"} {
+		if strings.HasPrefix(doc.Model, p) {
+			return body
+		}
+	}
+	prefix := "opencode-go/"
+	switch pin {
+	case config.ProviderCommandCode:
+		prefix = "commandcode/"
+	case config.ProviderOpenDesign:
+		prefix = "open-design/"
+	}
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil {
+		return body
+	}
+	m["model"] = prefix + doc.Model
+	nb, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return nb
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -186,6 +354,12 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleModels serves the OpenAI-compatible model list. It merges the upstream
+// (OpenCode) catalog with the Command Code GOAT catalog so any
+// OpenAI-compatible coding agent can auto-configure against this proxy: the
+// Command Code entries carry the provider-scoped id clients must send
+// (commandcode/<slug>), plus display name, vision flag and pricing hints as
+// extra fields (OpenAI clients ignore unknown keys).
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -196,11 +370,105 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream model catalog unavailable: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	data := make([]any, 0, len(models)+32)
+	for _, row := range enrichOpenModelRows(models) {
+		data = append(data, row)
+	}
+	for _, row := range commandModelRows(s.opts.Command) {
+		data = append(data, row)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"object": "list",
-		"data":   models,
+		"data":   data,
 	})
+}
+
+// enrichOpenModelRows renders the upstream (OpenCode) catalog as OpenAI-shaped
+// rows plus the configuration facts a client needs to choose a model:
+// context_length (input context tokens), vision, pricing stays provider-side.
+func enrichOpenModelRows(models []upstream.Model) []map[string]any {
+	out := make([]map[string]any, 0, len(models))
+	for _, m := range models {
+		row := map[string]any{"id": m.ID, "object": "model"}
+		if m.Created > 0 {
+			row["created"] = m.Created
+		}
+		if m.OwnedBy != "" {
+			row["owned_by"] = m.OwnedBy
+		}
+		if m.Vision || config.ModelVision(m.ID) {
+			row["vision"] = true
+		}
+		if ctx := config.ContextWindowFor(m.ID); ctx > 0 {
+			row["context_length"] = ctx
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+// commandModelRows renders the GOAT catalog as OpenAI-shaped model entries under
+// the provider-scoped id this proxy routes (commandcode/<slug>). Bare slugs are
+// deliberately NOT exported on the merged surface: a bare id may resolve to
+// either provider, and an auto-configured client must be able to address
+// Command Code deterministically.
+func commandModelRows(cmd *upstream.CommandClient) []map[string]any {
+	return commandModelRowsWith(cmd, func(slug string) string { return "commandcode/" + slug })
+}
+
+// commandModelRowsForBaseURL renders the same rows with BARE slugs: the
+// provider-scoped base URL (/commandcode/v1) already pins the provider, so the
+// client's model picker shows clean ids.
+func commandModelRowsForBaseURL(cmd *upstream.CommandClient) []map[string]any {
+	return commandModelRowsWith(cmd, func(slug string) string { return slug })
+}
+
+func commandModelRowsWith(cmd *upstream.CommandClient, idOf func(string) string) []map[string]any {
+	if cmd == nil {
+		return nil
+	}
+	entries := cmd.CommandCatalog()
+	now := time.Now().Unix()
+	out := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		row := map[string]any{
+			"id":       idOf(e.Slug),
+			"object":   "model",
+			"created":  now,
+			"owned_by": "commandcode",
+			"name":     e.Name,
+		}
+		if e.Vision {
+			row["vision"] = true
+		}
+		if e.ContextWindow > 0 {
+			row["context_length"] = e.ContextWindow
+		}
+		if e.MaxOutput > 0 {
+			row["max_output_tokens"] = e.MaxOutput
+		}
+		if e.Input > 0 || e.Output > 0 || e.Monthly > 0 {
+			pricing := map[string]any{
+				"input":           e.Input,
+				"output":          e.Output,
+				"cache_read":      e.CacheRead,
+				"monthly_credits": e.Monthly,
+			}
+			if e.CacheWrite > 0 {
+				pricing["cache_write"] = e.CacheWrite
+			}
+			if e.PeakInput > 0 {
+				pricing["peak_input"] = e.PeakInput
+			}
+			if e.PeakOutput > 0 {
+				pricing["peak_output"] = e.PeakOutput
+			}
+			row["pricing"] = pricing
+		}
+		out = append(out, row)
+	}
+	return out
 }
 
 // handleInference builds the handler for one inference path.
@@ -237,7 +505,7 @@ func extractModel(body []byte) (original string, normalized string, out []byte) 
 
 // normalizeModel strips known provider prefixes from the model id.
 func normalizeModel(m string) string {
-	for _, p := range []string{"opencode-go/", "commandcode/"} {
+	for _, p := range []string{"opencode-go/", "commandcode/", "open-design/"} {
 		m = strings.TrimPrefix(m, p)
 	}
 	return m

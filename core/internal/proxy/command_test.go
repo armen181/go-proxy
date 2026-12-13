@@ -88,6 +88,9 @@ func (m *commandMock) handler() http.Handler {
 			}
 			w.WriteHeader(res.status)
 			_, _ = w.Write([]byte(res.body))
+		case "/alpha/billing/subscriptions":
+			// Active GOAT plan → the monthly pool is anchored at $70.
+			_, _ = w.Write([]byte(`{"success":true,"data":{"status":"active","planId":"individual-goat","currentPeriodEnd":"2026-09-18T18:33:20.000Z"}}`))
 		case "/provider/v1/models":
 			// Entitlement probe: GOAT-plan credential → 200 (entitled).
 			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
@@ -346,5 +349,43 @@ func TestCommandCodeModelProbeViaAdmin(t *testing.T) {
 	a, ok := reg.Get("acct-cmd")
 	if !ok || a.Provider != config.ProviderCommandCode {
 		t.Fatalf("provider not preserved: %+v", a)
+	}
+}
+
+// TestMalformedBodyIs400: a request body that cannot be decoded is a CLIENT
+// error. The Command Code converter's JSON failure used to be returned as a
+// transport error, so it surfaced as 502 Bad Gateway, blamed the upstream, and
+// walked the failover chain trying other accounts that could never help.
+func TestMalformedBodyIs400(t *testing.T) {
+	cm := newCommandMock(t)
+	cm.usageBy["sk-cmd"] = commandCreditsBody
+	cm.streamBy["sk-cmd"] = commandResult{status: 200, body: commandStreamOK}
+	cm.usageBy["sk-cmd-2"] = commandCreditsBody
+	cm.streamBy["sk-cmd-2"] = commandResult{status: 200, body: commandStreamOK}
+
+	accts := []config.Account{
+		{ID: "acct-cmd", Name: "Command", Key: "sk-cmd", Enabled: true, Provider: config.ProviderCommandCode},
+		{ID: "acct-cmd-2", Name: "Command2", Key: "sk-cmd-2", Enabled: true, Provider: config.ProviderCommandCode},
+	}
+	srv, _, _, _ := buildCommandProxy(t, cm, accts)
+	ts := setupServer(t, srv)
+
+	// Truncated JSON: the model is unreadable, so routing falls to the
+	// configured order and the body dies inside the converter.
+	resp := doChat(t, ts.URL, `{"model":"deepseek/deepseek-v4-flash","messages":[`)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "malformed request body") {
+		t.Fatalf("body = %s, want a malformed-body error", body)
+	}
+	// Neither account was contacted and no failover was attempted.
+	for _, k := range []string{"sk-cmd", "sk-cmd-2"} {
+		if n := cm.callsFor("generate:" + k); n != 0 {
+			t.Fatalf("account %s got %d upstream calls, want 0", k, n)
+		}
 	}
 }

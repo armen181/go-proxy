@@ -1,0 +1,233 @@
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/quota"
+)
+
+// openDesignModelsCacheTTL is how long the Open-Design catalog is cached.
+const openDesignModelsCacheTTL = 4 * time.Hour
+
+// OpenDesignClient talks to the Open-Design AMR link API
+// (https://amr-link.open-design.ai/v1), which is OpenAI-compatible:
+// GET /v1/models and POST /v1/chat/completions with `Authorization: Bearer`.
+// The base URL already carries the /v1 version segment, so API paths are
+// appended after it (no duplicated /v1).
+//
+// The link API exposes no usage endpoint; the Coding Plan allowance is read
+// from the separate control plane (amr-api.open-design.ai) with the account's
+// control key by UsageFor. Without a control key the quota is reported
+// unsupported (the dashboard shows the local tracked usage instead of a
+// fabricated percent).
+type OpenDesignClient struct {
+	baseURL string
+	// defaultKey is the operator-provided link token (--open-design-api-key /
+	// OD_API_TOKEN) used when a request carries no per-account key.
+	defaultKey string
+	// control reads the Coding Plan allowance on the separate control plane.
+	// Nil means open-design usage is reported unsupported (no request made).
+	control   *OpenDesignControlClient
+	transport *http.Transport
+	http      *http.Client
+	modelsMu  sync.RWMutex
+	models    []Model
+	modelsAt  time.Time
+}
+
+// NewOpenDesignClient builds a client with default settings (TLS, no overall
+// request timeout for streaming, 120s response-header timeout).
+func NewOpenDesignClient(baseURL, defaultKey string) *OpenDesignClient {
+	return NewOpenDesignClientWithDialContext(baseURL, defaultKey, nil)
+}
+
+// NewOpenDesignClientWithDialContext builds a client whose transport dials via
+// dialFn when non-nil (per-provider NetNS VPN — host network untouched).
+func NewOpenDesignClientWithDialContext(baseURL, defaultKey string, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) *OpenDesignClient {
+	if baseURL == "" {
+		baseURL = "https://amr-link.open-design.ai/v1"
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ResponseHeaderTimeout: 600 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	if dialFn != nil {
+		tr.DialContext = dialFn
+	}
+	return &OpenDesignClient{
+		baseURL:    baseURL,
+		defaultKey: strings.TrimSpace(defaultKey),
+		transport:  tr,
+		http: &http.Client{
+			Transport: tr,
+		},
+	}
+}
+
+// NewOpenDesignClientWithClient builds a client with a custom *http.Client
+// (used by tests).
+func NewOpenDesignClientWithClient(baseURL, defaultKey string, hc *http.Client) *OpenDesignClient {
+	if baseURL == "" {
+		baseURL = "https://amr-link.open-design.ai/v1"
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	var tr *http.Transport
+	if ht, ok := hc.Transport.(*http.Transport); ok {
+		tr = ht
+	}
+	return &OpenDesignClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc}
+}
+
+// Transport returns the underlying http.Transport (for VPN per-provider cloning).
+func (c *OpenDesignClient) Transport() *http.Transport { return c.transport }
+
+// SetDial swaps the transport's DialContext in-place (see Client.SetDial).
+func (c *OpenDesignClient) SetDial(fn func(ctx context.Context, network, addr string) (net.Conn, error)) {
+	if c.transport != nil {
+		c.transport.DialContext = fn
+	}
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+}
+
+// BaseURL returns the configured base URL.
+func (c *OpenDesignClient) BaseURL() string { return c.baseURL }
+
+// DefaultKey returns the operator-provided fallback token ("" when unset).
+func (c *OpenDesignClient) DefaultKey() string { return c.defaultKey }
+
+// apiURL joins an API path onto the base URL. When the base already ends in
+// the /v1 version segment a leading /v1 in the path is not duplicated.
+func (c *OpenDesignClient) apiURL(path string) string {
+	p := path
+	if strings.HasSuffix(c.baseURL, "/v1") && strings.HasPrefix(p, "/v1/") {
+		p = strings.TrimPrefix(p, "/v1")
+	}
+	return c.baseURL + p
+}
+
+// keyFor resolves the bearer token for one request: the account key wins; the
+// operator default applies when no key was supplied.
+func (c *OpenDesignClient) keyFor(key string) string {
+	if key != "" {
+		return key
+	}
+	return c.defaultKey
+}
+
+// Models returns the cached model catalog (refreshing it when older than 4h).
+// key may be empty — the client's default token is used then.
+func (c *OpenDesignClient) Models(ctx context.Context, key string) ([]Model, error) {
+	c.modelsMu.RLock()
+	cached, fresh := c.models, time.Since(c.modelsAt) < openDesignModelsCacheTTL && c.modelsAt.After(time.Time{})
+	c.modelsMu.RUnlock()
+	if fresh {
+		return cached, nil
+	}
+	return c.ModelsForce(ctx, key)
+}
+
+// ModelsForce fetches the catalog unconditionally and replaces the cache.
+func (c *OpenDesignClient) ModelsForce(ctx context.Context, key string) ([]Model, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiURL("/v1/models"), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.keyFor(key))
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, ParseError(resp, body)
+	}
+	var list struct {
+		Data []Model `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&list); err != nil {
+		return nil, fmt.Errorf("decode open-design models: %w", err)
+	}
+	c.modelsMu.Lock()
+	c.models = list.Data
+	c.modelsAt = time.Now()
+	c.modelsMu.Unlock()
+	return list.Data, nil
+}
+
+// Validate performs a live key check (a forced catalog fetch, bypassing the
+// shared cache) so an invalid key can never pass account validation because
+// another account refreshed the catalog recently.
+func (c *OpenDesignClient) Validate(ctx context.Context, key string) error {
+	_, err := c.ModelsForce(ctx, key)
+	return err
+}
+
+// Usage performs one key-validity check (the cached catalog fetch) and reports
+// an empty quota: the Open-Design link API exposes no usage/quota endpoint, so
+// there is nothing server-side to report. It satisfies quota.UsageFetcher so
+// open-design accounts are polled (and never flagged stale) like the others.
+//
+// When a control client is wired, the poller uses UsageFor instead (the Coding
+// Plan allowance lives on the control plane and needs a second credential).
+func (c *OpenDesignClient) Usage(ctx context.Context, key string) (quota.Usage, error) {
+	if _, err := c.Models(ctx, key); err != nil {
+		return quota.Usage{}, err
+	}
+	return quota.Usage{}, nil
+}
+
+// SetControlClient wires the control-plane client used by UsageFor. It is
+// additive and nil-safe: without it, Open-Design usage is reported unsupported
+// and no billing request is made.
+func (c *OpenDesignClient) SetControlClient(control *OpenDesignControlClient) {
+	c.control = control
+}
+
+// Control returns the wired control client (nil when not configured).
+func (c *OpenDesignClient) Control() *OpenDesignControlClient { return c.control }
+
+// UsageFor implements quota.AccountUsageFetcher: it validates the runtime key
+// against the link catalog (so account health still comes from the model
+// credential) and reads the Coding Plan allowance with the account's control
+// key. The returned usage is advisory (display-only) and never errors for a
+// control-plane failure — the runtime account must not be demoted by a plane
+// the requests never touch.
+func (c *OpenDesignClient) UsageFor(ctx context.Context, acct quota.AccountRef) (quota.Usage, error) {
+	if _, err := c.Models(ctx, acct.Key); err != nil {
+		// A rejected runtime key is a real account failure.
+		return quota.Usage{}, err
+	}
+	if c.control == nil {
+		return quota.Usage{Advisory: true, Unsupported: true}, nil
+	}
+	return c.control.UsageFor(ctx, acct)
+}
+
+// NewInferenceRequest builds an outbound OpenAI-compatible request for the
+// given path (e.g. "/v1/chat/completions") with the Bearer token applied.
+func (c *OpenDesignClient) NewInferenceRequest(ctx context.Context, method, path string, body io.Reader, key string, _ AuthStyle) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.apiURL(path), body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.keyFor(key))
+	return req, nil
+}
+
+// Do executes a prepared request (used by the proxy's inference path).
+func (c *OpenDesignClient) Do(req *http.Request) (*http.Response, error) {
+	return c.http.Do(req)
+}

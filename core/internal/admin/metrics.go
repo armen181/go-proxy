@@ -125,7 +125,8 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 	type reqKey struct{ model, provider, class string }
 	reqCounts := map[reqKey]int{}
 	userCounts := map[string]int{}
-	tokensIn, tokensOut, tokensCached, tokensTotal := 0, 0, 0, 0
+	tokensIn, tokensOut, tokensCached, tokensCacheWrite, tokensTotal := 0, 0, 0, 0, 0
+	cacheObserved, cacheSynthesized, cacheUnknown, cacheObservedInput, cacheObservedRead := 0, 0, 0, 0, 0
 	errors, cacheHits, mirrored, replays := 0, 0, 0, 0
 	cost := 0.0
 	histCount := 0
@@ -140,7 +141,19 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 		tokensIn += rec.Tokens.Input
 		tokensOut += rec.Tokens.Output
 		tokensCached += rec.Tokens.Cached
-		tokensTotal += rec.Tokens.Input + rec.Tokens.Output + rec.Tokens.Cached
+		tokensCacheWrite += rec.Tokens.CacheWrite
+		// Canonical total: cache read/write are subsets of input, never added twice.
+		tokensTotal += rec.Tokens.AccountingTotal()
+		switch rec.Tokens.CacheProvenance {
+		case store.CacheObserved:
+			cacheObserved++
+			cacheObservedInput += rec.Tokens.Input
+			cacheObservedRead += rec.Tokens.Cached
+		case store.CacheSynthesized:
+			cacheSynthesized++
+		default:
+			cacheUnknown++
+		}
 		if rec.Status < 200 || rec.Status >= 400 {
 			errors++
 		}
@@ -200,7 +213,7 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 
 	// Token totals (sums across all log records).
 	tokens := add("goproxy_tokens_total",
-		"Total tokens (input+output+cached) across all logged requests.", "counter")
+		"Total tokens (input+output) across all logged requests; cache read/write are subsets of input.", "counter")
 	tokens.samples = append(tokens.samples, promLine("goproxy_tokens_total", nil, strconv.Itoa(tokensTotal)))
 	tokensInF := add("goproxy_tokens_input_total",
 		"Total input tokens across all logged requests.", "counter")
@@ -211,6 +224,33 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 	tokensCachedF := add("goproxy_tokens_cached_total",
 		"Total cached (cache-read) tokens across all logged requests.", "counter")
 	tokensCachedF.samples = append(tokensCachedF.samples, promLine("goproxy_tokens_cached_total", nil, strconv.Itoa(tokensCached)))
+
+	tokensCacheWriteF := add("goproxy_tokens_cache_write_total",
+		"Total cache-write (cache-creation) tokens across all logged requests.", "counter")
+	tokensCacheWriteF.samples = append(tokensCacheWriteF.samples,
+		promLine("goproxy_tokens_cache_write_total", nil, strconv.Itoa(tokensCacheWrite)))
+
+	telemetryF := add("goproxy_cache_telemetry_requests_total",
+		"Logged requests by cache telemetry provenance; only observed rows inform the cache hit ratio.", "counter")
+	telemetryF.samples = append(telemetryF.samples,
+		promLine("goproxy_cache_telemetry_requests_total", []string{promLabel("state", store.CacheObserved)}, strconv.Itoa(cacheObserved)),
+		promLine("goproxy_cache_telemetry_requests_total", []string{promLabel("state", store.CacheSynthesized)}, strconv.Itoa(cacheSynthesized)),
+		promLine("goproxy_cache_telemetry_requests_total", []string{promLabel("state", store.CacheUnknown)}, strconv.Itoa(cacheUnknown)),
+	)
+
+	hitF := add("goproxy_cache_hit_ratio",
+		"Cache-read tokens over observed input tokens (cache-observed requests only).", "gauge")
+	if cacheObservedInput > 0 {
+		ratio := float64(cacheObservedRead) / float64(cacheObservedInput)
+		if ratio < 0 {
+			ratio = 0
+		}
+		if ratio > 1 {
+			ratio = 1
+		}
+		hitF.samples = append(hitF.samples,
+			promLine("goproxy_cache_hit_ratio", nil, strconv.FormatFloat(ratio, 'g', -1, 64)))
+	}
 
 	errs := add("goproxy_errors_total",
 		"Non-2xx request outcomes across all logged requests.", "counter")

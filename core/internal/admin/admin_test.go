@@ -1214,6 +1214,8 @@ func TestAdminCommandCodeAccountRoundTrip(t *testing.T) {
 			_, _ = w.Write([]byte(`{"credits":{"belowThreshold":false,"monthlyCredits":60,"purchasedCredits":0,"freeCredits":0},
 			  "windowLimits":{"limited":true,"fiveHour":{"used":2,"cap":14,"exceeded":false,"resetAt":1786965931514},
 			  "weekly":{"used":2,"cap":35,"exceeded":false,"resetAt":1787552731514}}}`))
+		case "/alpha/billing/subscriptions":
+			_, _ = w.Write([]byte(`{"success":true,"data":{"status":"active","planId":"individual-goat","currentPeriodEnd":"2026-09-18T18:33:20.000Z"}}`))
 		case "/alpha/usage/summary":
 			_, _ = w.Write([]byte(`{"totalCost":1.5}`))
 		case "/provider/v1/models":
@@ -1299,6 +1301,8 @@ func TestAdminStateNoApiAccess(t *testing.T) {
 			_, _ = w.Write([]byte(`{"credits":{"belowThreshold":false,"monthlyCredits":60,"purchasedCredits":0,"freeCredits":0},
 			  "windowLimits":{"limited":true,"fiveHour":{"used":2,"cap":14,"exceeded":false,"resetAt":1786965931514},
 			  "weekly":{"used":2,"cap":35,"exceeded":false,"resetAt":1787552731514}}}`))
+		case "/alpha/billing/subscriptions":
+			_, _ = w.Write([]byte(`{"success":true,"data":{"status":"active","planId":"individual-goat","currentPeriodEnd":"2026-09-18T18:33:20.000Z"}}`))
 		case "/alpha/usage/summary":
 			_, _ = w.Write([]byte(`{"totalCost":1.5}`))
 		case "/provider/v1/models":
@@ -1433,13 +1437,13 @@ func TestAdminStateCommandCatalog(t *testing.T) {
 		m := e.(map[string]any)
 		if m["slug"] == "deepseek/deepseek-v4-flash" && m["name"] == "DeepSeek V4 Flash" {
 			found = true
-			if m["input"] != 0.22 || m["output"] != 0.66 {
+			if m["input"] != 0.15 || m["output"] != 0.60 {
 				t.Fatalf("deepseek-v4-flash GOAT price wrong: %v", m)
 			}
 			if m["monthly"] != float64(60) {
 				t.Fatalf("deepseek-v4-flash GOAT monthly = %v, want 60", m["monthly"])
 			}
-			if m["peakInput"] != 0.44 || m["peakOutput"] != 1.32 {
+			if m["peakInput"] != 0.30 || m["peakOutput"] != 1.20 {
 				t.Fatalf("deepseek-v4-flash peak rates wrong: %v", m)
 			}
 		}
@@ -1447,9 +1451,9 @@ func TestAdminStateCommandCatalog(t *testing.T) {
 	if !found {
 		t.Fatalf("deepseek/deepseek-v4-flash missing from commandCatalog: %v", cc)
 	}
-	// GOAT catalog is 38 models (only GOAT-plan models are supported).
-	if len(cc) != 38 {
-		t.Fatalf("commandCatalog count = %d, want 38 (GOAT only)", len(cc))
+	// GOAT catalog count (only GOAT-plan models are supported).
+	if len(cc) != 39 {
+		t.Fatalf("commandCatalog count = %d, want 39 (GOAT only)", len(cc))
 	}
 }
 
@@ -3120,5 +3124,54 @@ func TestAdminGroupsValidation(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "already in use") {
 		t.Fatalf("duplicate name status = %d: %s", resp.StatusCode, body)
+	}
+}
+
+// TestAccountViewControlKeySource: the account view reports the control-key
+// source without ever exposing the key.
+func TestAccountViewControlKeySource(t *testing.T) {
+	srv, reg, _, _, _, live := buildAdmin(t)
+	acct := reg.AddKnown("od1", "sk-amr-runtime", true, config.ProviderOpenDesign)
+	entry := "vela_ctrl_entry_secret"
+	if _, err := reg.Update(acct.ID, accounts.UpdatePatch{ControlKey: &entry}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	got, _ := reg.Get(acct.ID)
+	v := srv.accountView(got, false)
+	if !v.ControlKeySet || v.ControlKeySource != "entry" {
+		t.Fatalf("view = %+v, want control key from entry", v)
+	}
+	if v.ControlKeyMasked == entry || v.ControlKeyMasked == "" {
+		t.Fatalf("masked = %q, want a mask, not the raw key", v.ControlKeyMasked)
+	}
+
+	// Clear the entry; the operator fallback becomes the source.
+	empty := ""
+	if _, err := reg.Update(acct.ID, accounts.UpdatePatch{ControlKey: &empty}); err != nil {
+		t.Fatalf("Update clear: %v", err)
+	}
+	if _, err := live.Update(func(c *config.Config) error {
+		c.OpenDesignControlKey = "vela_ctrl_env_secret"
+		return nil
+	}); err != nil {
+		t.Fatalf("live update: %v", err)
+	}
+	got, _ = reg.Get(acct.ID)
+	v = srv.accountView(got, false)
+	if !v.ControlKeySet || v.ControlKeySource != "env" {
+		t.Fatalf("view = %+v, want control key from env", v)
+	}
+
+	// No key anywhere → not set, no source.
+	if _, err := live.Update(func(c *config.Config) error {
+		c.OpenDesignControlKey = ""
+		return nil
+	}); err != nil {
+		t.Fatalf("live update: %v", err)
+	}
+	got, _ = reg.Get(acct.ID)
+	v = srv.accountView(got, false)
+	if v.ControlKeySet || v.ControlKeySource != "" {
+		t.Fatalf("view = %+v, want no control key", v)
 	}
 }

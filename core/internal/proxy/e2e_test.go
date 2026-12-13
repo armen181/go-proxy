@@ -105,6 +105,7 @@ func (m *e2eOpenMock) handler() http.Handler {
 type e2eCmdMock struct {
 	t              *testing.T
 	creditsBy      map[string]string
+	subscriptionBy map[string]string
 	summaryBy      map[string]string
 	streamBy       map[string]string // key → NDJSON stream
 	streamStatusBy map[string]int    // key → HTTP status (default 200)
@@ -115,8 +116,9 @@ type e2eCmdMock struct {
 
 func newE2ECmdMock(t *testing.T) *e2eCmdMock {
 	return &e2eCmdMock{
-		t: t, creditsBy: map[string]string{}, summaryBy: map[string]string{},
-		streamBy: map[string]string{}, streamStatusBy: map[string]int{},
+		t: t, creditsBy: map[string]string{}, subscriptionBy: map[string]string{},
+		summaryBy: map[string]string{},
+		streamBy:  map[string]string{}, streamStatusBy: map[string]int{},
 		generateCalls: map[string]int{}, lastGenerate: map[string]string{},
 	}
 }
@@ -130,6 +132,14 @@ func (m *e2eCmdMock) handler() http.Handler {
 			if !ok {
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"bad key"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(body))
+		case "/alpha/billing/subscriptions":
+			body, ok := m.subscriptionBy[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"type":"NotFound","message":"no subscription"}}`))
 				return
 			}
 			_, _ = w.Write([]byte(body))
@@ -480,6 +490,8 @@ const e2eCmdCredits = `{"credits":{"belowThreshold":false,"creditThreshold":0,"m
 
 const e2eCmdSummary = `{"totalCost":10}` // 10 spent + 60 remaining = 70 → monthly ≈14.3%
 
+const e2eCmdSubscription = `{"success":true,"data":{"status":"active","planId":"individual-goat","currentPeriodEnd":"2026-09-18T18:33:20.000Z"}}`
+
 const e2eCmdStreamOK = "" +
 	`{"type":"start"}` + "\n" +
 	`{"type":"text-delta","text":"hello from cc"}` + "\n" +
@@ -506,9 +518,11 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 
 	cmd := newE2ECmdMock(t)
 	cmd.creditsBy["sk-cc-1"] = e2eCmdCredits
+	cmd.subscriptionBy["sk-cc-1"] = e2eCmdSubscription
 	cmd.summaryBy["sk-cc-1"] = e2eCmdSummary
 	cmd.streamBy["sk-cc-1"] = e2eCmdStreamOK
 	cmd.creditsBy["sk-cc-2"] = e2eCmdCredits
+	cmd.subscriptionBy["sk-cc-2"] = e2eCmdSubscription
 	cmd.summaryBy["sk-cc-2"] = e2eCmdSummary
 	cmd.streamBy["sk-cc-2"] = e2eCmdStreamOK
 	cmdSrv := httptest.NewServer(cmd.handler())
@@ -531,9 +545,21 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 	userReg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
+	// The fast poller (1s) can retire an upstream-derived cooldown with a
+	// healthy poll before the assertion below runs, so remember the mark the
+	// moment MarkCooldown fires (it notifies synchronously).
+	var ccCooldownMu sync.Mutex
+	ccCooled := false
 	reg.SetOnChange(func() {
 		c := live.Get()
 		rtr.Rebuild(reg, c.Routing, c.Settings.SwitchThreshold)
+		for _, a := range reg.List() {
+			if a.Name == "CC Work" && !a.CooldownUntil.IsZero() {
+				ccCooldownMu.Lock()
+				ccCooled = true
+				ccCooldownMu.Unlock()
+			}
+		}
 	})
 
 	bus := proxy.NewEventBus()
@@ -726,6 +752,73 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 		t.Fatalf("cc envelope model = %q", got)
 	}
 
+	// --- 4b. Provider-scoped base URLs: per-provider lists + path pinning ---
+	respOM, err := http.Get(proxyTS.URL + "/commandcode/v1/models")
+	if err != nil {
+		t.Fatalf("cc models: %v", err)
+	}
+	var ccModels struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(respOM.Body).Decode(&ccModels); err != nil {
+		t.Fatalf("cc models decode: %v", err)
+	}
+	respOM.Body.Close()
+	sawBare := false
+	for _, m := range ccModels.Data {
+		id, _ := m["id"].(string)
+		if strings.HasPrefix(id, "commandcode/") {
+			t.Fatalf("provider-scoped list must use bare ids: %q", id)
+		}
+		if id == "deepseek/deepseek-v4.1-flash" {
+			sawBare = true
+			if m["context_length"] != float64(1000000) || m["max_output_tokens"] != float64(64000) {
+				t.Fatalf("cc models row facts = %v", m)
+			}
+		}
+	}
+	if !sawBare {
+		t.Fatalf("deepseek/deepseek-v4.1-flash missing from /commandcode/v1/models")
+	}
+	respOO, err := http.Get(proxyTS.URL + "/opencode-go/v1/models")
+	if err != nil {
+		t.Fatalf("oc models: %v", err)
+	}
+	var ocModels struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(respOO.Body).Decode(&ocModels); err != nil {
+		t.Fatalf("oc models decode: %v", err)
+	}
+	respOO.Body.Close()
+	if len(ocModels.Data) < 2 {
+		t.Fatalf("oc models = %d, want the OpenCode roster", len(ocModels.Data))
+	}
+	for _, m := range ocModels.Data {
+		if id, _ := m["id"].(string); strings.HasPrefix(id, "commandcode/") {
+			t.Fatalf("opencode list leaked a cc id: %q", id)
+		}
+	}
+
+	// A bare slug under /commandcode/v1 pins routing to the CC account even
+	// though the same bare id also exists on OpenCode.
+	reqPin, _ := http.NewRequest(http.MethodPost, proxyTS.URL+"/commandcode/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	reqPin.Header.Set("Content-Type", "application/json")
+	reqPin.Header.Set("Authorization", "Bearer incoming")
+	respPin, err := http.DefaultClient.Do(reqPin)
+	if err != nil {
+		t.Fatalf("pinned cc chat: %v", err)
+	}
+	pinBody, _ := io.ReadAll(respPin.Body)
+	respPin.Body.Close()
+	if respPin.StatusCode != 200 {
+		t.Fatalf("pinned cc status=%d body=%s", respPin.StatusCode, pinBody)
+	}
+	if got := cmd.lastModelFor("sk-cc-1"); got != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("pinned cc model = %q", got)
+	}
+
 	// --- 5. Failover: CC Work hits insufficient credits → CC Backup serves ---
 	cmd.mu.Lock()
 	cmd.streamBy["sk-cc-1"] = e2eCmdInsufficient
@@ -739,16 +832,14 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 	if cmd.generateCallsFor("sk-cc-1") < 2 || cmd.generateCallsFor("sk-cc-2") < 1 {
 		t.Fatalf("cc calls: cc-1=%d cc-2=%d", cmd.generateCallsFor("sk-cc-1"), cmd.generateCallsFor("sk-cc-2"))
 	}
-	// CC Work should be in cooldown (insufficient credits → cooldown marked;
-	// the poller may re-classify the transient State, but the cooldown window
-	// is the durable signal).
-	limited := false
-	for _, a := range reg.List() {
-		if a.Name == "CC Work" && !a.CooldownUntil.IsZero() {
-			limited = true
-		}
-	}
-	if !limited {
+	// CC Work should have entered cooldown (insufficient credits → cooldown
+	// marked). Assert the observed mark rather than the current state: the
+	// 1s-tick poller may already have retired it with a healthy poll (see
+	// ApplyUsage).
+	ccCooldownMu.Lock()
+	marked := ccCooled
+	ccCooldownMu.Unlock()
+	if !marked {
 		t.Fatalf("CC Work should be in cooldown after insufficient credits")
 	}
 
@@ -772,21 +863,82 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 	if len(cc) == 0 {
 		t.Fatalf("state commandCatalog empty")
 	}
-	foundDS := false
+	foundDS, foundV41 := false, false
 	for _, e := range cc {
 		m := e.(map[string]any)
-		if m["slug"] == "deepseek/deepseek-v4-flash" {
+		switch m["slug"] {
+		case "deepseek/deepseek-v4-flash":
 			foundDS = true
-			if m["input"] != 0.22 || m["output"] != 0.66 {
+			if m["input"] != 0.15 || m["output"] != 0.60 {
 				t.Fatalf("deepseek GOAT price wrong: %v", m)
 			}
 			if m["monthly"] != float64(60) {
 				t.Fatalf("deepseek GOAT monthly = %v", m["monthly"])
 			}
+		case "deepseek/deepseek-v4.1-flash":
+			foundV41 = true
+			if m["input"] != 0.15 || m["output"] != 0.60 || m["monthly"] != float64(60) {
+				t.Fatalf("deepseek v4.1 GOAT row wrong: %v", m)
+			}
+			if m["vision"] != true {
+				t.Fatalf("deepseek v4.1 must advertise vision: %v", m)
+			}
+			if m["contextWindow"] != float64(1000000) {
+				t.Fatalf("deepseek v4.1 contextWindow = %v, want 1000000", m["contextWindow"])
+			}
+			if m["maxOutput"] != float64(64000) {
+				t.Fatalf("deepseek v4.1 maxOutput = %v, want 64000", m["maxOutput"])
+			}
 		}
 	}
 	if !foundDS {
 		t.Fatalf("deepseek/deepseek-v4-flash missing from commandCatalog")
+	}
+	if !foundV41 {
+		t.Fatalf("deepseek/deepseek-v4.1-flash missing from commandCatalog")
+	}
+
+	// --- 6b. /v1/models merges Command Code under its scoped id ---
+	reqM, _ := http.NewRequest(http.MethodGet, proxyTS.URL+"/v1/models", nil)
+	reqM.Header.Set("Authorization", "Bearer incoming")
+	respM, err := http.DefaultClient.Do(reqM)
+	if err != nil {
+		t.Fatalf("GET /v1/models: %v", err)
+	}
+	defer respM.Body.Close()
+	if respM.StatusCode != 200 {
+		t.Fatalf("/v1/models status = %d", respM.StatusCode)
+	}
+	var modelList struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(respM.Body).Decode(&modelList); err != nil {
+		t.Fatalf("decode /v1/models: %v", err)
+	}
+	if len(modelList.Data) < 2 {
+		t.Fatalf("/v1/models rows = %d, want the merged upstream+CC list", len(modelList.Data))
+	}
+	foundScoped := false
+	foundOpenCtx := false
+	for _, m := range modelList.Data {
+		if m["id"] == "commandcode/deepseek/deepseek-v4.1-flash" && m["owned_by"] == "commandcode" {
+			foundScoped = true
+			if m["context_length"] != float64(1000000) || m["max_output_tokens"] != float64(64000) {
+				t.Fatalf("cc model config facts = %v", m)
+			}
+		}
+		if m["id"] == "deepseek-v4-flash" {
+			if m["context_length"] != float64(1000000) {
+				t.Fatalf("opencode model context_length = %v", m["context_length"])
+			}
+			foundOpenCtx = true
+		}
+	}
+	if !foundScoped {
+		t.Fatalf("commandcode/deepseek/deepseek-v4.1-flash missing from /v1/models")
+	}
+	if !foundOpenCtx {
+		t.Fatalf("deepseek-v4-flash missing from the merged /v1/models list")
 	}
 
 	// --- 7. Accounts carry their provider in the snapshot (app wiring) ---

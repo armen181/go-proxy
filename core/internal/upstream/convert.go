@@ -2,9 +2,11 @@ package upstream
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 )
@@ -104,8 +106,11 @@ type openAIMessage struct {
 	Content    any    `json:"content"` // string | []part | nil
 	ToolCallID string `json:"tool_call_id"`
 	// Name is the tool name some callers carry on a tool (result) message.
-	Name      string `json:"name"`
-	ToolCalls []struct {
+	Name string `json:"name"`
+	// ReasoningContent is the thinking-mode replay field; the gateway wants it
+	// as a reasoning part so DeepSeek-style histories survive the conversion.
+	ReasoningContent string `json:"reasoning_content"`
+	ToolCalls        []struct {
 		ID       string `json:"id"`
 		Function struct {
 			Name      string `json:"name"`
@@ -180,6 +185,14 @@ func contentText(c any) string {
 // gateway envelope (marshaled JSON). It returns the gateway body bytes and
 // the stable thread id (for the x-session-id header).
 func ConvertOpenAIRequest(body []byte) ([]byte, string, error) {
+	out, threadID, _, err := ConvertOpenAIRequestMapped(body)
+	return out, threadID, err
+}
+
+// ConvertOpenAIRequestMapped is ConvertOpenAIRequest plus the wire-name
+// restore map (wire tool name → client tool name) needed when one or more
+// tool names were bounded to the gateway's 64-char function-name limit.
+func ConvertOpenAIRequestMapped(body []byte) ([]byte, string, map[string]string, error) {
 	var doc struct {
 		Model           string          `json:"model"`
 		Messages        []openAIMessage `json:"messages"`
@@ -190,15 +203,16 @@ func ConvertOpenAIRequest(body []byte) ([]byte, string, error) {
 		Stream          bool            `json:"stream"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, "", err
+		return nil, "", nil, fmt.Errorf("%w: %v", ErrMalformedBody, err)
 	}
 
 	threadID, err := StableThreadID(body)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 
-	msg, hasSystem := convertMessages(doc.Messages)
+	nameMap := buildWireToolNameMap(doc.Messages, doc.Tools)
+	msg, hasSystem := convertMessages(doc.Messages, nameMap)
 	gb := gatewayBody{
 		Config: gatewayConfig{
 			WorkingDir:    "/",
@@ -242,15 +256,15 @@ func ConvertOpenAIRequest(body []byte) ([]byte, string, error) {
 	if doc.ReasoningEffort != "" {
 		gb.Params.ReasoningEffort = doc.ReasoningEffort
 	}
-	if tools := convertTools(doc.Tools); len(tools) > 0 {
+	if tools := convertTools(doc.Tools, nameMap); len(tools) > 0 {
 		gb.Params.Tools = tools
 	}
 
 	out, err := json.Marshal(gb)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	return out, threadID, nil
+	return out, threadID, toolNameRestore(nameMap), nil
 }
 
 // convertMessages maps OpenAI messages to gateway wire messages. System
@@ -258,16 +272,29 @@ func ConvertOpenAIRequest(body []byte) ([]byte, string, error) {
 // system prompt server-side). The returned hasSystem reports whether any
 // system message was present, so the caller can send the neutral prompt when
 // there is none (the gateway splices its own CLI preamble otherwise).
-func convertMessages(msgs []openAIMessage) ([]gatewayMessage, bool) {
+//
+// Image parts returned by a tool cannot live inside the text-only tool-result
+// output; they ride a follow-up user message. That carrier must not split the
+// declaring turn's tool results, so carriers are buffered until a non-tool
+// message closes the turn.
+func convertMessages(msgs []openAIMessage, nameMap map[string]string) ([]gatewayMessage, bool) {
 	out := make([]gatewayMessage, 0, len(msgs))
 	hasSystem := false
-	// toolNames remembers assistant tool_call ids → names so tool results can
-	// carry the name (the gateway schema wants it on the result too, and a
+	// toolNames remembers assistant tool_call ids → wire names so tool results
+	// can carry the name (the gateway schema wants it on the result too, and a
 	// tool message often only names the call id).
 	toolNames := make(map[string]string)
+	var pendingImages []gatewayPart
+	flushImages := func() {
+		if len(pendingImages) > 0 {
+			out = append(out, gatewayMessage{Role: "user", Content: pendingImages})
+			pendingImages = nil
+		}
+	}
 	for _, m := range msgs {
 		switch m.Role {
 		case "system":
+			flushImages()
 			hasSystem = true
 			text := contentText(m.Content)
 			if len(out) > 0 && out[len(out)-1].Role == "user" {
@@ -279,16 +306,18 @@ func convertMessages(msgs []openAIMessage) ([]gatewayMessage, bool) {
 				})
 			}
 		case "user":
+			flushImages()
 			out = append(out, gatewayMessage{Role: "user", Content: convertUserParts(m.Content)})
 		case "assistant":
+			flushImages()
 			for _, tc := range m.ToolCalls {
 				if tc.ID != "" && tc.Function.Name != "" {
-					toolNames[tc.ID] = tc.Function.Name
+					toolNames[tc.ID] = wireToolName(tc.Function.Name, nameMap)
 				}
 			}
-			out = append(out, gatewayMessage{Role: "assistant", Content: convertAssistantParts(m)})
+			out = append(out, gatewayMessage{Role: "assistant", Content: convertAssistantParts(m, nameMap)})
 		case "tool":
-			parts := convertToolResultParts(m, toolNames)
+			parts, images := convertToolResultParts(m, toolNames, nameMap)
 			if len(out) > 0 && out[len(out)-1].Role == "tool" {
 				// Consecutive tool results belong to one gateway tool message
 				// (codex-router parity): separate messages would read to the
@@ -297,8 +326,10 @@ func convertMessages(msgs []openAIMessage) ([]gatewayMessage, bool) {
 			} else {
 				out = append(out, gatewayMessage{Role: "tool", Content: parts})
 			}
+			pendingImages = append(pendingImages, images...)
 		}
 	}
+	flushImages()
 	return out, hasSystem
 }
 
@@ -364,8 +395,11 @@ func mediaTypeForImage(url string) string {
 	return "image/png"
 }
 
-func convertAssistantParts(m openAIMessage) []gatewayPart {
+func convertAssistantParts(m openAIMessage, nameMap map[string]string) []gatewayPart {
 	parts := []gatewayPart{}
+	if m.ReasoningContent != "" {
+		parts = append(parts, gatewayPart{Type: "reasoning", Text: m.ReasoningContent})
+	}
 	if s, ok := m.Content.(string); ok && s != "" {
 		parts = append(parts, gatewayPart{Type: "text", Text: s})
 	} else if content, ok := m.Content.([]any); ok {
@@ -385,7 +419,7 @@ func convertAssistantParts(m openAIMessage) []gatewayPart {
 		parts = append(parts, gatewayPart{
 			Type:       "tool-call",
 			ToolCallID: tc.ID,
-			ToolName:   tc.Function.Name,
+			ToolName:   wireToolName(tc.Function.Name, nameMap),
 			Input:      args,
 		})
 	}
@@ -407,40 +441,85 @@ func toolResultOutput(text string) json.RawMessage {
 	return json.RawMessage(mustJSON(map[string]any{"type": kind, "value": text}))
 }
 
-func convertToolResultParts(m openAIMessage, toolNames map[string]string) []gatewayPart {
-	name := m.Name
-	if name == "" {
-		name = toolNames[m.ToolCallID]
+// toolResultText flattens tool-result content for the text-only wire output,
+// keeping an `[image]` marker per image part in content order (the images
+// themselves ride a follow-up user carrier).
+func toolResultText(c any) string {
+	switch v := c.(type) {
+	case string:
+		return v
+	case []any:
+		var b strings.Builder
+		for _, p := range v {
+			pm, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch strAny(pm["type"]) {
+			case "text", "document":
+				b.WriteString(strAny(pm["text"]))
+			case "image", "image_url":
+				b.WriteString("[image]")
+			case "video":
+				b.WriteString("[video]")
+			}
+		}
+		return b.String()
+	default:
+		return ""
 	}
-	parts := []gatewayPart{}
-	content, ok := m.Content.([]any)
+}
+
+// toolResultImageParts extracts image parts from tool-result content. It
+// accepts both the chat shape ({"type":"image_url","image_url":{"url":…}})
+// and the parts shape ({"type":"image","image":…}) so any client translation
+// reaches the gateway.
+func toolResultImageParts(c any) []gatewayPart {
+	arr, ok := c.([]any)
 	if !ok {
-		text := contentText(m.Content)
-		parts = append(parts, gatewayPart{
-			Type:       "tool-result",
-			ToolCallID: m.ToolCallID,
-			ToolName:   name,
-			Output:     toolResultOutput(text),
-		})
-		return parts
+		return nil
 	}
-	for _, p := range content {
+	var out []gatewayPart
+	for _, p := range arr {
 		pm, ok := p.(map[string]any)
 		if !ok {
 			continue
 		}
-		text := strAny(pm["text"])
-		parts = append(parts, gatewayPart{
-			Type:       "tool-result",
-			ToolCallID: m.ToolCallID,
-			ToolName:   name,
-			Output:     toolResultOutput(text),
-		})
+		if t := strAny(pm["type"]); t != "image" && t != "image_url" {
+			continue
+		}
+		url := strAny(pm["image_url"])
+		if url == "" {
+			if u, ok := pm["image_url"].(map[string]any); ok {
+				url = strAny(u["url"])
+			}
+		}
+		if url == "" {
+			url = strAny(pm["image"])
+		}
+		if url != "" {
+			out = append(out, gatewayPart{Type: "image", Image: url, MimeType: mediaTypeForImage(url)})
+		}
 	}
-	return parts
+	return out
 }
 
-func convertTools(tools []any) []gatewayTool {
+func convertToolResultParts(m openAIMessage, toolNames map[string]string, nameMap map[string]string) ([]gatewayPart, []gatewayPart) {
+	name := m.Name
+	if name == "" {
+		name = toolNames[m.ToolCallID]
+	}
+	name = wireToolName(name, nameMap)
+	parts := []gatewayPart{{
+		Type:       "tool-result",
+		ToolCallID: m.ToolCallID,
+		ToolName:   name,
+		Output:     toolResultOutput(toolResultText(m.Content)),
+	}}
+	return parts, toolResultImageParts(m.Content)
+}
+
+func convertTools(tools []any, nameMap map[string]string) []gatewayTool {
 	out := make([]gatewayTool, 0, len(tools))
 	for _, t := range tools {
 		tm, ok := t.(map[string]any)
@@ -460,10 +539,113 @@ func convertTools(tools []any) []gatewayTool {
 			schema = json.RawMessage(mustJSON(p))
 		}
 		out = append(out, gatewayTool{
-			Name:        name,
+			Name:        wireToolName(name, nameMap),
 			Description: strAny(fn["description"]),
 			InputSchema: schema,
 		})
+	}
+	return out
+}
+
+// maxWireToolName is the gateway's function-name limit. Chat-completions
+// clients (Codex Desktop MCP tools in particular) can exceed it, and the
+// gateway rejects the whole request with `name must be at most 64 characters`.
+const maxWireToolName = 64
+
+// buildWireToolNameMap collects every tool name referenced by a request
+// (declarations, assistant tool_calls, tool-result names) and assigns a
+// bounded wire alias to each over-limit name. Allocation is deterministic and
+// independent of declaration order so retries and re-sends keep the same
+// names (prompt cache).
+func buildWireToolNameMap(msgs []openAIMessage, tools []any) map[string]string {
+	seen := map[string]bool{}
+	var names []string
+	add := func(n string) {
+		if n != "" && !seen[n] {
+			seen[n] = true
+			names = append(names, n)
+		}
+	}
+	for _, t := range tools {
+		if tm, ok := t.(map[string]any); ok {
+			if fn, ok := tm["function"].(map[string]any); ok {
+				add(strAny(fn["name"]))
+			}
+		}
+	}
+	for _, m := range msgs {
+		if m.Role == "assistant" {
+			for _, tc := range m.ToolCalls {
+				add(tc.Function.Name)
+			}
+		}
+		if m.Role == "tool" {
+			add(m.Name)
+		}
+	}
+	return allocateWireToolNames(names)
+}
+
+// wireToolName resolves a client tool name to its bounded wire name (identity
+// for names within the limit or absent from the map).
+func wireToolName(name string, nameMap map[string]string) string {
+	if v, ok := nameMap[name]; ok {
+		return v
+	}
+	return name
+}
+
+// allocateWireToolNames keeps names within maxWireToolName unchanged and
+// aliases longer names as `prefix_<sha256 hex>`, extending the digest until
+// the alias is collision-free. Aliases are stable for a given name.
+func allocateWireToolNames(names []string) map[string]string {
+	out := make(map[string]string)
+	claimed := make(map[string]bool, len(names))
+	var over []string
+	for _, n := range names {
+		if len(n) <= maxWireToolName {
+			claimed[n] = true
+		} else {
+			over = append(over, n)
+		}
+	}
+	sort.Strings(over)
+	for _, n := range over {
+		digest := sha256.Sum256([]byte(n))
+		hexs := hex.EncodeToString(digest[:])
+		for _, hexLen := range []int{12, 16, 20, 24, 32, 40, 64} {
+			if hexLen > len(hexs) {
+				break
+			}
+			prefixLen := maxWireToolName - hexLen - 1
+			if prefixLen > len(n) {
+				prefixLen = len(n)
+			}
+			candidate := n[:prefixLen] + "_" + hexs[:hexLen]
+			if !claimed[candidate] {
+				out[n] = candidate
+				claimed[candidate] = true
+				break
+			}
+		}
+	}
+	return out
+}
+
+// toolNameRestore inverts a wire-name map into the response-direction restore
+// map (wire alias → original client name).
+func toolNameRestore(nameMap map[string]string) map[string]string {
+	if len(nameMap) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(nameMap))
+	for original, wire := range nameMap {
+		if original != wire {
+			out[wire] = original
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -512,6 +694,26 @@ type CommandStreamConverter struct {
 	buf      []byte
 	started  bool
 	finished bool
+	// toolNames maps a bounded wire tool name back to the client's original
+	// name so aliased (>64 char) tools surface under the name the client knows.
+	toolNames map[string]string
+}
+
+// RestoreToolNames installs the wire→client name map produced by
+// ConvertOpenAIRequestMapped for this request.
+func (c *CommandStreamConverter) RestoreToolNames(m map[string]string) {
+	c.toolNames = m
+}
+
+// toolWireName resolves a wire name through the restore map (identity when
+// absent).
+func (c *CommandStreamConverter) toolWireName(name string) string {
+	if c.toolNames != nil {
+		if original, ok := c.toolNames[name]; ok {
+			return original
+		}
+	}
+	return name
 }
 
 // Feed processes a chunk of raw bytes and returns any complete OpenAI chunk
@@ -614,21 +816,52 @@ func (c *CommandStreamConverter) emitEvent(ev map[string]any) []map[string]any {
 						"id":    id,
 						"type":  "function",
 						"function": map[string]any{
-							"name":      strAny(ev["toolName"]),
+							"name":      c.toolWireName(strAny(ev["toolName"])),
 							"arguments": args,
 						},
 					}},
 				},
 			}},
 		})
-	case "finish":
-		reason := commandFinishMap[strAny(ev["finishReason"])]
+	case "finish-step", "finish":
+		if c.finished {
+			break
+		}
+		rawReason := strAny(ev["rawFinishReason"])
+		if rawReason == "" {
+			rawReason = strAny(ev["finishReason"])
+		}
+		usageValue, _ := ev["totalUsage"].(map[string]any)
+		if usageValue == nil {
+			usageValue, _ = ev["usage"].(map[string]any)
+		}
+		// The gateway reports a failed generation as finishReason "error".
+		// Surfacing it as a clean stop masked upstream failures as completed
+		// turns; keep the usage because a failed turn still consumed tokens.
+		if rawReason == "error" {
+			errEvent := map[string]any{"error": map[string]any{
+				"message": `Command Code upstream ended the turn with finishReason "error"`,
+			}}
+			if usageValue != nil {
+				errEvent["usage"] = openAIUsage(usageValue)
+			}
+			events = append(events, errEvent)
+			c.finished = true
+			break
+		}
+		// pause_turn is not a completion: leave the turn unfinished so a
+		// stream that keeps flowing can continue; EOF still terminates it
+		// via Finish().
+		if rawReason == "pause_turn" {
+			break
+		}
+		reason := commandFinishMap[rawReason]
 		if reason == "" {
 			reason = "stop"
 		}
 		chunk := c.finishChunk(reason)
-		if totalUsage, ok := ev["totalUsage"].(map[string]any); ok {
-			chunk = usageChunk(chunk, totalUsage)
+		if usageValue != nil {
+			chunk = usageChunk(chunk, usageValue)
 		}
 		events = append(events, chunk)
 		c.finished = true
@@ -647,9 +880,9 @@ func (c *CommandStreamConverter) finishChunk(reason string) map[string]any {
 // (used by the model probe to detect availability).
 func (c *CommandStreamConverter) Finished() bool { return c.finished }
 
-// usageChunk extracts the usage from a finish event's totalUsage and appends
-// it to a chunk (OpenAI shape with cached_tokens detail).
-func usageChunk(chunk map[string]any, totalUsage map[string]any) map[string]any {
+// openAIUsage renders a gateway totalUsage object as the OpenAI usage shape
+// (with cached_tokens detail).
+func openAIUsage(totalUsage map[string]any) map[string]any {
 	prompt := intAny(totalUsage["inputTokens"])
 	completion := intAny(totalUsage["outputTokens"])
 	details, _ := totalUsage["inputTokenDetails"].(map[string]any)
@@ -662,7 +895,13 @@ func usageChunk(chunk map[string]any, totalUsage map[string]any) map[string]any 
 	if cacheRead > 0 {
 		usage["prompt_tokens_details"] = map[string]any{"cached_tokens": cacheRead}
 	}
-	chunk["usage"] = usage
+	return usage
+}
+
+// usageChunk extracts the usage from a finish event's totalUsage and appends
+// it to a chunk.
+func usageChunk(chunk map[string]any, totalUsage map[string]any) map[string]any {
+	chunk["usage"] = openAIUsage(totalUsage)
 	return chunk
 }
 

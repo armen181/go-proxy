@@ -121,9 +121,11 @@ func TestParseUsageTokensJSON(t *testing.T) {
 }
 
 func TestParseUsageTokensSSE(t *testing.T) {
+	// Anthropic semantics: input_tokens EXCLUDES cache reads, so the canonical
+	// Input folds cache_read in (5 + 2) and Cached stays a decomposition.
 	body := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"usage\":{\"input_tokens\":5,\"output_tokens\":7,\"cache_read_input_tokens\":2}}\n\ndata: [DONE]\n\n"
 	tok := parseUsageTokens([]byte(body))
-	if tok.Input != 5 || tok.Output != 7 || tok.Cached != 2 {
+	if tok.Input != 7 || tok.Output != 7 || tok.Cached != 2 || tok.Total != 14 {
 		t.Fatalf("tokens = %+v", tok)
 	}
 }

@@ -290,3 +290,18 @@ func TestMetricsTextDeterministic(t *testing.T) {
 		}
 	}
 }
+
+// TestMetricsTextOpenDesignProvider: per-provider accounting labels an
+// open-design request like any other provider (no provider allow-list to
+// update — the label is the account's provider string).
+func TestMetricsTextOpenDesignProvider(t *testing.T) {
+	recs := []store.RequestRecord{
+		{Time: time.Now(), Model: "deepseek-v4.1-flash", Provider: "open-design",
+			Status: 200, LatencyMS: 42, Tokens: store.Tokens{Input: 20, Output: 10, Total: 30}},
+	}
+	text := metricsText(recs, metricsInput{Up: 1})
+	if _, ok := metricsLine(text, "goproxy_requests_total",
+		`model="deepseek-v4.1-flash",provider="open-design",status_class="2xx"`); !ok {
+		t.Fatalf("open-design provider label missing:\n%s", text)
+	}
+}

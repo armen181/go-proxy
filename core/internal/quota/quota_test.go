@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
 )
 
 func TestClassifyTransitions(t *testing.T) {
@@ -187,6 +189,95 @@ func TestPollerPollAndEvents(t *testing.T) {
 	}
 }
 
+// TestPollerPollsDisabledAccounts: a paused account still renders a quota gauge
+// in the dashboard/tray, so the poller must refresh it. Regression for a GOAT
+// account paused while exhausted that kept reporting 100% monthly for weeks
+// after its plan had refreshed.
+func TestPollerPollsDisabledAccounts(t *testing.T) {
+	src := &fakeSource{
+		accts:  []AccountRef{{ID: "paused", Name: "paused", Key: "k-p", Enabled: false}},
+		usages: map[string]Usage{},
+		states: map[string]State{"paused": StateUnknown},
+	}
+	f := &fakeFetcher{usage: Usage{Monthly: Window{Status: "ok", Percent: 77.5, Allowance: 70, ResetsAt: time.Now().Add(24 * time.Hour)}}}
+	p := newPollerForTest(src, f, PollerOptions{
+		Interval:     50 * time.Millisecond,
+		FastInterval: 10 * time.Millisecond,
+	})
+	p.Start()
+	defer p.Stop()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		calls := f.calls
+		f.mu.Unlock()
+		if calls > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	src.mu.Lock()
+	got, polled := src.usages["paused"]
+	src.mu.Unlock()
+	if !polled {
+		t.Fatal("disabled account was never polled")
+	}
+	if got.Monthly.Percent != 77.5 || got.Monthly.Allowance != 70 {
+		t.Fatalf("monthly = %+v, want 77.5%% of $70", got.Monthly)
+	}
+}
+
+// TestPollerTriggerAllIncludesDisabled: the UI's "recheck" button must refresh
+// every account it renders, paused ones included.
+func TestPollerTriggerAllIncludesDisabled(t *testing.T) {
+	src := &fakeSource{
+		accts: []AccountRef{
+			{ID: "on", Name: "on", Key: "k-on", Enabled: true},
+			{ID: "paused", Name: "paused", Key: "k-p", Enabled: false},
+		},
+		usages: map[string]Usage{},
+		states: map[string]State{"on": StateUnknown, "paused": StateUnknown},
+	}
+	f := &fakeFetcher{usage: Usage{Monthly: Window{Status: "ok", Percent: 10}}}
+	p := newPollerForTest(src, f, PollerOptions{Interval: time.Hour, FastInterval: time.Hour})
+	p.Start()
+	defer p.Stop()
+
+	// The first pollAll runs immediately; wait for both accounts, then drain.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		src.mu.Lock()
+		_, a := src.usages["on"]
+		_, b := src.usages["paused"]
+		src.mu.Unlock()
+		if a && b {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Reset the marks so only the TriggerAll pass can set them again.
+	src.mu.Lock()
+	src.usages = map[string]Usage{}
+	src.mu.Unlock()
+
+	p.TriggerAll()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		src.mu.Lock()
+		_, a := src.usages["on"]
+		_, b := src.usages["paused"]
+		src.mu.Unlock()
+		if a && b {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("TriggerAll did not poll every account")
+}
+
 func TestPollerFastMode(t *testing.T) {
 	src := &fakeSource{
 		accts:  []AccountRef{{ID: "a", Name: "a", Key: "k-a", Enabled: true}},
@@ -323,5 +414,47 @@ func TestPollerTrigger(t *testing.T) {
 	}
 	if f.calls < 1 {
 		t.Fatalf("trigger did not cause an immediate poll")
+	}
+}
+
+// accountFetcher implements AccountUsageFetcher and records the whole ref.
+type accountFetcher struct {
+	mu   sync.Mutex
+	refs []AccountRef
+}
+
+func (f *accountFetcher) Usage(context.Context, string) (Usage, error) {
+	return Usage{}, errors.New("Usage should not be called when AccountUsageFetcher is implemented")
+}
+
+func (f *accountFetcher) UsageFor(_ context.Context, acct AccountRef) (Usage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refs = append(f.refs, acct)
+	return Usage{Advisory: true, Rolling: Window{Status: "ok", Percent: 40}}, nil
+}
+
+// TestPollerPassesControlKey: the poller must use AccountUsageFetcher so the
+// Open-Design control key travels with the runtime key.
+func TestPollerPassesControlKey(t *testing.T) {
+	src := &fakeSource{
+		accts: []AccountRef{{
+			ID: "od", Name: "OD", Key: "sk-amr-runtime", ControlKey: "vela_ctrl_control",
+			Enabled: true, Provider: config.ProviderOpenDesign,
+		}},
+		usages: map[string]Usage{},
+		states: map[string]State{"od": StateUnknown},
+	}
+	f := &accountFetcher{}
+	p := NewPoller(src, f, PollerOptions{OpenDesignFetch: f})
+	p.pollAccount("od", true)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.refs) != 1 {
+		t.Fatalf("UsageFor calls = %d, want 1", len(f.refs))
+	}
+	if f.refs[0].ControlKey != "vela_ctrl_control" {
+		t.Fatalf("ref = %+v, want the control key", f.refs[0])
 	}
 }

@@ -13,6 +13,10 @@
 //	                      line of stdin is read (Flutter sidecar handoff)
 //	--upstream            upstream Zen base URL (default https://opencode.ai/zen/go)
 //	--commandcode-upstream  Command Code gateway base URL (default https://api.commandcode.ai)
+//	--open-design-upstream  Open-Design AMR link API base URL (default https://amr-link.open-design.ai/v1)
+//	--open-design-api-key   Open-Design API token (default OD_API_TOKEN env; never persisted)
+//	--open-design-control-upstream  Open-Design control-plane base URL (default https://amr-api.open-design.ai)
+//	--open-design-control-api-key   Open-Design control key vela_ctrl_… (default OD_CONTROL_TOKEN env; never persisted)
 //
 // Keys and request bodies are never logged.
 package main
@@ -42,9 +46,9 @@ import (
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/tray"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
-	"github.com/goproxy/goproxy-core/internal/tray"
 	"github.com/goproxy/goproxy-core/internal/vision"
 	"github.com/goproxy/goproxy-core/internal/vpn"
 	"github.com/goproxy/goproxy-core/internal/web"
@@ -64,13 +68,17 @@ func main() {
 func run() error {
 	fs := flag.NewFlagSet("goproxyd", flag.ContinueOnError)
 	var (
-		configPath          = fs.String("config", "", "config file path (default ~/.config/goproxy/config.json)")
-		password            = fs.String("password", "", "config decryption password (empty = plaintext dev mode)")
-		dataDir             = fs.String("data-dir", "", "data dir for state.json + requests.log (default = config dir)")
-		adminToken          = fs.String("admin-token", "", "admin API session token (default: read first line of stdin)")
-		upstreamBase        = fs.String("upstream", upstream.DefaultBaseURL, "upstream Zen base URL")
-		commandcodeUpstream = fs.String("commandcode-upstream", upstream.CommandBaseURL, "Command Code gateway base URL")
-		memLimitFlag        = fs.String("mem-limit", "", "soft heap limit (e.g. 64MiB, 128MiB); overrides GOMEMLIMIT; SBC default 64MiB when GOPROXY_SBC=1")
+		configPath                = fs.String("config", "", "config file path (default ~/.config/goproxy/config.json)")
+		password                  = fs.String("password", "", "config decryption password (empty = plaintext dev mode)")
+		dataDir                   = fs.String("data-dir", "", "data dir for state.json + requests.log (default = config dir)")
+		adminToken                = fs.String("admin-token", "", "admin API session token (default: read first line of stdin)")
+		upstreamBase              = fs.String("upstream", upstream.DefaultBaseURL, "upstream Zen base URL")
+		commandcodeUpstream       = fs.String("commandcode-upstream", upstream.CommandBaseURL, "Command Code gateway base URL")
+		openDesignUpstream        = fs.String("open-design-upstream", config.DefaultOpenDesignUpstream, "Open-Design AMR link API base URL")
+		openDesignAPIKey          = fs.String("open-design-api-key", os.Getenv("OD_API_TOKEN"), "Open-Design API token (default OD_API_TOKEN env)")
+		openDesignControlUpstream = fs.String("open-design-control-upstream", config.DefaultOpenDesignControlUpstream, "Open-Design control-plane base URL (Coding Plan usage)")
+		openDesignControlAPIKey   = fs.String("open-design-control-api-key", os.Getenv("OD_CONTROL_TOKEN"), "Open-Design control-plane key vela_ctrl_… (default OD_CONTROL_TOKEN env)")
+		memLimitFlag              = fs.String("mem-limit", "", "soft heap limit (e.g. 64MiB, 128MiB); overrides GOMEMLIMIT; SBC default 64MiB when GOPROXY_SBC=1")
 	)
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
@@ -97,6 +105,19 @@ func run() error {
 	if created {
 		log.Printf("created default config at %s", *configPath)
 	}
+	// Open-Design runtime wiring: base URL + API token (flag, else the
+	// OD_API_TOKEN env) mirrored onto the runtime config. Both fields are
+	// json:"-" — they are never written to config.json.
+	if strings.TrimSpace(*openDesignUpstream) == "" {
+		*openDesignUpstream = config.DefaultOpenDesignUpstream
+	}
+	cfg.OpenDesignUpstream = strings.TrimRight(*openDesignUpstream, "/")
+	cfg.OpenDesignAPIKey = strings.TrimSpace(*openDesignAPIKey)
+	if strings.TrimSpace(*openDesignControlUpstream) == "" {
+		*openDesignControlUpstream = config.DefaultOpenDesignControlUpstream
+	}
+	cfg.OpenDesignControlUpstream = strings.TrimRight(*openDesignControlUpstream, "/")
+	cfg.OpenDesignControlKey = strings.TrimSpace(*openDesignControlAPIKey)
 
 	// Web UI login: sourced from <data-dir>/admin-credentials.json (created
 	// with a random password on first start — there is no compiled-in default
@@ -155,6 +176,9 @@ func run() error {
 	}
 	client := upstream.New(*upstreamBase)
 	commandClient := upstream.NewCommandClient(*commandcodeUpstream)
+	openDesignClient := upstream.NewOpenDesignClient(cfg.OpenDesignUpstream, cfg.OpenDesignAPIKey)
+	openDesignControlClient := upstream.NewOpenDesignControlClient(cfg.OpenDesignControlUpstream, cfg.OpenDesignControlKey)
+	openDesignClient.SetControlClient(openDesignControlClient)
 	live := config.NewLiveConfig(cfg)
 	st, err := store.New(*dataDir)
 	if err != nil {
@@ -167,6 +191,7 @@ func run() error {
 	}
 
 	reg := accounts.NewRegistry(client, commandClient)
+	reg.SetOpenDesignClient(openDesignClient)
 	userReg := users.NewRegistry()
 	userReg.ApplyConfig(cfg)
 	reg.ApplyConfig(cfg)
@@ -227,8 +252,13 @@ func run() error {
 	poller := quota.NewPoller(reg, client, quota.PollerOptions{
 		Interval:     time.Duration(cfg.Settings.PollIntervalSec) * time.Second,
 		FastInterval: 15 * time.Second,
-		FastMode:     func() bool { return bus.Subscribers() > 0 },
-		CommandFetch: commandClient,
+		// Poll fast while a UI client is watching OR while any account sits at
+		// its switch threshold: the threshold decision is driven by the polled
+		// percent, so an account that is close to the limit must be re-read
+		// before it can blow past it and start 429ing.
+		FastMode:        func() bool { return bus.Subscribers() > 0 || reg.HasHotAccount() },
+		CommandFetch:    commandClient,
+		OpenDesignFetch: openDesignClient,
 		OnQuotaUpdated: func(id string, u quota.Usage) {
 			bus.Publish(proxy.Event{Type: proxy.EventQuotaUpdated, AccountID: id, State: string(reg.StateFor(id)), Message: "quota polled"})
 			// Persist the snapshot after every successful poll (not just on
@@ -297,18 +327,19 @@ func run() error {
 	}
 
 	proxySrv := proxy.New(proxy.Options{
-		Accounts: reg,
-		Router:   rtr,
-		Client:   client,
-		Command:  commandClient,
-		Users:    userReg,
-		Store:    st,
-		Bus:      bus,
-		Live:     live.Get,
-		Poller:   poller,
-		Vision:   visionBridge,
-		Aging:    agingState,
-		VPNProxy: dockerMgr.ProxyURLForAccount,
+		Accounts:       reg,
+		Router:         rtr,
+		Client:         client,
+		Command:        commandClient,
+		OpenDesign:     openDesignClient,
+		Users:          userReg,
+		Store:          st,
+		Bus:            bus,
+		Live:           live.Get,
+		Poller:         poller,
+		Vision:         visionBridge,
+		Aging:          agingState,
+		VPNProxy:       dockerMgr.ProxyURLForAccount,
 		VPNDialAccount: vpnMgr.DialContextForAccount,
 	})
 
@@ -317,22 +348,23 @@ func run() error {
 	// binary invalidates the browser's cached styles/scripts.
 	web.Version = Version
 	adminSrv := admin.New(admin.Options{
-		Token:    token,
-		Registry: reg,
-		Router:   rtr,
-		Client:   client,
-		Command:  commandClient,
-		Users:    userReg,
-		Store:    st,
-		Bus:      bus,
-		Poller:   poller,
-		Live:     live,
-		Proxy:    proxySrv,
-		Save:     saveConfig,
-		DataDir:  *dataDir,
-		VPN:       vpnMgr,
-		DockerVPN: dockerMgr,
-		Version:  Version,
+		Token:      token,
+		Registry:   reg,
+		Router:     rtr,
+		Client:     client,
+		Command:    commandClient,
+		OpenDesign: openDesignClient,
+		Users:      userReg,
+		Store:      st,
+		Bus:        bus,
+		Poller:     poller,
+		Live:       live,
+		Proxy:      proxySrv,
+		Save:       saveConfig,
+		DataDir:    *dataDir,
+		VPN:        vpnMgr,
+		DockerVPN:  dockerMgr,
+		Version:    Version,
 		// M5: initial webhook settings. The admin server owns the notifier
 		// and rebuilds it on every settings PUT (config changes take effect
 		// without a restart).
@@ -348,16 +380,16 @@ func run() error {
 		WebUI: web.Gzip(web.Handler()),
 	})
 
-	// Listeners: the proxy binds to the configured ProxyBind (default
-	// 127.0.0.1; 0.0.0.0/:: for LAN access), the admin API is loopback only.
+	// Listeners: the proxy binds to ProxyBind and the admin API / web UI to
+	// AdminBind (both default 127.0.0.1; 0.0.0.0/:: for LAN access).
 	proxyLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Settings.ProxyBind, cfg.Settings.ProxyPort))
 	if err != nil {
 		return fmt.Errorf("proxy %s:%d: %w", cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, err)
 	}
-	adminLn, err := listenLoopback(cfg.Settings.AdminPort)
+	adminLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Settings.AdminBind, cfg.Settings.AdminPort))
 	if err != nil {
 		proxyLn.Close()
-		return fmt.Errorf("admin port %d: %w", cfg.Settings.AdminPort, err)
+		return fmt.Errorf("admin %s:%d: %w", cfg.Settings.AdminBind, cfg.Settings.AdminPort, err)
 	}
 
 	proxyHTTP := &http.Server{
@@ -382,8 +414,8 @@ func run() error {
 	errCh := make(chan error, 2)
 	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
 	go func() { errCh <- adminHTTP.Serve(adminLn) }()
-	log.Printf("goproxyd %s: proxy on %s:%d, admin on 127.0.0.1:%d, accounts=%d, poll=%ds tray=%v",
-		Version, cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec, cfg.Settings.TrayEnabledResolved())
+	log.Printf("goproxyd %s: proxy on %s:%d, admin on %s:%d, accounts=%d, poll=%ds tray=%v",
+		Version, cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, cfg.Settings.AdminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec, cfg.Settings.TrayEnabledResolved())
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -409,11 +441,6 @@ func run() error {
 	dockerMgr.Close()
 	log.Printf("bye")
 	return nil
-}
-
-// listenLoopback binds 127.0.0.1 (also handles 0.0.0.0 edge cases).
-func listenLoopback(port int) (net.Listener, error) {
-	return net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 }
 
 // readTokenFromStdin reads the first non-empty line of stdin. If stdin is a

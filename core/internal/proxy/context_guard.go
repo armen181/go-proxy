@@ -1,0 +1,638 @@
+package proxy
+
+// Upstream context-window guard (middle-out truncation).
+//
+// On 2026-09-10 a codex session on deepseek-flash failed twice with:
+//
+//	[invalid_request_error] This model's maximum context length is 1048576
+//	tokens. However, you requested 1722542 tokens (1722542 in the messages,
+//	0 in the completion).
+//
+// Root cause: histories grow unbounded. serveInference translated
+// (responses→chat) and sanitized (tool-flow repair) but never estimated or
+// truncated — sanitize preserves every turn, estimateInputTokens caps at
+// 1000 (TPM only), and tool-result aging is off by default. Codex-side
+// auto_compact_token_limit (200000 in the catalog) did not stop this
+// session, so the proxy — which sees the final forwarded shape for every
+// client — is the right last line of defence.
+//
+// enforceChatContextLimit / enforceResponsesContextLimit estimate the
+// request against the model's upstream window and, when over budget, drop
+// whole turns oldest-first while keeping:
+//   - leading system/developer messages (incl. translated instructions),
+//   - the most recent turn(s),
+//   - tool-turn atomicity (assistant tool_calls + its tool outputs are one
+//     unit and are never split — re-splitting would re-create the 400 shape
+//     the sanitizer just repaired),
+//   - reasoning_content / reasoning items inside their own turn (stripping
+//     thinking-mode reasoning 400s the NEXT turn upstream).
+//
+// A request whose minimal keep-set (system + newest turn) still exceeds the
+// window cannot be saved by dropping history: the caller must reject it
+// with 400 + compaction guidance (writeContextOverflow) instead of burning
+// an upstream call that can only 400.
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+)
+
+const (
+	// charsPerToken is the estimation heuristic: average English/code text
+	// carries ~4 bytes per token. Applied to the JSON encoding (which adds
+	// syntax overhead), the estimate deliberately over-counts slightly, so
+	// the guard fires BEFORE the upstream window is hit.
+	charsPerToken = 4
+	// perMessageOverhead covers per-message framing tokens the char
+	// heuristic misses (role tags, separators).
+	perMessageOverhead = 4
+	// defaultOutputReserve is held back for the completion when the client
+	// did not request an explicit max output size (agentic coding turns can
+	// produce long outputs + thinking traces).
+	defaultOutputReserve = 16384
+	// contextSafetyMargin is extra headroom below the hard window so
+	// estimator-vs-upstream-tokenizer drift cannot push a truncated request
+	// back over the limit.
+	contextSafetyMargin = 2048
+)
+
+// modelContextLimit returns the upstream-enforced context window (tokens)
+// for a model, or 0 when unknown (no guard — forward unchanged and let the
+// upstream answer honestly). The table lives in config (shared with the model
+// facts the admin/UI expose); DeepSeek V4 keeps the enforced 1000000
+// (per the live 400; normalized to 1000000 in the tables).
+func modelContextLimit(model string) int {
+	return config.ContextWindowFor(model)
+}
+
+// estimateJSONTokens approximates the token cost of one message/item as
+// JSON-bytes/4 plus framing overhead. Conservative by construction (JSON
+// syntax counts as content).
+func estimateJSONTokens(v any) int {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return len(b)/charsPerToken + perMessageOverhead
+}
+
+// outputReserve reads the client's requested completion budget from the
+// body (chat: max_tokens/max_completion_tokens, responses:
+// max_output_tokens), clamped to [1024, limit/2]; default when absent.
+func outputReserve(doc map[string]any, limit int) int {
+	reserve := 0
+	for _, k := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		if n := intAny(doc[k]); n > 0 {
+			reserve = n
+			break
+		}
+	}
+	if reserve <= 0 {
+		reserve = defaultOutputReserve
+	}
+	if reserve < 1024 {
+		reserve = 1024
+	}
+	if cap := limit / 2; cap > 0 && reserve > cap {
+		reserve = cap
+	}
+	return reserve
+}
+
+// contextBudget is the input-token budget: the hard window minus the held
+// completion reserve minus the safety margin.
+func contextBudget(limit, reserve int) int {
+	b := limit - reserve - contextSafetyMargin
+	if b < 1024 {
+		b = 1024
+	}
+	return b
+}
+
+// contextTruncation describes a successful guard pass that rewrote history.
+type contextTruncation struct {
+	Truncated bool
+	Model     string
+	Limit     int
+	Budget    int
+	EstBefore int
+	EstAfter  int
+	// DroppedMsgs / KeptMsgs count chat messages (or responses input
+	// items); DroppedUnits counts whole dropped turns.
+	DroppedMsgs  int
+	KeptMsgs     int
+	DroppedUnits int
+}
+
+// contextOverflow is returned when even the minimal keep-set (pinned system
+// + newest turn) exceeds the budget: history-dropping cannot save the
+// request. It implements error for the request log.
+type contextOverflow struct {
+	Model     string
+	Estimated int
+	Limit     int
+	Budget    int
+	// SingleTurn is true when one turn alone exceeds the budget (as opposed
+	// to pinned system instructions alone exceeding it).
+	SingleTurn bool
+}
+
+func (e *contextOverflow) Error() string {
+	return fmt.Sprintf("context overflow for model %s: estimated ~%d tokens exceeds the %d-token window (input budget ~%d)", e.Model, e.Estimated, e.Limit, e.Budget)
+}
+
+// overflowGuidance is the user-facing recovery message: what to do now plus
+// what the guard already tried.
+func (e *contextOverflow) guidance(dropped int) string {
+	kept := ""
+	if dropped > 0 {
+		kept = fmt.Sprintf(" The proxy already dropped the %d oldest message(s) and kept only the newest turn, which still does not fit.", dropped)
+	}
+	return fmt.Sprintf("model %s context overflow: estimated ~%d tokens exceeds the %d-token window (input budget ~%d).%s "+
+		"Start a new session or run /compact, then retry; reduce large tool outputs (long command results, dumps), "+
+		"lower the reasoning effort, and avoid pasting huge files inline. If a single tool result is that large, "+
+		"fetch only the needed slice instead of the whole output.",
+		e.Model, e.Estimated, e.Limit, e.Budget, kept)
+}
+
+// truncationNote is inserted (as a system message / item) where history was
+// removed so the model knows earlier turns are gone instead of hallucinating
+// them.
+func truncationNote(model string, limit, droppedMsgs int) string {
+	return fmt.Sprintf("[go-proxy context guard] Dropped %d oldest message(s) to fit %s's %d-token window. "+
+		"Earlier tool results and reasoning are no longer visible; ask for anything still needed instead of assuming it.",
+		droppedMsgs, model, limit)
+}
+
+// ---------------------------------------------------------------------------
+// chat shape
+// ---------------------------------------------------------------------------
+
+// chatUnit is one atomic history unit: either a single message or a tool
+// turn (assistant tool_calls + its tool outputs) that must never be split.
+type chatUnit struct {
+	msgs   []any
+	tokens int
+}
+
+// groupChatUnits splits messages (already sanitized) into pinned system
+// prefix + atomic units. Tool outputs always join their assistant's unit;
+// stray tools with no open turn join the previous tool unit when adjacent,
+// else stand alone (the caller re-sanitizes after truncation, which drops
+// any orphan that survives).
+func groupChatUnits(msgs []any) (pinned []any, units []chatUnit) {
+	i := 0
+	for i < len(msgs) {
+		mm, ok := msgs[i].(map[string]any)
+		if !ok {
+			break
+		}
+		if r := strAny(mm["role"]); r == "system" || r == "developer" {
+			i++
+			continue
+		}
+		break
+	}
+	pinned = msgs[:i]
+	rest := msgs[i:]
+
+	var cur *chatUnit
+	flush := func() {
+		if cur != nil {
+			units = append(units, *cur)
+			cur = nil
+		}
+	}
+	for _, m := range rest {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			flush()
+			units = append(units, chatUnit{msgs: []any{m}, tokens: estimateJSONTokens(m)})
+			continue
+		}
+		switch {
+		case strAny(mm["role"]) == "assistant" && isAssistantToolCalls(m):
+			flush()
+			cur = &chatUnit{msgs: []any{m}, tokens: estimateJSONTokens(m)}
+		case strAny(mm["role"]) == "tool" && cur != nil:
+			cur.msgs = append(cur.msgs, m)
+			cur.tokens += estimateJSONTokens(m)
+		case strAny(mm["role"]) == "tool" && len(units) > 0:
+			// Stray tool right after a tool unit (split shape the
+			// sanitizer would have merged): re-attach instead of
+			// orphaning it into a splittable unit.
+			prev := &units[len(units)-1]
+			if len(prev.msgs) > 0 {
+				if pm, ok := prev.msgs[0].(map[string]any); ok && isAssistantToolCalls(pm) {
+					prev.msgs = append(prev.msgs, m)
+					prev.tokens += estimateJSONTokens(m)
+					continue
+				}
+			}
+			units = append(units, chatUnit{msgs: []any{m}, tokens: estimateJSONTokens(m)})
+		default:
+			flush()
+			units = append(units, chatUnit{msgs: []any{m}, tokens: estimateJSONTokens(m)})
+		}
+	}
+	flush()
+	return pinned, units
+}
+
+// enforceChatContextLimit estimates a chat.completions body and truncates
+// oldest-first when over budget. Returns (body, nil, nil) when under budget
+// (body unchanged), (newBody, trunc, nil) when truncated, or
+// (nil, nil, over) when unsalvageable. Unknown models pass through.
+func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncation, *contextOverflow) {
+	limit := modelContextLimit(model)
+	if limit <= 0 {
+		return body, nil, nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return body, nil, nil
+	}
+	raw, ok := doc["messages"].([]any)
+	if !ok || len(raw) == 0 {
+		return body, nil, nil
+	}
+	// Sanitize first (idempotent — serveInference already ran it): grouping
+	// below assumes the tool-flow invariant holds.
+	msgs := sanitizeChatMessages(raw, model)
+
+	toolsTokens := 0
+	if t, ok := doc["tools"].([]any); ok && len(t) > 0 {
+		for _, tt := range t {
+			toolsTokens += estimateJSONTokens(tt)
+		}
+	}
+	pinned, units := groupChatUnits(msgs)
+	pinnedTokens := 0
+	for _, m := range pinned {
+		pinnedTokens += estimateJSONTokens(m)
+	}
+	estTotal := pinnedTokens + toolsTokens + 8
+	for _, u := range units {
+		estTotal += u.tokens
+	}
+	budget := contextBudget(limit, outputReserve(doc, limit))
+	if estTotal <= budget {
+		return body, nil, nil
+	}
+
+	// Suffix-keep from the newest turn backwards; the newest turn is
+	// unconditional (dropping the user's current question to keep older
+	// history would be perverse).
+	noteCost := func(dropped int) int {
+		if dropped <= 0 {
+			return 0
+		}
+		return estimateJSONTokens(map[string]any{"role": "system", "content": truncationNote(model, limit, dropped)})
+	}
+	keepFrom := len(units) - 1 // index of oldest kept unit
+	keptTokens := 0
+	if len(units) > 0 {
+		keptTokens = units[len(units)-1].tokens
+	}
+	if len(units) > 0 && pinnedTokens+toolsTokens+8+keptTokens+noteCost(countMsgs(units[:len(units)-1])) > budget {
+		// Even system + newest turn alone does not fit.
+		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	}
+	for keepFrom > 0 {
+		candidate := keptTokens + units[keepFrom-1].tokens
+		if pinnedTokens+toolsTokens+8+candidate+noteCost(countMsgs(units[:keepFrom-1])) > budget {
+			break
+		}
+		keptTokens = candidate
+		keepFrom--
+	}
+	droppedUnits := keepFrom // units[:keepFrom] are dropped
+	droppedMsgs := countMsgs(units[:keepFrom])
+	if droppedMsgs == 0 {
+		// Nothing droppable (e.g. only one unit and it fits with system —
+		// unreachable given the checks above, but never forward over
+		// budget silently).
+		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	}
+
+	out := make([]any, 0, len(pinned)+len(units)-keepFrom+2)
+	out = append(out, pinned...)
+	out = append(out, map[string]any{"role": "system", "content": truncationNote(model, limit, droppedMsgs)})
+	keptMsgs := 0
+	for _, u := range units[keepFrom:] {
+		out = append(out, u.msgs...)
+		keptMsgs += len(u.msgs)
+	}
+	// Re-sanitize the stitched history (drops any orphan the cut exposed)
+	// and verify the result fits; shrink one more unit while over.
+	out = sanitizeChatMessages(out, model)
+	doc["messages"] = out
+	nb, err := json.Marshal(doc)
+	if err != nil {
+		return body, nil, nil
+	}
+	estAfter := toolsTokens + 8
+	for _, m := range out {
+		estAfter += estimateJSONTokens(m)
+	}
+	for estAfter > budget && keepFrom < len(units)-1 {
+		keepFrom++
+		droppedUnits = keepFrom
+		out = make([]any, 0, len(pinned)+2)
+		out = append(out, pinned...)
+		droppedMsgs = countMsgs(units[:keepFrom])
+		out = append(out, map[string]any{"role": "system", "content": truncationNote(model, limit, droppedMsgs)})
+		for _, u := range units[keepFrom:] {
+			out = append(out, u.msgs...)
+		}
+		out = sanitizeChatMessages(out, model)
+		doc["messages"] = out
+		if nb2, err := json.Marshal(doc); err == nil {
+			nb = nb2
+		}
+		estAfter = toolsTokens + 8
+		for _, m := range out {
+			estAfter += estimateJSONTokens(m)
+		}
+	}
+	if estAfter > budget {
+		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	}
+	keptMsgs = len(out) - len(pinned) - 1 // minus the inserted note
+	trunc := &contextTruncation{
+		Truncated: true, Model: model, Limit: limit, Budget: budget,
+		EstBefore: estTotal, EstAfter: estAfter,
+		DroppedMsgs: droppedMsgs, KeptMsgs: keptMsgs, DroppedUnits: droppedUnits,
+	}
+	return nb, trunc, nil
+}
+
+func countMsgs(units []chatUnit) int {
+	n := 0
+	for _, u := range units {
+		n += len(u.msgs)
+	}
+	return n
+}
+
+// ---------------------------------------------------------------------------
+// responses shape (responses-native models: muse-spark, grok, gpt-5.6-luna)
+// ---------------------------------------------------------------------------
+
+// respUnit is one atomic responses input unit: a message, a tool turn
+// (function_call group + its outputs), or reasoning attached to its turn.
+type respUnit struct {
+	items  []any
+	tokens int
+}
+
+// groupRespUnits splits responses input items into pinned leading system /
+// developer items + atomic units. Reasoning items attach to the following
+// unit (they belong to that turn); trailing orphan reasoning stands alone.
+func groupRespUnits(items []any) (pinned []any, units []respUnit) {
+	i := 0
+	for i < len(items) {
+		mm, ok := items[i].(map[string]any)
+		if !ok {
+			break
+		}
+		if t, _ := mm["type"].(string); t == "reasoning" {
+			break
+		}
+		if r, ok := mm["role"].(string); ok && (r == "system" || r == "developer") {
+			i++
+			continue
+		}
+		break
+	}
+	pinned = items[:i]
+	rest := items[i:]
+
+	var pendingReasoning []any
+	var pendingCalls []any
+	var openTool *respUnit
+	flushCalls := func() {
+		if len(pendingCalls) > 0 {
+			u := respUnit{items: append(append([]any{}, pendingReasoning...), pendingCalls...)}
+			for _, it := range u.items {
+				u.tokens += estimateJSONTokens(it)
+			}
+			units = append(units, u)
+			pendingReasoning = nil
+			pendingCalls = nil
+		}
+	}
+	flushTool := func() {
+		if openTool != nil {
+			units = append(units, *openTool)
+			openTool = nil
+		}
+	}
+	for _, it := range rest {
+		mm, ok := it.(map[string]any)
+		if !ok {
+			flushCalls()
+			flushTool()
+			units = append(units, respUnit{items: []any{it}, tokens: estimateJSONTokens(it)})
+			continue
+		}
+		switch t, _ := mm["type"].(string); t {
+		case "reasoning":
+			pendingReasoning = append(pendingReasoning, it)
+		case "function_call":
+			flushTool()
+			pendingCalls = append(pendingCalls, it)
+		case "function_call_output":
+			if len(pendingCalls) > 0 {
+				openTool = &respUnit{items: append(append([]any{}, pendingReasoning...), pendingCalls...)}
+				for _, x := range openTool.items {
+					openTool.tokens += estimateJSONTokens(x)
+				}
+				pendingReasoning = nil
+				pendingCalls = nil
+			}
+			if openTool != nil {
+				openTool.items = append(openTool.items, it)
+				openTool.tokens += estimateJSONTokens(it)
+				for _, r := range pendingReasoning {
+					openTool.items = append(openTool.items, r)
+					openTool.tokens += estimateJSONTokens(r)
+				}
+				pendingReasoning = nil
+			} else if len(units) > 0 {
+				// Stray output: attach to the previous tool unit when
+				// adjacent so the pair is never split apart.
+				prev := &units[len(units)-1]
+				attached := false
+				for _, p := range prev.items {
+					if pm, ok := p.(map[string]any); ok && strAny(pm["type"]) == "function_call" {
+						attached = true
+						break
+					}
+				}
+				if attached {
+					prev.items = append(prev.items, it)
+					prev.tokens += estimateJSONTokens(it)
+				} else {
+					units = append(units, respUnit{items: []any{it}, tokens: estimateJSONTokens(it)})
+				}
+			} else {
+				units = append(units, respUnit{items: []any{it}, tokens: estimateJSONTokens(it)})
+			}
+		default:
+			if _, hasRole := mm["role"]; hasRole {
+				flushCalls()
+				flushTool()
+				u := respUnit{items: append(append([]any{}, pendingReasoning...), it)}
+				pendingReasoning = nil
+				for _, x := range u.items {
+					u.tokens += estimateJSONTokens(x)
+				}
+				units = append(units, u)
+			} else {
+				flushCalls()
+				flushTool()
+				units = append(units, respUnit{items: []any{it}, tokens: estimateJSONTokens(it)})
+			}
+		}
+	}
+	flushCalls()
+	flushTool()
+	if len(pendingReasoning) > 0 {
+		u := respUnit{items: pendingReasoning}
+		for _, it := range u.items {
+			u.tokens += estimateJSONTokens(it)
+		}
+		units = append(units, u)
+	}
+	return pinned, units
+}
+
+func countRespItems(units []respUnit) int {
+	n := 0
+	for _, u := range units {
+		n += len(u.items)
+	}
+	return n
+}
+
+// enforceResponsesContextLimit is the responses-shape counterpart of
+// enforceChatContextLimit (same contract).
+func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTruncation, *contextOverflow) {
+	limit := modelContextLimit(model)
+	if limit <= 0 {
+		return body, nil, nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return body, nil, nil
+	}
+	instrTokens := 0
+	if s, ok := doc["instructions"].(string); ok {
+		instrTokens = len(s)/charsPerToken + perMessageOverhead
+	}
+	inArr, _ := doc["input"].([]any)
+	if inArr == nil {
+		// String input or no input: estimate the whole body; single-turn
+		// requests either fit or are rejected as one oversized turn.
+		est := len(body)/charsPerToken + perMessageOverhead
+		budget := contextBudget(limit, outputReserve(doc, limit))
+		if est <= budget {
+			return body, nil, nil
+		}
+		return nil, nil, &contextOverflow{Model: model, Estimated: est, Limit: limit, Budget: budget, SingleTurn: true}
+	}
+	toolsTokens := 0
+	if t, ok := doc["tools"].([]any); ok && len(t) > 0 {
+		for _, tt := range t {
+			toolsTokens += estimateJSONTokens(tt)
+		}
+	}
+	pinned, units := groupRespUnits(inArr)
+	pinnedTokens := 0
+	for _, it := range pinned {
+		pinnedTokens += estimateJSONTokens(it)
+	}
+	estTotal := instrTokens + pinnedTokens + toolsTokens + 8
+	for _, u := range units {
+		estTotal += u.tokens
+	}
+	budget := contextBudget(limit, outputReserve(doc, limit))
+	if estTotal <= budget {
+		return body, nil, nil
+	}
+
+	keepFrom := len(units) - 1
+	keptTokens := 0
+	if len(units) > 0 {
+		keptTokens = units[len(units)-1].tokens
+	}
+	noteCost := func(dropped int) int {
+		if dropped <= 0 {
+			return 0
+		}
+		return estimateJSONTokens(map[string]any{"role": "system", "content": truncationNote(model, limit, dropped)})
+	}
+	if instrTokens+pinnedTokens+toolsTokens+8+keptTokens+noteCost(countRespItems(units[:len(units)-1])) > budget && len(units) > 0 {
+		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	}
+	for keepFrom > 0 {
+		candidate := keptTokens + units[keepFrom-1].tokens
+		if instrTokens+pinnedTokens+toolsTokens+8+candidate+noteCost(countRespItems(units[:keepFrom-1])) > budget {
+			break
+		}
+		keptTokens = candidate
+		keepFrom--
+	}
+	droppedItems := countRespItems(units[:keepFrom])
+	if droppedItems == 0 {
+		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	}
+	out := make([]any, 0, len(pinned)+len(units)-keepFrom+1)
+	out = append(out, pinned...)
+	out = append(out, map[string]any{"role": "system", "content": truncationNote(model, limit, droppedItems)})
+	for _, u := range units[keepFrom:] {
+		out = append(out, u.items...)
+	}
+	doc["input"] = out
+	nb, err := json.Marshal(doc)
+	if err != nil {
+		return body, nil, nil
+	}
+	estAfter := instrTokens + toolsTokens + 8
+	for _, it := range out {
+		estAfter += estimateJSONTokens(it)
+	}
+	if estAfter > budget {
+		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	}
+	trunc := &contextTruncation{
+		Truncated: true, Model: model, Limit: limit, Budget: budget,
+		EstBefore: estTotal, EstAfter: estAfter,
+		DroppedMsgs: droppedItems, KeptMsgs: len(out) - len(pinned) - 1, DroppedUnits: keepFrom,
+	}
+	return nb, trunc, nil
+}
+
+// writeContextOverflow rejects an unsalvageable request with a 400 carrying
+// compaction guidance (instead of forwarding it to an upstream 400). The
+// shape mirrors OpenAI's context_length_exceeded so Codex/opencode surface
+// the message.
+func writeContextOverflow(w http.ResponseWriter, path, model string, over *contextOverflow) {
+	dropped := 0
+	_ = path
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"type":    "invalid_request_error",
+			"code":    "context_length_exceeded",
+			"message": over.guidance(dropped),
+		},
+	})
+	log.Printf("proxy: context guard rejected model %s: est ~%d tokens > %d window (budget ~%d)", model, over.Estimated, over.Limit, over.Budget)
+}

@@ -149,13 +149,14 @@ func injectAssetVersion(index []byte, ver string) []byte {
 	return []byte(src)
 }
 
-// cacheControl maps a file name to its Cache-Control header.
+// cacheControl maps a file name to its Cache-Control header. Assets are
+// revalidated on every load (max-age=0): the UI is a local dashboard, and a
+// cached stylesheet/script after an update is exactly the "why do I still see
+// the old UI" failure this avoids.
 func cacheControl(name string) string {
 	switch path.Ext(name) {
-	case ".js", ".wasm", ".json":
+	case ".js", ".wasm", ".json", ".css", ".svg", ".png", ".jpg", ".jpeg", ".woff2", ".ttf":
 		return "max-age=0"
-	case ".css", ".svg", ".png", ".jpg", ".jpeg", ".woff2", ".ttf":
-		return "max-age=3600"
 	default:
 		return "no-cache"
 	}

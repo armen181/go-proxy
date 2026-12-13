@@ -121,13 +121,44 @@ type RequestRecord struct {
 	ToolResultBytesSaved int64 `json:"toolResultBytesSaved,omitempty"`
 }
 
-// Tokens is the parsed usage token breakdown when available.
+// Tokens is the canonical token accounting for one request.
+//
+// Semantics (mirrors the opencodex usage model so every surface agrees):
+//   - Input is the FULL prompt side: fresh input + cache reads + cache writes.
+//     OpenAI-style prompt_tokens already includes cached tokens; Anthropic-style
+//     input_tokens excludes them and the parser folds cache_read/cache_creation
+//     in, so both land on this one definition.
+//   - Cached is the cache-READ subset of Input; CacheWrite is the
+//     cache-CREATION (cache-write) subset. Both are decompositions and are
+//     NEVER added to Total again.
+//   - Output is the completion side.
+//   - Total is Input + Output (canonical, provider-independent).
+//   - Reported is false when the upstream never sent a usage object; an
+//     unreported request is not a zero-token request.
+//   - CacheProvenance says whether cached counts may be averaged: "observed"
+//     (a cache field carried a nonzero count), "synthesized" (cache fields were
+//     present but all zero on a wire-parsed usage) or "unknown" (no cache
+//     fields at all).
 type Tokens struct {
-	Input  int `json:"input,omitempty"`
-	Output int `json:"output,omitempty"`
-	Cached int `json:"cached,omitempty"`
-	Total  int `json:"total,omitempty"`
+	Input           int    `json:"input,omitempty"`
+	Output          int    `json:"output,omitempty"`
+	Cached          int    `json:"cached,omitempty"`
+	CacheWrite      int    `json:"cacheWrite,omitempty"`
+	Total           int    `json:"total,omitempty"`
+	Reported        bool   `json:"reported,omitempty"`
+	CacheProvenance string `json:"cacheProvenance,omitempty"`
 }
+
+// Cache telemetry provenance values.
+const (
+	CacheObserved    = "observed"
+	CacheSynthesized = "synthesized"
+	CacheUnknown     = "unknown"
+)
+
+// AccountingTotal returns the canonical token total (Input+Output). Cached and
+// CacheWrite are subsets of Input and must not be counted again.
+func (t Tokens) AccountingTotal() int { return t.Input + t.Output }
 
 // Store bundles the request log, the captured request-body log and the state
 // snapshot persistence in one data directory.

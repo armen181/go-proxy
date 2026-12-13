@@ -10,6 +10,11 @@ import (
 // Redactor build and applied before any user-supplied pattern.
 var builtinRedactPatterns = []string{
 	`sk-[A-Za-z0-9]{20,}`,
+	// Open-Design runtime keys (sk-amr-…) and control-plane keys (vela_ctrl_…).
+	// The generic sk- pattern above stops at the hyphen in "sk-amr-", so these
+	// two are listed explicitly.
+	`sk-amr-[A-Za-z0-9_-]{8,}`,
+	`vela_ctrl_[A-Za-z0-9_-]{8,}`,
 	`user_[A-Za-z0-9]{20,}`,
 	`Bearer [A-Za-z0-9._-]{20,}`,
 	`x-api-key:\s*[A-Za-z0-9]+`,

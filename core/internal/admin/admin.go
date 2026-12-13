@@ -43,6 +43,10 @@ type Options struct {
 	// Command is the Command Code gateway client (used for the provider
 	// catalog in /api/state; may be nil).
 	Command *upstream.CommandClient
+	// OpenDesign is the Open-Design AMR link client (used by the on-demand
+	// amr-probe account action; may be nil — open-design then is not
+	// configured).
+	OpenDesign *upstream.OpenDesignClient
 	// Users is the API user registry (may be nil when user management is
 	// disabled).
 	Users  *users.Registry
@@ -215,10 +219,10 @@ type PriceView struct {
 // AccountVPNView is the redacted VPN shape for one account: only safe fields
 // (enabled/connected) are shipped — ovpn/auth creds never leave the core.
 type AccountVPNView struct {
-	Enabled  bool   `json:"enabled"`
-	OVPNSet  bool   `json:"ovpnSet,omitempty"`
-	HasOVPN  bool   `json:"hasOvpn,omitempty"`
-	AuthSet  bool   `json:"authSet,omitempty"`
+	Enabled bool `json:"enabled"`
+	OVPNSet bool `json:"ovpnSet,omitempty"`
+	HasOVPN bool `json:"hasOvpn,omitempty"`
+	AuthSet bool `json:"authSet,omitempty"`
 }
 
 // AccountView is the JSON shape for one account in every admin API response.
@@ -243,6 +247,21 @@ type AccountView struct {
 	// access") — the app surfaces it as "no API access" instead of failing at
 	// generation time. Absent for opencode accounts.
 	NoApiAccess bool `json:"noApiAccess,omitempty"`
+	// LocalUsage is the LOCAL tracked usage for open-design accounts: request
+	// counts + token sums over trailing 5h/7d/30d windows aggregated from
+	// GoProxy's own request log (the AMR link API exposes no server-side
+	// usage). Absent for other providers.
+	LocalUsage *store.LocalUsage `json:"localUsage,omitempty"`
+	// ControlKeyMasked / ControlKeySet / ControlKeySource describe the
+	// Open-Design control-plane credential: masked form, whether one is
+	// available, and where it came from ("entry" = per account, "env" = the
+	// operator fallback, "" = none). Only for open-design accounts.
+	ControlKeyMasked string `json:"controlKeyMasked,omitempty"`
+	ControlKeySet    bool   `json:"controlKeySet,omitempty"`
+	ControlKeySource string `json:"controlKeySource,omitempty"`
+	// QuotaAdvisory is true when Quota is a display-only control-plane
+	// reading (Open-Design). Such a reading never drives routing.
+	QuotaAdvisory bool `json:"quotaAdvisory,omitempty"`
 }
 
 // accountView renders an account for admin responses. The raw key is included
@@ -261,6 +280,24 @@ func (s *Server) accountView(a accounts.Account, showKeys bool) AccountView {
 		Invalid:       a.Invalid,
 		LastChecked:   a.LastChecked,
 		NoApiAccess:   a.NoApiAccess,
+		QuotaAdvisory: a.QuotaAdvisory || a.Quota.Advisory,
+	}
+	if a.Provider == config.ProviderOpenDesign {
+		controlKey := a.ControlKey
+		source := ""
+		if controlKey != "" {
+			source = "entry"
+		} else if s.opts.Live != nil {
+			if cfg := s.opts.Live.Get(); cfg != nil && cfg.OpenDesignControlKey != "" {
+				controlKey = cfg.OpenDesignControlKey
+				source = "env"
+			}
+		}
+		if controlKey != "" {
+			v.ControlKeySet = true
+			v.ControlKeySource = source
+			v.ControlKeyMasked = accounts.MaskKey(controlKey)
+		}
 	}
 	if a.VPN != nil {
 		v.VPN = &AccountVPNView{
@@ -276,6 +313,33 @@ func (s *Server) accountView(a accounts.Account, showKeys bool) AccountView {
 	return v
 }
 
+// attachLocalUsage overlays the LOCAL tracked usage windows (request log
+// aggregates) onto open-design accounts. The AMR link API has no server-side
+// usage endpoint, so this is the only per-account usage data available for
+// them; other providers keep upstream-quota-driven views and are untouched.
+// The request log is only read when at least one open-design account exists.
+func (s *Server) attachLocalUsage(views []AccountView) {
+	hasOpenDesign := false
+	for i := range views {
+		if views[i].Provider == config.ProviderOpenDesign {
+			hasOpenDesign = true
+			break
+		}
+	}
+	if !hasOpenDesign {
+		return
+	}
+	recs := s.recentRequests(0)
+	now := time.Now().UTC()
+	for i := range views {
+		if views[i].Provider != config.ProviderOpenDesign {
+			continue
+		}
+		u := store.BuildLocalUsage(recs, views[i].ID, now)
+		views[i].LocalUsage = &u
+	}
+}
+
 // buildState assembles the full snapshot (Section 5.6 GET /api/state).
 func (s *Server) buildState(showKeys bool) map[string]any {
 	cfg := s.opts.Live.Get()
@@ -284,6 +348,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 	for _, a := range accts {
 		accView = append(accView, s.accountView(a, showKeys))
 	}
+	s.attachLocalUsage(accView)
 	rs := s.opts.Router.Snapshot()
 	return map[string]any{
 		"version": s.opts.Version,
@@ -292,6 +357,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 			m := map[string]any{
 				"proxyPort":           cfg.Settings.ProxyPort,
 				"proxyBind":           cfg.Settings.ProxyBind,
+				"adminBind":           cfg.Settings.AdminBind,
 				"adminPort":           cfg.Settings.AdminPort,
 				"switchThreshold":     cfg.Settings.SwitchThreshold,
 				"pollIntervalSec":     cfg.Settings.PollIntervalSec,
@@ -310,10 +376,10 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 				"redactEnabled":       cfg.Settings.RedactEnabled,
 				"redactPatterns":      cfg.Settings.RedactPatterns,
 				"redactReplacement":   cfg.Settings.RedactReplacement,
-				"webhookURL":       cfg.Settings.WebhookURL,
-				"webhookSecretSet": cfg.Settings.WebhookSecret != "",
-				"webhookEvents":    cfg.Settings.WebhookEventsResolved(),
-				"adminUsername": cfg.AdminAuthUsername(),
+				"webhookURL":          cfg.Settings.WebhookURL,
+				"webhookSecretSet":    cfg.Settings.WebhookSecret != "",
+				"webhookEvents":       cfg.Settings.WebhookEventsResolved(),
+				"adminUsername":       cfg.AdminAuthUsername(),
 			}
 			if cfg.Settings.GlobalVPN != nil {
 				m["globalVpn"] = map[string]any{
@@ -339,7 +405,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 			"paused":    rs.Paused,
 			"threshold": rs.Threshold,
 		},
-		"groups": rs.Groups,
+		"groups":   rs.Groups,
 		"accounts": accView,
 		"requests": s.recentRequests(50),
 		"models":   s.modelIDs(),
@@ -384,6 +450,10 @@ type modelCatalogView struct {
 	SDKPackage  string               `json:"sdkPackage"`
 	Protocol    string               `json:"protocol"`
 	Tiers       []upstream.PriceTier `json:"tiers"`
+	// ContextWindow is the upstream context window in tokens (0 = unknown);
+	// Vision is true when this OpenCode route accepts image input.
+	ContextWindow int  `json:"contextWindow,omitempty"`
+	Vision        bool `json:"vision,omitempty"`
 }
 
 // modelCatalog exposes the docs-derived catalog (primary when online) or a
@@ -396,11 +466,13 @@ func (s *Server) modelCatalog() map[string]modelCatalogView {
 		out := make(map[string]modelCatalogView, len(docs.Models))
 		for id, m := range docs.Models {
 			out[id] = modelCatalogView{
-				DisplayName: m.DisplayName,
-				Endpoint:    m.Endpoint,
-				SDKPackage:  m.SDKPackage,
-				Protocol:    m.Protocol,
-				Tiers:       m.Tiers,
+				DisplayName:   m.DisplayName,
+				Endpoint:      m.Endpoint,
+				SDKPackage:    m.SDKPackage,
+				Protocol:      m.Protocol,
+				Tiers:         m.Tiers,
+				ContextWindow: config.ContextWindowFor(id),
+				Vision:        config.ModelVision(id),
 			}
 		}
 		return out
@@ -414,9 +486,11 @@ func (s *Server) modelCatalog() map[string]modelCatalogView {
 	out := make(map[string]modelCatalogView, len(prices))
 	for id, p := range prices {
 		out[id] = modelCatalogView{
-			DisplayName: id,
-			Protocol:    string(config.ProtocolForModel(id)),
-			Tiers:       []upstream.PriceTier{{In: p.In, Out: p.Out, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, U: p.U}},
+			DisplayName:   id,
+			Protocol:      string(config.ProtocolForModel(id)),
+			Tiers:         []upstream.PriceTier{{In: p.In, Out: p.Out, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, U: p.U}},
+			ContextWindow: config.ContextWindowFor(id),
+			Vision:        config.ModelVision(id),
 		}
 	}
 	return out
@@ -580,6 +654,9 @@ func (s *Server) providerVisionModels() map[string][]string {
 	out := map[string][]string{
 		"opencode":    {},
 		"commandcode": {},
+		// Open-Design ships no vision-capable catalog metadata, so the list
+		// stays empty (the provider is still a known key, like the others).
+		"open-design": {},
 	}
 	if s.opts.Command != nil {
 		for _, e := range s.opts.Command.CommandCatalog() {
@@ -764,10 +841,11 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		showKeys := r.URL.Query().Get("showKeys") == "1"
 		var body struct {
-			Name     string              `json:"name"`
-			Key      string              `json:"key"`
-			Enabled  *bool               `json:"enabled"`
-			Provider config.ProviderKind `json:"provider"`
+			Name       string              `json:"name"`
+			Key        string              `json:"key"`
+			ControlKey string              `json:"controlKey"`
+			Enabled    *bool               `json:"enabled"`
+			Provider   config.ProviderKind `json:"provider"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -780,7 +858,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		if body.Provider == "" {
 			body.Provider = config.ProviderOpenCode
 		}
-		acct, err := s.opts.Registry.Add(r.Context(), body.Name, body.Key, enabled, body.Provider)
+		acct, err := s.opts.Registry.AddWithControl(r.Context(), body.Name, body.Key, body.ControlKey, enabled, body.Provider)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -793,12 +871,14 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		showKeys := r.URL.Query().Get("showKeys") == "1"
 		var body struct {
-			ID       string                   `json:"id"`
-			Name     *string                  `json:"name"`
-			Key      *string                  `json:"key"`
-			Enabled  *bool                    `json:"enabled"`
-			Provider *config.ProviderKind     `json:"provider"`
-			VPN      *config.AccountVPNConfig `json:"vpn"`
+			ID              string                   `json:"id"`
+			Name            *string                  `json:"name"`
+			Key             *string                  `json:"key"`
+			ControlKey      *string                  `json:"controlKey"`
+			ClearControlKey bool                     `json:"clearControlKey"`
+			Enabled         *bool                    `json:"enabled"`
+			Provider        *config.ProviderKind     `json:"provider"`
+			VPN             *config.AccountVPNConfig `json:"vpn"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -847,7 +927,18 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		acct, err := s.updateAccount(r.Context(), body.ID, body.Name, body.Key, body.Enabled, body.Provider, vpnPatch)
+		// Control key: only apply when explicitly supplied; a blank value means
+		// "keep the stored one" (the UI omits the field on edit), while
+		// clearControlKey removes it.
+		var controlPatch *string
+		if body.ClearControlKey {
+			empty := ""
+			controlPatch = &empty
+		} else if body.ControlKey != nil && strings.TrimSpace(*body.ControlKey) != "" {
+			v := strings.TrimSpace(*body.ControlKey)
+			controlPatch = &v
+		}
+		acct, err := s.updateAccount(r.Context(), body.ID, body.Name, body.Key, controlPatch, body.Enabled, body.Provider, vpnPatch)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -879,7 +970,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 // updateAccount applies a patch; a new key is validated first.
-func (s *Server) updateAccount(ctx context.Context, id string, name, key *string, enabled *bool, provider *config.ProviderKind, vpnPatch **config.AccountVPNConfig) (*accounts.Account, error) {
+func (s *Server) updateAccount(ctx context.Context, id string, name, key, controlKey *string, enabled *bool, provider *config.ProviderKind, vpnPatch **config.AccountVPNConfig) (*accounts.Account, error) {
 	if key != nil && *key != "" {
 		// Validate against the account's provider (current or new).
 		p := config.ProviderOpenCode
@@ -892,7 +983,7 @@ func (s *Server) updateAccount(ctx context.Context, id string, name, key *string
 			return nil, fmt.Errorf("key validation failed: %w", err)
 		}
 	}
-	patch := accounts.UpdatePatch{Name: name, Key: key, Enabled: enabled, Provider: provider, VPN: vpnPatch}
+	patch := accounts.UpdatePatch{Name: name, Key: key, ControlKey: controlKey, Enabled: enabled, Provider: provider, VPN: vpnPatch}
 	acct, err := s.opts.Registry.Update(id, patch)
 	if err != nil {
 		return nil, err
@@ -932,6 +1023,10 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "usage": pr.Usage})
 		return
 	}
+	if len(parts) == 2 && parts[1] == "amr-probe" {
+		s.handleAMRProbe(w, r, id)
+		return
+	}
 
 	switch r.Method {
 	case http.MethodGet:
@@ -960,6 +1055,45 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, DELETE, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// handleAMRProbe implements POST /api/accounts/{id}/amr-probe: an on-demand
+// limit probe for Open-Design accounts. The AMR runtime key has no usage
+// endpoint, so the probe reads the only live limit data available — the
+// membership concurrency counter/reset (by exceeding the streaming cap) and
+// the membership tier (from a disabled model's entitlement error). It is
+// never wired to a poller.
+func (s *Server) handleAMRProbe(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	acct, ok := s.opts.Registry.Get(id)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if acct.Provider != config.ProviderOpenDesign {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "amr-probe is only available for open-design accounts",
+		})
+		return
+	}
+	if s.opts.OpenDesign == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "open-design provider not configured",
+		})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	res, err := s.opts.OpenDesign.ProbeLimits(ctx, acct.Key)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // handleOrder implements PUT /api/accounts/order.
@@ -1891,6 +2025,7 @@ func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 		ac := config.Account{ID: a.ID, Name: a.Name, Enabled: a.Enabled, Provider: a.Provider}
 		if includeKeys {
 			ac.Key = a.Key
+			ac.ControlKey = a.ControlKey
 		}
 		view.Accounts = append(view.Accounts, ac)
 	}
@@ -1953,6 +2088,15 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 	if err := incoming.Validate(); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid config: " + err.Error()})
 		return
+	}
+	// Runtime-only wiring is never persisted, so an imported document cannot
+	// carry it. Preserve it across the swap (otherwise an import silently
+	// disconnects Open-Design).
+	if cur := s.opts.Live.Get(); cur != nil {
+		incoming.OpenDesignUpstream = cur.OpenDesignUpstream
+		incoming.OpenDesignAPIKey = cur.OpenDesignAPIKey
+		incoming.OpenDesignControlUpstream = cur.OpenDesignControlUpstream
+		incoming.OpenDesignControlKey = cur.OpenDesignControlKey
 	}
 	for _, a := range incoming.Accounts {
 		if strings.TrimSpace(a.Key) == "" {

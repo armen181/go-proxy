@@ -24,6 +24,7 @@ func DefaultModelProtocols() map[string]ModelProtocol {
 		"grok-4.5":                   ProtocolResponses,
 		"gpt-5.6-luna":               ProtocolResponses,
 		"muse-spark-1.2-contributor": ProtocolResponses,
+		"muse-spark-1.3-contributor": ProtocolResponses,
 		// Anthropic Messages API.
 		"minimax-m3":   ProtocolMessages,
 		"minimax-m2.7": ProtocolMessages,

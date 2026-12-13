@@ -947,3 +947,92 @@ func TestProviderGroupNormalize(t *testing.T) {
 		t.Fatalf("members not deduped/filtered: %v", g.Accounts)
 	}
 }
+
+// --- Open-Design provider ---
+
+func TestProviderKindOpenDesign(t *testing.T) {
+	if !ProviderOpenDesign.Valid() {
+		t.Fatalf("open-design must be a valid provider kind")
+	}
+	if got := ProviderOpenDesign.String(); got != "open-design" {
+		t.Fatalf("String() = %q, want open-design", got)
+	}
+	if got := ProviderKind("").String(); got != string(ProviderOpenCode) {
+		t.Fatalf("empty String() = %q, want opencode", got)
+	}
+	for _, p := range []ProviderKind{ProviderOpenCode, ProviderCommandCode, ProviderOpenDesign} {
+		if !p.Valid() {
+			t.Fatalf("provider %q must be valid", p)
+		}
+	}
+	if ProviderKind("bogus").Valid() {
+		t.Fatalf("unknown provider must be invalid")
+	}
+	if DefaultOpenDesignUpstream != "https://amr-link.open-design.ai/v1" {
+		t.Fatalf("DefaultOpenDesignUpstream = %q", DefaultOpenDesignUpstream)
+	}
+}
+
+func TestOpenDesignAccountValidatesAndWiringIsNotPersisted(t *testing.T) {
+	cfg := New()
+	cfg.Accounts = []Account{
+		{ID: "a1", Name: "OD", Key: "sk-amr-test", Enabled: true, Provider: ProviderOpenDesign},
+	}
+	cfg.OpenDesignUpstream = DefaultOpenDesignUpstream
+	cfg.OpenDesignAPIKey = "sk-amr-secret-never-persisted"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("open-design account rejected: %v", err)
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(data), "sk-amr-secret-never-persisted") {
+		t.Fatalf("open-design API key must never be persisted: %s", data)
+	}
+	if strings.Contains(string(data), "openDesign") {
+		t.Fatalf("open-design runtime wiring must not be serialized: %s", data)
+	}
+}
+
+// TestControlKeyPersists: the Open-Design control key is part of the account
+// and survives a save/load round-trip (the file envelope protects it).
+func TestControlKeyPersists(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	cfg := New()
+	cfg.Accounts = []Account{{
+		ID: "a1", Name: "OD", Key: "sk-amr-runtime", ControlKey: "vela_ctrl_control",
+		Enabled: true, Provider: ProviderOpenDesign,
+	}}
+	if err := cfg.Save(path, ""); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err := Load(path, "")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(got.Accounts) != 1 || got.Accounts[0].ControlKey != "vela_ctrl_control" {
+		t.Fatalf("accounts = %+v, want the control key preserved", got.Accounts)
+	}
+	if err := got.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	// A control key on a non-open-design account is rejected.
+	got.Accounts[0].Provider = ProviderOpenCode
+	if err := got.Validate(); err == nil {
+		t.Fatal("expected validation to reject a control key on an opencode account")
+	}
+}
+
+// TestRedactorScrubsOpenDesignKeys: both credential shapes are scrubbed.
+func TestRedactorScrubsOpenDesignKeys(t *testing.T) {
+	s := DefaultSettings()
+	s.RedactEnabled = true
+	r := NewRedactor(s)
+	out := r.Redact("runtime sk-amr-abcdefghijkl control vela_ctrl_abcdefghijkl")
+	if strings.Contains(out, "sk-amr-") || strings.Contains(out, "vela_ctrl_") {
+		t.Fatalf("redacted = %q, want both keys scrubbed", out)
+	}
+}

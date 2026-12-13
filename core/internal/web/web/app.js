@@ -156,6 +156,7 @@
     var text = $('#topbar .status-text');
     var versionEl = $('#core-version');
     var livePill = $('#live-pill');
+    var linksEl = $('#status-links');
 
     if (!state.live) {
       dot.className = 'status-dot status-red';
@@ -174,6 +175,27 @@
       dot.className = 'status-dot status-red';
       text.textContent = 'Core unreachable';
       versionEl.textContent = '';
+    }
+
+    // Helper endpoints next to the status line: agent skills + model catalog.
+    if (linksEl) {
+      if (state.live && d) {
+        var port = (d.settings && d.settings.proxyPort) || 4880;
+        var base = 'http://127.0.0.1:' + port;
+        var items = [
+          ['/skills', 'Agent skills index (JSON)'],
+          ['/skill.md', 'Agent skill: how to configure a coding agent'],
+          ['/llms.txt', 'llms.txt pointer'],
+          ['/v1/models', 'Merged model catalog (OpenAI-compatible)']
+        ];
+        linksEl.innerHTML = items.map(function (it) {
+          var url = base + it[0];
+          return '<a class="status-link" href="' + escapeHtml(url) + '" target="_blank" rel="noopener" title="' +
+            escapeHtml(it[1] + ' \u2014 ' + url) + '">:' + port + it[0] + '</a>';
+        }).join(' ');
+      } else {
+        linksEl.innerHTML = '';
+      }
     }
 
     if (state.sseReady === 0 || state.sseReady === 1) {
@@ -483,6 +505,28 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  // copyText writes to the clipboard with a fallback for non-secure contexts.
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.className = 'copy-fallback';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        if (document.execCommand('copy')) resolve();
+        else reject(new Error('copy failed'));
+      } catch (e) {
+        reject(e);
+      } finally {
+        document.body.removeChild(ta);
+      }
+    });
+  }
+
   // --- Phase 3 stub views (full renderers land in later phases) ---
   // (Removed in Phase 6: every view has a real renderer now.)
 
@@ -582,8 +626,9 @@
       ' <span class="live-status">(' + escapeHtml(String(r.status)) + ')</span>';
     var bits = [];
     if (r.tokens && (r.tokens.input || r.tokens.output)) {
-      bits.push('<span class="live-tokens">' + escapeHtml(FMT.compact(r.tokens.input || 0)) + ' in / ' +
-        escapeHtml(FMT.compact(r.tokens.output || 0)) + ' out</span>');
+      var tokTxt = FMT.compact(r.tokens.input || 0) + ' in / ' + FMT.compact(r.tokens.output || 0) + ' out';
+      if (r.tokens.cached) tokTxt += ' \u00b7 ' + FMT.compact(r.tokens.cached) + ' cached';
+      bits.push('<span class="live-tokens">' + escapeHtml(tokTxt) + '</span>');
     }
     if (r.estimatedCost) {
       bits.push('<span class="live-cost">\u00b7 ' + escapeHtml(FMT.money(r.estimatedCost)) + '</span>');
@@ -642,7 +687,9 @@
     meta.push(String(r.status));
     meta.push(FMT.latency(r.latencyMs));
     if (r.tokens && (r.tokens.input || r.tokens.output)) {
-      meta.push(FMT.compact(r.tokens.input || 0) + ' in / ' + FMT.compact(r.tokens.output || 0) + ' out');
+      var tokTxt = FMT.compact(r.tokens.input || 0) + ' in / ' + FMT.compact(r.tokens.output || 0) + ' out';
+      if (r.tokens.cached) tokTxt += ' \u00b7 ' + FMT.compact(r.tokens.cached) + ' cached';
+      meta.push(tokTxt);
     }
     if (r.estimatedCost) meta.push(FMT.money(r.estimatedCost));
     html += ' <span class="dlg-meta">\u00b7 ' + meta.map(escapeHtml).join(' \u00b7 ') + '</span>';
@@ -771,8 +818,8 @@
     if (stateName === 'rate-limited' || stateName === 'invalid key' || stateName === 'no api access') cls += ' card-red';
     else if (stateName === 'active') cls += ' card-green';
 
-    var providerLabel = (a.provider === 'commandcode') ? 'Command Code' : 'OpenCode Go';
-    var providerCls = (a.provider === 'commandcode') ? 'badge-indigo' : 'badge-teal';
+    var providerLabel = (a.provider === 'commandcode') ? 'Command Code' : (a.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go');
+    var providerCls = (a.provider === 'commandcode') ? 'badge-indigo' : (a.provider === 'open-design' ? 'badge-deepPurple' : 'badge-teal');
     var gvEnabled = !!(d && d.settings && d.settings.globalVpn && d.settings.globalVpn.enabled);
     var vpnBadge = '';
     if (gvEnabled) vpnBadge = vpnBadgeForAccount(a);
@@ -784,21 +831,30 @@
     html += ' <span class="badge ' + providerCls + '">' + escapeHtml(providerLabel) + '</span>' + (vpnBadge ? ' ' + vpnBadge : '') + '</div>';
     html += '<span class="badge ' + statusBadgeCls(stateName) + '">' + escapeHtml(stateName) + '</span></div>';
     html += '<div class="account-key">' + escapeHtml(a.keyMasked || '') + '</div>';
+    html += controlPlanLine(a);
+    html += localUsageLine(a);
 
-    // Three gauges: 5-hour / Weekly / Monthly.
-    html += '<div class="gauge-row">';
-    ['rolling', 'weekly', 'monthly'].forEach(function (name) {
-      var win = state.quotaWindow(a, name);
-      var level = FMT.quotaLevel(win.percent, win.status);
-      var est = FMT.dollarEstimate(win, name);
-      html += '<div class="gauge-cell">';
-      html += '<div class="gauge-wrap" data-gauge="' + name + '" data-percent="' + escapeHtml(String(win.percent || 0)) + '"></div>';
-      html += '<div class="gauge-label">' + FMT.windowLabel(name) + '</div>';
-      html += '<div class="gauge-est">' + (est ? escapeHtml(est) : '<span class="muted">\u2014</span>') + '</div>';
-      html += '<div class="gauge-count">' + escapeHtml(FMT.countdown(win.resetsAt)) + '</div>';
+    // Three gauges (5-hour / Weekly / Monthly) for the subscription providers;
+    // Open-Design's control plane reports only the 5-hour and 7-day windows, so
+    // it gets two (the monthly ring would otherwise read as a fake 0%). With no
+    // control key the reading is unsupported: no rings, just the note.
+    var gaugesUnsupported = a.provider === 'open-design' && a.quota && a.quota.unsupported;
+    if (!gaugesUnsupported) {
+      html += '<div class="gauge-row">';
+      var gaugeWindows = (a.provider === 'open-design') ? ['rolling', 'weekly'] : ['rolling', 'weekly', 'monthly'];
+      gaugeWindows.forEach(function (name) {
+        var win = state.quotaWindow(a, name);
+        var level = FMT.quotaLevel(win.percent, win.status);
+        var est = FMT.dollarEstimate(win, name);
+        html += '<div class="gauge-cell">';
+        html += '<div class="gauge-wrap" data-gauge="' + name + '" data-percent="' + escapeHtml(String(win.percent || 0)) + '"></div>';
+        html += '<div class="gauge-label">' + FMT.windowLabel(name) + '</div>';
+        html += '<div class="gauge-est">' + (est ? escapeHtml(est) : '<span class="muted">\u2014</span>') + '</div>';
+        html += '<div class="gauge-count">' + escapeHtml(FMT.countdown(win.resetsAt)) + '</div>';
+        html += '</div>';
+      });
       html += '</div>';
-    });
-    html += '</div>';
+    }
     html += '</div>';
     return html;
   }
@@ -1557,10 +1613,129 @@
     } // end buildDialog
   }
 
+  // --- Open-Design tracked usage + on-demand AMR limit probe (UI-only) ---
+  // amrProbe holds the last probe outcome per account id:
+  //   { state: 'loading' | 'done' | 'error', data?, message? }
+  // It is deliberately not part of the app snapshot — the probe is an
+  // on-demand admin action (POST /api/accounts/{id}/amr-probe), never polled.
+  var amrProbe = {};
+
+  // fmtProbeTime renders an RFC3339 reset timestamp as HH:MM:SSZ.
+  function fmtProbeTime(s) {
+    var d = new Date(s);
+    if (!isFinite(d.getTime())) return String(s);
+    function p2(x) { return (x < 10 ? '0' : '') + x; }
+    return p2(d.getUTCHours()) + ':' + p2(d.getUTCMinutes()) + ':' + p2(d.getUTCSeconds()) + 'Z';
+  }
+
+  // localUsageLine renders the LOCAL tracked usage row for an open-design
+  // account ("5h · N req · T tok — 7d · … — 30d · …"). These numbers are
+  // counted by GoProxy from its own proxied traffic — not upstream quota. It
+  // is hidden once a control-plane reading is available: the gauges above then
+  // show the real Coding Plan allowance.
+  function localUsageLine(a) {
+    if (a.provider !== 'open-design' || !a.localUsage) return '';
+    if (a.quota && a.quota.control && !a.quota.unsupported) return '';
+    var lu = a.localUsage;
+    function win(w) {
+      w = w || {};
+      return (w.requests || 0) + ' req \u00b7 ' + FMT.compact(w.totalTokens || 0) + ' tok';
+    }
+    return '<div class="ar-sub ar-tracked" title="Locally tracked usage \u2014 counted by GoProxy from proxied traffic, not an upstream quota">' +
+      '<span class="tracked-label">Tracked</span>' +
+      '<span>5h \u00b7 ' + escapeHtml(win(lu.window5h)) + '</span>' +
+      '<span class="muted">\u2014</span>' +
+      '<span>7d \u00b7 ' + escapeHtml(win(lu.window7d)) + '</span>' +
+      '<span class="muted">\u2014</span>' +
+      '<span>30d \u00b7 ' + escapeHtml(win(lu.window30d)) + '</span>' +
+      '</div>';
+  }
+
+  // controlPlanLine renders the Open-Design control-plane detail: tier, USD
+  // balance, and the raw credit windows. Percent gauges come from a.quota;
+  // this line carries the numbers the vendor actually reports (credits are not
+  // USD, so they are not turned into a dollar estimate).
+  function controlPlanLine(a) {
+    if (a.provider !== 'open-design' || !a.quota) return '';
+    var c = a.quota.control;
+    if (!c) return '';
+    var bits = [];
+    if (a.quota.unsupported) {
+      bits.push('usage unsupported');
+    } else {
+      if (c.tier) bits.push('plan ' + c.tier);
+      if (c.hasBalance) bits.push('balance ' + FMT.money(c.balanceUsd || 0));
+    }
+    (c.windows || []).forEach(function (w) {
+      if (!w) return;
+      var label = w.name || (w.durationSeconds === 18000 ? '5h' : (w.durationSeconds === 604800 ? '7d' : 'window'));
+      bits.push(label + ' ' + FMT.compact(w.usedCredits || 0) + '/' + FMT.compact(w.limitCredits || 0) + ' credits');
+    });
+    if (!bits.length && !c.note) return '';
+    var label = a.quotaAdvisory ? 'Control' : 'Usage';
+    var note = c.note ? '<span class="muted">' + escapeHtml(c.note) + '</span>' : '';
+    return '<div class="ar-sub ar-control" title="Open-Design control plane \u2014 display-only; never used for routing">' +
+      '<span class="tracked-label">' + label + '</span>' +
+      (bits.length ? '<span>' + escapeHtml(bits.join(' \u00b7 ')) + '</span>' : '') +
+      note + '</div>';
+  }
+
+  // probeLine renders the last amr-probe outcome inline on the card, e.g.
+  // "Concurrency 11/10 · resets 16:16:30Z · tier go · models 12/39".
+  function probeLine(a) {
+    var p = amrProbe[a.id];
+    if (a.provider !== 'open-design' || !p) return '';
+    if (p.state === 'loading') {
+      return '<div class="ar-sub ar-probe"><span class="tracked-label">Probe</span>' +
+        '<span class="muted">probing limits\u2026</span></div>';
+    }
+    if (p.state === 'error') {
+      return '<div class="ar-sub ar-probe"><span class="tracked-label tracked-err">Probe</span>' +
+        '<span class="err">' + escapeHtml(p.message || 'probe failed') + '</span></div>';
+    }
+    var d = p.data || {};
+    var bits = [];
+    if (d.concurrencyLimit > 0) {
+      bits.push('Concurrency ' + (d.concurrencyUsed || 0) + '/' + d.concurrencyLimit);
+      if (d.concurrencyResetsAt) bits.push('resets ' + fmtProbeTime(d.concurrencyResetsAt));
+    } else if (d.note) {
+      bits.push(d.note);
+    }
+    if (d.tier) bits.push('tier ' + d.tier);
+    if (d.modelsTotal > 0) bits.push('models ' + (d.modelsEnabled || 0) + '/' + d.modelsTotal);
+    if (d.probeRequests) bits.push(d.okCount + ' ok \u00b7 ' + d.limitedCount + ' limited');
+    if (!bits.length) bits.push('no data');
+    return '<div class="ar-sub ar-probe"><span class="tracked-label">Probe</span>' +
+      '<span>' + escapeHtml(bits.join(' \u00b7 ')) + '</span></div>';
+  }
+
+  // runAMRProbe POSTs the on-demand AMR limit probe and re-renders the row
+  // with the outcome (loading → result/error). Results live in amrProbe, so
+  // later re-renders keep them visible.
+  function runAMRProbe(acct) {
+    amrProbe[acct.id] = { state: 'loading' };
+    renderView(false);
+    api.post('/api/accounts/' + encodeURIComponent(acct.id) + '/amr-probe').then(function (res) {
+      amrProbe[acct.id] = { state: 'done', data: res || {} };
+      renderView(false);
+      toast('Limit probe complete: ' + acct.name, 'success');
+    }).catch(function (err) {
+      var msg = (err && err.data && err.data.error) || (err && err.message) || 'probe failed';
+      amrProbe[acct.id] = { state: 'error', message: msg };
+      renderView(false);
+      toast('Limit probe failed: ' + msg, 'error');
+    });
+  }
+
   function accountRow(a, i, preferredId) {
     var chips = '';
     if (a.provider === 'commandcode') {
       chips += '<span class="chip chip-indigo">command</span>';
+    } else if (a.provider === 'open-design') {
+      chips += '<span class="chip chip-grey">open-design</span>';
+      if (a.quotaAdvisory && a.quota && !a.quota.unsupported) {
+        chips += '<span class="chip chip-amber" title="Quota read on the control plane with the control key \u2014 display-only, never used for routing">control quota</span>';
+      }
     }
     if (preferredId && preferredId === a.id) {
       chips += '<span class="chip chip-green">preferred</span>';
@@ -1594,6 +1769,7 @@
       '<div class="ar-main">' +
       '<div class="ar-title">' + escapeHtml(a.name) + ' ' + chips + '</div>' +
       '<div class="ar-sub"><span class="mono">' + escapeHtml(a.keyMasked || '') + '</span> ' + labels + '</div>' +
+      controlPlanLine(a) + localUsageLine(a) + probeLine(a) +
       '</div>' +
       '<div class="ar-actions">' +
       (showPerAccountVpn ? '<button class="icon-btn" data-action="vpn" data-id="' + escapeHtml(a.id) + '" title="VPN config" aria-label="VPN config">' + icon('shield', 16) + '</button>' : '<button class="icon-btn" data-action="vpn" data-id="' + escapeHtml(a.id) + '" title="Global VPN egress" aria-label="Global VPN egress">' + icon('shield', 16) + '</button>') +
@@ -1603,6 +1779,7 @@
       '<div class="kebab-menu" hidden>' +
       '<button class="kebab-item" data-action="vpn">' + icon('shield', 14) + ' VPN</button>' +
       '<button class="kebab-item" data-action="edit">' + icon('edit', 14) + ' Edit</button>' +
+      (a.provider === 'open-design' ? '<button class="kebab-item" data-action="probe">' + icon('bolt', 14) + ' Probe limits</button>' : '') +
       '<button class="kebab-item" data-action="pause">' + icon(a.enabled ? 'pause' : 'play', 14) + ' ' + (a.enabled ? 'Pause' : 'Resume') + '</button>' +
       '<button class="kebab-item kebab-danger" data-action="delete">' + icon('trash', 14) + ' Delete</button>' +
       '</div></div>' +
@@ -1760,6 +1937,7 @@
         var action = item.getAttribute('data-action');
         if (action === 'vpn') openAccountVPNConfig(acct);
         else if (action === 'edit') openAccountWizard(acct);
+        else if (action === 'probe') runAMRProbe(acct);
         else if (action === 'pause') {
           api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
             state.refreshQuiet();
@@ -1955,6 +2133,8 @@
       provider: acct ? acct.provider : 'opencode',
       name: acct ? acct.name : '',
       key: '',
+      controlKey: '',
+      clearControlKey: false,
       groupName: '',
       groupAccounts: [],
       groupModels: [],
@@ -2045,17 +2225,33 @@
               '<div class="rc-sub">opencode.ai/zen/go</div></div>' +
               '<div class="radio-card' + (state2.provider === 'commandcode' ? ' selected' : '') + '" data-provider="commandcode">' +
               '<div class="rc-title">Command Code</div>' +
-              '<div class="rc-sub">api.commandcode.ai</div></div></div>';
+              '<div class="rc-sub">api.commandcode.ai</div></div>' +
+              '<div class="radio-card' + (state2.provider === 'open-design' ? ' selected' : '') + '" data-provider="open-design">' +
+              '<div class="rc-title">Open-Design</div>' +
+              '<div class="rc-sub">amr-link.open-design.ai</div></div></div>';
             break;
           case 2:
             body = '<div class="wizard-step"><label class="field-label">Account name</label>' +
               '<input type="text" class="field-input" id="wiz-name" placeholder="e.g. Work, Personal" value="' + escapeHtml(state2.name) + '"></div>';
             break;
           case 3:
-            body = '<div class="wizard-step"><label class="field-label">API key</label>' +
+            body = '<div class="wizard-step">' +
+              '<label class="field-label">API key</label>' +
               '<input type="password" class="field-input" id="wiz-key" autocomplete="new-password" placeholder="' +
-              (isEdit ? 'Leave blank to keep the current key' : (state2.provider === 'commandcode' ? 'Command Code API key' : 'sk-\u2026 (OpenCode Go subscription key)')) +
-              '" value="' + escapeHtml(state2.key) + '"></div>';
+              (isEdit ? 'Leave blank to keep the current key' : (state2.provider === 'commandcode' ? 'Command Code API key' : (state2.provider === 'open-design' ? 'Open-Design API token (sk-amr-\u2026)' : 'sk-\u2026 (OpenCode Go subscription key)'))) +
+              '" value="' + escapeHtml(state2.key) + '">' +
+              (state2.provider === 'open-design'
+                ? '<label class="field-label" style="margin-top:14px">Control key <span class="muted">(optional \u2014 Coding Plan usage)</span></label>' +
+                  '<input type="password" class="field-input" id="wiz-control-key" autocomplete="new-password" placeholder="' +
+                  (isEdit && acct.controlKeySet ? 'Leave blank to keep the current control key' : 'vela_ctrl_\u2026 from the CLI sign-in') +
+                  '" value="' + escapeHtml(state2.controlKey) + '">' +
+                  '<p class="wiz-hint">Reads the 5-hour / 7-day allowance from amr-api.open-design.ai. It is never sent to the model endpoint; without it, quota is shown as unsupported.</p>' +
+                  (isEdit && acct.controlKeySet
+                    ? '<label class="wiz-hint" style="display:flex;gap:8px;align-items:center;margin-top:8px">' +
+                      '<input type="checkbox" id="wiz-clear-control-key"' + (state2.clearControlKey ? ' checked' : '') + '> Remove the stored control key</label>'
+                    : '')
+                : '') +
+              '</div>';
             break;
           case 4:
             if (isEdit && !state2.key) {
@@ -2135,7 +2331,13 @@
             return;
           }
           if (state2.step === 2) state2.name = $('#wiz-name').value.trim();
-          if (state2.step === 3) state2.key = $('#wiz-key').value.trim();
+          if (state2.step === 3) {
+            state2.key = $('#wiz-key').value.trim();
+            var ck = $('#wiz-control-key');
+            if (ck) state2.controlKey = ck.value.trim();
+            var cc = $('#wiz-clear-control-key');
+            if (cc) state2.clearControlKey = !!cc.checked;
+          }
           state2.step += 1;
           state2.error = null;
           render();
@@ -2257,6 +2459,12 @@
 
     function doSave() {
       var payload = { name: state2.name, provider: state2.provider };
+      if (state2.provider === 'open-design' && state2.controlKey) {
+        payload.controlKey = state2.controlKey;
+      }
+      if (state2.provider === 'open-design' && state2.clearControlKey) {
+        payload.clearControlKey = true;
+      }
       if (isEdit) {
         payload.id = acct.id;
         if (state2.key) payload.key = state2.key;
@@ -2866,7 +3074,7 @@
     var mirrorOpts = '<option value="">None</option>';
     accounts.forEach(function (a) {
       mirrorOpts += '<option value="' + escapeHtml(a.id) + '"' + (s.mirrorAccountId === a.id ? ' selected' : '') + '>' +
-        escapeHtml(a.name + ' (' + (a.provider === 'commandcode' ? 'Command Code' : 'OpenCode Go') + ')') + '</option>';
+        escapeHtml(a.name + ' (' + (a.provider === 'commandcode' ? 'Command Code' : (a.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go')) + ')') + '</option>';
     });
     html += settingsCard('Request capture & mirroring', 'split', settingsSwitchRow('set-capture', 'Capture request bodies', 'Store request bodies locally so they can be replayed. Off keeps the request log content-free.', s.captureBodies) +
       '<div class="setting-row">' +
@@ -2921,6 +3129,7 @@
       '<option value=""' + (!selProvider ? ' selected' : '') + '>Auto</option>' +
       '<option value="opencode"' + (selProvider==='opencode' ? ' selected' : '') + '>Opencode</option>' +
       '<option value="commandcode"' + (selProvider==='commandcode' ? ' selected' : '') + '>CommandCode</option>' +
+      '<option value="open-design"' + (selProvider==='open-design' ? ' selected' : '') + '>Open-Design</option>' +
       '</select></div></div></div>' +
       '<div class="setting-row">' +
       '<div class="setting-label">Vision model<span class="setting-sub">Model that supports images in that provider</span></div>' +
@@ -3085,7 +3294,7 @@
       'mirrorAccountId', 'mirrorModelOverride', 'mirrorEndpoint',
       'replayMaxBodiesMB', 'redactEnabled', 'redactPatterns',
       'redactReplacement', 'webhookURL', 'webhookSecret', 'webhookEvents',
-      'proxyBind', 'trayEnabled', 'visionBridge', 'toolResultAging', 'globalVpn'
+      'proxyBind', 'adminBind', 'trayEnabled', 'visionBridge', 'toolResultAging', 'globalVpn'
     ];
     function settingsPayload() {
       var src = baseSettings();
@@ -3582,8 +3791,10 @@
     'glm-5.2': 'GLM-5.2', 'glm-5.1': 'GLM-5.1', 'glm-5': 'GLM-5',
     'kimi-k3': 'Kimi K3', 'kimi-k2.7-code': 'Kimi K2.7 Code', 'kimi-k2.6': 'Kimi K2.6',
     'kimi-k2.5': 'Kimi K2.5', 'deepseek-v4-pro': 'DeepSeek V4 Pro',
-    'deepseek-v4-flash': 'DeepSeek V4 Flash', 'mimo-v2.5': 'MiMo V2.5',
-    'mimo-v2.5-pro': 'MiMo V2.5 Pro', 'minimax-m3': 'MiniMax M3',
+    'deepseek-v4-flash': 'DeepSeek V4 Flash', 'deepseek-v4.1-flash': 'DeepSeek V4.1 Flash',
+    'glm-5.3-flash': 'GLM-5.3 Flash',
+    'mimo-v2.5': 'MiMo V2.5', 'mimo-v2.5-pro': 'MiMo V2.5 Pro', 'mimo-v2.6-pro': 'MiMo V2.6 Pro',
+    'minimax-m3': 'MiniMax M3',
     'minimax-m2.7': 'MiniMax M2.7', 'minimax-m2.5': 'MiniMax M2.5',
     'qwen3.8-max': 'Qwen3.8 Max', 'qwen3.7-max': 'Qwen3.7 Max',
     'qwen3.7-plus': 'Qwen3.7 Plus', 'qwen3.6-plus': 'Qwen3.6 Plus', 'hy3': 'Hy3'
@@ -3828,7 +4039,7 @@
       '<th class="num">Output $/1M</th>' +
       '<th class="num">Cache $/1M</th>' +
       '<th class="num">Monthly</th>' +
-      '<th>How to configure</th>' +
+      '<th>Routing</th>' +
       '</tr></thead><tbody>';
     rows.forEach(function (row) {
       html += modelRowHtml(row, d);
@@ -3941,11 +4152,29 @@
       ? '<span class="tier-chip">' + tierCount + ' tiers</span>'
       : '';
 
+    var factChips = '';
+    if (isCc) {
+      if (row.ccEntry && row.ccEntry.contextWindow) {
+        factChips += '<span class="tier-chip chip-muted">' + fmtCtx(row.ccEntry.contextWindow) + ' ctx</span>';
+      }
+      if (row.ccEntry && row.ccEntry.vision) {
+        factChips += '<span class="tier-chip chip-muted">vision</span>';
+      }
+    } else {
+      var mcRow = d2.modelCatalog && d2.modelCatalog[model];
+      if (mcRow && mcRow.contextWindow) {
+        factChips += '<span class="tier-chip chip-muted">' + fmtCtx(mcRow.contextWindow) + ' ctx</span>';
+      }
+      if (mcRow && mcRow.vision) {
+        factChips += '<span class="tier-chip chip-muted">vision</span>';
+      }
+    }
+
     var html = '<tr data-model="' + escapeHtml(model) + '" data-pane="' + modelsPane + '">' +
       '<td><div class="pm-cell">' +
       '<div><div class="pm-name">' + escapeHtml(displayName) + '</div>' +
       '<div class="pm-id">' + escapeHtml(model) + '</div></div>' +
-      badge + tiersChip + '</div></td>';
+      badge + tiersChip + factChips + '</div></td>';
 
     // Input / Output / Cache / Monthly cells.
     var cells = ['input', 'output', 'cacheRead'];
@@ -4029,101 +4258,213 @@
     });
   }
 
-  // openModelDetail renders the model detail dialog (per WEB_UI_SPEC §6.6).
+  // fmtCtx renders a token count as 1M / 1.5M / 200K (one decimal max).
+  function fmtCtx(n) {
+    n = Number(n) || 0;
+    if (n <= 0) return '\u2014';
+    if (n >= 1000000) {
+      var m = Math.round((n / 1000000) * 10) / 10;
+      return m + 'M';
+    }
+    if (n >= 1000) return Math.round(n / 1000) + 'K';
+    return String(n);
+  }
+
+  // openModelDetail renders the model detail dialog: one tab per provider when
+  // the model exists on both sides (their configuration differs), each tab a
+  // complete property sheet — scoped id, protocol, input context, max output,
+  // vision, pricing, routing and copyable configuration (WEB_UI_SPEC §6.6).
   function openModelDetail(model, pane) {
-    var d = state.data;
-    var proxyPort = (d && d.settings && d.settings.proxyPort) || 4880;
-    var isCc = pane === 'commandcode' || (pane === 'best' && ccSlugForOpen(model) == null && ccEntryFor(model));
+    var d = state.data || {};
+    var proxyPort = (d.settings && d.settings.proxyPort) || 4880;
+    var isCcPane = pane === 'commandcode';
+
     var entry = ccEntryFor(model);
-    var displayName = isCc && entry
-      ? entry.name
-      : (modelDisplayName(model));
-    if (!isCc) {
-      var mc = d.modelCatalog && d.modelCatalog[model];
-      if (mc && mc.displayName) displayName = mc.displayName;
+    var ocCandidate = (d.modelCatalog && d.modelCatalog[model]) ? model : null;
+    var ocId = null;
+    var ccSlug = null;
+    if (isCcPane) {
+      ccSlug = entry ? entry.slug : null;
+      ocId = openModelForCommand(model) || ocCandidate;
+    } else {
+      ocId = ocCandidate || openModelForCommand(model) || model;
+      ccSlug = ccSlugForOpen(model) || (entry ? entry.slug : null);
+    }
+    var ocInfo = (ocId && d.modelCatalog) ? d.modelCatalog[ocId] : null;
+    var hasCc = !!ccSlug;
+    var hasOc = !!ocId && (!!ocInfo || !hasCc);
+    if (!hasCc && !hasOc) { ocId = model; hasOc = true; }
+
+    var displayName = (entry && entry.name) || (ocInfo && ocInfo.displayName) ||
+      modelDisplayName(ocId || model) || model;
+
+    var tokenSet = !!(d.settings && d.settings.proxyTokenSet);
+    var openaiBase = 'http://127.0.0.1:' + proxyPort + '/v1';
+    var authText = tokenSet ? 'Bearer <your proxy token>' : 'Bearer any-value (no proxy token set)';
+    var copyBtn = function (text) {
+      return '<button class="btn btn-ghost btn-sm dl-copy-btn" type="button" data-copy-text="' +
+        escapeHtml(text) + '">' + icon('copy', 12) + ' Copy</button>';
+    };
+    var blockBtn = '<button class="btn btn-ghost btn-sm dl-copy-btn" type="button">' +
+      icon('copy', 12) + ' Copy</button>';
+
+    // paneHtml builds the complete property sheet for one provider.
+    function paneHtml(kind) {
+      var isCc = kind === 'cc';
+      var scopedId = isCc ? ('commandcode/' + ccSlug) : ('opencode-go/' + ocId);
+      var providerKey = isCc ? 'commandcode' : 'opencode-go';
+      var proto = isCc ? 'chat' : modelProtocol(ocId);
+      var endpointPath = proto === 'responses' ? 'responses' : proto === 'messages' ? 'messages' : 'chat/completions';
+      var upstream = isCc
+        ? 'https://api.commandcode.ai/alpha/generate'
+        : (modelEndpoint(ocId, proto) || '\u2014');
+      var ctx = isCc ? (entry && entry.contextWindow) : (ocInfo && ocInfo.contextWindow);
+      var vision = isCc ? !!(entry && entry.vision) : !!(ocInfo && ocInfo.vision);
+      var maxOut = isCc ? (entry && entry.maxOutput) : 0;
+      var sdk = isCc ? null : modelSdkPackage(ocId);
+      var routing = routingForModel(scopedId, d);
+      var serving = servingAccountFor(scopedId, d);
+      var price = isCc ? ccPriceFor(ccSlug) : openPriceFor(ocId);
+      var tiers = isCc ? [] : ((ocInfo && ocInfo.tiers) || []);
+
+      var p = '';
+      // Properties: ids, protocol, limits and vision in one place.
+      p += '<div class="dl-section"><div class="dl-section-label">Properties</div>' +
+        '<div class="dl-row row-flat"><span class="dl-label">Provider</span><span class="dl-value">' +
+        (isCc ? 'Command Code' : 'OpenCode Go') + '</span></div>' +
+        '<div class="dl-row row-flat"><span class="dl-label">Model id</span>' +
+        '<span class="dl-value mono">' + escapeHtml(scopedId) + ' ' + copyBtn(scopedId) + '</span></div>' +
+        '<div class="dl-row row-flat"><span class="dl-label">Protocol</span><span class="dl-value">' +
+        escapeHtml(proto) + (sdk ? ' <span class="tier-chip chip-muted">' + escapeHtml(sdk) + '</span>' : '') +
+        '</span></div>' +
+        '<div class="dl-row row-flat"><span class="dl-label">Input context</span><span class="dl-value">' +
+        (ctx ? fmtCtx(ctx) + ' tokens' : '\u2014') + '</span></div>' +
+        '<div class="dl-row row-flat"><span class="dl-label">Max output</span><span class="dl-value">' +
+        (maxOut ? fmtCtx(maxOut) + ' tokens (proxy default)' : 'client sets max_tokens') + '</span></div>' +
+        '<div class="dl-row row-flat"><span class="dl-label">Vision</span><span class="dl-value">' +
+        (vision ? 'yes \u2014 accepts image input' : 'no') + '</span></div>' +
+        '<div class="dl-row row-flat"><span class="dl-label">Upstream</span>' +
+        '<span class="dl-value mono dl-endpoint">' + escapeHtml(upstream) + '</span></div></div>';
+
+      // Pricing.
+      p += '<div class="dl-section"><div class="dl-section-label">Pricing</div>';
+      if (tiers && tiers.length) {
+        p += '<div class="detail-tier-table">';
+        tiers.forEach(function (t) {
+          var label = t.label || 'Default';
+          var isPeak = label.toLowerCase() === 'peak';
+          var peakNote = isPeak
+            ? ' \u00b7 peak hours 01:00\u201304:00 &amp; 06:00\u201310:00 UTC' : '';
+          p += '<div class="detail-tier">' +
+            '<div class="dt-head"><span class="dt-label">' + escapeHtml(label) + '</span>' +
+            '<span class="dt-price">in ' + fmtPrice(t.in) + ' / out ' + fmtPrice(t.out) + '</span></div>' +
+            ((t.cacheRead > 0 || t.cacheWrite > 0)
+              ? '<div class="dt-sub">cache read ' + fmtPrice(t.cacheRead) + ' \u00b7 cache write ' + fmtPrice(t.cacheWrite) + ' / 1M</div>' : '') +
+            (peakNote ? '<div class="dt-sub">' + peakNote + '</div>' : '') +
+            '</div>';
+        });
+        p += '</div>';
+        var u = (tiers[0] && tiers[0].u) || 0;
+        p += '<div class="dl-row dl-em-row dl-em-divider">' +
+          '<span class="dl-label">Monthly usage allowance</span>' +
+          '<span class="dl-value dl-em">' + fmtPrice(u) + '</span></div>';
+      } else if (price) {
+        p += '<div class="dl-row"><span class="dl-label">Input</span><span class="dl-value">' + fmtPrice(price.input) + '</span></div>' +
+          '<div class="dl-row"><span class="dl-label">Output</span><span class="dl-value">' + fmtPrice(price.output) + '</span></div>' +
+          '<div class="dl-row"><span class="dl-label">Cache read</span><span class="dl-value">' + fmtPrice(price.cacheRead) + '</span></div>' +
+          '<div class="dl-row"><span class="dl-label">Cache write</span><span class="dl-value">' + fmtPrice(price.cacheWrite) + '</span></div>' +
+          '<div class="dl-row dl-em-row dl-em-divider">' +
+          '<span class="dl-label">Monthly usage allowance</span>' +
+          '<span class="dl-value dl-em">' + fmtPrice(price.u) + '</span></div>';
+      } else {
+        p += '<div class="dl-note">No documented public pricing.</div>';
+      }
+      p += '</div>';
+
+      // Configuration: copy-ready snippets for opencode and any
+      // OpenAI-compatible agent, using the provider-scoped id.
+      var providerBase = 'http://127.0.0.1:' + proxyPort + (isCc ? '/commandcode/v1' : '/opencode-go/v1');
+      var opencodeCfg = '{\n  "provider": {\n    "' + providerKey + '": {\n      "options": {\n        "baseURL": "' + providerBase + '"\n      }\n    }\n  }\n}';
+      var payload = proto === 'responses'
+        ? '{"model":"' + scopedId + '","input":"hi","stream":true}'
+        : proto === 'messages'
+          ? '{"model":"' + scopedId + '","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
+          : '{"model":"' + scopedId + '","messages":[{"role":"user","content":"hi"}],"stream":true}';
+      var authHeader = proto === 'messages'
+        ? '  -H "x-api-key: $GOPROXY_TOKEN" \\\n  -H "anthropic-version: 2023-06-01" \\'
+        : '  -H "Authorization: Bearer $GOPROXY_TOKEN" \\';
+      var curlCfg = '# Base URL: ' + openaiBase + '   (Authorization: ' + authText + ')\n' +
+        'curl ' + openaiBase + '/' + endpointPath + ' \\\n' +
+        '  -H "Content-Type: application/json" \\\n' +
+        authHeader + '\n' +
+        "  -d '" + payload + "'";
+      p += '<div class="dl-section"><div class="dl-section-label">Configuration</div>' +
+        '<div class="dl-row row-flat"><span class="dl-label">Base URL</span>' +
+        '<span class="dl-value mono">' + escapeHtml(openaiBase) + ' ' + copyBtn(openaiBase) + '</span></div>' +
+        '<div class="dl-row row-flat"><span class="dl-label">API key</span><span class="dl-value">' +
+        escapeHtml(tokenSet ? 'Your proxy token (set in Settings)' : 'Any value \u2014 no proxy token is set') + '</span></div>' +
+        '<div class="dl-section-label dl-label-gap">opencode</div>' +
+        '<div class="code-block-wrap">' + blockBtn + '<pre class="code-block">' + escapeHtml(opencodeCfg) + '</pre></div>' +
+        '<div class="dl-note">Pick <code class="inline-code">' + escapeHtml(scopedId) + '</code> in opencode.</div>' +
+        '<div class="dl-section-label dl-label-gap">Any OpenAI-compatible agent</div>' +
+        '<div class="code-block-wrap">' + blockBtn + '<pre class="code-block">' + escapeHtml(curlCfg) + '</pre></div></div>';
+
+      // Routing (per scoped id, so each provider tab is precise).
+      p += '<div class="dl-section"><div class="dl-section-label">Routing</div>' +
+        '<div class="dl-row row-flat"><span class="dl-label">Route</span>' +
+        '<span class="dl-value">' + escapeHtml(routing.label) + '</span></div>' +
+        (serving ? '<div class="dl-row row-flat"><span class="dl-label">Currently served by</span>' +
+          '<span class="dl-value">' + escapeHtml(serving) + '</span></div>' : '') + '</div>';
+      return p;
     }
 
-    var proto = isCc ? modelProtocol(state.bareModel(model)) : modelProtocol(model);
-    var sdk = isCc ? null : modelSdkPackage(model);
-    var endpoint = isCc ? '' : modelEndpoint(model, proto);
-    var tiers = isCc ? [] : (((d.modelCatalog && d.modelCatalog[model]) || {}).tiers || []);
-    var openP = openPriceFor(model);
-    var ccP = ccPriceFor(model);
-    var price = isCc ? ccP : (openP || ccP);
-    var routing = routingForModel(model, d);
-    var serving = servingAccountFor(model, d);
-
+    var showTabs = hasOc && hasCc;
     var holder = document.createElement('div');
     holder.className = 'detail-dlg';
-    var html = '';
-
-    // title: display name + monospace id
-    html += '<div class="dl-title-row">' +
+    var html = '<div class="dl-title-row">' +
       '<span class="dl-model-name">' + escapeHtml(displayName) + '</span>' +
-      '<span class="dl-model-id">' + escapeHtml(model) + '</span></div>';
-
-    // protocol & endpoints
-    html += '<div class="dl-section"><div class="dl-section-label">Protocol &amp; endpoints</div>' +
-      '<div class="dl-row row-flat">' +
-      '<span class="dl-label">Protocol</span>' +
-      '<span class="dl-value"><span class="protocol-chip proto-' + (proto === 'responses' ? 'indigo' : proto === 'messages' ? 'amber' : 'blueGrey') + '">' +
-      escapeHtml(proto) + '</span>' + (sdk ? ' <span class="tier-chip chip-muted">' + escapeHtml(sdk) + '</span>' : '') + '</span></div>' +
-      '<div class="dl-row row-flat"><span class="dl-label">Local (this proxy)</span>' +
-      '<span class="dl-value mono dl-endpoint">http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '/v1/' +
-      (proto === 'responses' ? 'responses' : proto === 'messages' ? 'messages' : 'chat/completions') + '</span></div>' +
-      '<div class="dl-row row-flat"><span class="dl-label">Upstream</span>' +
-      '<span class="dl-value mono dl-endpoint">' + escapeHtml(endpoint || 'https://api.commandcode.ai/alpha/generate') + '</span></div></div>';
-
-    // pricing
-    html += '<div class="dl-section"><div class="dl-section-label">Pricing</div>';
-    if (tiers && tiers.length) {
-      html += '<div class="detail-tier-table">';
-      tiers.forEach(function (t) {
-        var label = t.label || 'Default';
-        var isPeak = label.toLowerCase() === 'peak';
-        var peakNote = isPeak
-          ? ' \u00b7 peak hours 01:00\u201304:00 &amp; 06:00\u201310:00 UTC' : '';
-        html += '<div class="detail-tier">' +
-          '<div class="dt-head"><span class="dt-label">' + escapeHtml(label) + '</span>' +
-          '<span class="dt-price">in ' + fmtPrice(t.in) + ' / out ' + fmtPrice(t.out) + '</span></div>' +
-          ((t.cacheRead > 0 || t.cacheWrite > 0)
-            ? '<div class="dt-sub">cache read ' + fmtPrice(t.cacheRead) + ' \u00b7 cache write ' + fmtPrice(t.cacheWrite) + ' / 1M</div>' : '') +
-          (peakNote ? '<div class="dt-sub">' + peakNote + '</div>' : '') +
-          '</div>';
-      });
-      html += '</div>';
-      var u = (tiers[0] && tiers[0].u) || 0;
-      html += '<div class="dl-row dl-em-row dl-em-divider">' +
-        '<span class="dl-label">Monthly usage allowance</span>' +
-        '<span class="dl-value dl-em">' + fmtPrice(u) + '</span></div>';
-    } else if (price) {
-      html += '<div class="dl-row"><span class="dl-label">Input</span><span class="dl-value">' + fmtPrice(price.input) + '</span></div>' +
-        '<div class="dl-row"><span class="dl-label">Output</span><span class="dl-value">' + fmtPrice(price.output) + '</span></div>' +
-        '<div class="dl-row"><span class="dl-label">Cache read</span><span class="dl-value">' + fmtPrice(price.cacheRead) + '</span></div>' +
-        '<div class="dl-row"><span class="dl-label">Cache write</span><span class="dl-value">' + fmtPrice(price.cacheWrite) + '</span></div>' +
-        '<div class="dl-row dl-em-row dl-em-divider">' +
-        '<span class="dl-label">Monthly usage allowance</span>' +
-        '<span class="dl-value dl-em">' + fmtPrice(price.u) + '</span></div>';
+      '<span class="dl-model-id">' + escapeHtml(showTabs ? model + ' \u00b7 both providers'
+        : (hasCc ? ('commandcode/' + ccSlug) : ('opencode-go/' + ocId))) + '</span></div>';
+    if (showTabs) {
+      var active = isCcPane ? 'cc' : 'oc';
+      html += '<div class="dl-tabs" role="tablist">' +
+        '<button class="dl-tab' + (active === 'oc' ? ' active' : '') + '" type="button" data-tab="oc">OpenCode Go</button>' +
+        '<button class="dl-tab' + (active === 'cc' ? ' active' : '') + '" type="button" data-tab="cc">Command Code</button>' +
+        '</div>' +
+        '<div class="dl-pane" data-pane="oc"' + (active === 'oc' ? '' : ' hidden') + '>' + paneHtml('oc') + '</div>' +
+        '<div class="dl-pane" data-pane="cc"' + (active === 'cc' ? '' : ' hidden') + '>' + paneHtml('cc') + '</div>';
     } else {
-      html += '<div class="dl-note">No documented public pricing.</div>';
+      html += paneHtml(hasCc ? 'cc' : 'oc');
     }
-    html += '</div>';
-
-    // how to configure in opencode
-    html += '<div class="dl-section"><div class="dl-section-label">How to configure in opencode</div>' +
-      '<div class="code-block">{\n  "provider": {\n    "opencode-go": {\n      "options": {\n        "baseURL": "http://127.0.0.1:' + proxyPort + '"\n      }\n    }\n  }\n}</div>' +
-      '<div class="dl-note">Select model <code class="inline-code">opencode-go/' + escapeHtml(model) + '</code> in opencode.</div></div>';
-
-    // routing
-    html += '<div class="dl-section"><div class="dl-section-label">Routing</div>' +
-      '<div class="dl-row row-flat"><span class="dl-label">Route</span>' +
-      '<span class="dl-value" id="dl-routing-label">' + escapeHtml(routing.label) + '</span></div>' +
-      (serving ? '<div class="dl-row row-flat"><span class="dl-label">Currently served by</span>' +
-        '<span class="dl-value" id="dl-serving">' + escapeHtml(serving) + '</span></div>' : '') +
-      '</div>';
 
     holder.innerHTML = html;
-    openModal(displayName, holder, { width: '560px' });
+    // Tab switching between the two provider property sheets.
+    $$('.dl-tab', holder).forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        var target = tab.getAttribute('data-tab');
+        $$('.dl-tab', holder).forEach(function (t) { t.classList.toggle('active', t === tab); });
+        $$('.dl-pane', holder).forEach(function (pn) {
+          pn.hidden = pn.getAttribute('data-pane') !== target;
+        });
+      });
+    });
+    // Wire copy buttons: data-copy-text for value rows, or the sibling <pre>
+    // for code blocks.
+    $$('.dl-copy-btn', holder).forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var text = btn.getAttribute('data-copy-text');
+        if (text === null) {
+          var pre = btn.parentElement ? btn.parentElement.querySelector('pre.code-block') : null;
+          text = pre ? pre.textContent : '';
+        }
+        copyText(text).then(function () {
+          toast('Copied to clipboard', 'success');
+        }).catch(function () {
+          toast('Copy failed', 'error');
+        });
+      });
+    });
+    openModal(displayName, holder, { width: '620px' });
   }
 
   // ------------------------------------------------------------------
@@ -4196,8 +4537,11 @@
   // scoped per section so a partial update only re-wires what it replaced.
   function wireStatsCards(kpiEl, colsEl, umEl) {
     if (kpiEl) {
-      var errCard = $('.kpi-card[data-kpi="errors"]', kpiEl);
-      if (errCard) errCard.addEventListener('click', function () { openErrorLog(); });
+      $$('.kpi-card.kpi-click[data-kpi]', kpiEl).forEach(function (card) {
+        card.addEventListener('click', function () {
+          openKpiDetail(card.getAttribute('data-kpi'));
+        });
+      });
     }
     if (colsEl) {
       $$('.user-row', colsEl).forEach(function (row) {
@@ -4286,21 +4630,39 @@
     }, 2000);
   }
 
-  // kpiGrid renders the 4 KPI cards (requests, tokens, errors, avg latency).
+  // kpiGrid renders the KPI cards (requests, tokens, cache read, cache hit,
+  // errors, avg latency). Cache reads are subsets of input tokens, so the
+  // Tokens card is input+output and the cache cards decompose the input side.
   function kpiGrid(s) {
+    var cachePct = (typeof s.cacheHitRate === 'number')
+      ? Math.round(s.cacheHitRate * 100) + '%'
+      : '\u2014';
+    var cacheTitle = 'Cache reads: ' + String(s.cacheReadTokens || 0) + ' tokens of ' +
+      String(s.totalTokensIn || 0) + ' input \u00b7 observed ' + String(s.cacheObservedRequests || 0) +
+      ' requests, synthesized ' + String(s.cacheSynthesizedRequests || 0) +
+      ', unknown ' + String(s.cacheUnknownRequests || 0) +
+      '. The hit rate averages observed requests only.';
     var cards = [
       { key: 'requests', label: 'Requests', icon: 'bolt', tint: 'kpi-blue',
-        value: String(s.totalRequests), fmt: null, click: null },
+        value: String(s.totalRequests), fmt: null, click: 'requests' },
       { key: 'tokens', label: 'Tokens', icon: 'chart', tint: 'kpi-teal',
-        value: String(s.totalTokens), fmt: FMT.compact, click: null },
+        title: 'Input + output; cache reads/writes are subsets of input.',
+        value: String(s.totalTokens), fmt: FMT.compact, click: 'tokens' },
+      { key: 'cache-read', label: 'Cache read', icon: 'tag', tint: 'kpi-teal',
+        title: cacheTitle,
+        value: String(s.cacheReadTokens || 0), fmt: FMT.compact, click: 'cache-read' },
+      { key: 'cache-hit', label: 'Cache hit', icon: 'check', tint: 'kpi-blue',
+        title: cacheTitle,
+        value: cachePct, fmt: null, click: 'cache-hit' },
       { key: 'errors', label: 'Errors', icon: 'alert', tint: 'kpi-red',
         value: String(s.errorRequests), fmt: null, click: 'errors' },
       { key: 'latency', label: 'Avg latency', icon: 'clock', tint: 'kpi-amber',
-        value: String(Math.round(s.avgLatencyMs)), fmt: FMT.latency, click: null }
+        value: String(Math.round(s.avgLatencyMs)), fmt: FMT.latency, click: 'latency' }
     ];
     return '<div class="kpi-grid">' + cards.map(function (c) {
       var v = c.fmt ? c.fmt(c.value) : c.value;
-      return '<div class="kpi-card ' + c.tint + (c.click ? ' kpi-click' : '') + '" data-kpi="' + c.key + '">' +
+      return '<div class="kpi-card ' + c.tint + (c.click ? ' kpi-click' : '') + '" data-kpi="' + c.key + '"' +
+        (c.title ? ' title="' + escapeHtml(c.title) + '"' : '') + '>' +
         '<div class="kpi-icon">' + icon(c.icon, 18) + '</div>' +
         '<div class="kpi-val" data-value="' + escapeHtml(String(c.value)) + '" data-display="' + escapeHtml(v) + '">' +
         escapeHtml(v) + '</div>' +
@@ -4325,6 +4687,9 @@
       var name = u.userName || u.userId || 'unknown';
       var sub = u.requests + ' req \u00b7 ' + FMT.compact(u.tokens) + ' tok \u00b7 ' +
         FMT.latency(u.avgLatencyMs) + ' avg \u00b7 ' + u.errorRequests + ' errors';
+      if (u.cacheReadTokens > 0) {
+        sub += ' \u00b7 ' + FMT.compact(u.cacheReadTokens) + ' cached';
+      }
       if (u.monthlyBudget > 0) {
         sub += ' \u00b7 ' + FMT.money(u.estimatedCost) + '/' + FMT.money(u.monthlyBudget) + '$/mo';
       }
@@ -4353,7 +4718,11 @@
     models.forEach(function (m) {
       var prov = providerLabel(m.provider);
       var sub = escapeHtml(String(m.requests)) + ' req \u00b7 ' + FMT.compact(m.tokens) + ' tok (in ' +
-        FMT.compact(m.tokensIn) + ' / out ' + FMT.compact(m.tokensOut) + ') \u00b7 ' +
+        FMT.compact(m.tokensIn) + ' / out ' + FMT.compact(m.tokensOut) +
+        (m.cacheReadTokens > 0
+          ? ' \u00b7 ' + FMT.compact(m.cacheReadTokens) + ' cached (' +
+            (m.tokensIn > 0 ? Math.round(m.cacheReadTokens / m.tokensIn * 100) : 0) + '%)'
+          : '') + ') \u00b7 ' +
         FMT.latency(m.avgLatencyMs) + ' avg \u00b7 ' + m.errorRequests + ' errors';
       html += '<div class="stat-row model-row">' +
         '<div class="stat-info"><div class="stat-name">' + escapeHtml(state.bareModel(m.model)) + '</div>' +
@@ -4403,46 +4772,159 @@
   // providerLabel maps a provider string to {label, badge class}.
   function providerLabel(p) {
     if (p === 'commandcode') return { label: 'Command Code', cls: 'badge-indigo' };
+    if (p === 'open-design') return { label: 'Open-Design', cls: 'badge-deepPurple' };
     if (p === 'opencode') return { label: 'OpenCode Go', cls: 'badge-teal' };
     return { label: '\u2014', cls: 'badge-grey' };
   }
 
-  // openErrorLog fetches the last 200 requests and shows the non-ok ones.
-  function openErrorLog() {
+  // openKpiDetail dispatches a KPI card click to its detail dialog, so every
+  // card explains the number it shows (errors already did).
+  function openKpiDetail(key) {
+    switch (key) {
+      case 'requests': return openRequestLog('Request log', null, 'No requests yet');
+      case 'tokens': return openTokensDetail();
+      case 'cache-read':
+      case 'cache-hit': return openCacheDetail();
+      case 'errors': return openRequestLog('Error log', isErrorRow, 'No errors in the last 200 requests');
+      case 'latency': return openLatencyDetail();
+    }
+  }
+
+  function isErrorRow(r) { return r.status < 200 || r.status >= 400; }
+
+  // openRequestLog fetches the last 200 requests and renders them in a dialog,
+  // optionally filtered by filterFn (the error log uses isErrorRow).
+  function openRequestLog(title, filterFn, emptyMsg) {
     var holder = document.createElement('div');
-    holder.innerHTML = '<div class="dlg-empty">Loading error log\u2026</div>';
-    openModal('Error log', holder, { width: '640px' });
+    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+    openModal(title, holder, { width: '640px' });
     api.get('/api/requests', { query: { n: 200 } }).then(function (res) {
-      var reqs = (res && res.requests || []).filter(function (r) {
-        return r.status < 200 || r.status >= 400;
-      });
+      var reqs = (res && res.requests) || [];
+      if (filterFn) reqs = reqs.filter(filterFn);
       holder.innerHTML = '';
       if (!reqs.length) {
-        holder.innerHTML = '<div class="dlg-empty">No errors in the last 200 requests</div>';
+        holder.innerHTML = '<div class="dlg-empty">' + escapeHtml(emptyMsg || 'No requests') + '</div>';
         return;
       }
-      reqs.forEach(function (r) {
-        var pad = function (x) { return (x < 10 ? '0' : '') + x; };
-        var d = new Date(r.time);
-        var ts = pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
-        var prov = providerLabel(r.provider);
-        var user = r.userName || r.userId || 'no user';
-        var row = document.createElement('div');
-        row.className = 'dlg-row err-row';
-        row.innerHTML = '<span class="dlg-mark err">' + icon('alert', 14) + '</span>' +
-          '<span class="dlg-time">' + ts + '</span> ' +
-          '<span class="dlg-model">' + escapeHtml(state.bareModel(r.model || '\u2014')) + '</span> ' +
-          '<span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span>' +
-          ' <span class="dlg-acct">' + escapeHtml(user) + '</span>' +
-          '<span class="dlg-meta">\u00b7 ' + escapeHtml(String(r.status)) + ' \u00b7 ' +
-          escapeHtml(FMT.latency(r.latencyMs)) + '</span>' +
-          (r.error ? '<div class="dlg-err err3">' + escapeHtml(r.error) + '</div>' : '');
-        holder.appendChild(row);
-      });
+      reqs.forEach(function (r) { holder.appendChild(requestLogRow(r)); });
     }).catch(function (e) {
-      holder.innerHTML = '<div class="dlg-empty">Failed to load error log: ' +
+      holder.innerHTML = '<div class="dlg-empty">Failed to load: ' +
         escapeHtml((e && e.message) || 'error') + '</div>';
     });
+  }
+
+  // dlgSection renders a small uppercase section heading inside a dialog.
+  function dlgSection(title) {
+    var el = document.createElement('div');
+    el.className = 'dlg-section';
+    el.textContent = title;
+    return el;
+  }
+
+  // dlgInfoRow renders one label + value line inside a dialog.
+  function dlgInfoRow(label, value, hint) {
+    var row = document.createElement('div');
+    row.className = 'dlg-row';
+    row.innerHTML = '<span class="dlg-model">' + escapeHtml(label) + '</span>' +
+      '<span class="dlg-meta">' + escapeHtml(value) + (hint ? ' \u00b7 ' + escapeHtml(hint) : '') + '</span>';
+    return row;
+  }
+
+  function pctOf(part, whole) {
+    return (whole > 0 && part > 0) ? (Math.round(part / whole * 100) + '%') : '0%';
+  }
+
+  function modelRows(s) {
+    return Object.keys(s.perModel || {}).map(function (k) { return s.perModel[k]; })
+      .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
+  }
+
+  // openTokensDetail shows the canonical token accounting of the window: the
+  // cache buckets are subsets of input, so they are listed, never re-added.
+  function openTokensDetail() {
+    var s = statsState.data;
+    var holder = document.createElement('div');
+    if (!s) {
+      holder.innerHTML = '<div class="dlg-empty">No statistics yet</div>';
+      openModal('Token accounting', holder, { width: '560px' });
+      return;
+    }
+    holder.appendChild(dlgSection('Window totals'));
+    holder.appendChild(dlgInfoRow('Input', FMT.compact(s.totalTokensIn || 0), 'includes cache reads/writes'));
+    holder.appendChild(dlgInfoRow('Output', FMT.compact(s.totalTokensOut || 0)));
+    holder.appendChild(dlgInfoRow('Total', FMT.compact(s.totalTokens || 0), 'input + output'));
+    holder.appendChild(dlgInfoRow('Cache read', FMT.compact(s.cacheReadTokens || 0), pctOf(s.cacheReadTokens, s.totalTokensIn) + ' of input'));
+    holder.appendChild(dlgInfoRow('Cache write', FMT.compact(s.cacheWriteTokens || 0), pctOf(s.cacheWriteTokens, s.totalTokensIn) + ' of input'));
+    var models = modelRows(s);
+    if (models.length) {
+      holder.appendChild(dlgSection('Per model'));
+      models.slice(0, 20).forEach(function (m) {
+        var hint = 'in ' + FMT.compact(m.tokensIn || 0) + ' / out ' + FMT.compact(m.tokensOut || 0);
+        if (m.cacheReadTokens) hint += ' / cached ' + FMT.compact(m.cacheReadTokens);
+        holder.appendChild(dlgInfoRow(state.bareModel(m.model), FMT.compact(m.tokens || 0) + ' tok', hint));
+      });
+      if (models.length > 20) {
+        holder.appendChild(dlgInfoRow('\u2026', (models.length - 20) + ' more models', ''));
+      }
+    }
+    openModal('Token accounting', holder, { width: '560px' });
+  }
+
+  // openCacheDetail explains the cache decomposition and telemetry coverage.
+  function openCacheDetail() {
+    var s = statsState.data;
+    var holder = document.createElement('div');
+    if (!s) {
+      holder.innerHTML = '<div class="dlg-empty">No statistics yet</div>';
+      openModal('Cache', holder, { width: '560px' });
+      return;
+    }
+    var rate = (typeof s.cacheHitRate === 'number') ? Math.round(s.cacheHitRate * 100) + '%' : '\u2014';
+    holder.appendChild(dlgSection('Cache efficiency'));
+    holder.appendChild(dlgInfoRow('Hit rate', rate, 'cache reads / observed input, observed requests only'));
+    holder.appendChild(dlgInfoRow('Cache read', FMT.compact(s.cacheReadTokens || 0), pctOf(s.cacheReadTokens, s.totalTokensIn) + ' of all input'));
+    holder.appendChild(dlgInfoRow('Cache write', FMT.compact(s.cacheWriteTokens || 0), pctOf(s.cacheWriteTokens, s.totalTokensIn) + ' of all input'));
+    holder.appendChild(dlgSection('Telemetry coverage'));
+    holder.appendChild(dlgInfoRow('Observed', String(s.cacheObservedRequests || 0) + ' requests', 'nonzero cache count; the only rows in the rate'));
+    holder.appendChild(dlgInfoRow('Synthesized', String(s.cacheSynthesizedRequests || 0) + ' requests', 'all-zero cache detail; excluded from the rate'));
+    holder.appendChild(dlgInfoRow('Unknown', String(s.cacheUnknownRequests || 0) + ' requests', 'no cache fields (e.g. rows written before tracking); excluded'));
+    var cached = modelRows(s).filter(function (m) { return (m.cacheReadTokens || 0) > 0; });
+    if (cached.length) {
+      holder.appendChild(dlgSection('Per model'));
+      cached.slice(0, 20).forEach(function (m) {
+        holder.appendChild(dlgInfoRow(state.bareModel(m.model),
+          FMT.compact(m.cacheReadTokens) + ' cached',
+          pctOf(m.cacheReadTokens, m.tokensIn) + ' of its input (' + FMT.compact(m.tokensIn || 0) + ')'));
+      });
+    }
+    openModal('Cache', holder, { width: '560px' });
+  }
+
+  // openLatencyDetail shows the latency summary and the slowest models.
+  function openLatencyDetail() {
+    var s = statsState.data;
+    var holder = document.createElement('div');
+    if (!s) {
+      holder.innerHTML = '<div class="dlg-empty">No statistics yet</div>';
+      openModal('Latency', holder, { width: '560px' });
+      return;
+    }
+    holder.appendChild(dlgSection('Window'));
+    holder.appendChild(dlgInfoRow('Requests', String(s.totalRequests || 0)));
+    holder.appendChild(dlgInfoRow('Errors', String(s.errorRequests || 0)));
+    holder.appendChild(dlgInfoRow('Avg latency', FMT.latency(s.avgLatencyMs || 0)));
+    var models = modelRows(s).slice().sort(function (a, b) {
+      return (b.avgLatencyMs || 0) - (a.avgLatencyMs || 0);
+    });
+    if (models.length) {
+      holder.appendChild(dlgSection('Per model (slowest first)'));
+      models.slice(0, 20).forEach(function (m) {
+        holder.appendChild(dlgInfoRow(state.bareModel(m.model),
+          FMT.latency(m.avgLatencyMs || 0) + ' avg',
+          FMT.compact(Math.round(m.tps || 0)) + ' tok/s \u00b7 ' + String(m.requests || 0) + ' req \u00b7 ' + String(m.errorRequests || 0) + ' errors'));
+      });
+    }
+    openModal('Latency', holder, { width: '560px' });
   }
 
   // openUserChart opens the user usage dialog (timeseries chart + filters).

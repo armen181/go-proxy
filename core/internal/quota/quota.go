@@ -38,6 +38,48 @@ type Usage struct {
 	Rolling Window `json:"rolling"`
 	Weekly  Window `json:"weekly"`
 	Monthly Window `json:"monthly"`
+	// Advisory marks a reading made with a credential the model requests never
+	// send (an Open-Design control-plane key). It is shown in the UI but is
+	// never evidence for a demotion, an exclusion or a routing decision.
+	Advisory bool `json:"advisory,omitempty"`
+	// Unsupported marks a provider whose allowance cannot be read at all (for
+	// Open-Design: no control key configured). No request was made; the
+	// account stays healthy and the UI reports the quota unsupported.
+	Unsupported bool `json:"unsupported,omitempty"`
+	// Control carries the raw control-plane detail behind an advisory reading
+	// (Open-Design Coding Plan). Nil for the ordinary single-credential
+	// providers, so their payloads are unchanged.
+	Control *ControlPlan `json:"control,omitempty"`
+}
+
+// ControlPlan is the Open-Design control-plane allowance detail. The window
+// percentages are mirrored into Usage.Rolling/Weekly for the gauges; this
+// struct keeps the exact credits, tier and account balance the plane reports.
+type ControlPlan struct {
+	WorkspaceID string          `json:"workspaceId,omitempty"`
+	Tier        string          `json:"tier,omitempty"`
+	BalanceUSD  float64         `json:"balanceUsd,omitempty"`
+	HasBalance  bool            `json:"hasBalance,omitempty"`
+	PeriodStart time.Time       `json:"periodStart,omitempty"`
+	PeriodEnd   time.Time       `json:"periodEnd,omitempty"`
+	Windows     []ControlWindow `json:"windows,omitempty"`
+	ReadAt      time.Time       `json:"readAt,omitempty"`
+	// Note is a non-fatal caveat (a refused billing summary, a window with an
+	// unknown duration, …).
+	Note string `json:"note,omitempty"`
+}
+
+// ControlWindow is one raw allowance window from the control plane. Durations
+// are the vendor's own spans: 18000s = 5 hours, 604800s = 7 days.
+type ControlWindow struct {
+	Name            string    `json:"name,omitempty"`
+	UsedCredits     float64   `json:"usedCredits"`
+	LimitCredits    float64   `json:"limitCredits"`
+	DurationSeconds int       `json:"durationSeconds"`
+	ResetsAt        time.Time `json:"resetsAt,omitempty"`
+	Eligible        bool      `json:"eligible"`
+	// Percent is the clamped used share (0–100) used for the gauge.
+	Percent float64 `json:"percent"`
 }
 
 // State is the account health classification used by the router and UI.
@@ -149,6 +191,9 @@ func (u Usage) MarkWindowRateLimited(name WindowName, resetsAt time.Time) Usage 
 
 // IsZero reports whether the usage has never been populated.
 func (u Usage) IsZero() bool {
+	if u.Advisory || u.Unsupported {
+		return false
+	}
 	return u.Rolling.Percent == 0 && u.Weekly.Percent == 0 && u.Monthly.Percent == 0 &&
 		u.Rolling.ResetsAt.IsZero() && u.Weekly.ResetsAt.IsZero() && u.Monthly.ResetsAt.IsZero()
 }

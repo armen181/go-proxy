@@ -11,6 +11,8 @@ package router
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,15 +49,24 @@ type account struct {
 	cooldownUntil time.Time
 	quota         quota.Usage
 	state         quota.State
+	provider      config.ProviderKind
+	// quotaAdvisory marks a display-only reading (Open-Design control plane):
+	// its percentages are not evidence about the runtime credential, so the
+	// threshold/hard-limit rules ignore it.
+	quotaAdvisory bool
+	// stale is true when the cached quota could not be refreshed for several
+	// consecutive polls. A stale account still serves as a last resort but no
+	// longer counts as healthy for the switch-threshold decision.
+	stale bool
 }
 
 // group mirrors config.ProviderGroup inside the immutable snapshot.
 type group struct {
 	enabled  bool
 	paused   bool
-	accounts []string            // ordered member account ids
-	allowed  map[string]bool     // allow-list (normalized model names); nil = unrestricted
-	order    []string            // allow-list order preserved (display + stable fallback)
+	accounts []string        // ordered member account ids
+	allowed  map[string]bool // allow-list (normalized model names); nil = unrestricted
+	order    []string        // allow-list order preserved (display + stable fallback)
 }
 
 type snapshot struct {
@@ -111,6 +122,9 @@ func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule,
 			cooldownUntil: a.CooldownUntil,
 			quota:         a.Quota,
 			state:         a.State,
+			provider:      a.Provider,
+			quotaAdvisory: a.QuotaAdvisory || a.Quota.Advisory,
+			stale:         a.Stale,
 		}
 	}
 	// Build the group layer: account → owning group (first group wins).
@@ -198,33 +212,48 @@ func (r *Router) Candidates(model string) []string {
 	// Rule pins (exact + wildcard) take precedence over groups — the
 	// account-level chain semantics are unchanged.
 	var chain []string
+	ruled := false
 	for _, rule := range s.rules {
 		if rule.Model == model {
 			chain = rule.Chain
+			ruled = true
 			break
 		}
 	}
-	if chain == nil {
+	if !ruled {
 		for _, rule := range s.rules {
 			if rule.Model == "*" {
 				chain = rule.Chain
+				ruled = true
 				break
 			}
 		}
 	}
-	if chain == nil {
+	// A provider-scoped model id restricts routing to the provider it names
+	// (AGENTS.md §3: provider-scoped ids decide which upstream account is
+	// used). Group allow-lists still order the chain *within* that provider and
+	// its remaining accounts form the failover tier. An explicit routing rule
+	// outranks the prefix — an operator-pinned chain is deliberate.
+	pinned := false
+	if !ruled {
+		if p, ok := providerForModel(model); ok {
+			chain = s.providerChain(p, model)
+			pinned = true
+		}
+	}
+	if !ruled && !pinned {
 		chain = s.groupChain(model)
 	}
 	// When groups are configured, the group chain is authoritative even when
 	// empty (no group permits the model → no candidates); the global order
 	// fallback applies only in flat routing (no groups).
-	if chain == nil && len(s.groups) == 0 {
+	if !pinned && chain == nil && len(s.groups) == 0 {
 		chain = s.order
 	}
 	// Filter to accounts that exist, dedupe.
 	seen := map[string]bool{}
 	var out []string
-	if s.preferred != "" && !exactOrWildcardMatch(s.rules, model) && len(s.groups) == 0 {
+	if s.preferred != "" && !ruled && !pinned && len(s.groups) == 0 {
 		// Preferred applies to un-pinned models only (and only in flat
 		// routing; a group-managed account pool ignores the manual override).
 		if _, ok := s.accounts[s.preferred]; ok && !seen[s.preferred] {
@@ -285,13 +314,44 @@ func (s *snapshot) groupAllows(g config.ProviderGroup, norm string) bool {
 	return false
 }
 
-func exactOrWildcardMatch(rules []config.RoutingRule, model string) bool {
-	for _, rule := range rules {
-		if rule.Model == model || rule.Model == "*" {
-			return true
-		}
+// providerForModel reports which provider a provider-scoped model id pins:
+// "commandcode/<slug>" → Command Code, "opencode-go/<id>" → OpenCode,
+// "open-design/<id>" → Open-Design. ok is false for bare ids, which route
+// through the group/order chain.
+func providerForModel(model string) (config.ProviderKind, bool) {
+	switch {
+	case strings.HasPrefix(model, "commandcode/"):
+		return config.ProviderCommandCode, true
+	case strings.HasPrefix(model, "opencode-go/"):
+		return config.ProviderOpenCode, true
+	case strings.HasPrefix(model, "open-design/"):
+		return config.ProviderOpenDesign, true
 	}
-	return false
+	return "", false
+}
+
+// providerChain resolves the candidate chain for a provider-pinned model:
+// accounts of that provider ONLY, with the model's matching-group members
+// first (the group still expresses preference), then the rest of the
+// provider's accounts in global priority order.
+func (s *snapshot) providerChain(p config.ProviderKind, model string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(id string) {
+		a, ok := s.accounts[id]
+		if !ok || seen[id] || a.provider != p {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, id := range s.groupChain(model) {
+		add(id)
+	}
+	for _, id := range s.order {
+		add(id)
+	}
+	return out
 }
 
 // Pick resolves the best account for model. If none is eligible it returns a
@@ -300,43 +360,44 @@ func exactOrWildcardMatch(rules []config.RoutingRule, model string) bool {
 func (r *Router) Pick(model string) PickResult {
 	s := r.cur.Load()
 	if s.paused {
-		return PickResult{Error: synthesizedLimit(s, "Routing is paused by the kill-switch.")}
+		return PickResult{Error: synthesizedLimit(s, nil, "Routing is paused by the kill-switch.")}
 	}
 	candidates := r.Candidates(model)
 	if len(candidates) == 0 {
-		return PickResult{Error: synthesizedLimit(s, "No Go subscription accounts configured.")}
+		return PickResult{Error: synthesizedLimit(s, nil,
+			fmt.Sprintf("No account can serve model %q: no enabled account of its provider matches.", model))}
 	}
+	// Every id comes from Candidates(), which already filtered to accounts in
+	// this same immutable snapshot, so the lookups cannot miss.
 	for _, id := range candidates {
-		a, ok := s.accounts[id]
-		if !ok {
-			continue
-		}
-		if r.eligible(s, a) {
+		if r.eligible(s, s.accounts[id]) {
 			return PickResult{AccountID: id, GroupID: s.groupOf[id]}
 		}
 	}
 	// Best effort: enabled, not hard-limited, not invalid, not in cooldown —
 	// but over the switch threshold.
 	for _, id := range candidates {
-		a, ok := s.accounts[id]
-		if !ok {
-			continue
-		}
-		if r.softEligible(s, a) {
+		if r.softEligible(s, s.accounts[id]) {
 			return PickResult{AccountID: id, GroupID: s.groupOf[id], BestEffort: true}
 		}
 	}
-	return PickResult{Error: synthesizedLimit(s, "All Go subscription accounts are at their usage limit.")}
+	return PickResult{Error: synthesizedLimit(s, candidates,
+		fmt.Sprintf("All accounts for model %q are at their usage limit.", model))}
 }
 
-// eligible is the strict rule: enabled, healthy, every window below the
-// switch threshold.
+// eligible is the strict rule: enabled, healthy, fresh data, every window below
+// the switch threshold.
 func (r *Router) eligible(s *snapshot, a account) bool {
-	if !a.enabled || a.invalid {
+	if !a.enabled || a.invalid || a.stale {
 		return false
 	}
 	if !a.cooldownUntil.IsZero() && time.Now().Before(a.cooldownUntil) {
 		return false
+	}
+	if a.quotaAdvisory {
+		// A control-plane reading is display-only; it cannot exclude the
+		// runtime credential from routing.
+		return true
 	}
 	if a.quota.HardLimited() {
 		return false
@@ -353,16 +414,27 @@ func (r *Router) softEligible(s *snapshot, a account) bool {
 	if !a.cooldownUntil.IsZero() && time.Now().Before(a.cooldownUntil) {
 		return false
 	}
+	if a.quotaAdvisory {
+		return true
+	}
 	return !a.quota.HardLimited()
 }
 
 // synthesizedLimit builds the 429 error the proxy returns to opencode when no
-// account is eligible. retry-after = seconds until the earliest resetsAt
-// across candidates (min 60s so clients don't hammer).
-func synthesizedLimit(s *snapshot, message string) *upstream.Error {
+// account is eligible. retry-after = seconds until the earliest resetsAt across
+// the model's candidates (min 60s so clients don't hammer); it is scoped to the
+// candidates because an unrelated account's reset would otherwise advertise a
+// wait that has nothing to do with the model being requested.
+func synthesizedLimit(s *snapshot, candidates []string, message string) *upstream.Error {
 	earliest := time.Time{}
-	for _, a := range s.accounts {
-		if er := a.quota.EarliestReset(); !er.IsZero() && (earliest.IsZero() || er.Before(earliest)) {
+	for _, id := range candidates {
+		acct := s.accounts[id]
+		if acct.quotaAdvisory {
+			// A display-only reading cannot advertise a recovery time.
+			continue
+		}
+		if er := acct.quota.EarliestReset(); !er.IsZero() &&
+			(earliest.IsZero() || er.Before(earliest)) {
 			earliest = er
 		}
 	}
@@ -428,12 +500,12 @@ func (r *Router) GroupOf(accountID string) string {
 
 // Snapshot is the admin-facing view of routing state.
 type Snapshot struct {
-	Threshold float64              `json:"threshold"`
-	Order     []string             `json:"order"`
-	Rules     []config.RoutingRule `json:"rules"`
+	Threshold float64                `json:"threshold"`
+	Order     []string               `json:"order"`
+	Rules     []config.RoutingRule   `json:"rules"`
 	Groups    []config.ProviderGroup `json:"groups,omitempty"`
-	Preferred string               `json:"preferred,omitempty"`
-	Paused    bool                 `json:"paused"`
-	Accounts  int                  `json:"accountCount"`
-	BuiltAt   time.Time            `json:"builtAt"`
+	Preferred string                 `json:"preferred,omitempty"`
+	Paused    bool                   `json:"paused"`
+	Accounts  int                    `json:"accountCount"`
+	BuiltAt   time.Time              `json:"builtAt"`
 }

@@ -83,7 +83,7 @@ local-only: the proxy binds to **loopback only** (`127.0.0.1:4880` proxy,
 |---|---|---|
 | **Base URL** | `https://opencode.ai/zen/go` | `https://api.commandcode.ai` |
 | **Endpoints** | OpenAI Responses/Chat/Anthropic Messages (`/v1/*`); models via `GET /v1/models` (public) | Gateway `POST /alpha/generate` (converted) + usage `GET /alpha/billing/credits` & `GET /alpha/usage/summary` (for monthly spend), `POST /alpha/generate` for the catalog probe |
-| **Auth** | `Authorization: Bearer <key>` (all except Messages: `x-api-key: <key>` + `anthropic-version: 2023-06-01`) | `Authorization: Bearer <key>` + `User-Agent: cli`, `x-command-code-version: 1.14.1` (required, else `upgrade_required`), `x-cli-environment: prod`, `x-session-id: <uuid-v4>` (stable per-session so prompt cache hits). Keys live in `~/.commandcode/auth.json` (written by `cmd login`); optional `COMMANDCODE_API_KEY` env. |
+| **Auth** | `Authorization: Bearer <key>` (all except Messages: `x-api-key: <key>` + `anthropic-version: 2023-06-01`) | `Authorization: Bearer <key>` + `User-Agent: cli`, `x-command-code-version: 1.74.0` (required, else `upgrade_required`), `x-cli-environment: prod`, `x-session-id: <uuid-v4>` (stable per-session so prompt cache hits). Keys live in `~/.commandcode/auth.json` (written by `cmd login`); optional `COMMANDCODE_API_KEY` env. |
 | **Model ids in opencode** | `opencode-go/<model-id>` | `commandcode/<gateway-slug>` (`commandcode/` stripped before upstream; see `proxy/proxy.go:normalizeModel`). Example: `deepseek/deepseek-v4-flash` (DeepSeek V4 Flash), `xai/grok-4.5`, `zai/glm-5.2`. |
 | **Routing namespaces** | Bare ids (from the fixture/live `/v1/models`) | `commandcode/<gateway-slug>` |
 
@@ -106,8 +106,8 @@ Concretely:
 ## 4. Pricing (GOAT focus — Page 1)
 
 All figures are **per 1M tokens, USD**, sourced from
-`commandcode.ai/docs/plans/goat` **(verified 2026-08-17)**. Peak-hour rates
-(`Peak Input/Peak Output`) exist only for **DeepSeek V4 Flash/Pro**.
+`commandcode.ai/docs/plans/goat` **(verified 2026-10-02)**. Peak-hour rates
+(`Peak Input/Peak Output`) exist only for **DeepSeek V4 Flash/4.1/Pro**.
 
 ### 4.1 GOAT per-model price table (what the app's Command Code tab shows)
 
@@ -119,7 +119,8 @@ All figures are **per 1M tokens, USD**, sourced from
 | `meta/muse-spark-1.2` | $1.25 | $4.25 | $0.15 | — | **$20** | — |
 | `meta/muse-spark-1.2-contributor` | $0.10 | $0.20 | $0.002 | — | **$20** | — |
 | `alibaba/qwen3.8-max` | $2.00 | $6.00 | $0.25 | $2.50 | **$20** | — |
-| `deepseek/deepseek-v4-flash` | **$0.22** | **$0.66** | **$0.007** | — | **$60** | $0.44 / $1.32 |
+| `deepseek/deepseek-v4-flash` | **$0.15** | **$0.60** | **$0.003** | — | **$60** | $0.30 / $1.20 |
+| `deepseek/deepseek-v4.1-flash` | **$0.15** | **$0.60** | **$0.003** | — | **$60** | $0.30 / $1.20 |
 | `thinkingmachines/inkling-small` | $0.50 | $1.20 | $0.10 | — | **$20** | — |
 | `alibaba/qwen3.7-flash` | $0.03 | $0.13 | $0.006 | $0.038 | **$20** | — |
 | `poolside/laguna-s-2.1-free` | Free | Free | Free | — | — | — |
@@ -209,6 +210,17 @@ line links to a **per-provider status endpoint**:
   status) *and* (when available) `GET /alpha/billing/subscriptions` or the
   live page for the GOAT credits limit, decoded in
   `core/internal/upstream/command.go`.
+- **Open-Design** — the Coding Plan allowance is on a **separate control
+  plane** (`https://amr-api.open-design.ai`, key `vela_ctrl_…`), not the model
+  plane (`amr-link…`, key `sk-amr-…`). Per-account `config.Account.ControlKey`
+  (or the `--open-design-control-api-key` / `OD_CONTROL_TOKEN` fallback) is read
+  by `upstream/open_design_control.go`: `workspaces/current` →
+  `billing/preflight` (`codingPlan.windows[]`: 18000s/604800s, credits,
+  `resetsAt`, `eligible`, `balanceUsd`) → `billing/summary` (tier/period).
+  The reading is **advisory/display-only** (`quota.Usage.Advisory`): shown in
+  the dashboard's 5h/7d gauges and tier/balance line, never used for routing,
+  cooldowns or demotions. No control key ⇒ quota unsupported and **no billing
+  request** (never fall back to the runtime key).
 
 Accounts are fully validated (proper keys, live endpoint checks) before the
 proxy will let them serve traffic. Usage fetching errors are parsed as
@@ -251,6 +263,58 @@ The **Best Price** comparison is:
 Behavior: within each group (shared / provider-only), rows are **sorted by
 normalized display name**, so the two single-provider tabs line up row-for-row
 when comparing prices for the same model.
+
+### 5.5 Push-to-talk dictation (tray)
+
+The tray (`core/cmd/goproxy-tray`) hosts a push-to-talk dictation feature:
+
+- **Shortcut detection** — `internal/stt/keymon` reads `/dev/input/event*`
+  (evdev) directly and matches the configured combination (default `ALT+Shift_L`).
+  This works on Wayland without the compositor/portal, but needs read access
+  to the input devices: a udev rule
+  (`KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"`)
+  or `usermod -aG input`. When access is missing the tray shows a
+  "Keyboard access denied" item that copies the fix command.
+  Injected-input devices (ydotoold) are ignored, keys are tracked per device
+  and cleared when a device vanishes, and a watchdog force-releases when a
+  held keyboard goes silent — so a dropped release cannot leave PTT stuck.
+  The `Shortcut:` menu item captures a new combination (Esc cancels).
+  `internal/stt/hotkey` is a GlobalShortcuts-portal alternative backend,
+  currently unwired.
+- **Capture** — `internal/stt/capture` drives `parec`/`pw-record`/`arecord`
+  for 16 kHz mono s16le PCM; the Microphone menu selects the source
+  (`capture.Sources()` parses `pactl -f json list sources`).
+- **STT** — `internal/stt/google` ports the esp32s3-voice-assistant engine:
+  batch `POST /speech-api/v2/recognize` (NDJSON, highest-confidence
+  transcript) and the full-duplex streaming pair (4-byte length-prefixed
+  protobuf `SpeechRecognitionEvent` frames) for live interims. FLAC encoding
+  is `internal/stt/flacenc` (verbatim frames, validated with the `flac` CLI).
+  `FinalSource` picks the authoritative final: `batch` (default, more
+  accurate for Armenian) or `stream`.
+- **Delivery** — `internal/stt/output`: clipboard (`wl-copy`), paste-based
+  typing via `ydotool` (Ctrl+V or Shift+Insert; `wtype` is used when the
+  compositor supports the virtual-keyboard protocol), `notify-send` for
+  errors. Transcripts are never logged.
+- **State machine** — `internal/stt/ptt` serializes Start/Stop/Cancel on a
+  worker goroutine; settings persist in `~/.config/goproxy/tray.json`
+  (`internal/stt/settings`, full locale list, Armenian first).
+
+Live tests (hit the real service/desktop, opt-in):
+
+```bash
+# STT over a directory of 16 kHz mono WAV recordings (batch + streaming)
+GOPROXY_STT_LIVE=1 GOPROXY_STT_SAMPLES_DIR=/path/to/wavs \
+  go test ./internal/stt/google -run TestLiveSamples -v -timeout 5m
+# Same samples through the whole PTT pipeline (capture -> STT -> delivery)
+GOPROXY_STT_LIVE=1 GOPROXY_STT_SAMPLES_DIR=/path/to/wavs \
+  go test ./internal/stt/ptt -run TestLiveSamplePipeline -v -timeout 5m
+# One raw sample end to end, plus streaming interims
+GOPROXY_STT_LIVE=1 GOPROXY_STT_RAW=/path/to/16k-mono-s16le.raw \
+  go test ./internal/stt/ptt -run 'TestLiveEndToEnd|TestLiveStreamInterim' -v -timeout 2m
+# evdev shortcut detection and real ydotool paste injection (keycodes read back)
+GOPROXY_KEYMON_TEST=1 GOPROXY_TYPING_TEST=1 go test ./internal/stt/keymon \
+  -run 'TestLiveYdotool|TestLivePasteInjection' -v
+```
 
 ---
 

@@ -21,20 +21,37 @@ import (
 
 // Account is one managed subscription.
 type Account struct {
-	ID            string                      `json:"id"`
-	Name          string                      `json:"name"`
-	Key           string                      `json:"-"` // never serialized; in-memory only
-	Enabled       bool                        `json:"enabled"`
-	Provider      config.ProviderKind         `json:"provider,omitempty"`
-	VPN           *config.AccountVPNConfig    `json:"vpn,omitempty"`
-	State         quota.State                 `json:"state"`
-	Quota         quota.Usage                 `json:"quota"`
-	CooldownUntil time.Time                   `json:"cooldownUntil"`
-	CooldownLimit quota.WindowName            `json:"cooldownLimit"`
-	Invalid       bool                        `json:"invalid"`
-	InvalidMsg    string                      `json:"invalidMsg"`
-	LastChecked   time.Time                   `json:"lastChecked"`
-	UpdatedAt     time.Time                   `json:"updatedAt"`
+	ID         string                   `json:"id"`
+	Name       string                   `json:"name"`
+	Key        string                   `json:"-"` // never serialized; in-memory only
+	ControlKey string                   `json:"-"` // Open-Design control plane (vela_ctrl_…)
+	Enabled    bool                     `json:"enabled"`
+	Provider   config.ProviderKind      `json:"provider,omitempty"`
+	VPN        *config.AccountVPNConfig `json:"vpn,omitempty"`
+	State      quota.State              `json:"state"`
+	Quota      quota.Usage              `json:"quota"`
+	// QuotaAdvisory records that Quota was read with the control-plane key
+	// (Open-Design), so the router must not treat its percentages as evidence
+	// about the runtime credential. Display-only.
+	QuotaAdvisory bool             `json:"quotaAdvisory,omitempty"`
+	CooldownUntil time.Time        `json:"cooldownUntil"`
+	CooldownLimit quota.WindowName `json:"cooldownLimit"`
+	Invalid       bool             `json:"invalid"`
+	InvalidMsg    string           `json:"invalidMsg"`
+	LastChecked   time.Time        `json:"lastChecked"`
+	UpdatedAt     time.Time        `json:"updatedAt"`
+	// CooldownManual records that the current cooldown was imposed by an
+	// operator (PATCH /api/accounts/{id}) rather than derived from an upstream
+	// 429. Manual cooldowns are never retired automatically by a healthy poll —
+	// only an explicit clear (or expiry) lifts them.
+	CooldownManual bool `json:"cooldownManual,omitempty"`
+	// PollFailures counts consecutive usage-poll failures. At
+	// maxPollFailures the cached quota is flagged Stale: the account is still
+	// usable as a last resort, but it no longer counts as healthy for the
+	// switch-threshold decision, so a broken usage endpoint cannot keep an
+	// account routing on a percent that may be hours old.
+	PollFailures int  `json:"pollFailures,omitempty"`
+	Stale        bool `json:"stale,omitempty"`
 	// NoApiAccess is true when the Command Code gateway remembered this
 	// account's credential as plan-gated (a Go-plan key with no Provider API
 	// access, per the /provider/v1 entitlement probe). Only set for
@@ -80,13 +97,14 @@ var ErrNotFound = errors.New("account not found")
 
 // Registry is the concurrency-safe account store.
 type Registry struct {
-	mu        sync.RWMutex
-	accounts  map[string]*Account
-	order     []string
-	client    *upstream.Client
-	command   *upstream.CommandClient
-	threshold float64
-	onChange  func()
+	mu         sync.RWMutex
+	accounts   map[string]*Account
+	order      []string
+	client     *upstream.Client
+	command    *upstream.CommandClient
+	openDesign *upstream.OpenDesignClient
+	threshold  float64
+	onChange   func()
 }
 
 // NewRegistry builds an empty registry bound to the upstream clients (used
@@ -107,6 +125,15 @@ func (r *Registry) SetClients(client *upstream.Client, commandClient *upstream.C
 	r.mu.Lock()
 	r.client = client
 	r.command = commandClient
+	r.mu.Unlock()
+}
+
+// SetOpenDesignClient wires the Open-Design client (key validation + catalog
+// probes). It is a separate setter so existing NewRegistry callers stay
+// source-compatible.
+func (r *Registry) SetOpenDesignClient(client *upstream.OpenDesignClient) {
+	r.mu.Lock()
+	r.openDesign = client
 	r.mu.Unlock()
 }
 
@@ -132,7 +159,7 @@ func (r *Registry) SetThreshold(t float64) {
 	r.mu.Lock()
 	r.threshold = t
 	for _, a := range r.accounts {
-		if a.Invalid {
+		if a.Invalid || a.QuotaAdvisory || a.Quota.Advisory {
 			continue
 		}
 		if a.Quota.HardLimited() {
@@ -161,13 +188,14 @@ func (r *Registry) ApplyConfig(cfg *config.Config) {
 			vpnCopy = &nv
 		}
 		r.accounts[ac.ID] = &Account{
-			ID:       ac.ID,
-			Name:     ac.Name,
-			Key:      ac.Key,
-			Enabled:  ac.Enabled,
-			Provider: provider,
-			VPN:      vpnCopy,
-			State:    quota.StateUnknown,
+			ID:         ac.ID,
+			Name:       ac.Name,
+			Key:        ac.Key,
+			ControlKey: ac.ControlKey,
+			Enabled:    ac.Enabled,
+			Provider:   provider,
+			VPN:        vpnCopy,
+			State:      quota.StateUnknown,
 		}
 		r.order = append(r.order, ac.ID)
 	}
@@ -191,14 +219,22 @@ func (r *Registry) ConfigAccounts() []config.Account {
 			nv := *a.VPN
 			vpnCopy = &nv
 		}
-		out = append(out, config.Account{ID: a.ID, Name: a.Name, Key: a.Key, Enabled: a.Enabled, Provider: a.Provider, VPN: vpnCopy})
+		out = append(out, config.Account{ID: a.ID, Name: a.Name, Key: a.Key, ControlKey: a.ControlKey, Enabled: a.Enabled, Provider: a.Provider, VPN: vpnCopy})
 	}
 	return out
 }
 
 // Add validates the key against the account's provider usage endpoint and
-// creates the account. It returns the created account.
+// creates the account. It returns the created account. (Use AddWithControl to
+// supply the Open-Design control-plane credential.)
 func (r *Registry) Add(ctx context.Context, name, key string, enabled bool, provider config.ProviderKind) (*Account, error) {
+	return r.AddWithControl(ctx, name, key, "", enabled, provider)
+}
+
+// AddWithControl is Add plus the optional Open-Design control-plane key. The
+// control key is stored but never validated against the model plane; a missing
+// or broken control key only makes usage unsupported.
+func (r *Registry) AddWithControl(ctx context.Context, name, key, controlKey string, enabled bool, provider config.ProviderKind) (*Account, error) {
 	if strings.TrimSpace(key) == "" {
 		return nil, errors.New("key is required")
 	}
@@ -211,6 +247,9 @@ func (r *Registry) Add(ctx context.Context, name, key string, enabled bool, prov
 	if !provider.Valid() {
 		return nil, fmt.Errorf("invalid provider %q", provider)
 	}
+	if controlKey != "" && provider != config.ProviderOpenDesign {
+		return nil, fmt.Errorf("control key is only supported for open-design accounts")
+	}
 	probe, err := r.Probe(ctx, key, provider)
 	if err != nil {
 		return nil, fmt.Errorf("key validation failed: %w", err)
@@ -220,6 +259,7 @@ func (r *Registry) Add(ctx context.Context, name, key string, enabled bool, prov
 		ID:          id,
 		Name:        name,
 		Key:         key,
+		ControlKey:  strings.TrimSpace(controlKey),
 		Enabled:     enabled,
 		Provider:    provider,
 		State:       quota.Classify(probe.Usage, r.threshold),
@@ -274,6 +314,7 @@ func (r *Registry) AddKnown(name, key string, enabled bool, provider config.Prov
 type UpdatePatch struct {
 	Name          *string
 	Key           *string
+	ControlKey    *string
 	Enabled       *bool
 	Provider      *config.ProviderKind
 	VPN           **config.AccountVPNConfig
@@ -295,6 +336,9 @@ func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
 	if patch.Key != nil {
 		a.Key = *patch.Key
 	}
+	if patch.ControlKey != nil {
+		a.ControlKey = strings.TrimSpace(*patch.ControlKey)
+	}
 	if patch.Enabled != nil {
 		a.Enabled = *patch.Enabled
 	}
@@ -304,6 +348,9 @@ func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
 			return nil, fmt.Errorf("invalid provider %q", *patch.Provider)
 		}
 		a.Provider = *patch.Provider
+		if a.Provider != config.ProviderOpenDesign {
+			a.ControlKey = ""
+		}
 	}
 	if patch.VPN != nil {
 		if *patch.VPN == nil {
@@ -316,9 +363,12 @@ func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
 	if patch.ClearCooldown {
 		a.CooldownUntil = time.Time{}
 		a.CooldownLimit = ""
+		a.CooldownManual = false
 	}
 	if patch.Cooldown != nil {
 		a.CooldownUntil = *patch.Cooldown
+		// An operator cooldown outlives a healthy poll (see ApplyUsage).
+		a.CooldownManual = true
 	}
 	a.UpdatedAt = time.Now().UTC()
 	out := cloneAccount(a)
@@ -413,6 +463,21 @@ func (r *Registry) Probe(ctx context.Context, key string, provider config.Provid
 		}
 		return ProbeResult{Usage: u}, nil
 	}
+	if provider == config.ProviderOpenDesign {
+		if r.openDesign == nil {
+			return ProbeResult{}, errors.New("open-design provider not configured (no open-design client)")
+		}
+		// The link API has no usage endpoint: validity is checked with a
+		// forced catalog fetch and the reported usage carries no windows.
+		if err := r.openDesign.Validate(ctx, key); err != nil {
+			var ue *upstream.Error
+			if errors.As(err, &ue) && ue.IsAuthError() {
+				return ProbeResult{}, fmt.Errorf("invalid key (open-design auth error): %s", ue.Message)
+			}
+			return ProbeResult{}, err
+		}
+		return ProbeResult{Usage: quota.Usage{}}, nil
+	}
 	u, err := r.client.Usage(ctx, key)
 	if err != nil {
 		var ue *upstream.Error
@@ -456,6 +521,21 @@ func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
 			}
 			r.mu.Unlock()
 		}
+	case config.ProviderOpenDesign:
+		if r.openDesign == nil {
+			return pr, fmt.Errorf("open-design provider not configured")
+		}
+		if _, err := r.openDesign.ModelsForce(ctx, a.Key); err != nil {
+			return pr, fmt.Errorf("catalog probe failed: %w", err)
+		}
+		// The Coding Plan allowance lives on the control plane; read it with
+		// the account's control key (advisory, display-only). Missing key →
+		// unsupported with no request.
+		u, uerr := r.openDesign.UsageFor(ctx, quota.AccountRef{ID: id, Name: a.Name, Key: a.Key, ControlKey: a.ControlKey, Enabled: a.Enabled, Provider: a.Provider})
+		if uerr != nil {
+			return pr, fmt.Errorf("control-plane usage probe failed: %w", uerr)
+		}
+		pr.Usage = u
 	default:
 		if _, err := r.client.ModelsForce(ctx); err != nil {
 			return pr, fmt.Errorf("catalog fetch failed: %w", err)
@@ -464,10 +544,15 @@ func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
 	r.mu.Lock()
 	a.LastChecked = time.Now().UTC()
 	a.UpdatedAt = time.Now().UTC()
-	if a.Quota != pr.Usage {
+	changed := a.Quota != pr.Usage || a.QuotaAdvisory != (pr.Usage.Advisory || pr.Usage.Unsupported)
+	if changed {
 		prev := a.State
 		a.Quota = pr.Usage
-		a.State = quota.Classify(pr.Usage, r.threshold)
+		a.QuotaAdvisory = pr.Usage.Advisory || pr.Usage.Unsupported
+		// An advisory/unsupported reading never classifies the account.
+		if !a.QuotaAdvisory {
+			a.State = quota.Classify(pr.Usage, r.threshold)
+		}
 		r.mu.Unlock()
 		if prev != a.State {
 			r.notify()
@@ -486,6 +571,8 @@ func (r *Registry) MarkCooldown(id string, until time.Time, limit quota.WindowNa
 	if ok {
 		a.CooldownUntil = until
 		a.CooldownLimit = limit
+		// Upstream-derived: a later healthy poll retires it (ApplyUsage).
+		a.CooldownManual = false
 		a.State = quota.StateRateLimited
 		if limit != "" {
 			a.Quota = a.Quota.MarkWindowRateLimited(limit, until)
@@ -558,7 +645,7 @@ func (r *Registry) PollerAccounts() []quota.AccountRef {
 	out := make([]quota.AccountRef, 0, len(r.order))
 	for _, id := range r.order {
 		if a := r.accounts[id]; a != nil {
-			out = append(out, quota.AccountRef{ID: a.ID, Name: a.Name, Key: a.Key, Enabled: a.Enabled, Provider: a.Provider})
+			out = append(out, quota.AccountRef{ID: a.ID, Name: a.Name, Key: a.Key, ControlKey: a.ControlKey, Enabled: a.Enabled, Provider: a.Provider})
 		}
 	}
 	return out
@@ -575,33 +662,95 @@ func (r *Registry) ApplyUsage(id string, u quota.Usage) (quota.State, quota.Stat
 	}
 	prev := a.State
 	a.Quota = u
+	a.QuotaAdvisory = u.Advisory
 	a.LastChecked = time.Now().UTC()
 	a.UpdatedAt = time.Now().UTC()
-	if !a.Invalid {
-		a.State = quota.Classify(u, r.threshold)
-	}
-	// A rate-limited status resets cooldown? No: cooldown is separate; the
-	// state reflects the fresh usage (status rate-limited → StateRateLimited).
-	if u.HardLimited() {
-		a.State = quota.StateRateLimited
+	// A successful poll ends the failure streak and clears the stale flag.
+	a.PollFailures = 0
+	a.Stale = false
+	// An advisory (control-plane) reading is display-only: it must never
+	// classify the account, impose a cooldown, or clear one. The runtime
+	// credential's own health is what routing consults.
+	if !u.Advisory && !u.Unsupported {
+		if !a.Invalid {
+			a.State = quota.Classify(u, r.threshold)
+		}
+		// A rate-limited status resets cooldown? No: cooldown is separate; the
+		// state reflects the fresh usage (status rate-limited → StateRateLimited).
+		if u.HardLimited() {
+			a.State = quota.StateRateLimited
+		}
+		// The usage API is the source of truth for the windows, so a poll that
+		// proves the account healthy retires a cooldown imposed by an earlier 429.
+		// Without this, one GoUsageLimitError benched the account for the whole
+		// retry-after — up to the monthly reset, days away — even after every
+		// window had recovered and the account was serving traffic again. Only a
+		// fully-healthy classification clears it; a poll that still shows a hot
+		// window leaves the cooldown in place. Operator-imposed cooldowns are left
+		// alone (CooldownManual).
+		if a.State == quota.StateOK && !a.CooldownUntil.IsZero() && !a.CooldownManual {
+			a.CooldownUntil = time.Time{}
+			a.CooldownLimit = ""
+		}
 	}
 	next := a.State
-	changed := prev != next
 	r.mu.Unlock()
-	if changed {
-		r.notify()
-	}
+	// Rebuild the routing snapshot on EVERY successful poll, not only on state
+	// transitions: the router compares each account's percent against the
+	// switch threshold, so a snapshot that only follows transitions keeps
+	// routing on a percent that can be a whole poll interval out of date.
+	r.notify()
 	return prev, next
 }
 
-// ApplyPollFailure implements quota.PollerSource (no state change; bookkeeping
-// only).
+// maxPollFailures is how many consecutive usage-poll failures an account may
+// accumulate before its cached quota is treated as stale.
+const maxPollFailures = 3
+
+// ApplyPollFailure implements quota.PollerSource. It counts consecutive
+// failures and, past maxPollFailures, flags the cached quota stale so routing
+// stops treating it as healthy. Previously a failure only bumped UpdatedAt, so
+// an account whose usage endpoint was unreachable (VPN down, persistent 5xx)
+// kept its last-known percent forever and kept being routed on it.
 func (r *Registry) ApplyPollFailure(id string, _ error) {
 	r.mu.Lock()
-	if a, ok := r.accounts[id]; ok {
-		a.UpdatedAt = time.Now().UTC()
+	a, ok := r.accounts[id]
+	if !ok {
+		r.mu.Unlock()
+		return
 	}
+	a.UpdatedAt = time.Now().UTC()
+	a.PollFailures++
+	wasStale := a.Stale
+	if a.PollFailures >= maxPollFailures {
+		a.Stale = true
+	}
+	stale := a.Stale
 	r.mu.Unlock()
+	if stale && !wasStale {
+		r.notify()
+	}
+}
+
+// HasHotAccount reports whether any account is at or near its switch threshold
+// (or already limited). The poller uses it to poll faster while an account is
+// close to a limit, so the threshold decision does not have to wait out the
+// normal interval.
+func (r *Registry) HasHotAccount() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, a := range r.accounts {
+		if !a.Enabled || a.Invalid || a.QuotaAdvisory || a.Quota.Advisory {
+			continue
+		}
+		if a.State == quota.StateNearLimit || a.State == quota.StateRateLimited {
+			return true
+		}
+		if a.Quota.MaxPercent() >= r.threshold*100-5 {
+			return true
+		}
+	}
+	return false
 }
 
 // StateFor returns the current state of an account (StateUnknown when missing).
@@ -644,15 +793,17 @@ func (r *Registry) SnapshotForState() []SnapshotAccount {
 	for _, id := range r.order {
 		if a := r.accounts[id]; a != nil {
 			out = append(out, SnapshotAccount{
-				ID:            a.ID,
-				Name:          a.Name,
-				Enabled:       a.Enabled,
-				Provider:      a.Provider,
-				State:         a.State,
-				Quota:         a.Quota,
-				CooldownUntil: a.CooldownUntil,
-				Invalid:       a.Invalid,
-				NoApiAccess:   a.NoApiAccess,
+				ID:             a.ID,
+				Name:           a.Name,
+				Enabled:        a.Enabled,
+				Provider:       a.Provider,
+				State:          a.State,
+				Quota:          a.Quota,
+				QuotaAdvisory:  a.QuotaAdvisory,
+				CooldownUntil:  a.CooldownUntil,
+				CooldownManual: a.CooldownManual,
+				Invalid:        a.Invalid,
+				NoApiAccess:    a.NoApiAccess,
 			})
 		}
 	}
@@ -662,15 +813,17 @@ func (r *Registry) SnapshotForState() []SnapshotAccount {
 // SnapshotAccount is the non-secret view of an account persisted to state.json
 // so the tray is correct before the first poll completes.
 type SnapshotAccount struct {
-	ID            string              `json:"id"`
-	Name          string              `json:"name"`
-	Enabled       bool                `json:"enabled"`
-	Provider      config.ProviderKind `json:"provider,omitempty"`
-	State         quota.State         `json:"state"`
-	Quota         quota.Usage         `json:"quota"`
-	CooldownUntil time.Time           `json:"cooldownUntil,omitempty"`
-	Invalid       bool                `json:"invalid,omitempty"`
-	NoApiAccess   bool                `json:"noApiAccess,omitempty"`
+	ID             string              `json:"id"`
+	Name           string              `json:"name"`
+	Enabled        bool                `json:"enabled"`
+	Provider       config.ProviderKind `json:"provider,omitempty"`
+	State          quota.State         `json:"state"`
+	Quota          quota.Usage         `json:"quota"`
+	QuotaAdvisory  bool                `json:"quotaAdvisory,omitempty"`
+	CooldownUntil  time.Time           `json:"cooldownUntil,omitempty"`
+	CooldownManual bool                `json:"cooldownManual,omitempty"`
+	Invalid        bool                `json:"invalid,omitempty"`
+	NoApiAccess    bool                `json:"noApiAccess,omitempty"`
 }
 
 // RestoreState applies a persisted state snapshot to accounts whose quota is
@@ -680,9 +833,11 @@ func (r *Registry) RestoreState(snaps []SnapshotAccount) {
 	for _, s := range snaps {
 		if a, ok := r.accounts[s.ID]; ok && a.Quota.IsZero() {
 			a.Quota = s.Quota
+			a.QuotaAdvisory = s.QuotaAdvisory || s.Quota.Advisory
 			a.State = s.State
 			if !s.CooldownUntil.IsZero() && s.CooldownUntil.After(time.Now()) {
 				a.CooldownUntil = s.CooldownUntil
+				a.CooldownManual = s.CooldownManual
 				a.State = quota.StateRateLimited
 			}
 			a.NoApiAccess = s.NoApiAccess

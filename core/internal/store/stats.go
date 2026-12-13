@@ -12,11 +12,23 @@ type Stats struct {
 	Since time.Time `json:"since"`
 	// TotalRequests is the number of proxied requests in the window.
 	TotalRequests int `json:"totalRequests"`
-	// TotalTokens is the total token count (input+output+cached).
+	// TotalTokens is the canonical token count (input+output). Cache reads and
+	// writes are SUBSETS of input and are reported separately; they are never
+	// added again (see Tokens).
 	TotalTokens int `json:"totalTokens"`
 	// TotalTokensIn / TotalTokensOut split the totals.
 	TotalTokensIn  int `json:"totalTokensIn"`
 	TotalTokensOut int `json:"totalTokensOut"`
+	// CacheReadTokens / CacheWriteTokens decompose TotalTokensIn.
+	CacheReadTokens  int `json:"cacheReadTokens"`
+	CacheWriteTokens int `json:"cacheWriteTokens"`
+	// Cache telemetry coverage. Only "observed" requests count toward
+	// CacheHitRate: synthesized zeros and unknown rows would otherwise average
+	// in as false misses.
+	CacheObservedRequests    int      `json:"cacheObservedRequests"`
+	CacheSynthesizedRequests int      `json:"cacheSynthesizedRequests"`
+	CacheUnknownRequests     int      `json:"cacheUnknownRequests"`
+	CacheHitRate             *float64 `json:"cacheHitRate,omitempty"`
 	// ErrorRequests is the count of non-2xx outcomes.
 	ErrorRequests int `json:"errorRequests"`
 	// AvgLatencyMS is the mean request latency in milliseconds.
@@ -48,6 +60,9 @@ type UserStats struct {
 	// EstimatedCost is the summed estimated USD cost of the user's requests
 	// in the window (derived from the per-model price table).
 	EstimatedCost float64 `json:"estimatedCost,omitempty"`
+	// CacheReadTokens / CacheWriteTokens decompose this user's input tokens.
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
 	// MonthlyBudget is the user's monthly spend cap in USD (0 = unlimited).
 	// Set by the admin layer (BuildStats only sees request records).
 	MonthlyBudget float64 `json:"monthlyBudget,omitempty"`
@@ -67,6 +82,9 @@ type ModelStats struct {
 	TokensOut     int     `json:"tokensOut"`
 	ErrorRequests int     `json:"errorRequests"`
 	AvgLatencyMS  float64 `json:"avgLatencyMs"`
+	// CacheReadTokens / CacheWriteTokens decompose TokensIn.
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
 	// TPS is tokens-per-second (output tokens / total active seconds).
 	// Active time is the span between the first and last request for this
 	// model; TPS is 0 when there is no active span.
@@ -89,15 +107,28 @@ func BuildStats(recs []RequestRecord, since time.Time) *Stats {
 	}
 	var latencySum int64
 	var first, last time.Time
+	cacheObservedInput, cacheObservedRead := 0, 0
 	for i := range recs {
 		rec := &recs[i]
 		if !since.IsZero() && rec.Time.Before(since) {
 			continue
 		}
 		s.TotalRequests++
-		s.TotalTokens += rec.Tokens.Input + rec.Tokens.Output + rec.Tokens.Cached
+		s.TotalTokens += rec.Tokens.AccountingTotal()
 		s.TotalTokensIn += rec.Tokens.Input
 		s.TotalTokensOut += rec.Tokens.Output
+		s.CacheReadTokens += rec.Tokens.Cached
+		s.CacheWriteTokens += rec.Tokens.CacheWrite
+		switch rec.Tokens.CacheProvenance {
+		case CacheObserved:
+			s.CacheObservedRequests++
+			cacheObservedInput += rec.Tokens.Input
+			cacheObservedRead += rec.Tokens.Cached
+		case CacheSynthesized:
+			s.CacheSynthesizedRequests++
+		default:
+			s.CacheUnknownRequests++
+		}
 		s.ToolResultsAged += rec.ToolResultsAged
 		s.ToolResultBytesSaved += rec.ToolResultBytesSaved
 		latencySum += rec.LatencyMS
@@ -119,9 +150,11 @@ func BuildStats(recs []RequestRecord, since time.Time) *Stats {
 				s.PerUser[rec.UserID] = us
 			}
 			us.Requests++
-			us.Tokens += rec.Tokens.Input + rec.Tokens.Output + rec.Tokens.Cached
+			us.Tokens += rec.Tokens.AccountingTotal()
 			us.TokensIn += rec.Tokens.Input
 			us.TokensOut += rec.Tokens.Output
+			us.CacheReadTokens += rec.Tokens.Cached
+			us.CacheWriteTokens += rec.Tokens.CacheWrite
 			us.EstimatedCost += rec.EstimatedCost
 			us.AvgLatencyMS += float64(rec.LatencyMS)
 			if rec.Status < 200 || rec.Status >= 400 {
@@ -141,9 +174,11 @@ func BuildStats(recs []RequestRecord, since time.Time) *Stats {
 				um[umKey] = ms
 			}
 			ms.Requests++
-			ms.Tokens += rec.Tokens.Input + rec.Tokens.Output + rec.Tokens.Cached
+			ms.Tokens += rec.Tokens.AccountingTotal()
 			ms.TokensIn += rec.Tokens.Input
 			ms.TokensOut += rec.Tokens.Output
+			ms.CacheReadTokens += rec.Tokens.Cached
+			ms.CacheWriteTokens += rec.Tokens.CacheWrite
 			ms.AvgLatencyMS += float64(rec.LatencyMS)
 			if rec.Status < 200 || rec.Status >= 400 {
 				ms.ErrorRequests++
@@ -155,9 +190,11 @@ func BuildStats(recs []RequestRecord, since time.Time) *Stats {
 				us.Models[umKey] = usm
 			}
 			usm.Requests++
-			usm.Tokens += rec.Tokens.Input + rec.Tokens.Output + rec.Tokens.Cached
+			usm.Tokens += rec.Tokens.AccountingTotal()
 			usm.TokensIn += rec.Tokens.Input
 			usm.TokensOut += rec.Tokens.Output
+			usm.CacheReadTokens += rec.Tokens.Cached
+			usm.CacheWriteTokens += rec.Tokens.CacheWrite
 			usm.AvgLatencyMS += float64(rec.LatencyMS)
 			if rec.Status < 200 || rec.Status >= 400 {
 				usm.ErrorRequests++
@@ -175,9 +212,11 @@ func BuildStats(recs []RequestRecord, since time.Time) *Stats {
 			ms.Provider = rec.Provider
 		}
 		ms.Requests++
-		ms.Tokens += rec.Tokens.Input + rec.Tokens.Output + rec.Tokens.Cached
+		ms.Tokens += rec.Tokens.AccountingTotal()
 		ms.TokensIn += rec.Tokens.Input
 		ms.TokensOut += rec.Tokens.Output
+		ms.CacheReadTokens += rec.Tokens.Cached
+		ms.CacheWriteTokens += rec.Tokens.CacheWrite
 		ms.AvgLatencyMS += float64(rec.LatencyMS)
 		if rec.Status < 200 || rec.Status >= 400 {
 			ms.ErrorRequests++
@@ -186,6 +225,17 @@ func BuildStats(recs []RequestRecord, since time.Time) *Stats {
 
 	if s.TotalRequests > 0 {
 		s.AvgLatencyMS = float64(latencySum) / float64(s.TotalRequests)
+	}
+	// Cache hit rate over OBSERVED requests only; see the field comment.
+	if cacheObservedInput > 0 {
+		rate := float64(cacheObservedRead) / float64(cacheObservedInput)
+		if rate < 0 {
+			rate = 0
+		}
+		if rate > 1 {
+			rate = 1
+		}
+		s.CacheHitRate = &rate
 	}
 	// Normalize averages + compute TPS for per-model and per-user entries.
 	span := last.Sub(first)

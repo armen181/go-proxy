@@ -33,6 +33,9 @@ const (
 	DefaultAdminPort = 4881
 	// DefaultProxyBind is the IP the proxy listener binds to (loopback).
 	DefaultProxyBind = "127.0.0.1"
+	// DefaultAdminBind is the IP the admin API / web UI listener binds to
+	// (loopback). Set 0.0.0.0 or :: to expose the web UI on the LAN.
+	DefaultAdminBind = "127.0.0.1"
 	// DefaultSwitchThreshold is the fraction of any window at which an
 	// account stops being eligible for routing (98%).
 	DefaultSwitchThreshold = 0.98
@@ -53,13 +56,26 @@ const (
 	ProviderOpenCode ProviderKind = "opencode"
 	// ProviderCommandCode is the Command Code gateway (api.commandcode.ai).
 	ProviderCommandCode ProviderKind = "commandcode"
+	// ProviderOpenDesign is the Open-Design AMR link gateway
+	// (amr-link.open-design.ai; OpenAI-compatible).
+	ProviderOpenDesign ProviderKind = "open-design"
 )
+
+// DefaultOpenDesignUpstream is the Open-Design AMR link API base URL. The /v1
+// version segment is part of the base: inference paths are appended after it.
+const DefaultOpenDesignUpstream = "https://amr-link.open-design.ai/v1"
+
+// DefaultOpenDesignControlUpstream is the Open-Design control-plane base URL.
+// It reports the Coding Plan allowance and accepts ONLY the control key
+// (vela_ctrl_…); the runtime key is rejected with 401. Paths under /api/v1 are
+// appended to this base.
+const DefaultOpenDesignControlUpstream = "https://amr-api.open-design.ai"
 
 // Valid reports whether p is a known provider kind. Empty (unset) is valid —
 // Normalize defaults it to opencode.
 func (p ProviderKind) Valid() bool {
 	switch p {
-	case "", ProviderOpenCode, ProviderCommandCode:
+	case "", ProviderOpenCode, ProviderCommandCode, ProviderOpenDesign:
 		return true
 	default:
 		return false
@@ -74,7 +90,8 @@ func (p ProviderKind) String() string {
 	return string(p)
 }
 
-// Account is one managed subscription (OpenCode Go or Command Code).
+// Account is one managed subscription (OpenCode Go, Command Code or
+// Open-Design).
 type Account struct {
 	ID       string            `json:"id"`
 	Name     string            `json:"name"`
@@ -82,6 +99,12 @@ type Account struct {
 	Enabled  bool              `json:"enabled"`
 	Provider ProviderKind      `json:"provider,omitempty"`
 	VPN      *AccountVPNConfig `json:"vpn,omitempty"`
+	// ControlKey is the Open-Design control-plane credential (vela_ctrl_…).
+	// It reads the Coding Plan allowance from amr-api.open-design.ai and is
+	// NEVER sent to the model plane. Optional; absent means the control-plane
+	// usage is reported unsupported (there is no fallback to Key, which that
+	// plane rejects with 401). Only meaningful for ProviderOpenDesign.
+	ControlKey string `json:"controlKey,omitempty"`
 }
 
 // User is one managed API user. Each user holds a bearer token (stored as a
@@ -143,8 +166,13 @@ type Settings struct {
 	AdminPort int `json:"adminPort"`
 	// ProxyBind is the IP the proxy listener binds to. Default 127.0.0.1
 	// (loopback); setting 0.0.0.0 or :: binds all interfaces (LAN access to
-	// the proxy). The admin listener is always loopback-only regardless.
-	ProxyBind       string  `json:"proxyBind,omitempty"`
+	// the proxy).
+	ProxyBind string `json:"proxyBind,omitempty"`
+	// AdminBind is the IP the admin API / web UI listener binds to. Default
+	// 127.0.0.1 (loopback); setting 0.0.0.0 or :: binds all interfaces so
+	// the web UI is reachable from the local network. The admin API still
+	// requires a bearer token or a logged-in web UI session.
+	AdminBind       string  `json:"adminBind,omitempty"`
 	SwitchThreshold float64 `json:"switchThreshold"`
 	PollIntervalSec int     `json:"pollIntervalSec"`
 	Autostart       bool    `json:"autostart"`
@@ -445,12 +473,30 @@ type Config struct {
 	// Groups clusters accounts into named provider pools (additive: an empty
 	// list keeps today's flat account routing). Each group acts as a single
 	// provider with internal failover; see ProviderGroup.
-	Groups  []ProviderGroup `json:"groups,omitempty"`
-	Settings Settings      `json:"settings"`
-	Prices   PriceTable    `json:"prices"`
+	Groups   []ProviderGroup `json:"groups,omitempty"`
+	Settings Settings        `json:"settings"`
+	Prices   PriceTable      `json:"prices"`
 	// AdminAuth is the web UI login (username + Argon2id-hashed password).
 	// It is seeded with the default login on first run / legacy configs.
 	AdminAuth *AdminAuth `json:"adminAuth,omitempty"`
+	// OpenDesignUpstream is the Open-Design AMR link API base URL. Runtime
+	// wiring populated from the --open-design-upstream flag (default
+	// DefaultOpenDesignUpstream); never persisted (json:"-").
+	OpenDesignUpstream string `json:"-"`
+	// OpenDesignAPIKey is the Open-Design API token. Runtime wiring populated
+	// from the --open-design-api-key flag / the OD_API_TOKEN env; never
+	// persisted (json:"-"). It is the fallback credential for open-design
+	// requests that carry no per-account key.
+	OpenDesignAPIKey string `json:"-"`
+	// OpenDesignControlUpstream is the Open-Design control-plane base URL.
+	// Runtime wiring populated from the --open-design-control-upstream flag
+	// (default DefaultOpenDesignControlUpstream); never persisted (json:"-").
+	OpenDesignControlUpstream string `json:"-"`
+	// OpenDesignControlKey is the operator-provided control-plane credential
+	// (vela_ctrl_…). Runtime wiring from --open-design-control-api-key / the
+	// OD_CONTROL_TOKEN env; never persisted (json:"-"). Per-account
+	// Account.ControlKey wins over this fallback.
+	OpenDesignControlKey string `json:"-"`
 }
 
 // New returns a Config with defaults applied.
@@ -469,6 +515,7 @@ func DefaultSettings() Settings {
 		ProxyPort:          DefaultProxyPort,
 		AdminPort:          DefaultAdminPort,
 		ProxyBind:          DefaultProxyBind,
+		AdminBind:          DefaultAdminBind,
 		SwitchThreshold:    DefaultSwitchThreshold,
 		PollIntervalSec:    DefaultPollIntervalSec,
 		Notifications:      &t,
@@ -494,6 +541,9 @@ func (c *Config) Normalize() *Config {
 	}
 	if c.Settings.ProxyBind == "" {
 		c.Settings.ProxyBind = DefaultProxyBind
+	}
+	if c.Settings.AdminBind == "" {
+		c.Settings.AdminBind = DefaultAdminBind
 	}
 	if c.Settings.SwitchThreshold == 0 {
 		c.Settings.SwitchThreshold = DefaultSwitchThreshold
@@ -585,6 +635,7 @@ func (c *Config) Normalize() *Config {
 			continue
 		}
 		seen[a.ID] = true
+		a.ControlKey = strings.TrimSpace(a.ControlKey)
 		kept = append(kept, a)
 	}
 	c.Accounts = kept
@@ -694,6 +745,10 @@ func (c *Config) Validate() error {
 	if c.Settings.ProxyBind != "" && net.ParseIP(c.Settings.ProxyBind) == nil {
 		return fmt.Errorf("proxyBind %q is not a valid IP literal", c.Settings.ProxyBind)
 	}
+	// AdminBind follows the same rule: IP literal only.
+	if c.Settings.AdminBind != "" && net.ParseIP(c.Settings.AdminBind) == nil {
+		return fmt.Errorf("adminBind %q is not a valid IP literal", c.Settings.AdminBind)
+	}
 	if c.Settings.PollIntervalSec < 5 {
 		return fmt.Errorf("pollIntervalSec %d too small (min 5)", c.Settings.PollIntervalSec)
 	}
@@ -736,7 +791,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("visionBridge engine must be non-empty when set")
 		}
 		if vb.Provider != "" && !vb.Provider.Valid() {
-			return fmt.Errorf("visionBridge provider %q must be opencode or commandcode", vb.Provider)
+			return fmt.Errorf("visionBridge provider %q must be a known provider (opencode, commandcode, open-design)", vb.Provider)
 		}
 		// VisionModel is allowed to be any non-empty string; vision
 		// capability is checked at ranking time and surfaces as PinError.
@@ -797,6 +852,9 @@ func (c *Config) Validate() error {
 		}
 		if !a.Provider.Valid() {
 			return fmt.Errorf("account %q has invalid provider %q", a.ID, a.Provider)
+		}
+		if a.ControlKey != "" && a.Provider != ProviderOpenDesign {
+			return fmt.Errorf("account %q has a control key but provider %q is not open-design", a.ID, a.Provider)
 		}
 		if a.VPN != nil && a.VPN.Enabled {
 			if strings.TrimSpace(a.VPN.OVPN) == "" {
