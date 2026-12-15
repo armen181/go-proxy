@@ -15,7 +15,7 @@ import (
 // TestHashPasswordRoundTrip: HashPassword + VerifyPassword match for the
 // correct password and reject wrong ones.
 func TestHashPasswordRoundTrip(t *testing.T) {
-	hash, salt, err := HashPassword("AaRrMm$$882552")
+	hash, salt, err := HashPassword("test-password-1")
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
 	}
@@ -25,7 +25,7 @@ func TestHashPasswordRoundTrip(t *testing.T) {
 	if len(salt) != passwordSaltLen {
 		t.Fatalf("salt length = %d, want %d", len(salt), passwordSaltLen)
 	}
-	if !VerifyPassword("AaRrMm$$882552", hash, salt) {
+	if !VerifyPassword("test-password-1", hash, salt) {
 		t.Fatalf("VerifyPassword rejected the correct password")
 	}
 	if VerifyPassword("wrong-password", hash, salt) {
