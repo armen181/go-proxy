@@ -126,6 +126,7 @@
     CURRENT_VIEW = name;
     // The statistics auto-refresh timer only runs while the view is active.
     if (name !== 'statistics') stopStatsRefresh();
+    if (name !== 'sessions') stopSessionsRefresh();
     navItems.forEach(function (item) {
       var active = item.getAttribute('data-view') === name;
       item.classList.toggle('active', active);
@@ -417,6 +418,7 @@
         case 'dashboard': return patchDashboard(state.data);
         case 'accounts': return patchAccounts(state.data);
         case 'statistics': return patchStatistics();
+        case 'sessions': return patchSessions(false);
         default: return false;
       }
     }
@@ -554,7 +556,7 @@
     return '<div class="cg-banner"><div class="cg-title">' + icon('alert', 16) +
       ' Stopped ' + blocked.length + ' session' + (blocked.length > 1 ? 's' : '') +
       ': the prompt cache kept missing, so every request re-sent the whole context at full price. ' +
-      'Start a new session in opencode, or unblock to continue.</div>' + rows + '</div>';
+      'Start a new session in opencode, or unblock to continue. <a href="#/sessions">View sessions</a></div>' + rows + '</div>';
   }
 
   document.addEventListener('click', function (e) {
@@ -569,6 +571,250 @@
       .then(function () { toast('Session unblocked', 'success'); })
       .catch(function () { btn.disabled = false; toast('Unblock failed', 'error'); });
   });
+
+  // ------------------------------------------------------------------
+  // Sessions: opencode sessions of the last 25 hours + "Pause in peak hours"
+  // ------------------------------------------------------------------
+  var sessState = { data: null, timer: null, inflight: null, lastFetch: 0, open: {} };
+
+  function fetchSessions() {
+    if (sessState.inflight) return sessState.inflight;
+    sessState.inflight = api.get('/api/sessions', { quiet: true }).then(function (d) {
+      sessState.data = d;
+      sessState.lastFetch = Date.now();
+    }).finally(function () { sessState.inflight = null; });
+    return sessState.inflight;
+  }
+
+  function startSessionsRefresh() {
+    if (!sessState.timer) sessState.timer = setInterval(function () {
+      if (CURRENT_VIEW === 'sessions') patchSessions(true);
+    }, 15000);
+  }
+
+  function stopSessionsRefresh() {
+    if (sessState.timer) { clearInterval(sessState.timer); sessState.timer = null; }
+  }
+
+  // patchSessions refreshes the list in place (throttled for live events).
+  function patchSessions(force) {
+    if (!force && Date.now() - sessState.lastFetch < 3000) return true;
+    fetchSessions().then(paintSessions).catch(function () {});
+    return true;
+  }
+
+  function paintSessions() {
+    var el = $('#sess-body', viewEl);
+    if (!el || CURRENT_VIEW !== 'sessions') return;
+    var html = sessionsBodyHTML(sessState.data);
+    if (el._fp !== html) { el._fp = html; el.innerHTML = html; }
+  }
+
+  function renderSessionsView() {
+    viewEl.innerHTML = '<div class="view-header"><div><h2>Sessions</h2>' +
+      '<p class="view-sub">opencode sessions that used GoProxy in the last 25 hours</p></div></div>' +
+      '<div id="sess-body">' + (sessState.data ? sessionsBodyHTML(sessState.data) :
+        '<div class="empty-state"><div class="empty-icon">' + icon('clock', 28) + '</div><h3>Loading sessions…</h3></div>') + '</div>';
+    startSessionsRefresh();
+    fetchSessions().then(paintSessions).catch(function () {});
+  }
+
+  function timeAgo(iso) {
+    var t = new Date(iso).getTime();
+    if (!isFinite(t)) return '';
+    var s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 60) return 'just now';
+    var m = Math.round(s / 60);
+    if (m < 60) return m + ' min ago';
+    var h = Math.floor(m / 60);
+    return h + 'h ' + (m % 60) + 'm ago';
+  }
+
+  function localHM(d) {
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+
+  // dayLabel: "today", "tomorrow" or the weekday, in local time.
+  function dayLabel(d) {
+    var now = new Date();
+    var a = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    var b = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    var diff = Math.round((b - a) / 86400000);
+    if (diff === 0) return 'today';
+    if (diff === 1) return 'tomorrow';
+    return d.toLocaleDateString([], { weekday: 'long' });
+  }
+
+  function untilText(iso) {
+    var ms = new Date(iso).getTime() - Date.now();
+    if (!isFinite(ms) || ms <= 0) return 'now';
+    var m = Math.round(ms / 60000);
+    if (m < 60) return m + ' min';
+    return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+  }
+
+  // scheduleText renders the UTC windows in the browser's local time.
+  function scheduleText(windows) {
+    if (!windows || !windows.length) return 'No peak hours configured.';
+    var DAYS = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun', '*': 'Every day' };
+    return windows.map(function (w) {
+      var days = (w.days || []).map(function (d) { return DAYS[d] || d; });
+      var dayTxt = days.join(', ') === 'Mon, Tue, Wed, Thu, Fri' ? 'Mon–Fri' : days.join(', ');
+      var f = w.from.split(':'), t = w.to.split(':');
+      var from = new Date(Date.UTC(2026, 0, 5, +f[0], +f[1])), to = new Date(Date.UTC(2026, 0, 5, +t[0], +t[1]));
+      return dayTxt + ' ' + localHM(from) + '–' + localHM(to) + ' (' + w.from + '–' + w.to + ' UTC)';
+    }).join(' · ');
+  }
+
+  function peakStripHTML(p) {
+    p = p || {};
+    var main;
+    if (p.active) {
+      var end = new Date(p.windowEnd);
+      main = '<span class="peak-ic peak-on">' + icon('bolt', 16) + '</span><div><strong>DeepSeek peak hours now</strong> — until ' +
+        escapeHtml(localHM(end)) + ' (' + escapeHtml(untilText(p.windowEnd)) + ' left). Sessions with “Pause in peak hours” are waiting and will continue by themselves.</div>';
+    } else if (p.nextStart) {
+      var ns = new Date(p.nextStart), ne = new Date(p.nextEnd);
+      main = '<span class="peak-ic peak-off">' + icon('clock', 16) + '</span><div><strong>Off-peak now</strong> — next peak ' +
+        escapeHtml(dayLabel(ns)) + ' ' + escapeHtml(localHM(ns)) + '–' + escapeHtml(localHM(ne)) + ' (in ' + escapeHtml(untilText(p.nextStart)) + ').</div>';
+    } else {
+      main = '<span class="peak-ic peak-off">' + icon('clock', 16) + '</span><div>No peak hours configured.</div>';
+    }
+    return '<div class="card peak-strip' + (p.active ? ' is-peak' : '') + '">' + main +
+      '<details class="peak-sched"><summary>Schedule</summary><p>' + escapeHtml(scheduleText(p.windows)) +
+      '</p><p class="muted">Peak pricing is 2× for ' + escapeHtml((p.models || []).join(', ') || 'DeepSeek') + ' models. Times shown in your local time.</p></details></div>';
+  }
+
+  function modelMatches(model, models) {
+    var m = String(model || '').toLowerCase();
+    return (models || []).some(function (p) { return p && m.indexOf(String(p).toLowerCase()) >= 0; });
+  }
+
+  function sessionStatus(s, p) {
+    if (s.blocked) return { cls: 'badge-red', text: 'Stopped by cache guard' };
+    if (s.waiting) return { cls: 'badge-amber', text: 'Waiting for off-peak · continues ' + localHM(new Date(p.windowEnd)) };
+    var idle = (Date.now() - new Date(s.lastSeen).getTime()) / 60000;
+    if (idle < 10) return { cls: 'badge-green', text: 'Working' };
+    return { cls: 'badge-grey', text: 'Idle' };
+  }
+
+  function sessionStats(s) {
+    var bits = [];
+    if (s.model) bits.push(s.model);
+    bits.push('last active ' + timeAgo(s.lastSeen));
+    bits.push(s.requests + ' request' + (s.requests === 1 ? '' : 's'));
+    if (s.inputTokens) bits.push(FMT.compact(s.inputTokens + s.outputTokens) + ' tokens');
+    if (s.cacheHitPct != null) bits.push('cache ' + s.cacheHitPct + '%');
+    return bits.join(' · ');
+  }
+
+  function sessionsBodyHTML(d) {
+    d = d || {};
+    var list = d.sessions || [];
+    var p = d.peak || {};
+    var html = peakStripHTML(p);
+    if (d.enabled === false) return html + '<div class="empty-state"><h3>Session tracking is off</h3></div>';
+    var byId = {};
+    list.forEach(function (s) { byId[s.id] = s; });
+    var kids = {};
+    var tops = [];
+    list.forEach(function (s) {
+      if (s.parentId && byId[s.parentId]) (kids[s.parentId] = kids[s.parentId] || []).push(s);
+      else tops.push(s);
+    });
+    if (!tops.length) {
+      return html + '<div class="empty-state"><div class="empty-icon">' + icon('clock', 28) + '</div>' +
+        '<h3>No opencode sessions in the last 25 hours</h3>' +
+        '<p>Sessions appear here as soon as opencode sends a request through GoProxy.</p></div>';
+    }
+    html += '<div class="sess-list">';
+    tops.forEach(function (s) {
+      var st = sessionStatus(s, p);
+      var subs = kids[s.id] || [];
+      var applies = !s.model || modelMatches(s.model, p.models);
+      var hint;
+      if (!applies) hint = 'Only DeepSeek has peak pricing — this session uses ' + s.model + '.';
+      else if (s.waiting) hint = 'Waiting now; opencode continues by itself at ' + localHM(new Date(p.windowEnd)) + '.';
+      else if (s.pausePeak && p.active) hint = 'Peak hours now — the next request will wait until ' + localHM(new Date(p.windowEnd)) + '.';
+      else hint = 'During peak hours opencode waits and continues by itself afterwards — no need to type “continue”.';
+      html += '<div class="card sess-card' + (s.waiting ? ' is-waiting' : '') + (s.blocked ? ' is-blocked' : '') + '">' +
+        '<div class="sess-head"><div class="sess-name" title="' + escapeHtml(s.id) + '">' + escapeHtml(s.name) + '</div>' +
+        '<span class="badge ' + st.cls + '">' + escapeHtml(st.text) + '</span></div>' +
+        '<div class="sess-meta muted">' + escapeHtml(sessionStats(s)) + '</div>' +
+        '<div class="sess-controls">' +
+        '<label class="sess-switch"><span class="switch"><input type="checkbox" data-sess-pause="' + escapeHtml(s.id) + '"' +
+        (s.pausePeak ? ' checked' : '') + (applies ? '' : ' disabled') + '><span class="track"></span></span>' +
+        '<span><strong>Pause in peak hours</strong><br><span class="muted">' + escapeHtml(hint) + '</span></span></label>' +
+        '<div class="sess-actions">' +
+        (s.waiting ? '<button class="btn btn-secondary btn-sm" data-action="sess-resume" data-sid="' + escapeHtml(s.id) + '">Resume now</button>' : '') +
+        (s.blocked ? '<button class="btn btn-secondary btn-sm" data-action="cg-unblock" data-sid="' + escapeHtml(s.id) + '">Unblock</button>' : '') +
+        '</div></div>';
+      if (subs.length) {
+        var open = !!sessState.open[s.id];
+        html += '<button class="sess-subs-toggle" data-action="sess-subs" data-sid="' + escapeHtml(s.id) + '">' +
+          icon(open ? 'chevron-down' : 'chevron-up', 14) + ' ' + subs.length + ' subagent' + (subs.length === 1 ? '' : 's') +
+          ' <span class="muted">· follow this session’s switch</span></button>';
+        if (open) {
+          html += '<ul class="sess-subs">' + subs.map(function (c) {
+            var cs = sessionStatus(c, p);
+            return '<li><span class="sess-sub-name">' + escapeHtml(c.name) + '</span> <span class="badge ' + cs.cls + '">' +
+              escapeHtml(cs.text) + '</span> <span class="muted">' + escapeHtml(sessionStats(c)) + '</span></li>';
+          }).join('') + '</ul>';
+        }
+      }
+      html += '</div>';
+    });
+    return html + '</div>';
+  }
+
+  // One set of delegated handlers (the list is re-rendered in place).
+  document.addEventListener('change', function (e) {
+    var cb = e.target;
+    if (!cb || !cb.getAttribute || !cb.getAttribute('data-sess-pause')) return;
+    var sid = cb.getAttribute('data-sess-pause');
+    var on = cb.checked;
+    cb.disabled = true;
+    api.put('/api/sessions/' + encodeURIComponent(sid), { pausePeak: on }).then(function () {
+      toast(on ? 'This session will wait during peak hours' : 'Peak-hour pause off for this session', 'success');
+      return fetchSessions().then(paintSessions);
+    }).catch(function () {
+      cb.checked = !on;
+      cb.disabled = false;
+      toast('Could not change the setting', 'error');
+    });
+  });
+
+  document.addEventListener('click', function (e) {
+    var el = e.target.closest && e.target.closest('[data-action="sess-resume"],[data-action="sess-subs"]');
+    if (!el) return;
+    e.preventDefault();
+    var sid = el.getAttribute('data-sid');
+    if (el.getAttribute('data-action') === 'sess-subs') {
+      sessState.open[sid] = !sessState.open[sid];
+      paintSessions();
+      return;
+    }
+    el.disabled = true;
+    api.post('/api/sessions/' + encodeURIComponent(sid) + '/resume').then(function () {
+      toast('Resumed — this session runs now, during peak hours', 'success');
+      return fetchSessions().then(paintSessions);
+    }).catch(function () { el.disabled = false; toast('Resume failed', 'error'); });
+  });
+
+  // sessionsSummaryHTML is the dashboard's one-line Sessions card.
+  function sessionsSummaryHTML(d) {
+    var s = d && d.sessions;
+    if (!s || !s.enabled) return '';
+    var p = s.peak || {};
+    var bits = [s.active + ' session' + (s.active === 1 ? '' : 's') + ' in the last 25 h'];
+    if (s.waiting) bits.push(s.waiting + ' waiting for off-peak');
+    if (s.blocked) bits.push(s.blocked + ' stopped');
+    var peakTxt = p.active ? 'Peak hours until ' + localHM(new Date(p.windowEnd)) :
+      (p.nextStart ? 'Off-peak · next peak ' + dayLabel(new Date(p.nextStart)) + ' ' + localHM(new Date(p.nextStart)) : '');
+    return '<a class="card sess-summary" href="#/sessions"><span class="peak-ic ' + (p.active ? 'peak-on' : 'peak-off') + '">' +
+      icon(p.active ? 'bolt' : 'clock', 16) + '</span><span><strong>Sessions</strong> · ' + escapeHtml(bits.join(' · ')) +
+      (peakTxt ? ' <span class="muted">· ' + escapeHtml(peakTxt) + '</span>' : '') + '</span><span class="sess-summary-go">Open →</span></a>';
+  }
 
   function renderDashboard(d) {
     var accounts0 = (d && d.accounts) || [];
@@ -594,6 +840,7 @@
     }
 
     html += '<div id="cg-banner">' + cacheGuardBannerInner(d) + '</div>';
+    html += '<div id="sess-summary">' + sessionsSummaryHTML(d) + '</div>';
 
     var accounts = (d && d.accounts) || [];
     if (!accounts.length && !((d && d.groups) || []).length) {
@@ -1121,6 +1368,11 @@
   // structural mismatch (account added/removed/reordered) falls back to a
   // full render. Returns true when patched.
   function patchDashboard(d) {
+    var ssum = $('#sess-summary', viewEl);
+    if (ssum) {
+      var ssh = sessionsSummaryHTML(d);
+      if (ssum._fp !== ssh) { ssum._fp = ssh; ssum.innerHTML = ssh; }
+    }
     var cgb = $('#cg-banner', viewEl);
     if (cgb) {
       var cgh = cacheGuardBannerInner(d);
@@ -1291,6 +1543,7 @@
   });
 
   registerView('statistics', renderStatisticsView);
+  registerView('sessions', renderSessionsView);
   registerView('accounts', renderAccountsView);
   registerView('routing', renderRoutingView);
   registerView('settings', renderSettingsView);

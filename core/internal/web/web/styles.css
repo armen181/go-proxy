@@ -1781,3 +1781,30 @@ input[type="range"].range::-moz-range-thumb {
 .cg-banner .cg-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid rgba(220, 38, 38, 0.15); font-size: 13px; flex-wrap: wrap; }
 .cg-banner .cg-sid { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 .cg-banner .cg-row .btn { margin-left: auto; }
+
+/* Sessions page */
+.peak-strip { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; padding: 12px 14px; margin-bottom: 16px; }
+.peak-strip > div { flex: 1 1 360px; }
+.peak-strip.is-peak { border-color: rgba(178, 106, 0, .45); background: rgba(255, 160, 0, .07); }
+.peak-ic { display: inline-flex; width: 28px; height: 28px; border-radius: 8px; align-items: center; justify-content: center; flex: none; }
+.peak-ic.peak-on { background: rgba(255, 160, 0, .16); color: #b26a00; }
+.peak-ic.peak-off { background: rgba(100, 116, 139, .12); color: var(--muted); }
+.peak-sched { flex-basis: 100%; font-size: 13px; }
+.peak-sched summary { cursor: pointer; color: var(--muted); }
+.peak-sched p { margin: 6px 0 0; }
+.sess-list { display: flex; flex-direction: column; gap: 12px; }
+.sess-card { padding: 14px 16px; margin: 0; }
+.sess-card.is-waiting { border-color: rgba(178, 106, 0, .45); }
+.sess-card.is-blocked { border-color: rgba(198, 40, 40, .45); }
+.sess-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.sess-name { font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sess-meta { font-size: 12.5px; margin: 4px 0 10px; }
+.sess-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.sess-switch { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; cursor: pointer; }
+.sess-switch .switch { margin-top: 2px; }
+.sess-actions { display: flex; gap: 8px; }
+.sess-subs-toggle { margin-top: 10px; background: none; border: 0; padding: 0; cursor: pointer; font-size: 13px; color: inherit; display: inline-flex; align-items: center; gap: 4px; }
+.sess-subs { list-style: none; margin: 8px 0 0; padding: 0 0 0 18px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+.sess-sub-name { font-weight: 500; }
+.sess-summary { display: flex; align-items: center; gap: 10px; padding: 10px 14px; margin: 0 0 16px; text-decoration: none; color: inherit; font-size: 13.5px; }
+.sess-summary .sess-summary-go { margin-left: auto; color: var(--muted); }
