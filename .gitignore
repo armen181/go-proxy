@@ -3,17 +3,7 @@ core/goproxyd
 core/goproxyd.exe
 core/*.test
 core/*.out
-
-# --- Flutter (app) ---
-app/build/
-app/.dart_tool/
-app/.idea/
-app/*.iml
-app/.flutter-plugins-dependencies
-app/.packages
-app/android/
-app/ios/
-app/web/
+core/*.pid
 
 # --- packaging ---
 packaging/linux/out/
@@ -21,6 +11,18 @@ packaging/linux/stage/
 packaging/linux/.cache/
 packaging/macos/out/
 packaging/windows/out/
+
+# --- secrets and runtime state (never commit) ---
+.commandcode/
+config.json*
+admin-token
+admin-credentials.json
+*.ovpn
+auth.txt
+request_bodies.log
+
+# --- local design notes (not part of the repo) ---
+docs/superpowers/specs/
 
 # --- misc ---
 *.log

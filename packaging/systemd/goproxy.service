@@ -1,0 +1,20 @@
+# Reference systemd --user unit for goproxyd. Installed by the human, not by
+# the build: copy to ~/.config/systemd/user/goproxy.service, run
+# `goproxy.sh install` to place the binary at ~/.local/bin/goproxyd, then
+# `systemctl --user daemon-reload`.
+[Unit]
+Description=GoProxy daemon (OpenCode Go + Command Code proxy)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+ExecStart=%h/.local/bin/goproxyd --config %h/.config/goproxy/config.json --data-dir %h/.config/goproxy --admin-token-file %h/.config/goproxy/admin-token
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
