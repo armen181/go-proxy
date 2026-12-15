@@ -181,8 +181,10 @@ func windowsFor(a accounts.Account, now time.Time) []limitWindow {
 	return []limitWindow{rolling, weekly, monthly}
 }
 
-// handleStatsProviders implements GET /api/stats/providers: every account's
-// limit windows with GoProxy's own count of its requests in each.
+// handleStatsProviders implements GET /api/stats/providers[?userId=U]: every
+// account's limit windows with GoProxy's own count of its requests in each
+// (only U's requests when userId is set; the provider's figures stay
+// account-wide).
 func (s *Server) handleStatsProviders(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
@@ -190,6 +192,7 @@ func (s *Server) handleStatsProviders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
+	userID := r.URL.Query().Get("userId")
 	recs := s.recentRequests(0)
 	cost := s.costFunc()
 	out := []limitAccount{}
@@ -202,13 +205,13 @@ func (s *Server) handleStatsProviders(w http.ResponseWriter, r *http.Request) {
 			la.Tier = a.Quota.Control.Tier
 		}
 		for _, lw := range windowsFor(a, now) {
-			lw.GoProxy = store.BuildWindowTotals(recs, a.ID, lw.Start, now, cost)
+			lw.GoProxy = store.BuildWindowTotals(recs, a.ID, userID, lw.Start, now, cost)
 			lw.GoProxyCredits = pricing.Credits(a.Provider, lw.GoProxy.Charged)
 			la.Windows = append(la.Windows, lw)
 		}
 		out = append(out, la)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": out, "now": now})
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": out, "now": now, "userFiltered": userID != ""})
 }
 
 // handleStatsProviderRequests implements GET /api/stats/providers/requests

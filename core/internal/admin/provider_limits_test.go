@@ -154,3 +154,46 @@ func TestStatsProvidersOmitUnknownResetTime(t *testing.T) {
 		t.Fatalf("zero time in response: %s", b)
 	}
 }
+
+// The user filter narrows GoProxy's own count to that user's requests; the
+// provider's figure stays account-wide and the response says it is filtered.
+func TestStatsProvidersUserFilter(t *testing.T) {
+	now := time.Now()
+	ts := providersAdmin(t, now)
+	var all providersResp
+	if code := getJSON(t, ts.URL+"/api/stats/providers", &all); code != 200 {
+		t.Fatalf("GET = %d", code)
+	}
+	var none struct {
+		UserFiltered bool           `json:"userFiltered"`
+		Accounts     []limitAccount `json:"accounts"`
+	}
+	if code := getJSON(t, ts.URL+"/api/stats/providers?userId=nobody", &none); code != 200 {
+		t.Fatalf("GET filtered = %d", code)
+	}
+	if !none.UserFiltered {
+		t.Fatalf("userFiltered = false for a filtered request")
+	}
+	for _, a := range none.Accounts {
+		if a.ID != "od1" {
+			continue
+		}
+		for _, w := range a.Windows {
+			if w.GoProxy.Requests != 0 || w.GoProxy.Charged != 0 {
+				t.Fatalf("%s: user with no requests still counted %+v", w.Label, w.GoProxy)
+			}
+			if w.Provider == nil || w.Provider.Used == 0 {
+				t.Fatalf("%s: provider figure must stay account-wide, got %+v", w.Label, w.Provider)
+			}
+		}
+	}
+	if all.Accounts == nil {
+		t.Fatalf("unfiltered accounts missing")
+	}
+	var plain struct {
+		UserFiltered bool `json:"userFiltered"`
+	}
+	if code := getJSON(t, ts.URL+"/api/stats/providers", &plain); code != 200 || plain.UserFiltered {
+		t.Fatalf("unfiltered userFiltered = %v (code %d)", plain.UserFiltered, code)
+	}
+}

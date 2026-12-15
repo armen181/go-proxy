@@ -5091,9 +5091,18 @@
     error: '',
     timer: null,
     providers: null,
+    // The Sessions card has its own period (minutes; 0 = all history).
+    sessMinutes: 30,
+    sessions: null,
     inflight: null,
     inflightKey: ""
   };
+
+  // SESSION_PERIODS are the Sessions card's windows.
+  var SESSION_PERIODS = [
+    { v: 30, label: '30m' }, { v: 60, label: '1h' }, { v: 120, label: '2h' }, { v: 360, label: '6h' },
+    { v: 1440, label: '24h' }, { v: 10080, label: '7d' }, { v: 0, label: 'All' }
+  ];
 
   // STATS_METRICS are the activity chart's views. Layers stack bottom-up;
   // token layers are disjoint (new input + cached input + output).
@@ -5140,22 +5149,38 @@
     return q;
   }
 
+  function sessionsQuery() {
+    var q = statsState.sessMinutes > 0 ? { minutes: statsState.sessMinutes } : { hours: 0 };
+    if (statsState.userId) q.userId = statsState.userId;
+    return q;
+  }
+
+  function providersQuery() {
+    return statsState.userId ? { userId: statsState.userId } : {};
+  }
+
+  function statsFetchKey() {
+    return JSON.stringify([statsQuery(), sessionsQuery(), providersQuery()]);
+  }
+
   // fetchStats loads the aggregates and the chart series for the current
   // window/user. A fetch for the same query is shared; a reply for a query
   // that is no longer selected is dropped (it never overwrites newer data).
   function fetchStats() {
-    var q = statsQuery(), key = JSON.stringify(q);
+    var q = statsQuery(), key = statsFetchKey();
     if (statsState.inflight && statsState.inflightKey === key) return statsState.inflight;
-    var current = function () { return key === JSON.stringify(statsQuery()); };
+    var current = function () { return key === statsFetchKey(); };
     var p = Promise.all([
       api.get('/api/stats', { query: q }),
       api.get('/api/stats/series', { query: q }),
-      api.get('/api/stats/providers').catch(function () { return null; })
+      api.get('/api/stats/providers', { query: providersQuery() }).catch(function () { return null; }),
+      api.get('/api/stats', { query: sessionsQuery() })
     ]).then(function (r) {
       if (!current()) return statsState.data;
       statsState.data = (r[0] && r[0].stats) || null;
       statsState.series = (r[1] && r[1].series) || null;
       if (r[2]) statsState.providers = r[2];
+      statsState.sessions = (r[3] && r[3].stats) || null;
       statsState.error = '';
       return statsState.data;
     }, function (e) {
@@ -5216,13 +5241,13 @@
 
   // tokenBarSVG is a small stacked bar (cached / new input / output) sized by
   // SVG attributes (CSP: no inline style).
-  function tokenBarSVG(cached, fresh, out, width) {
-    var w = width || 80, total = cached + fresh + out;
+  function tokenBarSVG(cached, fresh, out, width, cacheWrite) {
+    var w = width || 80, total = cached + fresh + out + (cacheWrite || 0);
     var html = '<svg class="mini-bar" width="' + w + '" height="8" viewBox="0 0 ' + w + ' 8" aria-hidden="true">' +
       '<rect x="0" y="0" width="' + w + '" height="8" rx="2" class="mini-bar-bg"/>';
     if (total > 0) {
       var x = 0;
-      [[cached, 'bar-cached'], [fresh, 'bar-fresh'], [out, 'bar-out']].forEach(function (p) {
+      [[cached, 'bar-cached'], [cacheWrite || 0, 'bar-cachewrite'], [fresh, 'bar-fresh'], [out, 'bar-out']].forEach(function (p) {
         var bw = p[0] / total * w;
         if (bw <= 0) return;
         html += '<rect x="' + x.toFixed(2) + '" y="0" width="' + Math.max(bw, 1).toFixed(2) + '" height="8" class="' + p[1] + '"/>';
@@ -5311,7 +5336,7 @@
     setSection(kpi, statsKpiHTML(s), force);
     setSection($('#stats-providers', viewEl), statsProvidersHTML(statsState.providers), force);
     setSection($('#stats-metric', viewEl), statsMetricSwitch(), force);
-    setSection($('#stats-sessions', viewEl), statsSessionsHTML(s), force);
+    setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.sessions), force);
     setSection($('#stats-models', viewEl), statsModelsHTML(s), force);
     setSection($('#stats-users', viewEl), statsUsersHTML(s), force);
     drawStatsChart(force);
@@ -5401,7 +5426,7 @@
   // it is from what the provider reports for the same window.
   function plCreditsCompare(w) {
     if (!w.goproxyCredits && !(w.provider && w.provider.unit === 'credits')) return '';
-    var html = '<div class="st-sub">\u2248 ' + escapeHtml(plCredits(w.goproxyCredits)) + ' credits</div>';
+    var html = '';
     var used = w.provider && w.provider.unit === 'credits' ? Number(w.provider.used) || 0 : 0;
     if (used > 0) {
       var diff = (w.goproxyCredits - used) / used * 100;
@@ -5411,10 +5436,27 @@
     return html;
   }
 
+  // plUsageHTML is GoProxy's usage in one window: Open-Design in credits
+  // (with the gap to the provider), other providers in USD with the share of
+  // the provider's limit.
+  function plUsageHTML(isOD, w, g) {
+    if (isOD) {
+      return '<strong>\u2248 ' + escapeHtml(plCredits(w.goproxyCredits)) + ' credits</strong>' + plCreditsCompare(w);
+    }
+    var lim = w.provider && w.provider.unit === 'usd' ? Number(w.provider.limit) || 0 : 0;
+    return '<strong>\u2248 ' + escapeHtml(plMoney(g.charged)) + '</strong>' +
+      (lim > 0 ? ' \u00b7 ' + Math.round((g.charged || 0) / lim * 100) + '% of ' + escapeHtml(plMoney(lim)) : '');
+  }
+
+  function plTokCell(k, v) {
+    return '<span><i class="pl-tok-k">' + escapeHtml(k) + '</i>' + escapeHtml(FMT.compact(v || 0)) + '</span>';
+  }
+
   function statsProvidersHTML(pd) {
     var accts = ((pd && pd.accounts) || []).filter(function (a) { return a.windows && a.windows.length; });
     var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('clock', 16) + ' Provider limits</h3>' +
-      '<span class="muted pl-note">GoProxy’s own count of the requests in each provider window</span></div>';
+      '<span class="muted pl-note">GoProxy’s own count of the requests in each provider window</span>' +
+      (pd && pd.userFiltered ? '<span class="muted pl-note">Provider figures are for the whole account</span>' : '') + '</div>';
     if (!accts.length) return html + '<div class="stat-empty">No provider accounts</div></div>';
     accts.forEach(function (a) {
       var prov = providerLabel(a.provider);
@@ -5422,21 +5464,21 @@
         '<span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span>' +
         (a.tier ? ' <span class="muted">' + escapeHtml(a.tier) + '</span>' : '') + '</div>' +
         '<div class="price-table-wrap"><table class="price-table stats-table pl-table"><thead><tr>' +
-        '<th>Window</th><th>Period</th><th class="num">Requests</th><th class="num">Tokens</th>' +
-        '<th class="num" title="List price × the provider’s credit multiplier">GoProxy: charged</th>' +
+        '<th>Window</th><th>Period</th><th class="num">Requests</th><th>Tokens</th>' +
+        '<th title="GoProxy’s estimate of what the window used">GoProxy usage</th>' +
         '<th>Provider reports</th><th></th></tr></thead><tbody>';
       a.windows.forEach(function (w) {
         var g = w.goproxy || {};
-        var tot = (g.freshInput || 0) + (g.cached || 0) + (g.output || 0);
+        var isOD = a.provider === 'open-design';
         html += '<tr><td><strong>' + escapeHtml(w.label) + '</strong></td>' +
           '<td class="pl-period">' + plPeriodHTML(w) + '</td>' +
           '<td class="num">' + (g.requests || 0) + (g.errors ? '<div class="st-sub st-bad">' + g.errors + ' failed</div>' : '') + '</td>' +
-          '<td class="num" title="' + escapeHtml('New input ' + FMT.compact(g.freshInput || 0) + ' · Cached input ' +
-            FMT.compact(g.cached || 0) + ' · Output ' + FMT.compact(g.output || 0)) + '"><span class="st-tok">' +
-            tokenBarSVG(g.cached || 0, g.freshInput || 0, g.output || 0) + ' ' + escapeHtml(FMT.compact(tot)) + '</span></td>' +
-          '<td class="num"><strong>' + escapeHtml(plMoney(g.charged)) + '</strong>' +
+          '<td class="pl-tokcell"><div class="pl-tok">' +
+            tokenBarSVG(g.cached || 0, g.freshInput || 0, g.output || 0, 120, g.cacheWrite || 0) +
+            '<div class="pl-tok-grid">' + plTokCell('Input', g.freshInput) + plTokCell('Cache read', g.cached) +
+            plTokCell('Cache write', g.cacheWrite) + plTokCell('Output', g.output) + '</div></div></td>' +
+          '<td>' + plUsageHTML(isOD, w, g) +
             (Math.abs((g.listUsd || 0) - (g.charged || 0)) > 0.005 ? '<div class="st-sub">list ' + escapeHtml(plMoney(g.listUsd)) + '</div>' : '') +
-            plCreditsCompare(w) +
             (g.unpriced ? '<div class="st-sub">+' + g.unpriced + ' without a price</div>' : '') + '</td>' +
           '<td>' + plProvider(w.provider) + '</td>' +
           '<td><button class="btn btn-secondary btn-sm" data-pl-acct="' + escapeHtml(a.id) + '" data-pl-from="' +
@@ -5574,12 +5616,21 @@
 
   var SESSIONS_SHOWN = 50;
 
-  function statsSessionsHTML(s) {
-    var all = Object.keys(s.perSession || {}).map(function (k) { return s.perSession[k]; });
+  function sessionsPeriodHTML() {
+    return '<div class="segmented segmented-sm" role="group" aria-label="Sessions period">' + SESSION_PERIODS.map(function (o) {
+      return '<button class="seg-btn' + (o.v === statsState.sessMinutes ? ' active' : '') + '" data-stats-sess-min="' + o.v + '">' +
+        escapeHtml(o.label) + '</button>';
+    }).join('') + '</div>';
+  }
+
+  function statsSessionsHTML(sd) {
+    var all = sd ? Object.keys(sd.perSession || {}).map(function (k) { return sd.perSession[k]; }) : [];
     var top = sortRows(all, 'tokens', -1).slice(0, SESSIONS_SHOWN);
     var rows = sortRows(top, statsState.sort.key, statsState.sort.dir);
     var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('users', 16) + ' Sessions</h3>' +
-      '<span class="stat-count">' + (all.length > SESSIONS_SHOWN ? 'top ' + SESSIONS_SHOWN + ' of ' + all.length : String(all.length)) + '</span></div>';
+      '<div class="sess-head-right"><span class="stat-count">' + (all.length > SESSIONS_SHOWN ? 'top ' + SESSIONS_SHOWN + ' of ' + all.length : String(all.length)) + '</span>' +
+      sessionsPeriodHTML() + '</div></div>';
+    if (!sd) return html + '<div class="stat-empty">Loading…</div></div>';
     if (!rows.length) return html + '<div class="stat-empty">No sessions in this period</div></div>';
     html += '<div class="price-table-wrap"><table class="price-table stats-table"><thead><tr>' +
       sortHeader('Session', 'name') + sortHeader('Last active', 'lastSeen') + sortHeader('Requests', 'requests', true) +
@@ -5625,7 +5676,9 @@
         '<td class="num">' + cachePct(m.cacheReadTokens || 0, m.tokensIn || 0) + '</td>' +
         '<td class="num">' + fmtSpeed(m.tps, m.speedSamples) + '</td>' +
         '<td class="num">' + fmtWait(m.firstTokenMs || 0, m.speedSamples) + '</td>' +
-        '<td class="num' + (m.errorRequests ? ' st-bad' : '') + '">' + (m.errorRequests || 0) + '</td>' +
+        '<td class="num' + (m.errorRequests ? ' st-bad' : '') + '">' +
+        (m.errorRequests ? '<button class="btn-link" data-stats-failed-model="' + escapeHtml(m.model) + '" title="Show these failed requests">' +
+          m.errorRequests + '</button>' : '0') + '</td>' +
         '<td class="num">' + escapeHtml(FMT.money(m.estimatedCost || 0)) + '</td></tr>';
     });
     return html + '</tbody></table></div></div>';
@@ -5656,7 +5709,7 @@
 
   // openSessionStats shows one session's numbers and its activity chart.
   function openSessionStats(id) {
-    var s = statsState.data;
+    var s = statsState.sessions;
     var key = id === '-' ? '' : id;
     var r = s && s.perSession && s.perSession[key];
     if (!r) return;
@@ -5741,6 +5794,13 @@
     refreshStats();
   }
 
+  function setSessionsPeriod(minutes) {
+    statsState.sessMinutes = minutes;
+    statsState.sessions = null;
+    setSection($('#stats-sessions', viewEl), statsSessionsHTML(null), true);
+    refreshStats();
+  }
+
   document.addEventListener('click', function (e) {
     if (CURRENT_VIEW !== 'statistics' || !e.target.closest) return;
     var t;
@@ -5753,15 +5813,17 @@
     if ((t = e.target.closest('[data-stats-sort]'))) {
       var key = t.getAttribute('data-stats-sort');
       statsState.sort = { key: key, dir: statsState.sort.key === key ? -statsState.sort.dir : (key === 'name' ? 1 : -1) };
-      return setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.data), true);
+      return setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.sessions), true);
     }
+    if ((t = e.target.closest('[data-stats-sess-min]'))) return setSessionsPeriod(Number(t.getAttribute('data-stats-sess-min')));
+    if ((t = e.target.closest('[data-stats-failed-model]'))) return openFailedDialog(t.getAttribute('data-stats-failed-model'));
     if ((t = e.target.closest('[data-pl-acct]'))) return openWindowRequests(t.getAttribute('data-pl-acct'), t.getAttribute('data-pl-from'), t.getAttribute('data-pl-label'));
     if ((t = e.target.closest('[data-stats-session]'))) return openSessionStats(t.getAttribute('data-stats-session'));
     if ((t = e.target.closest('[data-stats-user]'))) return setStatsUser(t.getAttribute('data-stats-user'));
     if ((t = e.target.closest('[data-stats-kpi]'))) {
       if (t.getAttribute('data-stats-kpi') === 'errors') {
         e.stopPropagation();
-        return openRequestLog('Failed requests', isErrorRow, 'No failed requests in the last 200');
+        return openFailedDialog('');
       }
       return openRequestLog('Request log', null, 'No requests yet');
     }
@@ -5786,10 +5848,42 @@
     return { label: '—', cls: 'badge-grey' };
   }
 
-  function isErrorRow(r) { return r.status < 200 || r.status >= 400; }
+  // openFailedDialog lists every failed request of the page window (and
+  // user), or only one model's, grouped by status and error at the top.
+  function openFailedDialog(model) {
+    var q = { hours: statsState.hours, limit: 500 };
+    if (statsState.userId) q.userId = statsState.userId;
+    if (model) q.model = model;
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+    openModal(model ? 'Failed · ' + state.bareModel(model) : 'Failed requests', holder, { width: '820px' });
+    api.get('/api/stats/failed', { query: q }).then(function (res) {
+      var rows = (res && res.failed) || [], groups = (res && res.groups) || [], total = (res && res.total) || 0;
+      if (!total) {
+        holder.innerHTML = '<div class="dlg-empty">No failed requests in this period</div>';
+        return;
+      }
+      var html = '<div class="pl-dlg-head"><span>' + total + ' failed' +
+        (rows.length < total ? ' · newest ' + rows.length + ' listed' : '') + '</span></div>';
+      html += '<div class="fl-groups">' + groups.map(function (g) {
+        return '<div class="fl-group"><span class="badge badge-red">' + escapeHtml(String(g.status)) + '</span>' +
+          '<span class="fl-err-text">' + escapeHtml(g.error || '(no message)') + '</span><strong>' + g.count + '</strong></div>';
+      }).join('') + '</div>';
+      html += '<div class="price-table-wrap fl-list"><table class="price-table stats-table"><thead><tr>' +
+        '<th>Time</th><th>Model</th><th>Account</th><th>Status</th><th>Error</th></tr></thead><tbody>' +
+        rows.map(function (r) {
+          return '<tr><td>' + escapeHtml(lastActive(r.time)) + '</td><td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
+            '<td>' + escapeHtml(r.account || '—') + '</td><td class="st-bad">' + escapeHtml(String(r.status)) + '</td>' +
+            '<td class="fl-err">' + escapeHtml(r.error || '—') + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+      holder.innerHTML = html;
+    }).catch(function (e) {
+      holder.innerHTML = '<div class="dlg-empty">Failed to load: ' + escapeHtml((e && e.message) || 'error') + '</div>';
+    });
+  }
 
   // openRequestLog fetches the last 200 requests and renders them in a dialog,
-  // optionally filtered by filterFn (the error log uses isErrorRow).
+  // optionally filtered by filterFn.
   function openRequestLog(title, filterFn, emptyMsg) {
     var holder = document.createElement('div');
     holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';

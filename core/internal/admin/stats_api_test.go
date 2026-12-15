@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
@@ -147,5 +149,112 @@ func TestStatsSeriesFromTo(t *testing.T) {
 	}
 	if out.Series.BucketSeconds != 120 || len(out.Series.Buckets) < 15 || len(out.Series.Buckets) > 17 || n != 2 {
 		t.Fatalf("span series: %d buckets of %ds with %d requests; want ~16 of 120s with 2", len(out.Series.Buckets), out.Series.BucketSeconds, n)
+	}
+}
+
+// minutes=N selects a window in minutes and overrides hours when > 0.
+func TestStatsMinutesParam(t *testing.T) {
+	now := time.Now()
+	ts, _ := statsAdmin(t,
+		rec(now.Add(-10*time.Minute), "s1", "", "u1"),
+		rec(now.Add(-45*time.Minute), "s2", "", "u1"),
+		rec(now.Add(-3*time.Hour), "s3", "", "u1"))
+	total := func(query string) int {
+		t.Helper()
+		var out struct {
+			Stats struct {
+				TotalRequests int `json:"totalRequests"`
+			} `json:"stats"`
+		}
+		if code := getJSON(t, ts.URL+"/api/stats?"+query, &out); code != 200 {
+			t.Fatalf("GET %s = %d", query, code)
+		}
+		return out.Stats.TotalRequests
+	}
+	cases := map[string]int{
+		"minutes=30":          1,
+		"minutes=60":          2,
+		"minutes=30&hours=24": 1, // minutes wins over hours
+		"hours=1&minutes=0":   2, // minutes=0 is ignored
+		"hours=0":             3, // all history
+		"hours=24":            3,
+	}
+	for q, want := range cases {
+		if got := total(q); got != want {
+			t.Errorf("%s: %d requests, want %d", q, got, want)
+		}
+	}
+}
+
+func failedRec(at time.Time, user, model string, status int, errText string) store.RequestRecord {
+	r := rec(at, "ses_f", "", user)
+	r.Model, r.Status, r.Error, r.AccountID = model, status, errText, "acc1"
+	return r
+}
+
+func TestStatsFailedEndpoint(t *testing.T) {
+	now := time.Now()
+	long := strings.Repeat("x", 200)
+	ts, _ := statsAdmin(t,
+		failedRec(now.Add(-5*time.Minute), "u1", "m1", 429, "rate limited"),
+		failedRec(now.Add(-10*time.Minute), "u1", "m1", 429, "rate limited"),
+		failedRec(now.Add(-20*time.Minute), "u1", "m2", 502, "upstream down"),
+		failedRec(now.Add(-40*time.Minute), "u1", "m1", 429, "rate limited"),
+		failedRec(now.Add(-3*time.Hour), "u1", "m1", 429, "rate limited"),
+		failedRec(now.Add(-2*time.Minute), "u1", "m1", 200, ""),
+		failedRec(now.Add(-1*time.Minute), "u1", "m3", 500, long),
+		failedRec(now.Add(-4*time.Minute), "u2", "m2", 429, "rate limited"))
+	type failedResp struct {
+		Failed []struct {
+			Model  string `json:"model"`
+			Status int    `json:"status"`
+		} `json:"failed"`
+		Groups []struct {
+			Status int    `json:"status"`
+			Error  string `json:"error"`
+			Count  int    `json:"count"`
+		} `json:"groups"`
+		Total int `json:"total"`
+	}
+	get := func(query string) failedResp {
+		t.Helper()
+		var out failedResp
+		if code := getJSON(t, ts.URL+"/api/stats/failed?"+query, &out); code != 200 {
+			t.Fatalf("GET %s = %d", query, code)
+		}
+		return out
+	}
+	// Window: the 3h-old failure is outside minutes=60; 200s are not failures.
+	out := get("minutes=60")
+	if out.Total != 6 || len(out.Failed) != 6 {
+		t.Fatalf("window total = %d, listed %d; want 6", out.Total, len(out.Failed))
+	}
+	if out.Failed[0].Status != 500 || out.Failed[0].Model != "m3" {
+		t.Fatalf("newest first: %+v", out.Failed[0])
+	}
+	if g := out.Groups[0]; g.Status != 429 || g.Error != "rate limited" || g.Count != 4 {
+		t.Fatalf("top group = %+v", g)
+	}
+	for _, g := range out.Groups {
+		if n := utf8.RuneCountInString(g.Error); n > 120 {
+			t.Fatalf("group error not shortened: %d chars", n)
+		}
+	}
+	if u := get("minutes=60&userId=u2"); u.Total != 1 || u.Failed[0].Model != "m2" {
+		t.Fatalf("user filter: %+v", u)
+	}
+	if m := get("minutes=60&model=m2"); m.Total != 2 || len(m.Groups) != 2 {
+		t.Fatalf("model filter: %+v", m)
+	}
+	if l := get("hours=24&limit=2"); l.Total != 7 || len(l.Failed) != 2 {
+		t.Fatalf("limit: total %d, listed %d", l.Total, len(l.Failed))
+	}
+	resp, err := http.Get(ts.URL + "/api/stats/failed?minutes=60")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated failed = %d, want 401", resp.StatusCode)
 	}
 }

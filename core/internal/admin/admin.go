@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -170,6 +171,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/stats", s.auth(s.handleStats))
 	mux.HandleFunc("/api/stats/timeseries", s.auth(s.handleStatsTimeseries))
 	mux.HandleFunc("/api/stats/series", s.auth(s.handleStatsSeries))
+	mux.HandleFunc("/api/stats/failed", s.auth(s.handleStatsFailed))
 	mux.HandleFunc("/api/stats/providers", s.auth(s.handleStatsProviders))
 	mux.HandleFunc("/api/stats/providers/requests", s.auth(s.handleStatsProviderRequests))
 	mux.HandleFunc("/api/actions/recheck", s.auth(s.handleRecheck))
@@ -1863,25 +1865,36 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// statsSince is the window start for a stats query: `?minutes=N` (N > 0)
+// when given, else `?hours=N` (default 24h). Zero time = all history.
+func statsSince(q url.Values, now time.Time) time.Time {
+	if v := q.Get("minutes"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			return now.Add(-time.Duration(parsed) * time.Minute)
+		}
+	}
+	hours := 24
+	if v := q.Get("hours"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
+			hours = parsed
+		}
+	}
+	if hours == 0 {
+		return time.Time{}
+	}
+	return now.Add(-time.Duration(hours) * time.Hour)
+}
+
 // handleStats implements GET /api/stats — aggregated content-free usage
-// derived from the request log. The `?hours=N` query filters the window
-// (default 24h; 0 = all history).
+// derived from the request log. `?minutes=N` (when > 0) or `?hours=N`
+// filters the window (default 24h; 0 = all history).
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	hours := 24
-	if v := r.URL.Query().Get("hours"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
-			hours = parsed
-		}
-	}
-	var since time.Time
-	if hours > 0 {
-		since = time.Now().Add(-time.Duration(hours) * time.Hour)
-	}
+	since := statsSince(r.URL.Query(), time.Now())
 	recs := s.recentRequests(0)
 	stats := store.BuildStatsQuery(recs, store.StatsQuery{Since: since, UserID: r.URL.Query().Get("userId"), Cost: s.statsCost()})
 	s.nameSessions(stats)

@@ -1832,6 +1832,7 @@ input[type="range"].range::-moz-range-thumb {
 .chart-tip-title { font-weight: 600; }
 .bar-fresh { fill: #1E88E5; }
 .bar-cached { fill: #90CAF9; }
+.bar-cachewrite { fill: #FFB74D; }
 .bar-out { fill: #43A047; }
 .bar-ok { fill: #1E88E5; }
 .bar-err { fill: #E53935; }
@@ -1888,3 +1889,21 @@ input[type="range"].range::-moz-range-thumb {
 .pl-dlg-table { max-height: 60vh; overflow: auto; }
 .pl-period { white-space: nowrap; }
 .pl-table td, .pl-table th { padding-left: 10px; padding-right: 10px; }
+
+/* Statistics tables: everything left-aligned so columns line up vertically. */
+.price-table.stats-table th,
+.price-table.stats-table td,
+.price-table.stats-table thead th.num,
+.price-table.stats-table td.num { text-align: left; font-variant-numeric: tabular-nums; }
+.sess-head-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.fl-groups { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.fl-group { display: flex; align-items: baseline; gap: 8px; font-size: 13px; }
+.fl-group strong { margin-left: auto; }
+.fl-group .fl-err-text { word-break: break-word; }
+.fl-list { max-height: 60vh; overflow: auto; }
+.fl-err { white-space: normal; word-break: break-word; min-width: 180px; max-width: 360px; font-size: 12px; }
+.pl-tokcell { min-width: 170px; }
+.pl-tok { display: grid; gap: 4px; }
+.pl-tok-grid { display: grid; grid-template-columns: auto auto; gap: 1px 14px; font-size: 11.5px; }
+.pl-tok-grid span { white-space: nowrap; }
+.pl-tok-k { font-style: normal; font-size: 10px; color: var(--muted); margin-right: 3px; }

@@ -16,8 +16,10 @@ func TestWindowTotalsCountOneAccountInsideTheWindow(t *testing.T) {
 		rec("a", time.Hour, "m", 200),     // in
 		rec("a", 2*time.Hour, "m", 502),   // in, failed
 		rec("a", 3*time.Hour, "new", 200), // in, unpriced model
-		rec("b", time.Hour, "m", 200),     // other account
-		rec("a", 6*time.Hour, "m", 200),   // after the window
+		{Time: sp0.Add(90 * time.Minute), AccountID: "a", UserID: "u2", Model: "m", Status: 200,
+			Tokens: Tokens{Input: 500, Cached: 100, CacheWrite: 300, Output: 50}}, // in, other user
+		rec("b", time.Hour, "m", 200),   // other account
+		rec("a", 6*time.Hour, "m", 200), // after the window
 	}
 	cost := func(r *RequestRecord) (float64, float64, bool) {
 		if r.Model == "new" {
@@ -25,17 +27,22 @@ func TestWindowTotalsCountOneAccountInsideTheWindow(t *testing.T) {
 		}
 		return float64(r.Tokens.Output), float64(r.Tokens.Output) / 2, true
 	}
-	w := BuildWindowTotals(recs, "a", from, to, cost)
-	if w.Requests != 3 || w.Errors != 1 || w.Unpriced != 1 {
+	w := BuildWindowTotals(recs, "a", "", from, to, cost)
+	if w.Requests != 4 || w.Errors != 1 || w.Unpriced != 1 {
 		t.Fatalf("counts: %+v", w)
 	}
-	if w.FreshInput != 1200 || w.Cached != 1800 || w.Output != 300 || w.ListUSD != 200 || w.Charged != 100 {
+	// Four disjoint parts: fresh input (400 per request, 100 for the cache
+	// write row's 500-100-300), cache read, cache write, output.
+	if w.FreshInput != 1300 || w.Cached != 1900 || w.CacheWrite != 300 || w.Output != 350 || w.ListUSD != 250 || w.Charged != 125 {
 		t.Fatalf("totals: %+v", w)
 	}
-	if m := w.Models["m"]; m == nil || m.Requests != 2 || m.Charged != 100 {
+	if m := w.Models["m"]; m == nil || m.Requests != 3 || m.Charged != 125 || m.CacheWrite != 300 {
 		t.Fatalf("per model: %+v", w.Models)
 	}
-	if got := WindowRecords(recs, "a", from, to); len(got) != 3 || !got[0].Time.After(got[2].Time) {
+	if u := BuildWindowTotals(recs, "a", "u2", from, to, cost); u.Requests != 1 || u.CacheWrite != 300 || u.FreshInput != 100 {
+		t.Fatalf("user-filtered window: %+v", u)
+	}
+	if got := WindowRecords(recs, "a", from, to); len(got) != 4 || !got[0].Time.After(got[3].Time) {
 		t.Fatalf("window records (newest first): %d", len(got))
 	}
 }

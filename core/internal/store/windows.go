@@ -12,10 +12,14 @@ type CostFunc func(rec *RequestRecord) (list, charged float64, known bool)
 // WindowTotals is GoProxy's own count of one account's requests inside a
 // provider limit window — what the provider should be counting.
 type WindowTotals struct {
-	Requests   int     `json:"requests"`
-	Errors     int     `json:"errors"`
-	FreshInput int     `json:"freshInput"`
+	Requests   int `json:"requests"`
+	Errors     int `json:"errors"`
+	FreshInput int `json:"freshInput"`
+	// Cached is cache read input; CacheWrite is cache creation input. Both
+	// are subsets of input, so FreshInput + Cached + CacheWrite + Output is
+	// the request's usage with no overlap.
 	Cached     int     `json:"cached"`
+	CacheWrite int     `json:"cacheWrite"`
 	Output     int     `json:"output"`
 	ListUSD    float64 `json:"listUsd"`
 	Charged    float64 `json:"charged"`
@@ -29,21 +33,32 @@ type WindowModel struct {
 	Requests   int     `json:"requests"`
 	FreshInput int     `json:"freshInput"`
 	Cached     int     `json:"cached"`
+	CacheWrite int     `json:"cacheWrite"`
 	Output     int     `json:"output"`
 	ListUSD    float64 `json:"listUsd"`
 	Charged    float64 `json:"charged"`
+}
+
+// windowFreshInput is input that was neither a cache read nor a cache write
+// (both are subsets of input), so the four usage parts stay disjoint.
+func windowFreshInput(t Tokens) int {
+	if f := t.Input - t.Cached - t.CacheWrite; f > 0 {
+		return f
+	}
+	return 0
 }
 
 func inWindow(rec *RequestRecord, accountID string, from, to time.Time) bool {
 	return rec.AccountID == accountID && !rec.Time.Before(from) && !rec.Time.After(to)
 }
 
-// BuildWindowTotals sums accountID's requests with from <= time <= to.
-func BuildWindowTotals(recs []RequestRecord, accountID string, from, to time.Time, cost CostFunc) *WindowTotals {
+// BuildWindowTotals sums accountID's requests with from <= time <= to. A
+// non-empty userID counts only that user's requests ("" = all users).
+func BuildWindowTotals(recs []RequestRecord, accountID, userID string, from, to time.Time, cost CostFunc) *WindowTotals {
 	w := &WindowTotals{Models: map[string]*WindowModel{}}
 	for i := range recs {
 		rec := &recs[i]
-		if !inWindow(rec, accountID, from, to) {
+		if !inWindow(rec, accountID, from, to) || (userID != "" && rec.UserID != userID) {
 			continue
 		}
 		w.Requests++
@@ -55,12 +70,14 @@ func BuildWindowTotals(recs []RequestRecord, accountID string, from, to time.Tim
 			m = &WindowModel{}
 			w.Models[rec.Model] = m
 		}
-		fresh := freshInput(rec.Tokens)
+		fresh := windowFreshInput(rec.Tokens)
 		m.Requests++
 		w.FreshInput += fresh
 		m.FreshInput += fresh
 		w.Cached += rec.Tokens.Cached
 		m.Cached += rec.Tokens.Cached
+		w.CacheWrite += rec.Tokens.CacheWrite
+		m.CacheWrite += rec.Tokens.CacheWrite
 		w.Output += rec.Tokens.Output
 		m.Output += rec.Tokens.Output
 		if cost == nil {
