@@ -75,6 +75,9 @@ type Options struct {
 	// VPNProxy returns the Docker-isolated HTTP proxy URL for an account (T1-T3 factory).
 	// When non-nil and returning (URL, true), the request goes via that proxy (Transport.Proxy).
 	VPNProxy func(accountID string) (*url.URL, bool)
+	// GlobalVPNEnabled reports whether the global VPN is on. When it is, every
+	// account must egress through its tunnel (fail closed). May be nil.
+	GlobalVPNEnabled func() bool
 }
 
 // Server is the loopback HTTP proxy.
@@ -96,6 +99,8 @@ type Server struct {
 	// (Inspect view). Populated only when CaptureResponses is on; entries are
 	// keyed by request record id.
 	Responses *ResponseCapture
+	// egress caches the per-tunnel HTTP clients used by send.
+	egress transportCache
 }
 
 // New builds the proxy server and its request handler.

@@ -56,11 +56,7 @@ func NewOpenDesignClientWithDialContext(baseURL, defaultKey string, dialFn func(
 		baseURL = "https://amr-link.open-design.ai/v1"
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		ResponseHeaderTimeout: 600 * time.Second,
-		ForceAttemptHTTP2:     true,
-	}
+	tr := NewTransport()
 	if dialFn != nil {
 		tr.DialContext = dialFn
 	}

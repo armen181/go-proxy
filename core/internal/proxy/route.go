@@ -768,7 +768,7 @@ func (s *Server) forwardToAccount(ctx context.Context, acct *accounts.Account, b
 		if endpoint != "" {
 			req.URL.Scheme, req.URL.Host, req.URL.Path = endpointURLParts(endpoint, "/alpha/generate")
 		}
-		resp, err := s.opts.Command.Do(req)
+		resp, err := s.send(req, acct)
 		if err != nil {
 			return 0, acct.ID, err, store.Tokens{}
 		}
@@ -796,7 +796,7 @@ func (s *Server) forwardToAccount(ctx context.Context, acct *accounts.Account, b
 				return 0, acct.ID, err, store.Tokens{}
 			}
 		}
-		resp, err := s.opts.OpenDesign.Do(req)
+		resp, err := s.send(req, acct)
 		if err != nil {
 			return 0, acct.ID, err, store.Tokens{}
 		}
@@ -823,7 +823,7 @@ func (s *Server) forwardToAccount(ctx context.Context, acct *accounts.Account, b
 	copyForwardHeaders(req.Header, s.lastIncomingHeaders(ctx, path))
 	req.Header.Set("User-Agent", "opencode/1.18.29")
 	applyOpenCodeIdentity(req, body)
-	resp, err := client.Do(req)
+	resp, err := s.send(req, acct)
 	if err != nil {
 		return 0, acct.ID, err, store.Tokens{}
 	}
@@ -1068,6 +1068,16 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				writeMalformedBody(w, err)
 				return http.StatusBadRequest, acctID, err, store.Tokens{}
 			}
+			// Tunnel down: fail closed on this account and move on. It is not
+			// a transport retry, so the class-retry budget is untouched.
+			if errors.Is(err, errEgressUnavailable) {
+				lastErr = err
+				if hasMore(i) {
+					continue
+				}
+				writeBadGateway(w, err)
+				return http.StatusBadGateway, acctID, err, store.Tokens{}
+			}
 			// Network-level failure: treat like 5xx.
 			lastErr = err
 			if hasMore(i) && classRetries < retryClassMax {
@@ -1259,6 +1269,9 @@ func (s *Server) forwardWithTransportRetry(ctx context.Context, acct *accounts.A
 	if err == nil {
 		return resp, nil
 	}
+	if errors.Is(err, errEgressUnavailable) {
+		return nil, err
+	}
 	for _, backoff := range []time.Duration{250 * time.Millisecond, 750 * time.Millisecond} {
 		select {
 		case <-ctx.Done():
@@ -1271,6 +1284,9 @@ func (s *Server) forwardWithTransportRetry(ctx context.Context, acct *accounts.A
 		resp, err = s.doForwardMethod(ctx, acct, body, path, method, style)
 		if err == nil {
 			return resp, nil
+		}
+		if errors.Is(err, errEgressUnavailable) {
+			return nil, err
 		}
 	}
 	return resp, err
@@ -1312,14 +1328,14 @@ func (s *Server) doForwardMethod(ctx context.Context, acct *accounts.Account, bo
 		if err != nil {
 			return nil, err
 		}
-		return s.doWithVPNForAccount(req, acct)
+		return s.send(req, acct)
 	}
 	if acct.Provider == config.ProviderOpenDesign {
 		req, err := s.openDesignRequest(ctx, acct, body, path, method)
 		if err != nil {
 			return nil, err
 		}
-		return s.doWithVPNForAccount(req, acct)
+		return s.send(req, acct)
 	}
 	req, err := s.opts.Client.NewInferenceRequest(ctx, method, path, bytes.NewReader(body), acct.Key, style)
 	if err != nil {
@@ -1335,7 +1351,7 @@ func (s *Server) doForwardMethod(ctx context.Context, acct *accounts.Account, bo
 	// signatures. Keep in sync with the installed opencode when it changes.
 	req.Header.Set("User-Agent", "opencode/1.18.29")
 	applyOpenCodeIdentity(req, body)
-	return s.doWithVPNForAccount(req, acct)
+	return s.send(req, acct)
 }
 
 // openDesignModelUpgrades maps a model id clients send onto the Open-Design
@@ -1508,54 +1524,6 @@ func mapModelToCommandSlug(cmd *upstream.CommandClient, body []byte) ([]byte, er
 	}
 	m["model"] = slug
 	return json.Marshal(m)
-}
-
-// doWithVPNForAccount dispatches via Docker HTTP proxy (VPNProxy) when configured,
-// falling back to per-account NetNS dial, then per-provider dial, then direct.
-// Docker path clones the provider's transport and sets Proxy = ProxyURL.
-func (s *Server) doWithVPNForAccount(req *http.Request, acct *accounts.Account) (*http.Response, error) {
-	if s.opts.VPNProxy != nil {
-		if u, ok := s.opts.VPNProxy(acct.ID); ok && u != nil {
-			baseTr := s.clientTransportForProvider(acct.Provider)
-			if baseTr != nil {
-				tr := baseTr.Clone()
-				tr.Proxy = http.ProxyURL(u)
-				cli := &http.Client{Transport: tr}
-				resp, err := cli.Do(req)
-				if err == nil {
-					return resp, nil
-				}
-				// Fallback to direct on proxy failure (never crash the request).
-				s.logf("vpn proxy %s for %s failed (%v), falling back to direct", u, acct.ID, err)
-			}
-		}
-	}
-	if s.opts.VPNDialAccount != nil {
-		if dialFn := s.opts.VPNDialAccount(acct.ID); dialFn != nil {
-			baseTr := s.clientTransportForProvider(acct.Provider)
-			if baseTr != nil {
-				tr := baseTr.Clone()
-				tr.DialContext = dialFn
-				cli := &http.Client{Transport: tr}
-				return cli.Do(req)
-			}
-		}
-	}
-	return s.doWithVPN(req, string(acct.Provider))
-}
-
-func (s *Server) clientTransportForProvider(p config.ProviderKind) *http.Transport {
-	if p == config.ProviderOpenDesign && s.opts.OpenDesign != nil {
-		return s.opts.OpenDesign.Transport()
-	}
-	isCommand := p == config.ProviderCommandCode
-	if isCommand && s.opts.Command != nil {
-		return s.opts.Command.Transport()
-	}
-	if s.opts.Client != nil {
-		return s.opts.Client.Transport()
-	}
-	return nil
 }
 
 func (s *Server) logf(format string, args ...any) {

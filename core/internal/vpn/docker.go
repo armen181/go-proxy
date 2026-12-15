@@ -9,6 +9,8 @@ package vpn
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net"
@@ -358,8 +360,17 @@ func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPN
 		_ = os.Remove(authPath)
 	}
 
+	// The secret is written into vpnDir, which is mounted at /ovpn, so the
+	// container's entrypoint can enable tinyproxy Basic auth from it.
+	_, hadSecret, err := ensureProxySecret(vpnDir)
+	if err != nil {
+		return err
+	}
+
 	name := containerNameFor(ref.ID)
-	if m.containerRunningLocked(ctx, name) {
+	// A running container is reused only if it was created with authentication.
+	// One created before the secret existed runs an open proxy and is replaced.
+	if hadSecret && m.containerRunningLocked(ctx, name) {
 		st := m.getOrCreateLocked(ref.ID)
 		st.AccountID = ref.ID
 		st.Provider = string(ref.Provider)
@@ -650,7 +661,51 @@ func (m *DockerManager) getOrCreateLocked(id string) *Status {
 	return st
 }
 
-// ProxyURLForAccount returns the HTTP proxy URL for an account's VPN container, if active.
+// proxyUser is the Basic-auth user the container's tinyproxy requires.
+const proxyUser = "goproxy"
+
+// proxySecretFile is the per-container tinyproxy secret inside the account's
+// VPN dir (mode 0600, mounted read-only into the container at /ovpn).
+const proxySecretFile = "proxy.secret"
+
+// ensureProxySecret loads the container's proxy secret from vpnDir, creating a
+// random one (0600) when absent. It reports whether the secret already existed.
+// A container created before authentication existed has no secret, so the
+// caller recreates it.
+func ensureProxySecret(vpnDir string) (string, bool, error) {
+	p := filepath.Join(vpnDir, proxySecretFile)
+	if b, err := os.ReadFile(p); err == nil {
+		if v := strings.TrimSpace(string(b)); v != "" {
+			return v, true, nil
+		}
+	}
+	raw := make([]byte, 24)
+	if _, err := rand.Read(raw); err != nil {
+		return "", false, fmt.Errorf("vpn proxy secret: %w", err)
+	}
+	secret := hex.EncodeToString(raw)
+	if err := os.WriteFile(p, []byte(secret+"\n"), 0o600); err != nil {
+		return "", false, fmt.Errorf("write proxy secret %s: %w", p, err)
+	}
+	return secret, false, nil
+}
+
+// RedactURL returns u for logs with any credentials replaced by xxxxx.
+func RedactURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	c := *u
+	if c.User != nil {
+		c.User = url.UserPassword(c.User.Username(), "xxxxx")
+	}
+	return c.String()
+}
+
+// ProxyURLForAccount returns the authenticated HTTP proxy URL for an account's
+// VPN container, if the cached status says it is up. It never calls docker, so
+// the per-request path has no subprocess cost. A tunnel with no secret is
+// reported unavailable rather than handed out unauthenticated.
 func (m *DockerManager) ProxyURLForAccount(accountID string) (*url.URL, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -658,14 +713,19 @@ func (m *DockerManager) ProxyURLForAccount(accountID string) (*url.URL, bool) {
 	if !ok || !st.Enabled || !st.Connected || st.ProxyURL == "" {
 		return nil, false
 	}
-	m.refreshOneLocked(context.Background(), accountID, st)
-	if !st.Connected || st.ProxyURL == "" {
-		return nil, false
-	}
 	u, err := url.Parse(st.ProxyURL)
 	if err != nil || u.Host == "" {
 		return nil, false
 	}
+	b, err := os.ReadFile(filepath.Join(m.dir, accountID, proxySecretFile))
+	if err != nil {
+		return nil, false
+	}
+	secret := strings.TrimSpace(string(b))
+	if secret == "" {
+		return nil, false
+	}
+	u.User = url.UserPassword(proxyUser, secret)
 	return u, true
 }
 

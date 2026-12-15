@@ -394,6 +394,8 @@ func run() error {
 		Aging:          agingState,
 		VPNProxy:       dockerMgr.ProxyURLForAccount,
 		VPNDialAccount: vpnMgr.DialContextForAccount,
+		// Global VPN on: every account must egress through its tunnel (fail closed).
+		GlobalVPNEnabled: dockerMgr.GlobalVPNEnabled,
 	})
 
 	// Admin server.
