@@ -249,7 +249,7 @@ func (c *Client) BaseURL() string { return c.baseURL }
 // SetCatalogDir persists the catalog under dir/catalog/opencode.json and loads
 // the boot copy from there. Call once at startup, before first use.
 func (c *Client) SetCatalogDir(dir string) {
-	c.catalog = NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, filepath.Join(dir, "catalog", string(config.ProviderOpenCode)+".json"), nil)
+	c.catalog = NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, filepath.Join(dir, "catalog", string(config.ProviderOpenCode)+".json"), setLiveFactsSink(config.ProviderOpenCode))
 }
 
 // Models returns the model catalog (a projection of CatalogStore.Get), refreshing

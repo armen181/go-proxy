@@ -130,7 +130,7 @@ func (c *OpenDesignClient) keyFor(key string) string {
 // SetCatalogDir persists the catalog under dir/catalog/open-design.json and
 // loads the boot copy from there. Call once at startup, before first use.
 func (c *OpenDesignClient) SetCatalogDir(dir string) {
-	c.catalog = NewCatalogStore(config.ProviderOpenDesign, openDesignModelsCacheTTL, filepath.Join(dir, "catalog", string(config.ProviderOpenDesign)+".json"), nil)
+	c.catalog = NewCatalogStore(config.ProviderOpenDesign, openDesignModelsCacheTTL, filepath.Join(dir, "catalog", string(config.ProviderOpenDesign)+".json"), setLiveFactsSink(config.ProviderOpenDesign))
 }
 
 // Models returns the cached model catalog (a projection of CatalogStore.Get),

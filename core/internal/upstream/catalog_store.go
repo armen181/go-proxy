@@ -64,6 +64,9 @@ func NewCatalogStore(p config.ProviderKind, ttl time.Duration, persistPath strin
 	}
 	cat.Stale = true
 	s.cur = cat
+	if onUpdate != nil {
+		onUpdate(cat)
+	}
 	return s
 }
 

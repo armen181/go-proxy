@@ -37,6 +37,9 @@ type Options struct {
 	// VisionCapable reports whether a normalized bare model id can see images.
 	// When nil, nothing is vision-capable (all text-only models bridged).
 	VisionCapable func(bareModel string) bool
+	// VisionCapableRoute, when set, takes precedence over VisionCapable and
+	// receives the full route model (provider-scoped answer).
+	VisionCapableRoute func(routeModel string) bool
 	// Cache is the persistent evidence record cache (may be nil — reads then
 	// always call the engine). Production wiring sets NewRecordCache() so an
 	// image+question is read (and billed) once, not every turn (R4.1).
@@ -58,6 +61,7 @@ func NewBridge(o Options) *Bridge {
 		b.Local = &LocalVision{BaseURL: o.Local.BaseURL, Model: o.Local.Model}
 	}
 	b.Capability = o.VisionCapable
+	b.CapabilityRoute = o.VisionCapableRoute
 	if o.Accounts != nil {
 		b.Reader = NewReader(o.Client, o.Command, o.Accounts)
 		b.RankedVision = rankedVisionWithProvider(o.Accounts, o.VisionCapable, o.Provider, o.VisionModel)

@@ -568,8 +568,8 @@ func (s *Server) modelCatalog() map[string]modelCatalogView {
 				SDKPackage:    m.SDKPackage,
 				Protocol:      m.Protocol,
 				Tiers:         m.Tiers,
-				ContextWindow: config.ContextWindowFor(id),
-				Vision:        config.ModelVision(id),
+				ContextWindow: config.FactsFor(config.ProviderOpenCode, id).ContextWindow,
+				Vision:        config.VisionCapable(config.ProviderOpenCode, id),
 			}
 		}
 		return out
@@ -584,10 +584,10 @@ func (s *Server) modelCatalog() map[string]modelCatalogView {
 	for id, p := range prices {
 		out[id] = modelCatalogView{
 			DisplayName:   id,
-			Protocol:      string(config.ProtocolForModel(id)),
+			Protocol:      string(config.ProtocolOf(config.ProviderOpenCode, id)),
 			Tiers:         []upstream.PriceTier{{In: p.In, Out: p.Out, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, U: p.U}},
-			ContextWindow: config.ContextWindowFor(id),
-			Vision:        config.ModelVision(id),
+			ContextWindow: config.FactsFor(config.ProviderOpenCode, id).ContextWindow,
+			Vision:        config.VisionCapable(config.ProviderOpenCode, id),
 		}
 	}
 	return out
@@ -629,7 +629,7 @@ func (s *Server) modelProtocols() map[string]string {
 	}
 	out := make(map[string]string, len(models))
 	for _, m := range models {
-		out[m.ID] = string(config.ProtocolForModel(m.ID))
+		out[m.ID] = string(config.ProtocolOf(config.ProviderOpenCode, m.ID))
 	}
 	// Docs-derived protocols win when available (they are the verified
 	// endpoint mapping for each model).
@@ -2076,7 +2076,7 @@ func (s *Server) handleRefreshModels(w http.ResponseWriter, r *http.Request) {
 	if cat != nil {
 		for _, m := range cat.Models {
 			ids = append(ids, m.ID)
-			protocols[m.ID] = string(config.ProtocolForModel(m.ID))
+			protocols[m.ID] = string(config.ProtocolOf(config.ProviderOpenCode, m.ID))
 		}
 		oc.Stale = cat.Stale
 	}

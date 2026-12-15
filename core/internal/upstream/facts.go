@@ -1,0 +1,113 @@
+package upstream
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+)
+
+// catalogFacts adapts one decoded Catalog to config.FactsSource. Entries are
+// indexed by their bare, lowercase id (vendor prefix dropped).
+type catalogFacts struct {
+	label string
+	byID  map[string]config.Facts
+}
+
+// FactsFromCatalog builds the facts source of one catalog snapshot.
+func FactsFromCatalog(cat *Catalog) config.FactsSource {
+	src := &catalogFacts{
+		label: fmt.Sprintf("live:%s@%s", cat.Provider, cat.FetchedAt.UTC().Format("2006-01-02T15:04:05Z")),
+		byID:  make(map[string]config.Facts, len(cat.Models)),
+	}
+	for _, m := range cat.Models {
+		src.byID[bareKey(m.ID)] = factsOfModel(m, src.label)
+	}
+	return src
+}
+
+// Facts implements config.FactsSource.
+func (c *catalogFacts) Facts(model string) (config.Facts, bool) {
+	f, ok := c.byID[bareKey(model)]
+	return f, ok
+}
+
+func bareKey(model string) string {
+	m := strings.TrimSpace(model)
+	if i := strings.LastIndex(m, "/"); i >= 0 {
+		m = m[i+1:]
+	}
+	return strings.ToLower(m)
+}
+
+// factsOfModel maps one catalog entry onto the proxy's facts. Protocols come
+// from the upstream "api" map, with the recommended API first. A model whose
+// APIs are all non-proxyable is Unsupported. Absent api data leaves the
+// protocols unknown so the static tables apply.
+func factsOfModel(m CatalogModel, label string) config.Facts {
+	f := config.Facts{
+		ContextWindow: m.Limit.Context,
+		InputLimit:    m.Limit.Input,
+		MaxOutput:     m.Limit.Output,
+		Efforts:       m.Efforts,
+		Source:        label,
+	}
+	if len(m.InputMIME) > 0 || m.Vision {
+		v := m.Vision
+		f.Vision = &v
+	}
+	if len(m.APIs) == 0 {
+		return f
+	}
+	seen := map[config.ModelProtocol]bool{}
+	add := func(key string) {
+		if p, ok := config.ProtocolForAPI(key); ok && !seen[p] {
+			seen[p] = true
+			f.Protocols = append(f.Protocols, p)
+		}
+	}
+	add(m.Recommended)
+	keys := make([]string, 0, len(m.APIs))
+	for k := range m.APIs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		add(k)
+	}
+	f.Unsupported = len(f.Protocols) == 0
+	return f
+}
+
+// setLiveFactsSink returns the onUpdate callback of a catalog store: every
+// successful refresh (and the persisted boot copy) becomes the provider's live
+// facts.
+func setLiveFactsSink(p config.ProviderKind) func(*Catalog) {
+	return func(cat *Catalog) {
+		config.SetLiveFacts(p, FactsFromCatalog(cat))
+	}
+}
+
+// commandBuiltinFacts is the static Command Code GOAT layer: vision and context
+// per slug. It is installed as the Command Code builtin layer at startup.
+type commandBuiltinFacts struct{}
+
+// CommandBuiltinFacts returns the builtin facts source of the Command Code
+// GOAT catalog (vision flags and context windows).
+func CommandBuiltinFacts() config.FactsSource { return commandBuiltinFacts{} }
+
+// Facts implements config.FactsSource. Slugs match on the normalized name.
+func (commandBuiltinFacts) Facts(model string) (config.Facts, bool) {
+	key := NormalizeModelName(model)
+	for _, e := range commandCatalog {
+		if NormalizeModelName(e.Slug) != key {
+			continue
+		}
+		f := config.Facts{ContextWindow: goatContextWindows[e.Slug], Source: "builtin"}
+		v := catalogVision(e.Slug)
+		f.Vision = &v
+		return f, true
+	}
+	return config.Facts{}, false
+}

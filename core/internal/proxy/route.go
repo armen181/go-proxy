@@ -122,49 +122,46 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		guard = newCacheGuardTurn(r, body)
 	}
 
-	// Auto-translate between chat and responses when a client speaks a
-	// different shape than the upstream model serves:
-	//  - chat client → responses-only model (muse-spark moved chat→responses
-	//    2026-09-02; stale opencode providers still send chat). Other
-	//    ProtocolResponses models (grok, gpt-5.6-luna) are intentionally not
-	//    auto-translated to keep tests deterministic.
-	//  - responses client (e.g. Codex, which ONLY speaks responses) →
-	//    chat-only model (glm, kimi, deepseek, mimo, hy3, …). The reply is
-	//    converted back to responses in forwardWithRetryMethod
-	//    (pipeChatAsResponses), tracked by translatedToChat.
+	// Protocol decision (facts registry): the model's facts for the provider
+	// the request is pinned to (else OpenCode, the bare-id home) say which
+	// protocol the upstream speaks. A client on another shape is translated
+	// (chat <-> responses); a model served only over non-proxyable APIs is
+	// refused with 400 before any work is spent on it.
 	translatedToChat := false
 	// translatedToResponses: a chat client was converted to the responses
 	// shape; the reply must come back as chat (finishSuccess).
 	translatedToResponses := false
-	if strings.Contains(model, "muse-spark") {
-		if proto := config.ProtocolForModel(model); proto == config.ProtocolResponses && path == "/v1/chat/completions" {
-			origLen := len(body)
-			if nb, ok := chatToResponses(body); ok {
-				body = nb
-				path = "/v1/responses"
-				style = upstream.AuthBearer
-				translatedToResponses = true
-				log.Printf("proxy: translated chat->responses for model %s: %d->%d bytes", model, origLen, len(nb))
-			}
+	home := pinnedProvider(routeModel)
+	if home == "" {
+		home = config.ProviderOpenCode
+	}
+	facts := config.FactsFor(home, model)
+	upProto, perr := config.ProtocolFor(home, model, path)
+	if errors.Is(perr, config.ErrUnsupportedProtocol) {
+		writeUnsupportedProtocol(w, model, path)
+		rec.Status = http.StatusBadRequest
+		rec.Error = "model is not served over " + path
+		s.finish(*rec, start)
+		return
+	}
+	// Auto-translate between chat and responses when the client speaks a
+	// different shape than the upstream model serves. The reply is converted
+	// back in forwardWithRetryMethod (finishSuccess).
+	if path == "/v1/chat/completions" && upProto == config.ProtocolResponses {
+		origLen := len(body)
+		if nb, ok := chatToResponses(body); ok {
+			body = nb
+			path = "/v1/responses"
+			style = upstream.AuthBearer
+			translatedToResponses = true
+			log.Printf("proxy: translated chat->responses for model %s: %d->%d bytes", model, origLen, len(nb))
 		}
 	}
-	// The muse-spark output limit only fills an ABSENT limit (256k default).
-	// An explicit client value is forwarded unchanged. It runs before the
-	// context guard and translation, so the guard budgets the real cap.
-	if strings.Contains(model, "muse-spark") && path == "/v1/responses" {
-		var m map[string]any
-		if err := json.Unmarshal(body, &m); err == nil {
-			_, hasOut := m["max_output_tokens"]
-			_, hasMax := m["max_tokens"]
-			if !hasOut && !hasMax {
-				m["max_output_tokens"] = 256000
-				if b, err := json.Marshal(m); err == nil {
-					body = b
-				}
-			}
-		}
-	}
-	if path == "/v1/responses" && config.ProtocolForModel(model) == config.ProtocolChat {
+	// The catalog output cap clamps explicit client values (it never fills an
+	// absent one). It runs before the context guard so the guard budgets the
+	// real cap.
+	body = clampMaxOutput(body, facts.MaxOutput)
+	if path == "/v1/responses" && upProto == config.ProtocolChat {
 		origLen := len(body)
 		if nb, ok := responsesToChat(body); ok {
 			body = nb
@@ -191,7 +188,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		// Truncate oldest-first (system + newest + tool-turn atomicity
 		// kept) so upstream never sees >max; reject only when a single
 		// turn alone exceeds the window.
-		if nb, trunc, over := enforceChatContextLimit(body, model); over != nil {
+		if nb, trunc, over := enforceChatContextLimitFacts(body, model, facts); over != nil {
 			writeContextOverflow(w, path, model, over)
 			rec.Status = http.StatusBadRequest
 			rec.Error = over.Error()
@@ -206,7 +203,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	} else if path == "/v1/responses" {
 		// Same guard for responses-native models (muse-spark, grok,
 		// gpt-5.6-luna): their input lists grow the same unbounded way.
-		if nb, trunc, over := enforceResponsesContextLimit(body, model); over != nil {
+		if nb, trunc, over := enforceResponsesContextLimitFacts(body, model, facts); over != nil {
 			writeContextOverflow(w, path, model, over)
 			rec.Status = http.StatusBadRequest
 			rec.Error = over.Error()
@@ -1035,7 +1032,13 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// converter speaks OpenAI chat only, so an Anthropic /v1/messages request
 	// never goes to it unless the client pinned Command Code itself.
 	canServe := func(a accounts.Account) bool {
-		return !(path == "/v1/messages" && a.Provider == config.ProviderCommandCode && home != config.ProviderCommandCode)
+		if path == "/v1/messages" && a.Provider == config.ProviderCommandCode && home != config.ProviderCommandCode {
+			return false
+		}
+		// A provider whose catalog says the model is not served over this
+		// endpoint at all (Unsupported) is skipped, never dispatched to.
+		_, err := config.ProtocolFor(a.Provider, model, path)
+		return !errors.Is(err, config.ErrUnsupportedProtocol)
 	}
 	// hasMore reports whether a later candidate can still be tried now. The
 	// router snapshot may lag the registry by a moment, so eligibility is
@@ -2298,6 +2301,19 @@ func writeRateLimitExceeded(w http.ResponseWriter, retryAfterSecs int) {
 		"error": map[string]any{
 			"type":    "RateLimitExceededError",
 			"message": fmt.Sprintf("user rate limit exceeded (retry in %ds)", retryAfterSecs),
+		},
+	})
+}
+
+// writeUnsupportedProtocol renders the refusal for a model that the proxy
+// cannot serve over the requested endpoint (400 invalid_request_error).
+func writeUnsupportedProtocol(w http.ResponseWriter, model, path string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"type":    "invalid_request_error",
+			"message": fmt.Sprintf("model %s is not served over %s", model, path),
 		},
 	})
 }

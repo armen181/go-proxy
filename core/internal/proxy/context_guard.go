@@ -73,7 +73,45 @@ const (
 // facts the admin/UI expose); DeepSeek V4 keeps the enforced 1000000
 // (per the live 400; normalized to 1000000 in the tables).
 func modelContextLimit(model string) int {
-	return config.ContextWindowFor(model)
+	return contextLimitOf(config.FactsFor(config.ProviderOpenCode, model))
+}
+
+// contextLimitOf is the guard budget source: the input limit when the catalog
+// publishes one (gpt-5.6-luna: 922k input inside a 1.05M window), else the
+// context window. 0 means unknown (no guard).
+func contextLimitOf(f config.Facts) int {
+	if f.InputLimit > 0 {
+		return f.InputLimit
+	}
+	return f.ContextWindow
+}
+
+// clampMaxOutput lowers any explicit output-token field above the model's
+// catalog cap (maxOut > 0) to that cap. Absent fields stay absent (the
+// upstream default applies); the body is returned unchanged when nothing
+// needs clamping.
+func clampMaxOutput(body []byte, maxOut int) []byte {
+	if maxOut <= 0 {
+		return body
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return body
+	}
+	changed := false
+	for _, k := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		if n := intAny(doc[k]); n > maxOut {
+			doc[k] = maxOut
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	if nb, err := json.Marshal(doc); err == nil {
+		return nb
+	}
+	return body
 }
 
 // estimateTextTokens approximates the token cost of a text string. ASCII
@@ -358,7 +396,13 @@ func groupChatUnits(msgs []any) (pinned []any, units []chatUnit) {
 // (body unchanged), (newBody, trunc, nil) when truncated, or
 // (nil, nil, over) when unsalvageable. Unknown models pass through.
 func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncation, *contextOverflow) {
-	limit := modelContextLimit(model)
+	return enforceChatContextLimitFacts(body, model, config.FactsFor(config.ProviderOpenCode, model))
+}
+
+// enforceChatContextLimitFacts is enforceChatContextLimit with the model's
+// facts already resolved for the provider that will serve the request.
+func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]byte, *contextTruncation, *contextOverflow) {
+	limit := contextLimitOf(f)
 	if limit <= 0 {
 		return body, nil, nil
 	}
@@ -645,7 +689,13 @@ func countRespItems(units []respUnit) int {
 // enforceResponsesContextLimit is the responses-shape counterpart of
 // enforceChatContextLimit (same contract).
 func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTruncation, *contextOverflow) {
-	limit := modelContextLimit(model)
+	return enforceResponsesContextLimitFacts(body, model, config.FactsFor(config.ProviderOpenCode, model))
+}
+
+// enforceResponsesContextLimitFacts is enforceResponsesContextLimit with the
+// model's facts already resolved for the serving provider.
+func enforceResponsesContextLimitFacts(body []byte, model string, f config.Facts) ([]byte, *contextTruncation, *contextOverflow) {
+	limit := contextLimitOf(f)
 	if limit <= 0 {
 		return body, nil, nil
 	}

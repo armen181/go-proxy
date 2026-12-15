@@ -479,10 +479,10 @@ func enrichOpenModelRows(models []upstream.Model) []map[string]any {
 		if m.OwnedBy != "" {
 			row["owned_by"] = m.OwnedBy
 		}
-		if m.Vision || config.ModelVision(m.ID) {
+		if m.Vision || config.VisionCapable(config.ProviderOpenCode, m.ID) {
 			row["vision"] = true
 		}
-		if ctx := config.ContextWindowFor(m.ID); ctx > 0 {
+		if ctx := config.FactsFor(config.ProviderOpenCode, m.ID).ContextWindow; ctx > 0 {
 			row["context_length"] = ctx
 		}
 		out = append(out, row)

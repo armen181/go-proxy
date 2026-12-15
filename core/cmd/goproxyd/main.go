@@ -347,6 +347,9 @@ func run() error {
 		vbEngine, vbEffort, vbLocal = vb.Engine, vb.Effort, vb.Local
 		vbProvider, vbVisionModel = vb.Provider, vb.VisionModel
 	}
+	// Command Code vision and context come from the GOAT builtin layer until a
+	// live Command catalog is installed (facts registry, Task 29).
+	config.SetBuiltinFacts(config.ProviderCommandCode, upstream.CommandBuiltinFacts())
 	visionBridge := vision.NewBridge(vision.Options{
 		Enabled:     vb != nil && vb.Enabled,
 		Engine:      vbEngine,
@@ -358,16 +361,14 @@ func run() error {
 		Command:     commandClient,
 		Accounts:    reg,
 		Cache:       vision.NewRecordCache(),
+		// Provider-scoped capability (Task 29): the route decides the provider,
+		// so the same bare name can be vision-capable on one route and
+		// text-only on another (OpenCode glm-5.3 is text-only).
+		VisionCapableRoute: visionCapableRoute,
+		// Engine selection and the pin check see bare names: OpenCode first,
+		// then the Command Code GOAT layer.
 		VisionCapable: func(bare string) bool {
-			for _, e := range commandClient.CommandCatalog() {
-				if e.Vision && upstream.NormalizeModelName(e.Slug) == upstream.NormalizeModelName(bare) {
-					return true
-				}
-			}
-			// Also check OpenCode live models vision flag.
-			// Use a short ctx; if fails, fall back to catalog only.
-			// This closure captures client; avoid blocking — best effort.
-			return false
+			return config.VisionCapable(config.ProviderOpenCode, bare) || config.VisionCapable(config.ProviderCommandCode, bare)
 		},
 	})
 	// Tool-result aging retention store (TOOL_RESULT_AGING_REQUIREMENTS.md
@@ -761,4 +762,20 @@ func saveState(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
 	if err := st.SaveState(out); err != nil {
 		log.Printf("goproxyd: save state: %v", err)
 	}
+}
+
+// visionCapableRoute reports whether a route model accepts image input. The
+// route prefix selects the provider (commandcode/, opencode-go/, open-design/);
+// bare ids are OpenCode routes.
+func visionCapableRoute(route string) bool {
+	p := config.ProviderOpenCode
+	switch {
+	case strings.HasPrefix(route, "commandcode/"):
+		p, route = config.ProviderCommandCode, strings.TrimPrefix(route, "commandcode/")
+	case strings.HasPrefix(route, "open-design/"):
+		p, route = config.ProviderOpenDesign, strings.TrimPrefix(route, "open-design/")
+	case strings.HasPrefix(route, "opencode-go/"):
+		route = strings.TrimPrefix(route, "opencode-go/")
+	}
+	return config.VisionCapable(p, route)
 }
