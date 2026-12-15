@@ -194,3 +194,52 @@ func TestSessionsAPICustomHours(t *testing.T) {
 		t.Fatalf("resume during the session's own window = %d", resp.StatusCode)
 	}
 }
+
+func TestSessionsDefaultsEndpoint(t *testing.T) {
+	always, _ := peak.Parse([]peak.WindowSpec{{Days: []string{"*"}, From: "00:00", To: "23:59"}}, nil)
+	ts, _ := buildSessionsAdmin(t, always)
+
+	resp := authReq(t, http.MethodPut, ts.URL+"/api/sessions/defaults", testToken, map[string]any{"pauseNewSessions": true})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT defaults = %d", resp.StatusCode)
+	}
+
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/sessions/defaults", testToken, nil)
+	var got struct {
+		PauseNewSessions bool `json:"pauseNewSessions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !got.PauseNewSessions {
+		t.Fatal("GET defaults should show pauseNewSessions true")
+	}
+
+	var list struct {
+		Defaults struct {
+			PauseNewSessions bool `json:"pauseNewSessions"`
+		} `json:"defaults"`
+	}
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/sessions", testToken, nil)
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !list.Defaults.PauseNewSessions {
+		t.Fatal("GET /api/sessions should carry defaults.pauseNewSessions true")
+	}
+
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/sessions/defaults", testToken, map[string]any{"pauseNewSessions": "yes please"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad body = %d, want 400", resp.StatusCode)
+	}
+
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/sessions/defaults", "", map[string]any{"pauseNewSessions": false})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no token = %d, want 401", resp.StatusCode)
+	}
+}

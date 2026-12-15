@@ -154,6 +154,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/state", s.auth(s.handleState))
 	mux.HandleFunc("/api/cache-guard", s.auth(s.handleCacheGuard))
 	mux.HandleFunc("/api/sessions", s.auth(s.handleSessions))
+	mux.HandleFunc("/api/sessions/defaults", s.auth(s.handleSessionDefaults))
 	mux.HandleFunc("/api/sessions/", s.auth(s.handleSessionItem))
 	mux.HandleFunc("/api/cache-guard/", s.auth(s.handleCacheGuardItem))
 	mux.HandleFunc("/api/events", s.auth(s.handleEvents))

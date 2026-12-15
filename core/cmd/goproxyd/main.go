@@ -231,6 +231,11 @@ func run() error {
 	// Recent opencode sessions (Sessions page, "Pause in peak hours"),
 	// persisted so names and switches survive restarts.
 	sessionReg := sessions.New(filepath.Join(*dataDir, "sessions.json"))
+	// New root sessions start paused when settings.peakHours.pauseNewSessions is on.
+	sessionReg.SetDefaultPause(func() bool {
+		cfg := live.Get()
+		return cfg.Settings.PeakHours != nil && cfg.Settings.PeakHours.PauseNewSessions
+	})
 	sessionStop := make(chan struct{})
 	defer close(sessionStop)
 	go sessionReg.RunFlusher(sessionStop, 5*time.Second)
