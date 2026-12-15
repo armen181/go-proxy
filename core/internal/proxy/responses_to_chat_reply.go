@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/store"
+
+	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
 // responsesUsageToTokens maps a responses `usage` object onto store.Tokens by
@@ -249,8 +251,9 @@ func translateResponsesStreamToChat(dst io.Writer, src io.Reader, model string) 
 			write(chatChunkFrame(id, created, model, map[string]any{"role": "assistant", "content": ""}, nil))
 		}
 	}
-	sc := &lineScanner{r: src}
-	sc.scan(func(line string) bool {
+	// A read error or an over-long line ends the scan; the !finished check
+	// below then reports the truncation to the client.
+	_, _ = upstream.ScanLines(src, func(line string) bool {
 		if !strings.HasPrefix(line, "data:") {
 			return false // event: lines, comments
 		}
