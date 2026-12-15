@@ -2,6 +2,8 @@ package upstream
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +18,17 @@ import (
 
 // openDesignModelsCacheTTL is how long the Open-Design catalog is cached.
 const openDesignModelsCacheTTL = 4 * time.Hour
+
+// openDesignKeyValidTTL is how long a successful per-key validation is trusted
+// before the account's own key is checked again.
+const openDesignKeyValidTTL = 15 * time.Minute
+
+// openDesignKeyFingerprint identifies a key in the validation cache without
+// keeping the key itself: the first 8 bytes of its SHA-256, hex-encoded.
+func openDesignKeyFingerprint(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
+}
 
 // OpenDesignClient talks to the Open-Design AMR link API
 // (https://amr-link.open-design.ai/v1), which is OpenAI-compatible:
@@ -41,6 +54,10 @@ type OpenDesignClient struct {
 	modelsMu  sync.RWMutex
 	models    []Model
 	modelsAt  time.Time
+	// validMu guards valid: key fingerprint -> time the key last passed a
+	// live check. Per key, so one account's catalog never vouches for another.
+	validMu sync.Mutex
+	valid   map[string]time.Time
 }
 
 // NewOpenDesignClient builds a client with default settings (TLS, no overall
@@ -202,7 +219,7 @@ func (c *OpenDesignClient) Control() *OpenDesignControlClient { return c.control
 // control-plane failure — the runtime account must not be demoted by a plane
 // the requests never touch.
 func (c *OpenDesignClient) UsageFor(ctx context.Context, acct quota.AccountRef) (quota.Usage, error) {
-	if _, err := c.Models(ctx, acct.Key); err != nil {
+	if err := c.validateKey(ctx, acct.Key); err != nil {
 		// A rejected runtime key is a real account failure.
 		return quota.Usage{}, err
 	}
@@ -210,6 +227,42 @@ func (c *OpenDesignClient) UsageFor(ctx context.Context, acct quota.AccountRef) 
 		return quota.Usage{Advisory: true, Unsupported: true}, nil
 	}
 	return c.control.UsageFor(ctx, acct)
+}
+
+// validateKey checks one account's own key against GET /v1/models, cached per
+// key for openDesignKeyValidTTL. It never reads the shared catalog cache: a
+// revoked key must not pass because another key warmed that cache.
+func (c *OpenDesignClient) validateKey(ctx context.Context, key string) error {
+	token := c.keyFor(key)
+	fp := openDesignKeyFingerprint(token)
+	c.validMu.Lock()
+	at, ok := c.valid[fp]
+	c.validMu.Unlock()
+	if ok && time.Since(at) < openDesignKeyValidTTL {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiURL("/v1/models"), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return ParseError(resp, body)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<20))
+	c.validMu.Lock()
+	if c.valid == nil {
+		c.valid = map[string]time.Time{}
+	}
+	c.valid[fp] = time.Now()
+	c.validMu.Unlock()
+	return nil
 }
 
 // NewInferenceRequest builds an outbound OpenAI-compatible request for the

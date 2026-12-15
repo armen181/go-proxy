@@ -70,7 +70,15 @@ func repairReasoningEffort(body []byte, allowed []string) ([]byte, string, bool)
 	if json.Unmarshal(body, &doc) != nil {
 		return nil, "", false
 	}
-	cur, _ := doc["reasoning_effort"].(string)
+	// Chat shape: top-level reasoning_effort. Responses shape: reasoning.effort.
+	holder := doc
+	field := "reasoning_effort"
+	if r, ok := doc["reasoning"].(map[string]any); ok {
+		if _, has := r["effort"]; has {
+			holder, field = r, "effort"
+		}
+	}
+	cur, _ := holder[field].(string)
 	cur = strings.ToLower(strings.TrimSpace(cur))
 	if cur == "" {
 		return nil, "", false
@@ -85,9 +93,9 @@ func repairReasoningEffort(body []byte, allowed []string) ([]byte, string, bool)
 		action = "dropped unsupported effort " + cur
 	}
 	if next == "" {
-		delete(doc, "reasoning_effort")
+		delete(holder, field)
 	} else {
-		doc["reasoning_effort"] = next
+		holder[field] = next
 	}
 	nb, err := json.Marshal(doc)
 	if err != nil {
