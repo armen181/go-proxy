@@ -127,6 +127,7 @@
     // The statistics auto-refresh timer only runs while the view is active.
     if (name !== 'statistics') stopStatsRefresh();
     if (name !== 'sessions') stopSessionsRefresh();
+    if (name !== 'dashboard') stopDashTimer();
     navItems.forEach(function (item) {
       var active = item.getAttribute('data-view') === name;
       item.classList.toggle('active', active);
@@ -454,7 +455,7 @@
   function showForceChangeModal(username, session) {
     var holder = document.createElement('div');
     holder.innerHTML =
-      '<p class="confirm-text" style="margin-bottom:12px">Default password detected. You must change it before continuing.</p>' +
+      '<p class="confirm-text mb-12">Default password detected. You must change it before continuing.</p>' +
       '<div class="field"><input type="password" id="force-current" class="field-input" value="admin" hidden></div>' +
       '<div class="field"><label class="field-label">New password</label><input type="password" id="force-new" class="field-input" placeholder="At least 8 characters, not \'admin\'" autocomplete="new-password"></div>' +
       '<div class="field"><label class="field-label">Confirm new password</label><input type="password" id="force-confirm" class="field-input" placeholder="Repeat new password" autocomplete="new-password"></div>' +
@@ -1069,9 +1070,9 @@
     var html = '<div class="view-header">' +
       '<div><h2>Dashboard</h2>' +
       '<p class="view-sub">Live quota overview for your provider accounts</p></div>' +
-      '<div class="view-actions" style="gap:8px">' +
-      '<select class="field-select" id="dash-preferred" title="Preferred account for un-pinned models" style="min-width:180px">' + prefOptions + '</select>' +
-      '<button class="btn btn-secondary" id="dash-recheck"><span>' + icon('refresh', 15) + '</span> Re-check</button>' +
+      '<div class="view-actions dash-actions">' +
+      '<select class="field-select dash-pref" id="dash-preferred" title="Preferred account for un-pinned models">' + prefOptions + '</select>' +
+      '<button class="btn btn-secondary dash-recheck" id="dash-recheck"><span>' + icon('refresh', 15) + '</span> Re-check</button>' +
       '</div></div>';
 
     if (!state.live) {
@@ -1082,6 +1083,7 @@
 
     html += '<div id="cg-banner">' + cacheGuardBannerInner(d) + '</div>';
     html += '<div id="sess-summary">' + sessionsSummaryHTML(d) + '</div>';
+    html += '<div class="today-strip" id="dash-today">' + todayStripInner(dashToday.data) + '</div>';
 
     var accounts = (d && d.accounts) || [];
     if (!accounts.length && !((d && d.groups) || []).length) {
@@ -1116,8 +1118,7 @@
       });
       html += '</div>';
     }
-    html += '<div class="card routing-summary"><span class="muted">' +
-      icon('split', 16) + ' ' + escapeHtml(state.routingSummary(d)) + '</span></div>';
+    html += '<div class="card routing-summary" id="dash-routing">' + dashRoutingHTML(d) + '</div>';
 
     // Live line (Phase 4): the last ~6 proxied requests, animated.
     html += '<div class="card live-card"><div class="card-header">' +
@@ -1141,39 +1142,114 @@
     return html;
   }
 
+  // dashRoutingHTML is the routing line: the existing routing wording, the
+  // account that will serve the next un-pinned request (estimated from the
+  // state snapshot) and a link to the Routing view.
+  function dashRoutingHTML(d) {
+    var next = nextAccountFor(d);
+    var nextHTML = '';
+    if (next && next.name) {
+      nextHTML = ' <span class="routing-next">Next request \u2192 <strong>' + escapeHtml(next.name) + '</strong>' +
+        (next.provider ? ' <span class="muted">(' + escapeHtml(next.provider) + ')</span>' : '') +
+        (next.note ? ' <span class="muted">' + escapeHtml(next.note) + '</span>' : '') + '</span>';
+    } else if (next) {
+      nextHTML = ' <span class="routing-next muted">' + escapeHtml(next.note) + '</span>';
+    }
+    return icon('split', 16) + ' <span class="routing-text">' + escapeHtml(state.routingSummary(d)) + '.</span>' +
+      nextHTML + ' <a class="routing-link" href="#/routing">Open Routing \u2192</a>';
+  }
+
+  // nextAccountFor estimates which account serves the next un-pinned request,
+  // mirroring the router's flat order: the preferred account first, then the
+  // global order. Strict pass = healthy and under the switch threshold; the
+  // fallback pass accepts an over-threshold account that is not hard-limited.
+  // Returns null when it cannot be known from the state.
+  function nextAccountFor(d) {
+    var r = d && d.routing;
+    if (!r) return null;
+    if (r.paused) return { name: '', note: 'routing is paused, requests are refused' };
+    var groups = (d.groups || []).filter(function (g) { return g.enabled && !g.paused; });
+    if (groups.length) return { name: '', note: 'depends on the model (provider groups decide)' };
+    var accs = d.accounts || [];
+    var byId = {};
+    accs.forEach(function (a) { byId[a.id] = a; });
+    var chain = [];
+    var seen = {};
+    var push = function (id) { if (byId[id] && !seen[id]) { seen[id] = true; chain.push(byId[id]); } };
+    if (r.preferred) push(r.preferred);
+    (r.order || []).forEach(push);
+    accs.forEach(function (a) { push(a.id); });
+    var hardOff = function (a) {
+      if (!a.enabled || a.invalid || a.noApiAccess) return true;
+      if (a.cooldownUntil && Date.parse(a.cooldownUntil) > Date.now()) return true;
+      return false;
+    };
+    var pick = null, soft = false;
+    for (var i = 0; i < chain.length && !pick; i++) {
+      var a = chain[i];
+      if (hardOff(a) || a.state === 'rate-limited') continue;
+      if (a.quotaAdvisory || a.state === 'ok' || a.state === 'unknown' || !a.state) pick = a;
+    }
+    if (!pick) {
+      for (var j = 0; j < chain.length && !pick; j++) {
+        if (!hardOff(chain[j]) && chain[j].state !== 'rate-limited') { pick = chain[j]; soft = true; }
+      }
+    }
+    if (!pick) return { name: '', note: 'no account can serve right now (all out of quota or benched)' };
+    var prov = pick.provider === 'commandcode' ? 'Command Code' : (pick.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go');
+    return { name: pick.name, provider: prov, note: soft ? '(over the switch threshold)' : '' };
+  }
+
   // liveRow renders one request line. The first row is the newest — it gets
   // the slide+fade enter animation when the request count changes.
   function liveRow(r, i) {
-    var ok = r.status >= 200 && r.status < 400;
-    var account = accountName(r);
-    var line = '<span class="live-lat">' + escapeHtml(FMT.latency(r.latencyMs)) + '</span> ' +
-      '<span class="live-model">' + escapeHtml(state.bareModel(r.model || '\u2014')) + '</span>' +
-      ' \u2192 <span class="live-acct">' + escapeHtml(account) + '</span> ' +
-      '<span class="live-mark ' + (ok ? 'ok' : 'err') + '">' + (ok ? '\u2713' : '\u2717') + '</span>' +
-      ' <span class="live-status">(' + escapeHtml(String(r.status)) + ')</span>';
+    var code = Number(r.status) || 0;
+    var ok = code >= 200 && code < 400;
+    var cancelled = code === 499;
+    var pillCls = ok ? 'st-ok' : (cancelled ? 'st-cancel' : 'st-err');
+    var pillTxt = String(r.status || '—') + (cancelled ? ' cancelled' : '');
+    var iso = r.time ? String(r.time) : '';
+    var line = '<span class="live-ago" data-ago="' + escapeHtml(iso) + '">' + escapeHtml(agoText(iso)) + '</span>' +
+      '<span class="st-pill ' + pillCls + '">' + escapeHtml(pillTxt) + '</span>' +
+      '<span class="live-model">' + escapeHtml(state.bareModel(r.model || '—')) + '</span>' +
+      ' → <span class="live-acct">' + escapeHtml(accountName(r)) + '</span>' +
+      ' <span class="live-lat">' + escapeHtml(FMT.latency(r.latencyMs)) + '</span>';
     var bits = [];
     if (r.tokens && (r.tokens.input || r.tokens.output)) {
-      var tokTxt = FMT.compact(r.tokens.input || 0) + ' in / ' + FMT.compact(r.tokens.output || 0) + ' out';
-      if (r.tokens.cached) tokTxt += ' \u00b7 ' + FMT.compact(r.tokens.cached) + ' cached';
-      bits.push('<span class="live-tokens">' + escapeHtml(tokTxt) + '</span>');
+      var tok = 'in ' + FMT.compact(r.tokens.input || 0);
+      if (r.tokens.cached) tok += ' · cached ' + FMT.compact(r.tokens.cached);
+      tok += ' · out ' + FMT.compact(r.tokens.output || 0);
+      bits.push('<span class="live-tokens">' + escapeHtml(tok) + '</span>');
     }
     if (r.estimatedCost) {
-      bits.push('<span class="live-cost">\u00b7 ' + escapeHtml(FMT.money(r.estimatedCost)) + '</span>');
+      bits.push('<span class="live-cost">' + escapeHtml(FMT.money(r.estimatedCost)) + '</span>');
     }
-    line += bits.join(' ');
-    var badges = '';
-    if (r.mirrored) badges += '<span class="badge badge-deepPurple">mirror</span>';
-    if (r.replayId) badges += '<span class="badge badge-teal">replay</span>';
-    if (r.cacheHit) badges += '<span class="badge badge-blueGrey">cache</span>';
-    if (badges) line += ' ' + badges;
-    if (r.error) line += '<span class="live-err">' + escapeHtml(r.error) + '</span>';
+    if (r.mirrored) bits.push('<span class="badge badge-deepPurple">mirror</span>');
+    if (r.replayId) bits.push('<span class="badge badge-teal">replay</span>');
+    if (r.cacheHit) bits.push('<span class="badge badge-blueGrey">cache</span>');
+    if (bits.length) line += '<span class="live-meta">' + bits.join(' ') + '</span>';
+    if (r.error) line += '<div class="live-err">' + escapeHtml(r.error) + '</div>';
     return '<div class="live-row' + (i === 0 ? ' live-row-enter' : '') + '" data-key="' + escapeHtml(reqKey(r)) + '" data-i="' + i + '">' + line + '</div>';
+  }
+
+  // agoText renders an ISO timestamp as a relative age: "12 s ago", "3 min
+  // ago", "2 h ago", then the local date. Refreshed by dashTick.
+  function agoText(iso) {
+    var t = Date.parse(iso || '');
+    if (!isFinite(t)) return '—';
+    var s = Math.floor((Date.now() - t) / 1000);
+    if (s < 0) s = 0;
+    if (s < 5) return 'just now';
+    if (s < 60) return s + ' s ago';
+    if (s < 3600) return Math.floor(s / 60) + ' min ago';
+    if (s < 86400) return Math.floor(s / 3600) + ' h ago';
+    return new Date(t).toLocaleString();
   }
 
   // accountName resolves a request's accountId to the display name (fallback
   // to the raw id, then "unknown").
   function accountName(r) {
-    if (!r.accountId) return 'unknown';
+    if (!r.accountId) return '\u2014';
     var a = state.accountById(r.accountId);
     return (a && a.name) ? a.name : r.accountId;
   }
@@ -1362,29 +1438,101 @@
     html += controlPlanLine(a);
     html += localUsageLine(a);
 
-    // Three gauges (5-hour / Weekly / Monthly) for the subscription providers;
-    // Open-Design's control plane reports only the 5-hour and 7-day windows, so
-    // it gets two (the monthly ring would otherwise read as a fake 0%). With no
-    // control key the reading is unsupported: no rings, just the note.
+    // Usage bars per window (5-hour / Weekly / Monthly; Open-Design reports only
+    // the 5-hour and 7-day windows). Open-Design shows its control-plane credits;
+    // the other providers show percent of the $ allowance. With no control key
+    // the reading is unsupported: no bars, just the note.
     var gaugesUnsupported = a.provider === 'open-design' && a.quota && a.quota.unsupported;
-    if (!gaugesUnsupported) {
-      html += '<div class="gauge-row">';
-      var gaugeWindows = (a.provider === 'open-design') ? ['rolling', 'weekly'] : ['rolling', 'weekly', 'monthly'];
-      gaugeWindows.forEach(function (name) {
-        var win = state.quotaWindow(a, name);
-        var level = FMT.quotaLevel(win.percent, win.status);
-        var est = FMT.dollarEstimate(win, name);
-        html += '<div class="gauge-cell">';
-        html += '<div class="gauge-wrap" data-gauge="' + name + '" data-percent="' + escapeHtml(String(win.percent || 0)) + '"></div>';
-        html += '<div class="gauge-label">' + FMT.windowLabel(name) + '</div>';
-        html += '<div class="gauge-est">' + (est ? escapeHtml(est) : '<span class="muted">\u2014</span>') + '</div>';
-        html += '<div class="gauge-count">' + escapeHtml(FMT.countdown(win.resetsAt)) + '</div>';
-        html += '</div>';
-      });
-      html += '</div>';
-    }
+    if (!gaugesUnsupported) html += accountWindowsHTML(a);
     html += '</div>';
     return html;
+  }
+
+  // accountWindows lists an account's usage windows for the account card.
+  // Each entry: label, percent, used/limit in the provider's unit (credits for
+  // Open-Design control windows, else $ of the allowance), resetsAt, and
+  // known=false when the account has no reading yet.
+  function accountWindows(a) {
+    var names = (a.provider === 'open-design') ? ['rolling', 'weekly'] : ['rolling', 'weekly', 'monthly'];
+    var ctl = (a.quota && a.quota.control && a.quota.control.windows) || [];
+    return names.map(function (name) {
+      var win = state.quotaWindow(a, name);
+      var w = { name: name, label: FMT.windowLabel(name), unit: 'usd', percent: 0, used: 0, limit: 0, resetsAt: '', known: false, status: win.status };
+      var cw = null;
+      if (a.provider === 'open-design') {
+        var want = name === 'rolling' ? 18000 : 604800;
+        ctl.forEach(function (c) { if (c && c.durationSeconds === want) cw = c; });
+      }
+      if (cw && cw.limitCredits > 0) {
+        w.unit = 'credits';
+        w.used = Number(cw.usedCredits) || 0;
+        w.limit = Number(cw.limitCredits) || 0;
+        w.percent = Number(cw.percent) || 0;
+        w.resetsAt = cw.resetsAt || '';
+        w.known = true;
+      } else {
+        w.percent = Number(win.percent) || 0;
+        w.resetsAt = win.resetsAt || '';
+        if (a.provider === 'open-design') {
+          // Control windows missing: percent only (no credit total to show).
+          w.unit = 'percent';
+          w.known = !!cw || hasResetAt(w.resetsAt) || w.percent > 0;
+        } else {
+          var allow = FMT.effectiveAllowance(win, name);
+          w.limit = allow;
+          w.used = allow * w.percent / 100;
+          w.known = hasResetAt(w.resetsAt) || w.percent > 0;
+        }
+      }
+      return w;
+    });
+  }
+
+  // hasResetAt: a real reset timestamp (the zero time means "never polled").
+  function hasResetAt(iso) {
+    var t = Date.parse(iso || '');
+    return isFinite(t) && t > 0;
+  }
+
+  // accountWindowsHTML renders the usage bars: "used / limit" in the provider's
+  // unit, the bar, and "resets in …" (exact local time in the tooltip).
+  function accountWindowsHTML(a) {
+    var rows = accountWindows(a).map(function (w) {
+      if (!w.known) {
+        return '<div class="win-row win-unknown"><div class="win-head"><span class="win-label">' +
+          escapeHtml(w.label) + '</span><span class="win-val">no reading yet</span></div></div>';
+      }
+      var pct = Math.max(0, Math.min(100, w.percent));
+      var val;
+      if (w.unit === 'credits') val = FMT.compact(w.used) + ' / ' + FMT.compact(w.limit) + ' credits';
+      else if (w.unit === 'percent') val = Math.round(pct) + '%';
+      else val = usd(w.used) + ' / ' + usd(w.limit);
+      var lvl = FMT.quotaLevel(pct, w.status);
+      var reset = '';
+      if (hasResetAt(w.resetsAt)) {
+        reset = '<span class="win-reset" data-reset-at="' + escapeHtml(w.resetsAt) + '" title="' +
+          escapeHtml(new Date(w.resetsAt).toLocaleString()) + '">' + escapeHtml(FMT.countdown(w.resetsAt)) + '</span>';
+      }
+      return '<div class="win-row"><div class="win-head"><span class="win-label">' + escapeHtml(w.label) +
+        '</span><span class="win-val">' + escapeHtml(val) + '</span></div>' +
+        '<div class="win-bar"><div class="win-fill win-' + lvl + '" data-percent="' + escapeHtml(String(pct)) + '"></div></div>' +
+        '<div class="win-foot">' + reset + '<span class="win-pct">' + Math.round(pct) + '%</span></div></div>';
+    });
+    return '<div class="win-list">' + rows.join('') + '</div>';
+  }
+
+  // usd formats a dollar amount for a usage bar (no em-dash for zero).
+  function usd(x) {
+    var v = Number(x) || 0;
+    return '$' + (v % 1 === 0 ? v.toFixed(0) : v.toFixed(2));
+  }
+
+  // mountBars sets each .win-fill width from its data-percent. Width is set
+  // through the CSSOM (not a style attribute), which the CSP allows.
+  function mountBars(root) {
+    $$('.win-fill', root).forEach(function (el) {
+      el.style.width = (Number(el.getAttribute('data-percent')) || 0) + '%';
+    });
   }
 
   // benchLine shows an account the proxy took out of rotation after it
@@ -1454,7 +1602,7 @@
     // Aggregate windows: summed spend per window (total across members) plus
     // the max percent (most-loaded member — the switch-threshold view).
     var windows = ['rolling', 'weekly', 'monthly'];
-    var html = '<div class="' + cls + '" data-gid="' + escapeHtml(g.id) + '" data-action="grp-open" title="Show group members" style="cursor:pointer">';
+    var html = '<div class="' + cls + '" data-gid="' + escapeHtml(g.id) + '" data-action="grp-open" title="Show group members">';
     html += '<div class="account-head">' +
       '<div class="account-name-wrap"><span class="account-name">' + escapeHtml(g.name) + '</span> ' + chips + '</div>' +
       '<div class="account-head-right">' +
@@ -1557,8 +1705,9 @@
         if (grp) openGroupMembersPopup(grp);
       });
     });
-    // Mount gauges.
+    // Mount gauges and usage bars.
     $$('#view .gauge-wrap').forEach(mountGauge);
+    mountBars($('#view'));
   }
 
   // mountGauge renders one gauge SVG into a .gauge-wrap from its data-percent.
@@ -1689,17 +1838,19 @@
       fresh._fp = html;
       el.replaceWith(fresh);
       $$('.gauge-wrap', fresh).forEach(mountGauge);
+      mountBars(fresh);
     });
     patchLiveRows(d);
-    // Routing summary line (icon + text).
-    var rs = $('.routing-summary .muted', viewEl);
+    // Routing summary line (wording + next account).
+    var rs = $('#dash-routing', viewEl);
     if (rs) {
-      var sum = icon('split', 16) + ' ' + escapeHtml(state.routingSummary(d));
+      var sum = dashRoutingHTML(d);
       if (rs._fp !== sum) {
         rs._fp = sum;
         rs.innerHTML = sum;
       }
     }
+    patchTodayStrip();
     return true;
   }
 
@@ -1763,6 +1914,80 @@
     lastLiveCount = reqs.length;
   }
 
+  // ------------------------------------------------------------------
+  // Dashboard "Today" strip + timers. The strip reads GET /api/stats?hours=24
+  // at most every 15 s while the dashboard is visible; a 5 s tick keeps the
+  // relative times ("12 s ago", "resets in 2h 10m") current in place.
+  // ------------------------------------------------------------------
+  var dashToday = { data: null, at: 0, inflight: null, fp: '' };
+  var dashTimer = null;
+  var DASH_STATS_EVERY = 15000;
+
+  // todayStripInner renders the five 24 h tiles; each links to Statistics.
+  function todayStripInner(s) {
+    var v = s || null;
+    var tile = function (label, value, cls) {
+      return '<a class="today-tile' + (cls ? ' ' + cls : '') + '" href="#/statistics" title="Open Statistics">' +
+        '<span class="today-label">' + escapeHtml(label) + '</span>' +
+        '<span class="today-val">' + escapeHtml(value) + '</span></a>';
+    };
+    if (!v) {
+      return tile('Requests', '…') + tile('Tokens', '…') + tile('Failed', '…') +
+        tile('Speed', '…') + tile('Est. cost', '…');
+    }
+    var speed = (v.speedSamples > 0 && v.speedTps > 0) ? Math.round(v.speedTps) + ' tok/s' : '—';
+    return tile('Requests (24 h)', FMT.compact(v.totalRequests || 0)) +
+      tile('Tokens', FMT.compact(v.totalTokens || 0)) +
+      tile('Failed', FMT.compact(v.errorRequests || 0), (v.errorRequests || 0) > 0 ? 'today-bad' : '') +
+      tile('Speed', speed) +
+      tile('Est. cost', FMT.money(v.estimatedCost || 0));
+  }
+
+  // patchTodayStrip rewrites the strip only when its markup changed.
+  function patchTodayStrip() {
+    var el = $('#dash-today', viewEl);
+    if (!el) return;
+    var h = todayStripInner(dashToday.data);
+    if (el._fp !== h) { el._fp = h; el.innerHTML = h; }
+  }
+
+  // fetchToday loads the 24 h aggregate (shared while in flight).
+  function fetchToday() {
+    if (dashToday.inflight) return dashToday.inflight;
+    dashToday.at = Date.now();
+    var p = api.get('/api/stats', { query: { hours: 24 }, quiet: true }).then(function (r) {
+      dashToday.data = (r && r.stats) || dashToday.data;
+      if (CURRENT_VIEW === 'dashboard') patchTodayStrip();
+    }).catch(function () { /* keep the last values */ }).then(function () {
+      dashToday.inflight = null;
+    });
+    dashToday.inflight = p;
+    return p;
+  }
+
+  // dashTick refreshes relative times in place and fetches the 24 h stats at
+  // most every 15 s.
+  function dashTick() {
+    if (document.hidden || CURRENT_VIEW !== 'dashboard') return;
+    $$('.live-ago', viewEl).forEach(function (el) {
+      el.textContent = agoText(el.getAttribute('data-ago'));
+    });
+    $$('.win-reset', viewEl).forEach(function (el) {
+      el.textContent = FMT.countdown(el.getAttribute('data-reset-at'));
+    });
+    if (Date.now() - dashToday.at >= DASH_STATS_EVERY) fetchToday();
+  }
+
+  function startDashTimer() {
+    stopDashTimer();
+    dashTimer = setInterval(dashTick, 5000);
+    if (Date.now() - dashToday.at >= DASH_STATS_EVERY) fetchToday();
+  }
+
+  function stopDashTimer() {
+    if (dashTimer) { clearInterval(dashTimer); dashTimer = null; }
+  }
+
   // The live-row enter animation fires only when a NEW request arrives (the
   // request count grew); a plain re-render must not replay it.
   var lastLiveCount = 0;
@@ -1781,6 +2006,7 @@
     }
     wireDashboard();
     stampDashboardCards(d); // fingerprints for the live patcher
+    startDashTimer();
   });
 
   registerView('statistics', renderStatisticsView);
@@ -2682,7 +2908,7 @@
     if (gv && gv.enabled) {
       var note = document.createElement('div');
       note.innerHTML = '<p class="confirm-text">VPN is managed globally. Disable Global VPN in Settings to configure per-account VPN.</p>' +
-        '<div class="setting-note muted" style="margin-top:8px">Global: ' + escapeHtml(gv.authUser || '') + ' \u00b7 ' + (gv.hasAuth ? 'credentials saved' : 'no credentials') + '</div>' +
+        '<div class="setting-note muted mt-8">Global: ' + escapeHtml(gv.authUser || '') + ' \u00b7 ' + (gv.hasAuth ? 'credentials saved' : 'no credentials') + '</div>' +
         (function () {
           var vs2 = (state.vpnFor ? state.vpnFor(acct.id) : null) || (state.data && state.data.vpn ? state.data.vpn[acct.id] : null);
           if (!vs2) return '';
@@ -2713,10 +2939,10 @@
     holder.innerHTML =
       '<div class="field"><label class="field-label">VPN for ' + escapeHtml(acct.name) + ' — status: ' + statusHtml + '</label></div>' +
       '<div class="field"><label class="field-label">Enabled</label>' +
-      '<label class="switch" style="display:inline-flex;align-items:center;gap:8px"><input type="checkbox" id="vpn-enabled"' + (vpn.enabled ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<label class="switch switch-inline"><input type="checkbox" id="vpn-enabled"' + (vpn.enabled ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<div class="field"><label class="field-label">OVPN file (.ovpn)</label>' +
       '<div class="setting-note muted" id="vpn-ovpn-label">' + escapeHtml(ovpnLabel) + '</div>' +
-      '<input type="file" id="vpn-ovpn-file" accept=".ovpn" style="margin-top:6px;max-width:100%">' +
+      '<input type="file" id="vpn-ovpn-file" accept=".ovpn" class="file-input-vpn">' +
       '<div class="setting-note muted" id="vpn-ovpn-picked" hidden></div></div>' +
       '<div class="field"><label class="field-label">Auth user</label>' +
       '<input type="text" class="field-input" id="vpn-auth-user" placeholder="Nord service username" autocomplete="off"></div>' +
@@ -2937,13 +3163,13 @@
               (isEdit ? 'Leave blank to keep the current key' : (state2.provider === 'commandcode' ? 'Command Code API key' : (state2.provider === 'open-design' ? 'Open-Design API token (sk-amr-\u2026)' : 'sk-\u2026 (OpenCode Go subscription key)'))) +
               '" value="' + escapeHtml(state2.key) + '">' +
               (state2.provider === 'open-design'
-                ? '<label class="field-label" style="margin-top:14px">Control key <span class="muted">(optional \u2014 Coding Plan usage)</span></label>' +
+                ? '<label class="field-label mt-14">Control key <span class="muted">(optional \u2014 Coding Plan usage)</span></label>' +
                   '<input type="password" class="field-input" id="wiz-control-key" autocomplete="new-password" placeholder="' +
                   (isEdit && acct.controlKeySet ? 'Leave blank to keep the current control key' : 'vela_ctrl_\u2026 from the CLI sign-in') +
                   '" value="' + escapeHtml(state2.controlKey) + '">' +
                   '<p class="wiz-hint">Reads the 5-hour / 7-day allowance from amr-api.open-design.ai. It is never sent to the model endpoint; without it, quota is shown as unsupported.</p>' +
                   (isEdit && acct.controlKeySet
-                    ? '<label class="wiz-hint" style="display:flex;gap:8px;align-items:center;margin-top:8px">' +
+                    ? '<label class="wiz-hint wiz-hint-row">' +
                       '<input type="checkbox" id="wiz-clear-control-key"' + (state2.clearControlKey ? ' checked' : '') + '> Remove the stored control key</label>'
                     : '')
                 : '') +
