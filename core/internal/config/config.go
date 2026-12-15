@@ -9,10 +9,11 @@
 package config
 
 import (
-	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -669,28 +670,36 @@ func (c *Config) Normalize() *Config {
 	if c.Prices == nil {
 		c.Prices = DefaultPriceTable()
 	}
-	// Deduplicate account IDs and fill missing IDs.
+	// Account ids. An empty or invalid id is replaced by an id derived from
+	// the account itself (stable across loads, so it survives a restart) and
+	// references to the old id (routing chains, group members) are remapped.
+	// Only a true duplicate id drops the account.
+	idRemap := map[string]string{}
 	seen := map[string]bool{}
-	kept := c.Accounts[:0]
+	keptAccounts := make([]Account, 0, len(c.Accounts))
 	for _, a := range c.Accounts {
-		if a.ID == "" || seen[a.ID] {
+		a.ControlKey = strings.TrimSpace(a.ControlKey)
+		// Default the provider to opencode (backward-compatible).
+		if a.Provider == "" {
+			a.Provider = ProviderOpenCode
+		}
+		oldID := a.ID
+		if oldID == "" || !accountIDPattern.MatchString(oldID) {
+			a.ID = derivedAccountID(a, oldID)
+		}
+		if oldID != "" && oldID != a.ID {
+			if _, ok := idRemap[oldID]; !ok {
+				idRemap[oldID] = a.ID
+			}
+		}
+		if seen[a.ID] {
+			log.Printf("config: dropped duplicate account id %s", a.ID)
 			continue
 		}
 		seen[a.ID] = true
-		a.ControlKey = strings.TrimSpace(a.ControlKey)
-		kept = append(kept, a)
+		keptAccounts = append(keptAccounts, a)
 	}
-	c.Accounts = kept
-	// Fill missing account IDs (stable-ish generated ids).
-	for i := range c.Accounts {
-		if c.Accounts[i].ID == "" {
-			c.Accounts[i].ID = newID()
-		}
-		// Default the provider to opencode (backward-compatible).
-		if c.Accounts[i].Provider == "" {
-			c.Accounts[i].Provider = ProviderOpenCode
-		}
-	}
+	c.Accounts = keptAccounts
 	// Per-account VPN: truncate OVPN >64KB.
 	for i := range c.Accounts {
 		if c.Accounts[i].VPN != nil && len(c.Accounts[i].VPN.OVPN) > 64*1024 {
@@ -705,65 +714,71 @@ func (c *Config) Normalize() *Config {
 			// keep creds but disabled — no validation
 		}
 	}
-	// Fill missing user IDs and drop users without a token hash.
+	// Users: an id-less user gets a stable id derived from its token hash.
+	// Only a true duplicate id drops the user; users without a token hash
+	// cannot authenticate and are dropped (sanitized exports).
 	seenUsers := map[string]bool{}
-	keptUsers := c.Users[:0]
+	keptUsers := make([]User, 0, len(c.Users))
 	for _, u := range c.Users {
 		if u.TokenHash == "" {
 			continue
 		}
-		if u.ID == "" || seenUsers[u.ID] {
+		if u.ID == "" {
+			u.ID = "user-" + hashID("user-id|"+u.TokenHash)
+		}
+		if seenUsers[u.ID] {
+			log.Printf("config: dropped duplicate user id %s", u.ID)
 			continue
 		}
 		seenUsers[u.ID] = true
 		keptUsers = append(keptUsers, u)
 	}
 	c.Users = keptUsers
-	for i := range c.Users {
-		if c.Users[i].ID == "" {
-			c.Users[i].ID = "user-" + randHexID()
-		}
-	}
-	// Provider groups: fill missing ids first (dedupe needs a stable key),
-	// then dedupe ids, trim names and drop empty/non-existent member accounts.
-	for i := range c.Groups {
-		if c.Groups[i].ID == "" {
-			c.Groups[i].ID = "grp-" + randHexID()
-		}
-	}
+	// Provider groups: an id-less group gets a stable id derived from its name;
+	// member ids follow the account id remap; unknown members are dropped.
 	seenGroups := map[string]bool{}
-	keptGroups := c.Groups[:0]
+	keptGroups := make([]ProviderGroup, 0, len(c.Groups))
 	for _, g := range c.Groups {
+		g.Name = strings.TrimSpace(g.Name)
+		if g.ID == "" {
+			g.ID = "grp-" + hashID("group-id|"+g.Name)
+		}
 		if seenGroups[g.ID] {
+			log.Printf("config: dropped duplicate group id %s", g.ID)
 			continue
 		}
-		g.Name = strings.TrimSpace(g.Name)
-		kept := g.Accounts[:0]
+		members := make([]string, 0, len(g.Accounts))
 		for _, id := range g.Accounts {
-			if seen[id] && !containsString(kept, id) {
-				kept = append(kept, id)
+			if mapped, ok := idRemap[id]; ok {
+				id = mapped
+			}
+			if seen[id] && !containsString(members, id) {
+				members = append(members, id)
 			}
 		}
-		g.Accounts = kept
+		g.Accounts = members
 		keptGroups = append(keptGroups, g)
 		seenGroups[g.ID] = true
 	}
 	c.Groups = keptGroups
-	// Routing: drop unknown account ids from chains; drop empty chains.
-	// This prevents a deleted account from permanently blocking every
+	// Routing: remap account ids, drop unknown ids from chains and drop empty
+	// chains. This prevents a deleted account from permanently blocking every
 	// Live.Update (Validate would reject the ghost).
-	keptRules := c.Routing[:0]
+	keptRules := make([]RoutingRule, 0, len(c.Routing))
 	for _, r := range c.Routing {
-		kept := r.Chain[:0]
+		chain := make([]string, 0, len(r.Chain))
 		for _, id := range r.Chain {
-			if seen[id] && !containsString(kept, id) {
-				kept = append(kept, id)
+			if mapped, ok := idRemap[id]; ok {
+				id = mapped
+			}
+			if seen[id] && !containsString(chain, id) {
+				chain = append(chain, id)
 			}
 		}
-		if len(kept) == 0 {
+		if len(chain) == 0 {
 			continue
 		}
-		r.Chain = kept
+		r.Chain = chain
 		keptRules = append(keptRules, r)
 	}
 	c.Routing = keptRules
@@ -1137,20 +1152,26 @@ func containsString(xs []string, s string) bool {
 // encrypted with AES-256-GCM (key = Argon2id(password, random salt));
 // otherwise it is stored as plain JSON.
 func (c *Config) Save(path, password string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	// Saves are serialized process-wide: concurrent callers (admin API, poller,
+	// daemon startup) must never interleave their temp files or renames.
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := Marshal(c, password)
 	if err != nil {
 		return err
 	}
-	// Atomic write: temp file + fsync + rename. A crash/power loss mid-write
-	// must never leave a torn config.json (the only copy of the account keys).
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	// Atomic write: unique temp file (0600) + fsync + rename, then fsync the
+	// directory. A crash or power loss mid-write must never leave a torn
+	// config.json (the only copy of the account keys).
+	f, err := os.CreateTemp(dir, ".config-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		os.Remove(tmp)
@@ -1165,8 +1186,25 @@ func (c *Config) Save(path, password string) error {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	// Best-effort backup of the previous file (the last good copy).
+	if prev, err := os.ReadFile(path); err == nil {
+		if err := os.WriteFile(path+".bak", prev, 0o600); err == nil {
+			_ = os.Chmod(path+".bak", 0o600)
+		}
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	return nil
 }
+
+// saveMu serializes Config.Save for the whole process.
+var saveMu sync.Mutex
 
 // Load reads the config at path. See Save for the plaintext/encrypted modes.
 func Load(path, password string) (*Config, error) {
@@ -1233,14 +1271,18 @@ func (l *LiveConfig) Update(fn func(*Config) error) (*Config, error) {
 		return nil, err
 	}
 	l.cfg = cp
-	return cp, nil
+	return cloneConfig(cp), nil
 }
 
 func cloneConfig(c *Config) *Config {
 	cp := *c
 	cp.Accounts = append([]Account(nil), c.Accounts...)
 	cp.Users = append([]User(nil), c.Users...)
-	cp.Routing = append([]RoutingRule(nil), c.Routing...)
+	cp.Routing = make([]RoutingRule, len(c.Routing))
+	for i, r := range c.Routing {
+		cp.Routing[i] = r
+		cp.Routing[i].Chain = append([]string(nil), r.Chain...)
+	}
 	cp.APITokens = append([]APIToken(nil), c.APITokens...)
 	cp.Groups = make([]ProviderGroup, len(c.Groups))
 	for i, g := range c.Groups {
@@ -1280,6 +1322,39 @@ func cloneConfig(c *Config) *Config {
 			cp.Accounts[i].VPN = &nv
 		}
 	}
+	for i := range cp.Users {
+		cp.Users[i].AllowedModels = append([]string(nil), c.Users[i].AllowedModels...)
+		cp.Users[i].DeniedModels = append([]string(nil), c.Users[i].DeniedModels...)
+	}
+	cp.Settings.AllowedHosts = append([]string(nil), c.Settings.AllowedHosts...)
+	cp.Settings.RedactPatterns = append([]string(nil), c.Settings.RedactPatterns...)
+	cp.Settings.WebhookEvents = append([]string(nil), c.Settings.WebhookEvents...)
+	if c.Settings.Notifications != nil {
+		v := *c.Settings.Notifications
+		cp.Settings.Notifications = &v
+	}
+	if c.Settings.CrossProviderFailover != nil {
+		v := *c.Settings.CrossProviderFailover
+		cp.Settings.CrossProviderFailover = &v
+	}
+	if c.Settings.CacheGuard != nil {
+		cg := *c.Settings.CacheGuard
+		if cg.Enabled != nil {
+			v := *cg.Enabled
+			cg.Enabled = &v
+		}
+		cp.Settings.CacheGuard = &cg
+	}
+	if c.Settings.PeakHours != nil {
+		ph := *c.Settings.PeakHours
+		ph.Models = append([]string(nil), c.Settings.PeakHours.Models...)
+		ph.Windows = make([]PeakWindow, len(c.Settings.PeakHours.Windows))
+		for i, w := range c.Settings.PeakHours.Windows {
+			w.Days = append([]string(nil), w.Days...)
+			ph.Windows[i] = w
+		}
+		cp.Settings.PeakHours = &ph
+	}
 	prices := make(PriceTable, len(c.Prices))
 	for k, v := range c.Prices {
 		prices[k] = v
@@ -1288,20 +1363,19 @@ func cloneConfig(c *Config) *Config {
 	return &cp
 }
 
-// newID returns a collision-resistant account id. The old time-modulo scheme
-// wrapped every 0.1 ms — two accounts created in the same slice collided and
-// one silently overwrote the other (its key lost on the next save).
-func newID() string {
-	return "acct-" + randHexID()
+// hashID returns 16 hex chars derived from seed. Used for ids that must be
+// the same on every load of the same content (unlike randHexID).
+func hashID(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	return hex.EncodeToString(sum[:8])
 }
 
-// randHexID returns 16 hex chars from crypto/rand.
-func randHexID() string {
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		// crypto/rand failure is effectively impossible; fall back to time
-		// (still better than modulo collisions for a single process).
-		return fmt.Sprintf("%016x", time.Now().UnixNano())
+// derivedAccountID is the stable replacement for an empty or invalid account
+// id: empty ids derive from the account's identity (provider, name, key),
+// invalid ids from the old id itself.
+func derivedAccountID(a Account, oldID string) string {
+	if oldID != "" {
+		return "acct-" + hashID("account-id|"+oldID)
 	}
-	return hex.EncodeToString(b)
+	return "acct-" + hashID("account|"+string(a.Provider)+"|"+a.Name+"|"+a.Key)
 }

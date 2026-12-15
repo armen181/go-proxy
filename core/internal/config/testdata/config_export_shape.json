@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "accounts": [
+    {"id": "acct-a1b2c3", "name": "OpenCode Work", "key": "sk-test-oc-1", "enabled": true, "provider": "opencode"},
+    {"id": "acct-d4e5f6", "name": "OpenCode Spare", "key": "sk-test-oc-2", "enabled": true, "provider": "opencode",
+     "vpn": {"enabled": false}},
+    {"id": "acct-cc0001", "name": "Command Code GOAT", "key": "sk-test-cc-1", "enabled": true, "provider": "commandcode"},
+    {"id": "od-control-1", "name": "Open Design", "key": "sk-amr-test-1", "enabled": true, "provider": "open-design",
+     "controlKey": "vela_ctrl_test_1"}
+  ],
+  "users": [
+    {"id": "user-alice0001", "name": "Alice", "tokenHash": "aba1dbee087739988c936a710bdf778cc032e4dbe59ad4a529286c461dfe4c61", "enabled": true,
+     "createdAt": "2026-11-01T10:00:00Z", "monthlyBudget": 25.5, "rpm": 30, "tpm": 90000,
+     "allowedModels": ["deepseek-v4-flash", "glm-5.2"], "deniedModels": ["gpt-5.6-luna"]}
+  ],
+  "apiTokens": [
+    {"id": "dev-phone01", "name": "Phone", "prefix": "gpx_ab12", "hash": "ed4a882eb4e843c8168070e6c98effad7a7cd8fd4d9d4499bb826770c9a7e467",
+     "createdAt": "2026-12-01T08:30:00Z", "lastUsedAt": "2026-12-15T21:05:00Z"}
+  ],
+  "routing": [
+    {"model": "deepseek-v4-flash", "chain": ["acct-cc0001", "acct-a1b2c3"]},
+    {"model": "*", "chain": ["acct-a1b2c3", "acct-d4e5f6"]}
+  ],
+  "groups": [
+    {"id": "grp-pool0001", "name": "Main pool", "accounts": ["acct-a1b2c3", "acct-d4e5f6"],
+     "models": ["glm-5.2"], "enabled": true, "paused": false}
+  ],
+  "settings": {
+    "proxyPort": 4880,
+    "adminPort": 4881,
+    "switchThreshold": 0.9,
+    "pollIntervalSec": 60,
+    "notifications": true,
+    "allowedHosts": ["example.invalid"],
+    "crossProviderFailover": true,
+    "cacheGuard": {"enabled": true, "threshold": 10, "window": 20, "minInputTokens": 50000, "missRatio": 0.5},
+    "peakHours": {"windows": [{"days": ["mon", "tue"], "from": "13:00", "to": "19:00"}],
+                  "models": ["deepseek-v4-flash"], "pauseNewSessions": true},
+    "bodiesRetentionHours": 24,
+    "redactEnabled": true,
+    "redactPatterns": ["secret-[0-9]+"],
+    "redactReplacement": "[redacted]",
+    "webhookURL": "https://hooks.example.invalid/goproxy",
+    "webhookEvents": ["all.limited"],
+    "trayEnabled": true
+  },
+  "prices": {
+    "deepseek-v4-flash": {"model": "deepseek-v4-flash", "in": 0.15, "out": 0.6, "cacheRead": 0.003, "cacheWrite": 0, "u": 60}
+  },
+  "adminAuth": {"passwordHash": "AAECAw==", "salt": "AAECAwQFBgcICQoLDA0ODw=="}
+}
