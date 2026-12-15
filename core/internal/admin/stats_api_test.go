@@ -124,3 +124,28 @@ func TestStatsSeriesEndpoint(t *testing.T) {
 		t.Fatalf("unauthenticated series = %d, want 401", resp.StatusCode)
 	}
 }
+
+// A session's chart covers its own active span (from/to), not the page window.
+func TestStatsSeriesFromTo(t *testing.T) {
+	now := time.Now().Truncate(time.Minute)
+	ts, _ := statsAdmin(t, rec(now.Add(-50*time.Minute), "ses_p", "", "u1"), rec(now.Add(-20*time.Minute), "ses_p", "", "u1"))
+	var out struct {
+		Series struct {
+			BucketSeconds int64 `json:"bucketSeconds"`
+			Buckets       []struct {
+				Requests int `json:"requests"`
+			} `json:"buckets"`
+		} `json:"series"`
+	}
+	from, to := now.Add(-50*time.Minute).UTC().Format(time.RFC3339), now.Add(-19*time.Minute).UTC().Format(time.RFC3339)
+	if code := getJSON(t, ts.URL+"/api/stats/series?hours=168&sessionId=ses_p&from="+from+"&to="+to, &out); code != 200 {
+		t.Fatalf("GET = %d", code)
+	}
+	n := 0
+	for _, b := range out.Series.Buckets {
+		n += b.Requests
+	}
+	if out.Series.BucketSeconds != 120 || len(out.Series.Buckets) < 15 || len(out.Series.Buckets) > 17 || n != 2 {
+		t.Fatalf("span series: %d buckets of %ds with %d requests; want ~16 of 120s with 2", len(out.Series.Buckets), out.Series.BucketSeconds, n)
+	}
+}

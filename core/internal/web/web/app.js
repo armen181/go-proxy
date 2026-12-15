@@ -5047,20 +5047,56 @@
   }
 
   // ------------------------------------------------------------------
-  // Statistics (Phase 4)
+  // Statistics: summary cards, activity chart, sessions / models / users.
+  // Data: GET /api/stats (aggregates) + GET /api/stats/series (chart), both
+  // for the selected window and user. Refreshed every 5 s while visible;
+  // sections are patched only when their HTML changes (no flicker).
   // ------------------------------------------------------------------
 
-  // statsState holds the statistics view's fetch cache + the active hours
-  // window. The 2s auto-refresh interval is cleared on navigation.
   var statsState = {
     hours: 24,
+    userId: '',
+    metric: 'tokens',
+    sort: { key: 'tokens', dir: -1 },
     data: null,
+    series: null,
+    error: '',
     timer: null,
-    userSel: null,
-    modelSel: null
+    inflight: null
   };
 
-  // stopStatsRefresh cancels the 2s auto-refresh timer (called on nav away).
+  // STATS_METRICS are the activity chart's views. Layers stack bottom-up;
+  // token layers are disjoint (new input + cached input + output).
+  var STATS_METRICS = {
+    tokens: {
+      label: 'Tokens',
+      layers: [
+        { key: 'cached', label: 'Cached input', cls: 'bar-cached', sw: 'sw-cached' },
+        { key: 'freshInput', label: 'New input', cls: 'bar-fresh', sw: 'sw-fresh' },
+        { key: 'output', label: 'Output', cls: 'bar-out', sw: 'sw-out' }
+      ],
+      format: function (v) { return FMT.compact(Math.round(v)); }
+    },
+    output: {
+      label: 'Output',
+      layers: [{ key: 'output', label: 'Output tokens', cls: 'bar-out', sw: 'sw-out' }],
+      format: function (v) { return FMT.compact(Math.round(v)); }
+    },
+    requests: {
+      label: 'Requests',
+      layers: [
+        { key: 'ok', label: 'Succeeded', cls: 'bar-ok', sw: 'sw-ok' },
+        { key: 'errors', label: 'Failed', cls: 'bar-err', sw: 'sw-err' }
+      ],
+      format: function (v) { return String(Math.round(v)); }
+    },
+    speed: {
+      label: 'Speed',
+      layers: [{ key: 'tps', label: 'Speed', cls: 'bar-speed', sw: 'sw-speed' }],
+      format: function (v) { return Math.round(v) + ' tok/s'; }
+    }
+  };
+
   function stopStatsRefresh() {
     if (statsState.timer) {
       clearInterval(statsState.timer);
@@ -5068,305 +5104,484 @@
     }
   }
 
-  // fetchStats loads /api/stats?hours=N and caches it.
-  function fetchStats(hours) {
-    return api.get('/api/stats', { query: { hours: hours || statsState.hours } }).then(function (res) {
-      statsState.data = res && res.stats;
+  function statsQuery() {
+    var q = { hours: statsState.hours };
+    if (statsState.userId) q.userId = statsState.userId;
+    return q;
+  }
+
+  // fetchStats loads the aggregates and the chart series for the current
+  // window/user (one request pair in flight at a time).
+  function fetchStats() {
+    if (statsState.inflight) return statsState.inflight;
+    var q = statsQuery();
+    statsState.inflight = Promise.all([
+      api.get('/api/stats', { query: q }),
+      api.get('/api/stats/series', { query: q })
+    ]).then(function (r) {
+      statsState.data = (r[0] && r[0].stats) || null;
+      statsState.series = (r[1] && r[1].series) || null;
+      statsState.error = '';
       return statsState.data;
-    });
+    }).catch(function (e) {
+      statsState.error = (e && e.message) || 'request failed';
+      throw e;
+    }).finally(function () { statsState.inflight = null; });
+    return statsState.inflight;
   }
 
-  // renderStatisticsView is the statistics view renderer (registered as the
-  // "statistics" view). It re-renders on each state change and every 2s.
-  function renderStatisticsView(d) {
-    var html = '<div class="view-header">' +
-      '<div><h2>Statistics</h2>' +
-      '<p class="view-sub">content-free \u00b7 auto-refresh 2s</p></div>' +
-      '<div class="view-actions">' + statsSegmented() + '</div></div>';
-
-    if (!statsState.data) {
-      html += '<div class="empty-state"><div class="empty-icon">' + icon('chart', 28) + '</div>' +
-        '<h3>Loading statistics\u2026</h3></div>';
-      viewEl.innerHTML = html;
-      wireStatsSegmented();
-      startStatsRefresh();
-      fetchStats().then(function () { renderStatisticsView(d); }).catch(function () {});
-      return;
-    }
-
-    var s = statsState.data;
-    var kpiHtml = kpiGrid(s);
-    var colsHtml = '<div class="stats-cols">' + perUserCard(s) + perModelCard(s) + '</div>';
-    var umHtml = perUserModelCard(s);
-    html += '<div id="stats-kpi">' + kpiHtml + '</div>';
-    html += '<div id="stats-cols">' + colsHtml + '</div>';
-    html += '<div id="stats-um">' + umHtml + '</div>';
-    viewEl.innerHTML = html;
-    // Fingerprints so the 2s patcher skips unchanged sections.
-    var k = $('#stats-kpi'), c = $('#stats-cols'), u = $('#stats-um');
-    if (k) k._fp = kpiHtml;
-    if (c) c._fp = colsHtml;
-    if (u) u._fp = umHtml;
-    wireStatsSegmented();
-    wireStatsCards(k, c, u);
-    startStatsRefresh();
-  }
-
-  // wireStatsCards binds the interactive bits inside the stats sections,
-  // scoped per section so a partial update only re-wires what it replaced.
-  function wireStatsCards(kpiEl, colsEl, umEl) {
-    if (kpiEl) {
-      $$('.kpi-card.kpi-click[data-kpi]', kpiEl).forEach(function (card) {
-        card.addEventListener('click', function () {
-          openKpiDetail(card.getAttribute('data-kpi'));
-        });
-      });
-    }
-    if (colsEl) {
-      $$('.user-row', colsEl).forEach(function (row) {
-        row.addEventListener('click', function () {
-          openUserChart(row.getAttribute('data-user'));
-        });
-      });
-    }
-    if (umEl) {
-      $$('.user-row', umEl).forEach(function (row) {
-        row.addEventListener('click', function () {
-          openUserChart(row.getAttribute('data-user'));
-        });
-      });
-    }
-  }
-
-  // patchStatistics updates the statistics sections in place (2s refresh):
-  // a section's innerHTML is replaced only when its content changed, and only
-  // the replaced section is re-wired. No full-view tear-down → no blink.
-  function patchStatistics() {
-    var s = statsState.data;
-    if (!s) return false; // loading state — the full render handles it
-    var kpiEl = $('#stats-kpi'), colsEl = $('#stats-cols'), umEl = $('#stats-um');
-    if (!kpiEl || !colsEl || !umEl) return false;
-    var kpiHtml = kpiGrid(s);
-    if (kpiEl._fp !== kpiHtml) {
-      kpiEl._fp = kpiHtml;
-      kpiEl.innerHTML = kpiHtml;
-      wireStatsCards(kpiEl, null, null);
-    }
-    var colsHtml = '<div class="stats-cols">' + perUserCard(s) + perModelCard(s) + '</div>';
-    if (colsEl._fp !== colsHtml) {
-      colsEl._fp = colsHtml;
-      colsEl.innerHTML = colsHtml;
-      wireStatsCards(null, colsEl, null);
-    }
-    var umHtml = perUserModelCard(s);
-    if (umEl._fp !== umHtml) {
-      umEl._fp = umHtml;
-      umEl.innerHTML = umHtml;
-      wireStatsCards(null, null, umEl);
-    }
-    return true;
-  }
-
-  // statsSegmented renders the 1h | 24h | 7d | All segmented control.
-  function statsSegmented() {
-    var opts = [
-      { v: 1, label: '1h' },
-      { v: 24, label: '24h' },
-      { v: 168, label: '7d' },
-      { v: 0, label: 'All' }
-    ];
-    return '<div class="segmented" data-role="stats-window">' +
-      opts.map(function (o) {
-        return '<button class="seg-btn' + (o.v === statsState.hours ? ' active' : '') + '" data-hours="' + o.v + '">' +
-          escapeHtml(o.label) + '</button>';
-      }).join('') + '</div>';
-  }
-
-  // wireStatsSegmented binds the segmented control's change → fetch.
-  function wireStatsSegmented() {
-    $$('.segmented[data-role="stats-window"] .seg-btn').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        statsState.hours = Number(btn.getAttribute('data-hours'));
-        $$('.segmented[data-role="stats-window"] .seg-btn').forEach(function (b) {
-          b.classList.toggle('active', b === btn);
-        });
-        fetchStats().then(function () {
-          if (!patchStatistics()) renderStatisticsView(state.data);
-        }).catch(function () {});
-      });
-    });
-  }
-
-  // startStatsRefresh starts (or restarts) the 2s auto-refresh. It patches
-  // the sections in place (never a full-view rebuild), so the numbers tick
-  // without any flicker.
   function startStatsRefresh() {
-    if (statsState.timer) clearInterval(statsState.timer);
+    stopStatsRefresh();
     statsState.timer = setInterval(function () {
-      fetchStats().then(function () {
-        if (!patchStatistics()) renderStatisticsView(state.data);
-      }).catch(function () {});
-    }, 2000);
+      if (document.hidden || CURRENT_VIEW !== 'statistics') return;
+      fetchStats().then(function () { patchStatistics(false); }).catch(function () {});
+    }, 5000);
   }
 
-  // kpiGrid renders the KPI cards (requests, tokens, cache read, cache hit,
-  // errors, avg latency). Cache reads are subsets of input tokens, so the
-  // Tokens card is input+output and the cache cards decompose the input side.
-  function kpiGrid(s) {
-    var cachePct = (typeof s.cacheHitRate === 'number')
-      ? Math.round(s.cacheHitRate * 100) + '%'
-      : '\u2014';
-    var cacheTitle = 'Cache reads: ' + String(s.cacheReadTokens || 0) + ' tokens of ' +
-      String(s.totalTokensIn || 0) + ' input \u00b7 observed ' + String(s.cacheObservedRequests || 0) +
-      ' requests, synthesized ' + String(s.cacheSynthesizedRequests || 0) +
-      ', unknown ' + String(s.cacheUnknownRequests || 0) +
-      '. The hit rate averages observed requests only.';
-    var cards = [
-      { key: 'requests', label: 'Requests', icon: 'bolt', tint: 'kpi-blue',
-        value: String(s.totalRequests), fmt: null, click: 'requests' },
-      { key: 'tokens', label: 'Tokens', icon: 'chart', tint: 'kpi-teal',
-        title: 'Input + output; cache reads/writes are subsets of input.',
-        value: String(s.totalTokens), fmt: FMT.compact, click: 'tokens' },
-      { key: 'cache-read', label: 'Cache read', icon: 'tag', tint: 'kpi-teal',
-        title: cacheTitle,
-        value: String(s.cacheReadTokens || 0), fmt: FMT.compact, click: 'cache-read' },
-      { key: 'cache-hit', label: 'Cache hit', icon: 'check', tint: 'kpi-blue',
-        title: cacheTitle,
-        value: cachePct, fmt: null, click: 'cache-hit' },
-      { key: 'errors', label: 'Errors', icon: 'alert', tint: 'kpi-red',
-        value: String(s.errorRequests), fmt: null, click: 'errors' },
-      { key: 'latency', label: 'Avg latency', icon: 'clock', tint: 'kpi-amber',
-        value: String(Math.round(s.avgLatencyMs)), fmt: FMT.latency, click: 'latency' }
-    ];
-    return '<div class="kpi-grid">' + cards.map(function (c) {
-      var v = c.fmt ? c.fmt(c.value) : c.value;
-      return '<div class="kpi-card ' + c.tint + (c.click ? ' kpi-click' : '') + '" data-kpi="' + c.key + '"' +
-        (c.title ? ' title="' + escapeHtml(c.title) + '"' : '') + '>' +
-        '<div class="kpi-icon">' + icon(c.icon, 18) + '</div>' +
-        '<div class="kpi-val" data-value="' + escapeHtml(String(c.value)) + '" data-display="' + escapeHtml(v) + '">' +
-        escapeHtml(v) + '</div>' +
-        '<div class="kpi-label">' + escapeHtml(c.label) + '</div></div>';
+  function fmtSpeed(tps, samples) {
+    return samples > 0 && tps > 0 ? Math.round(tps) + ' tok/s' : '—';
+  }
+
+  function fmtWait(ms, samples) {
+    return ms > 0 ? FMT.latency(ms) : (samples === 0 ? '—' : FMT.latency(ms));
+  }
+
+  function fmtDay(iso) {
+    var d = new Date(iso);
+    return isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  function cachePct(cached, input) {
+    return input > 0 ? Math.round(cached / input * 100) + '%' : '—';
+  }
+
+  // tokenBarSVG is a small stacked bar (cached / new input / output) sized by
+  // SVG attributes (CSP: no inline style).
+  function tokenBarSVG(cached, fresh, out, width) {
+    var w = width || 80, total = cached + fresh + out;
+    var html = '<svg class="mini-bar" width="' + w + '" height="8" viewBox="0 0 ' + w + ' 8" aria-hidden="true">' +
+      '<rect x="0" y="0" width="' + w + '" height="8" rx="2" class="mini-bar-bg"/>';
+    if (total > 0) {
+      var x = 0;
+      [[cached, 'bar-cached'], [fresh, 'bar-fresh'], [out, 'bar-out']].forEach(function (p) {
+        var bw = p[0] / total * w;
+        if (bw <= 0) return;
+        html += '<rect x="' + x.toFixed(2) + '" y="0" width="' + Math.max(bw, 1).toFixed(2) + '" height="8" class="' + p[1] + '"/>';
+        x += bw;
+      });
+    }
+    return html + '</svg>';
+  }
+
+  function tokenTitle(o) {
+    return 'New input ' + FMT.compact(o.freshInput || 0) + ' · Cached input ' + FMT.compact(o.cacheReadTokens || 0) +
+      ' · Output ' + FMT.compact(o.tokensOut || 0);
+  }
+
+  function statsSubtitle(s) {
+    var parts = ['Updates live'];
+    if (statsState.hours === 0 && s && s.oldestRecord) parts.push('all kept history, since ' + fmtDay(s.oldestRecord));
+    return parts.join(' · ');
+  }
+
+  function statsSegmented() {
+    var opts = [{ v: 1, label: '1h' }, { v: 24, label: '24h' }, { v: 168, label: '7d' }, { v: 0, label: 'All' }];
+    return '<div class="segmented" role="group" aria-label="Time window">' + opts.map(function (o) {
+      return '<button class="seg-btn' + (o.v === statsState.hours ? ' active' : '') + '" data-stats-hours="' + o.v + '">' +
+        escapeHtml(o.label) + '</button>';
     }).join('') + '</div>';
   }
 
-  // wireStatsCards binds KPI card actions (errors → error log dialog) and
-  // per-user rows (click → user usage chart dialog).
-  // perUserCard renders the per-user card (sorted by requests desc).
-  function perUserCard(s) {
-    var users = Object.keys(s.perUser || {}).map(function (id) { return s.perUser[id]; })
-      .sort(function (a, b) { return b.requests - a.requests; });
-    var html = '<div class="card stat-card"><div class="card-header"><h3>' + icon('users', 16) +
-      ' Per user</h3><span class="stat-count">' + users.length + '</span></div>';
-    if (!users.length) {
-      html += '<div class="stat-empty">No user traffic yet</div></div>';
-      return html;
-    }
-    html += '<div class="stat-rows">';
-    users.forEach(function (u) {
-      var name = u.userName || u.userId || 'unknown';
-      var sub = u.requests + ' req \u00b7 ' + FMT.compact(u.tokens) + ' tok \u00b7 ' +
-        FMT.latency(u.avgLatencyMs) + ' avg \u00b7 ' + u.errorRequests + ' errors';
-      if (u.cacheReadTokens > 0) {
-        sub += ' \u00b7 ' + FMT.compact(u.cacheReadTokens) + ' cached';
-      }
-      if (u.monthlyBudget > 0) {
-        sub += ' \u00b7 ' + FMT.money(u.estimatedCost) + '/' + FMT.money(u.monthlyBudget) + '$/mo';
-      }
-      var modelCount = Object.keys(u.models || {}).length;
-      html += '<div class="stat-row user-row" data-user="' + escapeHtml(u.userId) + '">' +
-        '<div class="avatar">' + escapeHtml((name.charAt(0) || '?').toUpperCase()) + '</div>' +
-        '<div class="stat-info"><div class="stat-name">' + escapeHtml(name) + '</div>' +
-        '<div class="stat-sub">' + escapeHtml(sub) + '</div></div>' +
-        '<span class="stat-trail">' + escapeHtml(String(modelCount)) + ' models \u203a</span></div>';
-    });
-    html += '</div></div>';
-    return html;
+  function statsUserSelectHTML(s) {
+    var users = (s && s.users) || [];
+    if (users.length < 2 && !statsState.userId) return '';
+    return '<select class="field-select stats-user" id="stats-user" aria-label="User">' +
+      '<option value="">All users</option>' + users.map(function (u) {
+        return '<option value="' + escapeHtml(u.userId) + '"' + (u.userId === statsState.userId ? ' selected' : '') + '>' +
+          escapeHtml(u.userName || u.userId) + '</option>';
+      }).join('') + '</select>';
   }
 
-  // perModelCard renders the per-model card (sorted by tokens desc).
-  function perModelCard(s) {
-    var models = Object.keys(s.perModel || {}).map(function (m) { return s.perModel[m]; })
-      .sort(function (a, b) { return b.tokens - a.tokens; });
-    var html = '<div class="card stat-card"><div class="card-header"><h3>' + icon('tag', 16) +
-      ' Per model</h3><span class="stat-count">' + models.length + '</span></div>';
-    if (!models.length) {
-      html += '<div class="stat-empty">No model traffic yet</div></div>';
-      return html;
-    }
-    html += '<div class="stat-rows">';
-    models.forEach(function (m) {
-      var prov = providerLabel(m.provider);
-      var sub = escapeHtml(String(m.requests)) + ' req \u00b7 ' + FMT.compact(m.tokens) + ' tok (in ' +
-        FMT.compact(m.tokensIn) + ' / out ' + FMT.compact(m.tokensOut) +
-        (m.cacheReadTokens > 0
-          ? ' \u00b7 ' + FMT.compact(m.cacheReadTokens) + ' cached (' +
-            (m.tokensIn > 0 ? Math.round(m.cacheReadTokens / m.tokensIn * 100) : 0) + '%)'
-          : '') + ') \u00b7 ' +
-        FMT.latency(m.avgLatencyMs) + ' avg \u00b7 ' + m.errorRequests + ' errors';
-      html += '<div class="stat-row model-row">' +
-        '<div class="stat-info"><div class="stat-name">' + escapeHtml(state.bareModel(m.model)) + '</div>' +
-        '<div class="stat-sub">' + escapeHtml(sub) + '</div></div>' +
-        '<span class="stat-trail"><span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span> ' +
-        escapeHtml(FMT.compact(Math.round(m.tps || 0))) + ' tok/s</span></div>';
-    });
-    html += '</div></div>';
-    return html;
-  }
-
-  // perUserModelCard renders the per-user × model card (native <details>).
-  function perUserModelCard(s) {
-    var users = Object.keys(s.perUser || {}).map(function (id) { return s.perUser[id]; })
-      .sort(function (a, b) { return b.tokens - a.tokens; });
-    var html = '<div class="card stat-card"><div class="card-header"><h3>' + icon('split', 16) +
-      ' Per user \u00d7 model</h3></div>';
-    if (!users.length) {
-      html += '<div class="stat-empty">No user traffic yet</div></div>';
-      return html;
-    }
-    html += '<div class="details-group">';
-    users.forEach(function (u) {
-      var name = u.userName || u.userId || 'unknown';
-      var rows = Object.keys(u.models || {}).map(function (k) { return u.models[k]; })
-        .sort(function (a, b) { return b.tokens - a.tokens; });
-      html += '<details class="details-item"><summary>' +
-        '<span class="avatar avatar-sm">' + escapeHtml((name.charAt(0) || '?').toUpperCase()) + '</span>' +
-        '<span class="details-sum-name">' + escapeHtml(name) + '</span>' +
-        '<span class="details-sum-meta">' + rows.length + ' models \u00b7 ' +
-        FMT.compact(u.tokens) + ' tok</span></summary>';
-      html += '<div class="details-body">';
-      rows.forEach(function (m) {
-        var prov = providerLabel(m.provider);
-        html += '<div class="um-row">' +
-          '<span class="um-model">' + escapeHtml(state.bareModel(m.model)) + '</span>' +
-          '<span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span>' +
-          '<span class="um-meta">' + escapeHtml(String(m.requests)) + ' req \u00b7 ' + FMT.compact(m.tokens) +
-          ' tok \u00b7 ' + FMT.compact(Math.round(m.tps || 0)) + ' tok/s</span></div>';
+  function renderStatisticsView() {
+    var s = statsState.data;
+    var html = '<div class="view-header">' +
+      '<div><h2>Statistics</h2><p class="view-sub" id="stats-sub">' + escapeHtml(statsSubtitle(s)) + '</p></div>' +
+      '<div class="view-actions stats-actions"><span id="stats-user-wrap">' + statsUserSelectHTML(s) + '</span>' +
+      '<span id="stats-window">' + statsSegmented() + '</span></div></div>';
+    if (!s) {
+      html += statsState.error
+        ? '<div class="empty-state"><h3>Could not load statistics</h3><p class="muted">' + escapeHtml(statsState.error) + '</p></div>'
+        : '<div class="empty-state"><div class="empty-icon">' + icon('chart', 28) + '</div><h3>Loading statistics…</h3></div>';
+      viewEl.innerHTML = html;
+      startStatsRefresh();
+      fetchStats().then(function () {
+        if (CURRENT_VIEW === 'statistics') renderStatisticsView();
+      }).catch(function () {
+        if (CURRENT_VIEW === 'statistics' && !statsState.data) renderStatisticsView();
       });
-      html += '</div></details>';
-    });
-    html += '</div></div>';
-    return html;
+      return;
+    }
+    html += '<div id="stats-kpi"></div>' +
+      '<div class="card stats-card"><div class="card-header"><h3>' + icon('chart', 16) + ' Activity</h3>' +
+      '<span id="stats-metric"></span></div>' +
+      '<div id="stats-chart" class="stats-chart"></div><div id="stats-legend" class="chart-legend"></div></div>' +
+      '<div id="stats-sessions"></div><div id="stats-models"></div><div id="stats-users"></div>';
+    viewEl.innerHTML = html;
+    patchStatistics(true);
+    startStatsRefresh();
   }
+
+  function setSection(el, html, force) {
+    if (!el) return;
+    if (force || el._fp !== html) {
+      el._fp = html;
+      el.innerHTML = html;
+    }
+  }
+
+  // patchStatistics updates every section in place from the cached data.
+  function patchStatistics(force) {
+    var s = statsState.data;
+    if (!s || CURRENT_VIEW !== 'statistics') return false;
+    var kpi = $('#stats-kpi', viewEl);
+    if (!kpi) return false;
+    var sub = $('#stats-sub', viewEl);
+    if (sub) sub.textContent = statsSubtitle(s);
+    setSection($('#stats-user-wrap', viewEl), statsUserSelectHTML(s), force);
+    setSection($('#stats-window', viewEl), statsSegmented(), force);
+    setSection(kpi, statsKpiHTML(s), force);
+    setSection($('#stats-metric', viewEl), statsMetricSwitch(), force);
+    setSection($('#stats-sessions', viewEl), statsSessionsHTML(s), force);
+    setSection($('#stats-models', viewEl), statsModelsHTML(s), force);
+    setSection($('#stats-users', viewEl), statsUsersHTML(s), force);
+    drawStatsChart(force);
+    return true;
+  }
+
+  function kpiCard(o) {
+    return '<div class="kpi-card ' + o.tint + (o.click ? ' kpi-click' : '') + '"' +
+      (o.click ? ' data-stats-kpi="' + o.click + '" role="button" tabindex="0"' : '') +
+      (o.title ? ' title="' + escapeHtml(o.title) + '"' : '') + '>' +
+      '<div class="kpi-icon">' + icon(o.icon, 18) + '</div>' +
+      '<div class="kpi-val">' + escapeHtml(o.value) + '</div>' +
+      '<div class="kpi-label">' + escapeHtml(o.label) + '</div>' +
+      '<div class="kpi-sub">' + o.sub + '</div></div>';
+  }
+
+  function statsKpiHTML(s) {
+    var measured = s.measuredSince ? 'measured since ' + fmtDay(s.measuredSince) : 'not measured yet (new requests only)';
+    var errSub = s.errorRequests > 0
+      ? '<button class="btn-link kpi-err" data-stats-kpi="errors">' + s.errorRequests + ' failed</button>'
+      : 'no failures';
+    var hit = typeof s.cacheHitRate === 'number' ? Math.round(s.cacheHitRate * 100) + '%' : '—';
+    return '<div class="kpi-grid">' + [
+      kpiCard({ tint: 'kpi-blue', icon: 'bolt', label: 'Requests', value: String(s.totalRequests || 0),
+        sub: errSub, click: 'requests', title: 'Click for the request log' }),
+      kpiCard({ tint: 'kpi-teal', icon: 'chart', label: 'Tokens', value: FMT.compact(s.totalTokens || 0),
+        sub: tokenBarSVG(s.cacheReadTokens || 0, s.freshInputTokens || 0, s.totalTokensOut || 0, 120),
+        title: tokenTitle({ freshInput: s.freshInputTokens, cacheReadTokens: s.cacheReadTokens, tokensOut: s.totalTokensOut }) }),
+      kpiCard({ tint: 'kpi-teal', icon: 'tag', label: 'Cache hit', value: hit,
+        sub: escapeHtml(FMT.compact(s.cacheReadTokens || 0) + ' of ' + FMT.compact(s.totalTokensIn || 0) + ' input'),
+        title: 'Share of input tokens read from the provider\'s prompt cache' }),
+      kpiCard({ tint: 'kpi-blue', icon: 'bolt', label: 'Speed', value: fmtSpeed(s.speedTps, s.speedSamples),
+        sub: escapeHtml(s.speedSamples > 0 ? 'while writing · ' + s.speedSamples + ' replies' : measured),
+        title: 'Output tokens per second after the first token (streamed replies, ' + measured + ')' }),
+      kpiCard({ tint: 'kpi-amber', icon: 'clock', label: 'First token', value: fmtWait(s.firstTokenMs || 0, s.speedSamples),
+        sub: 'typical wait before the reply starts',
+        title: 'Median time until the first token, pause hours excluded (' + measured + ')' }),
+      kpiCard({ tint: 'kpi-amber', icon: 'tag', label: 'Est. cost', value: FMT.money(s.estimatedCost || 0),
+        sub: 'estimate from model prices',
+        title: 'Estimated from the per-model price table; not your provider bill' })
+    ].join('') + '</div>';
+  }
+
+  function statsMetricSwitch() {
+    return '<div class="segmented segmented-sm" role="group" aria-label="Chart">' + Object.keys(STATS_METRICS).map(function (k) {
+      return '<button class="seg-btn' + (k === statsState.metric ? ' active' : '') + '" data-stats-metric="' + k + '">' +
+        escapeHtml(STATS_METRICS[k].label) + '</button>';
+    }).join('') + '</div>';
+  }
+
+  // chartBuckets maps API buckets to StackedBars input.
+  function chartBuckets(series) {
+    return ((series && series.buckets) || []).map(function (b) {
+      return { t: new Date(b.time).getTime(), freshInput: b.freshInput || 0, cached: b.cached || 0,
+        output: b.output || 0, ok: Math.max(0, (b.requests || 0) - (b.errors || 0)), errors: b.errors || 0, tps: b.tps || 0 };
+    });
+  }
+
+  function chartTimeFormat(bucketSeconds) {
+    if (bucketSeconds >= 86400) return function (d) { return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); };
+    if (bucketSeconds >= 6 * 3600) return function (d) {
+      return d.toLocaleDateString(undefined, { weekday: 'short' }) + ' ' + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    };
+    return function (d) { return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); };
+  }
+
+  // renderBarsInto draws series into box with the given metric; returns the
+  // legend HTML (with window totals per layer).
+  function renderBarsInto(box, series, metricKey, force) {
+    var m = STATS_METRICS[metricKey] || STATS_METRICS.tokens;
+    var buckets = chartBuckets(series);
+    var width = Math.max(320, (box.clientWidth || 900) - 4);
+    var fp = metricKey + '|' + width + '|' + JSON.stringify(series || null);
+    if (!force && box._fp === fp) return null;
+    box._fp = fp;
+    box.innerHTML = '';
+    var any = buckets.some(function (b) { return m.layers.some(function (l) { return b[l.key] > 0; }); });
+    if (!any) {
+      box.innerHTML = '<div class="stat-empty">' + (metricKey === 'speed'
+        ? 'No measured replies in this period yet'
+        : 'No requests in this period') + '</div>';
+    } else {
+      var bs = (series && series.bucketSeconds) || 0;
+      box.appendChild(StackedBars(buckets, { width: width, height: 230, layers: m.layers, format: m.format,
+        timeFormat: chartTimeFormat(bs), bucketMs: bs * 1000 }));
+    }
+    return m.layers.slice().reverse().map(function (l) {
+      var total = 0;
+      if (metricKey !== 'speed') buckets.forEach(function (b) { total += b[l.key] || 0; });
+      return '<span><i class="sw ' + l.sw + '"></i>' + escapeHtml(l.label) +
+        (metricKey !== 'speed' ? ' <strong>' + escapeHtml(m.format(total)) + '</strong>' : '') + '</span>';
+    }).join('');
+  }
+
+  function drawStatsChart(force) {
+    var box = $('#stats-chart', viewEl);
+    if (!box) return;
+    var legend = renderBarsInto(box, statsState.series, statsState.metric, force);
+    if (legend !== null) setSection($('#stats-legend', viewEl), legend, true);
+  }
+
+  function sortRows(rows, key, dir) {
+    var val = {
+      name: function (r) { return (r.name || r.model || '').toLowerCase(); },
+      lastSeen: function (r) { return new Date(r.lastSeen).getTime() || 0; },
+      requests: function (r) { return r.requests || 0; },
+      tokens: function (r) { return r.tokens || 0; },
+      cache: function (r) { return r.tokensIn > 0 ? (r.cacheReadTokens || 0) / r.tokensIn : -1; },
+      speed: function (r) { return r.speedSamples > 0 ? r.tps : -1; },
+      cost: function (r) { return r.estimatedCost || 0; }
+    }[key] || function (r) { return r.tokens || 0; };
+    return rows.slice().sort(function (a, b) {
+      var x = val(a), y = val(b);
+      return (x < y ? -1 : x > y ? 1 : 0) * dir;
+    });
+  }
+
+  function sortHeader(label, key, num) {
+    var on = statsState.sort.key === key;
+    return '<th class="' + (num ? 'num ' : '') + 'sortable' + (on ? ' sorted' : '') + '" data-stats-sort="' + key + '">' +
+      escapeHtml(label) + (on ? (statsState.sort.dir < 0 ? ' ↓' : ' ↑') : '') + '</th>';
+  }
+
+  var SESSIONS_SHOWN = 50;
+
+  function statsSessionsHTML(s) {
+    var all = Object.keys(s.perSession || {}).map(function (k) { return s.perSession[k]; });
+    var top = sortRows(all, 'tokens', -1).slice(0, SESSIONS_SHOWN);
+    var rows = sortRows(top, statsState.sort.key, statsState.sort.dir);
+    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('users', 16) + ' Sessions</h3>' +
+      '<span class="stat-count">' + (all.length > SESSIONS_SHOWN ? 'top ' + SESSIONS_SHOWN + ' of ' + all.length : String(all.length)) + '</span></div>';
+    if (!rows.length) return html + '<div class="stat-empty">No sessions in this period</div></div>';
+    html += '<div class="price-table-wrap"><table class="price-table stats-table"><thead><tr>' +
+      sortHeader('Session', 'name') + sortHeader('Last active', 'lastSeen') + sortHeader('Requests', 'requests', true) +
+      sortHeader('Tokens', 'tokens', true) + sortHeader('Cache', 'cache', true) + sortHeader('Speed', 'speed', true) +
+      sortHeader('Est. cost', 'cost', true) + '</tr></thead><tbody>';
+    rows.forEach(function (r) {
+      var meta = [];
+      if (r.model) meta.push(state.bareModel(r.model));
+      if (r.subagents) meta.push(r.subagents + (r.subagents === 1 ? ' subagent' : ' subagents'));
+      if (r.errorRequests) meta.push(r.errorRequests + ' failed');
+      if (!r.id) meta = ['requests without an opencode session (incl. history before session tracking)'];
+      html += '<tr class="clickable" data-stats-session="' + escapeHtml(r.id || '-') + '" title="Show this session’s activity">' +
+        '<td class="st-session"><div class="st-name">' + escapeHtml(r.name || 'Session') + '</div>' +
+        '<div class="st-sub">' + escapeHtml(meta.join(' · ')) + '</div></td>' +
+        '<td>' + escapeHtml(timeAgo(r.lastSeen)) + '</td>' +
+        '<td class="num">' + (r.requests || 0) + '</td>' +
+        '<td class="num" title="' + escapeHtml(tokenTitle(r)) + '"><span class="st-tok">' +
+        tokenBarSVG(r.cacheReadTokens || 0, r.freshInput || 0, r.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(r.tokens || 0)) + '</span></td>' +
+        '<td class="num">' + cachePct(r.cacheReadTokens || 0, r.tokensIn || 0) + '</td>' +
+        '<td class="num">' + fmtSpeed(r.tps, r.speedSamples) + '</td>' +
+        '<td class="num">' + escapeHtml(FMT.money(r.estimatedCost || 0)) + '</td></tr>';
+    });
+    return html + '</tbody></table></div></div>';
+  }
+
+  function statsModelsHTML(s) {
+    var rows = Object.keys(s.perModel || {}).map(function (k) { return s.perModel[k]; })
+      .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
+    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('tag', 16) + ' Models</h3>' +
+      '<span class="stat-count">' + rows.length + '</span></div>';
+    if (!rows.length) return html + '<div class="stat-empty">No model traffic in this period</div></div>';
+    html += '<div class="price-table-wrap"><table class="price-table stats-table"><thead><tr>' +
+      '<th>Model</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
+      '<th class="num">Speed</th><th class="num">First token</th><th class="num">Failed</th><th class="num">Est. cost</th>' +
+      '</tr></thead><tbody>';
+    rows.forEach(function (m) {
+      var prov = providerLabel(m.provider);
+      html += '<tr><td class="st-session"><div class="st-name">' + escapeHtml(state.bareModel(m.model)) + '</div>' +
+        '<div class="st-sub"><span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span></div></td>' +
+        '<td class="num">' + (m.requests || 0) + '</td>' +
+        '<td class="num" title="' + escapeHtml(tokenTitle(m)) + '"><span class="st-tok">' +
+        tokenBarSVG(m.cacheReadTokens || 0, m.freshInput || 0, m.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(m.tokens || 0)) + '</span></td>' +
+        '<td class="num">' + cachePct(m.cacheReadTokens || 0, m.tokensIn || 0) + '</td>' +
+        '<td class="num">' + fmtSpeed(m.tps, m.speedSamples) + '</td>' +
+        '<td class="num">' + fmtWait(m.firstTokenMs || 0, m.speedSamples) + '</td>' +
+        '<td class="num' + (m.errorRequests ? ' st-bad' : '') + '">' + (m.errorRequests || 0) + '</td>' +
+        '<td class="num">' + escapeHtml(FMT.money(m.estimatedCost || 0)) + '</td></tr>';
+    });
+    return html + '</tbody></table></div></div>';
+  }
+
+  function statsUsersHTML(s) {
+    if (statsState.userId || !s.users || s.users.length < 2) return '';
+    var rows = Object.keys(s.perUser || {}).map(function (k) { return s.perUser[k]; })
+      .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
+    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('users', 16) + ' Users</h3>' +
+      '<span class="stat-count">' + rows.length + '</span></div>' +
+      '<div class="price-table-wrap"><table class="price-table stats-table"><thead><tr>' +
+      '<th>User</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
+      '<th class="num">Speed</th><th class="num">Est. cost</th><th class="num">Budget</th></tr></thead><tbody>';
+    rows.forEach(function (u) {
+      html += '<tr class="clickable" data-stats-user="' + escapeHtml(u.userId) + '" title="Show only this user">' +
+        '<td class="st-session"><div class="st-name">' + escapeHtml(u.userName || u.userId) + '</div></td>' +
+        '<td class="num">' + (u.requests || 0) + '</td>' +
+        '<td class="num" title="' + escapeHtml(tokenTitle(u)) + '"><span class="st-tok">' +
+        tokenBarSVG(u.cacheReadTokens || 0, u.freshInput || 0, u.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(u.tokens || 0)) + '</span></td>' +
+        '<td class="num">' + cachePct(u.cacheReadTokens || 0, u.tokensIn || 0) + '</td>' +
+        '<td class="num">' + fmtSpeed(u.tps, u.speedSamples) + '</td>' +
+        '<td class="num">' + escapeHtml(FMT.money(u.estimatedCost || 0)) + '</td>' +
+        '<td class="num">' + (u.monthlyBudget > 0 ? escapeHtml(FMT.money(u.monthlyBudget)) + '/mo' : '—') + '</td></tr>';
+    });
+    return html + '</tbody></table></div></div>';
+  }
+
+  // openSessionStats shows one session's numbers and its activity chart.
+  function openSessionStats(id) {
+    var s = statsState.data;
+    var key = id === '-' ? '' : id;
+    var r = s && s.perSession && s.perSession[key];
+    if (!r) return;
+    var holder = document.createElement('div');
+    holder.className = 'chart-dlg';
+    var cell = function (label, value, sub) {
+      return '<div class="sd-cell"><div class="sd-label">' + escapeHtml(label) + '</div><div class="sd-val">' + escapeHtml(value) +
+        '</div>' + (sub ? '<div class="sd-sub">' + escapeHtml(sub) + '</div>' : '') + '</div>';
+    };
+    var grid = document.createElement('div');
+    grid.className = 'sd-grid';
+    grid.innerHTML =
+      cell('Requests', String(r.requests || 0), r.errorRequests ? r.errorRequests + ' failed' : 'no failures') +
+      cell('Tokens', FMT.compact(r.tokens || 0), 'output ' + FMT.compact(r.tokensOut || 0)) +
+      cell('Cache hit', cachePct(r.cacheReadTokens || 0, r.tokensIn || 0), FMT.compact(r.cacheReadTokens || 0) + ' cached') +
+      cell('Speed', fmtSpeed(r.tps, r.speedSamples), r.speedSamples ? r.speedSamples + ' replies measured' : 'not measured') +
+      cell('First token', fmtWait(r.firstTokenMs || 0, r.speedSamples), 'typical wait') +
+      cell('Est. cost', FMT.money(r.estimatedCost || 0), '');
+    holder.appendChild(grid);
+    var meta = document.createElement('div');
+    meta.className = 'sd-meta';
+    meta.textContent = [r.model ? state.bareModel(r.model) : '', r.subagents ? r.subagents + (r.subagents === 1 ? ' subagent included' : ' subagents included') : '',
+      'active ' + new Date(r.firstSeen).toLocaleString() + ' \u2192 ' + new Date(r.lastSeen).toLocaleTimeString()]
+      .filter(Boolean).join(' \u00b7 ');
+    holder.appendChild(meta);
+    var head = document.createElement('div');
+    head.className = 'chart-windows';
+    head.innerHTML = statsMetricSwitch().replace(/data-stats-metric/g, 'data-dlg-metric');
+    holder.appendChild(dlgSection('Activity'));
+    holder.appendChild(head);
+    var box = document.createElement('div');
+    box.className = 'stats-chart';
+    box.innerHTML = '<div class="dlg-empty">Loading…</div>';
+    holder.appendChild(box);
+    var legend = document.createElement('div');
+    legend.className = 'chart-legend';
+    holder.appendChild(legend);
+    if (key && Date.now() - new Date(r.lastSeen).getTime() < 25 * 3600 * 1000) {
+      var link = document.createElement('a');
+      link.href = '#/sessions';
+      link.className = 'btn btn-secondary btn-sm stats-dlg-link';
+      link.textContent = 'Open in Sessions';
+      holder.appendChild(link);
+    }
+    openModal(r.name || 'Session', holder, { width: '760px' });
+    var metric = statsState.metric, series = null;
+    function draw() {
+      var lg = renderBarsInto(box, series, metric, true);
+      legend.innerHTML = lg || '';
+      $$('[data-dlg-metric]', head).forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-dlg-metric') === metric); });
+    }
+    head.addEventListener('click', function (e) {
+      var b = e.target.closest('[data-dlg-metric]');
+      if (!b) return;
+      metric = b.getAttribute('data-dlg-metric');
+      draw();
+    });
+    var q = statsQuery();
+    q.sessionId = key || '-';
+    if (key) { // a session's chart covers its own active time
+      q.from = new Date(r.firstSeen).toISOString().replace(/\.\d+Z$/, 'Z');
+      q.to = new Date(new Date(r.lastSeen).getTime() + 60000).toISOString().replace(/\.\d+Z$/, 'Z');
+    }
+    api.get('/api/stats/series', { query: q }).then(function (res) {
+      series = res && res.series;
+      draw();
+    }).catch(function () { box.innerHTML = '<div class="dlg-empty">Failed to load the chart</div>'; });
+  }
+
+  function setStatsWindow(hours) {
+    statsState.hours = hours;
+    fetchStats().then(function () { patchStatistics(true); }).catch(function () {});
+    setSection($('#stats-window', viewEl), statsSegmented(), true);
+  }
+
+  function setStatsUser(userId) {
+    statsState.userId = userId || '';
+    fetchStats().then(function () { patchStatistics(true); }).catch(function () {});
+  }
+
+  document.addEventListener('click', function (e) {
+    if (CURRENT_VIEW !== 'statistics' || !e.target.closest) return;
+    var t;
+    if ((t = e.target.closest('[data-stats-hours]'))) return setStatsWindow(Number(t.getAttribute('data-stats-hours')));
+    if ((t = e.target.closest('[data-stats-metric]'))) {
+      statsState.metric = t.getAttribute('data-stats-metric');
+      setSection($('#stats-metric', viewEl), statsMetricSwitch(), true);
+      return drawStatsChart(true);
+    }
+    if ((t = e.target.closest('[data-stats-sort]'))) {
+      var key = t.getAttribute('data-stats-sort');
+      statsState.sort = { key: key, dir: statsState.sort.key === key ? -statsState.sort.dir : (key === 'name' ? 1 : -1) };
+      return setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.data), true);
+    }
+    if ((t = e.target.closest('[data-stats-session]'))) return openSessionStats(t.getAttribute('data-stats-session'));
+    if ((t = e.target.closest('[data-stats-user]'))) return setStatsUser(t.getAttribute('data-stats-user'));
+    if ((t = e.target.closest('[data-stats-kpi]'))) {
+      if (t.getAttribute('data-stats-kpi') === 'errors') {
+        e.stopPropagation();
+        return openRequestLog('Failed requests', isErrorRow, 'No failed requests in the last 200');
+      }
+      return openRequestLog('Request log', null, 'No requests yet');
+    }
+  });
+
+  document.addEventListener('change', function (e) {
+    if (CURRENT_VIEW === 'statistics' && e.target && e.target.id === 'stats-user') setStatsUser(e.target.value);
+  });
+
+  var statsResizeTimer = null;
+  window.addEventListener('resize', function () {
+    if (CURRENT_VIEW !== 'statistics') return;
+    clearTimeout(statsResizeTimer);
+    statsResizeTimer = setTimeout(function () { drawStatsChart(false); }, 200);
+  });
 
   // providerLabel maps a provider string to {label, badge class}.
   function providerLabel(p) {
     if (p === 'commandcode') return { label: 'Command Code', cls: 'badge-indigo' };
     if (p === 'open-design') return { label: 'Open-Design', cls: 'badge-deepPurple' };
     if (p === 'opencode') return { label: 'OpenCode Go', cls: 'badge-teal' };
-    return { label: '\u2014', cls: 'badge-grey' };
-  }
-
-  // openKpiDetail dispatches a KPI card click to its detail dialog, so every
-  // card explains the number it shows (errors already did).
-  function openKpiDetail(key) {
-    switch (key) {
-      case 'requests': return openRequestLog('Request log', null, 'No requests yet');
-      case 'tokens': return openTokensDetail();
-      case 'cache-read':
-      case 'cache-hit': return openCacheDetail();
-      case 'errors': return openRequestLog('Error log', isErrorRow, 'No errors in the last 200 requests');
-      case 'latency': return openLatencyDetail();
-    }
+    return { label: '—', cls: 'badge-grey' };
   }
 
   function isErrorRow(r) { return r.status < 200 || r.status >= 400; }
@@ -5407,205 +5622,6 @@
     row.innerHTML = '<span class="dlg-model">' + escapeHtml(label) + '</span>' +
       '<span class="dlg-meta">' + escapeHtml(value) + (hint ? ' \u00b7 ' + escapeHtml(hint) : '') + '</span>';
     return row;
-  }
-
-  function pctOf(part, whole) {
-    return (whole > 0 && part > 0) ? (Math.round(part / whole * 100) + '%') : '0%';
-  }
-
-  function modelRows(s) {
-    return Object.keys(s.perModel || {}).map(function (k) { return s.perModel[k]; })
-      .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
-  }
-
-  // openTokensDetail shows the canonical token accounting of the window: the
-  // cache buckets are subsets of input, so they are listed, never re-added.
-  function openTokensDetail() {
-    var s = statsState.data;
-    var holder = document.createElement('div');
-    if (!s) {
-      holder.innerHTML = '<div class="dlg-empty">No statistics yet</div>';
-      openModal('Token accounting', holder, { width: '560px' });
-      return;
-    }
-    holder.appendChild(dlgSection('Window totals'));
-    holder.appendChild(dlgInfoRow('Input', FMT.compact(s.totalTokensIn || 0), 'includes cache reads/writes'));
-    holder.appendChild(dlgInfoRow('Output', FMT.compact(s.totalTokensOut || 0)));
-    holder.appendChild(dlgInfoRow('Total', FMT.compact(s.totalTokens || 0), 'input + output'));
-    holder.appendChild(dlgInfoRow('Cache read', FMT.compact(s.cacheReadTokens || 0), pctOf(s.cacheReadTokens, s.totalTokensIn) + ' of input'));
-    holder.appendChild(dlgInfoRow('Cache write', FMT.compact(s.cacheWriteTokens || 0), pctOf(s.cacheWriteTokens, s.totalTokensIn) + ' of input'));
-    var models = modelRows(s);
-    if (models.length) {
-      holder.appendChild(dlgSection('Per model'));
-      models.slice(0, 20).forEach(function (m) {
-        var hint = 'in ' + FMT.compact(m.tokensIn || 0) + ' / out ' + FMT.compact(m.tokensOut || 0);
-        if (m.cacheReadTokens) hint += ' / cached ' + FMT.compact(m.cacheReadTokens);
-        holder.appendChild(dlgInfoRow(state.bareModel(m.model), FMT.compact(m.tokens || 0) + ' tok', hint));
-      });
-      if (models.length > 20) {
-        holder.appendChild(dlgInfoRow('\u2026', (models.length - 20) + ' more models', ''));
-      }
-    }
-    openModal('Token accounting', holder, { width: '560px' });
-  }
-
-  // openCacheDetail explains the cache decomposition and telemetry coverage.
-  function openCacheDetail() {
-    var s = statsState.data;
-    var holder = document.createElement('div');
-    if (!s) {
-      holder.innerHTML = '<div class="dlg-empty">No statistics yet</div>';
-      openModal('Cache', holder, { width: '560px' });
-      return;
-    }
-    var rate = (typeof s.cacheHitRate === 'number') ? Math.round(s.cacheHitRate * 100) + '%' : '\u2014';
-    holder.appendChild(dlgSection('Cache efficiency'));
-    holder.appendChild(dlgInfoRow('Hit rate', rate, 'cache reads / observed input, observed requests only'));
-    holder.appendChild(dlgInfoRow('Cache read', FMT.compact(s.cacheReadTokens || 0), pctOf(s.cacheReadTokens, s.totalTokensIn) + ' of all input'));
-    holder.appendChild(dlgInfoRow('Cache write', FMT.compact(s.cacheWriteTokens || 0), pctOf(s.cacheWriteTokens, s.totalTokensIn) + ' of all input'));
-    holder.appendChild(dlgSection('Telemetry coverage'));
-    holder.appendChild(dlgInfoRow('Observed', String(s.cacheObservedRequests || 0) + ' requests', 'nonzero cache count; the only rows in the rate'));
-    holder.appendChild(dlgInfoRow('Synthesized', String(s.cacheSynthesizedRequests || 0) + ' requests', 'all-zero cache detail; excluded from the rate'));
-    holder.appendChild(dlgInfoRow('Unknown', String(s.cacheUnknownRequests || 0) + ' requests', 'no cache fields (e.g. rows written before tracking); excluded'));
-    var cached = modelRows(s).filter(function (m) { return (m.cacheReadTokens || 0) > 0; });
-    if (cached.length) {
-      holder.appendChild(dlgSection('Per model'));
-      cached.slice(0, 20).forEach(function (m) {
-        holder.appendChild(dlgInfoRow(state.bareModel(m.model),
-          FMT.compact(m.cacheReadTokens) + ' cached',
-          pctOf(m.cacheReadTokens, m.tokensIn) + ' of its input (' + FMT.compact(m.tokensIn || 0) + ')'));
-      });
-    }
-    openModal('Cache', holder, { width: '560px' });
-  }
-
-  // openLatencyDetail shows the latency summary and the slowest models.
-  function openLatencyDetail() {
-    var s = statsState.data;
-    var holder = document.createElement('div');
-    if (!s) {
-      holder.innerHTML = '<div class="dlg-empty">No statistics yet</div>';
-      openModal('Latency', holder, { width: '560px' });
-      return;
-    }
-    holder.appendChild(dlgSection('Window'));
-    holder.appendChild(dlgInfoRow('Requests', String(s.totalRequests || 0)));
-    holder.appendChild(dlgInfoRow('Errors', String(s.errorRequests || 0)));
-    holder.appendChild(dlgInfoRow('Avg latency', FMT.latency(s.avgLatencyMs || 0)));
-    var models = modelRows(s).slice().sort(function (a, b) {
-      return (b.avgLatencyMs || 0) - (a.avgLatencyMs || 0);
-    });
-    if (models.length) {
-      holder.appendChild(dlgSection('Per model (slowest first)'));
-      models.slice(0, 20).forEach(function (m) {
-        holder.appendChild(dlgInfoRow(state.bareModel(m.model),
-          FMT.latency(m.avgLatencyMs || 0) + ' avg',
-          FMT.compact(Math.round(m.tps || 0)) + ' tok/s \u00b7 ' + String(m.requests || 0) + ' req \u00b7 ' + String(m.errorRequests || 0) + ' errors'));
-      });
-    }
-    openModal('Latency', holder, { width: '560px' });
-  }
-
-  // openUserChart opens the user usage dialog (timeseries chart + filters).
-  function openUserChart(userId) {
-    var holder = document.createElement('div');
-    holder.className = 'chart-dlg';
-    var name = 'User usage';
-    var u = state.userById(userId);
-    if (u && u.name) name += ' \u2014 ' + u.name;
-    else if (userId) name += ' \u2014 ' + userId;
-
-    var chips = document.createElement('div');
-    chips.className = 'chart-filters';
-    holder.appendChild(chips);
-    var winRow = document.createElement('div');
-    winRow.className = 'chart-windows';
-    holder.appendChild(winRow);
-
-    var legend = document.createElement('div');
-    legend.className = 'chart-legend';
-    legend.innerHTML = '<span><i class="sw sw-in"></i>Input</span>' +
-      '<span><i class="sw sw-out"></i>Output</span>' +
-      '<span><i class="sw sw-cache"></i>Cache</span>';
-    holder.appendChild(legend);
-
-    var box = document.createElement('div');
-    box.className = 'chart-box';
-    holder.appendChild(box);
-    box.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
-
-    var dlg = openModal(name, holder, { width: '720px' });
-
-    var winBtns = [
-      { v: 1, label: '1h' }, { v: 24, label: '24h' }, { v: 168, label: '7d' }
-    ];
-    var curHours = 24;
-    var curModel = '';
-
-    function render() {
-      box.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
-      api.get('/api/stats/timeseries', {
-        query: { userId: userId, model: curModel, hours: curHours, bucket: '5m' }
-      }).then(function (res) {
-        var ts = res && res.timeseries;
-        box.innerHTML = '';
-        if (!ts || !ts.buckets || !ts.buckets.length) {
-          box.innerHTML = '<div class="dlg-empty">No data</div>';
-          return;
-        }
-        var series = ts.buckets.map(function (b) {
-          return { t: new Date(b.time).getTime(), input: b.input || 0, output: b.output || 0, cache: b.cache || 0 };
-        });
-        box.appendChild(AreaChart(series, { width: 660, height: 240 }));
-        if (ts.models && ts.models.length && !curModel) {
-          chips.innerHTML = '';
-          var all = document.createElement('button');
-          all.className = 'chip' + (curModel === '' ? ' active' : '');
-          all.textContent = 'All models';
-          all.addEventListener('click', function () {
-            curModel = '';
-            renderChips();
-            render();
-          });
-          chips.appendChild(all);
-          ts.models.forEach(function (m) {
-            var b = document.createElement('button');
-            b.className = 'chip' + (curModel === m ? ' active' : '');
-            b.textContent = state.bareModel(m);
-            b.addEventListener('click', function () {
-              curModel = m;
-              renderChips();
-              render();
-            });
-            chips.appendChild(b);
-          });
-        }
-      }).catch(function () {
-        box.innerHTML = '<div class="dlg-empty">Failed to load chart data</div>';
-      });
-    }
-
-    function renderChips() {
-      $$('.chip', chips).forEach(function (c) {
-        var on = (curModel === '' && c.textContent === 'All models') || c.textContent === state.bareModel(curModel);
-        c.classList.toggle('active', on);
-      });
-    }
-
-    winRow.innerHTML = winBtns.map(function (w) {
-      return '<button class="seg-btn' + (w.v === curHours ? ' active' : '') + '" data-hours="' + w.v + '">' +
-        w.label + '</button>';
-    }).join('');
-    winRow.addEventListener('click', function (e) {
-      var btn = e.target.closest('.seg-btn');
-      if (!btn) return;
-      curHours = Number(btn.getAttribute('data-hours'));
-      $$('.seg-btn', winRow).forEach(function (b) { b.classList.toggle('active', b === btn); });
-      render();
-    });
-
-    render();
-    return dlg;
   }
 
   // ------------------------------------------------------------------

@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -51,6 +52,14 @@ func (s *Server) handleStatsSeries(w http.ResponseWriter, r *http.Request) {
 	sq := store.SeriesQuery{Until: now, Bucket: store.BucketFor(hours), UserID: q.Get("userId"), SessionID: q.Get("sessionId")}
 	if hours > 0 {
 		sq.Since = now.Add(-time.Duration(hours) * time.Hour)
+	}
+	// from/to (RFC3339) override the window, e.g. one session's active span;
+	// the bucket size then follows the span's length.
+	from, errFrom := time.Parse(time.RFC3339, q.Get("from"))
+	to, errTo := time.Parse(time.RFC3339, q.Get("to"))
+	if errFrom == nil && errTo == nil && to.After(from) {
+		sq.Since, sq.Until = from, to
+		sq.Bucket = store.BucketFor(int(math.Ceil(to.Sub(from).Hours())))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"series": store.BuildSeries(s.recentRequests(0), sq)})
 }
