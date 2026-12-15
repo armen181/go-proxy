@@ -575,7 +575,7 @@
   // ------------------------------------------------------------------
   // Sessions: opencode sessions of the last 25 hours + "Pause in peak hours"
   // ------------------------------------------------------------------
-  var sessState = { data: null, timer: null, inflight: null, lastFetch: 0, open: {}, edit: null };
+  var sessState = { data: null, timer: null, inflight: null, lastFetch: 0, open: {}, edit: null, expanded: {} };
 
   function fetchSessions() {
     if (sessState.inflight) return sessState.inflight;
@@ -710,12 +710,41 @@
     return bits.join(' · ');
   }
 
+  function infoButtonHTML(s) {
+    return '<button class="sess-info" data-action="sess-info" data-sid="' + escapeHtml(s.id) +
+      '" title="Show full title" aria-label="Show full title">\u24D8</button>';
+  }
+
+  // sessionCompactHTML is one row for an idle session (details on demand).
+  function sessionCompactHTML(s, st, applies) {
+    return '<div class="card sess-card is-compact">' +
+      '<div class="sess-compact">' +
+      '<div class="sess-name" title="' + escapeHtml(s.id) + '">' + escapeHtml(s.name) + '</div>' + infoButtonHTML(s) +
+      '<span class="sess-compact-meta muted">' + escapeHtml((s.model ? s.model + ' \u00b7 ' : '') + 'last active ' + timeAgo(s.lastSeen)) + '</span>' +
+      '<span class="badge ' + st.cls + '">' + escapeHtml(st.text) + '</span>' +
+      '<label class="sess-switch sess-switch-only" title="Pause in peak hours"><span class="switch"><input type="checkbox" data-sess-pause="' + escapeHtml(s.id) + '"' +
+      (s.pausePeak ? ' checked' : '') + (applies ? '' : ' disabled') + ' aria-label="Pause in peak hours"><span class="track"></span></span></label>' +
+      '<button class="btn btn-ghost btn-sm sess-details" data-action="sess-toggle" data-sid="' + escapeHtml(s.id) + '">' +
+      icon('chevron-down', 14) + ' Details</button>' +
+      '</div></div>';
+  }
+
+  // defaultsRowHTML is the switch for new sessions (under the peak strip).
+  function defaultsRowHTML(d) {
+    var on = !!(d && d.pauseNewSessions);
+    return '<div class="card sess-defaults"><label class="sess-switch"><span class="switch"><input type="checkbox" data-sess-default' +
+      (on ? ' checked' : '') + '><span class="track"></span></span>' +
+      '<span><strong>Pause new sessions in peak hours</strong><br><span class="muted">New opencode sessions start with Pause in peak hours on. ' +
+      'You can still change each session.</span></span></label></div>';
+  }
+
   function sessionsBodyHTML(d) {
     d = d || {};
     var list = d.sessions || [];
     var p = d.peak || {};
     var html = peakStripHTML(p);
     if (d.enabled === false) return html + '<div class="empty-state"><h3>Session tracking is off</h3></div>';
+    html += defaultsRowHTML(d.defaults);
     var byId = {};
     list.forEach(function (s) { byId[s.id] = s; });
     var kids = {};
@@ -740,8 +769,13 @@
       else if (s.waiting) hint = 'Waiting now; opencode continues by itself at ' + localHM(new Date(hrs.windowEnd)) + '.';
       else if (s.pausePeak && hrs.active) hint = 'Pause hours now \u2014 the next request will wait until ' + localHM(new Date(hrs.windowEnd)) + '.';
       else hint = 'During its pause hours opencode waits and continues by itself afterwards \u2014 no need to type \u201ccontinue\u201d.';
+      var idleCard = st.text === 'Idle';
+      if (idleCard && !sessState.expanded[s.id] && !(sessState.edit && sessState.edit.id === s.id)) {
+        html += sessionCompactHTML(s, st, applies);
+        return;
+      }
       html += '<div class="card sess-card' + (s.waiting ? ' is-waiting' : '') + (s.blocked ? ' is-blocked' : '') + '">' +
-        '<div class="sess-head"><div class="sess-name" title="' + escapeHtml(s.id) + '">' + escapeHtml(s.name) + '</div>' +
+        '<div class="sess-head"><div class="sess-name" title="' + escapeHtml(s.id) + '">' + escapeHtml(s.name) + '</div>' + infoButtonHTML(s) +
         '<span class="badge ' + st.cls + '">' + escapeHtml(st.text) + '</span></div>' +
         '<div class="sess-meta muted">' + escapeHtml(sessionStats(s)) + '</div>' +
         '<div class="sess-controls">' +
@@ -751,6 +785,7 @@
         '<div class="sess-actions">' +
         (s.waiting ? '<button class="btn btn-secondary btn-sm" data-action="sess-resume" data-sid="' + escapeHtml(s.id) + '">Resume now</button>' : '') +
         (s.blocked ? '<button class="btn btn-secondary btn-sm" data-action="cg-unblock" data-sid="' + escapeHtml(s.id) + '">Unblock</button>' : '') +
+        (idleCard ? '<button class="btn btn-ghost btn-sm" data-action="sess-toggle" data-sid="' + escapeHtml(s.id) + '">Collapse</button>' : '') +
         '</div></div>' + pauseHoursLine(s, hrs);
       if (subs.length) {
         var open = !!sessState.open[s.id];
@@ -785,6 +820,60 @@
       cb.disabled = false;
       toast('Could not change the setting', 'error');
     });
+  });
+
+  document.addEventListener('change', function (e) {
+    var cb = e.target;
+    if (!cb || !cb.hasAttribute || !cb.hasAttribute('data-sess-default')) return;
+    var on = cb.checked;
+    cb.disabled = true;
+    api.put('/api/sessions/defaults', { pauseNewSessions: on }).then(function () {
+      toast(on ? 'New sessions will start paused in peak hours' : 'New sessions will not start paused', 'success');
+      return fetchSessions().then(function () { paintSessions(true); });
+    }).catch(function () {
+      cb.checked = !on;
+      cb.disabled = false;
+      toast('Could not change the setting', 'error');
+    });
+  });
+
+  // showSessionInfo opens the full title, first prompt and facts of a session.
+  function showSessionInfo(sid) {
+    var s = ((sessState.data && sessState.data.sessions) || []).filter(function (x) { return x.id === sid; })[0];
+    if (!s) return;
+    var holder = document.createElement('div');
+    holder.className = 'sess-info-body';
+    var rows = [];
+    if (s.title) rows.push(['Title', s.title, false]);
+    rows.push(['First prompt', s.firstPromptFull || s.firstPrompt || '\u2014', true]);
+    rows.push(['Model', s.model || '\u2014', false]);
+    rows.push(['Session ID', s.id, false]);
+    rows.push(['First seen', s.firstSeen ? new Date(s.firstSeen).toLocaleString() : '\u2014', false]);
+    rows.forEach(function (r) {
+      var row = document.createElement('div');
+      row.className = 'sess-info-row';
+      var k = document.createElement('div');
+      k.className = 'sess-info-key muted';
+      k.textContent = r[0];
+      var v = document.createElement('div');
+      v.className = 'sess-info-val' + (r[2] ? ' sess-info-prompt' : '');
+      v.textContent = r[1];
+      row.appendChild(k);
+      row.appendChild(v);
+      holder.appendChild(row);
+    });
+    openModal(s.name || 'Session', holder, { width: '640px' });
+  }
+
+  document.addEventListener('click', function (e) {
+    var el = e.target.closest && e.target.closest('[data-action="sess-info"],[data-action="sess-toggle"]');
+    if (!el) return;
+    e.preventDefault();
+    var sid = el.getAttribute('data-sid');
+    if (el.getAttribute('data-action') === 'sess-info') { showSessionInfo(sid); return; }
+    sessState.expanded[sid] = !sessState.expanded[sid];
+    readHoursEditor();
+    paintSessions(true);
   });
 
   document.addEventListener('click', function (e) {
@@ -887,6 +976,7 @@
   }
 
   function openHoursEditor(sid) {
+    sessState.expanded[sid] = true;
     var s = ((sessState.data && sessState.data.sessions) || []).filter(function (x) { return x.id === sid; })[0];
     var hrs = (s && s.pauseHours) || {};
     var e = { id: sid, mode: hrs.custom ? 'custom' : 'default', from: '10:00', to: '14:00', days: ['mon', 'tue', 'wed', 'thu', 'fri'] };

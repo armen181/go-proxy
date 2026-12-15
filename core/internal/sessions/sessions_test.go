@@ -3,8 +3,10 @@ package sessions
 import (
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var t0 = time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
@@ -159,5 +161,52 @@ func TestFlushKeepsNamesForTwoWeeks(t *testing.T) {
 	}
 	if v := r.Get("ancient"); v.ID != "" {
 		t.Fatalf("15-day-old session kept: %+v", v)
+	}
+}
+
+func TestDefaultPauseAppliesToNewRootSessions(t *testing.T) {
+	r := New("")
+	on := true
+	r.SetDefaultPause(func() bool { return on })
+	r.Observe(Request{ID: "root", Time: t0})
+	if !r.Get("root").PausePeak {
+		t.Fatal("new root session should start with pause on")
+	}
+	r.Observe(Request{ID: "child", ParentID: "root", Time: t0})
+	if r.Get("child").PausePeak {
+		t.Fatal("subagent must not be flagged by the default")
+	}
+	if !r.PausePeak("child", "root") {
+		t.Fatal("subagent should inherit the parent's pause")
+	}
+	on = false
+	r.Observe(Request{ID: "root", Time: t0.Add(time.Minute)})
+	if !r.Get("root").PausePeak {
+		t.Fatal("flipping the default must not change an existing session")
+	}
+	r.Observe(Request{ID: "fresh", Time: t0.Add(time.Minute)})
+	if r.Get("fresh").PausePeak {
+		t.Fatal("default off: new root must not be paused")
+	}
+}
+
+func TestFirstPromptFullKeptUpTo2000(t *testing.T) {
+	r := New("")
+	long := strings.Repeat("é", 5000) // 5000 runes, no spaces
+	r.Observe(Request{ID: "s", Time: t0, FirstPrompt: long})
+	v := r.Get("s")
+	if got := utf8.RuneCountInString(v.FirstPromptFull); got != 2000 {
+		t.Fatalf("FirstPromptFull runes = %d, want 2000", got)
+	}
+	if !strings.HasPrefix(long, v.FirstPromptFull) {
+		t.Fatal("FirstPromptFull must be the prefix of the original prompt")
+	}
+	r.Observe(Request{ID: "s", Time: t0.Add(time.Minute), FirstPrompt: "later"})
+	if got := r.Get("s").FirstPromptFull; got != v.FirstPromptFull {
+		t.Fatal("later prompts must not replace the first one")
+	}
+	r.Observe(Request{ID: "short", Time: t0, FirstPrompt: "  hello\n  there "})
+	if got := r.Get("short").FirstPromptFull; got != "hello\n  there" {
+		t.Fatalf("short full prompt = %q", got)
 	}
 }

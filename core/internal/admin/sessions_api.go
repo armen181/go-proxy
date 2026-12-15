@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/sessions"
@@ -140,7 +141,59 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	views, pv := s.sessionViews(time.Now())
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": s.opts.Sessions != nil, "sessions": views, "peak": pv})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled": s.opts.Sessions != nil, "sessions": views, "peak": pv,
+		"defaults": map[string]any{"pauseNewSessions": s.sessionDefaultPause()},
+	})
+}
+
+// sessionDefaultPause reports whether new root sessions start paused.
+func (s *Server) sessionDefaultPause() bool {
+	if s.opts.Live == nil {
+		return false
+	}
+	cfg := s.opts.Live.Get()
+	return cfg.Settings.PeakHours != nil && cfg.Settings.PeakHours.PauseNewSessions
+}
+
+// handleSessionDefaults implements GET and PUT /api/sessions/defaults
+// {"pauseNewSessions":bool}: the switch new root sessions start with.
+func (s *Server) handleSessionDefaults(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"pauseNewSessions": s.sessionDefaultPause()})
+	case http.MethodPut:
+		var body map[string]json.RawMessage
+		var on bool
+		if err := decodeJSON(r, &body); err != nil || body["pauseNewSessions"] == nil ||
+			json.Unmarshal(body["pauseNewSessions"], &on) != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": `body must be {"pauseNewSessions": true|false}`})
+			return
+		}
+		if s.opts.Live == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "config is not available"})
+			return
+		}
+		if _, err := s.opts.Live.Update(func(c *config.Config) error {
+			if c.Settings.PeakHours == nil {
+				c.Settings.PeakHours = &config.PeakHoursSettings{}
+			}
+			c.Settings.PeakHours.PauseNewSessions = on
+			return nil
+		}); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := s.persistConfig(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		s.publish(proxy.EventConfigChanged, "", "new session default pause updated")
+		writeJSON(w, http.StatusOK, map[string]any{"pauseNewSessions": on})
+	default:
+		w.Header().Set("Allow", "GET, PUT")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 // handleSessionItem implements PUT /api/sessions/{id} {"pausePeak":bool} and

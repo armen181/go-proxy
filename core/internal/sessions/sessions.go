@@ -29,6 +29,8 @@ const KeepFor = 14 * 24 * time.Hour
 const (
 	maxPromptName = 60
 	maxTitle      = 100
+	// maxPromptFull caps the full first prompt kept for the title dialog.
+	maxPromptFull = 2000
 )
 
 // Request is one proxied request of a session.
@@ -49,21 +51,23 @@ type Request struct {
 
 // View is a session as shown in the UI.
 type View struct {
-	ID           string    `json:"id"`
-	ParentID     string    `json:"parentId,omitempty"`
-	Name         string    `json:"name"`
-	Title        string    `json:"title,omitempty"`
-	FirstPrompt  string    `json:"firstPrompt,omitempty"`
-	Model        string    `json:"model,omitempty"`
-	Account      string    `json:"account,omitempty"`
-	FirstSeen    time.Time `json:"firstSeen"`
-	LastSeen     time.Time `json:"lastSeen"`
-	Requests     int       `json:"requests"`
-	InputTokens  int       `json:"inputTokens"`
-	CachedTokens int       `json:"cachedTokens"`
-	OutputTokens int       `json:"outputTokens"`
-	PausePeak    bool      `json:"pausePeak"`
-	ResumedUntil time.Time `json:"resumedUntil,omitempty"`
+	ID          string `json:"id"`
+	ParentID    string `json:"parentId,omitempty"`
+	Name        string `json:"name"`
+	Title       string `json:"title,omitempty"`
+	FirstPrompt string `json:"firstPrompt,omitempty"`
+	// FirstPromptFull is the first prompt up to 2000 runes (for the title dialog).
+	FirstPromptFull string    `json:"firstPromptFull,omitempty"`
+	Model           string    `json:"model,omitempty"`
+	Account         string    `json:"account,omitempty"`
+	FirstSeen       time.Time `json:"firstSeen"`
+	LastSeen        time.Time `json:"lastSeen"`
+	Requests        int       `json:"requests"`
+	InputTokens     int       `json:"inputTokens"`
+	CachedTokens    int       `json:"cachedTokens"`
+	OutputTokens    int       `json:"outputTokens"`
+	PausePeak       bool      `json:"pausePeak"`
+	ResumedUntil    time.Time `json:"resumedUntil,omitempty"`
 	// LastPaused is the last attempt held back for peak hours.
 	LastPaused time.Time `json:"lastPaused,omitempty"`
 	// PauseWindows are this session's own pause hours (UTC); empty = the
@@ -81,6 +85,17 @@ type Registry struct {
 	path     string
 	sessions map[string]*session
 	dirty    bool
+	// defaultPause, when set, decides whether a new root session starts with
+	// "Pause in peak hours" on.
+	defaultPause func() bool
+}
+
+// SetDefaultPause sets the function that tells whether new root sessions
+// start paused. Existing sessions are never changed by it.
+func (r *Registry) SetDefaultPause(f func() bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.defaultPause = f
 }
 
 // New returns a registry persisted at path ("" = memory only), loading any
@@ -113,6 +128,9 @@ func (r *Registry) Observe(q Request) {
 	s := r.sessions[q.ID]
 	if s == nil {
 		s = &session{View: View{ID: q.ID, FirstSeen: q.Time}}
+		if q.ParentID == "" && r.defaultPause != nil && r.defaultPause() {
+			s.PausePeak = true
+		}
 		r.sessions[q.ID] = s
 	}
 	if q.ParentID != "" {
@@ -120,6 +138,7 @@ func (r *Registry) Observe(q Request) {
 	}
 	if s.FirstPrompt == "" && q.FirstPrompt != "" {
 		s.FirstPrompt = shortPrompt(q.FirstPrompt)
+		s.FirstPromptFull = fullPrompt(q.FirstPrompt)
 	}
 	if q.Model != "" {
 		s.Model = q.Model
@@ -391,6 +410,15 @@ func shortPrompt(s string) string {
 		cut = cut[:i]
 	}
 	return strings.TrimSpace(cut) + "…"
+}
+
+// fullPrompt trims the first prompt and cuts it to maxPromptFull runes.
+func fullPrompt(s string) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) > maxPromptFull {
+		s = string([]rune(s)[:maxPromptFull])
+	}
+	return s
 }
 
 // cleanTitle keeps the first non-empty line, without surrounding quotes,

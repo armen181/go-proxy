@@ -759,6 +759,9 @@ type CacheGuardSettings struct {
 type PeakHoursSettings struct {
 	Windows []PeakWindow `json:"windows,omitempty"`
 	Models  []string     `json:"models,omitempty"`
+	// PauseNewSessions starts every new root opencode session with "Pause in
+	// peak hours" on (existing sessions are unchanged).
+	PauseNewSessions bool `json:"pauseNewSessions,omitempty"`
 }
 
 // PeakWindow is one weekly window: days (mon…sun or "*"), "HH:MM"–"HH:MM" UTC.
