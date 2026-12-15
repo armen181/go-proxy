@@ -174,3 +174,20 @@ func TestPipelineForwardsReceivedBytes(t *testing.T) {
 		}
 	}
 }
+
+// TestSanitizeChatBodyKeepsTopLevel: a repaired tool flow re-encodes only the
+// messages; the top-level keys keep their order and the big integer keeps its
+// digits.
+func TestSanitizeChatBodyKeepsTopLevel(t *testing.T) {
+	in := `{"z":1,"messages":[{"role":"user","content":"q"},{"role":"tool","tool_call_id":"x","content":"orphan"}],"seed":12345678901234567891,"model":"m"}`
+	out, changed := sanitizeChatBody([]byte(in), "m")
+	if !changed {
+		t.Fatalf("orphan tool message not repaired")
+	}
+	if !strings.HasPrefix(string(out), `{"z":1,"messages":[`) {
+		t.Fatalf("top-level order not kept: %s", out)
+	}
+	if !strings.Contains(string(out), `"seed":12345678901234567891,"model":"m"}`) {
+		t.Fatalf("top-level values changed: %s", out)
+	}
+}

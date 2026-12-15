@@ -3107,13 +3107,19 @@ func sanitizeChatBody(body []byte, model string) ([]byte, bool) {
 	if !bytes.Contains(body, []byte(`\u`)) && !bytes.Contains(body, []byte("tool")) {
 		return body, false
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(body, &doc); err != nil {
+	env, err := parseEnvelope(body)
+	if err != nil {
 		return body, false
 	}
-	raw, ok := doc["messages"].([]any)
-	if !ok || len(raw) == 0 {
+	rawMsgs, err := chatMessagesOf(env)
+	if err != nil || len(rawMsgs) == 0 {
 		return body, false
+	}
+	raw := make([]any, len(rawMsgs))
+	for i, m := range rawMsgs {
+		if json.Unmarshal(m, &raw[i]) != nil {
+			return body, false
+		}
 	}
 	// sanitizeChatMessages mutates raw's maps in place, so comparing raw with
 	// its output after the fact can never detect a change; it reports one.
@@ -3121,8 +3127,9 @@ func sanitizeChatBody(body []byte, model string) ([]byte, bool) {
 	if !changed {
 		return body, false
 	}
-	doc["messages"] = fixed
-	nb, err := json.Marshal(doc)
+	// Only the messages are re-encoded; the other top-level values and the
+	// key order are kept as received.
+	nb, err := encodeChatHistory(env, fixed, nil)
 	if err != nil {
 		return body, false
 	}
