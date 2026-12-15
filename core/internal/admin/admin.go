@@ -1998,6 +1998,9 @@ func (s *Server) handleRefreshModels(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// The Open-Design catalog is cached for an hour; the refresh action must
+	// not leave it stale.
+	s.openDesignModelsCached(true)
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	models, err := s.opts.Client.ModelsForce(ctx)

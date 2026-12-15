@@ -48,6 +48,12 @@ type openDesignCatalog struct {
 // Refreshes happen at most once per openDesignModelsTTL; a failed refresh
 // keeps the last good list.
 func (s *Server) openDesignModels() []openDesignModelView {
+	return s.openDesignModelsCached(false)
+}
+
+// openDesignModelsCached is openDesignModels; force bypasses the hourly cache
+// (the Models page "Refresh catalog" action).
+func (s *Server) openDesignModelsCached(force bool) []openDesignModelView {
 	out := []openDesignModelView{}
 	if s.opts.OpenDesign == nil || s.opts.Live == nil {
 		return out
@@ -66,7 +72,7 @@ func (s *Server) openDesignModels() []openDesignModelView {
 	c := &s.odCatalog
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.at.IsZero() && time.Since(c.at) < openDesignModelsTTL {
+	if !force && !c.at.IsZero() && time.Since(c.at) < openDesignModelsTTL {
 		return append(out, c.models...)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), openDesignModelsTimeout)
