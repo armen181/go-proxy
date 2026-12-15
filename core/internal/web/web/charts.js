@@ -260,12 +260,21 @@
     return 10 * p;
   }
 
+  // integerNiceMax is niceMax for whole-number metrics: an even integer of at
+  // least 2, so the 0 / middle / top axis labels are distinct integers.
+  function integerNiceMax(v) {
+    var t = Math.ceil(niceMax(v));
+    if (t < 2) t = 2;
+    if (t % 2) t += 1;
+    return t;
+  }
+
   // --- StackedBars: one bar per time bucket, layers stacked bottom-up, with
   // y gridlines, a few x labels and a hover tooltip (time range, each layer,
   // total). Empty buckets draw nothing (no interpolation across gaps).
   // buckets: [{ t: epochMs, <layer key>: number, ... }] ascending.
   // opts: { width, height, layers: [{key, label, cls}], format(v),
-  //         timeFormat(Date), bucketMs }
+  //         timeFormat(Date), bucketMs, integer }  (integer: whole-number axis)
   // Geometry uses SVG attributes and classes only (CSP: no inline style).
   function StackedBars(buckets, opts) {
     opts = opts || {};
@@ -280,7 +289,8 @@
     var totals = (buckets || []).map(function (b) {
       return layers.reduce(function (s, l) { return s + (Number(b[l.key]) || 0); }, 0);
     });
-    var top = niceMax(Math.max.apply(null, [0].concat(totals)));
+    var peak = Math.max.apply(null, [0].concat(totals));
+    var top = opts.integer ? integerNiceMax(peak) : niceMax(peak);
     var root = svg({ width: w, height: h, viewBox: '0 0 ' + w + ' ' + h, 'class': 'bars-chart' });
     var y = function (v) { return padT + innerH - (v / top) * innerH; };
 

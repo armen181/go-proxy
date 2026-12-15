@@ -28,12 +28,34 @@
   // ------------------------------------------------------------------
   // Modal + confirm helpers
   // ------------------------------------------------------------------
+  // openModals is the stack of open dialogs; Escape closes the top-most one.
+  var openModals = [];
+  // Keyboard activation for role="button" elements (KPI cards, sortable
+  // headers, clickable rows): Enter and Space behave like a click.
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    var t = e.target;
+    if (!t || !t.getAttribute || t.getAttribute('role') !== 'button') return;
+    if (t.tagName === 'BUTTON' || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return;
+    e.preventDefault();
+    t.click();
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' || !openModals.length) return;
+    e.preventDefault();
+    openModals[openModals.length - 1].close();
+  });
+
   function openModal(title, bodyEl, opts) {
     opts = opts || {};
+    var opener = document.activeElement;
     var overlay = document.createElement('div');
     overlay.className = 'modal-backdrop';
     var box = document.createElement('div');
     box.className = 'modal';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
     if (opts.width) box.style.width = opts.width;
     var header = document.createElement('div');
     header.className = 'modal-header';
@@ -69,13 +91,24 @@
     overlay.appendChild(box);
     modalRoot.appendChild(overlay);
 
-    function closeModal() { overlay.remove(); }
+    var entry = null;
+    function closeModal() {
+      if (entry === null) return;
+      entry = null;
+      openModals = openModals.filter(function (m) { return m.close !== closeModal; });
+      overlay.remove();
+      // Return focus to whatever opened the dialog, if it is still on the page.
+      if (opener && opener.focus && document.body.contains(opener)) opener.focus();
+    }
+    entry = { close: closeModal };
+    openModals.push(entry);
     closeBtn.addEventListener('click', closeModal);
     if (opts.dismissible !== false) {
       overlay.addEventListener('click', function (e) {
         if (e.target === overlay) closeModal();
       });
     }
+    closeBtn.focus();
     return { close: closeModal, overlay: overlay, body: bodyWrap };
   }
 
@@ -2508,32 +2541,6 @@
   // returns the approval page, which opens in a new tab; the daemon polls
   // for the approval itself and stores the control key on the account. The
   // dialog only shows progress, so closing it loses nothing.
-  // probeProviderUsage (SPIKE) shows Open-Design's raw usage data for the
-  // last 2 hours next to GoProxy's own records for this account. The daemon
-  // also saves it to provider-probe-<id>.json in its data directory.
-  function probeProviderUsage(acct) {
-    var holder = document.createElement('div');
-    holder.innerHTML = '<div class="dlg-empty">Asking Open-Design…</div>';
-    openModal('Provider usage (test) — ' + (acct.name || acct.id), holder, { width: '820px' });
-    api.get('/api/accounts/' + encodeURIComponent(acct.id) + '/provider-probe', { query: { hours: 2 } }).then(function (res) {
-      var p = (res && res.provider) || {};
-      var usage = p.usage || {};
-      var list = usage.records || usage.items || usage.entries || usage.data || [];
-      var lines = [
-        'Open-Design usage records: ' + (Array.isArray(list) ? list.length : '?') + (p.usageError ? ' (error: ' + p.usageError + ')' : ''),
-        'GoProxy requests for this account: ' + ((res && res.goproxy) || []).length,
-        'Saved to provider-probe-' + acct.id + '.json in the GoProxy data folder.'
-      ];
-      var pre = document.createElement('pre');
-      pre.className = 'probe-json';
-      pre.textContent = JSON.stringify(res, null, 2).slice(0, 60000);
-      holder.innerHTML = '<p class="muted">' + lines.map(escapeHtml).join('<br>') + '</p>';
-      holder.appendChild(pre);
-    }).catch(function (e) {
-      holder.innerHTML = '<div class="dlg-empty">Failed: ' + escapeHtml((e && e.data && e.data.error) || (e && e.message) || 'error') + '</div>';
-    });
-  }
-
   function signInForUsage(acct) {
     var path = '/api/accounts/' + encodeURIComponent(acct.id) + '/od-login';
     // Open the tab inside the click so popup blockers allow it; it is pointed
@@ -2722,7 +2729,6 @@
       '<button class="kebab-item" data-action="edit">' + icon('edit', 14) + ' Edit</button>' +
       (a.provider === 'open-design' ? '<button class="kebab-item" data-action="probe">' + icon('bolt', 14) + ' Probe limits</button>' : '') +
       (a.provider === 'open-design' ? '<button class="kebab-item" data-action="od-login">' + icon('chart', 14) + ' Sign in for usage\u2026</button>' : '') +
-      (a.provider === 'open-design' ? '<button class="kebab-item" data-action="od-probe">' + icon('chart', 14) + ' Check provider usage (test)</button>' : '') +
       '<button class="kebab-item" data-action="pause">' + icon(a.enabled ? 'pause' : 'play', 14) + ' ' + (a.enabled ? 'Pause' : 'Resume') + '</button>' +
       '<button class="kebab-item kebab-danger" data-action="delete">' + icon('trash', 14) + ' Delete</button>' +
       '</div></div>' +
@@ -2882,7 +2888,6 @@
         else if (action === 'edit') openAccountWizard(acct);
         else if (action === 'probe') runAMRProbe(acct);
         else if (action === 'od-login') signInForUsage(acct);
-        else if (action === 'od-probe') probeProviderUsage(acct);
         else if (action === 'pause') {
           api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
             state.refreshQuiet();
@@ -5695,6 +5700,9 @@
     error: '',
     timer: null,
     providers: null,
+    // Last-seen display name per user id, so the selected user stays in the
+    // <select> (and keeps its name) even when a window has no traffic for them.
+    userNames: {},
     // The Sessions card has its own period (minutes; 0 = all history).
     sessMinutes: 30,
     sessions: null,
@@ -5731,6 +5739,7 @@
         { key: 'ok', label: 'Succeeded', cls: 'bar-ok', sw: 'sw-ok' },
         { key: 'errors', label: 'Failed', cls: 'bar-err', sw: 'sw-err' }
       ],
+      integer: true,
       format: function (v) { return String(Math.round(v)); }
     },
     speed: {
@@ -5782,6 +5791,9 @@
     ]).then(function (r) {
       if (!current()) return statsState.data;
       statsState.data = (r[0] && r[0].stats) || null;
+      ((statsState.data && statsState.data.users) || []).forEach(function (u) {
+        statsState.userNames[u.userId] = u.userName || u.userId;
+      });
       statsState.series = (r[1] && r[1].series) || null;
       if (r[2]) statsState.providers = r[2];
       statsState.sessions = (r[3] && r[3].stats) || null;
@@ -5883,10 +5895,14 @@
   function statsUserSelectHTML(s) {
     var users = (s && s.users) || [];
     if (users.length < 2 && !statsState.userId) return '';
+    var list = users.map(function (u) { return { id: u.userId, name: u.userName || u.userId }; });
+    if (statsState.userId && !list.some(function (u) { return u.id === statsState.userId; })) {
+      list.push({ id: statsState.userId, name: statsState.userNames[statsState.userId] || statsState.userId });
+    }
     return '<select class="field-select stats-user" id="stats-user" aria-label="User">' +
-      '<option value="">All users</option>' + users.map(function (u) {
-        return '<option value="' + escapeHtml(u.userId) + '"' + (u.userId === statsState.userId ? ' selected' : '') + '>' +
-          escapeHtml(u.userName || u.userId) + '</option>';
+      '<option value="">All users</option>' + list.map(function (u) {
+        return '<option value="' + escapeHtml(u.id) + '"' + (u.id === statsState.userId ? ' selected' : '') + '>' +
+          escapeHtml(u.name) + '</option>';
       }).join('') + '</select>';
   }
 
@@ -5962,7 +5978,8 @@
     var errSub = s.errorRequests > 0
       ? '<button class="btn-link kpi-err" data-stats-kpi="errors">' + s.errorRequests + ' failed</button>'
       : 'no failures';
-    var hit = typeof s.cacheHitRate === 'number' ? Math.round(s.cacheHitRate * 100) + '%' : '—';
+    // Same formula as the Sessions/Models/Users tables: cache reads ÷ all input.
+    var hit = cachePct(s.cacheReadTokens || 0, s.totalTokensIn || 0);
     return '<div class="kpi-grid">' + [
       kpiCard({ tint: 'kpi-blue', icon: 'bolt', label: 'Requests', value: String(s.totalRequests || 0),
         sub: errSub, click: 'requests', title: 'Click for the request log' }),
@@ -6121,10 +6138,10 @@
           '<th class="num">New in</th><th class="num">Cached</th><th class="num">Output</th><th class="num">Charged</th><th class="num">Status</th></tr></thead><tbody>' +
           shown.map(function (r) {
             return '<tr><td>' + escapeHtml(plWhen(r.time)) + '</td><td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
-              '<td class="mono">' + escapeHtml(r.session ? '…' + r.session.slice(-6) : '—') + '</td>' +
-              '<td class="num">' + escapeHtml(FMT.compact(r.freshInput || 0)) + '</td><td class="num">' + escapeHtml(FMT.compact(r.cached || 0)) + '</td>' +
-              '<td class="num">' + escapeHtml(FMT.compact(r.output || 0)) + '</td><td class="num">' + escapeHtml(r.priced ? plMoney(r.charged) : 'no price') + '</td>' +
-              '<td class="num' + (r.status >= 400 || r.status < 200 ? ' st-bad' : '') + '">' + r.status + '</td></tr>';
+              '<td class="mono" data-label="Session">' + escapeHtml(r.session ? '…' + r.session.slice(-6) : '—') + '</td>' +
+              '<td class="num" data-label="New in">' + escapeHtml(FMT.compact(r.freshInput || 0)) + '</td><td class="num" data-label="Cached">' + escapeHtml(FMT.compact(r.cached || 0)) + '</td>' +
+              '<td class="num" data-label="Output">' + escapeHtml(FMT.compact(r.output || 0)) + '</td><td class="num" data-label="Charged">' + escapeHtml(r.priced ? plMoney(r.charged) : 'no price') + '</td>' +
+              '<td class="num' + (r.status >= 400 || r.status < 200 ? ' st-bad' : '') + '" data-label="Status">' + r.status + '</td></tr>';
           }).join('') + '</tbody></table></div>' +
           (rows.length > shown.length ? '<p class="muted">Showing the newest ' + shown.length + '; the CSV has all ' + rows.length + '.</p>' : '');
         holder.innerHTML = html;
@@ -6179,7 +6196,7 @@
     } else {
       var bs = (series && series.bucketSeconds) || 0;
       box.appendChild(StackedBars(buckets, { width: width, height: 230, layers: m.layers, format: m.format,
-        timeFormat: chartTimeFormat(bs), bucketMs: bs * 1000 }));
+        timeFormat: chartTimeFormat(bs), bucketMs: bs * 1000, integer: !!m.integer }));
     }
     return m.layers.slice().reverse().map(function (l) {
       var total = 0;
@@ -6214,7 +6231,7 @@
 
   function sortHeader(label, key, num) {
     var on = statsState.sort.key === key;
-    return '<th class="' + (num ? 'num ' : '') + 'sortable' + (on ? ' sorted' : '') + '" data-stats-sort="' + key + '">' +
+    return '<th class="' + (num ? 'num ' : '') + 'sortable' + (on ? ' sorted' : '') + '" data-stats-sort="' + key + '" tabindex="0" role="button">' +
       escapeHtml(label) + (on ? (statsState.sort.dir < 0 ? ' ↓' : ' ↑') : '') + '</th>';
   }
 
@@ -6246,7 +6263,7 @@
       if (r.subagents) meta.push(r.subagents + (r.subagents === 1 ? ' subagent' : ' subagents'));
       if (r.errorRequests) meta.push(r.errorRequests + ' failed');
       if (!r.id) meta = ['requests without an opencode session (incl. history before session tracking)'];
-      html += '<tr class="clickable" data-stats-session="' + escapeHtml(r.id || '-') + '" title="Show this session’s activity">' +
+      html += '<tr class="clickable" data-stats-session="' + escapeHtml(r.id || '-') + '" tabindex="0" role="button" title="Show this session’s activity">' +
         '<td class="st-session"><div class="st-name">' + escapeHtml(r.name || 'Session') + '</div>' +
         '<div class="st-sub">' + escapeHtml(meta.join(' · ')) + '</div></td>' +
         '<td>' + escapeHtml(lastActive(r.lastSeen)) + '</td>' +
@@ -6298,7 +6315,7 @@
       '<th>User</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
       '<th class="num">Speed</th><th class="num">Est. cost</th><th class="num">Budget</th></tr></thead><tbody>';
     rows.forEach(function (u) {
-      html += '<tr class="clickable" data-stats-user="' + escapeHtml(u.userId) + '" title="Show only this user">' +
+      html += '<tr class="clickable" data-stats-user="' + escapeHtml(u.userId) + '" tabindex="0" role="button" title="Show only this user">' +
         '<td class="st-session"><div class="st-name">' + escapeHtml(u.userName || u.userId) + '</div></td>' +
         '<td class="num">' + (u.requests || 0) + '</td>' +
         '<td class="num" title="' + escapeHtml(tokenTitle(u)) + '"><span class="st-tok">' +
@@ -6477,8 +6494,8 @@
         '<th>Time</th><th>Model</th><th>Account</th><th>Status</th><th>Error</th></tr></thead><tbody>' +
         rows.map(function (r) {
           return '<tr><td>' + escapeHtml(lastActive(r.time)) + '</td><td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
-            '<td>' + escapeHtml(r.account || '—') + '</td><td class="st-bad">' + escapeHtml(String(r.status)) + '</td>' +
-            '<td class="fl-err">' + escapeHtml(r.error || '—') + '</td></tr>';
+            '<td data-label="Account">' + escapeHtml(r.account || '—') + '</td><td class="st-bad" data-label="Status">' + escapeHtml(String(r.status)) + '</td>' +
+            '<td class="fl-err" data-label="Error">' + escapeHtml(r.error || '—') + '</td></tr>';
         }).join('') + '</tbody></table></div>';
       holder.innerHTML = html;
     }).catch(function (e) {
