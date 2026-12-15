@@ -59,11 +59,7 @@ func NewCommandClientWithDialContext(baseURL string, dialFn func(ctx context.Con
 		baseURL = CommandBaseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		ResponseHeaderTimeout: 600 * time.Second,
-		ForceAttemptHTTP2:     true,
-	}
+	tr := NewTransport()
 	if dialFn != nil {
 		tr.DialContext = dialFn
 	}
