@@ -74,7 +74,7 @@ type AccountVPNConfig struct {
 }
 // Legacy: Settings.ProviderVPN map[ProviderKind]*VPNConfig kept for migration (Normalize copies legacy onto Account.VPN when nil)
 ```
-`Validate`: OVPN must contain `remote `, ≤64KB, max 3 enabled account VPNs (`at most 3 account VPNs may be enabled simultaneously`). OVPNs provided: `us9155` (2.56.190.59), `us9154` (2.56.190.52), `uk812` (77.81.191.3), `uk765` (89.35.28.131) — all `proto udp`, `auth-user-pass` bare, CA-only. Creds: `armen.181@gmail.com` / `AaRrMm$$882552` (email, Nord service username is usually NOT email — service username from `my.nordaccount.com → Manual Setup`; code handles either, but email will `AUTH_FAILED`).
+`Validate`: OVPN must contain `remote `, ≤64KB, max 3 enabled account VPNs (`at most 3 account VPNs may be enabled simultaneously`). OVPNs provided: `us9155` (2.56.190.59), `us9154` (2.56.190.52), `uk812` (77.81.191.3), `uk765` (89.35.28.131) — all `proto udp`, `auth-user-pass` bare, CA-only. Creds: `<nord-username>` / `<redacted>` (email, Nord service username is usually NOT email — service username from `my.nordaccount.com → Manual Setup`; code handles either, but email will `AUTH_FAILED`).
 
 **Active-only rule (VPN_PER_ACCOUNT_REQUIREMENTS.md §4):** Tunnel only for `account.Enabled && State not rate-limited/invalid/noApiAccess && routable (in RoutingRule.Chain or global Order && MaxPercent < threshold*100)`. Already computed in `vpn/manager.go:SyncAccounts` via `VPNAccountRef.State`.
 
@@ -219,7 +219,7 @@ ip route show | head -1  # must stay default via 192.168.5.1 dev wlan0
 # or headless:
 ./core/goproxyd --config ~/.config/goproxy/config.json --data-dir ~/.config/goproxy --admin-token mytoken
 
-# Admin: http://127.0.0.1:4881 (login admin / AaRrMm882552 after resetting admin-credentials.json to admin/admin)
+# Admin: http://127.0.0.1:4881 (login admin / <redacted> after resetting admin-credentials.json to admin/admin)
 # Proxy: http://127.0.0.1:4880
 ```
 
@@ -234,7 +234,7 @@ SESS=$(curl -s -X POST http://127.0.0.1:4881/api/auth/login -H "Content-Type: ap
 for pair in "hovhannis:us9155" "akna:uk812" "command.181:us9154"; do
   name=${pair%%:*} ovpn=${pair##*:}
   id=$(curl -s http://127.0.0.1:4881/api/state -H "Authorization: Bearer $SESS" | jq -r ".accounts[] | select(.name==\"$name\") | .id")
-  jq -n --arg ovpn "$(cat ~/Desktop/${ovpn}.nordvpn.com.udp_2.6.ovpn)" --arg user "armen.181@gmail.com" --arg pass "AaRrMm\$\$882552" \
+  jq -n --arg ovpn "$(cat ~/Desktop/${ovpn}.nordvpn.com.udp_2.6.ovpn)" --arg user "<nord-username>" --arg pass "<redacted>" \
     '{id:$id, vpn:{enabled:true, ovpn:$ovpn, authUser:$user, authPass:$pass}}' | \
   curl -s -X PUT http://127.0.0.1:4881/api/accounts -H "Authorization: Bearer $SESS" -H "Content-Type: application/json" -d @- | jq .
 done
@@ -245,7 +245,7 @@ curl -s https://api.ipify.org; echo " (host)"
 for id in $(curl -s http://127.0.0.1:4881/api/vpn/status -H "Authorization: Bearer $SESS" | jq -r 'keys[]'); do echo -n "$id: "; docker exec goproxy-vpn-$id curl -s --max-time 5 https://api.ipify.org 2>&1 | head -1; done
 ```
 
-**NordVPN creds caveat:** Your `armen.181@gmail.com` is likely NOT the service username — Nord service username is a random string from `my.nordaccount.com → Services → NordVPN → Manual Setup`. Using email will `AUTH_FAILED` (see `~/.config/goproxy/vpn/<id>/openvpn.log`). Replace `authUser` with the service username from that page; `AaRrMm$$882552` is the password for whichever username you use.
+**NordVPN creds caveat:** Your `<nord-username>` is likely NOT the service username — Nord service username is a random string from `my.nordaccount.com → Services → NordVPN → Manual Setup`. Using email will `AUTH_FAILED` (see `~/.config/goproxy/vpn/<id>/openvpn.log`). Replace `authUser` with the service username from that page; `<redacted>` is the password for whichever username you use.
 
 **Packaging:** `packaging/linux/build-deb.sh` already bundles `goproxyd` sidecar; add `goproxy-vpn` image to `out/` or document `docker pull` step. No systemd unit — autostart via `~/.config/autostart/goproxy.desktop` (Flutter writes it).
 
@@ -261,7 +261,7 @@ for id in $(curl -s http://127.0.0.1:4881/api/vpn/status -H "Authorization: Bear
 | T4 | **Redact/merge** — Already done for per-account VPN in `admin.go` + `config.go`; keep. No change. | — | `go test ./internal/admin -run TestAccountVPN` |
 | T5 | **Web UI** — `app.js` already has `openAccountVPNConfig` modal and `vpnBadgeForAccount` reading `state.vpn[account.id].egressIp`. Verify it sends `PUT /api/accounts {vpn:{...}}` with file content (FileReader) and auth fields to the new per-account path (not `providerVpn`). Already done. Add `GET /api/vpn/status` polling to refresh egressIp badges. | `core/internal/web/web/app.js`, `state.js` | `esbuild --bundle` clean |
 | T6 | **Flutter** — `models.dart` already parses top-level `vpn` account-keyed, `dashboard_tab.dart` reads `state.vpn[account.id]`. Add same `Settings → Accounts → VPN` picker mirroring web. Already done for dashboard; add `accounts_tab.dart` shield dialog polish. | `app/lib/...` | `flutter analyze` (1 pre-existing warning) |
-| T7 | **E2E real-system** — Upload 3 distinct OVPNs, assert `GET /api/vpn/status` 3× `connected:true` + `egressIp` distinct (`2.56.190.59`/`77.81.191.3`/`2.56.190.52` vs host `87.241.137.47`), host `ip route` untouched, dashboard teal distinct badges, `PUT` 4th → `400 max 3`. Requires `docker` group, `AaRrMm$$882552` is weak but accepted; use service username for Nord. | manual | `vision` + `tester` agents |
+| T7 | **E2E real-system** — Upload 3 distinct OVPNs, assert `GET /api/vpn/status` 3× `connected:true` + `egressIp` distinct (`2.56.190.59`/`77.81.191.3`/`2.56.190.52` vs host `87.241.137.47`), host `ip route` untouched, dashboard teal distinct badges, `PUT` 4th → `400 max 3`. Requires `docker` group, `<redacted>` is weak but accepted; use service username for Nord. | manual | `vision` + `tester` agents |
 
 **Do T1 first** — without the image, `SyncAccounts` has nothing to run.
 
@@ -269,7 +269,7 @@ for id in $(curl -s http://127.0.0.1:4881/api/vpn/status -H "Authorization: Bear
 
 ## 6. Security & Ops Notes
 
-* **Secrets never logged:** `ovpn`/`authPass` blanked in `redactSecretSettings` + `AccountView.VPN`, stored `0600` + `auth.txt` `0600` inside container volume (`<dataDir>/vpn/<id>/`). `config.json` is plaintext unless `--password` is set — advise `AaRrMm$$882552` rotation if reused elsewhere (it’s now admin + Nord password — should differ).
+* **Secrets never logged:** `ovpn`/`authPass` blanked in `redactSecretSettings` + `AccountView.VPN`, stored `0600` + `auth.txt` `0600` inside container volume (`<dataDir>/vpn/<id>/`). `config.json` is plaintext unless `--password` is set — advise `<redacted>` rotation if reused elsewhere (it’s now admin + Nord password — should differ).
 * **Host untouched:** No `ip netns`, no `iptables`, no `ip_forward` when using Docker (unless you keep NetNS path as fallback — recommend removing it entirely and using Docker only).
 * **Privileges:** Only Docker containers get `NET_ADMIN`/`/dev/net/tun`; host daemon stays unprivileged (no `pkexec`). User must be in `docker` group (already: `groups armen` includes `docker`).
 * **Kill-switch:** `docker rm -f` on disable; `EgressIP` probe every `GET /api/state` (background `curl api.ipify.org` inside container). Failure → `connected:false, error:"openvpn exited"`, dial falls back to direct — never crashes proxy.
@@ -281,7 +281,7 @@ for id in $(curl -s http://127.0.0.1:4881/api/vpn/status -H "Authorization: Bear
 
 ## 7. Current Branch State (for handoff)
 
-* Branch `feature/per-provider-vpn-netns` is **ahead of master** with ~41 files, VPN per-account types + NetNS code (to be replaced by Docker). Tests green (`go test ./internal/...` 13 packages `ok`, `flutter analyze` 1 warning, `esbuild` 166.5kb). Previous NetNS attempt left `AaRrMm$$882552` in `~/.config/goproxy/config.json` `providerVpn[].authPass` — rotate after switching to per-account.
+* Branch `feature/per-provider-vpn-netns` is **ahead of master** with ~41 files, VPN per-account types + NetNS code (to be replaced by Docker). Tests green (`go test ./internal/...` 13 packages `ok`, `flutter analyze` 1 warning, `esbuild` 166.5kb). Previous NetNS attempt left `<redacted>` in `~/.config/goproxy/config.json` `providerVpn[].authPass` — rotate after switching to per-account.
 * Provided OVPNs: `us9155`/`us9154`/`uk812`/`uk765` (4, all `udp 53`, `auth-user-pass` bare, `CA` only). Map `hovhannis→us9155`, `akna→uk812`, `command.181→us9154` for 3 distinct egress (recommended distinct US/UK split).
 * No `goproxy-vpn` image exists yet — that’s T1.
 

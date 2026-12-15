@@ -1,5 +1,7 @@
 # GoProxy — Feature Ideas & Gap Analysis
 
+> **Archived.** Moved to `docs/archive/` in the docs cleanup. Historical notes; not maintained. Current state: `AGENTS.md`, `docs/architecture.md`, `docs/runbook.md`.
+
 > A prioritized list of candidate features for the GoProxy dual-provider proxy
 > (OpenCode Go + Command Code GOAT). Each entry notes what already exists,
 > what the feature would add, the effort/risk, and why it matters for this

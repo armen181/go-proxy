@@ -1,0 +1,129 @@
+# Security
+
+This file describes what GoProxy protects, how it is meant to be exposed, and
+how to report a problem. For operating steps see `docs/runbook.md`.
+
+## Threat model
+
+GoProxy holds provider subscription keys (OpenCode Go, Command Code, Open-Design)
+and forwards prompts to those providers. The main risks are:
+
+1. **Someone else spends your subscriptions.** A stranger on the LAN, a
+   container, or a web page in your browser sends requests to the proxy.
+2. **Someone reads or changes the admin API.** It can reveal keys and change
+   routing, settings and users.
+3. **Secrets leak** through logs, process arguments, backups, captured prompts
+   or the browser.
+4. **Local users on the same machine** read secrets from `/proc` or from files
+   with loose permissions.
+
+Out of scope: a compromised user account on the same machine (it can read
+`~/.config/goproxy` directly), and a compromised provider.
+
+## Network exposure
+
+- Defaults: the proxy listens on `127.0.0.1:4880` and the admin API and web UI on
+  `127.0.0.1:4881`.
+- **LAN access is opt-in.** Set `settings.proxyBind` and/or `settings.adminBind`
+  to a non-loopback address. The daemon honours the request only when auth is
+  configured. Otherwise it stays on `127.0.0.1` and reports a warning in
+  `GET /api/state` (`core/internal/config/bind.go`):
+  - proxy: a `proxyToken` or at least one enabled API user;
+  - admin: admin credentials that are not in must-change state, the admin token,
+    or a device API token.
+- **Host and Origin guard** (`core/internal/netguard`) runs on both listeners.
+  - Requests whose `Host` is not an address this machine answers on are refused
+    with 421. Loopback names, every IP currently assigned to this machine, and
+    the names in `settings.allowedHosts` are allowed. This blocks DNS rebinding.
+  - Requests with an `Origin` that is not allowed, or with `Sec-Fetch-Site`
+    set to cross-site, are refused with 403. Requests without `Origin` (curl,
+    native clients, opencode) pass this rule.
+- Do not put the admin listener behind a port forward or a public tunnel.
+
+## Authentication
+
+- **Proxy:** a request is accepted with the `proxyToken` or the token of an
+  enabled API user. Tokens are read from `Authorization: Bearer` or `x-api-key`.
+  API user tokens are stored as SHA-256 hashes; the plaintext is shown once.
+- **Admin:** an admin token (file or environment variable), a web session
+  (`POST /api/auth/login`), or a device API token. Tokens are read only from the
+  `Authorization` header. A token in the URL is not accepted.
+  - Web login: after 5 failed attempts within 15 minutes, the client address
+    (and the username) is locked for 15 minutes. Passwords are hashed with
+    Argon2id. A generated first-run password, or a password still set to the old
+    default, must be changed at the next login.
+  - Sessions expire after 24 hours, or after 2 hours without use.
+  - Live updates (SSE) use a one-time ticket that expires after 60 seconds.
+- **Device API tokens** (phone app) have the same access as a session. They can be
+  listed and revoked from the web UI or `/api/tokens`. Treat them like a password.
+
+## Secrets
+
+- Secrets reach the daemon through files with mode 0600 (`--admin-token-file`,
+  `--password-file`, `--open-design-*-key-file`), through systemd
+  `LoadCredential` (`$CREDENTIALS_DIRECTORY`), or through environment variables
+  (`GOPROXY_ADMIN_TOKEN`, `GOPROXY_PASSWORD`, `OD_API_TOKEN`, `OD_CONTROL_TOKEN`).
+  Secret-bearing flags are deprecated because `/proc/<pid>/cmdline` exposes them.
+  Group- or world-readable secret files are refused (`core/cmd/goproxyd/secrets.go`).
+- **Config at rest:** with a password, `config.json` uses an envelope
+  (Argon2id key derivation, AES-256-GCM, authenticated header data). Without a
+  password it is plaintext (development mode) and the daemon warns about it.
+  Keep the data directory at mode 0700; the daemon warns when it is looser.
+- Provider keys are never returned in full by the API. Masked forms such as
+  `sk-…abcd` are shown unless `showKeys=1` is requested from an authenticated
+  session.
+- Keys, tokens, passwords, prompts and responses are not written to logs.
+- Do not commit keys. Do not paste them into issues, chat or shell history.
+  Use placeholders in docs.
+
+## Captured prompts, redaction and retention
+
+- Request bodies (prompts) are **not** stored by default. Enable
+  `settings.captureBodies` to store them in `request_bodies.log`.
+- Captured bodies are always redacted before they are written. Redaction covers
+  JSON and header forms of `x-api-key` and `authorization`, `Bearer` and `Basic`
+  credentials, and common key prefixes (`sk-…`, `sk-ant-…`, `sk-proj-…`,
+  `sk-amr-…`, `vela_ctrl_…`). Custom patterns can be added.
+- Bodies are kept for `settings.bodiesRetentionHours` (default 24, maximum
+  720). Old records are pruned on a schedule, not only when a new record arrives.
+- Turning `captureBodies` off empties the bodies log.
+- The request log keeps metadata only (model, account, status, latency, token
+  counts).
+- Export endpoints (`/api/export/*`) require admin authentication.
+
+## Other controls
+
+- **Upstream transports** have dial, TLS and idle timeouts. VPN egress fails
+  closed: an account whose tunnel is down is skipped instead of going out
+  directly. See `docs/adr/0002-vpn-docker-vs-netns.md`.
+- **Admin-supplied OpenVPN configs** are checked. Directives that run commands or
+  load code (`up`, `script-security`, `plugin`, and similar) are rejected, and
+  the VPN auth files are written with mode 0600.
+- **Webhooks** resolve the target once and connect to the checked address.
+  Link-local addresses (including cloud metadata), unspecified addresses and the
+  CGNAT range are refused.
+- **Mirror endpoint** must be an `https` URL. It receives the mirror account's
+  key and the request, so point it only at a service you trust.
+
+## Known limitations
+
+- Git history contains credentials that were committed before this cleanup.
+  The current tree does not contain them, but history still does. Rotating those
+  credentials and rewriting history are operator steps (see
+  `docs/runbook.md`, "Open items").
+- The web UI is a single-user admin console. There are no per-user admin roles.
+- Plaintext development mode stores keys in the clear. Use a password file on any
+  machine that is not single-user.
+
+## Reporting a vulnerability
+
+Please do not open a public issue or post keys, tokens or prompts anywhere.
+Send a report privately to the repository owner, with:
+
+- the version or commit (`git rev-parse HEAD`);
+- the steps to reproduce, using fake keys (for example `sk-test-…`);
+- the expected and the actual behaviour.
+
+You will get an acknowledgement, and a fix or a mitigation will follow in the
+next release notes (`CHANGELOG.md`). Please give time for a fix before you
+disclose publicly.

@@ -1,5 +1,7 @@
 # Provider Groups & Model Pinning — Integration Requirements for GoProxy
 
+> **Status:** historical requirements (2026). Parts are implemented; the code is the reference. Verify against the code before relying on this document.
+
 > Feature: group accounts into **provider groups**, restrict a group to a
 > **model allow-list**, assign **per-model priorities** (which group/model is
 > tried first), redirect models not handled by one group to **other groups**,

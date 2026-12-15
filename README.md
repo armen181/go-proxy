@@ -1,211 +1,137 @@
-# GoProxy — OpenCode Go + Command Code Proxy
+# GoProxy
 
-Multi-account manager + smart routing proxy for **OpenCode Go** subscriptions
-**and Command Code** accounts, with a web UI showing live quotas and
-configuration. Configure opencode **once** → the proxy swaps/rotates your
-subscriptions behind it.
+A local proxy and account manager for AI coding agents. Point opencode (or
+Codex, Claude Code, or a phone app) at GoProxy once. GoProxy keeps several
+subscriptions and providers behind that one address, picks an account for each
+request, and fails over to the next one when a quota runs out.
 
-- **Core:** Go daemon (`goproxyd`) — loopback proxy, quota poller, admin
-  REST/SSE API, encrypted config, **embedded web UI** (http://127.0.0.1:4881/).
-  See [ARCHITECTURE.md](ARCHITECTURE.md) and [core/RUNBOOK.md](core/RUNBOOK.md).
-- **Web UI:** vanilla-JS SPA embedded in the daemon (`core/internal/web`) —
-  dashboard, accounts, routing, settings, models, request log. No desktop app
-  or browser extension required; open `http://127.0.0.1:4881/` in any browser.
-- **Providers:** each account selects **OpenCode Go** (`opencode.ai/zen/go`,
-  Bearer / x-api-key endpoints) or **Command Code** (`api.commandcode.ai`,
-  gateway wire format converted to OpenAI chat.completions). Routing,
-  failover, cooldowns and quota polling work identically for both.
-- **Security:** binds loopback only; keys encrypted at rest
-  (Argon2id → AES-256-GCM); loopback-admin token + web UI username/password;
-  prompts never logged. See §8 of ARCHITECTURE.md.
+Providers:
 
-## Repo layout
+- **OpenCode Go** (`opencode.ai/zen/go`): subscription accounts with rolling,
+  weekly and monthly dollar windows.
+- **Command Code GOAT** (`api.commandcode.ai`): accounts converted from the
+  gateway format to OpenAI chat.
+- **Open-Design** (Coding Plan): model plane plus a control plane that reports
+  plan limits. Usage can be linked with a device sign-in.
 
-```
-go-proxy/
-├── ARCHITECTURE.md        # full design doc (features, API, security, milestones)
-├── core/                  # Go proxy core (module github.com/goproxy/goproxy-core)
-│   ├── cmd/goproxyd/      # daemon entry (proxy + admin API + embedded web UI)
-│   ├── internal/          # config, accounts, quota, router, proxy, upstream, admin, web, store
-│   └── RUNBOOK.md         # build, run headless, admin API reference, live smoke test
-├── goproxy.sh             # service script — start/stop/restart/status/logs/build
-├── packaging/             # .deb/AppImage (linux)
-├── .github/workflows/     # CI matrix (windows/macos/ubuntu) — core build/test/artifacts
-└── Makefile               # convenience targets (core, core-test, linux-deb, clean)
-```
+The daemon `goproxyd` serves the proxy, the quota poller, the admin REST/SSE API
+and a web UI. The UI works in a desktop browser and on phones.
 
-## Quickstart
+## Quick start
 
-Requirements: Go ≥ 1.22.
-
-### 1. Build
+Requirements: Go 1.24 (see `core/go.mod`).
 
 ```bash
-export PATH=/home/armen/.local/opt/go/bin:$PATH   # if go is not on PATH
-# Or with the helper script which builds if needed:
-./goproxy.sh build
-# Direct:
-cd core && go build -trimpath -ldflags '-s -w' -o goproxyd ./cmd/goproxyd
-go test ./... && go vet ./...
+./goproxy.sh build        # build goproxyd
+./goproxy.sh start        # start in the background; waits for /healthz
 ```
 
-### 2. Run the daemon (web UI at http://127.0.0.1:4881/)
+- Web UI and admin API: `http://127.0.0.1:4881/`. On first start a random web
+  password is written to `admin-credentials.json` in the data directory (mode
+  0600). Sign in with it, then change it when prompted.
+- Proxy: `http://127.0.0.1:4880`.
+- `./goproxy.sh status | logs | restart | stop` manage the daemon.
+  `./goproxy.sh autostart on` installs the systemd user unit `goproxy.service`.
 
-```bash
-./goproxy.sh start        # build-if-needed, start in background, wait for /healthz
-# open http://127.0.0.1:4881/ in a browser
+Add accounts in the **Accounts** view. Each account has a provider, a key and
+an enabled flag.
 
-./goproxy.sh status       # is it running? PID + uptime
-./goproxy.sh logs         # tail the daemon log
-./goproxy.sh stop         # graceful SIGTERM (SIGKILL fallback)
-./goproxy.sh restart      # stop + start
+## Point opencode at the proxy
 
-# Direct run (no script, tokens passed explicitly):
-cd core
-./goproxyd --config ~/.config/goproxy/config.json \
-           --data-dir ~/.config/goproxy \
-           --admin-token my-session-token
-```
-
-First run creates a default config with zero accounts; add accounts in the
-web UI (Accounts tab) or via the admin API. Pass `--password <passphrase>` to
-store the config encrypted (see core/RUNBOOK.md). The daemon binds
-`127.0.0.1:4880` (proxy) and `127.0.0.1:4881` (web UI + admin API). If the
-service is already running, `./goproxy.sh start` restarts it cleanly
-(stop-before-start).
-
-### 3. Point opencode at the proxy
-
-Add this to `~/.config/opencode/opencode.json` (the only change, forever):
+Add this once to `~/.config/opencode/opencode.json`:
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
   "provider": {
     "opencode-go": {
-      "options": {
-        "baseURL": "http://127.0.0.1:4880"
-      }
+      "options": { "baseURL": "http://127.0.0.1:4880" }
     }
   }
 }
 ```
 
-The proxy accepts the key opencode already stores via `/connect`, swaps
-subscriptions behind it as quotas exhaust, and returns transparent failover.
-See core/RUNBOOK.md for the live smoke test with a real key.
+Model ids select the provider:
 
-> **Validated 2026-08-17 (opencode 1.18.18):** the built-in `opencode-go`
-> provider honors this `baseURL` override — `opencode run -m opencode-go/…`
-> routes through the proxy (verified in the proxy request log), and the
-> proxy's synthesized `GoUsageLimitError` surfaces as a clean
-> `AI_APICallError` in opencode. See ARCHITECTURE.md §9.
+- `opencode-go/<model>` pins OpenCode Go.
+- `commandcode/<gateway-slug>` pins Command Code, for example
+  `commandcode/deepseek/deepseek-v4-flash`.
+- `open-design/<model>` pins Open-Design.
+- Unprefixed ids are routed across all providers.
 
-### Using Command Code accounts
+Provider-scoped base URLs (`/opencode-go/v1`, `/commandcode/v1`,
+`/open-design/v1`) are also served, so each provider can get its own `baseURL`.
 
-Add a **Command Code** account in the web UI's Accounts tab (or via the admin
-API with `"provider": "commandcode"`). The key is your Command Code API key
-(`~/.commandcode/auth.json` → `apiKey`). The proxy:
+## Web UI
 
-- validates it against `GET /alpha/billing/credits` on add/test;
-- polls usage every `pollIntervalSec` (5-hour + weekly dollar windows, plus a
-  credits-exhaustion flag) and routes/fails over like any other account;
-- converts opencode's OpenAI `chat.completions` requests to the gateway
-  `/alpha/generate` wire format and the gateway NDJSON response back to
-  OpenAI SSE (with usage + `cached_tokens`), so you can use the Command Code
-  models in opencode — no separate proxy/plugin needed.
+Views: **Dashboard** (live quota gauges, routing target, usage), **Accounts**,
+**Routing** (pins and order), **Models** (OpenCode, Command Code, Open-Design and
+a best-price view), **Sessions** (per-session pause in peak hours, cache-miss
+warnings), **Statistics** (speed, sessions, provider limits, failed requests),
+**Settings** (ports, binds, tokens, users, device API tokens, capture and
+retention).
 
-Model ids are `commandcode/<gateway-slug>` (e.g.
-`commandcode/deepseek/deepseek-v4-flash`). Command Code models are probed at
-account-add time; only the models your plan can actually use are registered.
+## Phone app
 
-## Admin API (127.0.0.1:4881)
+The admin API is available to a phone app. Create a device API token in
+**Settings**, then use `Authorization: Bearer <token>` against
+`http://<this-machine-LAN-IP>:4881/api/...`. The endpoints are described in
+`docs/API.md`, and `GET /api/openapi.json` returns the OpenAPI description.
+LAN access requires authentication to be configured (see `SECURITY.md`).
 
-Authenticated with `Authorization: Bearer <admin-token>` (or `?token=`).
+## Security
 
-| Method & path | Purpose |
-|---|---|
-| `GET /api/state` | full snapshot: settings, routing, accounts(+quota/state/cooldowns), recent requests |
-| `GET /api/events` | SSE stream: `quota.updated`, `account.state`, `request.done`, `route.changed`, `config.changed` |
-| `GET/POST/PUT/DELETE /api/accounts` | CRUD (create validates key via the account provider's usage probe; body field `provider: "opencode"\|"commandcode"`) |
-| `POST /api/accounts/{id}/test` | live probe: usage + catalog fetch for the account's provider |
-| `PUT /api/accounts/order` | reorder priority |
-| `GET/PUT /api/routing` | pinning rules + preferred account |
-| `GET/PUT /api/settings` | ports, switch threshold (0.50–1.00), poll interval, autostart |
-| `GET /api/requests` | last N proxied requests (model, account, status, latency, tokens) |
-| `POST /api/actions/recheck` | force quota poll of all accounts now |
-| `POST /api/actions/pause` / `resume` | routing kill-switch |
-
-Keys are masked (`sk_…abcd`) unless `?showKeys=1`. The web UI itself lives at
-`GET /` (SPA) and `GET /healthz`. The proxy port (`/v1/models`,
-`/v1/responses`, `/v1/chat/completions`, `/v1/messages`, `/healthz`) is the
-opencode-facing surface.
-
-## Security notes
-
-- Proxy and admin API bind **127.0.0.1 only**; no LAN exposure.
-- Config encrypted at rest: Argon2id(password) → AES-256-GCM; password never
-  persisted; keys held in memory only. Forgetting the password means
-  recreating the file (accounts lost).
-- Admin API requires a per-launch token; the web UI has its own
-  username/password (`~/.config/goproxy/admin-credentials.json`).
-- Keys are never logged. Request bodies (prompts) are stored only when
-  *Capture request bodies* is enabled; stored bodies are always redacted and
-  kept for `bodiesRetentionHours` (default 24). Turning capture off deletes
-  the stored bodies. The request log stores model/latency/status only.
-- TLS to upstream only (system trust store).
-
-## Testing
-
-- **Core:** unit tests on recorded upstream fixtures (`core/testdata/`) via
-  `httptest` — picker eligibility/threshold/cooldowns, auth rewrite per
-  endpoint, retry state machine, SSE fan-out, config encrypt/decrypt.
-  `cd core && go test ./... && go vet ./...` (or `make core-test`).
-- **CI:** `.github/workflows/ci.yml` runs the above on
-  windows-latest/macos-latest/ubuntu-latest, uploads the daemon binary, and
-  produces the Linux `.deb`.
-
-## Milestones
-
-| # | Deliverable | Status |
-|---|---|---|
-| M1 | Core skeleton: config, accounts, `/v1/models` + chat pass-through, Bearer rewrite | done |
-| M2 | Quota poller + all 3 endpoint formats + auth rewrite incl. `x-api-key` | done |
-| M3 | Router: threshold, pins+chains, transparent retry, cooldowns | done |
-| M4 | Admin API + SSE + encrypted config | done |
-| M5 | Tray + popup + dashboard + accounts CRUD (→ web UI) | done |
-| M6 | Routing & settings tabs, request log, notifications | done |
-| M7 | Packaging (Win/mac/Linux), autostart, CI, docs | done |
-| M8 | Command Code provider: gateway conversion, credits-based usage, provider picker | done |
-
-## Packaging
-
-See `packaging/` for platform installers:
-
-- **Linux:** `packaging/linux/build-deb.sh` → `.deb` (also builds the
-  AppImage via `build-appimage.sh`, best-effort). Autostart:
-  `~/.config/autostart/goproxy.desktop` (desktop entry for the daemon).
+- Defaults are loopback only (`127.0.0.1`). LAN binds are honoured only when
+  auth is configured. Full model: `SECURITY.md`.
+- Keys can be encrypted at rest with a password file (Argon2id, AES-256-GCM).
+  Without one, the config is plaintext and the daemon says so at startup.
+- Prompts are not stored unless **Capture request bodies** is enabled. Captured
+  bodies are redacted and kept for a limited time (`bodiesRetentionHours`).
+- Report a vulnerability privately; see `SECURITY.md`.
 
 ## Agent skills API
 
-Any coding agent can discover GoProxy and configure itself with no human instructions:
+Coding agents can discover GoProxy and configure themselves:
 
-- `GET http://127.0.0.1:4880/skills` — machine-readable skill index (JSON)
-- `GET http://127.0.0.1:4880/skill.md` — the full Agent Skill document (markdown): base URL, auth,
-  model-id rules, discovery, endpoint map, retry semantics
-- `GET http://127.0.0.1:4880/llms.txt` — `llms.txt` pointer file
+- `GET http://127.0.0.1:4880/skills`: skill index (JSON)
+- `GET http://127.0.0.1:4880/skill.md`: the Agent Skill document (markdown)
+- `GET http://127.0.0.1:4880/llms.txt`: pointer file
 
-Model catalogs (with `context_length`, `max_output_tokens`, `vision`, and Command Code `pricing`):
+Model catalogs, with context length, output limit and vision flags:
 
-- `GET http://127.0.0.1:4880/v1/models` — merged OpenCode + Command Code (scoped ids)
-- `GET http://127.0.0.1:4880/opencode-go/v1/models` — OpenCode Go only (bare ids)
-- `GET http://127.0.0.1:4880/commandcode/v1/models` — Command Code only (bare slugs)
+- `GET /v1/models`: merged catalog, scoped ids
+- `GET /opencode-go/v1/models`: OpenCode Go only
+- `GET /commandcode/v1/models`: Command Code only
+- `GET /open-design/v1/models`: Open-Design only
 
-The provider-scoped base URLs (`…/opencode-go/v1`, `…/commandcode/v1`) also serve the three
-inference paths and pin routing to that provider, so each provider can get its own `baseURL` in a
-client config. A no-`/v1` alias (`…/opencode-go/models`, `…/commandcode/models`, `/models`) is
-served for legacy configs.
+These documents are generated from live settings and catalogs, and they can be
+read without a proxy token.
 
-The documents are generated from live settings (ports, proxy-token state, model catalogs), so they
-cannot go stale. They are intentionally fetchable without a proxy token — an agent needs to read
-them to learn how to authenticate.
+## Build and test
+
+```bash
+make check      # gofmt check, go vet, race tests, docs check (sets the tray build variables)
+```
+
+Tests are hermetic: they use `httptest` servers and recorded fixtures in
+`core/testdata/`. The CI workflow (`.github/workflows/ci.yml`) is not yet a
+complete gate; `make check` is the local gate.
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| `AGENTS.md` | guide for contributors and coding agents: layout, providers, endpoints, conventions |
+| `docs/architecture.md` | design and architecture (partly historical; see its status note) |
+| `docs/runbook.md` | build, run, flags, admin API, smoke test after a deploy |
+| `docs/API.md` | phone app API |
+| `SECURITY.md` | threat model, exposure, secrets, reporting |
+| `CHANGELOG.md` | changes by plan phase |
+| `docs/adr/` | architecture decision records |
+| `docs/design/` | requirement and design notes (each has a status line) |
+| `docs/archive/` | superseded reviews, notes and bug lists |
+
+## Packaging
+
+`packaging/linux/build-deb.sh` builds a `.deb` (and, best effort, an AppImage).
+Scripts for macOS and Windows are in `packaging/` and are being reviewed.

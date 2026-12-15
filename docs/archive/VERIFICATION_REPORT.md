@@ -1,5 +1,7 @@
 # GoProxy — Requirements Verification, Fixes & codex-router Comparison
 
+> **Archived.** Moved to `docs/archive/` in the docs cleanup. Historical notes; not maintained. Current state: `AGENTS.md`, `docs/architecture.md`, `docs/runbook.md`.
+
 > 2026-08-19. Scope: the three requirement docs, the hardcoded-credentials
 > problem, the bug fixes applied this session, and a fresh comparison against
 > `duolahypercho/codex-router`. Verification is static + full `go test ./...`
@@ -81,8 +83,8 @@ if/when it gets scheduled.
 
 ## 2. Hardcoded credentials — moved to a configuration file
 
-**Before:** `DefaultAdminUsername = "Armen"` /
-`DefaultAdminPassword = "AaRrMm$$882552"` compiled into the binary, seeded
+**Before:** `DefaultAdminUsername = "<redacted>"` /
+`DefaultAdminPassword = "<redacted>"` compiled into the binary, seeded
 into every fresh *and imported* config by `Normalize()` (with a full 64 MiB
 Argon2id re-hash on every load), and present in git history.
 
@@ -106,7 +108,7 @@ Argon2id re-hash on every load), and present in git history.
   can no longer reset (or attacker-replace) the web UI login.
 - Tests: `TestEnsureAdminAuthCreatesFileAndHash`,
   `TestEnsureAdminAuthReadsExistingFile`; admin tests use explicit
-  `test-admin` credentials (`seedTestAdminAuth`); no `"Armen"`/`AaRrMm`
+  `test-admin` credentials (`seedTestAdminAuth`); no `"<redacted>"`/`<redacted>`
   reference remains outside git history.
 
 **Action required outside code:** the old password is still in git history
