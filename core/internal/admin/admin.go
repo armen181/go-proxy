@@ -167,6 +167,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/users/", s.auth(s.handleUserItem))
 	mux.HandleFunc("/api/stats", s.auth(s.handleStats))
 	mux.HandleFunc("/api/stats/timeseries", s.auth(s.handleStatsTimeseries))
+	mux.HandleFunc("/api/stats/series", s.auth(s.handleStatsSeries))
 	mux.HandleFunc("/api/actions/recheck", s.auth(s.handleRecheck))
 	mux.HandleFunc("/api/actions/refresh-models", s.auth(s.handleRefreshModels))
 	mux.HandleFunc("/api/actions/refresh-catalog", s.auth(s.handleRefreshCatalog))
@@ -1874,7 +1875,8 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		since = time.Now().Add(-time.Duration(hours) * time.Hour)
 	}
 	recs := s.recentRequests(0)
-	stats := store.BuildStats(recs, since)
+	stats := store.BuildStatsQuery(recs, store.StatsQuery{Since: since, UserID: r.URL.Query().Get("userId")})
+	s.nameSessions(stats)
 	// Overlay each user's monthly budget from the users registry (BuildStats
 	// only sees request records).
 	if s.opts.Users != nil {
