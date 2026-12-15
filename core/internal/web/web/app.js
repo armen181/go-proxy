@@ -5062,7 +5062,8 @@
     series: null,
     error: '',
     timer: null,
-    inflight: null
+    inflight: null,
+    inflightKey: ""
   };
 
   // STATS_METRICS are the activity chart's views. Layers stack bottom-up;
@@ -5111,30 +5112,48 @@
   }
 
   // fetchStats loads the aggregates and the chart series for the current
-  // window/user (one request pair in flight at a time).
+  // window/user. A fetch for the same query is shared; a reply for a query
+  // that is no longer selected is dropped (it never overwrites newer data).
   function fetchStats() {
-    if (statsState.inflight) return statsState.inflight;
-    var q = statsQuery();
-    statsState.inflight = Promise.all([
+    var q = statsQuery(), key = JSON.stringify(q);
+    if (statsState.inflight && statsState.inflightKey === key) return statsState.inflight;
+    var current = function () { return key === JSON.stringify(statsQuery()); };
+    var p = Promise.all([
       api.get('/api/stats', { query: q }),
       api.get('/api/stats/series', { query: q })
     ]).then(function (r) {
+      if (!current()) return statsState.data;
       statsState.data = (r[0] && r[0].stats) || null;
       statsState.series = (r[1] && r[1].series) || null;
       statsState.error = '';
       return statsState.data;
-    }).catch(function (e) {
-      statsState.error = (e && e.message) || 'request failed';
+    }, function (e) {
+      if (current()) statsState.error = (e && e.message) || 'request failed';
       throw e;
-    }).finally(function () { statsState.inflight = null; });
-    return statsState.inflight;
+    });
+    statsState.inflight = p;
+    statsState.inflightKey = key;
+    var clear = function () { if (statsState.inflight === p) statsState.inflight = null; };
+    p.then(clear, clear);
+    return p;
+  }
+
+  // refreshStats fetches and repaints. On failure without data it shows the
+  // error state once; the 5 s timer retries (no tight retry loop).
+  function refreshStats() {
+    return fetchStats().then(function () {
+      if (CURRENT_VIEW !== 'statistics') return;
+      if (!patchStatistics(false)) renderStatisticsView(null, true);
+    }).catch(function () {
+      if (CURRENT_VIEW === 'statistics' && !statsState.data) renderStatisticsView(null, true);
+    });
   }
 
   function startStatsRefresh() {
     stopStatsRefresh();
     statsState.timer = setInterval(function () {
       if (document.hidden || CURRENT_VIEW !== 'statistics') return;
-      fetchStats().then(function () { patchStatistics(false); }).catch(function () {});
+      refreshStats();
     }, 5000);
   }
 
@@ -5149,6 +5168,15 @@
   function fmtDay(iso) {
     var d = new Date(iso);
     return isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  // lastActive: "5 min ago" within a day, else a short date and time.
+  function lastActive(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    if (Date.now() - d.getTime() < 24 * 3600 * 1000) return timeAgo(iso);
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' +
+      d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
   }
 
   function cachePct(cached, input) {
@@ -5202,7 +5230,10 @@
       }).join('') + '</select>';
   }
 
-  function renderStatisticsView() {
+  // renderStatisticsView draws the page from cached data; unless noFetch it
+  // also fetches fresh numbers at once (returning to the page never shows
+  // old data for long).
+  function renderStatisticsView(_d, noFetch) {
     var s = statsState.data;
     var html = '<div class="view-header">' +
       '<div><h2>Statistics</h2><p class="view-sub" id="stats-sub">' + escapeHtml(statsSubtitle(s)) + '</p></div>' +
@@ -5214,11 +5245,7 @@
         : '<div class="empty-state"><div class="empty-icon">' + icon('chart', 28) + '</div><h3>Loading statistics…</h3></div>';
       viewEl.innerHTML = html;
       startStatsRefresh();
-      fetchStats().then(function () {
-        if (CURRENT_VIEW === 'statistics') renderStatisticsView();
-      }).catch(function () {
-        if (CURRENT_VIEW === 'statistics' && !statsState.data) renderStatisticsView();
-      });
+      if (!noFetch) refreshStats();
       return;
     }
     html += '<div id="stats-kpi"></div>' +
@@ -5229,6 +5256,7 @@
     viewEl.innerHTML = html;
     patchStatistics(true);
     startStatsRefresh();
+    if (!noFetch) refreshStats();
   }
 
   function setSection(el, html, force) {
@@ -5278,7 +5306,9 @@
       kpiCard({ tint: 'kpi-blue', icon: 'bolt', label: 'Requests', value: String(s.totalRequests || 0),
         sub: errSub, click: 'requests', title: 'Click for the request log' }),
       kpiCard({ tint: 'kpi-teal', icon: 'chart', label: 'Tokens', value: FMT.compact(s.totalTokens || 0),
-        sub: tokenBarSVG(s.cacheReadTokens || 0, s.freshInputTokens || 0, s.totalTokensOut || 0, 120),
+        sub: '<span class="kpi-split">' + tokenBarSVG(s.cacheReadTokens || 0, s.freshInputTokens || 0, s.totalTokensOut || 0, 120) +
+          '<span>' + escapeHtml('New ' + FMT.compact(s.freshInputTokens || 0) + ' \u00b7 Cached ' + FMT.compact(s.cacheReadTokens || 0) +
+          ' \u00b7 Out ' + FMT.compact(s.totalTokensOut || 0)) + '</span></span>',
         title: tokenTitle({ freshInput: s.freshInputTokens, cacheReadTokens: s.cacheReadTokens, tokensOut: s.totalTokensOut }) }),
       kpiCard({ tint: 'kpi-teal', icon: 'tag', label: 'Cache hit', value: hit,
         sub: escapeHtml(FMT.compact(s.cacheReadTokens || 0) + ' of ' + FMT.compact(s.totalTokensIn || 0) + ' input'),
@@ -5397,7 +5427,7 @@
       html += '<tr class="clickable" data-stats-session="' + escapeHtml(r.id || '-') + '" title="Show this session’s activity">' +
         '<td class="st-session"><div class="st-name">' + escapeHtml(r.name || 'Session') + '</div>' +
         '<div class="st-sub">' + escapeHtml(meta.join(' · ')) + '</div></td>' +
-        '<td>' + escapeHtml(timeAgo(r.lastSeen)) + '</td>' +
+        '<td>' + escapeHtml(lastActive(r.lastSeen)) + '</td>' +
         '<td class="num">' + (r.requests || 0) + '</td>' +
         '<td class="num" title="' + escapeHtml(tokenTitle(r)) + '"><span class="st-tok">' +
         tokenBarSVG(r.cacheReadTokens || 0, r.freshInput || 0, r.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(r.tokens || 0)) + '</span></td>' +
@@ -5482,7 +5512,9 @@
     var meta = document.createElement('div');
     meta.className = 'sd-meta';
     meta.textContent = [r.model ? state.bareModel(r.model) : '', r.subagents ? r.subagents + (r.subagents === 1 ? ' subagent included' : ' subagents included') : '',
-      'active ' + new Date(r.firstSeen).toLocaleString() + ' \u2192 ' + new Date(r.lastSeen).toLocaleTimeString()]
+      'active ' + new Date(r.firstSeen).toLocaleString() + ' \u2192 ' +
+        (new Date(r.firstSeen).toDateString() === new Date(r.lastSeen).toDateString()
+          ? new Date(r.lastSeen).toLocaleTimeString() : new Date(r.lastSeen).toLocaleString())]
       .filter(Boolean).join(' \u00b7 ');
     holder.appendChild(meta);
     var head = document.createElement('div');
@@ -5497,14 +5529,16 @@
     var legend = document.createElement('div');
     legend.className = 'chart-legend';
     holder.appendChild(legend);
+    var link = null;
     if (key && Date.now() - new Date(r.lastSeen).getTime() < 25 * 3600 * 1000) {
-      var link = document.createElement('a');
+      link = document.createElement('a');
       link.href = '#/sessions';
       link.className = 'btn btn-secondary btn-sm stats-dlg-link';
       link.textContent = 'Open in Sessions';
       holder.appendChild(link);
     }
-    openModal(r.name || 'Session', holder, { width: '760px' });
+    var dlg = openModal(r.name || 'Session', holder, { width: '760px' });
+    if (link) link.addEventListener('click', function () { dlg.close(); });
     var metric = statsState.metric, series = null;
     function draw() {
       var lg = renderBarsInto(box, series, metric, true);
@@ -5531,13 +5565,13 @@
 
   function setStatsWindow(hours) {
     statsState.hours = hours;
-    fetchStats().then(function () { patchStatistics(true); }).catch(function () {});
     setSection($('#stats-window', viewEl), statsSegmented(), true);
+    refreshStats();
   }
 
   function setStatsUser(userId) {
     statsState.userId = userId || '';
-    fetchStats().then(function () { patchStatistics(true); }).catch(function () {});
+    refreshStats();
   }
 
   document.addEventListener('click', function (e) {
