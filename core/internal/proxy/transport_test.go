@@ -125,7 +125,12 @@ func TestVPNProxyTransportReused(t *testing.T) {
 		t.Fatalf("new connections to tunnel proxy = %d, want 1", n)
 	}
 	s.egress.closeIdle()
-	time.Sleep(100 * time.Millisecond)
+	// Idle connections wind down asynchronously: poll until the goroutine
+	// count settles instead of sleeping a fixed 100ms.
+	deadline := time.Now().Add(3 * time.Second)
+	for runtime.NumGoroutine()-before > 5 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if delta := runtime.NumGoroutine() - before; delta > 5 {
 		t.Fatalf("goroutine delta = %d after 50 requests, want <= 5", delta)
 	}

@@ -287,16 +287,20 @@ func TestPollerFastMode(t *testing.T) {
 	f := &fakeFetcher{usage: Usage{}}
 	var fast atomic.Bool
 	fast.Store(true)
+	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
 	p := newPollerForTest(src, f, PollerOptions{
 		Interval:     10 * time.Hour, // normal mode never fires
 		FastInterval: 50 * time.Millisecond,
 		FastMode:     func() bool { return fast.Load() },
 	})
+	p.now = clock.Now
+	p.tickEvery = 5 * time.Millisecond
 	p.Start()
 	defer p.Stop()
 
-	// The loop runs on a coarse 1s ticker, so fast mode yields ~1 poll/s;
-	// the initial poll plus the first fast tick must give >= 2 calls.
+	// Each step moves the fake clock a second forward, past the 50ms fast
+	// interval, so every schedule check finds a due poll. The initial poll
+	// plus one fast tick must give >= 2 calls.
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		f.mu.Lock()
@@ -305,7 +309,8 @@ func TestPollerFastMode(t *testing.T) {
 		if calls >= 2 {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		clock.Advance(time.Second)
+		time.Sleep(5 * time.Millisecond)
 	}
 	f.mu.Lock()
 	calls := f.calls

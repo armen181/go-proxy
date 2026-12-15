@@ -203,7 +203,7 @@ func TestPausedStreamingRequestHeldThenContinues(t *testing.T) {
 		status, b, hdr := sessionPost(t, h.ts.URL, "ses_s", "", body)
 		done <- result{status, b, hdr.Get("Content-Type")}
 	}()
-	time.Sleep(200 * time.Millisecond)
+	waitSessionPaused(t, reg, "ses_s")
 	if f.count() != before {
 		t.Fatal("held request reached the provider during peak")
 	}
@@ -275,7 +275,7 @@ func TestHeldStreamShowsVisiblePauseNotice(t *testing.T) {
 		_, b, _ := sessionPost(t, h.ts.URL, "ses_n", "", body)
 		done <- b
 	}()
-	time.Sleep(150 * time.Millisecond)
+	waitSessionPaused(t, reg, "ses_n")
 	reg.SetPausePeak("ses_n", false)
 	var got string
 	select {
@@ -310,4 +310,19 @@ func TestHeldStreamShowsVisiblePauseNotice(t *testing.T) {
 	if !strings.Contains(got, "[DONE]") {
 		t.Fatalf("real answer did not follow the notice: %s", got)
 	}
+}
+
+// waitSessionPaused blocks until the session's request has entered the peak
+// hold (LastPaused is stamped on entry), so a test can act on a held request
+// without sleeping for a guessed duration.
+func waitSessionPaused(t *testing.T, reg *sessions.Registry, id string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !reg.Get(id).LastPaused.IsZero() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("session %s never entered the peak hold", id)
 }

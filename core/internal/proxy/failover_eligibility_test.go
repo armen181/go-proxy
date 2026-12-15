@@ -126,7 +126,10 @@ func TestCanceledClientDoesNotFailOver(t *testing.T) {
 	<-started
 	cancel()
 	<-done
-	time.Sleep(300 * time.Millisecond) // give a buggy failover time to reach b or c
+	// The request log record is the last thing the handler writes. A buggy
+	// failover to b or c would have happened before it, so waiting for the
+	// record (instead of sleeping) bounds the check without a fixed delay.
+	waitForRecords(t, st, 1)
 
 	mu.Lock()
 	defer mu.Unlock()

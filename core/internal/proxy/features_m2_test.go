@@ -136,6 +136,7 @@ func TestFeaturesM2ReplayAndMirroring(t *testing.T) {
 
 	t.Run("replay_captured_body", func(t *testing.T) {
 		// A fresh chat to capture (newest primary record).
+		before, _ := st.Log.Recent(0)
 		resp := mirrorChat(t, proxyTS.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"replay me"}],"stream":false}`)
 		_, _ = io.ReadAll(resp.Body)
 		resp.Body.Close()
@@ -143,10 +144,10 @@ func TestFeaturesM2ReplayAndMirroring(t *testing.T) {
 			t.Fatalf("primary status = %d", resp.StatusCode)
 		}
 
-		recs, err := st.Log.Recent(0)
-		if err != nil {
-			t.Fatalf("recent: %v", err)
-		}
+		// The mirror copy of this chat is written in the background. Wait for
+		// its record (primary + mirror) before the mirror call count is read as
+		// a baseline; otherwise the copy lands mid-test and looks like a replay.
+		recs := waitForRecords(t, st, len(before)+2)
 		var orig *store.RequestRecord
 		for i := range recs {
 			if recs[i].ReplayID == "" && recs[i].Captured {
