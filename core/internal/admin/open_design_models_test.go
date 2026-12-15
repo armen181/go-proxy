@@ -192,6 +192,11 @@ func TestRefreshModelsForcesOpenDesignCatalog(t *testing.T) {
 		{ID: "od1", Name: "AMR", Key: odSecretKey, Enabled: true, Provider: config.ProviderOpenDesign},
 	})
 	stateOf(t, ts)
+	// The first state read only starts the catalog fetch in the background;
+	// wait for that single request to land.
+	for deadline := time.Now().Add(5 * time.Second); atomic.LoadInt32(&hits) < 1 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if n := atomic.LoadInt32(&hits); n != 1 {
 		t.Fatalf("catalog requests after first state read = %d, want 1", n)
 	}
