@@ -507,7 +507,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		w = tcap
 	}
 	fbw := &firstByteWriter{ResponseWriter: w}
-	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, fbw, body, path, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel))
+	status, accountID, finalErr, tokens := s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel))
 	if !fbw.first.IsZero() {
 		rec.FirstTokenMS = fbw.first.Sub(start).Milliseconds()
 	}
@@ -949,15 +949,10 @@ func newRequestID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// forwardWithRetry runs the retry state machine across the candidate chain and
-// returns the final response status, the account used, the last error (if any)
-// and any parsed token usage.
-func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, body []byte, path string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind) (int, string, error, store.Tokens) {
-	return s.forwardWithRetryMethod(ctx, w, body, path, http.MethodPost, style, candidates, model, translatedToChat, translatedToResponses, home)
-}
-
-// forwardWithRetryMethod is forwardWithRetry with an explicit method (replays
-// reuse the captured method).
+// forwardWithRetryMethod runs the retry state machine across the candidate
+// chain and returns the final response status, the account used, the last
+// error (if any) and any parsed token usage. The method is the client's
+// (inference is POST; /v1/usage is GET; replays reuse the captured method).
 func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind) (int, string, error, store.Tokens) {
 	var lastErr error
 	classRetries := 0

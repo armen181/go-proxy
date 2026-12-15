@@ -236,10 +236,13 @@ func (s *Server) routes() http.Handler {
 	// fetch <base>/models; serve the merged catalog instead of forwarding the
 	// unknown path upstream (which answered 404 HTML).
 	mux.HandleFunc("/models", s.handleModels)
+	mux.HandleFunc("/v1/usage", s.handleUsage)
 	mux.HandleFunc("/v1/responses", s.handleInference(upstream.AuthBearer, true))
 	mux.HandleFunc("/v1/chat/completions", s.handleInference(upstream.AuthBearer, true))
 	mux.HandleFunc("/v1/messages", s.handleInference(upstream.AuthXAPIKey, true))
-	mux.HandleFunc("/", s.handleInference(upstream.AuthBearer, false))
+	// Anything else is not a proxy route: answer locally and never forward it
+	// (a catch-all would relay arbitrary paths with the live account key).
+	mux.HandleFunc("/", handleNotFound)
 	return mux
 }
 
@@ -303,15 +306,59 @@ func (s *Server) handleProviderModels(kind config.ProviderKind) http.HandlerFunc
 // base URL: the provider prefix is stripped from the upstream path and the
 // request's model id is pinned to that provider so routing cannot fall through
 // to the other provider's accounts.
+//
+// The legacy base form without the /v1 segment (for example
+// /opencode-go/chat/completions) is normalized to /v1/<endpoint> so the
+// upstream always sees the versioned path.
 func (s *Server) handleProviderInference(kind config.ProviderKind, style upstream.AuthStyle) http.HandlerFunc {
 	prefix := providerPathPrefix(kind)
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !requirePOST(w, r) {
+			return
+		}
 		path := strings.TrimPrefix(r.URL.Path, prefix)
 		if !strings.HasPrefix(path, "/") {
 			path = r.URL.Path
 		}
+		if !strings.HasPrefix(path, "/v1/") {
+			path = "/v1" + path
+		}
 		s.routeInferencePinned(w, r, path, style, kind)
 	}
+}
+
+// requirePOST answers 405 (with Allow: POST) unless the request is a POST.
+func requirePOST(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodPost {
+		return true
+	}
+	w.Header().Set("Allow", http.MethodPost)
+	writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed; use POST")
+	return false
+}
+
+// handleNotFound answers any path that is not a proxy route. Nothing is
+// forwarded upstream.
+func handleNotFound(w http.ResponseWriter, _ *http.Request) {
+	writeJSONError(w, http.StatusNotFound, "not_found", "unknown path")
+}
+
+// writeJSONError writes the OpenAI-style error envelope used by the proxy.
+func writeJSONError(w http.ResponseWriter, status int, typ, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": typ, "message": msg}})
+}
+
+// handleUsage serves GET /v1/usage: the OpenCode quota endpoint, forwarded
+// upstream with the client's method (GET). Other methods get 405.
+func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed; use GET")
+		return
+	}
+	s.routeInference(w, r, "/v1/usage", upstream.AuthBearer)
 }
 
 // openDesignModels fetches the Open-Design catalog using an enabled
@@ -509,6 +556,9 @@ func commandModelRowsWith(cmd *upstream.CommandClient, idOf func(string) string)
 // handleInference builds the handler for one inference path.
 func (s *Server) handleInference(style upstream.AuthStyle, _ bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !requirePOST(w, r) {
+			return
+		}
 		s.routeInference(w, r, r.URL.Path, style)
 	}
 }
