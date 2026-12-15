@@ -18,7 +18,9 @@ import (
 func readerWithAccount(t *testing.T, cl *upstream.Client) (*Reader, string) {
 	t.Helper()
 	reg, id := testAccounts(t)
-	return NewReader(cl, nil, reg), id
+	rd := NewReader(cl, nil, reg)
+	rd.RetryBackoff = []time.Duration{time.Millisecond, time.Millisecond}
+	return rd, id
 }
 
 // newTestOpenClient returns an upstream.Client pointed at a base URL.
@@ -202,21 +204,34 @@ func TestReaderLocal(t *testing.T) {
 }
 
 func TestReaderTimeoutSingleAttempt(t *testing.T) {
+	// The upstream answers only once the test releases it, so the only way
+	// the read can end is the 50ms per-read timeout.
+	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"late"}}]}`))
 	}))
 	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
 	cl := newTestOpenClient(t, srv.URL)
 	r, acctID := readerWithAccount(t, cl)
 	r.Timeout = 50 * time.Millisecond
-	start := time.Now()
-	_, err := r.Read(context.Background(), Engine{AccountID: acctID, Model: "m"}, "p", "u", nil)
-	if err == nil {
-		t.Fatalf("expected timeout error")
-	}
-	if time.Since(start) > 250*time.Millisecond {
-		t.Fatalf("timeout did not bound the read (took %s)", time.Since(start))
+	type result struct{ err error }
+	done := make(chan result, 1)
+	go func() {
+		_, err := r.Read(context.Background(), Engine{AccountID: acctID, Model: "m"}, "p", "u", nil)
+		done <- result{err}
+	}()
+	select {
+	case res := <-done:
+		if res.err == nil {
+			t.Fatalf("expected timeout error")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("read did not return: the per-read timeout did not bound it")
 	}
 }
 

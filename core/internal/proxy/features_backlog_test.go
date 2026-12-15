@@ -142,6 +142,8 @@ type fullStack struct {
 	rtr     *router.Router
 	// saveCount counts successful Options.Save invocations (config writes).
 	saveCount int
+	// bus is the event bus shared by the router, admin and webhook notifier.
+	bus *proxy.EventBus
 }
 
 // buildFullStack assembles a full proxy+admin stack against a featuresZen
@@ -183,7 +185,7 @@ func buildFullStack(t *testing.T, settings config.Settings, accts []config.Accou
 	})
 	bus := proxy.NewEventBus()
 
-	fs := &fullStack{zen: zen, st: st, live: live, reg: reg, userReg: userReg, rtr: rtr}
+	fs := &fullStack{zen: zen, st: st, live: live, reg: reg, userReg: userReg, rtr: rtr, bus: bus}
 	configPath := t.TempDir() + "/config.json"
 	saveConfig := func() error {
 		c := live.Get()
@@ -905,9 +907,14 @@ func TestFeaturesM5Webhook(t *testing.T) {
 	if b := chatBody(t, okResp); okResp.StatusCode != 200 {
 		t.Fatalf("normal chat status = %d: %s", okResp.StatusCode, b)
 	}
-	time.Sleep(300 * time.Millisecond)
-	if n2, _, _ := hook1.snapshot(); n2 != n {
-		t.Fatalf("hook count grew on a normal chat: %d → %d", n, n2)
+	// Barrier instead of a sleep: the bus delivers in order and the notifier
+	// judges events in order, so once a sentinel all.limited (which must fire)
+	// is posted, the normal chat's events have been judged and must not have
+	// added a post.
+	fs.bus.Publish(proxy.Event{Type: proxy.EventAllLimited, AccountID: "sentinel"})
+	waitForHook(t, hook1, n+1)
+	if n2, _, _ := hook1.snapshot(); n2 != n+1 {
+		t.Fatalf("hook count on a normal chat: %d → %d (want only the sentinel, %d)", n, n2, n+1)
 	}
 
 	// (c) Rebuild to hook2 via PUT /api/settings (full settings body). The

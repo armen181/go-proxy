@@ -49,6 +49,8 @@ type zenResult struct {
 	extraHeaders map[string]string
 	// delay holds the reply back (cancelled with the request).
 	delay time.Duration
+	// gate holds the reply back until it is closed (cancelled with the request).
+	gate chan struct{}
 }
 
 const successBody = `{"id":"chatcmpl-test","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hello from zen"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`
@@ -110,6 +112,13 @@ func (z *zenMock) handler() http.Handler {
 		if ok && res.delay > 0 {
 			select {
 			case <-time.After(res.delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if ok && res.gate != nil {
+			select {
+			case <-res.gate:
 			case <-r.Context().Done():
 				return
 			}

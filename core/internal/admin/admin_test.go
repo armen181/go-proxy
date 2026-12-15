@@ -2799,7 +2799,11 @@ func TestWebhookFiresOnAllLimited(t *testing.T) {
 		t.Fatalf("new secret header = %q", p.headers.Get("X-Webhook-Secret"))
 	}
 	// The old URL must not receive the new event (notifier was rebuilt).
-	time.Sleep(150 * time.Millisecond)
+	// Barrier: a later event that the live notifier must post. Events are
+	// handled in publish order, so once it arrives the stale notifier has had
+	// its chance to post to the old URL.
+	bus.Publish(proxy.Event{Type: proxy.EventAllLimited, AccountID: "barrier", Message: "after"})
+	rec2.wait(t, 2)
 	if rec.count() != 1 {
 		t.Fatalf("old webhook received %d posts, want 1 (stale notifier must not linger)", rec.count())
 	}
@@ -2832,14 +2836,15 @@ func TestWebhookNotFiredForIrrelevantEvents(t *testing.T) {
 	bus.Publish(proxy.Event{Type: proxy.EventModelsRefreshed})
 	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "ok"})
 	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "near-limit"})
-	time.Sleep(250 * time.Millisecond)
-	if rec.count() != 0 {
-		t.Fatalf("irrelevant events fired %d webhooks, want 0", rec.count())
-	}
 
-	// A rate-limited transition DOES fire.
+	// A rate-limited transition DOES fire. It is the barrier for the irrelevant
+	// events above: they were published first, so if any had fired, it would
+	// be posted before this one and posts[0] would not be rate-limited.
 	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "rate-limited"})
 	rec.wait(t, 1)
+	if got := rec.count(); got != 1 {
+		t.Fatalf("webhooks fired = %d, want exactly 1 (only the rate-limited transition)", got)
+	}
 	if p := rec.posts[0]; p.body["state"] != "rate-limited" {
 		t.Fatalf("state = %v, want rate-limited", p.body["state"])
 	}

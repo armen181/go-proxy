@@ -68,6 +68,9 @@ type WebhookNotifier struct {
 	// debounce is the per-type+account suppression window (DebounceWindow by
 	// default; tests shrink it to isolate debouncing from other gating).
 	debounce time.Duration
+	// retryDelay is the pause before the single retry (webhookRetryDelay by
+	// default; tests shrink it instead of sleeping a full second).
+	retryDelay time.Duration
 }
 
 // New creates a notifier for the given settings. When url is empty the
@@ -88,6 +91,7 @@ func New(bus *proxy.EventBus, url, secret string, events []string, logger *log.L
 		client:         newWebhookClient(nil, nil),
 		log:            logger,
 		debounce:       DebounceWindow,
+		retryDelay:     webhookRetryDelay,
 	}
 	for _, e := range events {
 		n.events[e] = true
@@ -269,7 +273,7 @@ func (n *WebhookNotifier) send(p Payload) {
 			return
 		}
 		if attempt == 0 {
-			time.Sleep(webhookRetryDelay)
+			time.Sleep(n.retryDelay)
 		}
 	}
 }

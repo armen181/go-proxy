@@ -132,10 +132,24 @@ func TestTriggerDedup(t *testing.T) {
 	defer p.Stop()
 	waitFor(t, 2*time.Second, "initial poll", func() bool { return g.count("k-a") >= 1 })
 
+	// Barrier: account b is added only now, so its single fetch can only come
+	// from the trigger queued after the 50 triggers for a. The queue is FIFO,
+	// so once b is fetched every trigger for a has been dispatched. a's
+	// dispatch is then settled once it is no longer in flight (the cooldown
+	// blocks any later dispatch).
+	src.mu.Lock()
+	src.accts = append(src.accts, AccountRef{ID: "b", Name: "b", Key: "k-b", Enabled: true})
+	src.mu.Unlock()
 	for i := 0; i < 50; i++ {
 		p.Trigger("a")
 	}
-	time.Sleep(300 * time.Millisecond)
+	p.Trigger("b")
+	waitFor(t, 2*time.Second, "barrier trigger for b fetched", func() bool { return g.count("k-b") >= 1 })
+	waitFor(t, 2*time.Second, "fetch for a settled", func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return !p.inflight["a"]
+	})
 	if n := g.count("k-a"); n > 2 {
 		t.Fatalf("fetches = %d for 50 triggers, want <= 2", n)
 	}

@@ -41,7 +41,10 @@ type Reader struct {
 	Timeout  time.Duration // per-read timeout (default 120s)
 	MaxRetry int           // transient retries (default 2)
 	HTTP     *http.Client  // local-engine client
-	maxBytes int64         // response cap (default 8 MB)
+	// RetryBackoff is the pause before each transient retry (nil: the
+	// retryDelay ladder). Tests shorten it instead of sleeping for real.
+	RetryBackoff []time.Duration
+	maxBytes     int64 // response cap (default 8 MB)
 }
 
 // Defaults for the vision reader (VISION_BRIDGE_REQUIREMENTS.md §4.5).
@@ -155,14 +158,18 @@ func (r *Reader) Read(ctx context.Context, e Engine, prompt, imageURL string, on
 			}
 			return "", lastErr
 		}
-		if i < attempts-1 && i < len(retryDelay) {
+		ladder := r.RetryBackoff
+		if ladder == nil {
+			ladder = retryDelay
+		}
+		if i < attempts-1 && i < len(ladder) {
 			select {
 			case <-ctx.Done():
 				if onRead != nil {
 					onRead(r.usageFor(e, start, http.StatusBadGateway, store.Tokens{}, ctx.Err().Error()))
 				}
 				return "", ctx.Err()
-			case <-time.After(retryDelay[i]):
+			case <-time.After(ladder[i]):
 			}
 		}
 	}

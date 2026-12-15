@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,7 +41,10 @@ func TestMirrorDoesNotDelayPrimary(t *testing.T) {
 	z.usageBy["sk-a"] = usageOK
 	z.usageBy["sk-m"] = usageOK
 	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
-	z.chatBy["sk-m"] = zenResult{status: 200, body: successBody, delay: 2 * time.Second}
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release() // runs before the server cleanups; releases the held mirror
+	z.chatBy["sk-m"] = zenResult{status: 200, body: successBody, gate: gate}
 
 	accts := []config.Account{
 		{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true},
@@ -49,13 +53,30 @@ func TestMirrorDoesNotDelayPrimary(t *testing.T) {
 	srv, _, st, _ := buildProxy(t, z, accts, nil, m2Settings())
 	ts := setupServer(t, srv)
 
-	start := time.Now()
-	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"mirror me"}],"stream":false}`)
-	_, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if d := time.Since(start); resp.StatusCode != 200 || d > 500*time.Millisecond {
-		t.Fatalf("primary status=%d after %v; the mirror must not delay it", resp.StatusCode, d)
+	// The mirror's upstream is held on gate. The primary must still answer
+	// while the mirror is held; a mirror that runs first would block it, and
+	// the timeout below turns that into a failure instead of a hang.
+	type primary struct{ status int }
+	answered := make(chan primary, 1)
+	go func() {
+		resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"mirror me"}],"stream":false}`)
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		answered <- primary{resp.StatusCode}
+	}()
+	select {
+	case p := <-answered:
+		if p.status != 200 {
+			t.Fatalf("primary status = %d; the mirror must not delay it", p.status)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("primary response blocked behind the held mirror")
 	}
+	if recs, _ := st.Log.Recent(0); len(recs) != 1 {
+		// Only the primary record may exist while the mirror is still held.
+		t.Fatalf("records while mirror held = %d, want 1 (primary only)", len(recs))
+	}
+	release()
 
 	deadline := time.Now().Add(3 * time.Second)
 	for {

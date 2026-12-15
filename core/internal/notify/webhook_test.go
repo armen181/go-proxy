@@ -14,8 +14,11 @@ import (
 	"github.com/goproxy/goproxy-core/internal/proxy"
 )
 
-// drain consumes bus events until the notifier has processed them (the
-// notifier's send is async, so tests poll).
+// sentinelID names the barrier account: events for it always fire, so once
+// their post arrives the notifier has judged every earlier event.
+const sentinelID = "sentinel"
+
+// waitFor polls until cond holds (the notifier's send is async).
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -143,11 +146,12 @@ func TestDefaultEventList(t *testing.T) {
 		Type: proxy.EventAccountState, AccountID: "a1", State: "rate-limited",
 	})
 	bus.Publish(proxy.Event{Type: proxy.EventConfigChanged})
-	waitFor(t, func() bool { return rec.count() >= 2 })
-	// config.changed must NOT fire (not in the default list).
-	time.Sleep(150 * time.Millisecond)
-	if got := rec.count(); got != 2 {
-		t.Fatalf("posts = %d, want 2 (config.changed must not fire)", got)
+	// Sentinel that must fire. Events are handled in publish order, so once it
+	// is posted, config.changed has already been judged; it must not have fired.
+	bus.Publish(proxy.Event{Type: proxy.EventAllLimited, AccountID: sentinelID})
+	waitFor(t, func() bool { return rec.count() >= 3 })
+	if got := rec.count(); got != 3 {
+		t.Fatalf("posts = %d, want 3 (config.changed must not fire)", got)
 	}
 }
 
@@ -160,10 +164,15 @@ func TestCustomEventList(t *testing.T) {
 
 	bus.Publish(proxy.Event{Type: proxy.EventConfigChanged})
 	bus.Publish(proxy.Event{Type: proxy.EventAllLimited})
-	waitFor(t, func() bool { return rec.count() >= 1 })
-	time.Sleep(150 * time.Millisecond)
-	if got := rec.count(); got != 1 {
-		t.Fatalf("posts = %d, want 1", got)
+	// Sentinel in the listed type: once posted, the unlisted all.limited event
+	// has been judged and must not have produced a post.
+	bus.Publish(proxy.Event{Type: proxy.EventConfigChanged, AccountID: sentinelID})
+	waitFor(t, func() bool { return rec.count() >= 2 })
+	if got := rec.count(); got != 2 {
+		t.Fatalf("posts = %d, want 2 (all.limited is not in the list)", got)
+	}
+	if p := rec.last(); p.body["event"] != "config.changed" {
+		t.Fatalf("event = %v", p.body["event"])
 	}
 	if p := rec.last(); p.body["event"] != "config.changed" {
 		t.Fatalf("event = %v", p.body["event"])
@@ -176,6 +185,7 @@ func newNotifier(t *testing.T, bus *proxy.EventBus, url, secret string, events [
 	t.Helper()
 	n := New(bus, url, secret, events, nil)
 	n.debounce = time.Millisecond
+	n.retryDelay = time.Millisecond
 	t.Cleanup(n.Stop)
 	return n
 }
@@ -195,9 +205,10 @@ func TestAccountStateGating(t *testing.T) {
 
 	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "ok"})
 	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "near-limit"})
-	time.Sleep(150 * time.Millisecond)
-	if got := rec.count(); got != 2 {
-		t.Fatalf("posts = %d, want 2 (ok/near-limit must not fire)", got)
+	bus.Publish(proxy.Event{Type: proxy.EventAllLimited, AccountID: sentinelID})
+	waitFor(t, func() bool { return rec.count() >= 3 })
+	if got := rec.count(); got != 3 {
+		t.Fatalf("posts = %d, want 3 (ok/near-limit must not fire)", got)
 	}
 }
 
@@ -211,13 +222,16 @@ func TestQuotaUpdatedOnlyOnStateChange(t *testing.T) {
 	waitFor(t, func() bool { return rec.count() >= 1 })
 	// Same state again → no webhook.
 	bus.Publish(proxy.Event{Type: proxy.EventQuotaUpdated, AccountID: "a1", State: "ok"})
-	time.Sleep(150 * time.Millisecond)
-	if got := rec.count(); got != 1 {
-		t.Fatalf("posts = %d, want 1 (unchanged state must not fire)", got)
-	}
-	// State change → fires.
+	// State change → fires. Handled after the unchanged "ok" above, so once it
+	// is posted, the unchanged event has been judged.
 	bus.Publish(proxy.Event{Type: proxy.EventQuotaUpdated, AccountID: "a1", State: "rate-limited"})
 	waitFor(t, func() bool { return rec.count() >= 2 })
+	if got := rec.count(); got != 2 {
+		t.Fatalf("posts = %d, want 2 (unchanged state must not fire)", got)
+	}
+	if p := rec.last(); p.body["state"] != "rate-limited" {
+		t.Fatalf("last state = %v, want rate-limited", p.body["state"])
+	}
 }
 
 func TestDebouncePerTypeAndAccount(t *testing.T) {
@@ -230,17 +244,13 @@ func TestDebouncePerTypeAndAccount(t *testing.T) {
 	bus.Publish(proxy.Event{Type: proxy.EventAllLimited, AccountID: "a1"})
 	bus.Publish(proxy.Event{Type: proxy.EventAllLimited, AccountID: "a1"})
 	waitFor(t, func() bool { return rec.count() >= 1 })
-	time.Sleep(250 * time.Millisecond)
-	if got := rec.count(); got != 1 {
-		t.Fatalf("posts = %d, want 1 (debounced)", got)
-	}
 
-	// Different account → separate key, fires.
+	// Different account → separate key, fires. Handled after the debounced
+	// duplicate, so once it is posted the duplicate has been judged.
 	bus.Publish(proxy.Event{Type: proxy.EventAllLimited, AccountID: "a2"})
 	waitFor(t, func() bool { return rec.count() >= 2 })
-	time.Sleep(250 * time.Millisecond)
 	if got := rec.count(); got != 2 {
-		t.Fatalf("posts = %d, want 2", got)
+		t.Fatalf("posts = %d, want 2 (duplicate must be debounced)", got)
 	}
 
 	// Different type, same account → separate key, fires.
@@ -275,8 +285,10 @@ func TestInertWithoutURL(t *testing.T) {
 		t.Fatalf("notifier without URL must be disabled")
 	}
 	// No panic, no subscription: publishing must be a no-op.
+	if bus.Subscribers() != 0 {
+		t.Fatalf("inert notifier must not subscribe (subscribers = %d)", bus.Subscribers())
+	}
 	bus.Publish(proxy.Event{Type: proxy.EventAllLimited})
-	time.Sleep(50 * time.Millisecond)
 	if n.Enabled() {
 		t.Fatalf("still enabled")
 	}
