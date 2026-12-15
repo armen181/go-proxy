@@ -171,3 +171,33 @@ func TestAPITokenSurvivesConfigReload(t *testing.T) {
 		t.Fatalf("token after reload = %d, want 200", resp.StatusCode)
 	}
 }
+
+// Importing a config document (which never carries device tokens: export
+// leaves them out) must not revoke the phone's token.
+func TestAPITokenSurvivesConfigImport(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, token := createAPIToken(t, ts.URL, "My phone")
+
+	exp := authReq(t, http.MethodGet, ts.URL+"/api/export/config?keys=1", testToken, nil)
+	doc, _ := io.ReadAll(exp.Body)
+	exp.Body.Close()
+	if exp.StatusCode != http.StatusOK || strings.Contains(string(doc), "apiTokens") {
+		t.Fatalf("export = %d; must not contain device tokens: %s", exp.StatusCode, doc)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(doc, &body); err != nil {
+		t.Fatal(err)
+	}
+	imp := authReq(t, http.MethodPost, ts.URL+"/api/import/config", testToken, body)
+	imp.Body.Close()
+	if imp.StatusCode != http.StatusOK {
+		t.Fatalf("import = %d", imp.StatusCode)
+	}
+	ok := authReq(t, http.MethodGet, ts.URL+"/api/state", token, nil)
+	ok.Body.Close()
+	if ok.StatusCode != http.StatusOK {
+		t.Fatalf("device token after import = %d, want 200 (import revoked it)", ok.StatusCode)
+	}
+}

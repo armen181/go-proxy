@@ -2199,6 +2199,11 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 	// The sanitized export omits adminAuth — never let an import reset the
 	// web UI login: keep the current credentials unless the incoming document
 	// explicitly provides new ones.
+	// Device API tokens are never exported, so a document without them keeps
+	// the current ones (an import must not lock out the phone app).
+	if incoming.APITokens == nil {
+		incoming.APITokens = s.opts.Live.Get().APITokens
+	}
 	if incoming.AdminAuth == nil {
 		incoming.AdminAuth = s.opts.Live.Get().AdminAuth
 	}
