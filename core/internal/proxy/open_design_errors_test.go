@@ -61,8 +61,10 @@ func TestOpenDesignNotEntitledRemembered(t *testing.T) {
 		t.Fatalf("hits a=%d b=%d", hits("sk-test-a"), hits("sk-test-b"))
 	}
 	a, _ := h.reg.Get("a")
-	if !a.NoApiAccess {
-		t.Fatal("plan-gated account not flagged NoApiAccess")
+	// "Not entitled" is about this model, not the account: the account keeps
+	// serving every other model and is not labelled "no API access".
+	if a.NoApiAccess {
+		t.Fatal("a per-model plan gate flagged the whole account NoApiAccess")
 	}
 	if !a.CooldownUntil.IsZero() {
 		t.Fatalf("plan gate benched the account until %v; it must only fail over", a.CooldownUntil)

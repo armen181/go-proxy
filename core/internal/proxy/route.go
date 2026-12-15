@@ -1201,10 +1201,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		lastErr = uerr
 
 		// Open-Design plan gate (tier_request_kind_not_entitled): this account
-		// may not serve the model. Flag it (informational, like Command Code's
-		// plan gate) and move to the next account without a bench.
+		// may not serve THIS model. Move to the next account without a bench;
+		// the account is not flagged — it keeps serving every other model.
 		if uerr.Cause == "plan_gated" && acct.Provider == config.ProviderOpenDesign {
-			s.opts.Accounts.MarkNoApiAccess(acctID)
 			s.logf("account %s is not entitled to %s; trying the next account", acctID, model)
 			if hasMore(i) {
 				continue
