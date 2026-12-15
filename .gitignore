@@ -31,3 +31,6 @@ node_modules/
 .opencode/
 core/goproxy-tray
 core/goproxyd-tray
+
+# --- Claude Code agent worktrees (temporary checkouts) ---
+.claude/worktrees/
