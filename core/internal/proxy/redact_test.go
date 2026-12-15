@@ -85,8 +85,10 @@ func TestIntegrationRedactCapture(t *testing.T) {
 func TestIntegrationRedactError(t *testing.T) {
 	z := newZenMock(t)
 	z.usageBy["sk-a"] = usageOK
-	// The upstream 429 body echoes the failing key.
-	z.chatBy["sk-a"] = zenResult{status: 429, body: `{"error":{"type":"GoUsageLimitError","message":"invalid key sk-abcdefghijklmnopqrstuvwxyz used by alice@example.com"}}`}
+	// The upstream error body echoes the failing key. A 400 is passed through
+	// to the client (quota/rate limits are now replaced by the proxy's own
+	// "all accounts exhausted" message, which carries no upstream text).
+	z.chatBy["sk-a"] = zenResult{status: 400, body: `{"error":{"type":"invalid_request_error","message":"invalid key sk-abcdefghijklmnopqrstuvwxyz used by alice@example.com"}}`}
 
 	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
 	srv, _, st, _ := buildProxy(t, z, accts, nil, redactSettings())
@@ -95,8 +97,8 @@ func TestIntegrationRedactError(t *testing.T) {
 	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 429 {
-		t.Fatalf("status = %d, want 429", resp.StatusCode)
+	if resp.StatusCode != 400 {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
 	}
 
 	recs, err := st.Log.Recent(0)

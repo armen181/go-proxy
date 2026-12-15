@@ -858,11 +858,38 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		return resp.StatusCode, acctID, nil, tokens
 	}
 
+	// sawLimit records that at least one candidate was skipped or benched for a
+	// quota/rate limit: when the chain runs out, the client gets one clear
+	// "all accounts exhausted" error instead of a raw upstream limit body.
+	sawLimit := false
+	lastAcct := ""
+	// hasMore reports whether a later candidate can still be tried now. The
+	// router snapshot may lag the registry by a moment, so eligibility is
+	// re-checked against the live registry here.
+	hasMore := func(i int) bool {
+		for _, id := range candidates[i+1:] {
+			if a, ok := s.opts.Accounts.Get(id); ok && eligibleNow(a, time.Now()) {
+				return true
+			}
+		}
+		return false
+	}
+
 	for i, acctID := range candidates {
 		acct, ok := s.opts.Accounts.Get(acctID)
 		if !ok {
 			continue
 		}
+		// Never send to a disabled, invalid or benched account: a benched
+		// one already said it is out of quota (or rate-limited) until its
+		// reset, and asking again only wastes a round-trip.
+		if !eligibleNow(acct, time.Now()) {
+			if time.Now().Before(acct.CooldownUntil) {
+				sawLimit = true
+			}
+			continue
+		}
+		lastAcct = acctID
 		// Open-Design backends accept a narrower reasoning-effort vocabulary
 		// than clients speak; apply the known per-model mappings before
 		// forwarding (see open_design_reasoning.go).
@@ -885,7 +912,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			}
 			// Network-level failure: treat like 5xx.
 			lastErr = err
-			if i < len(candidates)-1 && classRetries < retryClassMax {
+			if hasMore(i) && classRetries < retryClassMax {
 				classRetries++
 				continue
 			}
@@ -935,36 +962,35 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		}
 		lastErr = uerr
 
-		switch {
-		case uerr.IsUsageLimit():
-			// Mark the offending window rate-limited until retry-after (or
-			// the usage API's resetsAt), then retry the next account.
-			until := time.Now().Add(time.Duration(uerr.RetryAfterSecs) * time.Second)
-			if uerr.RetryAfterSecs <= 0 {
-				if a, ok2 := s.opts.Accounts.Get(acctID); ok2 {
-					if er := a.Quota.EarliestReset(); !er.IsZero() {
-						until = er
-					}
+		// Out of quota/balance or rate-limited: bench the account until its
+		// reset and send the SAME request to the next candidate. The client
+		// never sees the limit while another account can serve it.
+		if kind := upstream.ClassifyLimit(uerr); kind != upstream.LimitNone {
+			until := benchUntil(uerr, acct, kind, time.Now())
+			reason := "rate limited"
+			var limitName quota.WindowName
+			if kind == upstream.LimitQuota {
+				reason = "quota exhausted"
+				if uerr.LimitName != "" || uerr.IsUsageLimit() {
+					limitName = quotaWindowName(uerr.LimitName)
 				}
 			}
-			limitName := quotaWindowName(uerr.LimitName)
-			s.opts.Accounts.MarkCooldown(acctID, until, limitName)
+			s.opts.Accounts.MarkBenched(acctID, until, limitName, reason)
+			s.logf("account %s %s (HTTP %d): benched until %s, failing over", acctID, reason, resp.StatusCode, until.UTC().Format(time.RFC3339))
 			if s.opts.Bus != nil {
 				s.opts.Bus.Publish(Event{
 					Type: EventAccountState, AccountID: acctID, State: "rate-limited",
-					Message: fmt.Sprintf("GoUsageLimitError: cooldown until %s", until.UTC().Format(time.RFC3339)),
+					Message: fmt.Sprintf("%s: benched until %s", reason, until.UTC().Format(time.RFC3339)),
 				})
 			}
 			if s.opts.Poller != nil {
 				s.opts.Poller.Trigger(acctID)
 			}
-			if i < len(candidates)-1 {
-				continue // transparent failover
-			}
-			// All accounts tried: pass the error through as-is.
-			writeUpstreamError(w, resp, uerr, errBody)
-			return resp.StatusCode, acctID, uerr, store.Tokens{}
+			sawLimit = true
+			continue
+		}
 
+		switch {
 		case uerr.IsAuthError():
 			s.opts.Accounts.MarkInvalid(acctID, uerr.Message)
 			if s.opts.Bus != nil {
@@ -973,7 +999,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 					Message: "AuthError: account key rejected by upstream",
 				})
 			}
-			if i < len(candidates)-1 {
+			if hasMore(i) {
 				continue
 			}
 			writeUpstreamError(w, resp, uerr, errBody)
@@ -984,7 +1010,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			// never serve /alpha/generate, so fail over to the next candidate
 			// (the entitlement was already remembered above). All candidates
 			// plan-gated → pass the last 403 through.
-			if i < len(candidates)-1 {
+			if hasMore(i) {
 				continue
 			}
 			writeUpstreamError(w, resp, uerr, errBody)
@@ -992,14 +1018,22 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 
 		default:
 			// Generic 429 / 5xx: retry next account up to 2 extra attempts.
-			if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) &&
-				classRetries < retryClassMax && i < len(candidates)-1 {
+			if resp.StatusCode >= 500 && classRetries < retryClassMax && hasMore(i) {
 				classRetries++
 				continue
 			}
 			writeUpstreamError(w, resp, uerr, errBody)
 			return resp.StatusCode, acctID, uerr, store.Tokens{}
 		}
+	}
+
+	// The chain ran out after quota/rate limits (or every remaining account
+	// was already benched): one clear message naming when the first account
+	// comes back — never the raw upstream limit body.
+	if sawLimit {
+		e := s.opts.Router.ExhaustedError(model, candidates)
+		writeSynthesizedLimit(w, e)
+		return e.StatusCode, lastAcct, e, store.Tokens{}
 	}
 
 	// Unreachable when candidates is non-empty; defensive. Guard against a nil
@@ -3064,4 +3098,36 @@ func (s *Server) finish(rec store.RequestRecord, start time.Time) {
 	if s.opts.Bus != nil {
 		s.opts.Bus.Publish(Event{Type: EventRequestDone, Request: &rec})
 	}
+}
+
+// eligibleNow reports whether acct may be sent a request right now: enabled,
+// key not rejected, and not benched. It deliberately ignores the usage
+// threshold — over-threshold accounts are the router's best-effort tier.
+func eligibleNow(acct accounts.Account, now time.Time) bool {
+	return acct.Enabled && !acct.Invalid && !now.Before(acct.CooldownUntil)
+}
+
+// benchUntil decides how long an account that answered with a quota or rate
+// limit stays out of rotation. In order: the reset time the provider states
+// in the error ("quota resets at <RFC3339>"), Retry-After, the account's own
+// quota reset (authoritative providers only), else 1h for an exhausted quota
+// and 60s for a rate limit.
+func benchUntil(e *upstream.Error, acct accounts.Account, kind upstream.LimitKind, now time.Time) time.Time {
+	for _, src := range []string{e.Message, e.Raw} {
+		if t, ok := upstream.ParseResetTime(src); ok && t.After(now) {
+			return t
+		}
+	}
+	if e.RetryAfterSecs > 0 {
+		return now.Add(time.Duration(e.RetryAfterSecs) * time.Second)
+	}
+	if kind == upstream.LimitQuota && !(acct.QuotaAdvisory || acct.Quota.Advisory) {
+		if t := acct.Quota.EarliestReset(); t.After(now) {
+			return t
+		}
+	}
+	if kind == upstream.LimitQuota {
+		return now.Add(time.Hour)
+	}
+	return now.Add(60 * time.Second)
 }
