@@ -142,7 +142,7 @@ func run() error {
 		log.Printf("created default config at %s", *configPath)
 	}
 	if *password == "" {
-		log.Printf("WARN config is stored in plaintext; pass --password to encrypt it")
+		log.Printf("WARN config is stored in plaintext; pass --password-file (or GOPROXY_PASSWORD) to encrypt it")
 	}
 	// Open-Design runtime wiring: base URL + API token (flag, else the
 	// OD_API_TOKEN env) mirrored onto the runtime config. Both fields are
