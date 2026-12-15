@@ -1214,29 +1214,21 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				}
 			}
 		}
-		var uerr *upstream.Error
-		switch acct.Provider {
-		case config.ProviderCommandCode:
-			uerr = upstream.ParseCommandError(resp, errBody)
-			// A 403 with the plan-gate shape ("upgrade_required" / "Your Go
-			// plan doesn't include API access") is the gateway's honest
-			// entitlement answer: remember it so the UI surfaces the account
-			// as "no API access" and later requests can short-circuit.
-			if s.opts.Command != nil && resp.StatusCode == http.StatusForbidden && upstream.IsPlanGatedError(uerr) {
-				s.opts.Command.RememberNotEntitled(acct.Key)
-				s.opts.Accounts.MarkNoApiAccess(acctID)
-			}
-		case config.ProviderOpenDesign:
-			uerr = upstream.ParseOpenDesignError(resp, errBody)
-		default:
-			uerr = upstream.ParseError(resp, errBody)
+		v, uerr := classifyAttempt(acct.Provider, resp, errBody)
+		// A 403 with the plan-gate shape ("upgrade_required" / "Your Go
+		// plan doesn't include API access") is the gateway's honest
+		// entitlement answer: remember it so the UI surfaces the account
+		// as "no API access" and later requests can short-circuit.
+		if v.CommandPlanGated && s.opts.Command != nil && resp.StatusCode == http.StatusForbidden {
+			s.opts.Command.RememberNotEntitled(acct.Key)
+			s.opts.Accounts.MarkNoApiAccess(acctID)
 		}
 		lastErr = uerr
 
 		// Open-Design plan gate (tier_request_kind_not_entitled): this account
 		// may not serve THIS model. Move to the next account without a bench;
 		// the account is not flagged — it keeps serving every other model.
-		if uerr.Cause == "plan_gated" && acct.Provider == config.ProviderOpenDesign {
+		if v.PlanGatedOD {
 			s.logf("account %s is not entitled to %s; trying the next account", acctID, model)
 			if hasMore(i) {
 				continue
@@ -1246,7 +1238,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// Out of quota/balance or rate-limited: bench the account until its
 		// reset and send the SAME request to the next candidate. The client
 		// never sees the limit while another account can serve it.
-		if kind := upstream.ClassifyLimit(uerr); kind != upstream.LimitNone {
+		if kind := v.Limit; kind != upstream.LimitNone {
 			until := benchUntil(uerr, acct, kind, time.Now())
 			reason := "rate limited"
 			var limitName quota.WindowName
@@ -1275,13 +1267,13 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// without a bench: the account itself is fine. When it was the last
 		// option after limits, the client gets the clear all-exhausted
 		// message (the model does exist on the pinned provider).
-		if acct.Provider != home && upstream.IsModelNotFound(uerr) && (hasMore(i) || sawLimit) {
+		if acct.Provider != home && v.ModelNotFound && (hasMore(i) || sawLimit) {
 			s.logf("account %s (%s) does not serve %s; trying the next provider", acctID, acct.Provider, model)
 			continue
 		}
 
 		switch {
-		case uerr.IsAuthError():
+		case v.Auth:
 			s.opts.Accounts.MarkInvalid(acctID, uerr.Message)
 			if s.opts.Bus != nil {
 				s.opts.Bus.Publish(Event{
@@ -1298,7 +1290,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			writeUpstreamError(w, resp, uerr, errBody)
 			return resp.StatusCode, acctID, uerr, store.Tokens{}
 
-		case acct.Provider == config.ProviderCommandCode && upstream.IsPlanGatedError(uerr):
+		case v.CommandPlanGated:
 			// The gateway says this account's plan has no API access: it can
 			// never serve /alpha/generate, so fail over to the next candidate
 			// (the entitlement was already remembered above). All candidates
@@ -1314,7 +1306,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 
 		default:
 			// Generic 429 / 5xx: retry next account up to 2 extra attempts.
-			if resp.StatusCode >= 500 && classRetries < retryClassMax && hasMore(i) {
+			if v.ServerError && classRetries < retryClassMax && hasMore(i) {
 				classRetries++
 				continue
 			}
