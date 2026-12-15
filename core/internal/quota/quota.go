@@ -189,6 +189,27 @@ func (u Usage) MarkWindowRateLimited(name WindowName, resetsAt time.Time) Usage 
 	return u
 }
 
+// ClearWindowRateLimited releases a window MarkWindowRateLimited marked
+// (operator Clear after a top-up): status ok, percent 0 until the next poll
+// reports the real figure.
+func (u Usage) ClearWindowRateLimited(name WindowName) Usage {
+	w := u.Window(name)
+	if w.Status != "rate-limited" && w.Percent < 100 {
+		return u
+	}
+	w.Status = "ok"
+	w.Percent = 0
+	switch name {
+	case WindowRolling:
+		u.Rolling = w
+	case WindowWeekly:
+		u.Weekly = w
+	case WindowMonthly:
+		u.Monthly = w
+	}
+	return u
+}
+
 // IsZero reports whether the usage has never been populated.
 func (u Usage) IsZero() bool {
 	if u.Advisory || u.Unsupported {

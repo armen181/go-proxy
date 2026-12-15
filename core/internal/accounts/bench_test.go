@@ -72,7 +72,7 @@ func TestAdvisoryPollKeepsBench(t *testing.T) {
 func TestHealthyAuthoritativePollClearsBench(t *testing.T) {
 	reg := newBenchRegistry()
 	a := reg.AddKnown("oc", "sk-test-b", true, config.ProviderOpenCode)
-	reg.MarkBenched(a.ID, time.Now().Add(time.Hour), "", "rate limited")
+	reg.MarkBenched(a.ID, time.Now().Add(time.Hour), "", "quota exhausted")
 	healthy := quota.Usage{
 		Rolling: quota.Window{Status: "ok", Percent: 5},
 		Weekly:  quota.Window{Status: "ok", Percent: 5},
@@ -107,5 +107,76 @@ func TestStateRoundTripKeepsBenchReason(t *testing.T) {
 	got, ok := fresh.Get("od1")
 	if !ok || !got.CooldownUntil.Equal(until) || got.CooldownReason != "quota exhausted" {
 		t.Fatalf("ok=%v until=%v reason=%q", ok, got.CooldownUntil, got.CooldownReason)
+	}
+}
+
+// Review I3: an Open-Design bench (no quota window named) must not flip the
+// account to rate-limited — that state outlives the bench (advisory polls
+// never reclassify) and makes the VPN managers drop the account's container.
+func TestAdvisoryBenchKeepsState(t *testing.T) {
+	reg := newBenchRegistry()
+	a := reg.AddKnown("od", "sk-test-a", true, config.ProviderOpenDesign)
+	before, _ := reg.Get(a.ID)
+	reg.MarkBenched(a.ID, time.Now().Add(96*time.Hour), "", "quota exhausted")
+	got, _ := reg.Get(a.ID)
+	if got.State == quota.StateRateLimited || got.State != before.State {
+		t.Fatalf("state %q → %q", before.State, got.State)
+	}
+}
+
+// Review I4: Clear also releases a quota window the bench marked, so a
+// topped-up account is actually routable again.
+func TestClearCooldownResetsMarkedWindow(t *testing.T) {
+	reg := newBenchRegistry()
+	a := reg.AddKnown("oc", "sk-test-b", true, config.ProviderOpenCode)
+	reg.ApplyUsage(a.ID, quota.Usage{
+		Rolling: quota.Window{Status: "ok", Percent: 5},
+		Weekly:  quota.Window{Status: "ok", Percent: 5},
+		Monthly: quota.Window{Status: "ok", Percent: 5},
+	})
+	reg.MarkBenched(a.ID, time.Now().Add(96*time.Hour), quota.WindowMonthly, "quota exhausted")
+	if got, _ := reg.Get(a.ID); !got.Quota.HardLimited() {
+		t.Fatal("precondition: monthly window should be marked")
+	}
+	if _, err := reg.Update(a.ID, UpdatePatch{ClearCooldown: true}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := reg.Get(a.ID)
+	if got.Quota.HardLimited() || got.State == quota.StateRateLimited {
+		t.Fatalf("still limited after Clear: state=%q monthly=%+v", got.State, got.Quota.Monthly)
+	}
+}
+
+// Review M2: a usage poll says nothing about per-minute rate limits, so it
+// must not lift a "rate limited" bench (only its expiry or Clear does).
+func TestHealthyPollKeepsRateLimitBench(t *testing.T) {
+	reg := newBenchRegistry()
+	a := reg.AddKnown("oc", "sk-test-b", true, config.ProviderOpenCode)
+	reg.MarkBenched(a.ID, time.Now().Add(60*time.Second), "", "rate limited")
+	reg.ApplyUsage(a.ID, quota.Usage{
+		Rolling: quota.Window{Status: "ok", Percent: 5},
+		Weekly:  quota.Window{Status: "ok", Percent: 5},
+		Monthly: quota.Window{Status: "ok", Percent: 5},
+	})
+	if got, _ := reg.Get(a.ID); got.CooldownUntil.IsZero() {
+		t.Fatal("rate-limit bench lifted by a usage poll")
+	}
+}
+
+// Review I3 (restart path): restoring a persisted Open-Design bench keeps the
+// saved state instead of forcing rate-limited.
+func TestRestoreAdvisoryBenchKeepsState(t *testing.T) {
+	cfg := config.New()
+	cfg.Accounts = []config.Account{{ID: "od1", Name: "od", Key: "sk-test-a", Enabled: true, Provider: config.ProviderOpenDesign}}
+	reg := newBenchRegistry()
+	reg.ApplyConfig(cfg)
+	reg.MarkBenched("od1", time.Now().Add(96*time.Hour), "", "quota exhausted")
+	snaps := reg.SnapshotForState()
+	fresh := newBenchRegistry()
+	fresh.ApplyConfig(cfg)
+	fresh.RestoreState(snaps)
+	got, _ := fresh.Get("od1")
+	if got.State == quota.StateRateLimited || got.CooldownUntil.IsZero() {
+		t.Fatalf("state=%q until=%v", got.State, got.CooldownUntil)
 	}
 }

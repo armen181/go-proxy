@@ -1121,6 +1121,11 @@ func (s *Server) handleClearCooldown(w http.ResponseWriter, r *http.Request, id 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	// Refresh the real usage figures right away (Clear zeroed the window the
+	// bench had marked).
+	if s.opts.Poller != nil {
+		s.opts.Poller.Trigger(id)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

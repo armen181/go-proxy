@@ -365,10 +365,22 @@ func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
 		}
 	}
 	if patch.ClearCooldown {
+		// Release the quota window the bench marked too, so a topped-up
+		// account is routable at once (the next poll reports real figures).
+		if a.CooldownLimit != "" {
+			a.Quota = a.Quota.ClearWindowRateLimited(a.CooldownLimit)
+		}
 		a.CooldownUntil = time.Time{}
 		a.CooldownLimit = ""
 		a.CooldownManual = false
 		a.CooldownReason = ""
+		if !a.Invalid {
+			if a.QuotaAdvisory || a.Quota.Advisory {
+				a.State = quota.StateOK
+			} else {
+				a.State = quota.Classify(a.Quota, r.threshold)
+			}
+		}
 	}
 	if patch.Cooldown != nil {
 		a.CooldownUntil = *patch.Cooldown
@@ -590,8 +602,13 @@ func (r *Registry) MarkBenched(id string, until time.Time, limit quota.WindowNam
 		a.CooldownLimit = limit
 		// Upstream-derived: a later healthy poll retires it (ApplyUsage).
 		a.CooldownManual = false
-		a.State = quota.StateRateLimited
+		// Only an authoritative quota wall (a named window) changes the
+		// account's state. An Open-Design bench or a short rate limit is
+		// carried by CooldownUntil alone: a rate-limited state would outlive
+		// it (advisory polls never reclassify) and makes the VPN managers
+		// treat the account as inactive.
 		if limit != "" {
+			a.State = quota.StateRateLimited
 			a.Quota = a.Quota.MarkWindowRateLimited(limit, until)
 		}
 		a.UpdatedAt = time.Now().UTC()
@@ -705,7 +722,9 @@ func (r *Registry) ApplyUsage(id string, u quota.Usage) (quota.State, quota.Stat
 		// fully-healthy classification clears it; a poll that still shows a hot
 		// window leaves the cooldown in place. Operator-imposed cooldowns are left
 		// alone (CooldownManual).
-		if a.State == quota.StateOK && !a.CooldownUntil.IsZero() && !a.CooldownManual {
+		// A usage poll says nothing about per-minute rate limits, so a "rate
+		// limited" bench is left to expire on its own.
+		if a.State == quota.StateOK && !a.CooldownUntil.IsZero() && !a.CooldownManual && a.CooldownReason != "rate limited" {
 			a.CooldownUntil = time.Time{}
 			a.CooldownReason = ""
 			a.CooldownLimit = ""
@@ -859,7 +878,9 @@ func (r *Registry) RestoreState(snaps []SnapshotAccount) {
 				a.CooldownUntil = s.CooldownUntil
 				a.CooldownManual = s.CooldownManual
 				a.CooldownReason = s.CooldownReason
-				a.State = quota.StateRateLimited
+				// Keep the saved state (set above): a bench that named no
+				// quota window (Open-Design, rate limit) never meant
+				// rate-limited, and CooldownUntil alone excludes it.
 			}
 			a.NoApiAccess = s.NoApiAccess
 		}

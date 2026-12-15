@@ -815,7 +815,7 @@
   function accountCard(a, d) {
     var cls = 'account-card';
     var stateName = accountStatus(a);
-    if (stateName === 'rate-limited' || stateName === 'invalid key' || stateName === 'no api access') cls += ' card-red';
+    if (stateName === 'rate-limited' || stateName === 'benched' || stateName === 'invalid key' || stateName === 'no api access') cls += ' card-red';
     else if (stateName === 'active') cls += ' card-green';
 
     var providerLabel = (a.provider === 'commandcode') ? 'Command Code' : (a.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go');
@@ -897,6 +897,7 @@
     if (!a.enabled) return 'paused';
     if (a.invalid) return 'invalid key';
     if (a.noApiAccess) return 'no api access';
+    if (a.cooldownUntil && new Date(a.cooldownUntil).getTime() > Date.now()) return 'benched';
     if (a.state === 'rate-limited') return 'rate-limited';
     if (a.state === 'near-limit') return 'near limit';
     return 'active';
@@ -990,6 +991,7 @@
       case 'near limit': return 'badge-amber';
       case 'paused': return 'badge-grey';
       case 'no api access': return 'badge-amber';
+      case 'benched': return 'badge-amber';
       default: return 'badge-red';
     }
   }
