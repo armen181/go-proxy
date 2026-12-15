@@ -2224,6 +2224,7 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 		s.log.Printf("admin: persist config: %v", err)
 	}
 	s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
+	s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
 	s.rebuildWebhook(cfg)
 	s.publish(proxy.EventConfigChanged, "", "config imported")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": len(cfg.Accounts), "users": len(cfg.Users)})
