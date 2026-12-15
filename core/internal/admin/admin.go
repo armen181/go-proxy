@@ -119,6 +119,8 @@ type Server struct {
 	// od tracks Open-Design "Sign in for usage" flows (od_login.go).
 	odOnce sync.Once
 	od     *odLogins
+	// odCatalog caches the Open-Design model list for /api/state (hourly).
+	odCatalog openDesignCatalog
 }
 
 // New builds the admin server.
@@ -446,6 +448,10 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		// Full Command Code model catalog (slug → display name) for the app's
 		// provider price view. Empty when no command client is configured.
 		"commandCatalog": s.commandCatalog(),
+		// Open-Design model list (from the account's /v1/models, cached
+		// hourly) with Coding Plan membership, credit multiplier and GoProxy
+		// list prices. Empty when no enabled open-design account exists.
+		"openDesignModels": s.openDesignModels(),
 		// Per-model vision capability ("can this model see images"), keyed by
 		// normalized bare model id and merged from both providers. The app
 		// asks this cheaply instead of computing it from the catalogs.

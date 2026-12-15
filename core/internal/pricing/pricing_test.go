@@ -74,3 +74,49 @@ func TestOpenDesignMultipliers(t *testing.T) {
 		t.Errorf("opencode multiplier = %v, want 1", got)
 	}
 }
+
+// The Coding Plan table covers every Open-Design model the Go plan includes;
+// ids match by normalized name (vendor prefix, case, dots and dashes ignored).
+func TestOpenDesignPlanTable(t *testing.T) {
+	cases := []struct {
+		id      string
+		mult    float64
+		inPlan  bool
+		display string
+	}{
+		{"deepseek-v4.1-flash-1214", 1, true, "DeepSeek V4.1 Flash"},
+		{"deepseek-v4.1-flash", 1, true, "DeepSeek V4.1 Flash"},
+		{"DeepSeek V4.1 Flash Eco", 0.27, true, "DeepSeek V4.1 Flash Eco"},
+		{"open-design/deepseek-v4-flash", 1, true, "DeepSeek V4 Flash"},
+		{"deepseek-v4-flash-vision-exp", 1, true, "DeepSeek V4 Flash Vision Exp"},
+		{"deepseek-v4-pro", 1, true, "DeepSeek V4 Pro"},
+		{"claude-haiku-5.5", 4, true, "Claude Haiku 5.5"},
+		{"gpt-6-luna", 4, true, "GPT-6 Luna"},
+		{"mimo-v2.6-flash", 4, true, "MiMo V2.6 Flash"},
+		{"mimo-v2.6-pro", 4, true, "MiMo V2.6 Pro"},
+		{"minimax-m4", 1, true, "MiniMax M4"},
+		{"minimax-m3.1-flash", 1, true, "MiniMax M3.1 Flash"},
+		{"hunyuan-4-flash", 1, true, "Hunyuan 4 Flash"},
+		{"hy4-preview", 1, true, "Hy4 Preview"},
+		{"glm-5.3-flash", 1, true, "GLM-5.3 Flash"},
+		{"kimi-k2.7-code", 1, true, "Kimi K2.7 Code"},
+		{"some-unlisted-model", 1, false, ""},
+	}
+	for _, c := range cases {
+		if got := Multiplier(config.ProviderOpenDesign, c.id); got != c.mult {
+			t.Errorf("Multiplier(%s) = %v, want %v", c.id, got, c.mult)
+		}
+		if got := InOpenDesignPlan(c.id); got != c.inPlan {
+			t.Errorf("InOpenDesignPlan(%s) = %v, want %v", c.id, got, c.inPlan)
+		}
+		if got := OpenDesignDisplayName(c.id); c.inPlan && got != c.display {
+			t.Errorf("OpenDesignDisplayName(%s) = %q, want %q", c.id, got, c.display)
+		}
+	}
+	if pub, ok := OpenDesignPublishedMultiplier("deepseek-v4.1-flash"); !ok || pub != 0.5 {
+		t.Errorf("published multiplier = %v/%v, want 0.5 (calibrated to 1)", pub, ok)
+	}
+	if _, ok := OpenDesignPublishedMultiplier("deepseek-v4-pro"); ok {
+		t.Errorf("deepseek-v4-pro has no published/calibrated difference")
+	}
+}

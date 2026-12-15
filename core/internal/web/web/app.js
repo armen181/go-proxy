@@ -4707,7 +4707,7 @@
   // ------------------------------------------------------------------
   // Models (Phase 6): Best Price | OpenCode Go | Command Code views.
   // ------------------------------------------------------------------
-  var modelsPane = 'best'; // 'best' | 'opencode' | 'commandcode' (persisted)
+  var modelsPane = 'best'; // 'best' | 'opencode' | 'commandcode' | 'opendesign'
 
   var MODEL_DISPLAY_NAMES = {
     'grok-4.5': 'Grok 4.5', 'gpt-5.6-luna': 'GPT 5.6 Luna', 'glm-5.3': 'GLM-5.3',
@@ -4805,17 +4805,46 @@
     return null;
   }
 
-  // cheaperFor picks the winning provider: lower input+output wins; a tie is
-  // broken by the higher monthly allowance; un-priced never wins.
-  function cheaperFor(openPrice, ccPrice) {
-    if (!openPrice && !ccPrice) return null;
-    if (!openPrice) return 'cc';
-    if (!ccPrice) return 'oc';
-    var a = Number(openPrice.input) + Number(openPrice.output);
-    var b = Number(ccPrice.input) + Number(ccPrice.output);
-    if (Math.abs(a - b) > 0.001) return a < b ? 'oc' : 'cc';
-    // Tie on per-token price: the higher monthly allowance is the better deal.
-    return (Number(openPrice.u) >= Number(ccPrice.u)) ? 'oc' : 'cc';
+  // odEntryFor: the Open-Design catalog entry for a model id (normalized
+  // match, so "open-design/DeepSeek-V4.1 Flash" finds "deepseek-v4.1-flash").
+  function odEntryFor(id) {
+    var d = state.data;
+    var list = (d && d.openDesignModels) || [];
+    var target = state.normalizeModel(id);
+    for (var i = 0; i < list.length; i++) {
+      if (state.normalizeModel(list[i].id) === target) return list[i];
+    }
+    return null;
+  }
+
+  // odPriceFor: the Open-Design list price as a {input,output,cacheRead,u}
+  // row (null when GoProxy has no price for the model). Open-Design bills in
+  // credits, so there is no monthly dollar allowance (u = 0).
+  function odPriceFor(id) {
+    var e = odEntryFor(id);
+    if (!e || e.priceIn === null || e.priceIn === undefined) return null;
+    return { input: e.priceIn, output: e.priceOut, cacheRead: e.priceCacheRead, cacheWrite: 0, u: 0 };
+  }
+
+  // winnerFor picks the cheapest provider among the priced ones: lower
+  // input+output wins; a tie goes to the higher monthly allowance. Returns
+  // 'oc' | 'cc' | 'od' or null when nothing is priced.
+  function winnerFor(prices) {
+    var best = null;
+    var bestSum = Infinity;
+    var bestU = -1;
+    ['oc', 'cc', 'od'].forEach(function (p) {
+      var pr = prices[p];
+      if (!pr) return;
+      var sum = Number(pr.input) + Number(pr.output);
+      var u = Number(pr.u) || 0;
+      if (best === null || sum < bestSum - 0.001 || (Math.abs(sum - bestSum) <= 0.001 && u > bestU)) {
+        best = p;
+        bestSum = sum;
+        bestU = u;
+      }
+    });
+    return best;
   }
 
   // routingForModel: the routing rule for a model id (exact or normalized
@@ -4925,18 +4954,203 @@
     return '$' + x.toFixed(2);
   }
 
-  // renderModelsView: the Models tab with the three-view toggle.
+  // PROV_NAME / PROV_TAG: the three providers shown on the Models page.
+  var PROV_NAME = { oc: 'OpenCode Go', cc: 'Command Code', od: 'Open-Design' };
+  var PROV_TAG = { oc: 'OC', cc: 'CC', od: 'OD' };
+
+  // noPriceHtml / notOfferedHtml: the muted placeholders that replace a bare
+  // dash, each with a tooltip saying why the cell is empty.
+  function noPriceHtml(why) {
+    return '<span class="np" title="' + escapeHtml(why || 'No price for this model') + '">no price</span>';
+  }
+  function notOfferedHtml(prov) {
+    return '<span class="np" title="' + escapeHtml(prov + ' does not offer this model') + '">not offered</span>';
+  }
+
+  // priceHtml renders one per-1M value, or the "no price" placeholder.
+  function priceHtml(v, why) {
+    var x = Number(v);
+    if (!isFinite(x) || x <= 0) return noPriceHtml(why);
+    return escapeHtml(fmtPrice(x));
+  }
+
+  // hasODAccount: whether any open-design account is configured.
+  function hasODAccount(d) {
+    return ((d && d.accounts) || []).some(function (a) { return a.provider === 'open-design'; });
+  }
+
+  // providerGroups joins the three catalogs by normalized model name. Each
+  // group holds the OpenCode id, the Command Code slug and the Open-Design id
+  // (each null when that provider does not serve the model).
+  function providerGroups(d) {
+    var groups = {};
+    var order = [];
+    function slot(k) {
+      if (!groups[k]) {
+        groups[k] = { key: k, oc: null, cc: null, od: null };
+        order.push(k);
+      }
+      return groups[k];
+    }
+    ((d && d.models) || []).forEach(function (m) {
+      var g = slot(state.normalizeModel(m));
+      if (!g.oc) g.oc = m;
+    });
+    ((d && d.commandCatalog) || []).forEach(function (e) {
+      if (!e || !e.slug) return;
+      var g = slot(state.normalizeModel(e.slug));
+      if (!g.cc) g.cc = e.slug;
+    });
+    ((d && d.openDesignModels) || []).forEach(function (e) {
+      if (!e || !e.id) return;
+      var g = slot(state.normalizeModel(e.id));
+      if (!g.od) g.od = e.id;
+    });
+    return order.map(function (k) { return groups[k]; });
+  }
+
+  // groupCount is how many providers serve a group.
+  function groupCount(g) {
+    return (g.oc ? 1 : 0) + (g.cc ? 1 : 0) + (g.od ? 1 : 0);
+  }
+
+  // rowFromGroup turns a provider group into one table row: the member
+  // prices, the winner (Best Price) and the id used for the detail dialog.
+  function rowFromGroup(g) {
+    var members = {
+      oc: g.oc ? { id: g.oc, price: openPriceFor(g.oc) } : null,
+      cc: g.cc ? { slug: g.cc, price: ccPriceFor(g.cc), entry: ccEntryFor(g.cc) } : null,
+      od: g.od ? { id: g.od, price: odPriceFor(g.od), entry: odEntryFor(g.od) } : null
+    };
+    var prices = {
+      oc: members.oc && members.oc.price,
+      cc: members.cc && members.cc.price,
+      od: members.od && members.od.price
+    };
+    return {
+      key: g.key,
+      model: g.oc || g.cc || g.od,
+      members: members,
+      shared: groupCount(g) >= 2,
+      winner: winnerFor(prices),
+      anyPrice: !!(prices.oc || prices.cc || prices.od)
+    };
+  }
+
+  // buildModelRows assembles the sorted rows for the active pane. Rows on
+  // two or more providers come first, then single-provider rows.
+  function buildModelRows(d) {
+    d = d || state.data;
+    var groups = providerGroups(d);
+    var byKey = function (a, b) { return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0); };
+    var shared = groups.filter(function (g) { return groupCount(g) >= 2; }).sort(byKey);
+    var single = groups.filter(function (g) { return groupCount(g) === 1; }).sort(byKey);
+    var ordered = shared.concat(single);
+
+    var pick = function (prov) {
+      return ordered.filter(function (g) { return g[prov]; }).map(rowFromGroup);
+    };
+    if (modelsPane === 'opencode') return pick('oc');
+    if (modelsPane === 'commandcode') return pick('cc');
+    if (modelsPane === 'opendesign') {
+      return groups.filter(function (g) { return g.od; }).sort(byKey).map(rowFromGroup);
+    }
+    // Best Price: shared rows (with at least one price), then single-provider
+    // rows grouped OC, CC, OD.
+    var out = shared.map(rowFromGroup).filter(function (r) { return r.anyPrice; });
+    ['oc', 'cc', 'od'].forEach(function (prov) {
+      single.filter(function (g) { return g[prov]; }).forEach(function (g) {
+        out.push(rowFromGroup(g));
+      });
+    });
+    return out;
+  }
+
+  // rowName is the display name of a row (OpenCode docs name first).
+  function rowName(row) {
+    var mem = row.members;
+    if (mem.oc && mem.oc.id && modelCatalogName(mem.oc.id)) return modelCatalogName(mem.oc.id);
+    if (mem.cc && mem.cc.entry && mem.cc.entry.name) return mem.cc.entry.name;
+    if (mem.od && mem.od.entry && mem.od.entry.name) return mem.od.entry.name;
+    if (mem.oc) return modelDisplayName(mem.oc.id);
+    if (mem.cc) return modelDisplayName(state.bareModel(mem.cc.slug));
+    return mem.od ? mem.od.id : row.model;
+  }
+
+  function modelCatalogName(id) {
+    var d = state.data;
+    var mc = d && d.modelCatalog && d.modelCatalog[id];
+    return (mc && mc.displayName) || '';
+  }
+
+  // rowFacts renders the context / vision / tier chips of a row.
+  function rowFacts(row) {
+    var mem = row.members;
+    var mc = mem.oc && state.data && state.data.modelCatalog ? state.data.modelCatalog[mem.oc.id] : null;
+    var ctx = (mc && mc.contextWindow) || (mem.cc && mem.cc.entry && mem.cc.entry.contextWindow) ||
+      (mem.od && mem.od.entry && mem.od.entry.contextWindow) || 0;
+    var vision = (mc && mc.vision) || (mem.cc && mem.cc.entry && mem.cc.entry.vision) || false;
+    var html = '';
+    if (ctx) html += '<span class="tier-chip chip-muted">' + escapeHtml(fmtCtx(ctx)) + ' ctx</span>';
+    if (vision) html += '<span class="tier-chip chip-muted">vision</span>';
+    return html;
+  }
+
+  // metricHtml renders one provider's value for a metric key (input, output,
+  // cacheRead, or u = monthly allowance). Open-Design shows its credit
+  // multiplier in the monthly column.
+  function metricHtml(prov, mem, metric) {
+    if (prov === 'od' && metric === 'u') {
+      var e = mem.entry;
+      var mult = e ? e.multiplier : 1;
+      return '<span title="Open-Design Go-plan credit multiplier">×' + escapeHtml(String(mult)) + ' credits</span>';
+    }
+    var why = prov === 'od' ? 'GoProxy has no price for this model yet' : 'No public price for this model';
+    if (!mem.price) return noPriceHtml(why);
+    return priceHtml(mem.price[metric], why);
+  }
+
+  // multiCell renders the stacked per-provider values of a Best Price cell:
+  // the winner is bold, losers struck through, absent providers "not offered".
+  function multiCell(row, metric) {
+    var lines = '';
+    ['oc', 'cc', 'od'].forEach(function (prov) {
+      var mem = row.members[prov];
+      if (!mem && !row.shared) return;
+      var cls;
+      var val;
+      if (!mem) {
+        cls = 'dp-none';
+        val = notOfferedHtml(PROV_NAME[prov]);
+      } else {
+        var priced = prov === 'od' && metric === 'u' ? true : !!mem.price;
+        cls = !priced ? 'dp-none' : (row.winner === prov ? 'dp-win' : 'dp-lose');
+        val = metricHtml(prov, mem, metric);
+      }
+      lines += '<span class="dp-row ' + cls + '"><span class="dp-tag ' + prov + '">' + PROV_TAG[prov] + '</span>' + val + '</span>';
+    });
+    return '<div class="dual-price">' + lines + '</div>';
+  }
+
+  // singleCell renders a single-provider value with an optional peak sub-line.
+  function singleCell(valHtml, peak) {
+    var peakLine = (peak > 0) ? '<span class="sp-peak">peak ' + escapeHtml(fmtPrice(peak)) + '</span>' : '';
+    return '<div class="single-price"><span class="sp-val">' + valHtml + '</span>' + peakLine + '</div>';
+  }
+
+  // renderModelsView: the Models tab with the four-view toggle.
   function renderModelsView(d) {
-    var models = (d && d.models) || [];
-    var cc = (d && d.commandCatalog) || [];
     var rows = buildModelRows(d);
+    var paneSub = {
+      best: 'cheapest per model across OpenCode Go, Command Code and Open-Design',
+      opencode: 'opencode.ai/zen/go pricing',
+      commandcode: 'api.commandcode.ai GOAT pricing',
+      opendesign: 'Open-Design models on your Go plan (credit multipliers)'
+    };
 
     var html = '<div class="view-header">' +
-      '<div><h2>Models &amp; pricing \u00b7 ' + rows.length + ' models</h2>' +
-      '<p class="view-sub">' +
-      (modelsPane === 'best' ? 'cheapest per model (incl. monthly allowance)' :
-        modelsPane === 'commandcode' ? 'api.commandcode.ai GOAT pricing' : 'opencode.ai/zen/go pricing') +
-      '</p></div>' +
+      '<div><h2>Models &amp; pricing · ' + rows.length + ' models</h2>' +
+      '<p class="view-sub">' + escapeHtml(paneSub[modelsPane] || '') + '</p></div>' +
       '<div class="view-actions">' +
       '<button class="btn btn-secondary" id="models-refresh"><span>' + icon('refresh', 15) + '</span> Refresh catalog</button>' +
       '</div></div>' +
@@ -4944,7 +5158,19 @@
       '<button class="pane-btn' + (modelsPane === 'best' ? ' active' : '') + '" data-pane="best">Best Price</button>' +
       '<button class="pane-btn' + (modelsPane === 'opencode' ? ' active' : '') + '" data-pane="opencode">OpenCode Go</button>' +
       '<button class="pane-btn' + (modelsPane === 'commandcode' ? ' active' : '') + '" data-pane="commandcode">Command Code</button>' +
-      '</div>';
+      '<button class="pane-btn' + (modelsPane === 'opendesign' ? ' active' : '') + '" data-pane="opendesign">Open-Design</button>' +
+      '</div>' +
+      '<p class="models-legend muted"><span class="dp-tag oc">OC</span> OpenCode Go · ' +
+      '<span class="dp-tag cc">CC</span> Command Code · <span class="dp-tag od">OD</span> Open-Design · ' +
+      'prices are USD per 1M tokens · <span class="np">not offered</span> = that provider does not serve the model · ' +
+      '<span class="np">no price</span> = served but not priced yet</p>';
+
+    if (modelsPane === 'opendesign') {
+      html += openDesignPaneHtml(d, rows);
+      viewEl.innerHTML = html;
+      wireModelsView(d);
+      return;
+    }
 
     if (!rows.length) {
       html += '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
@@ -4972,181 +5198,113 @@
     wireModelsView(d);
   }
 
-  // buildModelRows assembles the sorted rows for the active pane.
-  function buildModelRows(d) {
-    d = d || state.data;
-    var models = (d && d.models) || [];
-    var cc = (d && d.commandCatalog) || [];
-    var shared = [];
-    var sharedCc = {};
-    models.forEach(function (m) {
-      var slug = ccSlugForOpen(m);
-      if (slug != null) {
-        shared.push(m);
-        sharedCc[m] = slug;
-      }
+  // openDesignPaneHtml renders the Open-Design tab: the Coding Plan models
+  // with their Go-plan membership, credit multiplier and GoProxy's list price.
+  function openDesignPaneHtml(d, rows) {
+    if (!hasODAccount(d)) {
+      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
+        '<h3>No Open-Design account yet</h3>' +
+        '<p>Add an Open-Design account in Accounts to see the models your Go plan includes here.</p></div>';
+    }
+    if (!rows.length) {
+      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
+        '<h3>Open-Design catalog not loaded</h3>' +
+        '<p>The model list is fetched from Open-Design hourly. Refresh the catalog to load it now.</p></div>';
+    }
+    var html = '<div class="price-table-wrap"><table class="price-table">' +
+      '<thead><tr>' +
+      '<th>Model</th>' +
+      '<th class="num">Input $/1M</th>' +
+      '<th class="num">Output $/1M</th>' +
+      '<th class="num">Cache $/1M</th>' +
+      '<th class="num">Credits</th>' +
+      '</tr></thead><tbody>';
+    rows.forEach(function (row) {
+      var e = row.members.od.entry || {};
+      var p = row.members.od.price;
+      var odName = e.name || row.members.od.id;
+      var plan = e.inGoPlan
+        ? '<span class="tier-chip plan-badge">In your Go plan</span>'
+        : '<span class="tier-chip chip-muted" title="Not in the Coding Plan list">not in Go plan</span>';
+      var mult = '×' + (e.multiplier || 1);
+      var pub = e.publishedMultiplier
+        ? ' <span class="np" title="Published by Open-Design as ×' + escapeHtml(String(e.publishedMultiplier)) +
+          '; GoProxy charges ×' + escapeHtml(String(e.multiplier)) + ' (calibrated on your own windows)">published ×' +
+          escapeHtml(String(e.publishedMultiplier)) + '</span>'
+        : '';
+      var why = 'GoProxy has no price for this model yet';
+      var cell = function (k) { return p ? priceHtml(p[k], why) : noPriceHtml(why); };
+      html += '<tr class="od-row">' +
+        '<td><div class="pm-cell"><div><div class="pm-name">' + escapeHtml(odName) + '</div>' +
+        '<div class="pm-id">' + escapeHtml(row.members.od.id) + '</div></div>' +
+        '<div class="pm-chips">' + plan + rowFacts(row) + '</div></div></td>' +
+        '<td class="num">' + cell('input') + '</td>' +
+        '<td class="num">' + cell('output') + '</td>' +
+        '<td class="num">' + cell('cacheRead') + '</td>' +
+        '<td class="num">' + escapeHtml(mult) + pub + '</td>' +
+        '</tr>';
     });
-    shared.sort(function (a, b) { return state.normalizeModel(a) < state.normalizeModel(b) ? -1 : 1; });
-
-    var openOnly = models.filter(function (m) { return ccSlugForOpen(m) == null; });
-    openOnly.sort(function (a, b) { return state.normalizeModel(a) < state.normalizeModel(b) ? -1 : 1; });
-
-    var ccOnly = cc.filter(function (e) { return openModelForCommand(e.slug) == null; });
-    ccOnly.sort(function (a, b) { return state.normalizeModel(a.slug) < state.normalizeModel(b.slug) ? -1 : 1; });
-
-    var rows = [];
-
-    if (modelsPane === 'opencode') {
-      shared.concat(openOnly).forEach(function (m) {
-        rows.push({ model: m, isCc: false, openPrice: openPriceFor(m), shared: shared.indexOf(m) >= 0 });
-      });
-      return rows;
-    }
-    if (modelsPane === 'commandcode') {
-      var sharedSlugs = shared.map(function (m) { return sharedCc[m]; });
-      sharedSlugs.concat(ccOnly.map(function (e) { return e.slug; })).forEach(function (slug) {
-        var e = ccEntryFor(slug);
-        rows.push({
-          model: slug, isCc: true, ccPrice: ccPriceFor(slug),
-          ccEntry: e, shared: sharedSlugs.indexOf(slug) >= 0
-        });
-      });
-      return rows;
-    }
-
-    // Best Price: shared first (dual cells), then open-only, then cc-only.
-    shared.forEach(function (m) {
-      var slug = sharedCc[m];
-      var openP = openPriceFor(m);
-      var ccP = ccPriceFor(slug);
-      if (!openP && !ccP) return; // un-priced on both sides: skip the row
-      rows.push({
-        model: m, isCc: false, shared: true, ccSlug: slug,
-        openPrice: openP, ccPrice: ccP,
-        ccEntry: ccEntryFor(slug),
-        winner: cheaperFor(openP, ccP)
-      });
-    });
-    openOnly.forEach(function (m) {
-      var p = openPriceFor(m);
-      rows.push({ model: m, isCc: false, shared: false, openPrice: p, ccPrice: null, winner: 'oc' });
-    });
-    ccOnly.forEach(function (e) {
-      var p = ccPriceFor(e.slug);
-      rows.push({ model: e.slug, isCc: true, shared: false, openPrice: null, ccPrice: p, ccEntry: e, winner: 'cc' });
-    });
-    return rows;
-  }
-
-  // modelRowHtml renders one table row (or a group label row).
-  function modelRowHtml(row, d) {
-    var d2 = d || state.data;
-    var proxyPort = (d2 && d2.settings && d2.settings.proxyPort) || 4880;
-
-    // group label rows between shared / provider-only blocks
-    if (row.groupLabel) {
-      return '<tr class="price-group-label"><td colspan="6">' + escapeHtml(row.groupLabel) + '</td></tr>';
-    }
-
-    var isBest = modelsPane === 'best';
-    var isCc = row.isCc;
-    var model = row.model;
-    var displayName = isCc
-      ? ((row.ccEntry && row.ccEntry.name) || modelDisplayName(state.bareModel(model)) || model)
-      : modelDisplayName(model);
-    if (!isCc) {
-      var mc = d2.modelCatalog && d2.modelCatalog[model];
-      if (mc && mc.displayName) displayName = mc.displayName;
-    }
-
-    var proto = isCc ? modelProtocol(state.bareModel(model)) : modelProtocol(model);
-    var tierCount = isCc ? 0 : (((d2.modelCatalog && d2.modelCatalog[model]) || {}).tiers || []).length;
-    var hint = configHintFor(model, d2);
-    var hasPrice = isBest
-      ? !!(row.openPrice || row.ccPrice)
-      : !!(isCc ? row.ccPrice : row.openPrice);
-
-    var badge = '';
-    if (isBest && row.shared && row.winner) {
-      badge = '<span class="' + (row.winner === 'cc' ? 'winner-cc' : 'winner-oc') + '">' +
-        (row.winner === 'cc' ? 'CC' : 'OC') + '</span>';
-    }
-    var tiersChip = (tierCount > 1)
-      ? '<span class="tier-chip">' + tierCount + ' tiers</span>'
-      : '';
-
-    var factChips = '';
-    if (isCc) {
-      if (row.ccEntry && row.ccEntry.contextWindow) {
-        factChips += '<span class="tier-chip chip-muted">' + fmtCtx(row.ccEntry.contextWindow) + ' ctx</span>';
-      }
-      if (row.ccEntry && row.ccEntry.vision) {
-        factChips += '<span class="tier-chip chip-muted">vision</span>';
-      }
-    } else {
-      var mcRow = d2.modelCatalog && d2.modelCatalog[model];
-      if (mcRow && mcRow.contextWindow) {
-        factChips += '<span class="tier-chip chip-muted">' + fmtCtx(mcRow.contextWindow) + ' ctx</span>';
-      }
-      if (mcRow && mcRow.vision) {
-        factChips += '<span class="tier-chip chip-muted">vision</span>';
-      }
-    }
-
-    var html = '<tr data-model="' + escapeHtml(model) + '" data-pane="' + modelsPane + '">' +
-      '<td><div class="pm-cell">' +
-      '<div><div class="pm-name">' + escapeHtml(displayName) + '</div>' +
-      '<div class="pm-id">' + escapeHtml(model) + '</div></div>' +
-      badge + tiersChip + factChips + '</div></td>';
-
-    // Input / Output / Cache / Monthly cells.
-    var cells = ['input', 'output', 'cacheRead'];
-    cells.forEach(function (key) {
-      if (isBest) {
-        var openV = row.openPrice ? fmtPrice(row.openPrice[key]) : '\u2014';
-        var ccV = row.ccPrice ? fmtPrice(row.ccPrice[key]) : '\u2014';
-        html += '<td class="num">' + dualCell(openV, ccV, row) + '</td>';
-      } else if (isCc) {
-        var ccVal = row.ccPrice ? fmtPrice(row.ccPrice[key]) : '\u2014';
-        var peak = key === 'input' ? (row.ccEntry && row.ccEntry.peakInput || 0)
-          : key === 'output' ? (row.ccEntry && row.ccEntry.peakOutput || 0) : 0;
-        html += '<td class="num">' + singleCell(ccVal, peak) + '</td>';
-      } else {
-        var openVal = row.openPrice ? fmtPrice(row.openPrice[key]) : '\u2014';
-        html += '<td class="num">' + escapeHtml(openVal) + '</td>';
-      }
-    });
-
-    // Monthly cell.
-    if (isBest) {
-      var mOpen = row.openPrice ? fmtPrice(row.openPrice.u) : '\u2014';
-      var mCc = row.ccPrice ? fmtPrice(row.ccPrice.u) : '\u2014';
-      html += '<td class="num">' + dualCell(mOpen, mCc, row) + '</td>';
-    } else if (isCc) {
-      html += '<td class="num">' + escapeHtml(fmtPrice((row.ccEntry && row.ccEntry.monthly) || 0)) + '</td>';
-    } else {
-      html += '<td class="num">' + escapeHtml(fmtPrice((row.openPrice && row.openPrice.u) || 0)) + '</td>';
-    }
-
-    html += '<td class="hint-cell">' + escapeHtml(hasPrice ? hint : hint + ' \u00b7 (no public pricing)') + '</td>';
-    html += '</tr>';
+    html += '</tbody></table></div>';
     return html;
   }
 
-  // dualCell renders the stacked OC/CC value pair with the winner bolded.
-  function dualCell(openVal, ccVal, row) {
-    var win = row.winner;
-    return '<div class="dual-price" data-oc="' + escapeHtml(openVal) + '" data-cc="' + escapeHtml(ccVal) + '">' +
-      '<span class="dp-row' + (openVal === '\u2014' ? ' dp-none' : (win === 'oc' ? ' dp-win' : ' dp-lose')) + '">' +
-      '<span class="dp-tag oc">OC</span>' + escapeHtml(openVal) + '</span>' +
-      '<span class="dp-row' + (ccVal === '\u2014' ? ' dp-none' : (win === 'cc' ? ' dp-win' : ' dp-lose')) + '">' +
-      '<span class="dp-tag cc">CC</span>' + escapeHtml(ccVal) + '</span></div>';
-  }
+  // modelRowHtml renders one table row for the active pane.
+  function modelRowHtml(row, d) {
+    var d2 = d || state.data;
+    var mem = row.members;
+    var isBest = modelsPane === 'best';
+    var isCc = modelsPane === 'commandcode';
+    // The detail dialog is OpenCode/Command Code only: the id it receives
+    // follows the pane (a Command Code pane passes the slug).
+    var clickable = modelsPane !== 'opendesign' && !!(mem.oc || mem.cc);
+    var rowModel = isCc ? mem.cc.slug : (modelsPane === 'opencode' ? mem.oc.id : row.model);
+    var hintModel = isCc ? mem.cc.slug : (mem.oc ? mem.oc.id : row.model);
+    var hasPrice = isBest ? row.anyPrice : !!(isCc ? (mem.cc && mem.cc.price) : (mem.oc && mem.oc.price));
+    var hint = configHintFor(hintModel, d2);
 
-  // singleCell renders a single-provider value with an optional peak sub-line.
-  function singleCell(val, peak) {
-    var peakLine = (peak > 0) ? '<span class="sp-peak">peak ' + fmtPrice(peak) + '</span>' : '';
-    return '<div class="single-price"><span class="sp-val">' + escapeHtml(val) + '</span>' + peakLine + '</div>';
+    var badge = '';
+    if (isBest && row.shared && row.winner) {
+      badge = '<span class="winner-' + row.winner + '">' + PROV_TAG[row.winner] + '</span>';
+    }
+    var tierCount = (mem.oc && d2.modelCatalog && d2.modelCatalog[mem.oc.id])
+      ? (d2.modelCatalog[mem.oc.id].tiers || []).length : 0;
+    var tiersChip = (tierCount > 1) ? '<span class="tier-chip">' + tierCount + ' tiers</span>' : '';
+
+    var html = '<tr' + (clickable ? ' data-model="' + escapeHtml(rowModel) + '" data-pane="' + modelsPane + '"' : '') + '>' +
+      '<td><div class="pm-cell">' +
+      '<div><div class="pm-name">' + escapeHtml(rowName(row)) + '</div>' +
+      '<div class="pm-id">' + escapeHtml(row.model) + '</div></div>' +
+      badge + tiersChip + rowFacts(row) + '</div></td>';
+
+    ['input', 'output', 'cacheRead'].forEach(function (key) {
+      if (isBest) {
+        html += '<td class="num">' + multiCell(row, key) + '</td>';
+      } else if (isCc) {
+        var peak = key === 'input' ? (mem.cc.entry && mem.cc.entry.peakInput || 0)
+          : key === 'output' ? (mem.cc.entry && mem.cc.entry.peakOutput || 0) : 0;
+        var why = 'No public price for this model';
+        var v = mem.cc.price ? priceHtml(mem.cc.price[key], why) : noPriceHtml(why);
+        html += '<td class="num">' + singleCell(v, peak) + '</td>';
+      } else {
+        var ov = mem.oc.price ? priceHtml(mem.oc.price[key], 'No public price for this model') : noPriceHtml('No public price for this model');
+        html += '<td class="num">' + ov + '</td>';
+      }
+    });
+
+    if (isBest) {
+      html += '<td class="num">' + multiCell(row, 'u') + '</td>';
+    } else if (isCc) {
+      var mv = (mem.cc.entry && mem.cc.entry.monthly) || 0;
+      html += '<td class="num">' + (mv > 0 ? escapeHtml(fmtPrice(mv)) : noPriceHtml('No monthly allowance')) + '</td>';
+    } else {
+      var uv = (mem.oc.price && mem.oc.price.u) || 0;
+      html += '<td class="num">' + (uv > 0 ? escapeHtml(fmtPrice(uv)) : noPriceHtml('No monthly allowance')) + '</td>';
+    }
+
+    var hintText = hasPrice ? hint : hint + ' · no public pricing';
+    html += '<td class="hint-cell">' + escapeHtml(hintText) + '</td>';
+    html += '</tr>';
+    return html;
   }
 
   // wireModelsView binds the pane toggle, refresh button and row clicks.
