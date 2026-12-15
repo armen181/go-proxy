@@ -28,15 +28,30 @@ var peakProviders = map[config.ProviderKind]bool{
 }
 
 // openDesignMultipliers are Open-Design's Coding Plan credit multipliers
-// (open-design.ai/model-credits, 2026-12-14). deepseek-v4.1-flash is served
-// as the 1214 build.
+// (open-design.ai/model-credits, 2026-12-14). V4.1 Flash is calibrated, not
+// the published 0.5x: on 2026-12-15 three Go windows showed used credits =
+// list price here x 10,000 (+-3%), i.e. charged at list price.
+// deepseek-v4.1-flash is served as the 1214 build.
 var openDesignMultipliers = map[string]float64{
-	"deepseek-v4.1-flash-1214":     0.5,
-	"deepseek-v4.1-flash":          0.5,
+	"deepseek-v4.1-flash-1214":     1,
+	"deepseek-v4.1-flash":          1,
 	"deepseek-v4.1-flash-eco":      0.27,
 	"deepseek-v4-flash":            1,
 	"deepseek-v4-flash-vision-exp": 1,
 	"deepseek-v4-pro":              1,
+}
+
+// openDesignCreditsPerUSD converts a charged dollar into Open-Design Coding
+// Plan credits (1 credit = $0.0001; calibrated 2026-12-15).
+const openDesignCreditsPerUSD = 10000
+
+// Credits converts a charged amount into the provider's plan credits (0 when
+// the provider does not count in credits).
+func Credits(provider config.ProviderKind, charged float64) float64 {
+	if provider == config.ProviderOpenDesign {
+		return charged * openDesignCreditsPerUSD
+	}
+	return 0
 }
 
 // Multiplier is how many plan credits a provider counts per dollar of list

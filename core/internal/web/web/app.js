@@ -5381,15 +5381,34 @@
     return '$' + (v >= 100 ? v.toFixed(0) : v.toFixed(2));
   }
 
-  function plPeriod(w) {
-    if (w.sliding) return 'last ' + plDuration(w.seconds) + (w.resetsAt ? ' · provider resets ' + plWhen(w.resetsAt) : '');
-    return 'since ' + plWhen(w.start) + ' · resets ' + plWhen(w.resetsAt);
+  function plCredits(v) { return Math.round(Number(v) || 0).toLocaleString(); }
+
+  function plPeriodHTML(w) {
+    if (w.sliding) return escapeHtml('last ' + plDuration(w.seconds)) +
+      (w.resetsAt ? '<div class="st-sub">provider resets ' + escapeHtml(plWhen(w.resetsAt)) + '</div>' : '');
+    return escapeHtml('since ' + plWhen(w.start)) + '<div class="st-sub">resets ' + escapeHtml(plWhen(w.resetsAt)) + '</div>';
   }
 
   function plProvider(p) {
     if (!p) return '<span class="muted">—</span>';
-    var txt = plMoney(p.used) + ' of ' + plMoney(p.limit) + ' (' + Math.round(p.percent || 0) + '%)';
+    var txt = p.unit === 'credits'
+      ? plCredits(p.used) + ' of ' + plCredits(p.limit) + ' credits (' + Math.round(p.percent || 0) + '%)'
+      : plMoney(p.used) + ' of ' + plMoney(p.limit) + ' (' + Math.round(p.percent || 0) + '%)';
     return escapeHtml(txt) + (p.readAt ? '<div class="st-sub">read ' + escapeHtml(timeAgo(p.readAt)) + '</div>' : '');
+  }
+
+  // plCreditsCompare: GoProxy's charge in the provider's credits and how far
+  // it is from what the provider reports for the same window.
+  function plCreditsCompare(w) {
+    if (!w.goproxyCredits && !(w.provider && w.provider.unit === 'credits')) return '';
+    var html = '<div class="st-sub">\u2248 ' + escapeHtml(plCredits(w.goproxyCredits)) + ' credits</div>';
+    var used = w.provider && w.provider.unit === 'credits' ? Number(w.provider.used) || 0 : 0;
+    if (used > 0) {
+      var diff = (w.goproxyCredits - used) / used * 100;
+      html += '<div class="st-sub' + (Math.abs(diff) > 5 ? ' st-bad' : '') + '" title="GoProxy vs what the provider reports for this window">' +
+        (diff >= 0 ? '+' : '') + diff.toFixed(1) + '% vs provider</div>';
+    }
+    return html;
   }
 
   function statsProvidersHTML(pd) {
@@ -5405,26 +5424,27 @@
         '<div class="price-table-wrap"><table class="price-table stats-table pl-table"><thead><tr>' +
         '<th>Window</th><th>Period</th><th class="num">Requests</th><th class="num">Tokens</th>' +
         '<th class="num" title="List price × the provider’s credit multiplier">GoProxy: charged</th>' +
-        '<th class="num">List price</th><th>Provider reports</th><th></th></tr></thead><tbody>';
+        '<th>Provider reports</th><th></th></tr></thead><tbody>';
       a.windows.forEach(function (w) {
         var g = w.goproxy || {};
         var tot = (g.freshInput || 0) + (g.cached || 0) + (g.output || 0);
         html += '<tr><td><strong>' + escapeHtml(w.label) + '</strong></td>' +
-          '<td>' + escapeHtml(plPeriod(w)) + '</td>' +
+          '<td class="pl-period">' + plPeriodHTML(w) + '</td>' +
           '<td class="num">' + (g.requests || 0) + (g.errors ? '<div class="st-sub st-bad">' + g.errors + ' failed</div>' : '') + '</td>' +
           '<td class="num" title="' + escapeHtml('New input ' + FMT.compact(g.freshInput || 0) + ' · Cached input ' +
             FMT.compact(g.cached || 0) + ' · Output ' + FMT.compact(g.output || 0)) + '"><span class="st-tok">' +
             tokenBarSVG(g.cached || 0, g.freshInput || 0, g.output || 0) + ' ' + escapeHtml(FMT.compact(tot)) + '</span></td>' +
           '<td class="num"><strong>' + escapeHtml(plMoney(g.charged)) + '</strong>' +
+            (Math.abs((g.listUsd || 0) - (g.charged || 0)) > 0.005 ? '<div class="st-sub">list ' + escapeHtml(plMoney(g.listUsd)) + '</div>' : '') +
+            plCreditsCompare(w) +
             (g.unpriced ? '<div class="st-sub">+' + g.unpriced + ' without a price</div>' : '') + '</td>' +
-          '<td class="num">' + escapeHtml(plMoney(g.listUsd)) + '</td>' +
           '<td>' + plProvider(w.provider) + '</td>' +
           '<td><button class="btn btn-secondary btn-sm" data-pl-acct="' + escapeHtml(a.id) + '" data-pl-from="' +
             escapeHtml(w.start) + '" data-pl-label="' + escapeHtml((a.name || a.id) + ' · ' + w.label) + '">Requests</button></td></tr>';
       });
       html += '</tbody></table></div></div>';
     });
-    return html + '<p class="muted pl-foot">Charged = list price × the provider’s credit multiplier (Open-Design: DeepSeek V4.1 Flash 0.5×). ' +
+    return html + '<p class="muted pl-foot">Open-Design credits: 1 credit = $0.0001 of list price (calibrated from your own windows, \u00b13%). ' +
       'DeepSeek peak hours double OpenCode Go and Command Code prices. Prices are GoProxy’s estimate.</p></div>';
   }
 

@@ -22,11 +22,17 @@ func near(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
 func pricer() Pricer { return Pricer{Prices: config.DefaultPriceTable(), Peak: peak.DeepSeek()} }
 
-func TestV41FlashOnOpenDesignUsesListPriceAndCreditMultiplier(t *testing.T) {
+// Calibrated on 2026-12-15 against three Open-Design Go windows: used
+// credits = GoProxy's list price × 10,000 (±3%), so V4.1 Flash is charged at
+// its list price (no 0.5× in effect for these accounts).
+func TestV41FlashOnOpenDesignIsChargedAtListPrice(t *testing.T) {
 	list, charged, known := pricer().Cost(config.ProviderOpenDesign, "deepseek-v4.1-flash", tok, offPeakTime)
 	// fresh 200K × $0.15 + cached 800K × $0.003 + output 100K × $0.60 per 1M
-	if !known || !near(list, 0.0924) || !near(charged, 0.0462) {
-		t.Fatalf("list %v charged %v known %v; want 0.0924 / 0.0462 (0.5× credits)", list, charged, known)
+	if !known || !near(list, 0.0924) || !near(charged, 0.0924) {
+		t.Fatalf("list %v charged %v known %v; want 0.0924 / 0.0924", list, charged, known)
+	}
+	if got := Credits(config.ProviderOpenDesign, 0.0924); !near(got, 924) {
+		t.Fatalf("credits = %v, want 924 (10,000 per list dollar)", got)
 	}
 }
 
@@ -58,7 +64,7 @@ func TestUnknownModelIsNotGuessed(t *testing.T) {
 
 func TestOpenDesignMultipliers(t *testing.T) {
 	for model, want := range map[string]float64{
-		"deepseek-v4.1-flash-1214": 0.5, "deepseek-v4.1-flash": 0.5, "deepseek-v4-flash": 1, "deepseek-v4-pro": 1,
+		"deepseek-v4.1-flash-1214": 1, "deepseek-v4.1-flash": 1, "deepseek-v4-flash": 1, "deepseek-v4-pro": 1,
 	} {
 		if got := Multiplier(config.ProviderOpenDesign, model); got != want {
 			t.Errorf("multiplier(%s) = %v, want %v", model, got, want)

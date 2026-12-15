@@ -174,10 +174,9 @@ func TestFirstTokenOnTranslatedResponsesStream(t *testing.T) {
 	}
 }
 
-// A logged request stores what the provider charges: list price × the
-// Open-Design credit multiplier (here 100 input + 40 output tokens of
-// deepseek-v4.1-flash at $0.15/$0.60 per 1M × 0.5), not the old flat
-// $0.50 per 1M fallback.
+// A logged request stores what the provider charges (here 100 input + 40
+// output tokens of deepseek-v4.1-flash at $0.15/$0.60 per 1M), not the old
+// flat $0.50 per 1M fallback.
 func TestRecordStoresProviderChargedCost(t *testing.T) {
 	never, _ := peak.Parse(nil, nil)
 	h, _, st := statsHarness(t, never)
@@ -185,7 +184,7 @@ func TestRecordStoresProviderChargedCost(t *testing.T) {
 	if status, b, _ := sessionPost(t, h.ts.URL, "ses_c", "", body); status != 200 {
 		t.Fatalf("status %d: %s", status, b)
 	}
-	want := (100*0.15 + 40*0.60) / 1e6 * 0.5
+	want := (100*0.15 + 40*0.60) / 1e6 // V4.1 Flash on Open-Design: charged at list price
 	if got := lastRecord(t, st).EstimatedCost; got < want*0.999 || got > want*1.001 {
 		t.Fatalf("estimatedCost = %.9f, want %.9f (record %+v)", got, want, lastRecord(t, st))
 	}

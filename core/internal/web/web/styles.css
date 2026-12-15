@@ -1886,3 +1886,5 @@ input[type="range"].range::-moz-range-thumb {
 .pl-foot { font-size: 12px; margin: 10px 0 0; }
 .pl-dlg-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; font-size: 13px; }
 .pl-dlg-table { max-height: 60vh; overflow: auto; }
+.pl-period { white-space: nowrap; }
+.pl-table td, .pl-table th { padding-left: 10px; padding-right: 10px; }

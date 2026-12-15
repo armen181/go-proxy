@@ -27,6 +27,9 @@ type limitWindow struct {
 	Sliding  bool                `json:"sliding"`
 	Provider *providerFigure     `json:"provider,omitempty"`
 	GoProxy  *store.WindowTotals `json:"goproxy"`
+	// GoProxyCredits is GoProxy's charged amount in the provider's credits
+	// (Open-Design), to compare with Provider.Used directly.
+	GoProxyCredits float64 `json:"goproxyCredits,omitempty"`
 }
 
 // providerFigure is the provider's own reading of a window (from its usage
@@ -200,6 +203,7 @@ func (s *Server) handleStatsProviders(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, lw := range windowsFor(a, now) {
 			lw.GoProxy = store.BuildWindowTotals(recs, a.ID, lw.Start, now, cost)
+			lw.GoProxyCredits = pricing.Credits(a.Provider, lw.GoProxy.Charged)
 			la.Windows = append(la.Windows, lw)
 		}
 		out = append(out, la)

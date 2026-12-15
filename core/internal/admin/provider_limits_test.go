@@ -29,13 +29,14 @@ type providersResp struct {
 				Limit float64 `json:"limit"`
 				Unit  string  `json:"unit"`
 			} `json:"provider"`
-			GoProxy store.WindowTotals `json:"goproxy"`
+			GoProxy        store.WindowTotals `json:"goproxy"`
+			GoProxyCredits float64            `json:"goproxyCredits"`
 		} `json:"windows"`
 	} `json:"accounts"`
 }
 
 // odRec is a deepseek-v4.1-flash request on Open-Design: 1M input (800K
-// cached) + 100K output = $0.0924 list, 0.0462 credits at 0.5x.
+// cached) + 100K output = $0.0924 list = charged = 924 credits.
 func odRec(at time.Time) store.RequestRecord {
 	return store.RequestRecord{Time: at, AccountID: "od1", Provider: "open-design", Model: "deepseek-v4.1-flash",
 		Status: 200, EstimatedCost: 99, Tokens: store.Tokens{Input: 1_000_000, Cached: 800_000, Output: 100_000}}
@@ -95,7 +96,8 @@ func TestStatsProvidersWindowsUseProviderResetTimes(t *testing.T) {
 	if math.Abs(w5.Start.Sub(now.Add(-3*time.Hour)).Seconds()) > 2 || w5.Sliding || w5.Seconds != 18000 {
 		t.Fatalf("5h window start %v (want %v), sliding %v", w5.Start, now.Add(-3*time.Hour), w5.Sliding)
 	}
-	if w5.GoProxy.Requests != 1 || math.Abs(w5.GoProxy.Charged-0.0462) > 1e-9 || math.Abs(w5.GoProxy.ListUSD-0.0924) > 1e-9 {
+	if w5.GoProxy.Requests != 1 || math.Abs(w5.GoProxy.Charged-0.0924) > 1e-9 || math.Abs(w5.GoProxy.ListUSD-0.0924) > 1e-9 ||
+		math.Abs(w5.GoProxyCredits-924) > 1e-6 {
 		t.Fatalf("5h GoProxy totals = %+v", w5.GoProxy)
 	}
 	if w5.Provider == nil || w5.Provider.Used != 9.4 || w5.Provider.Limit != 18 || w5.Provider.Unit != "credits" {
@@ -136,8 +138,8 @@ func TestStatsCostIsRepricedFromTokens(t *testing.T) {
 	if code := getJSON(t, ts.URL+"/api/stats?hours=24", &out); code != 200 {
 		t.Fatalf("GET = %d", code)
 	}
-	if math.Abs(out.Stats.EstimatedCost-2*0.0462) > 1e-9 {
-		t.Fatalf("stats cost = %v, want %v (stored 99 per record ignored)", out.Stats.EstimatedCost, 2*0.0462)
+	if math.Abs(out.Stats.EstimatedCost-2*0.0924) > 1e-9 {
+		t.Fatalf("stats cost = %v, want %v (stored 99 per record ignored)", out.Stats.EstimatedCost, 2*0.0924)
 	}
 }
 
