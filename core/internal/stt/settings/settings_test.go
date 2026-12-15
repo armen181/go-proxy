@@ -1,8 +1,11 @@
 package settings
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -79,5 +82,47 @@ func TestLocalesHaveArmenianFirst(t *testing.T) {
 	}
 	if !ValidLanguage("en-US") || ValidLanguage("xx-XX") {
 		t.Fatal("ValidLanguage is wrong")
+	}
+}
+
+// TestSettingsSaveConcurrent: parallel saves (menu clicks racing) must all
+// succeed, leave a parseable file, and leave no temp files behind.
+func TestSettingsSaveConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tray.json")
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			s := Default()
+			s.MaxSeconds = 5 + i
+			errs <- Save(path, s)
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Save: %v", err)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var got Settings
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("saved file is not valid JSON: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("temp file left behind: %s", e.Name())
+		}
 	}
 }

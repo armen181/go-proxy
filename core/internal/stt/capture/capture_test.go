@@ -1,6 +1,9 @@
 package capture
 
-import "testing"
+import (
+	"io"
+	"testing"
+)
 
 // TestParseSources: pactl JSON is filtered to real microphones and monitors
 // are dropped.
@@ -26,5 +29,42 @@ func TestParseSources(t *testing.T) {
 func TestParseSourcesBadJSON(t *testing.T) {
 	if got := parseSources([]byte("not json")); got != nil {
 		t.Fatalf("parseSources(bad) = %+v, want nil", got)
+	}
+}
+
+// TestReadLoopOddChunkBoundaries: a PCM sample split across two reads must be
+// reassembled, not shifted by one byte for the rest of the recording.
+func TestReadLoopOddChunkBoundaries(t *testing.T) {
+	ref := []byte{0x01, 0x00, 0xff, 0x7f, 0x00, 0x80, 0x34, 0x12, 0xfe, 0xff, 0x10, 0x00}
+	want := []int16{1, 32767, -32768, 0x1234, -2, 16}
+
+	pr, pw := io.Pipe()
+	go func() {
+		off := 0
+		for _, n := range []int{1, 3, 2, 5, 1} {
+			if _, err := pw.Write(ref[off : off+n]); err != nil {
+				return
+			}
+			off += n
+		}
+		_ = pw.Close()
+	}()
+
+	var got []int16
+	r := &Recorder{
+		maxSamples: 1000,
+		readDone:   make(chan struct{}),
+		exited:     make(chan struct{}),
+		onChunk:    func(s []int16) { got = append(got, s...) },
+	}
+	r.readLoop(pr, make(chan struct{}, 1))
+
+	if len(got) != len(want) {
+		t.Fatalf("decoded %d samples, want %d: %v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("sample %d = %d, want %d (all: %v)", i, got[i], want[i], got)
+		}
 	}
 }

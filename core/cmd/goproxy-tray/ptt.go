@@ -211,7 +211,29 @@ func (u *pttUI) watchForce() {
 // addMicSources appends any not-yet-listed input sources to the Microphone
 // menu.
 func (u *pttUI) addMicSources(parent *systray.MenuItem) {
-	for _, src := range capture.Sources() {
+	sources := capture.Sources()
+	present := make(map[string]bool, len(sources))
+	for _, src := range sources {
+		present[src.Name] = true
+	}
+
+	// Prune sources that disappeared (unplugged, suspended) so the menu and
+	// the maps stay in step with the sound server. Hide outside the lock.
+	var stale []*systray.MenuItem
+	u.mu.Lock()
+	for name, item := range u.micItems {
+		if !present[name] {
+			stale = append(stale, item)
+			delete(u.micItems, name)
+			delete(u.micNames, name)
+		}
+	}
+	u.mu.Unlock()
+	for _, item := range stale {
+		item.Hide()
+	}
+
+	for _, src := range sources {
 		u.mu.Lock()
 		_, exists := u.micItems[src.Name]
 		selected := u.cfg.MicDevice == src.Name
@@ -248,12 +270,17 @@ func (u *pttUI) setMicDevice(name string) {
 	u.mu.Lock()
 	u.cfg.MicDevice = name
 	label := u.micNames[name]
+	// Snapshot the items under the lock; rescans mutate micItems concurrently.
+	items := make(map[string]*systray.MenuItem, len(u.micItems))
+	for n, item := range u.micItems {
+		items[n] = item
+	}
 	u.mu.Unlock()
 	if label == "" {
 		label = "system default"
 	}
 	setChecked(u.mMicDefault, name == "")
-	for n, item := range u.micItems {
+	for n, item := range items {
 		setChecked(item, n == name)
 	}
 	u.save()

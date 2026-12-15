@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Locale is one selectable STT language.
@@ -136,21 +137,55 @@ func Load(path string) Settings {
 	return Normalize(s)
 }
 
-// Save writes settings atomically, creating the directory when needed.
+// saveMu serializes Save calls within the process, so concurrent menu
+// actions cannot interleave their temp-file writes.
+var saveMu sync.Mutex
+
+// Save writes settings atomically: a uniquely named temp file in the same
+// directory is fsynced and renamed over path, creating the directory when
+// needed.
 func Save(path string, s Settings) error {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+
 	s = Normalize(s)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".tray-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 // Normalize repairs out-of-range values.

@@ -6,6 +6,7 @@ package capture
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,6 +21,10 @@ import (
 // declaring success anyway; a recorder that dies sooner is treated as an
 // error (e.g. no sound server).
 const startupGrace = 400 * time.Millisecond
+
+// commandTimeout bounds short helper commands (pactl) so a wedged sound server
+// cannot freeze the tray menu.
+const commandTimeout = 5 * time.Second
 
 // stopGrace is how long a recorder gets to exit on SIGINT before SIGKILL.
 const stopGrace = 700 * time.Millisecond
@@ -115,7 +120,9 @@ func Sources() []Source {
 	if err != nil {
 		return nil
 	}
-	out, err := exec.Command(path, "-f", "json", "list", "sources").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, "-f", "json", "list", "sources").Output()
 	if err != nil {
 		return nil
 	}
@@ -181,17 +188,25 @@ func startBackend(path, name string, args []string, maxSeconds int, onChunk func
 func (r *Recorder) readLoop(stdout io.ReadCloser, firstChunk chan<- struct{}) {
 	defer close(r.readDone)
 	buf := make([]byte, 16384)
+	// carry holds a trailing odd byte: a 16-bit sample can be split across
+	// two reads, and decoding it alone would shift every later sample.
+	var carry []byte
 	first := true
 	for {
 		n, err := stdout.Read(buf)
 		if n > 0 {
-			samples := make([]int16, n/2)
-			for i := range samples {
-				samples[i] = int16(buf[2*i]) | int16(buf[2*i+1])<<8
-			}
-			r.append(samples)
-			if r.onChunk != nil {
-				r.onChunk(samples)
+			data := append(carry, buf[:n]...)
+			even := len(data) &^ 1
+			carry = append([]byte(nil), data[even:]...)
+			if even > 0 {
+				samples := make([]int16, even/2)
+				for i := range samples {
+					samples[i] = int16(data[2*i]) | int16(data[2*i+1])<<8
+				}
+				r.append(samples)
+				if r.onChunk != nil {
+					r.onChunk(samples)
+				}
 			}
 			if first {
 				first = false

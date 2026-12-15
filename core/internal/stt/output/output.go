@@ -6,6 +6,7 @@ package output
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,16 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+)
+
+// Timeouts bound every helper subprocess so a wedged compositor, clipboard
+// owner or notification daemon cannot hang the tray. Clipboard and
+// notification tools are quick by design, so they get the shorter bound.
+const (
+	typeTimeout    = 5 * time.Second
+	ydotoolTimeout = 5 * time.Second
+	clipTimeout    = 2 * time.Second
+	notifyTimeout  = 2 * time.Second
 )
 
 // Config selects the delivery sinks.
@@ -60,7 +71,7 @@ const (
 func TypeText(text string, shortcut PasteShortcut) error {
 	var wtypeErr error
 	if path, err := exec.LookPath("wtype"); err == nil {
-		if err := runWithStdin(path, []string{"-"}, text); err == nil {
+		if err := runWithStdin(typeTimeout, path, []string{"-"}, text); err == nil {
 			return nil
 		} else {
 			wtypeErr = err
@@ -94,7 +105,12 @@ func Paste(shortcut PasteShortcut) error {
 		keys = []string{"29:1", "47:1", "47:0", "29:0"}
 	}
 	time.Sleep(80 * time.Millisecond) // let the clipboard offer settle
-	cmd := exec.Command(path, append([]string{"key"}, keys...)...)
+	ctx, cancel := context.WithTimeout(context.Background(), ydotoolTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, append([]string{"key"}, keys...)...)
+	// A helper that forks children can keep the stderr pipe open after it
+	// is killed; WaitDelay stops Wait from blocking on that pipe.
+	cmd.WaitDelay = 500 * time.Millisecond
 	if os.Getenv("YDOTOOL_SOCKET") == "" {
 		if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
 			socket := filepath.Join(runtimeDir, ".ydotool_socket")
@@ -119,7 +135,7 @@ func Paste(shortcut PasteShortcut) error {
 func CopyText(text string) error {
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
 		if path, err := exec.LookPath("wl-copy"); err == nil {
-			if err := runWithStdin(path, nil, text); err == nil {
+			if err := runWithStdin(clipTimeout, path, nil, text); err == nil {
 				return nil
 			}
 		}
@@ -129,7 +145,7 @@ func CopyText(text string) error {
 		{"xsel", "--clipboard", "--input"},
 	} {
 		if path, err := exec.LookPath(cand[0]); err == nil {
-			return runWithStdin(path, cand[1:], text)
+			return runWithStdin(clipTimeout, path, cand[1:], text)
 		}
 	}
 	return fmt.Errorf("no clipboard tool (wl-copy/xclip/xsel)")
@@ -141,11 +157,16 @@ func Notify(summary, body string) {
 	if err != nil {
 		return
 	}
-	_ = exec.Command(path, "-a", "GoProxy", "-i", "dialog-information", summary, body).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+	defer cancel()
+	_ = exec.CommandContext(ctx, path, "-a", "GoProxy", "-i", "dialog-information", summary, body).Run()
 }
 
-func runWithStdin(path string, args []string, text string) error {
-	cmd := exec.Command(path, args...)
+func runWithStdin(timeout time.Duration, path string, args []string, text string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Stdin = strings.NewReader(text)
 
 	// Clipboard owners (wl-copy, xclip) fork a daemon that inherits the
