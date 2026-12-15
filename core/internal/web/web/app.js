@@ -1716,6 +1716,98 @@
       note + '</div>';
   }
 
+  // signInForUsage runs the Open-Design device sign-in from the UI (the
+  // equivalent of scripts/open-design-login.sh): the daemon starts it and
+  // returns the approval page, which opens in a new tab; the daemon polls
+  // for the approval itself and stores the control key on the account. The
+  // dialog only shows progress, so closing it loses nothing.
+  function signInForUsage(acct) {
+    var path = '/api/accounts/' + encodeURIComponent(acct.id) + '/od-login';
+    // Open the tab inside the click so popup blockers allow it; it is pointed
+    // at the approval page once the daemon returns it.
+    var win = null;
+    try {
+      win = window.open('', '_blank');
+      if (win) {
+        win.opener = null;
+        win.document.title = 'Open-Design sign-in';
+        win.document.body.textContent = 'Starting the Open-Design sign-in\u2026';
+      }
+    } catch (e) { win = null; }
+
+    var body = document.createElement('div');
+    body.className = 'od-login';
+    var timer = null;
+    var modal = openModal('Sign in to Open-Design for usage', body, {
+      actions: [{ label: 'Close', onClick: function () { stop(); } }]
+    });
+    function stop() { if (timer) { clearTimeout(timer); timer = null; } }
+    function alive() { return document.body.contains(modal.overlay); }
+
+    function safeURL(u) { return typeof u === 'string' && /^https:\/\//.test(u) ? u : ''; }
+
+    function render(st, errMsg) {
+      var html = '<p>Account <strong>' + escapeHtml(acct.name) + '</strong> needs an Open-Design control key to show its Coding Plan usage.</p>';
+      var url = safeURL(st && st.activationUrl);
+      if (st && st.state === 'pending') {
+        html += '<ol class="od-steps"><li>Approve the sign-in on the Open-Design page' +
+          (win ? ' (opened in a new tab)' : '') + '.</li>';
+        if (st.userCode) html += '<li>Check that it shows the code <code class="od-code">' + escapeHtml(st.userCode) + '</code>.</li>';
+        html += '</ol>';
+        if (url) {
+          html += '<p><a class="btn btn-primary" href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">Open approval page</a> ' +
+            '<button class="btn btn-ghost btn-sm" data-od="copy">' + icon('copy', 14) + ' Copy link</button></p>';
+        }
+        html += '<p class="muted od-status">Waiting for approval\u2026 GoProxy saves the key automatically.</p>';
+      } else if (st && st.state === 'approved') {
+        html += '<p class="od-ok">' + icon('check', 16) + ' Approved. Control key saved' +
+          (st.controlKeyMasked ? ' (<code>' + escapeHtml(st.controlKeyMasked) + '</code>)' : '') + '; usage will appear shortly.</p>';
+      } else if (st && st.state) {
+        html += '<p class="err">' + escapeHtml(st.message || ('Sign-in ' + st.state)) + '</p>' +
+          '<p><button class="btn btn-primary btn-sm" data-od="retry">Try again</button></p>';
+      } else if (errMsg) {
+        html += '<p class="err">' + escapeHtml(errMsg) + '</p>';
+      } else {
+        html += '<p class="muted">Starting the sign-in\u2026</p>';
+      }
+      body.innerHTML = html;
+      var copy = body.querySelector('[data-od="copy"]');
+      if (copy && url) copy.addEventListener('click', function () {
+        (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject())
+          .then(function () { toast('Link copied', 'success'); })
+          .catch(function () { toast('Copy failed', 'error'); });
+      });
+      var retry = body.querySelector('[data-od="retry"]');
+      if (retry) retry.addEventListener('click', function () { modal.close(); signInForUsage(acct); });
+    }
+
+    function poll() {
+      if (!alive()) { stop(); return; }
+      api.get(path, { quiet: true }).then(function (st) {
+        if (!alive()) return;
+        render(st);
+        if (st.state === 'pending') timer = setTimeout(poll, 2000);
+        else if (st.state === 'approved') {
+          toast('Open-Design usage key saved for ' + acct.name, 'success');
+          state.refreshQuiet();
+        }
+      }).catch(function () { if (alive()) timer = setTimeout(poll, 4000); });
+    }
+
+    render(null);
+    api.post(path, null, { quiet: true }).then(function (st) {
+      var url = safeURL(st && st.activationUrl);
+      if (win) {
+        if (url) { try { win.location.href = url; } catch (e) {} } else { try { win.close(); } catch (e) {} win = null; }
+      }
+      render(st);
+      if (st.state === 'pending') timer = setTimeout(poll, 2000);
+    }).catch(function (err) {
+      if (win) { try { win.close(); } catch (e) {} win = null; }
+      render(null, 'Could not start the sign-in: ' + ((err && err.data && err.data.error) || 'error'));
+    });
+  }
+
   // probeLine renders the last amr-probe outcome inline on the card, e.g.
   // "Concurrency 11/10 · resets 16:16:30Z · tier go · models 12/39".
   function probeLine(a) {
@@ -1816,6 +1908,7 @@
       '<button class="kebab-item" data-action="vpn">' + icon('shield', 14) + ' VPN</button>' +
       '<button class="kebab-item" data-action="edit">' + icon('edit', 14) + ' Edit</button>' +
       (a.provider === 'open-design' ? '<button class="kebab-item" data-action="probe">' + icon('bolt', 14) + ' Probe limits</button>' : '') +
+      (a.provider === 'open-design' ? '<button class="kebab-item" data-action="od-login">' + icon('chart', 14) + ' Sign in for usage\u2026</button>' : '') +
       '<button class="kebab-item" data-action="pause">' + icon(a.enabled ? 'pause' : 'play', 14) + ' ' + (a.enabled ? 'Pause' : 'Resume') + '</button>' +
       '<button class="kebab-item kebab-danger" data-action="delete">' + icon('trash', 14) + ' Delete</button>' +
       '</div></div>' +
@@ -1974,6 +2067,7 @@
         if (action === 'vpn') openAccountVPNConfig(acct);
         else if (action === 'edit') openAccountWizard(acct);
         else if (action === 'probe') runAMRProbe(acct);
+        else if (action === 'od-login') signInForUsage(acct);
         else if (action === 'pause') {
           api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
             state.refreshQuiet();

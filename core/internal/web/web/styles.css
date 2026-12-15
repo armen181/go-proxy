@@ -1768,3 +1768,9 @@ input[type="range"].range::-moz-range-thumb {
   border-radius: 5px;
   font-size: 12px;
 }
+
+/* Open-Design "Sign in for usage" dialog */
+.od-login p { margin: 0 0 12px; }
+.od-login .od-steps { margin: 0 0 12px 18px; padding: 0; }
+.od-login .od-code { font-size: 15px; letter-spacing: 1px; padding: 2px 6px; border-radius: 4px; background: var(--surface-2); }
+.od-login .od-ok { display: flex; align-items: center; gap: 6px; color: var(--green, #16a34a); }
