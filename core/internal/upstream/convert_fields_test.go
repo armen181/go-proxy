@@ -61,15 +61,20 @@ func TestConvertSamplingAndStopFields(t *testing.T) {
 	}
 }
 
-// TestConvertRejectsUnmappableField: an unknown or unmappable field is a 400
-// naming the field, not a silent drop.
-func TestConvertRejectsUnmappableField(t *testing.T) {
-	_, _, err := ConvertOpenAIRequest([]byte(`{"model":"m","bogus_knob":3,"messages":[{"role":"user","content":"hi"}]}`))
-	if !errors.Is(err, ErrMalformedBody) {
-		t.Fatalf("err = %v, want ErrMalformedBody", err)
+// TestConvertDropsUnknownField: a field the gateway cannot take is dropped
+// (and logged once), never a 400 — an extra client field must not take a
+// Command Code account out of service.
+func TestConvertDropsUnknownField(t *testing.T) {
+	out, _, err := ConvertOpenAIRequest([]byte(`{"model":"m","bogus_knob":3,"seed":7,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("unknown fields rejected: %v", err)
 	}
-	if !strings.Contains(err.Error(), "bogus_knob") {
-		t.Fatalf("error %q does not name the field", err)
+	if strings.Contains(string(out), "bogus_knob") || strings.Contains(string(out), "seed") {
+		t.Fatalf("unknown fields forwarded: %s", out)
+	}
+	// Malformed JSON is still a 400.
+	if _, _, err := ConvertOpenAIRequest([]byte(`{"model":`)); !errors.Is(err, ErrMalformedBody) {
+		t.Fatalf("malformed body err = %v, want ErrMalformedBody", err)
 	}
 	// Bookkeeping fields clients send routinely are accepted.
 	if _, _, err := ConvertOpenAIRequest([]byte(`{"model":"m","user":"u1","store":false,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`)); err != nil {

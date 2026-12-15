@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -329,8 +331,14 @@ var convertMappedFields = map[string]bool{
 	"reasoning_effort": true, "stream": true,
 }
 
-// checkConvertFields rejects a body carrying a top-level field that is neither
-// mapped nor a known ignorable one, naming the field (sorted, first only).
+// loggedUnknownFields remembers which unsupported fields were already logged.
+var loggedUnknownFields sync.Map
+
+// checkConvertFields rejects only a malformed body. A top-level field that is
+// neither mapped nor a known ignorable one is not forwarded (the gateway
+// envelope is built from mapped fields only) and is logged once per field
+// name: an extra client field must never take a Command Code account out of
+// service.
 func checkConvertFields(body []byte) error {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
@@ -342,11 +350,13 @@ func checkConvertFields(body []byte) error {
 			unknown = append(unknown, k)
 		}
 	}
-	if len(unknown) == 0 {
-		return nil
-	}
 	sort.Strings(unknown)
-	return fmt.Errorf("%w: unsupported field %q", ErrMalformedBody, unknown[0])
+	for _, k := range unknown {
+		if _, seen := loggedUnknownFields.LoadOrStore(k, true); !seen {
+			log.Printf("upstream: command code: dropping unsupported request field %q", k)
+		}
+	}
+	return nil
 }
 
 // convertMessages maps OpenAI messages to gateway wire messages. System
