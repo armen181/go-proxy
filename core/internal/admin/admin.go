@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -1474,6 +1473,26 @@ func (s *Server) handleGroupItem(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// writeSettingsWithRestart writes the settings object plus restartRequired:
+// the bind/port keys whose change only takes effect after a restart.
+func writeSettingsWithRestart(w http.ResponseWriter, st config.Settings, restart []string) {
+	raw, err := json.Marshal(st)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if restart == nil {
+		restart = []string{}
+	}
+	out["restartRequired"] = restart
+	writeJSON(w, http.StatusOK, out)
+}
+
 // handleSettings implements GET/PUT /api/settings.
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
@@ -1481,81 +1500,30 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		cfg := s.opts.Live.Get()
 		writeJSON(w, http.StatusOK, redactSecretSettings(cfg.Settings))
 	case http.MethodPut:
-		var body config.Settings
-		if err := decodeJSON(r, &body); err != nil {
+		// PATCH semantics: only the keys present in the body change (see
+		// applySettingsPatch). The body is decoded as raw values so an omitted
+		// key can never be mistaken for a zero value.
+		var patch map[string]json.RawMessage
+		if err := decodeJSON(r, &patch); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		// Preserve the proxyToken unless the payload explicitly overrides it
-		// (read it before taking the write lock; RWMutex is not reentrant).
-		prev := s.opts.Live.Get().Settings.ProxyToken
-		if body.ProxyToken == "" {
-			body.ProxyToken = prev
+		cur := s.opts.Live.Get()
+		next, restart, err := applySettingsPatch(cur.Settings, patch)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
 		}
-		// Preserve the allowed Host/Origin names unless the payload sends them
-		// (a PUT that omits the field must not drop the LAN allow-list).
-		if body.AllowedHosts == nil {
-			body.AllowedHosts = s.opts.Live.Get().Settings.AllowedHosts
+		if err := checkLanProxyAuth(next, cur.Users, restart); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
 		}
-		// Preserve the notifications toggle unless the payload explicitly
-		// sends it (absent field = keep the current value; default true).
-		if body.Notifications == nil {
-			body.Notifications = s.opts.Live.Get().Settings.Notifications
-		}
-		// Preserve the webhook secret unless the payload explicitly overrides
-		// it (the app sends it only when the user typed a new value; absent
-		// field = keep the current secret).
-		prevSettings := s.opts.Live.Get().Settings
-		if body.WebhookSecret == "" && prevSettings.WebhookSecret != "" {
-			body.WebhookSecret = prevSettings.WebhookSecret
-		}
-		// Preserve GlobalVPN secrets when blank (redacted round-trip).
-		if body.GlobalVPN != nil && prevSettings.GlobalVPN != nil {
-			if body.GlobalVPN.AuthPass == "" && prevSettings.GlobalVPN.AuthPass != "" {
-				body.GlobalVPN.AuthPass = prevSettings.GlobalVPN.AuthPass
-			}
-			if body.GlobalVPN.AuthUser == "" && prevSettings.GlobalVPN.AuthUser != "" {
-				body.GlobalVPN.AuthUser = prevSettings.GlobalVPN.AuthUser
-			}
-		}
-		// Preserve nested visionBridge/toolResultAging/globalVpn when absent
-		// from the PUT payload (three-case semantics: nil = never configured).
-		// The settings screen's visionBridge toggle sends a full block, but
-		// other toggles (e.g. responseCache) send a minimal patch — absent
-		// blocks must not be wiped or validation fails and the toggle reverts.
-		if body.VisionBridge == nil {
-			body.VisionBridge = prevSettings.VisionBridge
-		}
-		if body.ToolResultAging == nil {
-			body.ToolResultAging = prevSettings.ToolResultAging
-		}
-		if body.TrayEnabled == nil {
-			body.TrayEnabled = prevSettings.TrayEnabled
-		}
-		if body.GlobalVPN == nil {
-			body.GlobalVPN = prevSettings.GlobalVPN
-		}
-		if body.CrossProviderFailover == nil {
-			body.CrossProviderFailover = prevSettings.CrossProviderFailover
-		}
-		if body.CacheGuard == nil {
-			body.CacheGuard = prevSettings.CacheGuard
-		}
-		if body.PeakHours == nil {
-			body.PeakHours = prevSettings.PeakHours
-		}
-		// pollIntervalSec is a plain int: absent (0) keeps the stored interval
-		// instead of silently resetting it to the default.
-		if body.PollIntervalSec == 0 {
-			body.PollIntervalSec = prevSettings.PollIntervalSec
-		}
-		// bodiesRetentionHours is a plain int: absent (0) keeps the stored value
-		// so a whitelisted UI save cannot silently reset the retention window.
-		if body.BodiesRetentionHours == 0 {
-			body.BodiesRetentionHours = prevSettings.BodiesRetentionHours
-		}
+		// PATCH semantics already keep omitted keys (pollIntervalSec,
+		// bodiesRetentionHours, allowedHosts, …); prevSettings is the value
+		// before this save, for the capture-off purge below.
+		prevSettings := cur.Settings
 		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
-			c.Settings = body
+			c.Settings = next
 			return nil
 		})
 		if err != nil {
@@ -1626,7 +1594,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			s.opts.OnSettingsChanged(te)
 		}
 		s.publish(proxy.EventConfigChanged, "", "settings updated")
-		writeJSON(w, http.StatusOK, redactSecretSettings(cfg.Settings))
+		writeSettingsWithRestart(w, redactSecretSettings(cfg.Settings), restart)
 	default:
 		w.Header().Set("Allow", "GET, PUT")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -2174,172 +2142,6 @@ func (s *Server) handleAgingPurge(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- backup / export / import ---
-
-// exportConfigView is the sanitized on-disk config shape shipped by
-// GET /api/export/config. Account keys are omitted unless the caller passed
-// ?keys=1 (a round-trip via POST /api/import/config needs them — the import
-// rejects accounts with empty keys). User token hashes are never exported.
-type exportConfigView struct {
-	Version      int                  `json:"version"`
-	Accounts     []config.Account     `json:"accounts"`
-	Users        []exportUserView     `json:"users,omitempty"`
-	Routing      []config.RoutingRule `json:"routing"`
-	Settings     config.Settings      `json:"settings"`
-	Prices       config.PriceTable    `json:"prices"`
-	Exported     time.Time            `json:"exportedAt"`
-	KeysIncluded bool                 `json:"keysIncluded"`
-}
-
-// exportUserView is the user shape for export: everything except the token
-// hash (which is `json:"-"` on users.User but serializable on config.User).
-type exportUserView struct {
-	ID            string   `json:"id"`
-	Name          string   `json:"name"`
-	Enabled       bool     `json:"enabled"`
-	CreatedAt     string   `json:"createdAt,omitempty"`
-	MonthlyBudget float64  `json:"monthlyBudget,omitempty"`
-	RPM           int      `json:"rpm,omitempty"`
-	TPM           int      `json:"tpm,omitempty"`
-	AllowedModels []string `json:"allowedModels,omitempty"`
-	DeniedModels  []string `json:"deniedModels,omitempty"`
-}
-
-// handleExportConfig implements GET /api/export/config?keys=0|1: downloads the
-// current config as a sanitized JSON document. Account keys are omitted by
-// default (a full round-trip needs ?keys=1 — the import rejects empty keys);
-// user token hashes are never exported.
-func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	includeKeys := r.URL.Query().Get("keys") == "1"
-	cfg := s.opts.Live.Get()
-
-	view := exportConfigView{
-		Version:      cfg.Version,
-		Routing:      cfg.Routing,
-		Settings:     redactSecretSettings(cfg.Settings),
-		Prices:       cfg.Prices,
-		Exported:     time.Now().UTC(),
-		KeysIncluded: includeKeys,
-	}
-	if len(view.Prices) == 0 {
-		view.Prices = config.DefaultPriceTable()
-	}
-	for _, a := range cfg.Accounts {
-		ac := config.Account{ID: a.ID, Name: a.Name, Enabled: a.Enabled, Provider: a.Provider}
-		if includeKeys {
-			ac.Key = a.Key
-			ac.ControlKey = a.ControlKey
-		}
-		view.Accounts = append(view.Accounts, ac)
-	}
-	for _, u := range cfg.Users {
-		view.Users = append(view.Users, exportUserView{
-			ID: u.ID, Name: u.Name, Enabled: u.Enabled, CreatedAt: u.CreatedAt,
-			MonthlyBudget: u.MonthlyBudget, RPM: u.RPM, TPM: u.TPM,
-			AllowedModels: append([]string(nil), u.AllowedModels...),
-			DeniedModels:  append([]string(nil), u.DeniedModels...),
-		})
-	}
-
-	body, err := json.MarshalIndent(view, "", "  ")
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Disposition", `attachment; filename="goproxy-config.json"`)
-	_, _ = w.Write(body)
-}
-
-// handleImportConfig implements POST /api/import/config: it accepts a sanitized
-// config JSON body (as exported by GET /api/export/config), validates it via
-// config.Validate(), swaps it into the live config, persists it to disk and
-// rebuilds the router + registries. Accounts with empty keys are rejected (an
-// export without ?keys=1 cannot round-trip — keys are required for routing).
-func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	// Accept both a bare config document and the export wrapper: extra fields
-	// (`exportedAt`/`keysIncluded`) are ignored by json.Unmarshal into
-	// config.Config. Bound the body (import can be large with many accounts,
-	// but never unbounded).
-	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 10<<20))
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body: " + err.Error()})
-		return
-	}
-	defer r.Body.Close()
-	incoming := &config.Config{}
-	if err := json.Unmarshal(body, incoming); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid config JSON: " + err.Error()})
-		return
-	}
-	// Normalize first (mirrors config.Load): fills defaults, clamps settings,
-	// dedupes ids and drops users without a token hash — a sanitized export
-	// deliberately omits token hashes, so those users cannot round-trip and
-	// are dropped rather than rejected.
-	incoming.Normalize()
-	// The sanitized export omits adminAuth — never let an import reset the
-	// web UI login: keep the current credentials unless the incoming document
-	// explicitly provides new ones.
-	// Device API tokens are never exported, so a document without them keeps
-	// the current ones (an import must not lock out the phone app).
-	if incoming.APITokens == nil {
-		incoming.APITokens = s.opts.Live.Get().APITokens
-	}
-	if incoming.AdminAuth == nil {
-		incoming.AdminAuth = s.opts.Live.Get().AdminAuth
-	}
-	if err := incoming.Validate(); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid config: " + err.Error()})
-		return
-	}
-	// Runtime-only wiring is never persisted, so an imported document cannot
-	// carry it. Preserve it across the swap (otherwise an import silently
-	// disconnects Open-Design).
-	if cur := s.opts.Live.Get(); cur != nil {
-		incoming.OpenDesignUpstream = cur.OpenDesignUpstream
-		incoming.OpenDesignAPIKey = cur.OpenDesignAPIKey
-		incoming.OpenDesignControlUpstream = cur.OpenDesignControlUpstream
-		incoming.OpenDesignControlKey = cur.OpenDesignControlKey
-	}
-	for _, a := range incoming.Accounts {
-		if strings.TrimSpace(a.Key) == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid config: account %q has empty key (export with ?keys=1 for a full round-trip)", a.ID)})
-			return
-		}
-	}
-
-	cfg, err := s.opts.Live.Update(func(c *config.Config) error {
-		*c = *incoming
-		return nil
-	})
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
-	}
-	// Re-apply to the registries so routing/keys/usage state match the new
-	// config (mirrors goproxyd startup wiring).
-	s.opts.Registry.ApplyConfig(cfg)
-	if s.opts.Users != nil {
-		s.opts.Users.ApplyConfig(cfg)
-	}
-	if err := s.persistConfig(); err != nil {
-		s.log.Printf("admin: persist config: %v", err)
-	}
-	s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
-	s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
-	s.rebuildWebhook(cfg)
-	s.publish(proxy.EventConfigChanged, "", "config imported")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": len(cfg.Accounts), "users": len(cfg.Users)})
-}
 
 // handleExportRequests implements GET /api/export/requests?n=N: downloads the
 // request log as JSONL (newest first, matching GET /api/requests). n=0 (the

@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -809,6 +810,80 @@ func (s Settings) CrossProviderFailoverOn() bool {
 	return s.CrossProviderFailover == nil || *s.CrossProviderFailover
 }
 
+// accountIDPattern is the charset for account ids. Ids end up in filesystem
+// paths (VPN directories), so they must never contain separators or dots.
+var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// mirrorProviderHosts are the provider hosts a mirror endpoint may target.
+var mirrorProviderHosts = []string{"opencode.ai", "api.commandcode.ai", "amr-link.open-design.ai"}
+
+// ValidateMirrorEndpoint accepts an empty endpoint (no override) or an https
+// URL without userinfo whose host is a known provider host.
+func ValidateMirrorEndpoint(raw string) error {
+	return validateMirrorEndpoint(raw, "")
+}
+
+func validateMirrorEndpoint(raw string, openDesignUpstream string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("mirrorEndpoint %q must be an https URL", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("mirrorEndpoint must not contain credentials")
+	}
+	host := strings.ToLower(u.Hostname())
+	allowed := append([]string(nil), mirrorProviderHosts...)
+	if openDesignUpstream != "" {
+		if ou, err := url.Parse(openDesignUpstream); err == nil && ou.Hostname() != "" {
+			allowed = append(allowed, strings.ToLower(ou.Hostname()))
+		}
+	}
+	for _, h := range allowed {
+		if host == h {
+			return nil
+		}
+	}
+	return fmt.Errorf("mirrorEndpoint host %q is not a known provider host", host)
+}
+
+// ovpnBlockedDirectives are OpenVPN directives that run commands or load code
+// in the VPN container (root in a NET_ADMIN container). They are never
+// accepted from an admin-supplied config.
+var ovpnBlockedDirectives = map[string]bool{
+	"up": true, "down": true, "route-up": true, "route-pre-down": true,
+	"ipchange": true, "tls-verify": true, "auth-user-pass-verify": true,
+	"learn-address": true, "client-connect": true, "client-disconnect": true,
+	"plugin": true,
+}
+
+// ValidateOVPN rejects script/plugin directives. script-security is allowed
+// only at level 1 (no external scripts).
+func ValidateOVPN(cfg string) error {
+	for _, line := range strings.Split(cfg, "\n") {
+		fields := strings.Fields(strings.ToLower(line))
+		if len(fields) == 0 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[0], "--")
+		if ovpnBlockedDirectives[name] {
+			return fmt.Errorf("ovpn directive %q is not allowed", name)
+		}
+		if name == "script-security" {
+			if len(fields) < 2 {
+				continue
+			}
+			level, err := strconv.Atoi(fields[1])
+			if err != nil || level > 1 {
+				return fmt.Errorf("ovpn directive script-security %q is not allowed (max 1)", fields[1])
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Config) Validate() error {
 	if c.Settings.SwitchThreshold < MinSwitchThreshold || c.Settings.SwitchThreshold > MaxSwitchThreshold {
 		return fmt.Errorf("switchThreshold %v out of range [%v, %v]", c.Settings.SwitchThreshold, MinSwitchThreshold, MaxSwitchThreshold)
@@ -865,6 +940,13 @@ func (c *Config) Validate() error {
 		}
 		if ip := net.ParseIP(u.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsUnspecified()) {
 			return fmt.Errorf("webhookURL %q must not target a link-local or unspecified address", c.Settings.WebhookURL)
+		}
+	}
+	// Mirror endpoint: receives the mirror account's real key, so it must be
+	// https to a known provider host (no userinfo, no foreign hosts).
+	if c.Settings.MirrorEndpoint != "" {
+		if err := validateMirrorEndpoint(c.Settings.MirrorEndpoint, c.OpenDesignUpstream); err != nil {
+			return err
 		}
 	}
 	// Vision bridge validation: only enforced when the block is present AND
@@ -927,6 +1009,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate account id %q", a.ID)
 		}
 		ids[a.ID] = true
+		if !accountIDPattern.MatchString(a.ID) {
+			return fmt.Errorf("account id %q must match %s", a.ID, accountIDPattern.String())
+		}
 		if strings.TrimSpace(a.Name) == "" {
 			return fmt.Errorf("account %q has empty name", a.ID)
 		}
@@ -949,6 +1034,9 @@ func (c *Config) Validate() error {
 			lower := strings.ToLower(a.VPN.OVPN)
 			if !strings.Contains(lower, "remote ") && !strings.Contains(lower, "remote\t") {
 				return fmt.Errorf("account %q vpn ovpn missing 'remote' directive", a.ID)
+			}
+			if err := ValidateOVPN(a.VPN.OVPN); err != nil {
+				return fmt.Errorf("account %q vpn: %v", a.ID, err)
 			}
 			enabledAccountVPNs++
 		}

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -338,11 +339,31 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 	return errMax
 }
 
+// vpnIDPattern bounds account ids used as directory names.
+var vpnIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// dirFor returns base/id for a per-account VPN directory and refuses any id
+// that could escape base (separators, dots, empty).
+func dirFor(base, id string) (string, error) {
+	if !vpnIDPattern.MatchString(id) {
+		return "", fmt.Errorf("vpn: invalid account id %q", id)
+	}
+	joined := filepath.Join(base, id)
+	rel, err := filepath.Rel(base, joined)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("vpn: account dir %q escapes %q", id, base)
+	}
+	return joined, nil
+}
+
 func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPNAccountRef) error {
 	if ref.VPN == nil {
 		return fmt.Errorf("vpn config nil for account %s", ref.ID)
 	}
-	vpnDir := filepath.Join(m.dir, ref.ID)
+	vpnDir, err := dirFor(m.dir, ref.ID)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(vpnDir, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", vpnDir, err)
 	}

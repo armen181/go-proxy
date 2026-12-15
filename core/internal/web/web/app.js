@@ -4359,8 +4359,9 @@
     return '~/.config/goproxy';
   }
 
-  // wireSettingsView binds every settings control. All saves PUT the FULL
-  // current settings object with the changed field, then refresh + toast.
+  // wireSettingsView binds every settings control. Saves PUT only the changed
+  // keys (the server applies PATCH semantics: omitted keys keep their value,
+  // blank secrets keep the stored secret), then refresh + toast.
   function wireSettingsView(d) {
     var s = (d && d.settings) || {};
 
@@ -4368,33 +4369,8 @@
       return JSON.parse(JSON.stringify((state.data && state.data.settings) || s));
     }
 
-    // saveSettings: deep-copy the current settings, apply a patch, PUT,
-    // refresh, toast. Returns a promise.
-    // NOTE: the state snapshot carries a few read-only keys that are NOT
-    // Settings fields (e.g. adminUsername, proxyTokenSet, metricsPath,
-    // webhookSecretSet). Sending them back is harmless to the server (it
-    // decodes into config.Settings and ignores unknown keys) but they can
-    // bait browser autofill into stuffing the saved login username into the
-    // first text field — so strip them from the payload.
-    var SETTINGS_SEND_KEYS = [
-      'proxyPort', 'adminPort', 'switchThreshold', 'pollIntervalSec',
-      'autostart', 'notifications', 'proxyToken', 'responseCache',
-      'responseCacheMaxMB', 'captureBodies', 'captureResponses', 'mirrorEnabled',
-      'mirrorAccountId', 'mirrorModelOverride', 'mirrorEndpoint',
-      'replayMaxBodiesMB', 'bodiesRetentionHours', 'redactEnabled', 'redactPatterns',
-      'redactReplacement', 'webhookURL', 'webhookSecret', 'webhookEvents',
-      'proxyBind', 'adminBind', 'trayEnabled', 'visionBridge', 'toolResultAging', 'globalVpn'
-    ];
-    function settingsPayload() {
-      var src = baseSettings();
-      var out = {};
-      SETTINGS_SEND_KEYS.forEach(function (k) {
-        if (k in src) out[k] = src[k];
-      });
-      return out;
-    }
     function saveSettings(patch) {
-      var next = settingsPayload();
+      var next = {};
       Object.keys(patch).forEach(function (k) { next[k] = patch[k]; });
       return api.put('/api/settings', next).then(function () {
         // Force re-render even if a toggle still has focus: the checkbox

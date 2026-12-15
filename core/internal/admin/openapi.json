@@ -2299,7 +2299,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Config JSON attachment.",
+            "description": "Config JSON attachment. Includes groups and a redacted VPN block per account; accounts keep their keys only with keys=1.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3023,7 +3023,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Secrets, token hashes, device tokens and groups missing from the document are taken from the current config; admin credentials are replaced only when the document includes them."
       }
     },
     "/api/metrics": {
@@ -4196,7 +4197,7 @@
         }
       },
       "put": {
-        "summary": "Update settings (full object or partial patch)",
+        "summary": "Update settings (partial patch: omitted keys keep their value; null resets a key)",
         "tags": [
           "settings"
         ],
@@ -4240,9 +4241,31 @@
                   },
                   "redactEnabled": {
                     "type": "boolean"
+                  },
+                  "proxyBind": {
+                    "type": "string",
+                    "description": "Non-loopback values need confirmLanBind:true and a proxyToken or an enabled user."
+                  },
+                  "confirmLanBind": {
+                    "type": "boolean",
+                    "description": "Confirms a change of proxyBind or adminBind to a non-loopback address."
+                  },
+                  "proxyToken": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Blank keeps the stored token; null clears it."
+                  },
+                  "webhookSecret": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Blank keeps the stored secret; null clears it."
                   }
                 },
-                "description": "Any Settings field; absent blocks keep their current value."
+                "description": "Any Settings field. Omitted keys keep their current value (including peakHours, cacheGuard, crossProviderFailover); JSON null resets the key to its default."
               }
             }
           }
@@ -4259,13 +4282,22 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {}
+                  "properties": {
+                    "restartRequired": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Bind/port keys whose change needs a core restart (proxyBind, adminBind, proxyPort, adminPort)."
+                    }
+                  },
+                  "description": "The saved settings object (secrets redacted) plus restartRequired."
                 }
               }
             }
           },
           "400": {
-            "description": "Bad request (validation error)",
+            "description": "Validation error, or a non-loopback bind without confirmLanBind (or without proxy auth)",
             "content": {
               "application/json": {
                 "schema": {
