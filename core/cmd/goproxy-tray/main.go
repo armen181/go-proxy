@@ -1,3 +1,5 @@
+//go:build linux
+
 // Command goproxy-tray is the optional tray companion for goproxyd.
 // It is spawned by the daemon when settings.trayEnabled (default ON; toggle
 // in web Settings). Click opens the web dashboard at

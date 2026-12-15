@@ -79,7 +79,7 @@ func TestProbeLimitsBurstAndTier(t *testing.T) {
 	var (
 		mu       sync.Mutex
 		active   int
-		arrived  int32
+		arrived  int
 		chatHits int32
 		release  = make(chan struct{})
 	)
@@ -124,10 +124,14 @@ func TestProbeLimitsBurstAndTier(t *testing.T) {
 			}
 			// The first two arrivals hold their slots until the whole burst has
 			// arrived, making the rejection count deterministic.
-			if atomic.AddInt32(&arrived, 1) == openDesignProbeStreams {
+			// Arrival count and slot count change under one lock, so a request
+			// cannot be counted as arrived but not yet active (that race let a
+			// third stream through under load).
+			mu.Lock()
+			arrived++
+			if arrived == openDesignProbeStreams {
 				close(release)
 			}
-			mu.Lock()
 			active++
 			cur := active
 			mu.Unlock()
