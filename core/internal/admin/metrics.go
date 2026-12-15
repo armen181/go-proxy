@@ -329,8 +329,8 @@ func sortedStringMapKeys(m map[string]string) []string {
 }
 
 // handleMetrics implements GET /api/metrics — the Prometheus text exposition
-// endpoint. It is behind the normal admin auth (Bearer or ?token=), so
-// scrapers can authenticate with ?token=<admin token>.
+// endpoint. It is behind the normal admin auth (Authorization: Bearer), so
+// scrapers authenticate with an Authorization header carrying the admin token.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")

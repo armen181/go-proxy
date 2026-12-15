@@ -1786,6 +1786,67 @@
         }
       }
     },
+    "/api/auth/sse-ticket": {
+      "post": {
+        "summary": "Mint a single-use ticket for the live event stream",
+        "description": "Returns a ticket valid for 60 seconds and for one use. Open GET /api/events?ticket=<ticket> with it. Reconnect by minting a new ticket.",
+        "tags": [
+          "auth"
+        ],
+        "operationId": "post_api_auth_sse_ticket",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ticket issued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ticket": {
+                      "type": "string"
+                    },
+                    "expiresIn": {
+                      "type": "integer",
+                      "description": "Seconds"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid session.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Password change required first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/auth/login": {
       "post": {
         "summary": "Log in (admin token or username/password)",
@@ -2087,11 +2148,12 @@
           "events"
         ],
         "operationId": "get_api_events",
-        "description": "text/event-stream. The first frame is `event: state` with a full StateSnapshot, then one frame per event as `event: <type>` / `data: <json>` (json fields: type, time, accountId, state, prevState, request, message). A `: keepalive` comment is sent every 15 seconds. Clients should reconnect and re-read /api/state after a gap. The token may be sent as Authorization: Bearer or ?token= (EventSource cannot set headers).",
+        "description": "text/event-stream. The first frame is `event: state` with a full StateSnapshot, then one frame per event as `event: <type>` / `data: <json>` (json fields: type, time, accountId, state, prevState, request, message). A `: keepalive` comment is sent every 15 seconds. Clients should reconnect and re-read /api/state after a gap. Send Authorization: Bearer, or (EventSource cannot set headers) open the stream with a single-use ticket from POST /api/auth/sse-ticket as ?ticket=. Query-string session or admin tokens are not accepted.",
         "security": [
           {
             "bearerAuth": []
-          }
+          },
+          {}
         ],
         "responses": {
           "200": {
@@ -2144,7 +2206,18 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "query",
+            "description": "Single-use stream ticket (60 s lifetime) minted by POST /api/auth/sse-ticket.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/api/export/bodies": {
@@ -2960,17 +3033,6 @@
           "export"
         ],
         "operationId": "get_api_metrics",
-        "parameters": [
-          {
-            "name": "token",
-            "in": "query",
-            "description": "Admin/device token (alternative to Authorization header)",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "security": [
           {
             "bearerAuth": []

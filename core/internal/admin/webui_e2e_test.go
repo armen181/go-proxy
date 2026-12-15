@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -245,7 +244,7 @@ func TestWebUIE2E(t *testing.T) {
 		}
 
 		// 1st + 2nd wrong password → 401 (lock cookie rides the jar).
-		for i := 0; i < 2; i++ {
+		for i := 0; i < maxFails-1; i++ {
 			resp, body := login(`{"username":"test-admin","password":"wrong"}`)
 			if resp.StatusCode != http.StatusUnauthorized {
 				t.Fatalf("wrong password #%d = %d, want 401", i+1, resp.StatusCode)
@@ -254,7 +253,7 @@ func TestWebUIE2E(t *testing.T) {
 				t.Fatalf("wrong password #%d body = %.200s", i+1, body)
 			}
 		}
-		// 3rd wrong password → 429 with retryAfterSecs (this is what the SPA
+		// maxFails-th wrong password → 429 with retryAfterSecs (this is what the SPA
 		// shows as the lockout hint).
 		resp, body := login(`{"username":"test-admin","password":"wrong"}`)
 		if resp.StatusCode != http.StatusTooManyRequests {
@@ -263,23 +262,17 @@ func TestWebUIE2E(t *testing.T) {
 		if !strings.Contains(body, "retryAfterSecs") {
 			t.Fatalf("429 body missing retryAfterSecs: %s", body)
 		}
-		// The block cookie must have been set.
-		var gotLock bool
-		u, _ := url.Parse(ts.URL)
-		for _, c := range jar.Cookies(u) {
-			if c.Name == gpLockName {
-				gotLock = true
-			}
-		}
-		if !gotLock {
-			t.Fatalf("gp_lock cookie not set after failed logins")
-		}
-
 		// Correct password while blocked → still 429.
 		resp, body = login(`{"username":"test-admin","password":"test-admin-password"}`)
 		if resp.StatusCode != http.StatusTooManyRequests {
 			t.Fatalf("correct password while blocked = %d, want 429: %s", resp.StatusCode, body)
 		}
+
+		// The lock is per client IP and per username, not per cookie, so a
+		// fresh cookie jar stays blocked too. Simulate the 15-minute lock
+		// expiring, then correct credentials log in with a session.
+		srv.sessions.resetFails("ip:127.0.0.1")
+		srv.sessions.resetFails("user:test-admin")
 
 		// Fresh cookie jar → correct credentials log in with a session.
 		jar2, err := cookiejar.New(nil)
@@ -304,16 +297,10 @@ func TestWebUIE2E(t *testing.T) {
 			t.Fatalf("fresh login ok=%v session=%q", ok, session)
 		}
 
-		// The session authorizes /api/state via Bearer and ?token=.
-		for _, auth := range []string{"Bearer " + session, session} {
-			var hdr map[string]string
-			if strings.HasPrefix(auth, "Bearer") {
-				hdr = map[string]string{"Authorization": auth}
-			}
+		// The session authorizes /api/state via the Authorization header only.
+		for _, auth := range []string{"Bearer " + session} {
+			hdr := map[string]string{"Authorization": auth}
 			path := "/api/state"
-			if hdr == nil {
-				path = "/api/state?token=" + session
-			}
 			resp3, body3 := webUIReq(t, ts, http.MethodGet, path, hdr, "")
 			if resp3.StatusCode != http.StatusOK {
 				t.Fatalf("session auth %q = %d: %s", auth, resp3.StatusCode, body3)
@@ -332,8 +319,8 @@ func TestWebUIE2E(t *testing.T) {
 		}
 
 		// Logout invalidates the session.
-		_, _ = webUIReq(t, ts, http.MethodPost, "/api/auth/logout?token="+session, nil, "")
-		resp4, _ := webUIReq(t, ts, http.MethodGet, "/api/state?token="+session, nil, "")
+		_, _ = webUIReq(t, ts, http.MethodPost, "/api/auth/logout", map[string]string{"Authorization": "Bearer " + session}, "")
+		resp4, _ := webUIReq(t, ts, http.MethodGet, "/api/state", map[string]string{"Authorization": "Bearer " + session}, "")
 		if resp4.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("state after logout = %d, want 401", resp4.StatusCode)
 		}
@@ -390,7 +377,8 @@ func TestWebUIE2E(t *testing.T) {
 		resp.Body.Close()
 		_, session := loginResp(t, string(b))
 
-		req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/events?token="+session, nil)
+		req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/events", nil)
+		req.Header.Set("Authorization", "Bearer "+session)
 		sse, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("events: %v", err)
@@ -493,7 +481,8 @@ func TestWebUISSEFirstFrame(t *testing.T) {
 	resp.Body.Close()
 	_, session := loginResp(t, string(b))
 
-	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/events?token="+session, nil)
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/events", nil)
+	req.Header.Set("Authorization", "Bearer "+session)
 	sse, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("events: %v", err)

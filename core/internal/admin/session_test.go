@@ -139,9 +139,6 @@ func TestSessionLoginAndProtectedAccess(t *testing.T) {
 	if sess == "" {
 		t.Fatalf("login returned no session: %v", body)
 	}
-	if jar[gpLockName] == "" {
-		t.Fatalf("login did not set gp_lock cookie")
-	}
 
 	// Bearer session → 200 on /api/state.
 	resp = doReq(t, ts, http.MethodGet, "/api/state", sess, jar, nil)
@@ -150,10 +147,10 @@ func TestSessionLoginAndProtectedAccess(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	// ?token= session → 200 too.
+	// ?token= session is no longer accepted.
 	resp = doReq(t, ts, http.MethodGet, "/api/state?token="+sess, "", jar, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("query-session /api/state = %d, want 200", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("query-session /api/state = %d, want 401", resp.StatusCode)
 	}
 	resp.Body.Close()
 }
@@ -164,8 +161,8 @@ func TestSessionLoginLockout(t *testing.T) {
 	defer ts.Close()
 	jar := map[string]string{}
 
-	// Two wrong tokens → 401.
-	for i := 0; i < 2; i++ {
+	// maxFails-1 wrong tokens → 401.
+	for i := 0; i < maxFails-1; i++ {
 		resp := loginReq(t, ts, "wrong", jar)
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("wrong login %d = %d, want 401", i+1, resp.StatusCode)
@@ -173,7 +170,7 @@ func TestSessionLoginLockout(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// Third wrong → 429 with retryAfterSecs.
+	// maxFails-th wrong → 429 with retryAfterSecs.
 	resp := loginReq(t, ts, "wrong", jar)
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("3rd wrong login = %d, want 429", resp.StatusCode)
@@ -206,15 +203,14 @@ func TestSessionLockExpiresThenLoginSucceeds(t *testing.T) {
 	defer ts.Close()
 	jar := map[string]string{}
 
-	for i := 0; i < 3; i++ {
+	for i := 0; i < maxFails; i++ {
 		resp := loginReq(t, ts, "wrong", jar)
 		resp.Body.Close()
 	}
 
-	// Block is active. The lockout key is cookie id + remote host (IP
-	// component makes the lock unbypassable by cookie-dropping clients);
-	// httptest clients connect from 127.0.0.1.
-	lockKey := jar[gpLockName] + "|127.0.0.1"
+	// Block is active. The lockout key is the client IP (httptest clients
+	// connect from 127.0.0.1); dropping the cookie does not change it.
+	lockKey := "ip:127.0.0.1"
 	if blocked, _ := srv.sessions.checkLock(lockKey); !blocked {
 		t.Fatalf("expected client to be blocked")
 	}
@@ -284,8 +280,8 @@ func TestSessionStatusEndpoint(t *testing.T) {
 		t.Fatalf("bearer session check valid = %v, want true", b["valid"])
 	}
 	resp = doReq(t, ts, http.MethodGet, "/api/auth/session?token="+sess, "", jar, nil)
-	if b := decodeBody(t, resp); b["valid"] != true {
-		t.Fatalf("query session check valid = %v, want true", b["valid"])
+	if b := decodeBody(t, resp); b["valid"] != false {
+		t.Fatalf("query session check valid = %v, want false (query tokens are ignored)", b["valid"])
 	}
 
 	// Destroyed session → valid:false.
@@ -301,7 +297,7 @@ func TestAdminTokenStillWorks(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Admin token via bearer and via ?token= both still pass on /api/state.
+	// Admin token via bearer passes on /api/state; via ?token= it does not.
 	resp := doReq(t, ts, http.MethodGet, "/api/state", testToken, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("bearer admin token = %d, want 200", resp.StatusCode)
@@ -309,8 +305,8 @@ func TestAdminTokenStillWorks(t *testing.T) {
 	resp.Body.Close()
 
 	resp = doReq(t, ts, http.MethodGet, "/api/state?token="+testToken, "", nil, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("query admin token = %d, want 200", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("query admin token = %d, want 401", resp.StatusCode)
 	}
 	resp.Body.Close()
 
@@ -361,7 +357,7 @@ func TestSessionStoreLifetime(t *testing.T) {
 	}
 
 	// Create + validate + destroy.
-	tok := st.createSession()
+	tok := st.createSession(false)
 	if tok == "" || len(tok) != 64 {
 		t.Fatalf("session token = %q, want 64 hex chars", tok)
 	}
@@ -375,9 +371,9 @@ func TestSessionStoreLifetime(t *testing.T) {
 	st.destroy(tok) // idempotent
 
 	// Expiry: a backdated session is invalid and gets cleaned up.
-	tok = st.createSession()
+	tok = st.createSession(false)
 	st.mu.Lock()
-	st.sessions[tok] = time.Now().Add(-time.Second)
+	st.sessions[tok] = sessionInfo{exp: time.Now().Add(-time.Second), lastSeen: time.Now()}
 	st.mu.Unlock()
 	if st.valid(tok) {
 		t.Fatalf("expired session reported valid")
@@ -389,15 +385,14 @@ func TestSessionStoreLifetime(t *testing.T) {
 		t.Fatalf("expired session not deleted lazily")
 	}
 
-	// Lockout: 3 fails block; 2 don't.
-	if _, blocked := st.recordFail("c2"); blocked {
-		t.Fatalf("1st fail blocked")
-	}
-	if _, blocked := st.recordFail("c2"); blocked {
-		t.Fatalf("2nd fail blocked")
+	// Lockout: maxFails fails block; one fewer doesn't.
+	for i := 1; i < maxFails; i++ {
+		if _, blocked := st.recordFail("c2"); blocked {
+			t.Fatalf("fail %d blocked", i)
+		}
 	}
 	if _, blocked := st.recordFail("c2"); !blocked {
-		t.Fatalf("3rd fail did not block")
+		t.Fatalf("fail %d did not block", maxFails)
 	}
 	if blocked, retry := st.checkLock("c2"); !blocked || retry <= 0 {
 		t.Fatalf("blocked client checkLock = %v,%v", blocked, retry)
@@ -405,15 +400,6 @@ func TestSessionStoreLifetime(t *testing.T) {
 	st.resetFails("c2")
 	if blocked, _ := st.checkLock("c2"); blocked {
 		t.Fatalf("reset client still blocked")
-	}
-
-	// newLockID shape.
-	id := newLockID()
-	if len(id) != 32 {
-		t.Fatalf("lock id = %q, want 32 hex chars", id)
-	}
-	if id == newLockID() {
-		t.Fatalf("two lock ids collided")
 	}
 }
 
@@ -450,9 +436,6 @@ func TestSessionPasswordLogin(t *testing.T) {
 	sess, _ := body["session"].(string)
 	if sess == "" {
 		t.Fatalf("password login returned no session: %v", body)
-	}
-	if jar[gpLockName] == "" {
-		t.Fatalf("password login did not set the lock cookie")
 	}
 
 	// The session authorizes /api/state.
@@ -504,7 +487,7 @@ func TestSessionPasswordLoginLockout(t *testing.T) {
 	defer ts.Close()
 	jar := map[string]string{}
 
-	for i := 0; i < 2; i++ {
+	for i := 0; i < maxFails-1; i++ {
 		resp := passwordLoginReq(t, ts, testAdminUsername, "wrong", jar)
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("wrong password %d = %d, want 401", i+1, resp.StatusCode)

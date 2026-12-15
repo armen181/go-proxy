@@ -587,7 +587,8 @@ func TestAdminSSEEvents(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/events?token="+testToken, nil)
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/events", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("events: %v", err)
@@ -2558,14 +2559,24 @@ func TestAdminMetrics(t *testing.T) {
 	}
 }
 
-// TestAdminMetricsScrapeAuth verifies the ?token= query form works for
-// scrapers (no Authorization header needed).
+// TestAdminMetricsScrapeAuth verifies scrapers authenticate with the
+// Authorization header; a ?token= query is not accepted.
 func TestAdminMetricsScrapeAuth(t *testing.T) {
 	srv, _, _, _, _, _ := buildAdmin(t)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
-	resp, err := http.Get(ts.URL + "/api/metrics?token=" + testToken)
+	if resp, err := http.Get(ts.URL + "/api/metrics?token=" + testToken); err != nil {
+		t.Fatalf("GET: %v", err)
+	} else if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("query-token scrape status = %d, want 401", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/metrics", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
