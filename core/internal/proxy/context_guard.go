@@ -372,7 +372,7 @@ func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncat
 	}
 	// Sanitize first (idempotent — serveInference already ran it): grouping
 	// below assumes the tool-flow invariant holds.
-	msgs := sanitizeChatMessages(raw, model)
+	msgs, _ := sanitizeChatMessages(raw, model)
 
 	toolsTokens := 0
 	if t, ok := doc["tools"].([]any); ok && len(t) > 0 {
@@ -451,7 +451,7 @@ func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncat
 	}
 	// Re-sanitize the stitched history (drops any orphan the cut exposed)
 	// and verify the result fits; shrink one more unit while over.
-	out = sanitizeChatMessages(out, model)
+	out, _ = sanitizeChatMessages(out, model)
 	doc["messages"] = out
 	nb, err := json.Marshal(doc)
 	if err != nil {
@@ -471,7 +471,7 @@ func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncat
 		for _, u := range units[keepFrom:] {
 			out = append(out, u.msgs...)
 		}
-		out = sanitizeChatMessages(out, model)
+		out, _ = sanitizeChatMessages(out, model)
 		doc["messages"] = out
 		if nb2, err := json.Marshal(doc); err == nil {
 			nb = nb2

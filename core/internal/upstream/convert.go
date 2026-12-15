@@ -697,6 +697,9 @@ type CommandStreamConverter struct {
 	// toolNames maps a bounded wire tool name back to the client's original
 	// name so aliased (>64 char) tools surface under the name the client knows.
 	toolNames map[string]string
+	// nextToolIndex hands out chat tool_calls[].index values in first-sight
+	// order, so parallel calls in one turn stay distinct for AI-SDK clients.
+	nextToolIndex int
 }
 
 // RestoreToolNames installs the wire→client name map produced by
@@ -808,11 +811,13 @@ func (c *CommandStreamConverter) emitEvent(ev map[string]any) []map[string]any {
 		if id == "" {
 			id = fmt.Sprintf("call_%d", time.Now().UnixNano())
 		}
+		index := c.nextToolIndex
+		c.nextToolIndex++
 		events = append(events, map[string]any{
 			"choices": []any{map[string]any{
 				"delta": map[string]any{
 					"tool_calls": []any{map[string]any{
-						"index": 0,
+						"index": index,
 						"id":    id,
 						"type":  "function",
 						"function": map[string]any{

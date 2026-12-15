@@ -760,7 +760,7 @@ func hasImage(body []byte) int {
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return 0
 	}
-	count := 0
+	count := countResponsesImages(body)
 	for _, m := range doc.Messages {
 		if len(m.Content) == 0 || m.Content[0] != '[' {
 			continue // string content or absent — no parts
@@ -777,6 +777,104 @@ func hasImage(body []byte) int {
 		}
 	}
 	return count
+}
+
+// countResponsesImages counts input_image parts in a Responses-shape body:
+// input[].content[] with type "input_image".
+func countResponsesImages(body []byte) int {
+	var doc struct {
+		Input []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return 0
+	}
+	count := 0
+	for _, it := range doc.Input {
+		if len(it.Content) == 0 || it.Content[0] != '[' {
+			continue
+		}
+		var parts []map[string]json.RawMessage
+		if json.Unmarshal(it.Content, &parts) != nil {
+			continue
+		}
+		for _, p := range parts {
+			var t string
+			if len(p["type"]) > 0 && json.Unmarshal(p["type"], &t) == nil && t == "input_image" {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// replaceResponsesImages rewrites input_image parts of a Responses-shape body
+// (numbering continues from *n), returning the body unchanged when none exist.
+func replaceResponsesImages(body []byte, n *int, fn func(n int, imageURL string) string) ([]byte, error) {
+	var doc struct {
+		Input []map[string]json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil || len(doc.Input) == 0 {
+		return body, nil
+	}
+	changed := false
+	for ii := range doc.Input {
+		raw, ok := doc.Input[ii]["content"]
+		if !ok || len(raw) == 0 || raw[0] != '[' {
+			continue
+		}
+		var parts []map[string]any
+		if err := json.Unmarshal(raw, &parts); err != nil {
+			continue
+		}
+		msgChanged := false
+		for pi := range parts {
+			if t, _ := parts[pi]["type"].(string); t != "input_image" {
+				continue
+			}
+			*n++
+			parts[pi] = map[string]any{
+				"type": "input_text",
+				"text": fn(*n, responsesImageURL(parts[pi])),
+			}
+			msgChanged = true
+			changed = true
+		}
+		if msgChanged {
+			repl, err := json.Marshal(parts)
+			if err != nil {
+				return nil, err
+			}
+			doc.Input[ii]["content"] = repl
+		}
+	}
+	if !changed {
+		return body, nil
+	}
+	out := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+	items, err := json.Marshal(doc.Input)
+	if err != nil {
+		return nil, err
+	}
+	out["input"] = items
+	return json.Marshal(out)
+}
+
+// responsesImageURL extracts the URL of a Responses input_image part, which
+// carries either a plain string or an {url} object.
+func responsesImageURL(part map[string]any) string {
+	switch v := part["image_url"].(type) {
+	case string:
+		return v
+	case map[string]any:
+		u, _ := v["url"].(string)
+		return u
+	}
+	return ""
 }
 
 // replaceImages rewrites the body, calling fn for each image part (numbered
@@ -823,10 +921,15 @@ func replaceImages(body []byte, fn func(n int, imageURL string) string) ([]byte,
 			doc.Messages[mi]["content"] = repl
 		}
 	}
-	if !changed {
-		return body, nil
+	if changed {
+		rewritten, err := marshalDoc(doc, body)
+		if err != nil {
+			return nil, err
+		}
+		body = rewritten
 	}
-	return marshalDoc(doc, body)
+	// Responses-shape input_image parts continue the same numbering.
+	return replaceResponsesImages(body, &n, fn)
 }
 
 // imageURLOf extracts the image_url from an image part.

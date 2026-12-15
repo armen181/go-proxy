@@ -131,6 +131,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	//    converted back to responses in forwardWithRetryMethod
 	//    (pipeChatAsResponses), tracked by translatedToChat.
 	translatedToChat := false
+	// translatedToResponses: a chat client was converted to the responses
+	// shape; the reply must come back as chat (finishSuccess).
+	translatedToResponses := false
 	if strings.Contains(model, "muse-spark") {
 		if proto := config.ProtocolForModel(model); proto == config.ProtocolResponses && path == "/v1/chat/completions" {
 			origLen := len(body)
@@ -138,7 +141,24 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				body = nb
 				path = "/v1/responses"
 				style = upstream.AuthBearer
+				translatedToResponses = true
 				log.Printf("proxy: translated chat->responses for model %s: %d->%d bytes", model, origLen, len(nb))
+			}
+		}
+	}
+	// The muse-spark output limit only fills an ABSENT limit (256k default).
+	// An explicit client value is forwarded unchanged. It runs before the
+	// context guard and translation, so the guard budgets the real cap.
+	if strings.Contains(model, "muse-spark") && path == "/v1/responses" {
+		var m map[string]any
+		if err := json.Unmarshal(body, &m); err == nil {
+			_, hasOut := m["max_output_tokens"]
+			_, hasMax := m["max_tokens"]
+			if !hasOut && !hasMax {
+				m["max_output_tokens"] = 256000
+				if b, err := json.Marshal(m); err == nil {
+					body = b
+				}
 			}
 		}
 	}
@@ -197,40 +217,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			body = nb
 		}
 	}
-	// Correct muse-spark output limit 32k/64k→256k (opencode go subscription now 256k,
-	// hovhannis: limit.output 256000). Some clients/proxies send 32000/64000 and hit
-	// max_output_tokens → incomplete at 32k/64k → stop.
-	if strings.Contains(model, "muse-spark") {
-		var m map[string]any
-		if err := json.Unmarshal(body, &m); err == nil {
-			if v, ok := m["max_output_tokens"]; ok {
-				if n, ok := v.(float64); ok && (n == 32000 || n == 64000) {
-					m["max_output_tokens"] = 256000
-					if b, err := json.Marshal(m); err == nil {
-						body = b
-						log.Printf("proxy: corrected max_output_tokens %.0f->256000 for %s", n, model)
-					}
-				}
-			} else if v, ok := m["max_tokens"]; ok {
-				if n, ok := v.(float64); ok && (n == 32000 || n == 64000) {
-					m["max_tokens"] = 256000
-					if b, err := json.Marshal(m); err == nil {
-						body = b
-						log.Printf("proxy: corrected max_tokens %.0f->256000 for %s", n, model)
-					}
-				}
-			} else {
-				// No limit set → ensure 256k for muse-spark.
-				if path == "/v1/responses" {
-					m["max_output_tokens"] = 256000
-					if b, err := json.Marshal(m); err == nil {
-						body = b
-					}
-				}
-			}
-		}
-	}
-
 	// Attach the incoming headers to the context for upstream forwarding.
 	ctx := context.Background()
 	if r != nil {
@@ -258,7 +244,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	if paused, end := s.peakPaused(sc, model, time.Now()); paused && requestIsStreaming(body) {
 		// Streaming (opencode's main requests): hold the connection open
 		// until the pause ends, then forward on the same response.
-		chatClient := path == "/v1/chat/completions" && !translatedToChat
+		chatClient := (path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat
 		held := time.Now()
 		ok := s.holdStreamForOffPeak(ctx, w, sc, model, end, chatClient)
 		rec.PausedMS = time.Since(held).Milliseconds()
@@ -518,7 +504,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		w = tcap
 	}
 	fbw := &firstByteWriter{ResponseWriter: w}
-	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, fbw, body, path, style, cands, model, translatedToChat, pinnedProvider(routeModel))
+	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, fbw, body, path, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel))
 	if !fbw.first.IsZero() {
 		rec.FirstTokenMS = fbw.first.Sub(start).Milliseconds()
 	}
@@ -916,13 +902,13 @@ func newRequestID() string {
 // forwardWithRetry runs the retry state machine across the candidate chain and
 // returns the final response status, the account used, the last error (if any)
 // and any parsed token usage.
-func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, body []byte, path string, style upstream.AuthStyle, candidates []string, model string, translatedToChat bool, home config.ProviderKind) (int, string, error, store.Tokens) {
-	return s.forwardWithRetryMethod(ctx, w, body, path, http.MethodPost, style, candidates, model, translatedToChat, home)
+func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, body []byte, path string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind) (int, string, error, store.Tokens) {
+	return s.forwardWithRetryMethod(ctx, w, body, path, http.MethodPost, style, candidates, model, translatedToChat, translatedToResponses, home)
 }
 
 // forwardWithRetryMethod is forwardWithRetry with an explicit method (replays
 // reuse the captured method).
-func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat bool, home config.ProviderKind) (int, string, error, store.Tokens) {
+func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind) (int, string, error, store.Tokens) {
 	var lastErr error
 	classRetries := 0
 
@@ -946,6 +932,29 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				return resp.StatusCode, acctID, nil, tokens
 			}
 			tokens := s.pipeChatAsResponses(w, resp, requestIsStreaming(body), model)
+			return resp.StatusCode, acctID, nil, tokens
+		}
+		// A chat→responses auto-translation (muse-spark) must be undone the
+		// same way: the client speaks chat. Command Code replies come back
+		// in the gateway shape, so they are rendered as responses first
+		// (buffered) and then re-read as chat.
+		if translatedToResponses {
+			if acct.Provider == config.ProviderCommandCode {
+				buf := &bufferedResponse{}
+				s.pipeCommandAsResponses(buf, resp, requestIsStreaming(body), model)
+				status := buf.status
+				if status == 0 {
+					status = http.StatusOK
+				}
+				replay := &http.Response{
+					StatusCode: status,
+					Header:     buf.Header(),
+					Body:       io.NopCloser(strings.NewReader(buf.body.String())),
+				}
+				tokens := s.pipeResponsesAsChat(w, replay, requestIsStreaming(body), model)
+				return resp.StatusCode, acctID, nil, tokens
+			}
+			tokens := s.pipeResponsesAsChat(w, resp, requestIsStreaming(body), model)
 			return resp.StatusCode, acctID, nil, tokens
 		}
 		// A responses-protocol model served by the Command Code gateway: the
@@ -2476,7 +2485,10 @@ func chatToResponses(body []byte) ([]byte, bool) {
 	out := make(map[string]any, len(doc)+2)
 	for k, v := range doc {
 		switch k {
-		case "messages", "max_tokens", "max_completion_tokens":
+		case "messages", "max_tokens", "max_completion_tokens",
+			// chat-only keys: reasoning_effort becomes reasoning.effort below;
+			// stream_options is chat-only (responses streams usage natively).
+			"reasoning_effort", "stream_options":
 			continue
 		default:
 			out[k] = v
@@ -2488,16 +2500,15 @@ func chatToResponses(body []byte) ([]byte, bool) {
 	} else if v, ok := doc["max_completion_tokens"]; ok {
 		out["max_output_tokens"] = v
 	}
-	// Correct muse-spark output limit: opencode go subscription now 256k
-	// (hovhannis: limit.output 256000), but stale goproxy chat clients send
-	// 32000/64000 (mimo/old) and hit max_output_tokens → stop.
-	if strings.Contains(fmt.Sprint(doc["model"]), "muse-spark") {
-		if v, ok := out["max_output_tokens"].(float64); ok && (v == 32000 || v == 64000) {
-			out["max_output_tokens"] = 256000
-		} else if v, ok := out["max_output_tokens"].(int); ok && (v == 32000 || v == 64000) {
-			out["max_output_tokens"] = 256000
-		} else if out["max_output_tokens"] == nil {
-			out["max_output_tokens"] = 256000
+	// reasoning_effort → reasoning.effort (responses shape).
+	if eff := strAny(doc["reasoning_effort"]); eff != "" {
+		out["reasoning"] = map[string]any{"effort": eff}
+	}
+	// tool_choice: "auto"|"none"|"required" pass through; the chat named form
+	// {type:function,function:{name}} becomes {type:function,name}.
+	if tc, ok := doc["tool_choice"].(map[string]any); ok {
+		if fn, ok := tc["function"].(map[string]any); ok {
+			out["tool_choice"] = map[string]any{"type": "function", "name": fn["name"]}
 		}
 	}
 	// tools: chat wraps as {type:function,function:{name,description,parameters}}
@@ -2532,6 +2543,18 @@ func chatToResponses(body []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return b, true
+}
+
+// responsesImageURLOf returns the URL of a Responses input_image part, which
+// carries either a plain string or an {url} object.
+func responsesImageURLOf(part map[string]any) string {
+	switch v := part["image_url"].(type) {
+	case string:
+		return v
+	case map[string]any:
+		return strAny(v["url"])
+	}
+	return ""
 }
 
 // responsesToChat converts a responses body for a chat-only model into the
@@ -2677,8 +2700,8 @@ func responsesToChat(body []byte) ([]byte, bool) {
 			} else {
 				dropOrphanReasoning(strAny(doc["model"]))
 			}
-			emitAssistant := func(text string) {
-				am := map[string]any{"role": role, "content": text}
+			emitAssistant := func(content any) {
+				am := map[string]any{"role": role, "content": content}
 				if role == "assistant" && reasoning != "" {
 					am["reasoning_content"] = reasoning
 				}
@@ -2691,18 +2714,37 @@ func responsesToChat(body []byte) ([]byte, bool) {
 				emitAssistant(v)
 			case []any:
 				var textParts []string
+				var chatParts []any
+				hasImage := false
 				for _, p := range v {
 					if pm, ok := p.(map[string]any); ok {
 						if t, ok := pm["text"].(string); ok {
 							textParts = append(textParts, t)
+							chatParts = append(chatParts, map[string]any{"type": "text", "text": t})
 						} else if t, ok := pm["input_text"].(string); ok {
 							textParts = append(textParts, t)
+							chatParts = append(chatParts, map[string]any{"type": "text", "text": t})
 						} else if t, ok := pm["output_text"].(string); ok {
 							textParts = append(textParts, t)
+							chatParts = append(chatParts, map[string]any{"type": "text", "text": t})
+						} else if strAny(pm["type"]) == "input_image" {
+							if u := responsesImageURLOf(pm); u != "" {
+								hasImage = true
+								chatParts = append(chatParts, map[string]any{
+									"type":      "image_url",
+									"image_url": map[string]any{"url": u},
+								})
+							}
 						}
 					}
 				}
-				emitAssistant(strings.Join(textParts, "\n"))
+				if hasImage {
+					// Images need the chat content-parts array; text parts
+					// keep their order.
+					emitAssistant(chatParts)
+				} else {
+					emitAssistant(strings.Join(textParts, "\n"))
+				}
 			default:
 				// Unknown content shape (e.g. null): preserve role with empty
 				// text so history length stays stable for debugging.
@@ -2717,13 +2759,13 @@ func responsesToChat(body []byte) ([]byte, bool) {
 	// assistant message instead of forwarding an upstream-400 shape.
 	flushPendingCalls()
 	dropOrphanReasoning(strAny(doc["model"]))
-	messages = sanitizeChatMessages(messages, strAny(doc["model"]))
+	messages, _ = sanitizeChatMessages(messages, strAny(doc["model"]))
 	out := make(map[string]any, len(doc)+2)
 	for k, v := range doc {
 		switch k {
 		case "input", "instructions", "max_output_tokens",
 			// responses-only keys a chat endpoint would reject or misread.
-			"reasoning", "truncation", "background", "service_tier",
+			"reasoning", "text", "truncation", "background", "service_tier",
 			"metadata", "safety_identifier", "prompt_cache_key",
 			"previous_response_id", "store", "include",
 			// Codex extensions with no chat equivalent (kimi 500s on these).
@@ -2736,6 +2778,20 @@ func responsesToChat(body []byte) ([]byte, bool) {
 	out["messages"] = messages
 	if v, ok := doc["max_output_tokens"]; ok {
 		out["max_tokens"] = v
+	}
+	// reasoning.effort → reasoning_effort (chat shape).
+	if eff := strAny(toMapAny(doc["reasoning"])["effort"]); eff != "" {
+		out["reasoning_effort"] = eff
+	}
+	// Streaming clients need the final usage frame (budgets, TPM and Codex
+	// auto-compaction all read it).
+	if stream, _ := doc["stream"].(bool); stream {
+		so := toMapAny(out["stream_options"])
+		if so == nil {
+			so = map[string]any{}
+		}
+		so["include_usage"] = true
+		out["stream_options"] = so
 	}
 	// tools: responses {type:function,name,description,parameters} →
 	// chat {type:function,function:{name,description,parameters}}.
@@ -2916,8 +2972,10 @@ func sanitizeChatBody(body []byte, model string) ([]byte, bool) {
 	if !ok || len(raw) == 0 {
 		return body, false
 	}
-	fixed := sanitizeChatMessages(raw, model)
-	if len(fixed) == len(raw) && messagesEqual(raw, fixed) {
+	// sanitizeChatMessages mutates raw's maps in place, so comparing raw with
+	// its output after the fact can never detect a change; it reports one.
+	fixed, changed := sanitizeChatMessages(raw, model)
+	if !changed {
 		return body, false
 	}
 	doc["messages"] = fixed
@@ -2926,21 +2984,6 @@ func sanitizeChatBody(body []byte, model string) ([]byte, bool) {
 		return body, false
 	}
 	return nb, true
-}
-
-// messagesEqual reports whether two chat message lists are identical JSON.
-func messagesEqual(a, b []any) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		ab, err1 := json.Marshal(a[i])
-		bb, err2 := json.Marshal(b[i])
-		if err1 != nil || err2 != nil || string(ab) != string(bb) {
-			return false
-		}
-	}
-	return true
 }
 
 // isAssistantToolCalls reports whether m is an assistant message carrying a
@@ -3016,25 +3059,29 @@ func mergeAssistantText(a, b any) any {
 // normalizeAssistantToolCall fills the fields the upstream requires on a
 // tool_call entry: a non-empty id, a function object, and string arguments.
 // It returns the call's id and name.
-func normalizeAssistantToolCall(tm map[string]any, model string) (id, name string) {
+func normalizeAssistantToolCall(tm map[string]any, model string) (id, name string, changed bool) {
 	id = strAny(tm["id"])
 	if id == "" {
 		// An empty id can never match a tool output.
 		id = newRespID("call_")
 		tm["id"] = id
+		changed = true
 		log.Printf("proxy: sanitized chat for model %s: synthesized empty tool_call id", model)
 	}
 	fn, _ := tm["function"].(map[string]any)
 	if fn == nil {
 		fn = map[string]any{}
 		tm["function"] = fn
+		changed = true
 	}
 	if _, ok := fn["arguments"].(string); !ok {
 		fn["arguments"] = normalizeChatArgs(fn["arguments"])
+		changed = true
 	} else if fn["arguments"] == "" {
 		fn["arguments"] = "{}"
+		changed = true
 	}
-	return id, strAny(fn["name"])
+	return id, strAny(fn["name"]), changed
 }
 
 // synthesizedToolResult builds the explicit "no result recorded" tool message
@@ -3071,7 +3118,10 @@ func synthesizedToolResult(id, name string) map[string]any {
 //
 // Non-tool flows pass through untouched: pure text assistants are never
 // merged with each other, only into an adjacent tool_calls turn.
-func sanitizeChatMessages(msgs []any, model string) []any {
+//
+// changed reports whether ANY mutation, merge, drop or synthesis happened,
+// including in-place normalizations of the input maps.
+func sanitizeChatMessages(msgs []any, model string) (out []any, changed bool) {
 	// Pass 1: merge consecutive assistant messages when at least one side
 	// carries tool_calls. This covers BOTH split shapes the upstream
 	// rejects in thinking mode (verified live against deepseek-flash):
@@ -3087,6 +3137,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 	for _, m := range msgs {
 		if n := len(merged); n > 0 && mergeableAssistants(merged[n-1], m) {
 			merged[n-1] = mergeAssistants(merged[n-1].(map[string]any), m.(map[string]any), model)
+			changed = true
 			continue
 		}
 		merged = append(merged, m)
@@ -3094,7 +3145,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 	// Pass 2: linkage walk. pendingNames holds the unanswered ids of the
 	// open assistant turn (declaration order preserved by pendingOrder);
 	// openIdx is its index in out (-1 when none open).
-	out := make([]any, 0, len(merged))
+	out = make([]any, 0, len(merged))
 	var pendingOrder []string
 	pendingNames := map[string]string{}
 	openIdx := -1
@@ -3111,6 +3162,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 			if name, ok := pendingNames[id]; ok {
 				out = append(out, synthesizedToolResult(id, name))
 				synthesized++
+				changed = true
 			}
 		}
 		openIdx = -1
@@ -3132,7 +3184,10 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 			flushOpen()
 			for _, tc := range mm["tool_calls"].([]any) {
 				if tm, ok := tc.(map[string]any); ok {
-					id, name := normalizeAssistantToolCall(tm, model)
+					id, name, mutated := normalizeAssistantToolCall(tm, model)
+					if mutated {
+						changed = true
+					}
 					pendingOrder = append(pendingOrder, id)
 					pendingNames[id] = name
 				}
@@ -3145,6 +3200,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 				id, _ = mm["toolCallId"].(string)
 				if id != "" {
 					mm["tool_call_id"] = id
+					changed = true
 				}
 			}
 			if openIdx >= 0 && id != "" {
@@ -3155,8 +3211,10 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 					case string:
 					case nil:
 						mm["content"] = ""
+						changed = true
 					default:
 						mm["content"] = stringifyToolOutput(mm["content"])
+						changed = true
 					}
 					out = append(out, mm)
 					// The turn stays open: more tool messages for the same
@@ -3165,6 +3223,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 				}
 			}
 			orphanTools++
+			changed = true
 			// A standalone tool message with no matching open call would
 			// make the upstream reject the whole request; carry the outcome
 			// in a user message so the model still sees it.
@@ -3193,7 +3252,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 	if orphanTools > 0 {
 		log.Printf("proxy: sanitized chat for model %s: carried %d orphan tool outcome(s) as user messages", model, orphanTools)
 	}
-	return out
+	return out, changed
 }
 
 // recordVisionRead appends a synthetic request record for one bridged read
