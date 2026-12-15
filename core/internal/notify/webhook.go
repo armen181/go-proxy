@@ -85,7 +85,7 @@ func New(bus *proxy.EventBus, url, secret string, events []string, logger *log.L
 		events:         map[string]bool{},
 		lastSent:       map[string]time.Time{},
 		lastQuotaState: map[string]string{},
-		client:         newWebhookClient(),
+		client:         newWebhookClient(nil, nil),
 		log:            logger,
 		debounce:       DebounceWindow,
 	}
@@ -170,15 +170,26 @@ func (n *WebhookNotifier) handle(e proxy.Event) {
 	go n.send(payload)
 }
 
-// newWebhookClient builds the HTTP client with two SSRF defenses:
+// newWebhookClient builds the HTTP client with SSRF defenses:
 //   - CheckRedirect refuses ALL redirects — the X-Webhook-Secret header would
 //     otherwise be forwarded to a redirect target, and a 302 could bounce the
 //     request to an internal host.
-//   - DialContext re-resolves the target host and refuses loopback/link-local
-//     addresses (cloud metadata 169.254.169.254, the daemon's own ports…),
-//     catching hostnames that resolve to internal IPs.
-func newWebhookClient() *http.Client {
-	dialer := &net.Dialer{Timeout: webhookTimeout}
+//   - The target host is resolved ONCE, every returned address is vetted, and
+//     the connection is made to the vetted IP literal. Dialing by name would
+//     re-resolve at connect time (DNS rebinding).
+//
+// lookup and dial default to the system resolver and a plain net.Dialer; they
+// are parameters so tests can observe the pinned address.
+func newWebhookClient(lookup func(context.Context, string) ([]net.IPAddr, error), dial func(context.Context, string, string) (net.Conn, error)) *http.Client {
+	if lookup == nil {
+		lookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return net.DefaultResolver.LookupIPAddr(ctx, host)
+		}
+	}
+	if dial == nil {
+		d := &net.Dialer{Timeout: webhookTimeout}
+		dial = d.DialContext
+	}
 	return &http.Client{
 		Timeout: webhookTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -190,28 +201,52 @@ func newWebhookClient() *http.Client {
 				if err != nil {
 					return nil, fmt.Errorf("webhook: bad address %q", addr)
 				}
-				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-				if err != nil {
-					return nil, err
+				var ips []net.IPAddr
+				if ip := net.ParseIP(host); ip != nil {
+					ips = []net.IPAddr{{IP: ip}}
+				} else {
+					ips, err = lookup(ctx, host)
+					if err != nil {
+						return nil, err
+					}
+				}
+				if len(ips) == 0 {
+					return nil, fmt.Errorf("webhook: no address for %q", host)
 				}
 				for _, ip := range ips {
 					if disallowedWebhookIP(ip.IP) {
 						return nil, fmt.Errorf("webhook target %q resolves to a disallowed address", host)
 					}
 				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+				return dial(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
 			},
 		},
 	}
 }
 
+// webhookCGNAT is the carrier-grade NAT range (100.64.0.0/10), which is often
+// routed to internal infrastructure.
+var webhookCGNAT = func() *net.IPNet {
+	_, n, _ := net.ParseCIDR("100.64.0.0/10")
+	return n
+}()
+
+// webhookIPv6Metadata is the AWS IPv6 instance-metadata address.
+var webhookIPv6Metadata = net.ParseIP("fd00:ec2::254")
+
 // disallowedWebhookIP reports whether an IP must never be a webhook target:
-// link-local unicast (169.254.0.0/16 — includes cloud metadata endpoints like
-// 169.254.169.254) and the unspecified address. Loopback stays allowed: a
-// local notification server is a legitimate target and only an authenticated
-// admin can set the URL.
+// link-local unicast (169.254.0.0/16 and fe80::/10, including cloud metadata
+// endpoints), the unspecified address, CGNAT (100.64.0.0/10) and the IPv6
+// metadata address. Loopback stays allowed: a local notification server is a
+// legitimate target and only an authenticated admin can set the URL.
 func disallowedWebhookIP(ip net.IP) bool {
-	return ip.IsLinkLocalUnicast() || ip.IsUnspecified()
+	if ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+		return true
+	}
+	if webhookCGNAT.Contains(ip) {
+		return true
+	}
+	return ip.Equal(webhookIPv6Metadata)
 }
 
 // ValidateWebhookURL checks a webhook URL for scheme/host validity and, when
@@ -243,23 +278,40 @@ func (n *WebhookNotifier) logURL() string {
 }
 
 // send POSTs the payload with the secret header, retrying once after
-// webhookRetryDelay on failure. Errors are logged (when a logger is
-// configured) and otherwise ignored — webhook delivery is best-effort.
+// webhookRetryDelay when the failure is retryable (transport error, 408, 425,
+// 429 or 5xx). Other 4xx responses are final. Errors are logged (when a logger
+// is configured) and otherwise ignored — delivery is best-effort.
 func (n *WebhookNotifier) send(p Payload) {
 	body, err := json.Marshal(p)
 	if err != nil {
 		return
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := n.post(body); err == nil {
+		err := n.post(body)
+		if err == nil {
 			return
-		} else if n.log != nil {
+		}
+		if n.log != nil {
 			n.log.Printf("webhook: POST %s failed (attempt %d): %v", n.logURL(), attempt+1, err)
+		}
+		if !retryableWebhookErr(err) {
+			return
 		}
 		if attempt == 0 {
 			time.Sleep(webhookRetryDelay)
 		}
 	}
+}
+
+// retryableWebhookErr: non-status (transport) errors and 408/425/429/5xx are
+// retried; any other 4xx is final.
+func retryableWebhookErr(err error) bool {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return true
+	}
+	return se.code == http.StatusRequestTimeout || se.code == 425 ||
+		se.code == http.StatusTooManyRequests || se.code >= 500
 }
 
 func (n *WebhookNotifier) post(body []byte) error {
@@ -286,4 +338,6 @@ func (n *WebhookNotifier) post(body []byte) error {
 // statusError reports a non-2xx webhook response.
 type statusError struct{ code int }
 
-func (e *statusError) Error() string { return "webhook returned status " + http.StatusText(e.code) }
+func (e *statusError) Error() string {
+	return fmt.Sprintf("webhook returned status %d %s", e.code, http.StatusText(e.code))
+}

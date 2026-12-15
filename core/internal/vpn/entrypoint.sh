@@ -32,9 +32,9 @@ CONF
 
 # Start OpenVPN in background; auth file is optional (bare auth-user-pass handled above).
 if [ -f "$AUTH" ]; then
-  openvpn --config "$OVPN" --auth-user-pass "$AUTH" &
+  openvpn --config "$OVPN" --script-security 1 --auth-user-pass "$AUTH" &
 else
-  openvpn --config "$OVPN" &
+  openvpn --config "$OVPN" --script-security 1 &
 fi
 OVPN_PID=$!
 

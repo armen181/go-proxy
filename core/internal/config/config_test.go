@@ -255,7 +255,7 @@ func TestM2SettingsDefaults(t *testing.T) {
 		c.Settings.MirrorEnabled = true
 		c.Settings.MirrorAccountID = "acct-m"
 		c.Settings.MirrorModelOverride = "grok-4.5"
-		c.Settings.MirrorEndpoint = "https://mirror.example"
+		c.Settings.MirrorEndpoint = "https://opencode.ai/zen/go"
 		c.Settings.ReplayMaxBodiesMB = 128
 		return nil
 	})
@@ -264,7 +264,7 @@ func TestM2SettingsDefaults(t *testing.T) {
 	}
 	st := updated.Settings
 	if !st.CaptureBodies || !st.MirrorEnabled || st.MirrorAccountID != "acct-m" ||
-		st.MirrorModelOverride != "grok-4.5" || st.MirrorEndpoint != "https://mirror.example" ||
+		st.MirrorModelOverride != "grok-4.5" || st.MirrorEndpoint != "https://opencode.ai/zen/go" ||
 		st.ReplayMaxBodiesMB != 128 {
 		t.Fatalf("M2 settings not applied: %+v", st)
 	}

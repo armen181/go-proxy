@@ -1,0 +1,156 @@
+package admin
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+)
+
+// applySettingsPatch merges a PUT /api/settings body over the current settings.
+//
+//   - An omitted key keeps its current value.
+//   - JSON null resets the key to its default (for proxyToken and
+//     webhookSecret: clears the secret).
+//   - A blank proxyToken, webhookSecret or globalVpn.authPass keeps the current
+//     secret: the settings form round-trips redacted values.
+//   - Changing proxyBind or adminBind to a non-loopback address requires
+//     "confirmLanBind": true in the patch.
+//
+// restartRequired lists the bind/port keys whose effective value changed.
+// The proxy-auth precondition for a LAN proxy bind needs the user registry, so
+// the handler checks it (see checkLanProxyAuth).
+func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (config.Settings, []string, error) {
+	confirm := false
+	if raw, ok := patch["confirmLanBind"]; ok && !isJSONNull(raw) {
+		if err := json.Unmarshal(raw, &confirm); err != nil {
+			return cur, nil, fmt.Errorf("confirmLanBind must be a boolean")
+		}
+	}
+
+	base, err := settingsToMap(cur)
+	if err != nil {
+		return cur, nil, err
+	}
+	for k, raw := range patch {
+		if k == "confirmLanBind" {
+			continue
+		}
+		if isJSONNull(raw) {
+			delete(base, k)
+			continue
+		}
+		base[k] = raw
+	}
+	merged, err := json.Marshal(base)
+	if err != nil {
+		return cur, nil, err
+	}
+	var next config.Settings
+	if err := json.Unmarshal(merged, &next); err != nil {
+		return cur, nil, fmt.Errorf("invalid settings: %v", err)
+	}
+
+	present := func(k string) bool {
+		raw, ok := patch[k]
+		return ok && !isJSONNull(raw)
+	}
+	if present("proxyToken") && next.ProxyToken == "" {
+		next.ProxyToken = cur.ProxyToken
+	}
+	if present("webhookSecret") && next.WebhookSecret == "" {
+		next.WebhookSecret = cur.WebhookSecret
+	}
+	if present("globalVpn") && next.GlobalVPN != nil && cur.GlobalVPN != nil {
+		if next.GlobalVPN.AuthPass == "" {
+			next.GlobalVPN.AuthPass = cur.GlobalVPN.AuthPass
+		}
+		if next.GlobalVPN.AuthUser == "" {
+			next.GlobalVPN.AuthUser = cur.GlobalVPN.AuthUser
+		}
+	}
+
+	var restart []string
+	for _, k := range []string{"proxyBind", "adminBind"} {
+		was, now := effectiveBind(cur, k), effectiveBind(next, k)
+		if was == now {
+			continue
+		}
+		if !isLoopbackBind(now) && !confirm {
+			return cur, nil, fmt.Errorf("%s %q is not loopback: set confirmLanBind:true to expose it on the network", k, now)
+		}
+		restart = append(restart, k)
+	}
+	if effectivePort(cur.ProxyPort, config.DefaultProxyPort) != effectivePort(next.ProxyPort, config.DefaultProxyPort) {
+		restart = append(restart, "proxyPort")
+	}
+	if effectivePort(cur.AdminPort, config.DefaultAdminPort) != effectivePort(next.AdminPort, config.DefaultAdminPort) {
+		restart = append(restart, "adminPort")
+	}
+	return next, restart, nil
+}
+
+// checkLanProxyAuth refuses a LAN-reachable proxy unless it has a proxy token
+// or at least one enabled user (an unauthenticated LAN proxy spends the
+// subscriptions for anyone on the network).
+func checkLanProxyAuth(next config.Settings, users []config.User, restart []string) error {
+	changed := false
+	for _, k := range restart {
+		if k == "proxyBind" {
+			changed = true
+		}
+	}
+	if !changed || isLoopbackBind(effectiveBind(next, "proxyBind")) {
+		return nil
+	}
+	if next.ProxyToken != "" {
+		return nil
+	}
+	for _, u := range users {
+		if u.Enabled {
+			return nil
+		}
+	}
+	return fmt.Errorf("proxyBind %q needs a proxyToken or at least one enabled user", effectiveBind(next, "proxyBind"))
+}
+
+func settingsToMap(s config.Settings) (map[string]json.RawMessage, error) {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func effectiveBind(s config.Settings, key string) string {
+	v := s.AdminBind
+	if key == "proxyBind" {
+		v = s.ProxyBind
+	}
+	if v == "" {
+		return config.DefaultProxyBind
+	}
+	return v
+}
+
+func isLoopbackBind(v string) bool {
+	ip := net.ParseIP(v)
+	return ip != nil && ip.IsLoopback()
+}
+
+func effectivePort(p, def int) int {
+	if p == 0 {
+		return def
+	}
+	return p
+}
