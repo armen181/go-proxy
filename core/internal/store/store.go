@@ -121,6 +121,18 @@ type RequestRecord struct {
 	// ToolResultBytesSaved is the estimated input bytes removed from the
 	// body by tool-result aging.
 	ToolResultBytesSaved int64 `json:"toolResultBytesSaved,omitempty"`
+	// SessionID / ParentSessionID are the opencode session headers
+	// (x-opencode-session-id / x-opencode-parent-session-id) when present.
+	SessionID       string `json:"sessionId,omitempty"`
+	ParentSessionID string `json:"parentSessionId,omitempty"`
+	// FirstTokenMS is the time from the request start to the first response
+	// byte the forwarded reply wrote to the client (after any pause hold);
+	// LatencyMS-FirstTokenMS is the generation time.
+	FirstTokenMS int64 `json:"firstTokenMs,omitempty"`
+	// PausedMS is the time the request was held for peak/pause hours.
+	PausedMS int64 `json:"pausedMs,omitempty"`
+	// Stream reports whether the client asked for a streamed reply.
+	Stream bool `json:"stream,omitempty"`
 }
 
 // Tokens is the canonical token accounting for one request.

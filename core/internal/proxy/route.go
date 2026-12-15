@@ -247,11 +247,18 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// off-peak. The request is held just under opencode's header timeout,
 	// then answered 429 + Retry-After; opencode retries by itself. If the
 	// window ends during the hold, the request simply goes through.
+	if sc != nil {
+		rec.SessionID, rec.ParentSessionID = sc.id, sc.parent
+	}
+	rec.Stream = requestIsStreaming(body)
 	if paused, end := s.peakPaused(sc, model, time.Now()); paused && requestIsStreaming(body) {
 		// Streaming (opencode's main requests): hold the connection open
 		// until the pause ends, then forward on the same response.
 		chatClient := path == "/v1/chat/completions" && !translatedToChat
-		if !s.holdStreamForOffPeak(ctx, w, sc, model, end, chatClient) {
+		held := time.Now()
+		ok := s.holdStreamForOffPeak(ctx, w, sc, model, end, chatClient)
+		rec.PausedMS = time.Since(held).Milliseconds()
+		if !ok {
 			rec.Status = 499
 			rec.Error = "paused for peak hours: client left or hold limit reached"
 			s.finish(*rec, start)
@@ -259,7 +266,10 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 		w = &committedSSE{ResponseWriter: w}
 	} else if paused {
-		if !waitForOffPeak(ctx, end) {
+		held := time.Now()
+		ok := waitForOffPeak(ctx, end)
+		rec.PausedMS = time.Since(held).Milliseconds()
+		if !ok {
 			if ctx.Err() == nil {
 				writePeakPause(w, end, s.pauseLabel(sc))
 			}
@@ -503,7 +513,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		tcap = &titleCapture{ResponseWriter: w}
 		w = tcap
 	}
-	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, w, body, path, style, cands, model, translatedToChat, pinnedProvider(routeModel))
+	fbw := &firstByteWriter{ResponseWriter: w}
+	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, fbw, body, path, style, cands, model, translatedToChat, pinnedProvider(routeModel))
+	if !fbw.first.IsZero() {
+		rec.FirstTokenMS = fbw.first.Sub(start).Milliseconds()
+	}
 	rec.AccountID = accountID
 	// Record which provider group served the request (the picked account's
 	// owning group; "" when the request resolved through flat routing).
