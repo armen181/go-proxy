@@ -376,7 +376,23 @@ func run() error {
 		agingState = aging.NewState(filepath.Join(*dataDir, "retained-tool-results"), cfg.Settings.ToolResultAging.RetentionTTLDays)
 	}
 
+	// Auth-aware binds: a non-loopback listener needs configured auth, else it
+	// falls back to loopback with a warning (never a crash-loop). Admin auth is
+	// the admin credentials (not must-change), the admin token or a device token.
+	proxyAuthConfigured := cfg.Settings.ProxyToken != "" || userReg.HasEnabled()
+	proxyBind, proxyBindWarn := config.EffectiveBind(cfg.Settings.ProxyBind, proxyAuthConfigured)
+	adminAuthConfigured := (cfg.AdminAuth != nil && !cfg.AdminAuth.MustChange) || token != "" || len(cfg.APITokens) > 0
+	adminBind, adminBindWarn := config.EffectiveAdminBind(cfg.Settings.AdminBind, adminAuthConfigured)
+	var bindWarnings []string
+	for _, w := range []string{proxyBindWarn, adminBindWarn} {
+		if w != "" {
+			log.Printf("ERROR: %s", w)
+			bindWarnings = append(bindWarnings, w)
+		}
+	}
+
 	proxySrv := proxy.New(proxy.Options{
+		ProxyBind:      proxyBind,
 		CacheWatch:     cacheWatch,
 		Sessions:       sessionReg,
 		PeakSchedule:   peakSchedule,
@@ -422,6 +438,7 @@ func run() error {
 		VPN:          vpnMgr,
 		DockerVPN:    dockerMgr,
 		Version:      Version,
+		Warnings:     bindWarnings,
 		// M5: initial webhook settings. The admin server owns the notifier
 		// and rebuilds it on every settings PUT (config changes take effect
 		// without a restart).
@@ -438,14 +455,14 @@ func run() error {
 	})
 	// Listeners: the proxy binds to ProxyBind and the admin API / web UI to
 	// AdminBind (both default 127.0.0.1; 0.0.0.0/:: for LAN access).
-	proxyLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Settings.ProxyBind, cfg.Settings.ProxyPort))
+	proxyLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", proxyBind, cfg.Settings.ProxyPort))
 	if err != nil {
-		return fmt.Errorf("proxy %s:%d: %w", cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, err)
+		return fmt.Errorf("proxy %s:%d: %w", proxyBind, cfg.Settings.ProxyPort, err)
 	}
-	adminLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Settings.AdminBind, cfg.Settings.AdminPort))
+	adminLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", adminBind, cfg.Settings.AdminPort))
 	if err != nil {
 		proxyLn.Close()
-		return fmt.Errorf("admin %s:%d: %w", cfg.Settings.AdminBind, cfg.Settings.AdminPort, err)
+		return fmt.Errorf("admin %s:%d: %w", adminBind, cfg.Settings.AdminPort, err)
 	}
 
 	proxyHTTP := &http.Server{
@@ -471,7 +488,7 @@ func run() error {
 	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
 	go func() { errCh <- adminHTTP.Serve(adminLn) }()
 	log.Printf("goproxyd %s: proxy on %s:%d, admin on %s:%d, accounts=%d, poll=%ds tray=%v",
-		Version, cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, cfg.Settings.AdminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec, cfg.Settings.TrayEnabledResolved())
+		Version, proxyBind, cfg.Settings.ProxyPort, adminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec, cfg.Settings.TrayEnabledResolved())
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

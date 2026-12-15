@@ -494,3 +494,16 @@ func clone(u *User) *User {
 	cp.DeniedModels = append([]string(nil), u.DeniedModels...)
 	return &cp
 }
+
+// HasEnabled reports whether at least one API user is enabled. The proxy
+// requires auth as soon as one is.
+func (r *Registry) HasEnabled() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, u := range r.users {
+		if u != nil && u.Enabled {
+			return true
+		}
+	}
+	return false
+}

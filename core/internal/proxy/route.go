@@ -52,6 +52,25 @@ func (s *Server) routeInferencePinned(w http.ResponseWriter, r *http.Request, pa
 	var rec store.RequestRecord
 	rec.Time = start.UTC()
 
+	// 0. Authenticate before the body is read or parsed: a rejected caller
+	// costs no CPU or memory.
+	auth, ok := s.authorize(r)
+	if !ok {
+		writeAuthError(w, "Invalid API key provided.")
+		rec.Status = http.StatusUnauthorized
+		rec.Error = "auth: missing or unknown API key"
+		// Keep the rejection in its opencode session (not "Other traffic").
+		if id := strings.TrimSpace(r.Header.Get("x-opencode-session-id")); id != "" && len(id) <= 128 {
+			rec.SessionID = id
+		} else if id := strings.TrimSpace(r.Header.Get("X-Session-Id")); id != "" && len(id) <= 128 {
+			rec.SessionID = id
+		}
+		rec.ParentSessionID = strings.TrimSpace(r.Header.Get("x-opencode-parent-session-id"))
+		s.finish(rec, start)
+		return
+	}
+	rec.UserID, rec.UserName = auth.UserID, auth.UserName
+
 	// 1. Body (capped).
 	body, err := io.ReadAll(io.LimitReader(r.Body, MaxBodyBytes+1))
 	if err != nil {
@@ -212,31 +231,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
-	// Attribute the request to an API user by its bearer token (when the
-	// users registry is configured and the token matches an enabled user).
-	if s.opts.Users != nil && r != nil {
-		if uid := s.opts.Users.ByToken(bearerToken(r)); uid != "" {
-			rec.UserID = uid
-			if u, ok := s.opts.Users.Get(uid); ok {
-				rec.UserName = u.Name
-			}
-		}
-	}
-
 	// Attach the incoming headers to the context for upstream forwarding.
 	ctx := context.Background()
 	if r != nil {
 		ctx = r.Context()
 		ctx = context.WithValue(ctx, incomingHeadersKey{}, r.Header)
-	}
-
-	// 2. Optional proxy token enforcement (skipped for admin-initiated
-	// replays — the admin API is already authenticated).
-	if tok := s.proxyToken(); tok != "" && rec.ReplayID == "" && r != nil && bearerToken(r) != tok {
-		writeAuthError(w, "Invalid API key provided.")
-		rec.Status = http.StatusUnauthorized
-		s.finish(*rec, start)
-		return
 	}
 
 	// 2b. Cache guard: a session whose prompt cache kept missing is stopped
