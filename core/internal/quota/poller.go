@@ -58,7 +58,8 @@ type AccountUsageFetcher interface {
 
 // PollerOptions configures the quota poller.
 type PollerOptions struct {
-	// Interval is the normal poll period (default 60s).
+	// Interval is the normal poll period (default 60s). Poller.SetInterval
+	// changes it on a running poller.
 	Interval time.Duration
 	// FastInterval is used while a UI client is connected (default 15s).
 	FastInterval time.Duration
@@ -86,6 +87,15 @@ const (
 	defaultFastInterval = 15 * time.Second
 	maxBackoff          = 10 * time.Minute
 	backoffBase         = time.Second
+	// fetchTimeout bounds one usage fetch.
+	fetchTimeout = 30 * time.Second
+	// maxParallelPolls caps concurrent usage fetches across accounts.
+	maxParallelPolls = 4
+	// triggerCooldown drops a trigger for an account polled less than this
+	// long ago (its reading is already fresh).
+	triggerCooldown = 5 * time.Second
+	// tickEvery is how often the loop checks the schedule.
+	tickEvery = time.Second
 )
 
 // Poller periodically refreshes quota state for every enabled account and
@@ -93,18 +103,32 @@ const (
 // retried with exponential backoff + jitter (max 10 minutes) so accounts don't
 // poll in lockstep. A rate-limit error on a proxied request triggers an
 // immediate re-poll via Trigger.
+//
+// Fetches run in parallel (at most maxParallelPolls at a time) on goroutines
+// that the loop never waits for, so a slow account cannot hold up triggers for
+// other accounts. An account has at most one fetch in flight. Stop cancels the
+// root context, which aborts in-flight fetches, and waits for them to return.
 type Poller struct {
 	src   PollerSource
 	fetch UsageFetcher
 	opts  PollerOptions
 	log   *log.Logger
+	now   func() time.Time // injected clock (tests replace it)
+	// tickEvery is the schedule-check period (tests shorten it).
+	tickEvery time.Duration
+
+	sem chan struct{} // bounds concurrent fetches; capacity maxParallelPolls
 
 	mu        sync.Mutex
 	running   bool
+	ctx       context.Context    // root of the current run; cancelled by Stop
+	cancel    context.CancelFunc // cancels ctx
+	wg        sync.WaitGroup     // fetch goroutines of the current run
 	backoff   map[string]time.Duration
-	attemptAt map[string]time.Time
-	deadlines map[bool]time.Time // per-mode next-poll deadline
-	triggers  chan string
+	attemptAt map[string]time.Time // start of the last fetch per account
+	inflight  map[string]bool      // accounts with a fetch in progress
+	deadlines map[bool]time.Time   // per-mode next-poll deadline
+	triggers  chan triggerReq
 	stop      chan struct{}
 	done      chan struct{}
 }
@@ -125,16 +149,18 @@ func NewPoller(src PollerSource, fetch UsageFetcher, opts PollerOptions) *Poller
 		fetch:     fetch,
 		opts:      opts,
 		log:       opts.Logger,
+		now:       time.Now,
+		tickEvery: tickEvery,
+		sem:       make(chan struct{}, maxParallelPolls),
 		backoff:   map[string]time.Duration{},
 		attemptAt: map[string]time.Time{},
+		inflight:  map[string]bool{},
 		deadlines: map[bool]time.Time{},
-		triggers:  make(chan string, 256),
-		stop:      make(chan struct{}),
-		done:      make(chan struct{}),
+		triggers:  make(chan triggerReq, 256),
 	}
 }
 
-// Start launches the poll loop.
+// Start launches the poll loop. Start after Stop begins a new run.
 func (p *Poller) Start() {
 	p.mu.Lock()
 	if p.running {
@@ -142,11 +168,17 @@ func (p *Poller) Start() {
 		return
 	}
 	p.running = true
+	ctx, cancel := context.WithCancel(context.Background())
+	p.ctx, p.cancel = ctx, cancel
+	p.stop = make(chan struct{})
+	p.done = make(chan struct{})
+	stop, done := p.stop, p.done
 	p.mu.Unlock()
-	go p.loop()
+	go p.loop(ctx, stop, done)
 }
 
-// Stop terminates the poll loop and waits for it to finish.
+// Stop cancels in-flight fetches, terminates the poll loop and waits for every
+// fetch goroutine to return.
 func (p *Poller) Stop() {
 	p.mu.Lock()
 	if !p.running {
@@ -154,9 +186,11 @@ func (p *Poller) Stop() {
 		return
 	}
 	p.running = false
+	p.cancel()
 	close(p.stop)
+	done := p.done
 	p.mu.Unlock()
-	<-p.done
+	<-done
 }
 
 // SetFetchers swaps the usage fetchers (used when per-provider VPN dialers rebuild).
@@ -167,66 +201,107 @@ func (p *Poller) SetFetchers(fetch UsageFetcher, commandFetch UsageFetcher) {
 	p.mu.Unlock()
 }
 
+// Interval returns the current normal poll period.
+func (p *Poller) Interval() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.opts.Interval
+}
+
+// SetInterval changes the normal poll period of a running (or idle) poller
+// without a restart. The next poll is rescheduled relative to the last one.
+// Non-positive values are ignored.
+func (p *Poller) SetInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if due, ok := p.deadlines[false]; ok {
+		last := due.Add(-p.opts.Interval)
+		p.deadlines[false] = last.Add(d)
+	}
+	p.opts.Interval = d
+}
+
+// triggerReq is one queued immediate-poll request. A recheck (user pressed
+// "recheck") bypasses triggerCooldown; a proxy-driven trigger does not.
+type triggerReq struct {
+	id      string
+	recheck bool
+}
+
 // Trigger schedules an immediate poll for one account (used after a
-// GoUsageLimitError on a proxied request).
+// GoUsageLimitError on a proxied request). Repeated triggers for an account
+// that was polled within triggerCooldown are dropped.
 func (p *Poller) Trigger(accountID string) {
+	p.enqueue(triggerReq{id: accountID})
+}
+
+// TriggerAll schedules an immediate poll for every account, paused ones
+// included (see pollAll). It is an explicit user recheck, so it is not subject
+// to triggerCooldown.
+func (p *Poller) TriggerAll() {
+	for _, a := range p.src.PollerAccounts() {
+		p.enqueue(triggerReq{id: a.ID, recheck: true})
+	}
+}
+
+func (p *Poller) enqueue(r triggerReq) {
 	select {
-	case p.triggers <- accountID:
+	case p.triggers <- r:
 	default:
 		// Channel full: the loop will poll anyway on its next tick.
 	}
 }
 
-// TriggerAll schedules an immediate poll for every account, paused ones
-// included (see pollAll).
-func (p *Poller) TriggerAll() {
-	for _, a := range p.src.PollerAccounts() {
-		p.Trigger(a.ID)
-	}
-}
+func (p *Poller) loop(ctx context.Context, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	defer p.wg.Wait()
+	p.dispatchAll(ctx)
 
-func (p *Poller) loop() {
-	defer close(p.done)
-	p.pollAll()
-
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(p.tickEvery)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-p.stop:
+		case <-stop:
 			return
-		case id := <-p.triggers:
-			p.pollAccount(id, true)
+		case r := <-p.triggers:
+			p.dispatch(ctx, r.id, true, !r.recheck)
 		case <-ticker.C:
-			p.tick()
+			p.tick(ctx)
 		}
 	}
 }
 
 // tick polls every account once the effective interval (normal or fast) has
 // elapsed. The first poll happens immediately in loop().
-func (p *Poller) tick() {
+func (p *Poller) tick(ctx context.Context) {
 	fast := p.opts.FastMode != nil && p.opts.FastMode()
 	interval := p.interval(fast)
+	now := p.now()
 
 	p.mu.Lock()
 	due := p.deadlines[fast]
 	if due.IsZero() {
 		// First tick for this mode: add a small jitter so accounts don't
 		// poll in lockstep.
-		jitter := time.Duration(rand.Int63n(int64(interval / 4)))
-		due = time.Now().Add(jitter)
+		var jitter time.Duration
+		if q := int64(interval / 4); q > 0 {
+			jitter = time.Duration(rand.Int63n(q))
+		}
+		due = now.Add(jitter)
 		p.deadlines[fast] = due
 	}
 	p.mu.Unlock()
 
-	if time.Now().Before(due) {
+	if now.Before(due) {
 		return
 	}
-	p.pollAll()
+	p.dispatchAll(ctx)
 	p.mu.Lock()
-	p.deadlines[fast] = time.Now().Add(interval)
+	p.deadlines[fast] = p.now().Add(interval)
 	p.mu.Unlock()
 }
 
@@ -234,53 +309,132 @@ func (p *Poller) interval(fast bool) time.Duration {
 	if fast {
 		return p.opts.FastInterval
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.opts.Interval
 }
 
-// pollAll polls every account, paused ones included: the dashboard, the tray
-// and the group cards render a quota gauge for paused accounts too, so skipping
-// them leaves those gauges frozen at whatever value they held when the account
-// was paused — an account paused while exhausted kept reporting 100% for weeks
-// after its plan had refreshed. Disabled accounts are already excluded from
-// routing, so polling them costs one request per interval and keeps the display
-// honest.
+// pollAll schedules a poll for every account, paused ones included: the
+// dashboard, the tray and the group cards render a quota gauge for paused
+// accounts too, so skipping them leaves those gauges frozen at whatever value
+// they held when the account was paused — an account paused while exhausted
+// kept reporting 100% for weeks after its plan had refreshed. Disabled accounts
+// are already excluded from routing, so polling them costs one request per
+// interval and keeps the display honest.
 func (p *Poller) pollAll() {
-	for _, a := range p.src.PollerAccounts() {
-		p.pollAccount(a.ID, false)
+	p.dispatchAll(p.currentCtx())
+}
+
+// dispatchAll starts a scheduled poll for every account and drops bookkeeping
+// for accounts that no longer exist. It returns without waiting for fetches.
+func (p *Poller) dispatchAll(ctx context.Context) {
+	accts := p.src.PollerAccounts()
+	live := make(map[string]bool, len(accts))
+	for _, a := range accts {
+		live[a.ID] = true
 	}
+	p.mu.Lock()
+	for id := range p.backoff {
+		if !live[id] {
+			delete(p.backoff, id)
+		}
+	}
+	for id := range p.attemptAt {
+		if !live[id] {
+			delete(p.attemptAt, id)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, a := range accts {
+		if ctx.Err() != nil {
+			return
+		}
+		p.dispatch(ctx, a.ID, false, false)
+	}
+}
+
+// dispatch starts one fetch goroutine for the account unless it already has a
+// fetch in flight. When cooldown is set, a forced dispatch is also dropped if
+// the account was polled less than triggerCooldown ago.
+func (p *Poller) dispatch(ctx context.Context, id string, forced, cooldown bool) {
+	p.mu.Lock()
+	if p.inflight[id] {
+		p.mu.Unlock()
+		return
+	}
+	if last := p.attemptAt[id]; forced && cooldown && !last.IsZero() && p.now().Sub(last) < triggerCooldown {
+		p.mu.Unlock()
+		return
+	}
+	p.inflight[id] = true
+	p.wg.Add(1)
+	p.mu.Unlock()
+
+	go func() {
+		defer p.wg.Done()
+		defer func() {
+			p.mu.Lock()
+			delete(p.inflight, id)
+			p.mu.Unlock()
+		}()
+		select {
+		case p.sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		defer func() { <-p.sem }()
+		p.pollWith(ctx, id, forced)
+	}()
+}
+
+// currentCtx returns the root context of the running poller, or a background
+// context when the poller is not running (direct calls in tests).
+func (p *Poller) currentCtx() context.Context {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctx != nil {
+		return p.ctx
+	}
+	return context.Background()
 }
 
 // pollAccount performs one usage fetch for the account, applying backoff on
 // failures and emitting events on success/transition.
 func (p *Poller) pollAccount(id string, forced bool) {
+	p.pollWith(p.currentCtx(), id, forced)
+}
+
+func (p *Poller) pollWith(ctx context.Context, id string, forced bool) {
 	acct, ok := p.findAccount(id)
 	if !ok {
+		p.mu.Lock()
+		delete(p.backoff, id)
+		delete(p.attemptAt, id)
+		p.mu.Unlock()
 		return
 	}
 
 	p.mu.Lock()
 	backoff := p.backoff[id]
 	last := p.attemptAt[id]
-	p.mu.Unlock()
-	if !forced && backoff > 0 && time.Since(last) < backoff {
+	now := p.now()
+	if !forced && backoff > 0 && now.Sub(last) < backoff {
+		p.mu.Unlock()
 		return
 	}
-
-	p.mu.Lock()
-	p.attemptAt[id] = time.Now()
+	p.attemptAt[id] = now
+	fetch, commandFetch, odFetch := p.fetch, p.opts.CommandFetch, p.opts.OpenDesignFetch
 	p.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
-	// SetFetchers swaps these under p.mu; read them the same way.
-	p.mu.Lock()
-	fetcher, commandFetch, openDesignFetch := p.fetch, p.opts.CommandFetch, p.opts.OpenDesignFetch
-	p.mu.Unlock()
+	fetcher := fetch
 	switch acct.Provider {
 	case config.ProviderCommandCode:
 		fetcher = commandFetch
 	case config.ProviderOpenDesign:
-		fetcher = openDesignFetch
+		fetcher = odFetch
 	}
 	if fetcher == nil {
 		p.src.ApplyPollFailure(id, fmt.Errorf("no usage fetcher for provider %q", acct.Provider))
@@ -289,11 +443,16 @@ func (p *Poller) pollAccount(id string, forced bool) {
 	var u Usage
 	var err error
 	if af, ok := fetcher.(AccountUsageFetcher); ok {
-		u, err = af.UsageFor(ctx, acct)
+		u, err = af.UsageFor(fctx, acct)
 	} else {
-		u, err = fetcher.Usage(ctx, acct.Key)
+		u, err = fetcher.Usage(fctx, acct.Key)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			// Shutdown cancelled the fetch: not a poll failure, so no backoff
+			// and no account state change.
+			return
+		}
 		p.mu.Lock()
 		next := backoff * 2
 		if next < backoffBase {
