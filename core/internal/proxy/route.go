@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
@@ -334,7 +336,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// by compact receipts in the forwarded body; the aged body flows through
 	// the retry/failover machinery unchanged (one aging pass per request, not
 	// per candidate). Disabled / never-configured → no-op, body unchanged.
-	if s.opts.Aging != nil {
+	// The retention state may be nil (retention TTL 0): MaybeRetain is nil-safe
+	// and then reports "no retention needed", so aging still applies.
+	if s.opts.Live != nil {
 		st := s.opts.Live().Settings.ToolResultAging
 		if st != nil && st.Enabled {
 			out, ast, changed := aging.MaybeAge(body, aging.Options{MinBytes: st.MinBytes, Frontier: st.Frontier}, s.opts.Aging.MaybeRetain)
@@ -465,8 +469,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// account. The mirrored copy is fire-and-forget: failures only land on
 	// the mirror's own record and never affect the primary response.
 	if s.mirrorEnabled() && rec.ReplayID == "" && !rec.Mirrored && !requestIsStreaming(body) {
-		if mrec := s.mirrorRequest(ctx, body, path, method, style, routeModel, model, rec); mrec != nil {
-			s.finish(*mrec, mrec.Time)
+		if s.startMirror(ctx, body, path, method, style, routeModel, model, rec) {
 			rec.Mirrored = true
 		}
 	}
@@ -679,6 +682,53 @@ type mirrorConfig struct {
 	accountID string
 	model     string // empty = same model
 	endpoint  string // empty = account's default upstream
+}
+
+// mirrorMaxInFlight bounds concurrent mirror copies; mirrorTimeout bounds each.
+const (
+	mirrorMaxInFlight = 4
+	mirrorTimeout     = 2 * time.Minute
+)
+
+// mirrorSemaphore returns the slot channel that bounds in-flight mirrors.
+func (s *Server) mirrorSemaphore() chan struct{} {
+	s.mirrorOnce.Do(func() { s.mirrorSlots = make(chan struct{}, mirrorMaxInFlight) })
+	return s.mirrorSlots
+}
+
+// startMirror launches the mirror copy in the background so it never delays
+// the primary response. It reports whether a copy was launched (the primary
+// record is flagged Mirrored only then). The copy runs on its own copies of
+// the body and the primary record, detached from the client's context, under
+// a bounded timeout. When every slot is busy the copy is dropped and logged.
+func (s *Server) startMirror(ctx context.Context, body []byte, path, method string, style upstream.AuthStyle, routeModel, model string, primary *store.RequestRecord) bool {
+	cfg := s.mirrorSettings()
+	if cfg == nil {
+		return false
+	}
+	if _, ok := s.opts.Accounts.Get(cfg.accountID); !ok {
+		return false
+	}
+	sem := s.mirrorSemaphore()
+	select {
+	case sem <- struct{}{}:
+	default:
+		s.logf("mirror dropped for %s: %d copies already in flight", model, mirrorMaxInFlight)
+		return false
+	}
+	bodyCopy := append([]byte(nil), body...)
+	snapshot := *primary
+	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mirrorTimeout)
+	go func() {
+		defer func() {
+			cancel()
+			<-sem
+		}()
+		if mrec := s.mirrorRequest(mctx, bodyCopy, path, method, style, routeModel, model, &snapshot); mrec != nil {
+			s.finish(*mrec, mrec.Time)
+		}
+	}()
+	return true
 }
 
 // mirrorRequest forwards a copy of body to the mirror account and returns a
@@ -999,7 +1049,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// re-checked against the live registry here.
 	hasMore := func(i int) bool {
 		for _, id := range candidates[i+1:] {
-			if a, ok := s.opts.Accounts.Get(id); ok && eligibleNow(a, time.Now()) && canServe(a) {
+			if a, ok := s.opts.Accounts.Get(id); ok && eligibleForFailover(a, time.Now()) && canServe(a) {
 				return true
 			}
 		}
@@ -1024,6 +1074,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	}
 
 	for i, acctID := range candidates {
+		// The client went away (cancel or disconnect): nothing left to
+		// deliver, so no further account is tried and nothing is written.
+		if ctx.Err() != nil {
+			return clientCanceled(acctID)
+		}
 		acct, ok := s.opts.Accounts.Get(acctID)
 		if !ok {
 			continue
@@ -1031,7 +1086,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// Never send to a disabled, invalid or benched account: a benched
 		// one already said it is out of quota (or rate-limited) until its
 		// reset, and asking again only wastes a round-trip.
-		if !eligibleNow(acct, time.Now()) {
+		if !eligibleForFailover(acct, time.Now()) {
 			if time.Now().Before(acct.CooldownUntil) {
 				sawLimit = true
 			}
@@ -1068,6 +1123,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		}
 		resp, err := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
 		if err != nil {
+			// A canceled client is not an account failure: no failover, no
+			// cooldown, no 502 written to a connection that is gone.
+			if ctx.Err() != nil {
+				return clientCanceled(acctID)
+			}
 			// A malformed client body is not an upstream failure: it does not
 			// depend on the account, so failover cannot help and a 502 would
 			// blame the upstream for the client's bytes. Report it as the 400
@@ -1265,20 +1325,36 @@ func (s *Server) harvestRateLimits(acctID string, h http.Header) {
 	}
 }
 
-// forwardWithTransportRetry issues the upstream request and, on a
-// connection-level failure, retries the SAME account up to twice with a short
-// backoff (250 ms, then 750 ms) before reporting failure — a transient
-// connect reset then costs ~1 s instead of burning an account switch
-// (codex-router upstream-retry.mjs). Every error returned by doForwardMethod
-// happens before any response bytes are relayed to the client, so retrying is
-// structurally safe for the downstream side.
+// clientCanceled is the lifecycle result when the client went away mid-chain:
+// status 499 (client closed request), no response written, no account blamed.
+func clientCanceled(acctID string) (int, string, error, store.Tokens) {
+	return 499, acctID, errClientCanceled, store.Tokens{}
+}
+
+var errClientCanceled = errors.New("client canceled")
+
+// isDialError reports whether err happened before a TCP connection to the
+// upstream existed (refused, unreachable, dial timeout). Only these are safe
+// to repeat against the same account; a reset or timeout after the request
+// was written is not.
+func isDialError(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// forwardWithTransportRetry issues the upstream request and retries the SAME
+// account up to twice, with a short backoff (250 ms, then 750 ms), but only
+// for dial-phase errors (isDialError): nothing was sent, so repeating is
+// safe. Any other transport error (reset, header timeout, egress down, client
+// cancel) returns at once so the failover chain decides. Every error returned
+// by doForwardMethod happens before any response bytes reach the client.
 func (s *Server) forwardWithTransportRetry(ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle) (*http.Response, error) {
 	resp, err := s.doForwardMethod(ctx, acct, body, path, method, style)
-	if err == nil {
-		return resp, nil
-	}
-	if errors.Is(err, errEgressUnavailable) {
-		return nil, err
+	if err == nil || !isDialError(err) {
+		return resp, err
 	}
 	for _, backoff := range []time.Duration{250 * time.Millisecond, 750 * time.Millisecond} {
 		select {
@@ -1286,15 +1362,9 @@ func (s *Server) forwardWithTransportRetry(ctx context.Context, acct *accounts.A
 			return nil, ctx.Err()
 		case <-time.After(backoff):
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		resp, err = s.doForwardMethod(ctx, acct, body, path, method, style)
-		if err == nil {
-			return resp, nil
-		}
-		if errors.Is(err, errEgressUnavailable) {
-			return nil, err
+		if err == nil || !isDialError(err) {
+			return resp, err
 		}
 	}
 	return resp, err
@@ -3325,10 +3395,10 @@ func (s *Server) finish(rec store.RequestRecord, start time.Time) {
 	}
 }
 
-// eligibleNow reports whether acct may be sent a request right now: enabled,
+// eligibleForFailover reports whether acct may be sent a request right now: enabled,
 // key not rejected, and not benched. It deliberately ignores the usage
 // threshold — over-threshold accounts are the router's best-effort tier.
-func eligibleNow(acct accounts.Account, now time.Time) bool {
+func eligibleForFailover(acct accounts.Account, now time.Time) bool {
 	return acct.Enabled && !acct.Invalid && !now.Before(acct.CooldownUntil)
 }
 

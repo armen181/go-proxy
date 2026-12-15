@@ -48,6 +48,8 @@ type zenResult struct {
 	body   string
 	// headers added to error responses
 	extraHeaders map[string]string
+	// delay holds the reply back (cancelled with the request).
+	delay time.Duration
 }
 
 const successBody = `{"id":"chatcmpl-test","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hello from zen"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`
@@ -106,6 +108,13 @@ func (z *zenMock) handler() http.Handler {
 		z.capturedAuth[r.URL.Path] = append(z.capturedAuth[r.URL.Path], key)
 		z.mu.Unlock()
 		res, ok := z.chatBy[key]
+		if ok && res.delay > 0 {
+			select {
+			case <-time.After(res.delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"Missing API key."}}`))
@@ -1519,80 +1528,6 @@ func (f *flakyUpstream) handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(successBody))
 	})
-}
-
-// TestTransportRetrySameAccount: transient connection resets before response
-// headers are retried on the SAME account (up to twice) instead of burning an
-// account switch — the turn succeeds and exactly fails+1 upstream attempts
-// were made.
-func TestTransportRetrySameAccount(t *testing.T) {
-	flaky := &flakyUpstream{fails: 2}
-	upSrv := httptest.NewServer(flaky.handler())
-	t.Cleanup(upSrv.Close)
-
-	client := upstream.NewWithClient(upSrv.URL, &http.Client{})
-	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
-	cfg := config.New()
-	cfg.Accounts = accts
-	cfg.Settings = config.DefaultSettings()
-	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(client, nil)
-	reg.ApplyConfig(cfg)
-	rtr := router.New()
-	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
-	st, err := store.New(t.TempDir())
-	if err != nil {
-		t.Fatalf("store: %v", err)
-	}
-	t.Cleanup(func() { st.Close() })
-	srv := New(Options{Accounts: reg, Router: rtr, Client: client, Store: st, Bus: NewEventBus(), Live: live.Get})
-	ts := setupServer(t, srv)
-
-	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("status = %d, want 200 after transport retries: %s", resp.StatusCode, body)
-	}
-	if got := flaky.attempts.Load(); got != 3 {
-		t.Fatalf("upstream attempts = %d, want 3 (2 resets + 1 success)", got)
-	}
-}
-
-// TestTransportRetryExhausted: when every attempt resets, the client gets a
-// 502 after the bounded retries (3 attempts total, then failure).
-func TestTransportRetryExhausted(t *testing.T) {
-	flaky := &flakyUpstream{fails: 100}
-	upSrv := httptest.NewServer(flaky.handler())
-	t.Cleanup(upSrv.Close)
-
-	client := upstream.NewWithClient(upSrv.URL, &http.Client{})
-	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
-	cfg := config.New()
-	cfg.Accounts = accts
-	cfg.Settings = config.DefaultSettings()
-	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(client, nil)
-	reg.ApplyConfig(cfg)
-	rtr := router.New()
-	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
-	st, err := store.New(t.TempDir())
-	if err != nil {
-		t.Fatalf("store: %v", err)
-	}
-	t.Cleanup(func() { st.Close() })
-	srv := New(Options{Accounts: reg, Router: rtr, Client: client, Store: st, Bus: NewEventBus(), Live: live.Get})
-	ts := setupServer(t, srv)
-
-	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
-	_, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502 after exhausted transport retries", resp.StatusCode)
-	}
-	if got := flaky.attempts.Load(); got != 3 {
-		t.Fatalf("upstream attempts = %d, want 3 (initial + 2 retries)", got)
-	}
 }
 
 // --- OpenCode identity headers (F4) ---

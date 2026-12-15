@@ -362,19 +362,16 @@ func TestE2EMirrorSendsCopy(t *testing.T) {
 	if primary.callsFor("sk-primary") != 1 {
 		t.Fatalf("primary upstream calls = %d, want 1", primary.callsFor("sk-primary"))
 	}
+	// The mirror is written in the background: its record marks the end of
+	// its upstream call.
+	recs := waitForRecords(t, st, 2)
 	if mirror.callsFor("sk-mirror") != 1 {
 		t.Fatalf("mirror upstream calls = %d, want 1", mirror.callsFor("sk-mirror"))
-	}
-
-	recs, err := st.Log.Recent(0)
-	if err != nil {
-		t.Fatalf("recent: %v", err)
 	}
 	if len(recs) != 2 {
 		t.Fatalf("log len = %d, want 2", len(recs))
 	}
-	// Newest first: [primary, mirror].
-	primaryRec, mirrorRec := recs[0], recs[1]
+	primaryRec, mirrorRec := recordByAccount(recs, primaryID), recordByAccount(recs, mirrorID)
 	if !primaryRec.Mirrored || primaryRec.AccountID != primaryID {
 		t.Fatalf("primary record wrong: %+v", primaryRec)
 	}

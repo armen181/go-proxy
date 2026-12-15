@@ -187,12 +187,12 @@ func TestIntegrationMirrorSendsCopyAndRecordsMirror(t *testing.T) {
 
 	// Two records. The mirror is finished before the primary forward lands, so
 	// newest-first = [primary, mirror].
-	recs, _ := st.Log.Recent(0)
+	recs := waitForRecords(t, st, 2)
 	if len(recs) != 2 {
 		t.Fatalf("log len = %d, want 2 (primary + mirror)", len(recs))
 	}
-	primary := recs[0]
-	mirror := recs[1]
+	primary := recordByAccount(recs, "acct-a")
+	mirror := recordByAccount(recs, "acct-mirror")
 	if !primary.Mirrored {
 		t.Fatalf("primary record not marked Mirrored: %+v", primary)
 	}
@@ -238,13 +238,12 @@ func TestIntegrationMirrorFailureDoesNotFailPrimary(t *testing.T) {
 		t.Fatalf("primary response wrong: %s", body)
 	}
 
-	recs, _ := st.Log.Recent(0)
-	// Newest first: [primary (200), mirror (failed)].
-	primary := recs[0]
+	recs := waitForRecords(t, st, 2)
+	primary := recordByAccount(recs, "acct-a")
 	if primary.Status != 200 || !primary.Mirrored {
 		t.Fatalf("primary record wrong: %+v", primary)
 	}
-	mirror := recs[1]
+	mirror := recordByAccount(recs, "acct-mirror")
 	if !mirror.Mirrored || mirror.Status == 200 {
 		t.Fatalf("mirror record wrong: %+v", mirror)
 	}
@@ -312,15 +311,14 @@ func TestIntegrationMirrorModelOverride(t *testing.T) {
 		t.Fatalf("primary status = %d", resp.StatusCode)
 	}
 
-	recs, _ := st.Log.Recent(0)
-	// Newest first: [primary, mirror].
-	mirror := recs[1]
+	recs := waitForRecords(t, st, 2)
+	mirror := recordByAccount(recs, "acct-mirror")
 	if mirror.AccountID != "acct-mirror" || mirror.Model != "grok-4.5" {
 		t.Fatalf("mirror model not overridden: %+v", mirror)
 	}
 	// The primary kept its own model.
-	if recs[0].Model != "deepseek-v4-flash" {
-		t.Fatalf("primary model changed by mirror override: %+v", recs[0])
+	if p := recordByAccount(recs, "acct-a"); p.Model != "deepseek-v4-flash" {
+		t.Fatalf("primary model changed by mirror override: %+v", p)
 	}
 }
 

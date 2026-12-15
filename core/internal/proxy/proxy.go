@@ -105,6 +105,10 @@ type Server struct {
 	Responses *ResponseCapture
 	// egress caches the per-tunnel HTTP clients used by send.
 	egress transportCache
+	// mirrorSlots bounds in-flight traffic mirrors (mirrorOnce guards its
+	// lazy creation; see startMirror).
+	mirrorOnce  sync.Once
+	mirrorSlots chan struct{}
 }
 
 // New builds the proxy server and its request handler.
