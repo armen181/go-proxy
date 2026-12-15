@@ -1800,10 +1800,12 @@ func (s *Server) pipeCommandNonStreaming(w http.ResponseWriter, status int, mode
 func (s *Server) pipeCommandAsResponses(w http.ResponseWriter, resp *http.Response, streaming bool, model string) store.Tokens {
 	if streaming {
 		defer func() { _ = resp.Body.Close() }()
+		// Upstream headers first: this pipe writes its own SSE, so its
+		// stream headers win over whatever the upstream declared.
+		copyInferenceHeaders(w.Header(), resp.Header)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")
-		copyInferenceHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		streamConv := &upstream.CommandStreamConverter{}
 		streamConv.RestoreToolNames(upstream.ToolNameRestore(resp.Request))

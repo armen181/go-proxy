@@ -302,10 +302,12 @@ func responsesErrorMessage(ev map[string]any) string {
 func (s *Server) pipeResponsesAsChat(w http.ResponseWriter, resp *http.Response, streaming bool, model string) store.Tokens {
 	defer func() { _ = resp.Body.Close() }()
 	if streaming {
+		// Upstream headers first: this pipe writes its own SSE, so its
+		// stream headers win over whatever the upstream declared.
+		copyInferenceHeaders(w.Header(), resp.Header)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")
-		copyInferenceHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		if flusher, ok := w.(http.Flusher); ok {
 			return translateResponsesStreamToChat(&flushWriter{w: w, f: flusher}, resp.Body, model)
