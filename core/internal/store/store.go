@@ -7,9 +7,11 @@ package store
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -187,7 +189,13 @@ type Store struct {
 	Bodies  *RequestLog
 	dataDir string
 	mu      sync.Mutex
+	// bodiesRetention is the bodies-ring window (zero = DefaultBodiesRetention).
+	bodiesRetention time.Duration
 }
+
+// DefaultBodiesRetention is how long captured request bodies are kept unless
+// settings.bodiesRetentionHours says otherwise (24 h).
+const DefaultBodiesRetention = 24 * time.Hour
 
 // New opens (or creates) the store in dataDir. Files: requests.log,
 // request_bodies.log, state.json.
@@ -195,16 +203,16 @@ func New(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
-	log, err := NewRequestLog(filepath.Join(dataDir, "requests.log"), DefaultMaxLogBytes)
+	reqLog, err := NewRequestLog(filepath.Join(dataDir, "requests.log"), DefaultMaxLogBytes)
 	if err != nil {
 		return nil, err
 	}
-	bodies, err := NewRequestLog(filepath.Join(dataDir, "request_bodies.log"), DefaultMaxBodiesBytes)
+	bodies, err := NewRequestLogWithRetention(filepath.Join(dataDir, "request_bodies.log"), DefaultMaxBodiesBytes, DefaultBodiesRetention)
 	if err != nil {
-		log.Close()
+		reqLog.Close()
 		return nil, err
 	}
-	return &Store{Log: log, Bodies: bodies, dataDir: dataDir}, nil
+	return &Store{Log: reqLog, Bodies: bodies, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention}, nil
 }
 
 // Close flushes and closes both logs.
@@ -227,7 +235,13 @@ func (s *Store) SetBodiesMax(mb int) error {
 	if err := s.Bodies.Close(); err != nil {
 		return err
 	}
-	l, err := NewRequestLog(filepath.Join(s.dataDir, "request_bodies.log"), max)
+	s.mu.Lock()
+	retention := s.bodiesRetention
+	s.mu.Unlock()
+	if retention <= 0 {
+		retention = DefaultBodiesRetention
+	}
+	l, err := NewRequestLogWithRetention(filepath.Join(s.dataDir, "request_bodies.log"), max, retention)
 	if err != nil {
 		return err
 	}
@@ -563,4 +577,127 @@ func (l *RequestLog) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.f.Close()
+}
+
+// Prune drops entries older than the retention window now.
+func (l *RequestLog) Prune() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.pruneLocked()
+}
+
+// SetRetention changes the window used by Prune and appends. d <= 0 means the
+// default window.
+func (l *RequestLog) SetRetention(d time.Duration) {
+	if d <= 0 {
+		d = DefaultRetentionDays * 24 * time.Hour
+	}
+	l.mu.Lock()
+	l.retention = d
+	l.mu.Unlock()
+}
+
+// Purge empties the ring. The replacement is written to a temp file in the same
+// directory and renamed over the log, so a crash leaves either the old or the
+// empty file, never a partial one.
+func (l *RequestLog) Purge() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	dir := filepath.Dir(l.path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(l.path)+".purge-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := l.f.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, l.path); err != nil {
+		os.Remove(tmpName)
+		// Reopen the original so the ring keeps working.
+		if f, oerr := os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600); oerr == nil {
+			l.f = f
+		}
+		return err
+	}
+	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	l.f = f
+	l.size = 0
+	return nil
+}
+
+// SetBodiesRetention sets how long captured bodies are kept (settings
+// bodiesRetentionHours). It applies to the bodies ring only; requests.log keeps
+// its own window. d <= 0 falls back to DefaultBodiesRetention.
+func (s *Store) SetBodiesRetention(d time.Duration) {
+	if d <= 0 {
+		d = DefaultBodiesRetention
+	}
+	s.mu.Lock()
+	s.bodiesRetention = d
+	s.mu.Unlock()
+	if s.Bodies != nil {
+		s.Bodies.SetRetention(d)
+	}
+}
+
+// Prune applies the retention window to both rings now, without requiring an
+// append. It is what the retention ticker runs.
+func (s *Store) Prune() error {
+	var errs []error
+	if s.Log != nil {
+		if err := s.Log.Prune(); err != nil {
+			errs = append(errs, fmt.Errorf("requests.log: %w", err))
+		}
+	}
+	if s.Bodies != nil {
+		if err := s.Bodies.Prune(); err != nil {
+			errs = append(errs, fmt.Errorf("request_bodies.log: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// StartRetention prunes both rings every `every` until ctx is cancelled. Older
+// behaviour pruned only on append, so disabling capture left expired data on
+// disk forever.
+func (s *Store) StartRetention(ctx context.Context, every time.Duration) {
+	if every <= 0 {
+		every = time.Hour
+	}
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := s.Prune(); err != nil {
+					log.Printf("store: retention prune: %v", err)
+				}
+			}
+		}
+	}()
+}
+
+// PurgeBodies empties request_bodies.log. It is called when captureBodies is
+// turned off so previously captured prompts do not linger.
+func (s *Store) PurgeBodies() error {
+	if s.Bodies == nil {
+		return nil
+	}
+	return s.Bodies.Purge()
 }

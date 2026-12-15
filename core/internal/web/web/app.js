@@ -4364,7 +4364,7 @@
       'autostart', 'notifications', 'proxyToken', 'responseCache',
       'responseCacheMaxMB', 'captureBodies', 'captureResponses', 'mirrorEnabled',
       'mirrorAccountId', 'mirrorModelOverride', 'mirrorEndpoint',
-      'replayMaxBodiesMB', 'redactEnabled', 'redactPatterns',
+      'replayMaxBodiesMB', 'bodiesRetentionHours', 'redactEnabled', 'redactPatterns',
       'redactReplacement', 'webhookURL', 'webhookSecret', 'webhookEvents',
       'proxyBind', 'adminBind', 'trayEnabled', 'visionBridge', 'toolResultAging', 'globalVpn'
     ];

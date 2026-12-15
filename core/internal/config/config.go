@@ -229,6 +229,10 @@ type Settings struct {
 	// ReplayMaxBodiesMB caps the bodies log ring in MB (default 64; 0 →
 	// default).
 	ReplayMaxBodiesMB int `json:"replayMaxBodiesMB,omitempty"`
+	// BodiesRetentionHours is how long captured request bodies are kept (the
+	// bodies ring only; requests.log keeps its 30-day window). Default 24, max
+	// 720. Zero means default.
+	BodiesRetentionHours int `json:"bodiesRetentionHours,omitempty"`
 	// RedactEnabled is the master toggle for the PII redaction layer (M4).
 	// When on, captured request bodies and stored error strings are scrubbed
 	// with the built-in + user-supplied RedactPatterns before persistence.
@@ -390,6 +394,12 @@ const DefaultResponseCacheMaxMB = 64
 
 // DefaultReplayMaxBodiesMB is the default bodies log ring cap in MB.
 const DefaultReplayMaxBodiesMB = 64
+
+// DefaultBodiesRetentionHours is how long captured request bodies are kept.
+const DefaultBodiesRetentionHours = 24
+
+// MaxBodiesRetentionHours is the upper bound for bodiesRetentionHours (30 days).
+const MaxBodiesRetentionHours = 720
 
 // DefaultRedactReplacement is the substitution text for redaction matches.
 const DefaultRedactReplacement = "[REDACTED]"
@@ -593,6 +603,9 @@ func (c *Config) Normalize() *Config {
 	if c.Settings.ReplayMaxBodiesMB == 0 {
 		c.Settings.ReplayMaxBodiesMB = DefaultReplayMaxBodiesMB
 	}
+	if c.Settings.BodiesRetentionHours == 0 {
+		c.Settings.BodiesRetentionHours = DefaultBodiesRetentionHours
+	}
 	if c.Settings.RedactReplacement == "" {
 		c.Settings.RedactReplacement = DefaultRedactReplacement
 	}
@@ -793,6 +806,9 @@ func (s Settings) CrossProviderFailoverOn() bool {
 func (c *Config) Validate() error {
 	if c.Settings.SwitchThreshold < MinSwitchThreshold || c.Settings.SwitchThreshold > MaxSwitchThreshold {
 		return fmt.Errorf("switchThreshold %v out of range [%v, %v]", c.Settings.SwitchThreshold, MinSwitchThreshold, MaxSwitchThreshold)
+	}
+	if c.Settings.BodiesRetentionHours < 0 || c.Settings.BodiesRetentionHours > MaxBodiesRetentionHours {
+		return fmt.Errorf("bodiesRetentionHours %d out of range [0, %d]", c.Settings.BodiesRetentionHours, MaxBodiesRetentionHours)
 	}
 	if c.Settings.ProxyPort < 1 || c.Settings.ProxyPort > 65535 {
 		return fmt.Errorf("proxyPort %d out of range", c.Settings.ProxyPort)

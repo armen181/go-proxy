@@ -113,6 +113,9 @@ func (s *Server) redactor() *config.Redactor {
 		return nil
 	}
 	st := s.opts.Live().Settings
+	// Capturing bodies implies redaction: anything persisted is scrubbed,
+	// even when the explicit redactEnabled toggle is off.
+	st.RedactEnabled = st.RedactEnabled || st.CaptureBodies
 	if !st.RedactEnabled {
 		return nil
 	}

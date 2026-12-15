@@ -218,7 +218,7 @@ func TestFeaturesM4Redaction(t *testing.T) {
 		}
 	})
 
-	t.Run("redact_off_keeps_raw_capture", func(t *testing.T) {
+	t.Run("capture_without_redact_flag_is_redacted", func(t *testing.T) {
 		z := newZenMock(t)
 		z.usageBy["sk-a"] = usageOK
 		z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
@@ -238,8 +238,10 @@ func TestFeaturesM4Redaction(t *testing.T) {
 		if !ok {
 			t.Fatalf("body not captured")
 		}
-		if !strings.Contains(string(stored.RequestJSON), "sk-abcdefghijklmnopqrstuvwxyz") {
-			t.Fatalf("raw capture must stay raw when redaction is off: %s", stored.RequestJSON)
+		// Capturing implies redaction: the persisted body is scrubbed even
+		// though redactEnabled is off.
+		if strings.Contains(string(stored.RequestJSON), "sk-abcdefghijklmnopqrstuvwxyz") {
+			t.Fatalf("captured body must be redacted when capture is on: %s", stored.RequestJSON)
 		}
 	})
 
