@@ -385,13 +385,16 @@ func TestIntegrationBudgetExceeded(t *testing.T) {
 	}}})
 	srv.opts.Users = userReg
 
-	// Seed the request log with spend for u1 in the current month (at the cap).
-	if err := st.Log.Append(store.RequestRecord{
+	// Seed spend for u1 in the current month (at the cap). The budget reads
+	// the durable usage ledger, which every finished request feeds.
+	seed := store.RequestRecord{
 		Time: time.Now().Add(-time.Hour), Model: "deepseek-v4-flash", UserID: "u1",
 		UserName: "Budgeted", Status: 200, EstimatedCost: 10.0,
-	}); err != nil {
+	}
+	if err := st.Log.Append(seed); err != nil {
 		t.Fatalf("seed log: %v", err)
 	}
+	st.Ledger.Add(seed)
 
 	ts := setupServer(t, srv)
 

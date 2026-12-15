@@ -189,8 +189,11 @@ func (t Tokens) AccountingTotal() int { return t.Input + t.Output }
 // Store bundles the request log, the captured request-body log and the state
 // snapshot persistence in one data directory.
 type Store struct {
-	Log     *RequestLog
-	Bodies  *RequestLog
+	Log    *RequestLog
+	Bodies *RequestLog
+	// Ledger is the durable per-day usage ledger (budgets, local usage
+	// windows). It survives restarts and is flushed on Close.
+	Ledger  *UsageLedger
 	dataDir string
 	mu      sync.Mutex
 	// bodiesRetention is the bodies-ring window (zero = DefaultBodiesRetention).
@@ -216,11 +219,55 @@ func New(dataDir string) (*Store, error) {
 		reqLog.Close()
 		return nil, err
 	}
-	return &Store{Log: reqLog, Bodies: bodies, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention}, nil
+	ledger, err := openLedgerSeeded(filepath.Join(dataDir, ledgerFileName), reqLog)
+	if err != nil {
+		reqLog.Close()
+		bodies.Close()
+		return nil, err
+	}
+	return &Store{Log: reqLog, Bodies: bodies, Ledger: ledger, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention}, nil
+}
+
+// openLedgerSeeded opens the durable usage ledger. When the ledger file does
+// not exist yet (first start after upgrading), it is seeded once from the
+// request log so month-to-date budget usage carries over. A malformed ledger
+// is moved aside (never deleted) and rebuilt from the log.
+func openLedgerSeeded(path string, reqLog *RequestLog) (*UsageLedger, error) {
+	_, statErr := os.Stat(path)
+	fresh := os.IsNotExist(statErr)
+	ledger, err := OpenLedger(path)
+	if err != nil {
+		aside := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+		if rerr := os.Rename(path, aside); rerr != nil {
+			return nil, fmt.Errorf("usage ledger unreadable and could not be moved aside: %w", rerr)
+		}
+		log.Printf("store: usage ledger unreadable (%v); moved to %s and rebuilding from requests.log", err, aside)
+		fresh = true
+		if ledger, err = OpenLedger(path); err != nil {
+			return nil, err
+		}
+	}
+	if fresh {
+		recs, rerr := reqLog.Recent(0)
+		if rerr != nil {
+			log.Printf("store: seed usage ledger: %v", rerr)
+		}
+		for i := range recs {
+			ledger.Add(recs[i])
+		}
+		ledger.dirty = true
+		if ferr := ledger.Flush(); ferr != nil {
+			return nil, ferr
+		}
+	}
+	return ledger, nil
 }
 
 // Close flushes and closes both logs.
 func (s *Store) Close() error {
+	if s.Ledger != nil {
+		_ = s.Ledger.Flush()
+	}
 	_ = s.Log.Close()
 	return s.Bodies.Close()
 }

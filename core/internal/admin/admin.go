@@ -420,6 +420,9 @@ func (s *Server) attachLocalUsage(views []AccountView) {
 			continue
 		}
 		u := store.BuildLocalUsage(recs, views[i].ID, now)
+		if s.opts.Store != nil {
+			u.WithLedger(s.opts.Store.Ledger, views[i].ID, now)
+		}
 		views[i].LocalUsage = &u
 	}
 }

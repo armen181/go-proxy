@@ -275,19 +275,17 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 
 	// 3. Per-user monthly budget enforcement: a user already over their
-	// calendar-month budget is rejected before routing. The check runs on the
-	// accumulated spend from the request log (estimated costs); a single
-	// request may still push the total slightly past the cap.
+	// UTC calendar-month budget is rejected before routing. The spend comes
+	// from the durable usage ledger (never the 5 MB request log), so it is
+	// complete and survives restarts. A single request may still push the
+	// total slightly past the cap.
 	if rec.UserID != "" && s.opts.Users != nil {
 		if u, ok := s.opts.Users.Get(rec.UserID); ok && u.MonthlyBudget > 0 {
-			var recs []store.RequestRecord
-			if s.opts.Store != nil && s.opts.Store.Log != nil {
-				var err error
-				if recs, err = s.opts.Store.Log.Recent(0); err != nil {
-					log.Printf("proxy: read request log for budget check: %v", err)
-				}
+			var spent float64
+			if s.opts.Store != nil {
+				spent = s.opts.Store.Ledger.MonthSpend(rec.UserID, start)
 			}
-			if s.opts.Users.MonthlySpend(recs, rec.UserID, start) >= u.MonthlyBudget {
+			if spent >= u.MonthlyBudget {
 				writeBudgetExceeded(w)
 				rec.Status = http.StatusTooManyRequests
 				rec.Error = "user monthly budget exceeded"
@@ -507,7 +505,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		w = tcap
 	}
 	fbw := &firstByteWriter{ResponseWriter: w}
-	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, fbw, body, path, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel))
+	status, accountID, finalErr, tokens := s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel))
 	if !fbw.first.IsZero() {
 		rec.FirstTokenMS = fbw.first.Sub(start).Milliseconds()
 	}
@@ -949,15 +947,10 @@ func newRequestID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// forwardWithRetry runs the retry state machine across the candidate chain and
-// returns the final response status, the account used, the last error (if any)
-// and any parsed token usage.
-func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, body []byte, path string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind) (int, string, error, store.Tokens) {
-	return s.forwardWithRetryMethod(ctx, w, body, path, http.MethodPost, style, candidates, model, translatedToChat, translatedToResponses, home)
-}
-
-// forwardWithRetryMethod is forwardWithRetry with an explicit method (replays
-// reuse the captured method).
+// forwardWithRetryMethod runs the retry state machine across the candidate
+// chain and returns the final response status, the account used, the last
+// error (if any) and any parsed token usage. The method is the client's
+// (inference is POST; /v1/usage is GET; replays reuse the captured method).
 func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind) (int, string, error, store.Tokens) {
 	var lastErr error
 	classRetries := 0
@@ -3389,6 +3382,10 @@ func (s *Server) finish(rec store.RequestRecord, start time.Time) {
 		if err := s.opts.Store.Log.Append(rec); err != nil {
 			log.Printf("proxy: record request: %v", err)
 		}
+	}
+	// The durable ledger gets every finished request (budgets, local usage).
+	if s.opts.Store != nil {
+		s.opts.Store.Ledger.Add(rec)
 	}
 	if s.opts.Bus != nil {
 		s.opts.Bus.Publish(Event{Type: EventRequestDone, Request: &rec})
