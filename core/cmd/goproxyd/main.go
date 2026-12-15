@@ -196,6 +196,7 @@ func run() error {
 	userReg.ApplyConfig(cfg)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
+	rtr.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
 	rtr.RebuildFull(reg, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
 	reg.SetOnChange(func() {
 		c := live.Get()

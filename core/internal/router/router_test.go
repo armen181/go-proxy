@@ -78,6 +78,7 @@ func TestCandidatesOpenDesignPin(t *testing.T) {
 	}, map[string]quota.Usage{"oc1": okUsage(10), "od1": okUsage(10), "od2": okUsage(10)})
 
 	r := New()
+	r.SetCrossProviderFailover(false) // this test covers the pinned tier alone
 	r.Rebuild(reg, nil, 0.98)
 
 	od := r.Candidates("open-design/deepseek-v4.1-flash")
@@ -103,6 +104,7 @@ func TestCandidatesProviderPin(t *testing.T) {
 	}, map[string]quota.Usage{"oc1": okUsage(10), "cc1": okUsage(10), "cc2": okUsage(10)})
 
 	r := New()
+	r.SetCrossProviderFailover(false) // this test covers the pinned tier alone
 	r.Rebuild(reg, nil, 0.98)
 
 	// Bare id, flat routing: the global order (both providers).
@@ -138,6 +140,7 @@ func TestProviderPinOrdersGroupMembersFirst(t *testing.T) {
 		Models:   []string{"glm-5.3-flash"},
 	}}
 	r := New()
+	r.SetCrossProviderFailover(false) // this test covers the pinned tier alone
 	r.RebuildFull(reg, nil, 0.98, groups)
 
 	// Listed model: the group member leads, the rest of the provider follows.
@@ -181,6 +184,7 @@ func TestProviderPinWithNoAccounts(t *testing.T) {
 	reg := buildProviderRegistry(t, []config.Account{ocAcct("oc1")},
 		map[string]quota.Usage{"oc1": okUsage(10)})
 	r := New()
+	r.SetCrossProviderFailover(false) // this test covers the pinned tier alone
 	r.Rebuild(reg, nil, 0.98)
 
 	if c := r.Candidates("commandcode/anything"); len(c) != 0 {
@@ -538,8 +542,11 @@ func TestGroupAllowListGatesAccounts(t *testing.T) {
 		cands[0] != "a" || cands[1] != "b" || cands[2] != "c" {
 		t.Fatalf("opencode-scoped deepseek candidates = %v, want [a b c]", cands)
 	}
-	if cands := r.Candidates("commandcode/deepseek/deepseek-v4-flash"); len(cands) != 0 {
-		t.Fatalf("commandcode-scoped deepseek candidates = %v, want none (no commandcode accounts)", cands)
+	// No commandcode account: the other-provider fallback tier serves the same
+	// model, still gated by the group allow-lists (only grp-1's "a" may serve
+	// deepseek-v4-flash).
+	if cands := r.Candidates("commandcode/deepseek/deepseek-v4-flash"); len(cands) != 1 || cands[0] != "a" {
+		t.Fatalf("commandcode-scoped deepseek candidates = %v, want [a] (fallback tier, group-gated)", cands)
 	}
 	// glm-5.2 → grp-2's accounts in order.
 	if cands := r.Candidates("glm-5.2"); len(cands) != 2 || cands[0] != "b" || cands[1] != "c" {

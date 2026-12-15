@@ -1430,6 +1430,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if body.GlobalVPN == nil {
 			body.GlobalVPN = prevSettings.GlobalVPN
 		}
+		if body.CrossProviderFailover == nil {
+			body.CrossProviderFailover = prevSettings.CrossProviderFailover
+		}
 		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
 			c.Settings = body
 			return nil
@@ -1437,6 +1440,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
+		}
+		if s.opts.Router != nil {
+			s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
 		}
 		if err := s.persistConfig(); err != nil {
 			s.log.Printf("admin: persist config: %v", err)

@@ -87,7 +87,14 @@ type snapshot struct {
 type Router struct {
 	cur atomic.Pointer[snapshot]
 	mu  sync.Mutex // guards snapshot construction
+	// crossOff disables the other-provider fallback tier for provider-pinned
+	// models (zero value = fallback on, the default).
+	crossOff atomic.Bool
 }
+
+// SetCrossProviderFailover turns the other-provider fallback tier for
+// provider-pinned models on or off (settings.crossProviderFailover).
+func (r *Router) SetCrossProviderFailover(on bool) { r.crossOff.Store(!on) }
 
 // New returns a router with an empty snapshot.
 func New() *Router {
@@ -240,6 +247,22 @@ func (r *Router) Candidates(model string) []string {
 	if !ruled {
 		if p, ok := providerForModel(model); ok {
 			chain = s.providerChain(p, model)
+			// Fallback tier: the same model on every other provider's
+			// accounts, so an exhausted provider never stops the work (the
+			// proxy maps the model id per provider). Group allow-lists still
+			// gate it: with groups configured, only accounts whose group
+			// permits the model (plus ungrouped ones) join; else global order.
+			if !r.crossOff.Load() {
+				tier := s.order
+				if len(s.groups) > 0 {
+					tier = s.groupChain(model)
+				}
+				for _, id := range tier {
+					if a, ok := s.accounts[id]; ok && a.provider != p {
+						chain = append(chain, id)
+					}
+				}
+			}
 			pinned = true
 		}
 	}

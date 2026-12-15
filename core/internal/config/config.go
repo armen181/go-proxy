@@ -186,6 +186,11 @@ type Settings struct {
 	// ProxyToken, when set, is the only API key the proxy accepts from
 	// opencode (optional; empty means accept anything on loopback).
 	ProxyToken string `json:"proxyToken,omitempty"`
+	// CrossProviderFailover lets a provider-pinned request (/open-design/v1,
+	// /opencode-go/v1, /commandcode/v1) fall back to the SAME model on the
+	// other providers' accounts when every account of the pinned provider is
+	// out of quota or rate-limited. nil = on (default); false = stay pinned.
+	CrossProviderFailover *bool `json:"crossProviderFailover,omitempty"`
 	// ResponseCache enables the local response cache: identical non-streaming
 	// requests are served from memory instead of being re-billed upstream
 	// (default OFF — opt-in).
@@ -729,6 +734,12 @@ func (c *Config) Normalize() *Config {
 }
 
 // Validate performs structural validation and returns a descriptive error.
+// CrossProviderFailoverOn reports whether pinned requests may fall back to
+// other providers (default on).
+func (s Settings) CrossProviderFailoverOn() bool {
+	return s.CrossProviderFailover == nil || *s.CrossProviderFailover
+}
+
 func (c *Config) Validate() error {
 	if c.Settings.SwitchThreshold < MinSwitchThreshold || c.Settings.SwitchThreshold > MaxSwitchThreshold {
 		return fmt.Errorf("switchThreshold %v out of range [%v, %v]", c.Settings.SwitchThreshold, MinSwitchThreshold, MaxSwitchThreshold)

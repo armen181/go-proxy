@@ -863,12 +863,28 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// "all accounts exhausted" error instead of a raw upstream limit body.
 	sawLimit := false
 	lastAcct := ""
+	// firstProvider is the provider the chain starts with (the pinned one for
+	// /open-design/v1, /opencode-go/v1, /commandcode/v1). Accounts of other
+	// providers form the fallback tier (router: crossProviderFailover).
+	var firstProvider config.ProviderKind
+	for _, id := range candidates {
+		if a, ok := s.opts.Accounts.Get(id); ok {
+			firstProvider = a.Provider
+			break
+		}
+	}
+	// canServe filters what a provider cannot carry: the Command Code gateway
+	// converter speaks OpenAI chat only, so an Anthropic /v1/messages request
+	// never falls back to it (a Command Code-pinned request still goes there).
+	canServe := func(a accounts.Account) bool {
+		return !(path == "/v1/messages" && a.Provider == config.ProviderCommandCode && firstProvider != config.ProviderCommandCode)
+	}
 	// hasMore reports whether a later candidate can still be tried now. The
 	// router snapshot may lag the registry by a moment, so eligibility is
 	// re-checked against the live registry here.
 	hasMore := func(i int) bool {
 		for _, id := range candidates[i+1:] {
-			if a, ok := s.opts.Accounts.Get(id); ok && eligibleNow(a, time.Now()) {
+			if a, ok := s.opts.Accounts.Get(id); ok && eligibleNow(a, time.Now()) && canServe(a) {
 				return true
 			}
 		}
@@ -889,13 +905,23 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			}
 			continue
 		}
+		if !canServe(acct) {
+			continue
+		}
 		lastAcct = acctID
 		// Open-Design backends accept a narrower reasoning-effort vocabulary
 		// than clients speak; apply the known per-model mappings before
 		// forwarding (see open_design_reasoning.go).
 		sendBody := body
+		// OpenCode and Open-Design ids are bare ("deepseek-v4.1-flash"); a
+		// vendor-prefixed Command Code slug ("deepseek/deepseek-v4.1-flash")
+		// falling back to them is sent under its bare name. Command Code maps
+		// bare ids to its slugs itself (mapModelToCommandSlug).
+		if acct.Provider != config.ProviderCommandCode {
+			sendBody = bareModelBody(sendBody)
+		}
 		if acct.Provider == config.ProviderOpenDesign {
-			if nb, action := normalizeOpenDesignReasoningEffort(model, body); action != "" {
+			if nb, action := normalizeOpenDesignReasoningEffort(model, sendBody); action != "" {
 				s.logf("open-design reasoning effort for %s: %s", model, action)
 				sendBody = nb
 			}
@@ -987,6 +1013,13 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				s.opts.Poller.Trigger(acctID)
 			}
 			sawLimit = true
+			continue
+		}
+
+		// A fallback provider that does not carry this model is skipped
+		// without a bench: the account itself is fine.
+		if acct.Provider != firstProvider && upstream.IsModelNotFound(uerr) {
+			s.logf("account %s (%s) does not serve %s; trying the next provider", acctID, acct.Provider, model)
 			continue
 		}
 
@@ -3130,4 +3163,30 @@ func benchUntil(e *upstream.Error, acct accounts.Account, kind upstream.LimitKin
 		return now.Add(time.Hour)
 	}
 	return now.Add(60 * time.Second)
+}
+
+// bareModelBody strips a vendor prefix from the request's model id
+// ("deepseek/deepseek-v4.1-flash" → "deepseek-v4.1-flash"); bodies whose model
+// has no "/" are returned unchanged.
+func bareModelBody(body []byte) []byte {
+	var doc struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return body
+	}
+	i := strings.LastIndex(doc.Model, "/")
+	if i < 0 {
+		return body
+	}
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil {
+		return body
+	}
+	m["model"] = doc.Model[i+1:]
+	nb, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return nb
 }
