@@ -96,27 +96,39 @@ var quotaWording = []string{
 
 // ClassifyLimit reports whether e means the account hit a limit, and which
 // kind. Quota wording wins over a 429 status: a 429 that says "usage limit"
-// is an exhausted quota, not a short rate limit.
+// is an exhausted quota, not a short rate limit. Wording only counts on
+// limit-shaped statuses (402/403/429) so a 400 echoing prompt text, or a 5xx
+// mentioning a balance, never benches an account.
 func ClassifyLimit(e *Error) LimitKind {
 	if e == nil {
 		return LimitNone
 	}
-	if e.IsUsageLimit() || e.Cause == "quota_exhausted" || e.StatusCode == http.StatusPaymentRequired {
+	if e.StatusCode == http.StatusPaymentRequired || e.Cause == "quota_exhausted" {
 		return LimitQuota
 	}
-	hay := strings.ToLower(e.Type + " " + e.Message + " " + e.Raw)
-	for _, w := range quotaWording {
-		if strings.Contains(hay, w) {
-			return LimitQuota
+	switch e.StatusCode {
+	case http.StatusForbidden, http.StatusTooManyRequests:
+		hay := strings.ToLower(e.Type + " " + e.Message + " " + e.Raw)
+		for _, w := range quotaWording {
+			if strings.Contains(hay, w) {
+				return LimitQuota
+			}
 		}
 	}
-	if e.StatusCode == http.StatusTooManyRequests || e.Cause == "rate_limit" {
+	switch {
+	case e.Cause == "rate_limit":
+		// Command Code types every 429 GoUsageLimitError but marks one
+		// without credit language as a plain rate limit.
+		return LimitRate
+	case e.IsUsageLimit():
+		return LimitQuota
+	case e.StatusCode == http.StatusTooManyRequests:
 		return LimitRate
 	}
 	return LimitNone
 }
 
-var resetTimeRe = regexp.MustCompile(`(?i)reset(?:s|ting)?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))`)
+var resetTimeRe = regexp.MustCompile(`(?i)reset(?:s|ting)?\s+(?:(?:at|on)\s+)?(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))`)
 
 // ParseResetTime extracts the reset instant a provider states in an error
 // message, e.g. Open-Design's "Coding Plan quota resets at
@@ -135,6 +147,11 @@ func ParseResetTime(s string) (time.Time, bool) {
 
 var modelNotFoundWording = []string{"not found", "not supported", "does not exist", "unknown", "invalid model", "not available"}
 
+// modelNotInPlanWording matches the 403s providers use for "this account's
+// plan does not carry that model" (Command Code MODEL_NOT_IN_PLAN /
+// "Model/provider not recognized"; Open-Design not-entitled).
+var modelNotInPlanWording = []string{"model_not_in_plan", "not in plan", "not recognized", "not_entitled", "not entitled"}
+
 // IsModelNotFound reports whether e says the requested model does not exist
 // on this provider (as opposed to the account being unusable). A fallback
 // provider answering this is skipped without being benched.
@@ -144,6 +161,15 @@ func IsModelNotFound(e *Error) bool {
 	}
 	if e.StatusCode == http.StatusNotFound {
 		return true
+	}
+	if e.StatusCode == http.StatusForbidden {
+		hay := strings.ToLower(e.Type + " " + e.Message + " " + e.Raw)
+		for _, w := range modelNotInPlanWording {
+			if strings.Contains(hay, w) {
+				return true
+			}
+		}
+		return false
 	}
 	if e.StatusCode != http.StatusBadRequest && e.StatusCode != http.StatusUnprocessableEntity {
 		return false

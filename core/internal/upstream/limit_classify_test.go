@@ -68,3 +68,51 @@ func TestIsModelNotFound(t *testing.T) {
 		t.Error("nil")
 	}
 }
+
+func ccErrFor(status int, body string) *Error {
+	return ParseCommandError(&http.Response{StatusCode: status, Header: http.Header{}}, []byte(body))
+}
+
+// Review M1: Command Code labels every 429 GoUsageLimitError but marks a
+// plain one Cause=rate_limit — that is a short rate limit, not a quota wall.
+func TestClassifyCommandCode429IsRate(t *testing.T) {
+	if got := ClassifyLimit(ccErrFor(429, `{"error":{"message":"Too many requests"}}`)); got != LimitRate {
+		t.Fatalf("cc plain 429 = %v, want rate", got)
+	}
+	if got := ClassifyLimit(ccErrFor(429, `{"error":{"message":"Insufficient credits"}}`)); got != LimitQuota {
+		t.Fatalf("cc credits 429 = %v, want quota", got)
+	}
+}
+
+// Review M3: quota wording only counts on limit-shaped statuses; a 400 that
+// echoes prompt text or a 503 mentioning a balance must not bench an account.
+func TestClassifyQuotaWordingNeedsLimitStatus(t *testing.T) {
+	echo := errFor(400, `{"error":{"message":"bad request: you wrote insufficient_balance resets at 2027-06-01T00:00:00Z"}}`)
+	if got := ClassifyLimit(echo); got != LimitNone {
+		t.Fatalf("400 echo = %v, want none", got)
+	}
+	if got := ClassifyLimit(errFor(503, `{"error":{"message":"insufficient balance on provider account"}}`)); got != LimitNone {
+		t.Fatalf("503 = %v, want none", got)
+	}
+}
+
+// Review I2: Command Code's "model unavailable" answers are 403s.
+func TestIsModelNotFoundCommandCode403(t *testing.T) {
+	if !IsModelNotFound(ccErrFor(403, `{"error":{"code":"MODEL_NOT_IN_PLAN","message":"model not in plan"}}`)) {
+		t.Error("MODEL_NOT_IN_PLAN")
+	}
+	if !IsModelNotFound(ccErrFor(403, `{"error":{"message":"Model/provider not recognized"}}`)) {
+		t.Error("not recognized")
+	}
+	if IsModelNotFound(ccErrFor(403, `{"error":{"code":"upgrade_required","message":"Your Go plan doesn't include API access"}}`)) {
+		t.Error("plan gate is account-level, not model-not-found")
+	}
+}
+
+// Review I6: Open-Design concurrency limits say "resets <time>" without "at".
+func TestParseResetTimeWithoutPreposition(t *testing.T) {
+	got, ok := ParseResetTime("membership concurrency limit exceeded: 11/10 resets 2026-12-15T16:16:30Z")
+	if !ok || !got.Equal(time.Date(2026, 12, 15, 16, 16, 30, 0, time.UTC)) {
+		t.Fatalf("got %v %v", got, ok)
+	}
+}
