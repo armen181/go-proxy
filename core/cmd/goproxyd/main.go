@@ -366,6 +366,7 @@ func run() error {
 	// binary invalidates the browser's cached styles/scripts.
 	web.Version = Version
 	adminSrv := admin.New(admin.Options{
+		ODControl:    openDesignControlClient,
 		CacheWatch:   cacheWatch,
 		Sessions:     sessionReg,
 		PeakSchedule: peakSchedule,

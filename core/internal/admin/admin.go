@@ -74,6 +74,8 @@ type Options struct {
 	Logger  *log.Logger
 	// DataDir is the goproxy data directory (for admin-credentials.json).
 	DataDir string
+	// ODControl reads Open-Design control-plane data (provider check).
+	ODControl *upstream.OpenDesignControlClient
 	// VPN is the per-provider isolated VPN manager (host network untouched).
 	// Nil = VPN disabled.
 	VPN *vpn.Manager
@@ -1057,6 +1059,10 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 2 && parts[1] == "od-login" {
 		s.handleODLogin(w, r, id)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "provider-probe" {
+		s.handleProviderProbe(w, r, id)
 		return
 	}
 

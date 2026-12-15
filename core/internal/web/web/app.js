@@ -2169,6 +2169,32 @@
   // returns the approval page, which opens in a new tab; the daemon polls
   // for the approval itself and stores the control key on the account. The
   // dialog only shows progress, so closing it loses nothing.
+  // probeProviderUsage (SPIKE) shows Open-Design's raw usage data for the
+  // last 2 hours next to GoProxy's own records for this account. The daemon
+  // also saves it to provider-probe-<id>.json in its data directory.
+  function probeProviderUsage(acct) {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="dlg-empty">Asking Open-Design…</div>';
+    openModal('Provider usage (test) — ' + (acct.name || acct.id), holder, { width: '820px' });
+    api.get('/api/accounts/' + encodeURIComponent(acct.id) + '/provider-probe', { query: { hours: 2 } }).then(function (res) {
+      var p = (res && res.provider) || {};
+      var usage = p.usage || {};
+      var list = usage.records || usage.items || usage.entries || usage.data || [];
+      var lines = [
+        'Open-Design usage records: ' + (Array.isArray(list) ? list.length : '?') + (p.usageError ? ' (error: ' + p.usageError + ')' : ''),
+        'GoProxy requests for this account: ' + ((res && res.goproxy) || []).length,
+        'Saved to provider-probe-' + acct.id + '.json in the GoProxy data folder.'
+      ];
+      var pre = document.createElement('pre');
+      pre.className = 'probe-json';
+      pre.textContent = JSON.stringify(res, null, 2).slice(0, 60000);
+      holder.innerHTML = '<p class="muted">' + lines.map(escapeHtml).join('<br>') + '</p>';
+      holder.appendChild(pre);
+    }).catch(function (e) {
+      holder.innerHTML = '<div class="dlg-empty">Failed: ' + escapeHtml((e && e.data && e.data.error) || (e && e.message) || 'error') + '</div>';
+    });
+  }
+
   function signInForUsage(acct) {
     var path = '/api/accounts/' + encodeURIComponent(acct.id) + '/od-login';
     // Open the tab inside the click so popup blockers allow it; it is pointed
@@ -2357,6 +2383,7 @@
       '<button class="kebab-item" data-action="edit">' + icon('edit', 14) + ' Edit</button>' +
       (a.provider === 'open-design' ? '<button class="kebab-item" data-action="probe">' + icon('bolt', 14) + ' Probe limits</button>' : '') +
       (a.provider === 'open-design' ? '<button class="kebab-item" data-action="od-login">' + icon('chart', 14) + ' Sign in for usage\u2026</button>' : '') +
+      (a.provider === 'open-design' ? '<button class="kebab-item" data-action="od-probe">' + icon('chart', 14) + ' Check provider usage (test)</button>' : '') +
       '<button class="kebab-item" data-action="pause">' + icon(a.enabled ? 'pause' : 'play', 14) + ' ' + (a.enabled ? 'Pause' : 'Resume') + '</button>' +
       '<button class="kebab-item kebab-danger" data-action="delete">' + icon('trash', 14) + ' Delete</button>' +
       '</div></div>' +
@@ -2516,6 +2543,7 @@
         else if (action === 'edit') openAccountWizard(acct);
         else if (action === 'probe') runAMRProbe(acct);
         else if (action === 'od-login') signInForUsage(acct);
+        else if (action === 'od-probe') probeProviderUsage(acct);
         else if (action === 'pause') {
           api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
             state.refreshQuiet();
