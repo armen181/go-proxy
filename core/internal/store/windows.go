@@ -1,0 +1,95 @@
+package store
+
+import (
+	"sort"
+	"time"
+)
+
+// CostFunc prices one record: its list-price value, the amount the provider
+// charges against the plan, and whether the model has a known price.
+type CostFunc func(rec *RequestRecord) (list, charged float64, known bool)
+
+// WindowTotals is GoProxy's own count of one account's requests inside a
+// provider limit window — what the provider should be counting.
+type WindowTotals struct {
+	Requests   int     `json:"requests"`
+	Errors     int     `json:"errors"`
+	FreshInput int     `json:"freshInput"`
+	Cached     int     `json:"cached"`
+	Output     int     `json:"output"`
+	ListUSD    float64 `json:"listUsd"`
+	Charged    float64 `json:"charged"`
+	// Unpriced counts requests whose model has no price (not in the sums).
+	Unpriced int                     `json:"unpriced"`
+	Models   map[string]*WindowModel `json:"models"`
+}
+
+// WindowModel is one model's share of a window.
+type WindowModel struct {
+	Requests   int     `json:"requests"`
+	FreshInput int     `json:"freshInput"`
+	Cached     int     `json:"cached"`
+	Output     int     `json:"output"`
+	ListUSD    float64 `json:"listUsd"`
+	Charged    float64 `json:"charged"`
+}
+
+func inWindow(rec *RequestRecord, accountID string, from, to time.Time) bool {
+	return rec.AccountID == accountID && !rec.Time.Before(from) && !rec.Time.After(to)
+}
+
+// BuildWindowTotals sums accountID's requests with from <= time <= to.
+func BuildWindowTotals(recs []RequestRecord, accountID string, from, to time.Time, cost CostFunc) *WindowTotals {
+	w := &WindowTotals{Models: map[string]*WindowModel{}}
+	for i := range recs {
+		rec := &recs[i]
+		if !inWindow(rec, accountID, from, to) {
+			continue
+		}
+		w.Requests++
+		if rec.Status < 200 || rec.Status >= 400 {
+			w.Errors++
+		}
+		m := w.Models[rec.Model]
+		if m == nil {
+			m = &WindowModel{}
+			w.Models[rec.Model] = m
+		}
+		fresh := freshInput(rec.Tokens)
+		m.Requests++
+		w.FreshInput += fresh
+		m.FreshInput += fresh
+		w.Cached += rec.Tokens.Cached
+		m.Cached += rec.Tokens.Cached
+		w.Output += rec.Tokens.Output
+		m.Output += rec.Tokens.Output
+		if cost == nil {
+			continue
+		}
+		list, charged, known := cost(rec)
+		if !known {
+			if rec.Tokens.Input+rec.Tokens.Output > 0 {
+				w.Unpriced++
+			}
+			continue
+		}
+		w.ListUSD += list
+		m.ListUSD += list
+		w.Charged += charged
+		m.Charged += charged
+	}
+	return w
+}
+
+// WindowRecords returns accountID's requests with from <= time <= to,
+// newest first.
+func WindowRecords(recs []RequestRecord, accountID string, from, to time.Time) []RequestRecord {
+	var out []RequestRecord
+	for i := range recs {
+		if inWindow(&recs[i], accountID, from, to) {
+			out = append(out, recs[i])
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
+	return out
+}

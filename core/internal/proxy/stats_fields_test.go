@@ -24,7 +24,9 @@ func slowStreamUpstream(t *testing.T) *httptest.Server {
 		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"o\"}}]}\n\n")
 		w.(http.Flusher).Flush()
 		time.Sleep(30 * time.Millisecond)
-		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":40,\"total_tokens\":140}}\n\ndata: [DONE]\n\n")
+		// Real chunks carry id/object/created/model (the proxy parses usage
+		// once 256 bytes have streamed).
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-0123456789abcdef\",\"object\":\"chat.completion.chunk\",\"created\":1765800000,\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":40,\"total_tokens\":140}}\n\ndata: [DONE]\n\n")
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -169,5 +171,22 @@ func TestFirstTokenOnTranslatedResponsesStream(t *testing.T) {
 	}
 	if rec := lastRecord(t, st); rec.FirstTokenMS < 500 {
 		t.Fatalf("firstTokenMs = %d, want >= 500 (response.created is not a token)", rec.FirstTokenMS)
+	}
+}
+
+// A logged request stores what the provider charges: list price × the
+// Open-Design credit multiplier (here 100 input + 40 output tokens of
+// deepseek-v4.1-flash at $0.15/$0.60 per 1M × 0.5), not the old flat
+// $0.50 per 1M fallback.
+func TestRecordStoresProviderChargedCost(t *testing.T) {
+	never, _ := peak.Parse(nil, nil)
+	h, _, st := statsHarness(t, never)
+	body := chatWith("deepseek-v4.1-flash", "You are an AI agent running in OpenCode.", "work", true)
+	if status, b, _ := sessionPost(t, h.ts.URL, "ses_c", "", body); status != 200 {
+		t.Fatalf("status %d: %s", status, b)
+	}
+	want := (100*0.15 + 40*0.60) / 1e6 * 0.5
+	if got := lastRecord(t, st).EstimatedCost; got < want*0.999 || got > want*1.001 {
+		t.Fatalf("estimatedCost = %.9f, want %.9f (record %+v)", got, want, lastRecord(t, st))
 	}
 }

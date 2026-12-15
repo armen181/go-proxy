@@ -20,6 +20,8 @@ import (
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/peak"
+	"github.com/goproxy/goproxy-core/internal/pricing"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
@@ -553,7 +555,19 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			prices = live.Prices
 		}
 	}
-	rec.EstimatedCost = estimateCost(model, tokens, prices)
+	// What the provider charges against the plan (list price, DeepSeek peak
+	// doubling where charged, Open-Design credit multipliers); models
+	// without a price keep the conservative flat estimate.
+	sched, ok := s.peakSchedule()
+	if !ok {
+		sched = peak.DeepSeek()
+	}
+	pr := pricing.Pricer{Prices: pricing.Table(prices), Peak: sched}
+	if _, charged, known := pr.Cost(config.ProviderKind(rec.Provider), model, tokens, start); known {
+		rec.EstimatedCost = charged
+	} else {
+		rec.EstimatedCost = estimateCost(model, tokens, prices)
+	}
 	if finalErr != nil {
 		rec.Error = finalErr.Error()
 	}

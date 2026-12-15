@@ -26,7 +26,13 @@ func DefaultPriceTable() PriceTable {
 		"qwen3.6-plus":      {Model: "qwen3.6-plus", In: 0.50, Out: 3.00, CacheRead: 0.05, CacheWrite: 0.625, U: 60},
 		"deepseek-v4-pro":   {Model: "deepseek-v4-pro", In: 0.435, Out: 0.87, CacheRead: 0.003625, U: 15},
 		"deepseek-v4-flash": {Model: "deepseek-v4-flash", In: 0.14, Out: 0.28, CacheRead: 0.0028, U: 60},
-		"hy3":               {Model: "hy3", In: 0.14, Out: 0.58, CacheRead: 0.035, U: 60},
+		// DeepSeek V4.1 Flash (+ the 1214 build Open-Design serves it as):
+		// list prices from the Command Code GOAT catalog; peak hours double
+		// input/output where the provider charges peak (see internal/pricing).
+		"deepseek-v4.1-flash":          {Model: "deepseek-v4.1-flash", In: 0.15, Out: 0.60, CacheRead: 0.003, U: 60},
+		"deepseek-v4.1-flash-1214":     {Model: "deepseek-v4.1-flash-1214", In: 0.15, Out: 0.60, CacheRead: 0.003, U: 60},
+		"deepseek-v4-flash-vision-exp": {Model: "deepseek-v4-flash-vision-exp", In: 0.14, Out: 0.28, CacheRead: 0.0028, U: 60},
+		"hy3":                          {Model: "hy3", In: 0.14, Out: 0.58, CacheRead: 0.035, U: 60},
 	}
 }
 

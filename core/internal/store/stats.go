@@ -168,6 +168,9 @@ type StatsQuery struct {
 	Since time.Time
 	// UserID keeps only that user's requests (empty = all users).
 	UserID string
+	// Cost, when set, re-prices every record (replacing the EstimatedCost
+	// stored when it was logged, which older builds got wrong).
+	Cost func(rec *RequestRecord) float64
 }
 
 // Speed-sample thresholds: tiny replies and sub-quarter-second generations
@@ -315,6 +318,11 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 		}
 		if q.UserID != "" && rec.UserID != q.UserID {
 			continue
+		}
+		if q.Cost != nil {
+			r := *rec
+			r.EstimatedCost = q.Cost(rec)
+			rec = &r
 		}
 		if rec.FirstTokenMS > 0 && (s.MeasuredSince == nil || rec.Time.Before(*s.MeasuredSince)) {
 			t := rec.Time
