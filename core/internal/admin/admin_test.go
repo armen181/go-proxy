@@ -952,8 +952,9 @@ func TestAdminStateModelCatalogOffline(t *testing.T) {
 	if !ok || len(tiers) != 1 {
 		t.Fatalf("offline deepseek-v4-flash tiers = %v, want 1", flash["tiers"])
 	}
-	if tiers[0].(map[string]any)["in"] != 0.14 {
-		t.Fatalf("offline deepseek-v4-flash in = %v, want 0.14", tiers[0].(map[string]any)["in"])
+	// Corrected shipped row (Task 30): Command Code GOAT 0.15 / 0.60.
+	if tiers[0].(map[string]any)["in"] != 0.15 {
+		t.Fatalf("offline deepseek-v4-flash in = %v, want 0.15", tiers[0].(map[string]any)["in"])
 	}
 }
 

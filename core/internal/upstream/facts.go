@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/pricing"
 )
 
 // catalogFacts adapts one decoded Catalog to config.FactsSource. Entries are
@@ -86,6 +88,35 @@ func factsOfModel(m CatalogModel, label string) config.Facts {
 func setLiveFactsSink(p config.ProviderKind) func(*Catalog) {
 	return func(cat *Catalog) {
 		config.SetLiveFacts(p, FactsFromCatalog(cat))
+		pricing.SetLiveCatalog(p, catalogPrices(cat))
+	}
+}
+
+// catalogPrices adapts one decoded Catalog to pricing.LiveSource. The request's
+// context tier picks the input and output rates (Rate.At); a catalog that
+// publishes multipliers gives the time factor (Cost.FactorAt), which replaces
+// the built-in peak doubling. An entry without a price sheet is not priced.
+func catalogPrices(cat *Catalog) pricing.LiveSource {
+	sheets := make(map[string]*Cost, len(cat.Models))
+	for _, m := range cat.Models {
+		if m.Cost != nil {
+			sheets[bareKey(m.ID)] = m.Cost
+		}
+	}
+	return func(model string, contextTokens int, at time.Time) (pricing.LivePrice, bool) {
+		c, ok := sheets[bareKey(model)]
+		if !ok {
+			return pricing.LivePrice{}, false
+		}
+		in, out := c.Input.At(contextTokens), c.Output.At(contextTokens)
+		lp := pricing.LivePrice{
+			Input:  pricing.LiveRate{Price: in.Price, CacheRead: in.CacheRead, CacheWrite: in.CacheWrite},
+			Output: pricing.LiveRate{Price: out.Price, CacheRead: out.CacheRead, CacheWrite: out.CacheWrite},
+		}
+		if len(c.Multipliers) > 0 {
+			lp.Factor = c.FactorAt(at)
+		}
+		return lp, true
 	}
 }
 
