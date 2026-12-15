@@ -44,6 +44,7 @@ type PickResult struct {
 // account mirrors accounts.Account with everything the picker needs, kept
 // immutable inside a snapshot.
 type account struct {
+	name          string
 	enabled       bool
 	invalid       bool
 	cooldownUntil time.Time
@@ -117,6 +118,7 @@ func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule,
 	}
 	for _, a := range list {
 		s.accounts[a.ID] = account{
+			name:          a.Name,
 			enabled:       a.Enabled,
 			invalid:       a.Invalid,
 			cooldownUntil: a.CooldownUntil,
@@ -381,8 +383,7 @@ func (r *Router) Pick(model string) PickResult {
 			return PickResult{AccountID: id, GroupID: s.groupOf[id], BestEffort: true}
 		}
 	}
-	return PickResult{Error: synthesizedLimit(s, candidates,
-		fmt.Sprintf("All accounts for model %q are at their usage limit.", model))}
+	return PickResult{Error: exhaustedError(s, model, candidates)}
 }
 
 // eligible is the strict rule: enabled, healthy, fresh data, every window below
@@ -418,6 +419,63 @@ func (r *Router) softEligible(s *snapshot, a account) bool {
 		return true
 	}
 	return !a.quota.HardLimited()
+}
+
+// ExhaustedError builds the single error a client sees when every candidate
+// account for model is benched or out of quota: it names the account that
+// comes back first and when, and never carries upstream wording (such as
+// "insufficient_balance"). Status 429 + GoUsageLimitError keep existing
+// clients parsing it as a usage limit.
+func (r *Router) ExhaustedError(model string, candidates []string) *upstream.Error {
+	return exhaustedError(r.cur.Load(), model, candidates)
+}
+
+func exhaustedError(s *snapshot, model string, candidates []string) *upstream.Error {
+	now := time.Now()
+	var next time.Time
+	var nextName string
+	consider := func(t time.Time, name string) {
+		if t.After(now) && (next.IsZero() || t.Before(next)) {
+			next, nextName = t, name
+		}
+	}
+	for _, id := range candidates {
+		a, ok := s.accounts[id]
+		if !ok || !a.enabled || a.invalid {
+			continue // never comes back on its own
+		}
+		consider(a.cooldownUntil, a.name)
+		if !a.quotaAdvisory && a.quota.HardLimited() {
+			consider(a.quota.EarliestReset(), a.name)
+		}
+	}
+	msg := fmt.Sprintf("All accounts for %q are out of quota or rate-limited.", model)
+	secs := 3600
+	if !next.IsZero() {
+		d := next.Sub(now)
+		msg += fmt.Sprintf(" Next available: %s at %s (in %s).", nextName, next.UTC().Format("2006-01-02 15:04 UTC"), humanDuration(d))
+		secs = int(d.Seconds())
+		if secs < 60 {
+			secs = 60
+		}
+	}
+	return &upstream.Error{
+		StatusCode:     429,
+		Type:           "GoUsageLimitError",
+		Message:        msg,
+		LimitName:      "monthly",
+		RetryAfterSecs: secs,
+	}
+}
+
+// humanDuration renders d rounded to the minute without the trailing "0s"
+// ("1m", "95h59m"); under a minute is "<1m".
+func humanDuration(d time.Duration) string {
+	d = d.Round(time.Minute)
+	if d < time.Minute {
+		return "<1m"
+	}
+	return strings.TrimSuffix(d.String(), "0s")
 }
 
 // synthesizedLimit builds the 429 error the proxy returns to opencode when no
