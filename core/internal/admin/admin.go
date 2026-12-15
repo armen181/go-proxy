@@ -111,10 +111,16 @@ type Options struct {
 }
 
 // Server is the admin HTTP server.
+// maxEventSubscribers caps concurrent /api/events streams.
+const maxEventSubscribers = 32
+
 type Server struct {
-	opts     Options
-	handler  http.Handler
-	log      *log.Logger
+	opts    Options
+	handler http.Handler
+	log     *log.Logger
+	// sseSlots is the SSE subscriber semaphore (created on first use).
+	sseOnce  sync.Once
+	sseSlots chan struct{}
 	sessions *sessionStore
 	// webhookMu serializes rebuildWebhook (settings PUT vs config import can
 	// run concurrently; both stop/replace opts.WebhookNotifier).
@@ -881,9 +887,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	// Cap SSE subscribers: each connection is a goroutine + bus subscription,
 	// and the initial snapshot does upstream fetches — an unbounded count is a
-	// self-inflicted DoS vector.
-	if s.opts.Bus.Subscribers() >= 32 {
-		http.Error(w, "too many event subscribers", http.StatusTooManyRequests)
+	// self-inflicted DoS vector. The slot is taken atomically (check and take
+	// in one step), so concurrent connects cannot overshoot the cap.
+	s.sseOnce.Do(func() { s.sseSlots = make(chan struct{}, maxEventSubscribers) })
+	select {
+	case s.sseSlots <- struct{}{}:
+		defer func() { <-s.sseSlots }()
+	default:
+		http.Error(w, "too many event subscribers", http.StatusServiceUnavailable)
 		return
 	}
 	h := w.Header()
@@ -1718,6 +1729,10 @@ func (s *Server) handleReplayRequest(w http.ResponseWriter, r *http.Request, id 
 		return
 	}
 	rec, err := s.opts.Proxy.ReplayRequest(body)
+	if errors.Is(err, store.ErrBodyRedacted) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
@@ -2016,9 +2031,12 @@ func (s *Server) handleStatsTimeseries(w http.ResponseWriter, r *http.Request) {
 	}
 	bucket := time.Hour
 	if v := q.Get("bucket"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			bucket = d
+		d, err := time.ParseDuration(v)
+		if err != nil || d < time.Second {
+			http.Error(w, "bucket must be a duration of at least 1s", http.StatusBadRequest)
+			return
 		}
+		bucket = d
 	}
 	recs := s.recentRequests(0)
 	ts := store.BuildUserTimeSeries(recs, since, userID, model, bucket)

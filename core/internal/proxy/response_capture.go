@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"github.com/goproxy/goproxy-core/internal/config"
 	"net/http"
 	"sync"
 )
@@ -42,22 +43,20 @@ func NewResponseCapture() *ResponseCapture {
 }
 
 // Enabled reports whether response capture is on (live setting).
-func (s *Server) captureResponsesEnabled() bool {
-	if s.opts.Live == nil {
-		return false
-	}
-	return s.opts.Live().Settings.CaptureResponses
+func captureResponsesEnabled(snap *config.Config) bool {
+	return snap != nil && snap.Settings.CaptureResponses
 }
 
 // captureResponse stores one response in the ring (no-op when the id is
 // empty — requests that never got a capture id are not inspectable anyway).
 // When redaction is enabled the stored body is scrubbed first.
 func (s *Server) captureResponse(id string, status int, ct string, body []byte, truncated bool) {
-	if id == "" || !s.captureResponsesEnabled() || len(body) == 0 {
+	snap := s.liveCfg()
+	if id == "" || !captureResponsesEnabled(snap) || len(body) == 0 {
 		return
 	}
 	stored := body
-	if r := s.redactor(); r != nil {
+	if r := s.redactor(snap); r != nil {
 		stored = []byte(r.Redact(string(body)))
 	}
 	s.Responses.Put(CapturedResponse{

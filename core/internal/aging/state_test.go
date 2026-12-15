@@ -308,6 +308,11 @@ func TestStateTTLExpiry(t *testing.T) {
 	if err := os.Chtimes(old, past, past); err != nil {
 		t.Fatalf("chtimes: %v", err)
 	}
+	// Expiry runs at most once a minute; the first write above used up that
+	// slot, so the next expiry pass is due a minute later.
+	s.mu.Lock()
+	s.lastExpire = time.Time{}
+	s.mu.Unlock()
 	// The next write triggers expiry.
 	if !s.MaybeRetain(strings.Repeat("q", 40<<10)) {
 		t.Fatalf("retain b failed")

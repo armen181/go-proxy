@@ -233,24 +233,25 @@ func (s *Store) SetBodiesMax(mb int) error {
 	if mb <= 0 {
 		max = DefaultMaxBodiesBytes
 	}
-	if s.Bodies == nil {
-		return nil
-	}
-	if err := s.Bodies.Close(); err != nil {
-		return err
-	}
 	s.mu.Lock()
+	cur := s.Bodies
 	retention := s.bodiesRetention
 	s.mu.Unlock()
+	if cur == nil {
+		return nil
+	}
 	if retention <= 0 {
 		retention = DefaultBodiesRetention
 	}
+	// Open the replacement first: if that fails the live log keeps serving.
 	l, err := NewRequestLogWithRetention(filepath.Join(s.dataDir, "request_bodies.log"), max, retention)
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
 	s.Bodies = l
-	return nil
+	s.mu.Unlock()
+	return cur.Close()
 }
 
 // BodyRecord is one captured request body (M2). It lives in the separate
@@ -264,7 +265,18 @@ type BodyRecord struct {
 	Path string `json:"path"`
 	// RequestJSON is the raw request body as received (up to the 32 MB cap).
 	RequestJSON []byte `json:"requestJson"`
+	// RouteModel is the provider-scoped model id the request was routed with
+	// (for example "open-design/deepseek-v4.1-flash"). A replay re-pins to it.
+	// Empty for records written before this field existed.
+	RouteModel string `json:"routeModel,omitempty"`
+	// Redacted marks a stored body that the redactor changed. It is not what
+	// the client sent, so it cannot be replayed (ErrBodyRedacted).
+	Redacted bool `json:"redacted,omitempty"`
 }
+
+// ErrBodyRedacted is returned when a replay is requested for a body whose
+// stored copy was redacted.
+var ErrBodyRedacted = errors.New("body was redacted; replay unavailable")
 
 // AppendBody writes one captured request body to the bodies ring.
 func (s *Store) AppendBody(rec BodyRecord) error {

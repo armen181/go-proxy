@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/store"
 )
 
@@ -48,12 +49,8 @@ func newCacheGuardTurn(r *http.Request, body []byte) *cacheGuardTurn {
 	return g
 }
 
-func (s *Server) cacheGuardOn() bool {
-	if s.opts.Live == nil {
-		return true
-	}
-	cfg := s.opts.Live()
-	return cfg == nil || cfg.Settings.CacheGuardOn()
+func cacheGuardOn(snap *config.Config) bool {
+	return snap == nil || snap.Settings.CacheGuardOn()
 }
 
 // observeCacheGuard feeds a finished request to the watcher and announces a

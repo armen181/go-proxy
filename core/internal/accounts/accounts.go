@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -923,9 +924,11 @@ func (r *Registry) RestoreState(snaps []SnapshotAccount) {
 	r.lockW()
 	for _, s := range snaps {
 		if a, ok := r.accounts[s.ID]; ok && a.Quota.IsZero() {
-			a.Quota = s.Quota
-			a.QuotaAdvisory = s.QuotaAdvisory || s.Quota.Advisory
-			a.State = s.State
+			a.Quota = clampUsage(s.Quota)
+			// The advisory (control-plane) reading is only ever meaningful
+			// for open-design accounts.
+			a.QuotaAdvisory = a.Provider == config.ProviderOpenDesign && (s.QuotaAdvisory || s.Quota.Advisory)
+			a.State = knownState(s.State)
 			if !s.CooldownUntil.IsZero() && s.CooldownUntil.After(time.Now()) {
 				a.CooldownUntil = s.CooldownUntil
 				a.CooldownManual = s.CooldownManual
@@ -940,6 +943,34 @@ func (r *Registry) RestoreState(snaps []SnapshotAccount) {
 	}
 	r.mu.Unlock()
 	r.notify()
+}
+
+// knownState keeps a restored state only when it is one of the known values.
+func knownState(st quota.State) quota.State {
+	for _, k := range quota.AllStates {
+		if st == k {
+			return st
+		}
+	}
+	return quota.StateUnknown
+}
+
+// clampUsage bounds every window percent to [0, 100] (NaN becomes 0).
+func clampUsage(u quota.Usage) quota.Usage {
+	u.Rolling.Percent = clampPct(u.Rolling.Percent)
+	u.Weekly.Percent = clampPct(u.Weekly.Percent)
+	u.Monthly.Percent = clampPct(u.Monthly.Percent)
+	return u
+}
+
+func clampPct(p float64) float64 {
+	switch {
+	case math.IsNaN(p) || p < 0:
+		return 0
+	case p > 100:
+		return 100
+	}
+	return p
 }
 
 var _ quota.PollerSource = (*Registry)(nil)

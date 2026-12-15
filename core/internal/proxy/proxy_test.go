@@ -212,7 +212,7 @@ func setupServer(t *testing.T, srv *Server) *httptest.Server {
 	return ts
 }
 
-func doChat(t *testing.T, url, body string) *http.Response {
+func doChat(t testing.TB, url, body string) *http.Response {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, url+"/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

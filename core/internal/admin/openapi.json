@@ -2190,8 +2190,8 @@
               }
             }
           },
-          "429": {
-            "description": "Too many subscribers.",
+          "503": {
+            "description": "Too many subscribers (32 concurrent event streams).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3386,6 +3386,22 @@
                           "type": "string"
                         }
                       }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The captured body was redacted; replay unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "description": "Error message (some endpoints return an object with type/message)"
                     }
                   }
                 }
@@ -5379,6 +5395,22 @@
                           "type": "string"
                         }
                       }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed bucket, or a bucket below 1s.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "description": "Error message (some endpoints return an object with type/message)"
                     }
                   }
                 }
