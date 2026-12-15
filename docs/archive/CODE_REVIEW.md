@@ -1,5 +1,7 @@
 # GoProxy — Code Review: Issues & Suggestions
 
+> **Archived.** Moved to `docs/archive/` in the docs cleanup. Historical notes; not maintained. Current state: `AGENTS.md`, `docs/architecture.md`, `docs/runbook.md`.
+
 > Static analysis of `core/` (Go daemon, ~30.5k LOC) and `app/` (Flutter
 > desktop, ~4.7k LOC). 2026-08-19. Findings cite `file:line` for
 > verification. Nothing was modified. `go`/`flutter` toolchains were not
@@ -18,8 +20,8 @@
 `POST /api/import/config` (`core/internal/admin/admin.go:1491`).
 
 ```go
-DefaultAdminUsername = "Armen"
-DefaultAdminPassword = "AaRrMm$$882552"
+DefaultAdminUsername = "<redacted>"
+DefaultAdminPassword = "<redacted>"
 ```
 
 - `Normalize()` runs on **every** config load and seeds these credentials
@@ -436,7 +438,7 @@ crash-safe event handling, real restart backoff, daemon adoption).
 - **BUGS.md:** append verified entries from this review (B1's format works
   well — keep it).
 - **Secrets hygiene:** never ship default credentials; consider `git
-  filter-repo` for history cleanup of `AaRrMm$$882552`.
+  filter-repo` for history cleanup of `<redacted>`.
 
 ## 7. What checked out clean
 

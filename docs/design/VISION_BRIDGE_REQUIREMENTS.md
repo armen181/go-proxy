@@ -1,5 +1,7 @@
 # Vision Bridge — Integration Requirements for GoProxy
 
+> **Status:** historical requirements (2026). Parts are implemented; the code is the reference. Verify against the code before relying on this document.
+
 > How to bring codex-router's vision bridge (the "read images for text-only
 > models" feature) into GoProxy. This is a **requirements + design** document
 > derived from a deep investigation of:

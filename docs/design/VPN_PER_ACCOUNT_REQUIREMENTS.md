@@ -1,10 +1,12 @@
 # Per-Account VPN (NordVPN, NetNS Isolated) — Requirements
 
+> **Status:** partly superseded: the NetNS design was replaced by per-account Docker containers (`docs/adr/0002-vpn-docker-vs-netns.md`).
+
 > Goal: each *account* (not provider) gets its own egress IP via NordVPN. Host PC network untouched. Max 3 tunnels simultaneously, only for accounts that are actually routable (enabled, not rate-limited, has routing).
 
 Source files:
 - OVPN (4): `/home/armen/Desktop/us9155.nordvpn.com.udp_2.6.ovpn` (2.56.190.59), `us9154` (2.56.190.52), `uk812` (77.81.191.3), `uk765` (89.35.28.131) — all `proto udp`, `auth-user-pass` bare → needs service creds file.
-- Nord creds: `armen.181@gmail.com` / `AaRrMm$$882552` (service creds; treat as Nord service username/password, encrypted at rest).
+- Nord creds: `<nord-username>` / `<redacted>` (service creds; treat as Nord service username/password, encrypted at rest).
 - Accounts (3 today): `command.181` (`commandcode`), `akna` (`commandcode`), `hovhannis` (`opencode`) — from `~/.config/goproxy/config.json` `accounts[]`. Providers are `opencode` / `commandcode`, but routing is per-account.
 
 ---

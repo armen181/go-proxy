@@ -1,5 +1,7 @@
 # What else from codex-router to use in GoProxy
 
+> **Archived.** Moved to `docs/archive/` in the docs cleanup. Historical notes; not maintained. Current state: `AGENTS.md`, `docs/architecture.md`, `docs/runbook.md`.
+
 > Beyond the Command Code integration itself (see
 > [COPY_CODEX_ROUTER.md](./COPY_CODEX_ROUTER.md)), codex-router has a broad
 > feature set worth mining. This file catalogs the reusable ideas, mapped to

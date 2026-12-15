@@ -1,5 +1,7 @@
 # Tool-Result Aging — Integration Requirements for GoProxy
 
+> **Status:** historical requirements (2026). Parts are implemented; the code is the reference. Verify against the code before relying on this document.
+
 > How to port codex-router's **tool-result aging** (compaction of old, large
 > tool outputs that get replayed and re-billed on every turn) into GoProxy.
 > Requirements + design derived from a deep investigation of:

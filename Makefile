@@ -5,7 +5,7 @@ GO ?= go
 CORE_DIR := core
 DEB_SCRIPT := packaging/linux/build-deb.sh
 
-.PHONY: core core-test core-clean linux-deb clean check fmt-check vet test-race test-offline
+.PHONY: core core-test core-clean linux-deb clean check fmt-check vet test-race test-offline docs-check
 
 core:
 	cd $(CORE_DIR) && $(GO) build -trimpath -ldflags '-s -w' -o goproxyd ./cmd/goproxyd
@@ -19,7 +19,11 @@ linux-deb:
 # Tray package needs the ayatana shim (see core/internal/tray/pkgconfig).
 TRAY_ENV = PKG_CONFIG_PATH=$(CURDIR)/core/internal/tray/pkgconfig CGO_CFLAGS=-I/tmp/ayatana-compat
 
-check: fmt-check vet test-race
+check: fmt-check vet test-race docs-check
+
+# Checks AGENTS.md against the tree; set OLD_SECRET to also scan for a leaked literal.
+docs-check:
+	@bash scripts/check-docs.sh
 
 fmt-check:
 	@test -z "$$(gofmt -l core)" || (gofmt -l core; exit 1)

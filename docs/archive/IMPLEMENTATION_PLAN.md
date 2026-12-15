@@ -1,5 +1,7 @@
 # GoProxy — Implementation Plan
 
+> **Archived.** Moved to `docs/archive/` in the docs cleanup. Historical notes; not maintained. Current state: `AGENTS.md`, `docs/architecture.md`, `docs/runbook.md`.
+
 > Sequential execution plan for the FEATURES.md backlog. Each feature is
 > implemented, tested (Go + Flutter), and verified before the next starts.
 > The order below is the agreed sequence.

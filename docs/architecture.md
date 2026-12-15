@@ -1,13 +1,17 @@
-# GoProxy — OpenCode Go Subscription Proxy
+# GoProxy architecture
 
-> Multi-account manager + smart routing proxy for **OpenCode Go** subscriptions,
-> with a system-tray desktop app (clock icon) showing live quotas and configuration.
-> Configure opencode **once** → the proxy swaps/rotates your subscriptions behind it.
-
-- **Status:** Design (v1)
-- **Date:** 2026-08-16
-- **Folder:** `go-proxy/`
-- **Target platforms:** Windows, macOS, Linux
+> **Status (read first):** this file began as the 2026-08 design document for the
+> OpenCode Go proxy. It is kept for the design rationale. The current state is:
+> - Two more providers now exist: Command Code GOAT (section 15) and Open-Design.
+>   The current provider table is in `AGENTS.md`.
+> - The Flutter desktop app was removed; the web UI is embedded in the daemon
+>   (`docs/adr/0001-web-ui-replaces-flutter.md`).
+> - Where this file disagrees with the code, the code wins. Sections 2, 5.1
+>   (listener), 8 (security, superseded by `SECURITY.md`), 12 (price table) and
+>   9 (opencode setup) are historical; use `AGENTS.md` and `docs/runbook.md`.
+> - Sections 3, 10 and 11 mention Flutter; that was the original plan and was
+>   replaced by the embedded web UI (ADR 0001).
+> - Operator steps are in `docs/runbook.md`; the phone API is in `docs/API.md`.
 
 ---
 
@@ -143,38 +147,38 @@ Other known upstream errors: `401 {"error":{"type":"AuthError","message":"Missin
 
 ```
 go-proxy/
-├── ARCHITECTURE.md            # this file
-├── core/                      # Go proxy core (module: github.com/<user>/goproxy-core)
-│   ├── cmd/goproxyd/main.go   # daemon entry (proxy + admin API)
-│   ├── internal/
-│   │   ├── config/            # encrypted JSON config load/save/migrate
-│   │   ├── accounts/          # account registry, keyring-lite (encryption)
-│   │   ├── quota/             # usage poller, window state machine
-│   │   ├── router/            # eligibility, pinning, fallback chains, cooldowns
-│   │   ├── proxy/             # HTTP handlers, streaming tee, auth rewrite, retry
-│   │   ├── upstream/          # opencode.ai/zen/go client (models/usage/inference)
-│   │   ├── admin/             # REST API + SSE for the UI
-│   │   └── store/             # state persistence (requests log, snapshots)
-│   └── testdata/              # recorded upstream fixtures
-├── app/                       # Flutter desktop app (goproxy_app)
-│   ├── lib/
-│   │   ├── core/              # api_client (REST+SSE), sidecar manager, models
-│   │   ├── features/
-│   │   │   ├── dashboard/     # quota cards, live updates
-│   │   │   ├── accounts/      # CRUD, ordering, test button
-│   │   │   ├── routing/       # model pinning UI
-│   │   │   └── settings/      # port, threshold, polling, autostart
-│   │   ├── tray/              # tray icon + menu, popup positioning
-│   │   └── main.dart
-│   ├── windows/ macos/ linux/ # platform runners
-│   └── assets/icon/           # clock icon set (+ state-tinted variants)
-├── packaging/                 # NSIS/wix, .app scripts, .deb/AppImage, autostart
-└── scripts/
+├── AGENTS.md                  # guide for contributors and coding agents
+├── README.md                  # user-facing overview and quick start
+├── SECURITY.md                # threat model, reporting
+├── goproxy.sh                 # build / run / start / stop helper
+├── Makefile                   # make check (fmt, vet, race tests, docs check)
+├── core/                      # Go module github.com/goproxy/goproxy-core
+│   ├── cmd/goproxyd/          # daemon: proxy listener, admin listener, flags
+│   ├── cmd/goproxy-tray/      # optional tray + push-to-talk (cgo)
+│   ├── cmd/measure-aging/     # measurement tool
+│   └── internal/
+│       ├── proxy/             # hot path: routing, retry, translators, cache guard
+│       ├── router/            # immutable snapshot router (Candidates, Pick)
+│       ├── accounts/          # provider-aware registry, cooldowns, usage application
+│       ├── quota/             # usage model and poller
+│       ├── upstream/          # OpenCode, Command Code, Open-Design clients; catalogs
+│       ├── config/            # Config, Settings, Normalize/Validate, envelope crypto, prices, facts
+│       ├── admin/             # admin REST + SSE, web login, device tokens, OpenAPI
+│       ├── web/               # embedded SPA (vanilla JS)
+│       ├── store/             # request / body rings, state.json
+│       ├── users/ pricing/ peak/ sessions/ cachewatch/ aging/ vision/ notify/
+│       ├── netguard/          # Host / Origin guard, allowed local addresses
+│       ├── vpn/               # per-account Docker VPN egress (+ legacy netns)
+│       └── stt/, tray/        # dictation and tray support
+├── docs/                      # see docs/README section in AGENTS.md
+└── packaging/                 # linux (deb, AppImage), macos, windows scripts
 ```
 
 Tech choices:
-- **Go ≥ 1.22**, stdlib `net/http` + `httputil` only where helpful; no heavy frameworks. `github.com/99designs/keyring` NOT used (per decision: encrypted file instead of OS keychain). Encryption: `x/crypto/argon2` (KDF) + `crypto/aes` GCM.
-- **Flutter ≥ 3.24 desktop**: `tray_manager` (tray icon Win/mac/Linux), `window_manager` (frameless popup placement), `flutter_riverpod` (state), `dio` (REST), `eventsource`-style SSE client, `intl` (countdowns). Optional `package_info_plus`, `launch_at_startup`.
+- **Go 1.24** (`core/go.mod`). Standard library plus `golang.org/x/crypto`
+  (Argon2id, AES-GCM) and the tray/dictation dependencies.
+- Config encryption: `x/crypto/argon2` (KDF) + `crypto/aes` GCM, no OS keychain.
+- Web UI: vanilla JavaScript embedded with `go:embed`. No build step.
 
 ---
 
@@ -267,52 +271,6 @@ Base: `http://127.0.0.1:4881` (separate port; token-authenticated with a session
 
 ---
 
-## 6. Flutter App — Detailed Design
-
-### 6.1 Tray behavior (the clock icon)
-- Icon: clock glyph. **State tinting**: green = ≥1 account healthy; amber = all healthy accounts ≥ threshold; red = all rate-limited (overlay badge + count of healthy accounts on hover tooltip).
-- Tooltip: `GoProxy — 2/3 accounts healthy · next reset in 3h 12m`.
-- **Left-click → toggle popup window** anchored near the tray icon (platform-specific corner logic; `window_manager` frameless, always-on-top while open, closes on focus loss). Right-click → native menu: *Show dashboard*, *Active account: X → switch submenu*, *Re-check quotas*, *Pause routing* (kill-switch: stop proxying), *Quit*.
-
-### 6.2 Popup UI (single window, 4 tabs, ~900×640)
-
-**Tab 1 — Dashboard (default)**
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│ GoProxy              ● Proxy running :4880      [Re-check] [Settings]│
-├──────────────────────────────────────────────────────────────────────┤
-│  ACCOUNT: Work (wrk_01KY…)                          [active ●]  ⋮   │
-│  5-hour   ▓▓▓▓▓▓▓░░░░░░░░░░░░░  43%  ($5.2/$12)   resets 2h 40m    │
-│  Weekly   ▓▓▓▓░░░░░░░░░░░░░░░░  26%  ($7.8/$30)   resets Mon 00:00 │
-│  Monthly  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░  92%  ($55/$60)    resets Aug 25    │
-│  Models: kimi-k3 → this · qwen3.8-max → this · +17 via global order │
-├──────────────────────────────────────────────────────────────────────┤
-│  ACCOUNT: Personal (wrk_02AB…)              [rate-limited ⛔]   ⋮   │
-│  Monthly  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓ 100%               resets in 9 d   │
-├──────────────────────────────────────────────────────────────────────┤
-│  Live: 14:22:03 kimi-k3 → Work ✓ 2.1s · 1,204 tk                    │
-└──────────────────────────────────────────────────────────────────────┘
-```
-- One card per account; three quota bars (5h / weekly / monthly) with %, $-of-$ where estimable, and reset countdown.
-- Color semantics per bar: <80% green, 80–98% amber, ≥98%/rate-limited red.
-- "Active" badge = account the router currently prefers for un-pinned models; manual override via ⋮ menu (*Make preferred*, *Pause*, *Re-check*).
-- Bottom live line = last request (stream from SSE), click → full request log list.
-
-**Tab 2 — Accounts**: list w/ drag-reorder (priority); add wizard: *Name → paste API key → Test connection (shows workspace ID + current usage) → Save*; edit/delete; masked keys `sk_…abcd` with reveal toggle.
-
-**Tab 3 — Routing**: table `model | chain`. Model list = live catalog (`/v1/models`) + current pins. Edit a row → ordered multi-select of accounts. Shows which protocol each model uses (chip: `responses` / `chat` / `messages`).
-
-**Tab 4 — Settings**: proxy port, switch threshold slider (default 98%), poll interval, launch-at-login toggle, change config password, export/import config, pause-routing kill switch, core version + logs link.
-
-### 6.3 Sidecar lifecycle
-- App start → spawn `goproxyd` (bundled alongside executable; path resolved per-platform) with `--admin-token <generated>` on stdin. Health-check loop; crash-restart with backoff; app quit → core quit (graceful, `SIGTERM`/`GenerateConsoleCtrlEvent`), optional "keep core running" setting.
-- If launched a second time: focus existing instance (single-instance lock).
-
-### 6.4 State management
-Riverpod controllers mirroring admin API; SSE reduces into `AsyncValue` states; optimistic writes for CRUD; reconnect-with-backoff for SSE (full resync via `GET /api/state` on reconnect).
-
----
-
 ## 7. Failover & Edge Cases
 
 | Case | Behavior |
@@ -332,11 +290,9 @@ Riverpod controllers mirroring admin API; SSE reduces into `AsyncValue` states; 
 
 ## 8. Security
 
-- Proxy binds **127.0.0.1 only**; admin port too. No LAN exposure.
-- Config encrypted at rest: Argon2id(password) → AES-256-GCM; salt + nonce stored alongside; password never persisted. Unlock on app start; core re-encrypts nothing at runtime (keys held in memory only).
-- Admin API needs per-launch token (handoff via stdin), so other local processes can't steer your keys.
-- Keys logged never; request log stores model/latency/status only (prompt bodies never persisted).
-- TLS to upstream only (system trust store).
+Superseded. The current model (LAN bind rules, Host/Origin guard, proxy and
+admin tokens, web login lockout, secret files, capture and redaction) is in
+`SECURITY.md`.
 
 ---
 
@@ -419,10 +375,20 @@ Per-1M-tokens USD; `U` = monthly usage allowance embedded per model:
 | M2 | Quota poller + all 3 endpoint formats + auth rewrite incl. `x-api-key` | full model set works |
 | M3 | Router: threshold, pins+chains, transparent retry on `GoUsageLimitError`, cooldowns via `retry-after` | scripted failover passes |
 | M4 | Admin API + SSE + encrypted config | UI backend complete |
-| M5 | Flutter app: tray + popup + dashboard + accounts CRUD | manual walkthrough on Linux |
+| M5 | ~~Flutter app~~ (superseded by the web UI, ADR 0001) | — |
 | M6 | Routing & settings tabs, request log, notifications | feature-complete |
 | M7 | Packaging (Win/mac/Linux), autostart, CI, docs | installers produced |
 | M8 | Command Code provider: gateway wire conversion, credits-based usage polling, provider picker in the app | verified end-to-end against the live gateway |
+
+---
+
+## 14. Open Questions (non-blocking; defaults chosen above)
+
+1. Default port `4880`/admin `4881` acceptable?
+2. App display name "GoProxy" + clock icon confirmed?
+3. When **all** accounts are limited, should we also offer routing to Zen *free* models as emergency fallback (future v1.1)?
+4. Desktop notification on account switch / all-limited: on by default? (assumed yes)
+5. Keep request log including token counts after 7 days? (assumed rolling 5 MB ring, no long-term retention)
 
 ---
 
@@ -480,10 +446,3 @@ model ids read e.g. `commandcode/deepseek/deepseek-v4-flash`.
 
 ---
 
-## 14. Open Questions (non-blocking; defaults chosen above)
-
-1. Default port `4880`/admin `4881` acceptable?
-2. App display name "GoProxy" + clock icon confirmed?
-3. When **all** accounts are limited, should we also offer routing to Zen *free* models as emergency fallback (future v1.1)?
-4. Desktop notification on account switch / all-limited: on by default? (assumed yes)
-5. Keep request log including token counts after 7 days? (assumed rolling 5 MB ring, no long-term retention)

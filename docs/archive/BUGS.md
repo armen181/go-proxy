@@ -1,5 +1,7 @@
 # GoProxy — Bug Log
 
+> **Archived.** Moved to `docs/archive/` in the docs cleanup. Historical notes; not maintained. Current state: `AGENTS.md`, `docs/architecture.md`, `docs/runbook.md`.
+
 > Live record of investigated bugs: reproduction, root cause, evidence, and
 > proposed fix. Entries are appended as found; fixed entries are marked
 > **fixed (verified)**.

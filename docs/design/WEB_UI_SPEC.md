@@ -1,5 +1,7 @@
 # GoProxy — Web UI (Vanilla JS, daemon-served): Full Replacement Spec
 
+> **Status:** superseded by the embedded web UI (`docs/adr/0001-web-ui-replaces-flutter.md`). References to Flutter are historical.
+
 > Complete specification for replacing the Flutter desktop UI with a
 > **vanilla HTML/CSS/JS single-page app** served by `goproxyd` itself on the
 > existing admin port (4881). Same origin as `/api/*` → no CORS. Desktop app
