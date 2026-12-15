@@ -33,11 +33,11 @@ package proxy
 // an upstream call that can only 400.
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/goproxy/goproxy-core/internal/config"
 )
@@ -76,23 +76,63 @@ func modelContextLimit(model string) int {
 	return config.ContextWindowFor(model)
 }
 
-// estimateJSONTokens approximates the token cost of one message/item as
-// JSON-bytes/4 plus framing overhead. Conservative by construction (JSON
-// syntax counts as content). Image parts count imageTokenCost each instead of
-// their base64 length.
+// estimateTextTokens approximates the token cost of a text string. ASCII
+// bytes count at charsPerToken (4) per token; non-ASCII runes count at 1.5 per
+// token (Armenian, CJK and other non-Latin scripts tokenize far denser than
+// bytes/4 suggests). The result is never below bytes/4, so byte-heavy scripts
+// (CJK, 3 bytes per rune) stay conservative. Rounded up.
+func estimateTextTokens(s string) int {
+	ascii, runes := 0, 0
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			ascii++
+		} else {
+			runes++
+		}
+	}
+	byRunes := (ascii+charsPerToken-1)/charsPerToken + (runes*2+2)/3
+	if byBytes := len(s) / charsPerToken; byBytes > byRunes {
+		return byBytes
+	}
+	return byRunes
+}
+
+// estimateJSONTokens approximates the token cost of one message/item plus
+// framing overhead. It walks the decoded value: string content is estimated
+// with estimateTextTokens (rune-aware), JSON structure (keys, quotes, colons,
+// separators) costs a few tokens per entry, and image parts count
+// imageTokenCost each instead of their base64 length.
 func estimateJSONTokens(v any) int {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return 0
+	return jsonValueTokens(v) + perMessageOverhead
+}
+
+func jsonValueTokens(v any) int {
+	switch x := v.(type) {
+	case string:
+		return estimateTextTokens(x) + 2
+	case map[string]any:
+		switch strAny(x["type"]) {
+		case "image_url", "input_image", "image":
+			return imageTokenCost
+		}
+		n := 2
+		for k, e := range x {
+			n += estimateTextTokens(k) + 3 + jsonValueTokens(e)
+		}
+		return n
+	case []any:
+		n := 2
+		for _, e := range x {
+			n += jsonValueTokens(e) + 1
+		}
+		return n
+	default:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return 0
+		}
+		return len(b)/charsPerToken + 1
 	}
-	n := len(b)
-	images := 0
-	if bytes.Contains(b, []byte(`image`)) {
-		var imageBytes int
-		images, imageBytes = imageParts(v)
-		n -= imageBytes
-	}
-	return n/charsPerToken + images*imageTokenCost + perMessageOverhead
 }
 
 // imageParts counts image content parts in a decoded message/item (OpenAI
@@ -353,6 +393,11 @@ func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncat
 	if estTotal <= budget {
 		return body, nil, nil
 	}
+	if len(units) == 0 {
+		// Pinned system/developer messages (and tools) alone exceed the
+		// budget: there is no history to drop.
+		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	}
 
 	// Suffix-keep from the newest turn backwards; the newest turn is
 	// unconditional (dropping the user's current question to keep older
@@ -610,13 +655,13 @@ func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTr
 	}
 	instrTokens := 0
 	if s, ok := doc["instructions"].(string); ok {
-		instrTokens = len(s)/charsPerToken + perMessageOverhead
+		instrTokens = estimateTextTokens(s) + perMessageOverhead
 	}
 	inArr, _ := doc["input"].([]any)
 	if inArr == nil {
 		// String input or no input: estimate the whole body; single-turn
 		// requests either fit or are rejected as one oversized turn.
-		est := len(body)/charsPerToken + perMessageOverhead
+		est := estimateTextTokens(string(body)) + perMessageOverhead
 		budget := contextBudget(limit, outputReserve(doc, limit))
 		if est <= budget {
 			return body, nil, nil
@@ -642,6 +687,10 @@ func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTr
 	if estTotal <= budget {
 		return body, nil, nil
 	}
+	if len(units) == 0 {
+		// Instructions and pinned items alone exceed the budget.
+		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	}
 
 	keepFrom := len(units) - 1
 	keptTokens := 0
@@ -654,7 +703,7 @@ func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTr
 		}
 		return estimateJSONTokens(map[string]any{"role": "system", "content": truncationNote(model, limit, dropped)})
 	}
-	if instrTokens+pinnedTokens+toolsTokens+8+keptTokens+noteCost(countRespItems(units[:len(units)-1])) > budget && len(units) > 0 {
+	if instrTokens+pinnedTokens+toolsTokens+8+keptTokens+noteCost(countRespItems(units[:len(units)-1])) > budget {
 		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
 	}
 	for keepFrom > 0 {
