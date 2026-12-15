@@ -2090,44 +2090,66 @@ func intAny(v any) int {
 	}
 }
 
-// sniffReader wraps an io.Reader, buffering a prefix to parse token usage
-// (estimator data only — Section 5.5).
+// sniffWindow is how much of a reply the sniffer keeps at each end: the first
+// sniffWindow bytes (Anthropic message_start and any early usage) and the last
+// sniffWindow bytes (the final usage of a chat, Responses or SSE reply).
+const sniffWindow = 64 << 10
+
+// sniffReader forwards a reply unchanged while recording its usage. It keeps a
+// head and a tail window and parses them once, when the reply ends (EOF or a
+// read error), so a reply of any size is sniffed in one pass with no per-read
+// re-parse. A reply shorter than sniffWindow is parsed whole.
 type sniffReader struct {
 	r      io.Reader
-	buf    []byte
+	head   []byte
+	tail   []byte
+	total  int
+	parsed bool
 	tokens store.Tokens
 }
 
 func (s *sniffReader) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
 	if n > 0 {
-		// Sliding TAIL window: usage (incl. cached tokens) arrives in the
-		// final SSE chunk / end of the JSON body, so keep the last 64 KB, not
-		// the first. (The old head window froze at 64 KB — once len(buf) hit
-		// the cap the append guard `len(buf) < head` stayed false forever and
-		// usage beyond 64 KB was never parsed, silently zeroing token counts
-		// and per-user budget enforcement for every non-trivial response.)
-		s.buf = append(s.buf, p[:n]...)
-		if len(s.buf) > 64*1024 {
-			s.buf = s.buf[len(s.buf)-64*1024:]
-		}
-		// Re-parse on every read: the usage chunk only shows up once the
-		// stream progresses. Parsing once at 256 bytes misses it.
-		if len(s.buf) >= 256 || err != nil {
-			s.parse()
-		}
+		s.observe(p[:n])
 	}
-	// A reply shorter than 256 bytes is only parsed once the stream ends
-	// (err != nil at EOF), so tiny replies still record their usage.
-	if err != nil && len(s.buf) < 256 && n == 0 {
+	if err != nil && !s.parsed {
 		s.parse()
 	}
 	return n, err
 }
 
-// parse extracts usage from the buffered tail and keeps it when it found any.
+// observe appends one chunk to the head window and the sliding tail window.
+func (s *sniffReader) observe(b []byte) {
+	s.total += len(b)
+	if room := sniffWindow - len(s.head); room > 0 {
+		k := min(room, len(b))
+		s.head = append(s.head, b[:k]...)
+	}
+	s.tail = append(s.tail, b...)
+	// Trim lazily: let the tail grow to twice the window, then keep the last
+	// window, so the copy cost is amortized instead of per read.
+	if len(s.tail) > 2*sniffWindow {
+		s.tail = append(s.tail[:0:0], s.tail[len(s.tail)-sniffWindow:]...)
+	}
+}
+
+// parse extracts usage once the reply has ended. A whole reply is parsed from
+// the head. A larger one folds the head (early usage) and the tail (final
+// usage) together, the tail winning for any counter it reports.
 func (s *sniffReader) parse() {
-	tokens := parseUsageTokens(s.buf)
+	s.parsed = true
+	var tokens store.Tokens
+	if s.total <= len(s.head) {
+		tokens = parseUsageTokens(s.head)
+	} else {
+		tokens = parseUsageTokens(s.head)
+		if tail, ok := parseTailUsage(s.tail); ok {
+			tokens = mergeUsage(tokens, tail)
+		} else {
+			tokens = mergeUsage(tokens, parseUsageTokens(s.tail))
+		}
+	}
 	if tokens.Reported || tokens.Input > 0 || tokens.Output > 0 || tokens.Total > 0 ||
 		tokens.Cached > 0 || tokens.CacheWrite > 0 {
 		s.tokens = tokens
