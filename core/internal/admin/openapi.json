@@ -12,6 +12,22 @@
     }
   ],
   "components": {
+    "schemas": {
+      "RefreshProviderResult": {
+        "type": "object",
+        "properties": {
+          "models": {
+            "type": "integer"
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "securitySchemes": {
       "bearerAuth": {
         "type": "http",
@@ -1610,6 +1626,31 @@
                     },
                     "count": {
                       "type": "integer"
+                    },
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "modelProtocols": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      }
+                    },
+                    "opencode": {
+                      "$ref": "#/components/schemas/RefreshProviderResult"
+                    },
+                    "open-design": {
+                      "$ref": "#/components/schemas/RefreshProviderResult"
+                    },
+                    "commandcode": {
+                      "$ref": "#/components/schemas/RefreshProviderResult"
+                    },
+                    "error": {
+                      "type": "string",
+                      "description": "Present when the OpenCode refresh failed (the response is then 502)."
                     }
                   }
                 }

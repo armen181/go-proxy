@@ -265,14 +265,22 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 // ModelsForce fetches the catalog unconditionally. An empty upstream list
 // never replaces a non-empty cache.
 func (c *Client) ModelsForce(ctx context.Context) ([]Model, error) {
-	cat, err := c.catalog.Refresh(ctx, c.fetchModels)
-	if errors.Is(err, errEmptyCatalog) && cat != nil {
-		return modelsFromCatalog(cat), nil
-	}
+	cat, err := c.RefreshCatalog(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return modelsFromCatalog(cat), nil
+}
+
+// RefreshCatalog re-fetches the catalog now and returns it. On a failed fetch
+// it returns the previous catalog (Stale=true) when one exists, together with
+// the error; with no previous catalog it returns a nil catalog.
+func (c *Client) RefreshCatalog(ctx context.Context) (*Catalog, error) {
+	cat, err := c.catalog.Refresh(ctx, c.fetchModels)
+	if errors.Is(err, errEmptyCatalog) && cat != nil {
+		return cat, nil
+	}
+	return cat, err
 }
 
 // fetchModels GETs the raw /v1/models body.

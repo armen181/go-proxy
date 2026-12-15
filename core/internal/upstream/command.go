@@ -38,9 +38,10 @@ type CommandClient struct {
 	baseURL   string
 	transport *http.Transport
 	http      *http.Client
-	modelsMu  sync.RWMutex
-	models    []Model
-	modelsAt  time.Time
+	// modelsMu guards modelsByKey: probed catalogs keyed by key fingerprint
+	// (never the key itself). Empty results are never stored.
+	modelsMu    sync.RWMutex
+	modelsByKey map[string]cmdModelsEntry
 	// plan is the per-key entitlement (plan) memory (command_plan.go):
 	// SHA-256 key fingerprints → remembered /provider/v1 entitlement.
 	plan *planCache
@@ -424,14 +425,26 @@ func (c *CommandClient) Whoami(ctx context.Context, key string) (string, error) 
 	return doc.User.ID, nil
 }
 
-// Models returns the cached probed model catalog, probing on demand when the
-// cache is older than 4h (or on demand via ModelsForce).
+// cmdModelsEntry is one key's probed catalog and when it was probed.
+type cmdModelsEntry struct {
+	models []Model
+	at     time.Time
+}
+
+// ErrNoCommandModels is returned by ModelsForce when no catalog slug probed
+// successfully (every probe failed, or the plan exposes none). Such a result
+// is never cached, so the next call probes again.
+var ErrNoCommandModels = errors.New("commandcode: no catalog model probed successfully")
+
+// Models returns the cached probed model catalog for key, probing on demand
+// when the cache is older than 4h (or on demand via ModelsForce).
 func (c *CommandClient) Models(ctx context.Context, key string) ([]Model, error) {
+	fp := keyFingerprint(key)
 	c.modelsMu.RLock()
-	cached, fresh := c.models, time.Since(c.modelsAt) < commandModelsCacheTTL && c.modelsAt.After(time.Time{})
+	e, ok := c.modelsByKey[fp]
 	c.modelsMu.RUnlock()
-	if fresh {
-		return cached, nil
+	if ok && time.Since(e.at) < commandModelsCacheTTL {
+		return e.models, nil
 	}
 	return c.ModelsForce(ctx, key)
 }
@@ -551,7 +564,8 @@ func NormalizeModelName(s string) string {
 // ModelsForce probes every catalog slug via /alpha/generate (max_tokens: 1,
 // stream) and returns the slugs whose stream completed with a finish event.
 // This mirrors the opencode plugin's availability probe: 200-with-finish means
-// the account's plan can use the model.
+// the account's plan can use the model. When no probe succeeds it returns
+// ErrNoCommandModels and caches nothing.
 func (c *CommandClient) ModelsForce(ctx context.Context, key string) ([]Model, error) {
 	var mu sync.Mutex
 	available := make([]Model, 0, len(commandCatalog))
@@ -585,9 +599,14 @@ func (c *CommandClient) ModelsForce(ctx context.Context, key string) ([]Model, e
 		}
 	}
 
+	if len(available) == 0 {
+		return nil, ErrNoCommandModels
+	}
 	c.modelsMu.Lock()
-	c.models = available
-	c.modelsAt = time.Now()
+	if c.modelsByKey == nil {
+		c.modelsByKey = map[string]cmdModelsEntry{}
+	}
+	c.modelsByKey[keyFingerprint(key)] = cmdModelsEntry{models: available, at: time.Now()}
 	c.modelsMu.Unlock()
 	return available, nil
 }

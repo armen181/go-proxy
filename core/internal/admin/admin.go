@@ -2038,34 +2038,97 @@ func (s *Server) handleRecheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scheduled": true})
 }
 
+// providerRefresh is one provider's outcome in the refresh-models response.
+type providerRefresh struct {
+	Models int    `json:"models"`
+	Stale  bool   `json:"stale"`
+	Error  string `json:"error"`
+}
+
 // handleRefreshModels implements POST /api/actions/refresh-models: it forces
-// the upstream model catalog to re-fetch immediately (Section 5.1 on-demand
-// refresh) and returns the refreshed catalog plus its protocol map. A
-// "models.refreshed" event is published so SSE clients resync.
+// the model catalog of every configured provider (OpenCode Go, Open-Design and
+// Command Code) to re-fetch now. The top-level count/models/modelProtocols
+// fields keep describing the OpenCode catalog; each provider also reports its
+// own result under "opencode", "open-design" and "commandcode". A failed
+// OpenCode refresh is 502; a failure of another provider is reported on its
+// own entry and does not change the status. A "models.refreshed" event is
+// published so SSE clients resync.
 func (s *Server) handleRefreshModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	// The Open-Design catalog is cached for an hour; the refresh action must
-	// not leave it stale.
-	s.openDesignModelsCached(true)
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	models, err := s.opts.Client.ModelsForce(ctx)
+
+	// OpenCode Go.
+	var ids []string
+	protocols := map[string]string{}
+	cat, err := s.opts.Client.RefreshCatalog(ctx)
+	oc := providerRefresh{}
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
-		return
+		oc.Error = err.Error()
 	}
-	ids := make([]string, 0, len(models))
-	protocols := make(map[string]string, len(models))
-	for _, m := range models {
-		ids = append(ids, m.ID)
-		protocols[m.ID] = string(config.ProtocolForModel(m.ID))
+	if cat != nil {
+		for _, m := range cat.Models {
+			ids = append(ids, m.ID)
+			protocols[m.ID] = string(config.ProtocolForModel(m.ID))
+		}
+		oc.Stale = cat.Stale
 	}
-	s.publish(proxy.EventModelsRefreshed, "", fmt.Sprintf("catalog refreshed: %d models", len(ids)))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(ids), "models": ids, "modelProtocols": protocols})
+	oc.Models = len(ids)
+
+	// Open-Design (the hourly cache is bypassed).
+	odViews, odErr := s.openDesignModelsFetch(true)
+	od := providerRefresh{Models: len(odViews)}
+	if odErr != nil {
+		od.Error = odErr.Error()
+	}
+
+	// Command Code (probe every catalog slug with the first enabled key).
+	cc := providerRefresh{}
+	if n, ccErr := s.commandModelsRefresh(ctx); ccErr != nil {
+		cc.Error = ccErr.Error()
+	} else {
+		cc.Models = n
+	}
+
+	status := http.StatusOK
+	if oc.Error != "" {
+		status = http.StatusBadGateway
+	}
+	s.publish(proxy.EventModelsRefreshed, "", fmt.Sprintf("catalog refreshed: opencode=%d open-design=%d commandcode=%d", oc.Models, od.Models, cc.Models))
+	body := map[string]any{
+		"ok":             oc.Error == "",
+		"count":          len(ids),
+		"models":         ids,
+		"modelProtocols": protocols,
+		"opencode":       oc,
+		"open-design":    od,
+		"commandcode":    cc,
+	}
+	if oc.Error != "" {
+		body["error"] = oc.Error
+	}
+	writeJSON(w, status, body)
+}
+
+// commandModelsRefresh force-probes the Command Code catalog with the first
+// enabled Command Code account's key and returns how many models probed.
+func (s *Server) commandModelsRefresh(ctx context.Context) (int, error) {
+	if s.opts.Command == nil || s.opts.Live == nil {
+		return 0, errors.New("commandcode provider not configured")
+	}
+	key := enabledKey(s.opts.Live.Get().Accounts, config.ProviderCommandCode)
+	if key == "" {
+		return 0, errors.New("no enabled commandcode account")
+	}
+	models, err := s.opts.Command.ModelsForce(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	return len(models), nil
 }
 
 // handleRefreshCatalog implements POST /api/actions/refresh-catalog: it forces
