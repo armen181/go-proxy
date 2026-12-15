@@ -398,12 +398,6 @@ func run() error {
 		// path); both live in core/internal/web.
 		WebUI: web.Gzip(web.Handler()),
 	})
-	// SPIKE: check Open-Design's usage API shapes once after startup.
-	go func() {
-		time.Sleep(90 * time.Second)
-		adminSrv.ProbeProvidersOnce(context.Background())
-	}()
-
 	// Listeners: the proxy binds to ProxyBind and the admin API / web UI to
 	// AdminBind (both default 127.0.0.1; 0.0.0.0/:: for LAN access).
 	proxyLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Settings.ProxyBind, cfg.Settings.ProxyPort))

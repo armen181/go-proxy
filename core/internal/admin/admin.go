@@ -1072,10 +1072,6 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		s.handleODLogin(w, r, id)
 		return
 	}
-	if len(parts) == 2 && parts[1] == "provider-probe" {
-		s.handleProviderProbe(w, r, id)
-		return
-	}
 
 	switch r.Method {
 	case http.MethodGet:
