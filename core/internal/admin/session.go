@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"net"
 	"net/http"
@@ -14,64 +15,139 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 )
 
-// Session TTL and login lockout parameters (Phase 1 web UI auth).
+// Session, lockout and login-cost parameters (web UI auth).
 const (
-	sessionTTL  = 24 * time.Hour
-	lockWindow  = 10 * time.Minute
-	maxFails    = 3
-	gpLockName  = "gp_lock"
-	sessionDays = 86400
+	sessionTTL     = 24 * time.Hour // absolute lifetime of a web session
+	sessionIdle    = 2 * time.Hour  // a session unused this long is dropped
+	lockWindow     = 15 * time.Minute
+	lockDuration   = 15 * time.Minute
+	maxFails       = 5 // failures within lockWindow that trigger a lock
+	maxLocks       = 10000
+	lockRetention  = time.Hour // lock entries older than this are pruned
+	ticketTTL      = 60 * time.Second
+	kdfSlots       = 2 // concurrent password verifications (each ~64 MiB)
+	kdfWait        = 2 * time.Second
+	minPasswordLen = 12
+	sessionDays    = 86400
 )
 
-// lockState tracks failed login attempts for one client cookie id.
-type lockState struct {
-	fails int
-	until time.Time
+// defaultAdminPassword is the old compiled-in password; a session created
+// while the password still is this one is forced into a change.
+const defaultAdminPassword = "admin"
+
+// verifyPassword is config.VerifyPassword behind a seam so tests can observe
+// the concurrency of password verification.
+var verifyPassword = config.VerifyPassword
+
+var (
+	dummyOnce sync.Once
+	dummyHash []byte
+	dummySalt []byte
+)
+
+// dummyCredentials returns a fixed Argon2 hash used when the username does not
+// match, so a wrong username costs the same as a wrong password.
+func dummyCredentials() ([]byte, []byte) {
+	dummyOnce.Do(func() {
+		dummyHash, dummySalt, _ = config.HashPassword("goproxy-timing-dummy")
+	})
+	return dummyHash, dummySalt
 }
 
-// sessionStore holds server-side web UI sessions plus per-client login
-// lockout state. Sessions are stored in memory only (a daemon restart logs
-// every browser out — acceptable for a single-user local tool).
+// sessionInfo is the server-side state of one web session.
+type sessionInfo struct {
+	exp        time.Time // absolute expiry
+	lastSeen   time.Time // last successful use (idle timeout)
+	mustChange bool      // password must be changed before anything else
+}
+
+// lockState tracks failed logins for one lockout key ("ip:<addr>" or
+// "user:<name>").
+type lockState struct {
+	fails       int
+	windowStart time.Time
+	until       time.Time // zero unless locked
+	seen        time.Time // last failure, for pruning and eviction
+}
+
+// sessionStore holds server-side web sessions, one-shot SSE tickets and login
+// lockout state. Everything lives in memory (a daemon restart logs every
+// browser out — acceptable for a single-user local tool).
 type sessionStore struct {
 	mu       sync.Mutex
-	sessions map[string]time.Time // session token → expiry (UTC)
+	clock    func() time.Time // nil: time.Now (tests inject)
+	sessions map[string]sessionInfo
 	locks    map[string]*lockState
+	tickets  map[string]time.Time // ticket → expiry
+	kdf      chan struct{}        // bounds concurrent password verification
 }
 
 func newSessionStore() *sessionStore {
 	return &sessionStore{
-		sessions: make(map[string]time.Time),
+		sessions: make(map[string]sessionInfo),
 		locks:    make(map[string]*lockState),
+		tickets:  make(map[string]time.Time),
+		kdf:      make(chan struct{}, kdfSlots),
 	}
 }
 
-// createSession issues a new 32-byte random session token valid for sessionTTL.
-func (s *sessionStore) createSession() string {
+func (s *sessionStore) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+
+// randomToken returns n random bytes, base64url encoded ("" on failure).
+func randomToken(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// createSession issues a new session token valid for sessionTTL (idle timeout
+// sessionIdle). mustChange forces a password change before other use.
+func (s *sessionStore) createSession(mustChange bool) string {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return ""
 	}
 	tok := hex.EncodeToString(b)
 	s.mu.Lock()
-	s.sessions[tok] = time.Now().Add(sessionTTL)
+	now := s.now()
+	s.sessions[tok] = sessionInfo{exp: now.Add(sessionTTL), lastSeen: now, mustChange: mustChange}
 	s.mu.Unlock()
 	return tok
 }
 
-// valid reports whether token is a live session, deleting expired entries
-// lazily on lookup.
-func (s *sessionStore) valid(token string) bool {
+// lookup reports the session for token if it is live, refreshing its idle
+// timer. Expired or idle sessions are deleted on lookup.
+func (s *sessionStore) lookup(token string) (sessionInfo, bool) {
+	if token == "" {
+		return sessionInfo{}, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	exp, ok := s.sessions[token]
+	info, ok := s.sessions[token]
 	if !ok {
-		return false
+		return sessionInfo{}, false
 	}
-	if time.Now().After(exp) {
+	now := s.now()
+	if now.After(info.exp) || now.Sub(info.lastSeen) > sessionIdle {
 		delete(s.sessions, token)
-		return false
+		return sessionInfo{}, false
 	}
-	return true
+	info.lastSeen = now
+	s.sessions[token] = info
+	return info, true
+}
+
+// valid reports whether token is a live session.
+func (s *sessionStore) valid(token string) bool {
+	_, ok := s.lookup(token)
+	return ok
 }
 
 // destroy removes a session token (idempotent).
@@ -81,60 +157,149 @@ func (s *sessionStore) destroy(token string) {
 	s.mu.Unlock()
 }
 
-// checkLock reports whether the client cookie id is currently blocked and, if
-// so, the seconds until the block lifts.
-func (s *sessionStore) checkLock(cookieID string) (blocked bool, retryAfterSecs int) {
+// destroyAllExcept removes every session except keep.
+func (s *sessionStore) destroyAllExcept(keep string) {
+	s.mu.Lock()
+	for tok := range s.sessions {
+		if tok != keep {
+			delete(s.sessions, tok)
+		}
+	}
+	s.mu.Unlock()
+}
+
+// clearMustChange lifts the forced-password-change flag on a session.
+func (s *sessionStore) clearMustChange(token string) {
+	s.mu.Lock()
+	if info, ok := s.sessions[token]; ok {
+		info.mustChange = false
+		s.sessions[token] = info
+	}
+	s.mu.Unlock()
+}
+
+// mintTicket issues a single-use token for opening /api/events (SSE cannot set
+// headers, so the browser uses a short ticket instead of the session).
+func (s *sessionStore) mintTicket() string {
+	tok := randomToken(32)
+	if tok == "" {
+		return ""
+	}
+	s.mu.Lock()
+	now := s.now()
+	for t, exp := range s.tickets {
+		if now.After(exp) {
+			delete(s.tickets, t)
+		}
+	}
+	s.tickets[tok] = now.Add(ticketTTL)
+	s.mu.Unlock()
+	return tok
+}
+
+// redeemTicket consumes a ticket. It is single use whether or not it is still
+// valid, so a replayed ticket never works.
+func (s *sessionStore) redeemTicket(tok string) bool {
+	if tok == "" {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st, ok := s.locks[cookieID]
+	exp, ok := s.tickets[tok]
+	delete(s.tickets, tok)
+	return ok && !s.now().After(exp)
+}
+
+// checkLock reports whether key is currently locked and, if so, the seconds
+// until the lock lifts.
+func (s *sessionStore) checkLock(key string) (blocked bool, retryAfterSecs int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.locks[key]
 	if !ok || st.until.IsZero() {
 		return false, 0
 	}
-	if time.Now().After(st.until) {
-		// Block expired: clear it and start fresh.
-		delete(s.locks, cookieID)
+	now := s.now()
+	if !now.Before(st.until) {
+		delete(s.locks, key)
 		return false, 0
 	}
-	return true, int(time.Until(st.until).Seconds()) + 1
+	return true, int(st.until.Sub(now).Seconds()) + 1
 }
 
-// recordFail increments the failed-attempt counter for a client; once it
-// reaches maxFails the client is blocked for lockWindow. Returns the new
-// counter and whether this failure just triggered a block.
-func (s *sessionStore) recordFail(cookieID string) (fails int, blockedNow bool) {
+// recordFail counts one failed login against key. maxFails failures within
+// lockWindow lock the key for lockDuration. Returns the failure count and
+// whether this failure triggered the lock.
+func (s *sessionStore) recordFail(key string) (fails int, blockedNow bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st, ok := s.locks[cookieID]
+	now := s.now()
+	st, ok := s.locks[key]
 	if !ok {
-		st = &lockState{}
-		s.locks[cookieID] = st
-	} else if !st.until.IsZero() && time.Now().After(st.until) {
-		// Previous block expired: restart the failure counter.
-		st = &lockState{}
-		s.locks[cookieID] = st
+		if len(s.locks) >= maxLocks {
+			s.pruneLocks(now)
+		}
+		st = &lockState{windowStart: now}
+		s.locks[key] = st
+	}
+	if !st.until.IsZero() && !now.Before(st.until) {
+		// Lock expired: start over.
+		*st = lockState{windowStart: now}
+	}
+	if now.Sub(st.windowStart) > lockWindow {
+		st.fails = 0
+		st.windowStart = now
 	}
 	st.fails++
-	if st.fails >= maxFails {
-		st.until = time.Now().Add(lockWindow)
+	st.seen = now
+	if st.fails >= maxFails && st.until.IsZero() {
+		st.until = now.Add(lockDuration)
 		return st.fails, true
 	}
 	return st.fails, false
 }
 
-// resetFails clears the failure counter for a client (successful login).
-func (s *sessionStore) resetFails(cookieID string) {
+// pruneLocks drops entries idle for lockRetention and, if the map is still
+// full, evicts the least recently seen entry. Caller holds s.mu.
+func (s *sessionStore) pruneLocks(now time.Time) {
+	for k, st := range s.locks {
+		if now.Sub(st.seen) > lockRetention && (st.until.IsZero() || !now.Before(st.until)) {
+			delete(s.locks, k)
+		}
+	}
+	for len(s.locks) >= maxLocks {
+		var oldestKey string
+		var oldest time.Time
+		first := true
+		for k, st := range s.locks {
+			if first || st.seen.Before(oldest) {
+				oldestKey, oldest, first = k, st.seen, false
+			}
+		}
+		delete(s.locks, oldestKey)
+	}
+}
+
+// resetFails clears the failure counter for key (successful login).
+func (s *sessionStore) resetFails(key string) {
 	s.mu.Lock()
-	delete(s.locks, cookieID)
+	delete(s.locks, key)
 	s.mu.Unlock()
 }
 
-// newLockID generates a new 16-byte random client cookie id.
-func newLockID() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return ""
+// verifyLimited runs a password verification under the concurrency bound.
+// ok is false when the password is wrong; busy is true when no slot freed up
+// within kdfWait (the attempt was not evaluated).
+func (s *sessionStore) verifyLimited(password string, hash, salt []byte) (ok, busy bool) {
+	timer := time.NewTimer(kdfWait)
+	defer timer.Stop()
+	select {
+	case s.kdf <- struct{}{}:
+	case <-timer.C:
+		return false, true
 	}
-	return hex.EncodeToString(b)
+	defer func() { <-s.kdf }()
+	return verifyPassword(password, hash, salt), false
 }
 
 // equal reports whether a and b are equal in constant time. The inputs are
@@ -149,11 +314,11 @@ func equal(a, b string) bool {
 // --- auth handlers (registered without s.auth) ---
 
 // handleLogin implements POST /api/auth/login. Accepts {"token": string}
-// (the admin token — backward compatible for the desktop app / scripts) and
-// {"username": string, "password": string} (the web UI login). On success it
-// issues a 24h server-side session token. Failed attempts are counted per
-// client cookie id; three failures block the client for 10 minutes (even with
-// the correct credentials).
+// (the admin token — backward compatible for scripts) and {"username",
+// "password"} (the web UI login). On success it issues a web session.
+// Failures are counted per client IP and, for password logins, per username;
+// either key locks for lockDuration after maxFails failures, and a locked key
+// is refused before any password is checked.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -170,81 +335,53 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Client cookie id: reuse when present, else mint a fresh one and ship it.
-	cookieID := ""
-	if c, err := r.Cookie(gpLockName); err == nil && c.Value != "" {
-		cookieID = c.Value
-	} else {
-		cookieID = newLockID()
-		if cookieID != "" {
-			http.SetCookie(w, &http.Cookie{
-				Name:     gpLockName,
-				Value:    cookieID,
-				Path:     "/",
-				HttpOnly: true,
-				SameSite: http.SameSiteLaxMode,
-				MaxAge:   3600,
-			})
+	keys := []string{"ip:" + remoteHost(r)}
+	if name := strings.ToLower(strings.TrimSpace(body.Username)); body.Token == "" && name != "" {
+		keys = append(keys, "user:"+name)
+	}
+	for _, k := range keys {
+		if blocked, retry := s.sessions.checkLock(k); blocked {
+			s.lockedOut(w, retry)
+			return
 		}
 	}
 
-	if cookieID == "" {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to allocate client id"})
-		return
-	}
-
-	// Lockout identity = cookie id AND remote host. Keying on the cookie alone
-	// is bypassable (a scripted client simply discards Set-Cookie and gets a
-	// fresh identity per request → unlimited brute force). The IP component
-	// keeps the counter effective against such clients.
-	lockKey := cookieID + "|" + remoteHost(r)
-
-	// Blocked clients are rejected before any credential comparison.
-	if blocked, retry := s.sessions.checkLock(lockKey); blocked {
-		s.lockedOut(w, retry)
-		return
-	}
-
-	// Token path: the admin token (desktop app / scripts). Unchanged, and
-	// independent of the web UI AdminAuth.
+	// Token path: the admin token (scripts). Independent of the web UI login.
 	if body.Token != "" {
-		// No admin token configured → there is nothing to authenticate
-		// against (the password path below still works — the web UI login
-		// does not need an admin token).
-		if s.opts.Token == "" {
-			s.authFail(w, lockKey)
+		if s.opts.Token == "" || !equal(body.Token, s.opts.Token) {
+			s.authFail(w, keys)
 			return
 		}
-		if equal(body.Token, s.opts.Token) {
-			s.loginOK(w, lockKey)
-			return
-		}
-		s.authFail(w, lockKey)
+		s.loginOK(w, keys, false)
 		return
 	}
 
-	// Password path: the web UI login (username + password) against the live
-	// config's AdminAuth.
+	// Password path: the web UI login against the live config's AdminAuth.
 	if body.Username != "" {
-		cfg := s.opts.Live.Get()
-		aa := cfg.AdminAuth
-		if aa == nil || aa.Username == "" || len(aa.PasswordHash) == 0 || len(aa.Salt) == 0 {
-			s.authFail(w, lockKey)
+		aa := s.opts.Live.Get().AdminAuth
+		usable := aa != nil && aa.Username != "" && len(aa.PasswordHash) > 0 && len(aa.Salt) > 0
+		nameOK := usable && subtle.ConstantTimeCompare([]byte(body.Username), []byte(aa.Username)) == 1
+		hash, salt := dummyCredentials()
+		if nameOK {
+			hash, salt = aa.PasswordHash, aa.Salt
+		}
+		ok, busy := s.sessions.verifyLimited(body.Password, hash, salt)
+		if busy {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error": map[string]any{"type": "RateLimitExceededError", "message": "Server busy, retry shortly.", "retryAfterSecs": 2},
+			})
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(body.Username), []byte(aa.Username)) != 1 ||
-			!config.VerifyPassword(body.Password, aa.PasswordHash, aa.Salt) {
-			s.authFail(w, lockKey)
+		if !nameOK || !ok {
+			s.authFail(w, keys)
 			return
 		}
-		mustChange := body.Username == "admin" && body.Password == "admin" &&
-			aa.Username == "admin" && config.VerifyPassword("admin", aa.PasswordHash, aa.Salt)
-		s.loginOKWithMustChange(w, lockKey, mustChange)
+		s.loginOK(w, keys, aa.MustChange)
 		return
 	}
 
 	// Neither token nor username → nothing to authenticate.
-	s.authFail(w, lockKey)
+	s.authFail(w, keys)
 }
 
 // remoteHost returns the client host (port stripped) for lockout keying.
@@ -256,15 +393,12 @@ func remoteHost(r *http.Request) string {
 	return host
 }
 
-// loginOK clears the failure counter and issues a session (shared by the
-// token and password login paths).
-func (s *Server) loginOK(w http.ResponseWriter, cookieID string) {
-	s.loginOKWithMustChange(w, cookieID, false)
-}
-
-func (s *Server) loginOKWithMustChange(w http.ResponseWriter, cookieID string, mustChange bool) {
-	s.sessions.resetFails(cookieID)
-	tok := s.sessions.createSession()
+// loginOK clears the failure counters for keys and issues a session.
+func (s *Server) loginOK(w http.ResponseWriter, keys []string, mustChange bool) {
+	for _, k := range keys {
+		s.sessions.resetFails(k)
+	}
+	tok := s.sessions.createSession(mustChange)
 	if tok == "" {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "session allocation failed"})
 		return
@@ -276,12 +410,17 @@ func (s *Server) loginOKWithMustChange(w http.ResponseWriter, cookieID string, m
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// authFail counts the failed attempt for a client; the third one blocks the
-// client (even with the correct credentials). Shared by the token and
-// password paths.
-func (s *Server) authFail(w http.ResponseWriter, cookieID string) {
-	if _, blockedNow := s.sessions.recordFail(cookieID); blockedNow {
-		s.lockedOut(w, int(lockWindow.Seconds()))
+// authFail counts a failed attempt against every key; reaching the threshold
+// on any of them answers with the lockout response.
+func (s *Server) authFail(w http.ResponseWriter, keys []string) {
+	locked := false
+	for _, k := range keys {
+		if _, blockedNow := s.sessions.recordFail(k); blockedNow {
+			locked = true
+		}
+	}
+	if locked {
+		s.lockedOut(w, int(lockDuration.Seconds()))
 		return
 	}
 	writeJSON(w, http.StatusUnauthorized, map[string]any{
@@ -290,55 +429,62 @@ func (s *Server) authFail(w http.ResponseWriter, cookieID string) {
 }
 
 // handleLogout implements POST /api/auth/logout: destroys the presented
-// session token. Idempotent — an unknown/absent token still yields 200.
+// session (Authorization: Bearer). Idempotent.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	tok := r.URL.Query().Get("token")
-	if tok == "" {
-		tok = bearer(r.Header.Get("Authorization"))
-	}
-	if tok != "" {
+	if tok := bearer(r.Header.Get("Authorization")); tok != "" {
 		s.sessions.destroy(tok)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// handleSession implements GET /api/auth/session: reports whether the
-// presented token (bearer or ?token=) is a valid session. Never 401 — the web
-// app uses this to decide whether to show the login screen.
+// handleSession implements GET /api/auth/session: reports whether the bearer
+// token is a valid session. Never 401 — the web app uses this to decide
+// whether to show the login screen.
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	tok := r.URL.Query().Get("token")
-	if tok == "" {
-		tok = bearer(r.Header.Get("Authorization"))
-	}
+	tok := bearer(r.Header.Get("Authorization"))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "valid": tok != "" && s.sessions.valid(tok),
+		"ok": true, "valid": s.sessions.valid(tok),
 	})
 }
 
+// handleSSETicket implements POST /api/auth/sse-ticket (behind auth): mints a
+// single-use, 60-second ticket for opening GET /api/events?ticket=….
+func (s *Server) handleSSETicket(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tok := s.sessions.mintTicket()
+	if tok == "" {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ticket allocation failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ticket": tok, "expiresIn": int(ticketTTL.Seconds())})
+}
+
 // handleChangePassword implements POST /api/auth/change-password. The caller
-// must present a valid session (bearer or ?token=). Body: {currentPassword,
-// newPassword}. On success the admin-credentials.json file is rewritten and
-// the live config's AdminAuth is replaced.
+// must present a valid session (Authorization: Bearer). Body:
+// {currentPassword, newPassword}. On success the credentials file and the
+// live config are rewritten, every other session is revoked, and the current
+// session's forced-change flag is lifted.
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	tok := r.URL.Query().Get("token")
-	if tok == "" {
-		tok = bearer(r.Header.Get("Authorization"))
-	}
+	tok := bearer(r.Header.Get("Authorization"))
 	if !s.sessions.valid(tok) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"error": map[string]any{"type": "AuthError", "message": "Invalid session."},
@@ -353,17 +499,26 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 		return
 	}
-	if len(body.NewPassword) < 8 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "new password must be at least 8 characters"})
+	if len(body.NewPassword) < minPasswordLen {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "new password must be at least 12 characters"})
 		return
 	}
-	if body.NewPassword == "admin" {
+	if body.NewPassword == defaultAdminPassword {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "new password must not be 'admin'"})
 		return
 	}
 	cfg := s.opts.Live.Get()
 	aa := cfg.AdminAuth
-	if aa == nil || !config.VerifyPassword(body.CurrentPassword, aa.PasswordHash, aa.Salt) {
+	if aa == nil || len(aa.PasswordHash) == 0 || len(aa.Salt) == 0 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "current password is incorrect"})
+		return
+	}
+	ok, busy := s.sessions.verifyLimited(body.CurrentPassword, aa.PasswordHash, aa.Salt)
+	if busy {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "server busy, retry shortly"})
+		return
+	}
+	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "current password is incorrect"})
 		return
 	}
@@ -388,11 +543,13 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := s.opts.Save(); err != nil {
-		if s.opts.Logger != nil {
+	if s.opts.Save != nil {
+		if err := s.opts.Save(); err != nil && s.opts.Logger != nil {
 			s.opts.Logger.Printf("admin: persist config: %v", err)
 		}
 	}
+	s.sessions.destroyAllExcept(tok)
+	s.sessions.clearMustChange(tok)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -401,7 +558,7 @@ func (s *Server) lockedOut(w http.ResponseWriter, retryAfterSecs int) {
 	writeJSON(w, http.StatusTooManyRequests, map[string]any{
 		"error": map[string]any{
 			"type":           "RateLimitExceededError",
-			"message":        "Too many failed attempts. Try again in 10 minutes.",
+			"message":        "Too many failed attempts. Try again in 15 minutes.",
 			"retryAfterSecs": retryAfterSecs,
 		},
 	})

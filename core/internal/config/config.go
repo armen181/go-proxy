@@ -467,6 +467,10 @@ type AdminAuth struct {
 	Username     string `json:"username"`
 	PasswordHash []byte `json:"passwordHash"` // Argon2id
 	Salt         []byte `json:"salt"`
+	// MustChange is set on every start while the web UI password is still
+	// the first-run or default one (see EnsureAdminAuth). It is recomputed
+	// from the credentials file each start, so it never goes stale.
+	MustChange bool `json:"mustChange,omitempty"`
 }
 
 // AdminAuthUsername returns the web UI login username ("" when no admin auth

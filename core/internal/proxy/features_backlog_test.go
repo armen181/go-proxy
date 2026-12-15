@@ -762,17 +762,17 @@ func TestFeaturesM3Metrics(t *testing.T) {
 		}
 	}
 
-	// ?token=tok works too (no header).
+	// ?token=tok is no longer accepted: credentials travel in the header only.
 	qResp, err := http.Get(fs.adminTS.URL + "/api/metrics?token=tok")
 	if err != nil {
 		t.Fatalf("metrics?token: %v", err)
 	}
-	qBody := readBody(t, qResp)
-	if qResp.StatusCode != 200 || !strings.Contains(qBody, "goproxy_up 1") {
-		t.Fatalf("metrics?token status = %d", qResp.StatusCode)
+	readBody(t, qResp)
+	if qResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("metrics?token status = %d, want 401", qResp.StatusCode)
 	}
 
-	// /api/state exposes metricsPath and never embeds ?token=.
+	// /api/state exposes metricsPath and never embeds a token in a URL.
 	stateResp := fs.authReq(t, http.MethodGet, "/api/state", nil)
 	stateBody := readBody(t, stateResp)
 	if stateResp.StatusCode != 200 {

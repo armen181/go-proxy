@@ -152,6 +152,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/auth/logout", s.handleLogout)
 	mux.HandleFunc("/api/auth/session", s.handleSession)
 	mux.HandleFunc("/api/auth/change-password", s.handleChangePassword)
+	mux.HandleFunc("/api/auth/sse-ticket", s.auth(s.handleSSETicket))
 	mux.HandleFunc("/api/vpn/status", s.auth(s.handleVPNStatus))
 	mux.HandleFunc("/api/state", s.auth(s.handleState))
 	mux.HandleFunc("/api/cache-guard", s.auth(s.handleCacheGuard))
@@ -159,7 +160,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/sessions/defaults", s.auth(s.handleSessionDefaults))
 	mux.HandleFunc("/api/sessions/", s.auth(s.handleSessionItem))
 	mux.HandleFunc("/api/cache-guard/", s.auth(s.handleCacheGuardItem))
-	mux.HandleFunc("/api/events", s.auth(s.handleEvents))
+	mux.HandleFunc("/api/events", s.authStream(s.handleEvents))
 	mux.HandleFunc("/api/accounts", s.auth(s.handleAccounts))
 	mux.HandleFunc("/api/accounts/", s.auth(s.handleAccountItem))
 	mux.HandleFunc("/api/accounts/order", s.auth(s.handleOrder))
@@ -206,19 +207,24 @@ func (s *Server) routes() http.Handler {
 	return mux
 }
 
-// auth wraps a handler with bearer-token (or ?token=) enforcement. The admin
-// token wins; a valid web session (Phase 1) is equally accepted.
+// auth wraps a handler with bearer-token enforcement (query strings are never
+// credentials). The admin token wins; a valid web session is equally accepted,
+// unless the session still has to change its password (403). A device token
+// is accepted too.
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := r.URL.Query().Get("token")
-		if tok == "" {
-			tok = bearer(r.Header.Get("Authorization"))
-		}
+		// Credentials travel only in the Authorization header: a token in
+		// the URL ends up in logs and browser history.
+		tok := bearer(r.Header.Get("Authorization"))
 		if s.opts.Token != "" && equal(tok, s.opts.Token) {
 			next(w, r)
 			return
 		}
-		if s.sessions.valid(tok) {
+		if info, ok := s.sessions.lookup(tok); ok {
+			if info.mustChange {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "password change required"})
+				return
+			}
 			next(w, r)
 			return
 		}
@@ -237,6 +243,26 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"error": map[string]any{"type": "AuthError", "message": "Invalid admin token."},
 		})
+	}
+}
+
+// authStream guards GET /api/events. EventSource cannot send headers, so a
+// browser opens the stream with a single-use ticket (POST /api/auth/sse-ticket)
+// in ?ticket=; every other caller uses the normal auth.
+func (s *Server) authStream(next http.HandlerFunc) http.HandlerFunc {
+	normal := s.auth(next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Has("ticket") {
+			if s.sessions.redeemTicket(q.Get("ticket")) {
+				next(w, r)
+				return
+			}
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": map[string]any{"type": "AuthError", "message": "Invalid or used stream ticket."},
+			})
+			return
+		}
+		normal(w, r)
 	}
 }
 
@@ -489,9 +515,10 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		// endpoint, SDK package, protocol and all price tiers. Falls back to
 		// the flat price table when the docs fetch fails (offline).
 		"modelCatalog": s.modelCatalog(),
-		// Prometheus metrics endpoint path (M3) on this admin port. The URL is
-		// built by the UI as http://127.0.0.1:<adminPort><metricsPath>?token=…
-		// — the token is deliberately not exposed here.
+		// Prometheus metrics endpoint path (M3) on this admin port. The UI builds
+		// the URL as http://127.0.0.1:<adminPort><metricsPath>; scrapers send the
+		// token as an Authorization header. The token is deliberately not
+		// exposed here.
 		"metricsPath": "/api/metrics",
 	}
 }

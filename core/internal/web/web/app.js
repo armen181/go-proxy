@@ -393,7 +393,7 @@
         if (res && res.session) {
           if (res.mustChangePassword) {
             api.setSession(res.session);
-            return showForceChangeModal(username, res.session);
+            return showForceChangeModal(username, res.session, password);
           }
           api.setSession(res.session);
           // Remember the username so the next login screen prefills it.
@@ -440,6 +440,9 @@
     // --- api hooks ---
     api.onUnauthorized = onUnauthorized;
     api.onUnreachable = onUnreachable;
+    api.onPasswordChangeRequired = function () {
+      showForceChangeModal(localStorage.getItem('goproxy.user') || '', api.getSession(), '');
+    };
     state.toast = toast;
 
     // --- state subscription: rerender current view + topbar ---
@@ -508,25 +511,36 @@
     }
   }
 
-  function showForceChangeModal(username, session) {
+  // forceChangeOpen guards against stacking the modal when several calls get
+  // the 403 at once.
+  var forceChangeOpen = false;
+
+  // showForceChangeModal asks for a new password before anything else works.
+  // currentPassword is prefilled when the user just typed it at login.
+  function showForceChangeModal(username, session, currentPassword) {
+    if (forceChangeOpen) return Promise.resolve(false);
+    forceChangeOpen = true;
     var holder = document.createElement('div');
     holder.innerHTML =
-      '<p class="confirm-text mb-12">Default password detected. You must change it before continuing.</p>' +
-      '<div class="field"><input type="password" id="force-current" class="field-input" value="admin" hidden></div>' +
-      '<div class="field"><label class="field-label">New password</label><input type="password" id="force-new" class="field-input" placeholder="At least 8 characters, not \'admin\'" autocomplete="new-password"></div>' +
+      '<p class="confirm-text mb-12">Your password must be changed before you can continue.</p>' +
+      '<div class="field"><label class="field-label">Current password</label><input type="password" id="force-current" class="field-input" value="' + escapeHtml(currentPassword || '') + '" autocomplete="current-password"></div>' +
+      '<div class="field"><label class="field-label">New password</label><input type="password" id="force-new" class="field-input" placeholder="At least 12 characters, not \'admin\'" autocomplete="new-password"></div>' +
       '<div class="field"><label class="field-label">Confirm new password</label><input type="password" id="force-confirm" class="field-input" placeholder="Repeat new password" autocomplete="new-password"></div>' +
       '<div class="field-error" id="force-error" hidden></div>';
-    var m = openModal('Change default password', holder, { dismissible: false, width: '420px' });
+    var m = openModal('Change password', holder, { dismissible: false, width: '420px' });
     var errEl = $('#force-error', holder);
     function submitForceChange() {
       var np = $('#force-new', holder).value;
       var cp = $('#force-confirm', holder).value;
+      var curPw = $('#force-current', holder).value;
       errEl.hidden = true;
-      if (!np || np.length < 8) { errEl.textContent = 'New password must be at least 8 characters.'; errEl.hidden = false; return Promise.resolve(false); }
+      if (!curPw) { errEl.textContent = 'Enter your current password.'; errEl.hidden = false; return Promise.resolve(false); }
+      if (!np || np.length < 12) { errEl.textContent = 'New password must be at least 12 characters.'; errEl.hidden = false; return Promise.resolve(false); }
       if (np === 'admin') { errEl.textContent = 'New password must not be \'admin\'.'; errEl.hidden = false; return Promise.resolve(false); }
       if (np !== cp) { errEl.textContent = 'Passwords do not match.'; errEl.hidden = false; return Promise.resolve(false); }
-      return api.post('/api/auth/change-password', { currentPassword: 'admin', newPassword: np }).then(function () {
+      return api.post('/api/auth/change-password', { currentPassword: curPw, newPassword: np }).then(function () {
         m.close();
+        forceChangeOpen = false;
         localStorage.setItem('goproxy.user', username);
         $('#login-password').value = '';
         return state.refresh().then(function () { state.connect(); showApp(); toast('Password changed', 'success'); });
@@ -4139,14 +4153,16 @@
     // The full URL (with the live session token) is only used for copy-to-
     // clipboard; the DISPLAYED url masks the token so it can't be shoulder-
     // surfed off the settings screen.
-    var metricsUrlCopy = 'http://127.0.0.1:' + adminPort + ((d && d.metricsPath) || '/api/metrics') + '?token=' + (api.getSession() || '<session>');
-    var metricsUrlShown = 'http://127.0.0.1:' + adminPort + ((d && d.metricsPath) || '/api/metrics') + '?token=\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022';
+    // Credentials are never put in the URL: scrapers send the admin token in
+    // an Authorization header (see the snippet below).
+    var metricsUrlCopy = 'http://127.0.0.1:' + adminPort + ((d && d.metricsPath) || '/api/metrics');
+    var metricsUrlShown = metricsUrlCopy;
     html += settingsCard('Observability', 'chart', '<div class="setting-row">' +
       '<div class="setting-label">Metrics endpoint<span class="setting-sub">Read-only \u2014 copy to scrape</span></div>' +
       '<button class="btn btn-secondary btn-sm" data-copy="' + escapeHtml(metricsUrlCopy) + '" title="Copy metrics URL">' + icon('copy', 13) + ' Copy</button></div>' +
       '<div class="mono-hint mt-4" id="set-metrics-url">' + escapeHtml(metricsUrlShown) + '</div>' +
       '<div class="setting-note">Prometheus scrape config:</div>' +
-      '<div class="scrape-snippet">scrape_configs:\n  - job_name: goproxy\n    metrics_path: ' + metricsPath + '\n    scheme: http\n    static_configs:\n      - targets: ["127.0.0.1:' + metricsAdminPort + '"]\n    params:\n      token: ["&lt;admin-token&gt;"]</div>');
+      '<div class="scrape-snippet">scrape_configs:\n  - job_name: goproxy\n    metrics_path: ' + metricsPath + '\n    scheme: http\n    static_configs:\n      - targets: ["127.0.0.1:' + metricsAdminPort + '"]\n    authorization:\n      type: Bearer\n      credentials: "&lt;admin-token&gt;"</div>');
 
     // 11b. API tokens (phone app) — list/create/revoke via /api/tokens.
     html += settingsCard('API tokens (phone app)', 'network', '<div class="setting-note">' +
