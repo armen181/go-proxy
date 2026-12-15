@@ -3,7 +3,7 @@
 #   * linux:  apt deps for the tray (ayatana-appindicator), `make check`
 #             (gofmt, go vet, race tests), `go mod tidy -diff`, govulncheck,
 #             gitleaks, and the .deb package (build-deb.sh).
-#   * cross:  `go build ./cmd/goproxyd` on windows-latest and macos-latest.
+#   * cross:  `go vet ./...` and `go build ./cmd/goproxyd` on windows-latest and macos-latest.
 #             The tray and per-account netns are Linux-only; the daemon
 #             builds without them (see core/internal/tray/tray_other.go and
 #             core/internal/vpn/netns_other.go).
@@ -96,6 +96,10 @@ jobs:
         with:
           go-version-file: core/go.mod
           cache-dependency-path: core/go.sum
+
+      - name: Vet (this OS's build tags)
+        working-directory: core
+        run: go vet ./...
 
       - name: Build daemon
         working-directory: core
