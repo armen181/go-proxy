@@ -45,6 +45,10 @@ type Account struct {
 	// 429. Manual cooldowns are never retired automatically by a healthy poll —
 	// only an explicit clear (or expiry) lifts them.
 	CooldownManual bool `json:"cooldownManual,omitempty"`
+	// CooldownReason says why the account is benched ("quota exhausted",
+	// "rate limited", "manual"); empty when not benched or unknown. Shown in
+	// the UI next to CooldownUntil and persisted in state.json.
+	CooldownReason string `json:"cooldownReason,omitempty"`
 	// PollFailures counts consecutive usage-poll failures. At
 	// maxPollFailures the cached quota is flagged Stale: the account is still
 	// usable as a last resort, but it no longer counts as healthy for the
@@ -364,11 +368,13 @@ func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
 		a.CooldownUntil = time.Time{}
 		a.CooldownLimit = ""
 		a.CooldownManual = false
+		a.CooldownReason = ""
 	}
 	if patch.Cooldown != nil {
 		a.CooldownUntil = *patch.Cooldown
 		// An operator cooldown outlives a healthy poll (see ApplyUsage).
 		a.CooldownManual = true
+		a.CooldownReason = "manual"
 	}
 	a.UpdatedAt = time.Now().UTC()
 	out := cloneAccount(a)
@@ -566,10 +572,21 @@ func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
 // MarkCooldown puts an account into cooldown until the given time (a window
 // hit its limit).
 func (r *Registry) MarkCooldown(id string, until time.Time, limit quota.WindowName) {
+	r.MarkBenched(id, until, limit, "")
+}
+
+// MarkBenched takes an account out of routing until the given time because
+// the upstream said it is out of quota/balance or rate-limited; reason is
+// shown in the UI ("quota exhausted", "rate limited"). limit names the quota
+// window to mark rate-limited ("" marks none). The bench is upstream-derived:
+// an authoritative healthy poll may lift it early (ApplyUsage); advisory
+// Open-Design readings never do.
+func (r *Registry) MarkBenched(id string, until time.Time, limit quota.WindowName, reason string) {
 	r.mu.Lock()
 	a, ok := r.accounts[id]
 	if ok {
 		a.CooldownUntil = until
+		a.CooldownReason = reason
 		a.CooldownLimit = limit
 		// Upstream-derived: a later healthy poll retires it (ApplyUsage).
 		a.CooldownManual = false
@@ -690,6 +707,7 @@ func (r *Registry) ApplyUsage(id string, u quota.Usage) (quota.State, quota.Stat
 		// alone (CooldownManual).
 		if a.State == quota.StateOK && !a.CooldownUntil.IsZero() && !a.CooldownManual {
 			a.CooldownUntil = time.Time{}
+			a.CooldownReason = ""
 			a.CooldownLimit = ""
 		}
 	}
@@ -802,6 +820,7 @@ func (r *Registry) SnapshotForState() []SnapshotAccount {
 				QuotaAdvisory:  a.QuotaAdvisory,
 				CooldownUntil:  a.CooldownUntil,
 				CooldownManual: a.CooldownManual,
+				CooldownReason: a.CooldownReason,
 				Invalid:        a.Invalid,
 				NoApiAccess:    a.NoApiAccess,
 			})
@@ -822,6 +841,7 @@ type SnapshotAccount struct {
 	QuotaAdvisory  bool                `json:"quotaAdvisory,omitempty"`
 	CooldownUntil  time.Time           `json:"cooldownUntil,omitempty"`
 	CooldownManual bool                `json:"cooldownManual,omitempty"`
+	CooldownReason string              `json:"cooldownReason,omitempty"`
 	Invalid        bool                `json:"invalid,omitempty"`
 	NoApiAccess    bool                `json:"noApiAccess,omitempty"`
 }
@@ -838,6 +858,7 @@ func (r *Registry) RestoreState(snaps []SnapshotAccount) {
 			if !s.CooldownUntil.IsZero() && s.CooldownUntil.After(time.Now()) {
 				a.CooldownUntil = s.CooldownUntil
 				a.CooldownManual = s.CooldownManual
+				a.CooldownReason = s.CooldownReason
 				a.State = quota.StateRateLimited
 			}
 			a.NoApiAccess = s.NoApiAccess

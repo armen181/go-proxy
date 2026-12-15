@@ -240,8 +240,11 @@ type AccountView struct {
 	Quota         quota.Usage         `json:"quota"`
 	CooldownUntil time.Time           `json:"cooldownUntil"`
 	CooldownLimit quota.WindowName    `json:"cooldownLimit"`
-	Invalid       bool                `json:"invalid"`
-	LastChecked   time.Time           `json:"lastChecked"`
+	// CooldownReason says why the account is benched ("quota exhausted",
+	// "rate limited", "manual"); empty when not benched.
+	CooldownReason string    `json:"cooldownReason,omitempty"`
+	Invalid        bool      `json:"invalid"`
+	LastChecked    time.Time `json:"lastChecked"`
 	// NoApiAccess is true when the Command Code gateway remembered this
 	// account's credential as plan-gated ("Your Go plan doesn't include API
 	// access") — the app surfaces it as "no API access" instead of failing at
@@ -268,19 +271,20 @@ type AccountView struct {
 // only when showKeys is true (request explicitly passed ?showKeys=1).
 func (s *Server) accountView(a accounts.Account, showKeys bool) AccountView {
 	v := AccountView{
-		ID:            a.ID,
-		Name:          a.Name,
-		KeyMasked:     accounts.MaskKey(a.Key),
-		Enabled:       a.Enabled,
-		Provider:      a.Provider,
-		State:         a.State,
-		Quota:         a.Quota,
-		CooldownUntil: a.CooldownUntil,
-		CooldownLimit: a.CooldownLimit,
-		Invalid:       a.Invalid,
-		LastChecked:   a.LastChecked,
-		NoApiAccess:   a.NoApiAccess,
-		QuotaAdvisory: a.QuotaAdvisory || a.Quota.Advisory,
+		ID:             a.ID,
+		Name:           a.Name,
+		KeyMasked:      accounts.MaskKey(a.Key),
+		Enabled:        a.Enabled,
+		Provider:       a.Provider,
+		State:          a.State,
+		Quota:          a.Quota,
+		CooldownUntil:  a.CooldownUntil,
+		CooldownLimit:  a.CooldownLimit,
+		CooldownReason: a.CooldownReason,
+		Invalid:        a.Invalid,
+		LastChecked:    a.LastChecked,
+		NoApiAccess:    a.NoApiAccess,
+		QuotaAdvisory:  a.QuotaAdvisory || a.Quota.Advisory,
 	}
 	if a.Provider == config.ProviderOpenDesign {
 		controlKey := a.ControlKey
@@ -1027,6 +1031,10 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		s.handleAMRProbe(w, r, id)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "clear-cooldown" {
+		s.handleClearCooldown(w, r, id)
+		return
+	}
 
 	switch r.Method {
 	case http.MethodGet:
@@ -1094,6 +1102,26 @@ func (s *Server) handleAMRProbe(w http.ResponseWriter, r *http.Request, id strin
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// handleClearCooldown implements POST /api/accounts/{id}/clear-cooldown: it
+// lifts a bench (quota exhausted / rate limited / manual) immediately, e.g.
+// after the operator topped up an Open-Design wallet before the plan reset.
+func (s *Server) handleClearCooldown(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if _, ok := s.opts.Registry.Get(id); !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
+		return
+	}
+	if _, err := s.opts.Registry.Update(id, accounts.UpdatePatch{ClearCooldown: true}); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // handleOrder implements PUT /api/accounts/order.
