@@ -23,6 +23,9 @@ const (
 	// EventGroupChanged fires when a provider group is created, updated or
 	// deleted (SSE clients resync the group list).
 	EventGroupChanged = "group.changed"
+	// EventCacheBlocked fires when the cache guard blocks a session whose
+	// prompt cache keeps missing (Message names the session).
+	EventCacheBlocked = "cache.blocked"
 )
 
 // Event is one bus event. Payload is kept small and JSON-friendly.

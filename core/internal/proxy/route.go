@@ -77,6 +77,12 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	routeModel, model, body := extractModel(body)
 	rec.Model = model
+	// Cache guard: identify the session and fingerprint the history as the
+	// client sent it (before any proxy rewrite).
+	var guard *cacheGuardTurn
+	if s.opts.CacheWatch != nil && rec.ReplayID == "" && s.cacheGuardOn() {
+		guard = newCacheGuardTurn(r, body)
+	}
 
 	// Auto-translate between chat and responses when a client speaks a
 	// different shape than the upstream model serves:
@@ -214,6 +220,19 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		rec.Status = http.StatusUnauthorized
 		s.finish(*rec, start)
 		return
+	}
+
+	// 2b. Cache guard: a session whose prompt cache kept missing is stopped
+	// before it burns more quota (until the user starts a new session or
+	// unblocks it in the dashboard).
+	if guard != nil {
+		if info, blocked := s.opts.CacheWatch.Blocked(guard.session); blocked {
+			writeCacheGuardBlocked(w, guard.session, info)
+			rec.Status = http.StatusBadRequest
+			rec.Error = "cache guard: session blocked (prompt cache keeps missing)"
+			s.finish(*rec, start)
+			return
+		}
 	}
 
 	// 3. Per-user monthly budget enforcement: a user already over their
@@ -459,6 +478,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	rec.Status = status
 	rec.Tokens = tokens
+	if guard != nil {
+		s.observeCacheGuard(guard, body, accountID, model, status, tokens)
+	}
 	// Estimated cost from the parsed tokens via the per-model price table
 	// (estimator-only data; Section 5.5). The live config's price table wins
 	// when present, else the built-in defaults.

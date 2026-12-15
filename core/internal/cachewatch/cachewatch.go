@@ -20,6 +20,8 @@ import (
 	"hash/fnv"
 	"sync"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
 )
 
 // Miss causes.
@@ -45,6 +47,27 @@ type Config struct {
 // DefaultConfig returns the agreed defaults.
 func DefaultConfig() Config {
 	return Config{Threshold: 10, Window: 20, MinInputTokens: 50000, MissRatio: 0.5, IdleReset: 30 * time.Minute, MaxSessions: 256}
+}
+
+// ConfigFrom maps settings.cacheGuard onto a Config (zero fields → defaults).
+func ConfigFrom(cg *config.CacheGuardSettings) Config {
+	c := DefaultConfig()
+	if cg == nil {
+		return c
+	}
+	if cg.Threshold > 0 {
+		c.Threshold = cg.Threshold
+	}
+	if cg.Window > 0 {
+		c.Window = cg.Window
+	}
+	if cg.MinInputTokens > 0 {
+		c.MinInputTokens = cg.MinInputTokens
+	}
+	if cg.MissRatio > 0 {
+		c.MissRatio = cg.MissRatio
+	}
+	return sanitize(c)
 }
 
 // Turn is one finished request of a session.

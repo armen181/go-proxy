@@ -191,6 +191,9 @@ type Settings struct {
 	// other providers' accounts when every account of the pinned provider is
 	// out of quota or rate-limited. nil = on (default); false = stay pinned.
 	CrossProviderFailover *bool `json:"crossProviderFailover,omitempty"`
+	// CacheGuard blocks a session whose prompt cache keeps missing (nil =
+	// on with defaults; see internal/cachewatch).
+	CacheGuard *CacheGuardSettings `json:"cacheGuard,omitempty"`
 	// ResponseCache enables the local response cache: identical non-streaming
 	// requests are served from memory instead of being re-billed upstream
 	// (default OFF — opt-in).
@@ -734,6 +737,22 @@ func (c *Config) Normalize() *Config {
 }
 
 // Validate performs structural validation and returns a descriptive error.
+// CacheGuardSettings tunes the prompt-cache guard; zero fields take the
+// defaults (block after 10 unexpected misses among the session's last 20
+// evaluated turns of at least 50000 tokens, a miss being < 50% cached).
+type CacheGuardSettings struct {
+	Enabled        *bool   `json:"enabled,omitempty"`
+	Threshold      int     `json:"threshold,omitempty"`
+	Window         int     `json:"window,omitempty"`
+	MinInputTokens int     `json:"minInputTokens,omitempty"`
+	MissRatio      float64 `json:"missRatio,omitempty"`
+}
+
+// CacheGuardOn reports whether the prompt-cache guard is enabled (default on).
+func (s Settings) CacheGuardOn() bool {
+	return s.CacheGuard == nil || s.CacheGuard.Enabled == nil || *s.CacheGuard.Enabled
+}
+
 // CrossProviderFailoverOn reports whether pinned requests may fall back to
 // other providers (default on).
 func (s Settings) CrossProviderFailoverOn() bool {

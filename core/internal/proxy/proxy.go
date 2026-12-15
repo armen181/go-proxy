@@ -14,6 +14,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/aging"
+	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
@@ -31,9 +32,12 @@ var Version = "dev"
 
 // Options wires the proxy to the rest of the system.
 type Options struct {
-	Accounts *accounts.Registry
-	Router   *router.Router
-	Client   *upstream.Client
+	// CacheWatch tracks per-session prompt-cache misses and blocks sessions
+	// that keep missing (nil disables the cache guard).
+	CacheWatch *cachewatch.Watcher
+	Accounts   *accounts.Registry
+	Router     *router.Router
+	Client     *upstream.Client
 	// Command is the Command Code gateway client (nil disables the
 	// commandcode provider on the inference path).
 	Command *upstream.CommandClient
