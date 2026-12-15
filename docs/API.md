@@ -1,0 +1,135 @@
+# GoProxy phone API
+
+The admin API that the web UI uses is also available to a phone app. It is the
+same REST API and SSE stream, so anything the web UI can do, the phone app can do.
+
+Full machine-readable description: `GET /api/openapi.json` (OpenAPI 3.0, no auth).
+
+## Base URL
+
+```
+http://<PC-IP>:4881
+```
+
+The admin port listens on loopback (`127.0.0.1`) by default. To reach it from a
+phone on the same network, set the `adminBind` setting to `0.0.0.0` (via
+`PUT /api/settings`, or in the config) and restart the core, then use the PC's LAN IP.
+Make sure the PC firewall allows port 4881 from your LAN only.
+
+## 1. Create a token
+
+1. Open the web UI on the PC: **Settings → API tokens (phone app) → Create token**.
+2. Enter a device name (for example "My phone") and copy the token.
+3. The token is shown **once**. It is stored only as a hash, so it cannot be
+   displayed again; create a new one if you lose it.
+
+## 2. Authenticate
+
+Send the token on every request:
+
+```
+Authorization: Bearer gpx_...
+```
+
+A missing or wrong token returns `401`. Revoke a token in Settings → API tokens
+(the list shows the name, when it was created, when it was last used and its prefix).
+
+> A device token gives **full access**, the same as the admin token and the web
+> login: it can read and change accounts, routing, settings and users, and it
+> can pause routing. Keep it secret, do not put it in screenshots or shared
+> logs, and revoke the token of a lost or retired phone right away.
+
+Set `BASE=http://192.168.1.20:4881` and `TOKEN=gpx_...` in the examples below.
+
+## 3. Main screens (curl examples)
+
+### State (dashboard, accounts, quotas)
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/state"
+```
+
+### Statistics
+
+```bash
+# totals for the last 30 minutes
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/stats?minutes=30"
+# last 24 hours, one user
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/stats?hours=24&userId=u1"
+```
+
+### Sessions and the pause toggle
+
+```bash
+# list sessions
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions"
+# pause a session during peak hours
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"pausePeak": true}' "$BASE/api/sessions/<session-id>"
+# resume it for the current peak window
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions/<session-id>/resume"
+```
+
+### Failed requests
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/stats/failed?hours=24&limit=100"
+```
+
+### Provider limits (5-hour and 7-day windows)
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/stats/providers"
+# requests counted in one account's window
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$BASE/api/stats/providers/requests?account=<account-id>&from=2026-12-16T00:00:00Z&to=2026-12-16T05:00:00Z"
+```
+
+### Routing pause
+
+```bash
+# pause routing
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/actions/pause"
+# resume routing
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/actions/resume"
+```
+
+### Device tokens
+
+```bash
+# create (the token is returned only in this response)
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "My phone"}' "$BASE/api/tokens"
+# list (no secrets)
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/tokens"
+# revoke
+curl -s -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/api/tokens/<token-id>"
+```
+
+## 4. Live updates (SSE)
+
+`GET /api/events` is a Server-Sent Events stream. The first frame is
+`event: state` with a full snapshot. Each later frame is `event: <type>` with
+a JSON `data:` line. Keepalive comments arrive every 15 seconds.
+
+```bash
+curl -N -H "Authorization: Bearer $TOKEN" "$BASE/api/events"
+```
+
+Event types: `state`, `request.done`, `quota.updated`, `account.state`,
+`route.changed`, `config.changed`, `models.refreshed`, `group.changed`,
+`all.limited`, `cache.blocked`. The exact payloads are in `x-sse-events` of the
+OpenAPI document.
+
+Mobile tips:
+
+- Most mobile HTTP clients can set the `Authorization` header on an SSE request.
+  If yours cannot (for example a browser `EventSource`), pass the token as
+  `?token=...`, but note it then appears in URLs and logs.
+- After a reconnect, call `GET /api/state` again to resync, as the web UI does.
+
+## 5. Errors
+
+Errors are JSON. `401` means the token is missing, wrong or revoked. `400` means
+the request body is invalid, and the `error` field explains why. `404` means the
+id is unknown.

@@ -4143,6 +4143,15 @@
       '<div class="setting-note">Prometheus scrape config:</div>' +
       '<div class="scrape-snippet">scrape_configs:\n  - job_name: goproxy\n    metrics_path: ' + metricsPath + '\n    scheme: http\n    static_configs:\n      - targets: ["127.0.0.1:' + metricsAdminPort + '"]\n    params:\n      token: ["&lt;admin-token&gt;"]</div>');
 
+    // 11b. API tokens (phone app) — list/create/revoke via /api/tokens.
+    html += settingsCard('API tokens (phone app)', 'network', '<div class="setting-note">' +
+      'A token gives full access to this API, the same as the admin token. Keep it secret; revoke a lost phone.</div>' +
+      '<div id="set-api-tokens" class="api-token-list"><div class="setting-sub">Loading…</div></div>' +
+      '<div class="api-token-actions">' +
+      '<button class="btn btn-primary btn-sm" id="set-api-token-create">' + icon('plus', 13) + ' Create token</button>' +
+      '<a class="btn btn-secondary btn-sm" href="/api/openapi.json" target="_blank" rel="noopener">API description (OpenAPI)</a>' +
+      '</div>');
+
     // 12. Core
     html += settingsCard('Core', 'gear', '<div class="dl-row">' +
       '<span class="dl-label">Core daemon</span>' +
@@ -4155,6 +4164,102 @@
     html += '</div>';
     viewEl.innerHTML = html;
     wireSettingsView(d);
+    wireApiTokens();
+  }
+
+  // wireApiTokens loads the device-token list and wires create/revoke for the
+  // "API tokens (phone app)" settings card. Server strings are escaped.
+  function wireApiTokens() {
+    var listEl = $('#set-api-tokens');
+    var createBtn = $('#set-api-token-create');
+    if (!listEl || !createBtn) return;
+
+    function load() {
+      api.get('/api/tokens').then(function (tokens) {
+        renderApiTokenList(listEl, Array.isArray(tokens) ? tokens : []);
+      }).catch(function () {
+        listEl.innerHTML = '<div class="setting-sub">Could not load tokens.</div>';
+      });
+    }
+
+    listEl.addEventListener('click', function (e) {
+      var btn = e.target.closest && e.target.closest('[data-revoke-token]');
+      if (!btn) return;
+      var id = btn.getAttribute('data-revoke-token');
+      var name = btn.getAttribute('data-token-name') || id;
+      confirmDialog('Revoke "' + name + '"? The phone using it loses access immediately.', {
+        title: 'Revoke token', confirmLabel: 'Revoke', danger: true
+      }).then(function (ok) {
+        if (!ok) return;
+        api.del('/api/tokens/' + encodeURIComponent(id)).then(function () {
+          toast('Token revoked', 'success');
+          load();
+        }).catch(function () {
+          toast('Revoke failed', 'error');
+        });
+      });
+    });
+
+    createBtn.addEventListener('click', function () {
+      var holder = document.createElement('div');
+      holder.innerHTML = '<div class="field"><label class="field-label">Device name</label>' +
+        '<input type="text" class="field-input" id="api-token-name" maxlength="64" placeholder="e.g. My phone"></div>';
+      var dlg = openModal('Create API token', holder, {
+        width: '420px',
+        actions: [
+          { label: 'Cancel' },
+          { label: 'Create', variant: 'btn-primary', onClick: function () {
+            var name = $('#api-token-name', holder).value.trim();
+            if (!name) return false;
+            api.post('/api/tokens', { name: name }).then(function (created) {
+              dlg.close();
+              load();
+              showPhoneTokenDialog(created && created.token, created && created.name);
+            }).catch(function (err) {
+              toast('Create failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+            });
+            return false; // stay open until the POST resolves
+          } }
+        ]
+      });
+    });
+
+    load();
+  }
+
+  // renderApiTokenList renders name, created, last used and prefix (never the
+  // secret) with a Revoke button per token.
+  function renderApiTokenList(el, tokens) {
+    if (!tokens.length) {
+      el.innerHTML = '<div class="setting-sub">No tokens yet.</div>';
+      return;
+    }
+    el.innerHTML = tokens.map(function (t) {
+      return '<div class="dl-row api-token-row">' +
+        '<span class="dl-label">' + escapeHtml(t.name || '') +
+        '<span class="setting-sub">' + escapeHtml(t.prefix || '') + '… · created ' + escapeHtml(fmtDateTime(t.createdAt)) +
+        ' · last used ' + escapeHtml(t.lastUsedAt ? fmtDateTime(t.lastUsedAt) : 'never') + '</span></span>' +
+        '<button class="btn btn-danger btn-sm" data-revoke-token="' + escapeHtml(t.id) + '" data-token-name="' + escapeHtml(t.name || '') + '">Revoke</button></div>';
+    }).join('');
+  }
+
+  // showPhoneTokenDialog shows the plaintext token exactly once.
+  function showPhoneTokenDialog(token, name) {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<p class="wiz-hint">' + (name ? 'Device: ' + escapeHtml(name) + '<br>' : '') +
+      '<strong>This token will not be shown again.</strong> Enter it in the phone app. ' +
+      'It gives full access to this API; revoke it here if the phone is lost.</p>' +
+      '<div class="token-dialog"><div class="token-value mono">' + escapeHtml(token || '') + '</div>' +
+      '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
+    openModal('API token created', holder, { width: '480px', dismissible: false });
+    var copyBtn = $('.token-copy', holder);
+    if (copyBtn) copyBtn.addEventListener('click', function () {
+      copyText(token || '').then(function () {
+        toast('Token copied', 'success');
+      }).catch(function () {
+        toast('Copy failed', 'error');
+      });
+    });
   }
 
   // settingsCard wraps a section title + body in a card.

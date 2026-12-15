@@ -189,6 +189,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/export/bodies", s.auth(s.handleExportBodies))
 	mux.HandleFunc("/api/export/stats.json", s.auth(s.handleExportStats))
 	mux.HandleFunc("/api/metrics", s.auth(s.handleMetrics))
+	mux.HandleFunc("/api/tokens", s.auth(s.handleTokens))
+	mux.HandleFunc("/api/tokens/", s.auth(s.handleTokenItem))
+	// The API description carries no secrets, so it is served without auth.
+	mux.HandleFunc("/api/openapi.json", s.handleOpenAPI)
 	if s.opts.WebUI != nil {
 		// The web UI (embedded SPA) serves everything outside /api. The
 		// catch-all below keeps the SPA from shadowing unknown /api paths
@@ -217,6 +221,18 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		if s.sessions.valid(tok) {
 			next(w, r)
 			return
+		}
+		// Device tokens (phone app) get the same full access as a session.
+		if s.opts.Live != nil {
+			if id, ok := s.opts.Live.MatchAPIToken(tok); ok {
+				if s.opts.Live.TouchAPIToken(id, time.Now().UTC()) {
+					if err := s.persistConfig(); err != nil {
+						s.log.Printf("admin: persist config: %v", err)
+					}
+				}
+				next(w, r)
+				return
+			}
 		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"error": map[string]any{"type": "AuthError", "message": "Invalid admin token."},

@@ -480,10 +480,14 @@ func (c *Config) AdminAuthUsername() string {
 
 // Config is the full on-disk configuration.
 type Config struct {
-	Version  int           `json:"version"`
-	Accounts []Account     `json:"accounts"`
-	Users    []User        `json:"users,omitempty"`
-	Routing  []RoutingRule `json:"routing"`
+	Version  int       `json:"version"`
+	Accounts []Account `json:"accounts"`
+	Users    []User    `json:"users,omitempty"`
+	// APITokens are the per-device admin API credentials (phone app). Stored
+	// as SHA-256 hashes only; kept on Config (not Settings) so the settings
+	// PUT round-trip can never wipe them.
+	APITokens []APIToken    `json:"apiTokens,omitempty"`
+	Routing   []RoutingRule `json:"routing"`
 	// Groups clusters accounts into named provider pools (additive: an empty
 	// list keeps today's flat account routing). Each group acts as a single
 	// provider with internal failover; see ProviderGroup.
@@ -1084,6 +1088,9 @@ func LoadOrCreate(path, password string) (*Config, bool, error) {
 type LiveConfig struct {
 	mu  sync.RWMutex
 	cfg *Config
+	// tokenPersisted is the last persist time per device API token
+	// (in-memory only; see TouchAPIToken).
+	tokenPersisted map[string]time.Time
 }
 
 // NewLiveConfig wraps an initial config.
@@ -1120,6 +1127,7 @@ func cloneConfig(c *Config) *Config {
 	cp.Accounts = append([]Account(nil), c.Accounts...)
 	cp.Users = append([]User(nil), c.Users...)
 	cp.Routing = append([]RoutingRule(nil), c.Routing...)
+	cp.APITokens = append([]APIToken(nil), c.APITokens...)
 	cp.Groups = make([]ProviderGroup, len(c.Groups))
 	for i, g := range c.Groups {
 		cp.Groups[i] = g

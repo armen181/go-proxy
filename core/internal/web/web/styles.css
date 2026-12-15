@@ -2219,3 +2219,8 @@ input[type="range"].range::-moz-range-thumb {
   html, body { max-width: 100%; }
   img, svg, input, select, textarea { max-width: 100%; }
 }
+
+/* API tokens (phone app) settings card */
+.api-token-list { margin-top: 10px; }
+.api-token-row .setting-sub { display: block; margin-top: 2px; }
+.api-token-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
