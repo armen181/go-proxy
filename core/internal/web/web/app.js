@@ -5090,6 +5090,7 @@
     series: null,
     error: '',
     timer: null,
+    providers: null,
     inflight: null,
     inflightKey: ""
   };
@@ -5148,11 +5149,13 @@
     var current = function () { return key === JSON.stringify(statsQuery()); };
     var p = Promise.all([
       api.get('/api/stats', { query: q }),
-      api.get('/api/stats/series', { query: q })
+      api.get('/api/stats/series', { query: q }),
+      api.get('/api/stats/providers').catch(function () { return null; })
     ]).then(function (r) {
       if (!current()) return statsState.data;
       statsState.data = (r[0] && r[0].stats) || null;
       statsState.series = (r[1] && r[1].series) || null;
+      if (r[2]) statsState.providers = r[2];
       statsState.error = '';
       return statsState.data;
     }, function (e) {
@@ -5276,7 +5279,7 @@
       if (!noFetch) refreshStats();
       return;
     }
-    html += '<div id="stats-kpi"></div>' +
+    html += '<div id="stats-kpi"></div><div id="stats-providers"></div>' +
       '<div class="card stats-card"><div class="card-header"><h3>' + icon('chart', 16) + ' Activity</h3>' +
       '<span id="stats-metric"></span></div>' +
       '<div id="stats-chart" class="stats-chart"></div><div id="stats-legend" class="chart-legend"></div></div>' +
@@ -5306,6 +5309,7 @@
     setSection($('#stats-user-wrap', viewEl), statsUserSelectHTML(s), force);
     setSection($('#stats-window', viewEl), statsSegmented(), force);
     setSection(kpi, statsKpiHTML(s), force);
+    setSection($('#stats-providers', viewEl), statsProvidersHTML(statsState.providers), force);
     setSection($('#stats-metric', viewEl), statsMetricSwitch(), force);
     setSection($('#stats-sessions', viewEl), statsSessionsHTML(s), force);
     setSection($('#stats-models', viewEl), statsModelsHTML(s), force);
@@ -5351,6 +5355,121 @@
         sub: 'estimate from model prices',
         title: 'Estimated from the per-model price table; not your provider bill' })
     ].join('') + '</div>';
+  }
+
+  // ---- Provider limits: GoProxy's own count of each account's requests in
+  // the provider's limit windows (5-hour, 7-day, ...), next to what the
+  // provider last reported. For checking the provider's numbers by hand.
+  function plWhen(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    var hm = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    return d.toDateString() === new Date().toDateString() ? hm
+      : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' + hm;
+  }
+
+  function plDuration(sec) {
+    if (sec % 86400 === 0) return (sec / 86400) + (sec === 86400 ? ' day' : ' days');
+    if (sec % 3600 === 0) return (sec / 3600) + (sec === 3600 ? ' hour' : ' hours');
+    return Math.round(sec / 60) + ' min';
+  }
+
+  function plMoney(v) {
+    v = Number(v) || 0;
+    if (v === 0) return '$0.00';
+    if (v < 0.01) return '$' + v.toFixed(4);
+    return '$' + (v >= 100 ? v.toFixed(0) : v.toFixed(2));
+  }
+
+  function plPeriod(w) {
+    if (w.sliding) return 'last ' + plDuration(w.seconds) + (w.resetsAt ? ' · provider resets ' + plWhen(w.resetsAt) : '');
+    return 'since ' + plWhen(w.start) + ' · resets ' + plWhen(w.resetsAt);
+  }
+
+  function plProvider(p) {
+    if (!p) return '<span class="muted">—</span>';
+    var txt = plMoney(p.used) + ' of ' + plMoney(p.limit) + ' (' + Math.round(p.percent || 0) + '%)';
+    return escapeHtml(txt) + (p.readAt ? '<div class="st-sub">read ' + escapeHtml(timeAgo(p.readAt)) + '</div>' : '');
+  }
+
+  function statsProvidersHTML(pd) {
+    var accts = ((pd && pd.accounts) || []).filter(function (a) { return a.windows && a.windows.length; });
+    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('clock', 16) + ' Provider limits</h3>' +
+      '<span class="muted pl-note">GoProxy’s own count of the requests in each provider window</span></div>';
+    if (!accts.length) return html + '<div class="stat-empty">No provider accounts</div></div>';
+    accts.forEach(function (a) {
+      var prov = providerLabel(a.provider);
+      html += '<div class="pl-account"><div class="pl-head"><strong>' + escapeHtml(a.name || a.id) + '</strong> ' +
+        '<span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span>' +
+        (a.tier ? ' <span class="muted">' + escapeHtml(a.tier) + '</span>' : '') + '</div>' +
+        '<div class="price-table-wrap"><table class="price-table stats-table pl-table"><thead><tr>' +
+        '<th>Window</th><th>Period</th><th class="num">Requests</th><th class="num">Tokens</th>' +
+        '<th class="num" title="List price × the provider’s credit multiplier">GoProxy: charged</th>' +
+        '<th class="num">List price</th><th>Provider reports</th><th></th></tr></thead><tbody>';
+      a.windows.forEach(function (w) {
+        var g = w.goproxy || {};
+        var tot = (g.freshInput || 0) + (g.cached || 0) + (g.output || 0);
+        html += '<tr><td><strong>' + escapeHtml(w.label) + '</strong></td>' +
+          '<td>' + escapeHtml(plPeriod(w)) + '</td>' +
+          '<td class="num">' + (g.requests || 0) + (g.errors ? '<div class="st-sub st-bad">' + g.errors + ' failed</div>' : '') + '</td>' +
+          '<td class="num" title="' + escapeHtml('New input ' + FMT.compact(g.freshInput || 0) + ' · Cached input ' +
+            FMT.compact(g.cached || 0) + ' · Output ' + FMT.compact(g.output || 0)) + '"><span class="st-tok">' +
+            tokenBarSVG(g.cached || 0, g.freshInput || 0, g.output || 0) + ' ' + escapeHtml(FMT.compact(tot)) + '</span></td>' +
+          '<td class="num"><strong>' + escapeHtml(plMoney(g.charged)) + '</strong>' +
+            (g.unpriced ? '<div class="st-sub">+' + g.unpriced + ' without a price</div>' : '') + '</td>' +
+          '<td class="num">' + escapeHtml(plMoney(g.listUsd)) + '</td>' +
+          '<td>' + plProvider(w.provider) + '</td>' +
+          '<td><button class="btn btn-secondary btn-sm" data-pl-acct="' + escapeHtml(a.id) + '" data-pl-from="' +
+            escapeHtml(w.start) + '" data-pl-label="' + escapeHtml((a.name || a.id) + ' · ' + w.label) + '">Requests</button></td></tr>';
+      });
+      html += '</tbody></table></div></div>';
+    });
+    return html + '<p class="muted pl-foot">Charged = list price × the provider’s credit multiplier (Open-Design: DeepSeek V4.1 Flash 0.5×). ' +
+      'DeepSeek peak hours double OpenCode Go and Command Code prices. Prices are GoProxy’s estimate.</p></div>';
+  }
+
+  // openWindowRequests lists every request of the account since from, with
+  // a CSV download for comparing against the provider's own records.
+  function openWindowRequests(acct, from, label) {
+    var to = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+    var fromISO = new Date(from).toISOString().replace(/\.\d+Z$/, 'Z');
+    var q = '?account=' + encodeURIComponent(acct) + '&from=' + encodeURIComponent(fromISO) + '&to=' + encodeURIComponent(to);
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="dlg-empty">Loading…</div>';
+    openModal(label, holder, { width: '900px' });
+    api.get('/api/stats/providers/requests' + q).then(function (res) {
+      var rows = (res && res.requests) || [];
+      var sum = rows.reduce(function (s, r) {
+        s.charged += r.charged || 0; s.list += r.listUsd || 0; s.fresh += r.freshInput || 0; s.cached += r.cached || 0; s.out += r.output || 0;
+        return s;
+      }, { charged: 0, list: 0, fresh: 0, cached: 0, out: 0 });
+      var shown = rows.slice(0, 500);
+      var html = '<div class="pl-dlg-head"><span>' + rows.length + ' requests · charged <strong>' + escapeHtml(plMoney(sum.charged)) +
+        '</strong> · list ' + escapeHtml(plMoney(sum.list)) + ' · new ' + escapeHtml(FMT.compact(sum.fresh)) +
+        ' · cached ' + escapeHtml(FMT.compact(sum.cached)) + ' · output ' + escapeHtml(FMT.compact(sum.out)) +
+        '</span><button class="btn btn-primary btn-sm" data-pl-csv>Download CSV</button></div>';
+      if (!rows.length) {
+        holder.innerHTML = html + '<div class="dlg-empty">No requests in this window</div>';
+      } else {
+        html += '<div class="price-table-wrap pl-dlg-table"><table class="price-table stats-table"><thead><tr><th>Time</th><th>Model</th><th>Session</th>' +
+          '<th class="num">New in</th><th class="num">Cached</th><th class="num">Output</th><th class="num">Charged</th><th class="num">Status</th></tr></thead><tbody>' +
+          shown.map(function (r) {
+            return '<tr><td>' + escapeHtml(plWhen(r.time)) + '</td><td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
+              '<td class="mono">' + escapeHtml(r.session ? '…' + r.session.slice(-6) : '—') + '</td>' +
+              '<td class="num">' + escapeHtml(FMT.compact(r.freshInput || 0)) + '</td><td class="num">' + escapeHtml(FMT.compact(r.cached || 0)) + '</td>' +
+              '<td class="num">' + escapeHtml(FMT.compact(r.output || 0)) + '</td><td class="num">' + escapeHtml(r.priced ? plMoney(r.charged) : 'no price') + '</td>' +
+              '<td class="num' + (r.status >= 400 || r.status < 200 ? ' st-bad' : '') + '">' + r.status + '</td></tr>';
+          }).join('') + '</tbody></table></div>' +
+          (rows.length > shown.length ? '<p class="muted">Showing the newest ' + shown.length + '; the CSV has all ' + rows.length + '.</p>' : '');
+        holder.innerHTML = html;
+      }
+      var btn = holder.querySelector('[data-pl-csv]');
+      if (btn) btn.addEventListener('click', function () {
+        exportDownload('/api/stats/providers/requests' + q + '&format=csv', 'goproxy-' + acct + '-' + fromISO.slice(0, 16).replace(/-/g, '').replace('T', '-').replace(':', '') + '.csv', btn);
+      });
+    }).catch(function (e) {
+      holder.innerHTML = '<div class="dlg-empty">Failed to load: ' + escapeHtml((e && e.message) || 'error') + '</div>';
+    });
   }
 
   function statsMetricSwitch() {
@@ -5616,6 +5735,7 @@
       statsState.sort = { key: key, dir: statsState.sort.key === key ? -statsState.sort.dir : (key === 'name' ? 1 : -1) };
       return setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.data), true);
     }
+    if ((t = e.target.closest('[data-pl-acct]'))) return openWindowRequests(t.getAttribute('data-pl-acct'), t.getAttribute('data-pl-from'), t.getAttribute('data-pl-label'));
     if ((t = e.target.closest('[data-stats-session]'))) return openSessionStats(t.getAttribute('data-stats-session'));
     if ((t = e.target.closest('[data-stats-user]'))) return setStatsUser(t.getAttribute('data-stats-user'));
     if ((t = e.target.closest('[data-stats-kpi]'))) {

@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/config"
 )
 
@@ -35,12 +37,42 @@ func (s *Server) handleProviderProbe(w http.ResponseWriter, r *http.Request, id 
 	if v, err := strconv.Atoi(r.URL.Query().Get("hours")); err == nil && v > 0 && v <= 24*8 {
 		hours = v
 	}
+	out, err := s.providerProbe(r, acct, id, hours)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// ProbeProvidersOnce (SPIKE) runs the provider probe for every Open-Design
+// account (last 24 hours) and saves each result to the data dir, so the
+// usage API's shapes can be checked without anyone clicking.
+func (s *Server) ProbeProvidersOnce(ctx context.Context) {
+	if s.opts.ODControl == nil {
+		return
+	}
+	for _, a := range s.opts.Registry.List() {
+		if a.Provider != config.ProviderOpenDesign {
+			continue
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+		if _, err := s.providerProbe(req, a, a.ID, 24); err != nil {
+			s.log.Printf("admin: provider probe %s: %v", a.ID, err)
+		} else {
+			s.log.Printf("admin: provider probe %s saved", a.ID)
+		}
+	}
+}
+
+// providerProbe fetches the provider data and GoProxy's records for the
+// last hours and saves them to <data dir>/provider-probe-<id>.json.
+func (s *Server) providerProbe(r *http.Request, acct accounts.Account, id string, hours int) (map[string]any, error) {
 	to := time.Now()
 	from := to.Add(-time.Duration(hours) * time.Hour)
 	provider, err := s.opts.ODControl.ProbeUsage(r.Context(), acct.ControlKey, from, to)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
-		return
+		return nil, err
 	}
 	type ours struct {
 		Time         time.Time `json:"time"`
@@ -70,5 +102,5 @@ func (s *Server) handleProviderProbe(w http.ResponseWriter, r *http.Request, id 
 			_ = os.WriteFile(filepath.Join(s.opts.DataDir, "provider-probe-"+id+".json"), b, 0o600)
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	return out, nil
 }
