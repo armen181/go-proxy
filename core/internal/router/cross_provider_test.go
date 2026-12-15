@@ -83,3 +83,17 @@ func TestCrossProviderRespectsGroupAllowList(t *testing.T) {
 		t.Fatalf("candidates = %v, want [od1 oc1] (oc2's group does not allow deepseek)", got)
 	}
 }
+
+// Review I1: the fallback tier is only for when the pinned provider cannot
+// serve at all. A pinned account that is merely over the switch threshold
+// (best effort) still wins over a strictly-eligible other-provider account.
+func TestPickPrefersPinnedBestEffortOverFallback(t *testing.T) {
+	reg := buildProviderRegistry(t, []config.Account{ocAcct("oc1"), odAcct("od1")},
+		map[string]quota.Usage{"oc1": okUsage(99), "od1": okUsage(10)})
+	r := New()
+	r.Rebuild(reg, nil, 0.98)
+	pr := r.Pick("opencode-go/deepseek-v4.1-flash")
+	if pr.AccountID != "oc1" || !pr.BestEffort {
+		t.Fatalf("Pick = %+v, want oc1 best-effort (pinned provider first)", pr)
+	}
+}

@@ -59,3 +59,15 @@ func TestPickUsesExhaustedMessage(t *testing.T) {
 		t.Fatalf("Pick = %+v", pr)
 	}
 }
+
+// Review I6: Retry-After tells the real wait (a short upstream Retry-After is
+// not inflated to 60s).
+func TestExhaustedErrorShortRetryAfter(t *testing.T) {
+	reg := buildProviderRegistry(t, []config.Account{odAcct("A")}, nil)
+	reg.MarkBenched("A", time.Now().Add(3*time.Second), "", "rate limited")
+	r := New()
+	r.Rebuild(reg, nil, 0.98)
+	if e := r.ExhaustedError("m", []string{"A"}); e.RetryAfterSecs < 1 || e.RetryAfterSecs > 4 {
+		t.Fatalf("retry-after = %d, want ~3", e.RetryAfterSecs)
+	}
+}

@@ -393,17 +393,34 @@ func (r *Router) Pick(model string) PickResult {
 			fmt.Sprintf("No account can serve model %q: no enabled account of its provider matches.", model))}
 	}
 	// Every id comes from Candidates(), which already filtered to accounts in
-	// this same immutable snapshot, so the lookups cannot miss.
-	for _, id := range candidates {
-		if r.eligible(s, s.accounts[id]) {
-			return PickResult{AccountID: id, GroupID: s.groupOf[id]}
+	// this same immutable snapshot, so the lookups cannot miss. A pinned model
+	// is picked in tiers: the pinned provider's accounts (strict, then best
+	// effort) before the other-provider fallback tier, so the fallback only
+	// serves when the pinned provider cannot serve at all.
+	tiers := [][]string{candidates}
+	if p, ok := providerForModel(model); ok {
+		var home, other []string
+		for _, id := range candidates {
+			if s.accounts[id].provider == p {
+				home = append(home, id)
+			} else {
+				other = append(other, id)
+			}
 		}
+		tiers = [][]string{home, other}
 	}
-	// Best effort: enabled, not hard-limited, not invalid, not in cooldown —
-	// but over the switch threshold.
-	for _, id := range candidates {
-		if r.softEligible(s, s.accounts[id]) {
-			return PickResult{AccountID: id, GroupID: s.groupOf[id], BestEffort: true}
+	for _, tier := range tiers {
+		for _, id := range tier {
+			if r.eligible(s, s.accounts[id]) {
+				return PickResult{AccountID: id, GroupID: s.groupOf[id]}
+			}
+		}
+		// Best effort: enabled, not hard-limited, not invalid, not in
+		// cooldown — but over the switch threshold.
+		for _, id := range tier {
+			if r.softEligible(s, s.accounts[id]) {
+				return PickResult{AccountID: id, GroupID: s.groupOf[id], BestEffort: true}
+			}
 		}
 	}
 	return PickResult{Error: exhaustedError(s, model, candidates)}
@@ -477,9 +494,11 @@ func exhaustedError(s *snapshot, model string, candidates []string) *upstream.Er
 	if !next.IsZero() {
 		d := next.Sub(now)
 		msg += fmt.Sprintf(" Next available: %s at %s (in %s).", nextName, next.UTC().Format("2006-01-02 15:04 UTC"), humanDuration(d))
-		secs = int(d.Seconds())
-		if secs < 60 {
-			secs = 60
+		// The real wait (rounded up), not an inflated floor: a 2s upstream
+		// Retry-After must not become a minute of local 429s.
+		secs = int((d + time.Second - 1) / time.Second)
+		if secs < 1 {
+			secs = 1
 		}
 	}
 	return &upstream.Error{
