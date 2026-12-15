@@ -23,6 +23,12 @@ import (
 var (
 	peakHoldMax    = 280 * time.Second
 	peakRetryAfter = 900 // seconds
+	// Streaming requests (opencode's main requests) are instead held open:
+	// headers go out at once and an SSE comment every peakKeepAlive keeps
+	// the connection alive (verified: opencode waits with no timeout and no
+	// retry). peakStreamHoldMax is a safety cap beyond any peak window.
+	peakKeepAlive     = 15 * time.Second
+	peakStreamHoldMax = 5 * time.Hour
 )
 
 // sessionCtx is one request's opencode session identity.
@@ -335,4 +341,84 @@ func completionTextJSON(b []byte) string {
 		}
 	}
 	return rawText(doc.Content)
+}
+
+// holdStreamForOffPeak holds a paused streaming request open until the pause
+// ends (window over, switch off, or "Resume now" — re-checked every tick).
+// It reports true when the request should now be forwarded on the same
+// (already 200/SSE) response, false when the client left or the safety cap
+// was hit (an SSE error event was written).
+func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter, sc *sessionCtx, model string, end time.Time) bool {
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-GoProxy-Peak-Pause", "until "+end.UTC().Format(time.RFC3339))
+	w.WriteHeader(http.StatusOK)
+	flush := func() {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+	started := time.Now()
+	var lastMark time.Time
+	t := time.NewTicker(peakKeepAlive)
+	defer t.Stop()
+	for {
+		now := time.Now()
+		paused, until := s.peakPaused(sc, model, now)
+		if !paused {
+			return true
+		}
+		if now.Sub(lastMark) >= time.Minute {
+			s.opts.Sessions.Observe(sessions.Request{ID: sc.id, ParentID: sc.parent, Model: model,
+				FirstPrompt: sc.firstPrompt, Time: now, Paused: true})
+			lastMark = now
+		}
+		if now.Sub(started) > peakStreamHoldMax {
+			b, _ := json.Marshal(map[string]any{"error": map[string]any{"type": "rate_limit_error", "code": "peak_pause",
+				"message": "Paused for DeepSeek peak hours; still waiting after " + roundDuration(now.Sub(started)) + "."}})
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			flush()
+			return false
+		}
+		if _, err := fmt.Fprintf(w, ": goproxy: paused for DeepSeek peak hours until %s UTC\n\n", until.UTC().Format("15:04")); err != nil {
+			return false
+		}
+		flush()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+		}
+	}
+}
+
+// committedSSE wraps a response whose 200/SSE headers were already sent
+// during a peak hold: a later error status cannot be sent any more, so the
+// error body is delivered as an SSE error event instead.
+type committedSSE struct {
+	http.ResponseWriter
+	failed bool
+}
+
+func (c *committedSSE) WriteHeader(code int) {
+	if code >= 400 {
+		c.failed = true
+	}
+}
+
+func (c *committedSSE) Write(p []byte) (int, error) {
+	if !c.failed {
+		return c.ResponseWriter.Write(p)
+	}
+	if _, err := fmt.Fprintf(c.ResponseWriter, "data: %s\n\n", bytes.TrimSpace(p)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *committedSSE) Flush() {
+	if f, ok := c.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }

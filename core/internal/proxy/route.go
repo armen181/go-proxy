@@ -247,7 +247,17 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// off-peak. The request is held just under opencode's header timeout,
 	// then answered 429 + Retry-After; opencode retries by itself. If the
 	// window ends during the hold, the request simply goes through.
-	if paused, end := s.peakPaused(sc, model, time.Now()); paused {
+	if paused, end := s.peakPaused(sc, model, time.Now()); paused && requestIsStreaming(body) {
+		// Streaming (opencode's main requests): hold the connection open
+		// until the pause ends, then forward on the same response.
+		if !s.holdStreamForOffPeak(ctx, w, sc, model, end) {
+			rec.Status = 499
+			rec.Error = "paused for peak hours: client left or hold limit reached"
+			s.finish(*rec, start)
+			return
+		}
+		w = &committedSSE{ResponseWriter: w}
+	} else if paused {
 		if !waitForOffPeak(ctx, end) {
 			if ctx.Err() == nil {
 				writePeakPause(w, end)

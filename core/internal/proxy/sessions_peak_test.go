@@ -129,7 +129,7 @@ func TestSessionNameFromTitleAndFirstPrompt(t *testing.T) {
 
 func TestPausedSessionGetsRateLimitDuringPeak(t *testing.T) {
 	h, reg, f := peakHarness(t, alwaysPeak(t))
-	body := chatWith("deepseek-v4.1-flash", "You are an AI agent running in OpenCode.", "work", true)
+	body := chatWith("deepseek-v4.1-flash", "You are an AI agent running in OpenCode.", "work", false)
 	if status, _, _ := sessionPost(t, h.ts.URL, "ses_p", "", body); status != 200 {
 		t.Fatalf("unpaused session status %d", status)
 	}
@@ -176,5 +176,63 @@ func TestPausedSessionPassesOffPeak(t *testing.T) {
 	reg.SetPausePeak("ses_q", true)
 	if status, _, _ := sessionPost(t, h.ts.URL, "ses_q", "", body); status != 200 {
 		t.Fatalf("off-peak paused session blocked: %d", status)
+	}
+}
+
+// opencode's main requests stream. A paused streaming request is held open
+// with SSE keep-alive comments (verified: opencode waits with no timeout or
+// retry), re-checking each tick; when the pause ends it is forwarded on the
+// same connection, so opencode simply continues.
+func TestPausedStreamingRequestHeldThenContinues(t *testing.T) {
+	h, reg, f := peakHarness(t, alwaysPeak(t))
+	old := peakKeepAlive
+	peakKeepAlive = 20 * time.Millisecond
+	t.Cleanup(func() { peakKeepAlive = old })
+	body := chatWith("deepseek-v4.1-flash", "You are an AI agent running in OpenCode.", "work", true)
+	sessionPost(t, h.ts.URL, "ses_s", "", body)
+	reg.SetPausePeak("ses_s", true)
+	before := f.count()
+
+	type result struct {
+		status int
+		body   string
+		ct     string
+	}
+	done := make(chan result, 1)
+	go func() {
+		status, b, hdr := sessionPost(t, h.ts.URL, "ses_s", "", body)
+		done <- result{status, b, hdr.Get("Content-Type")}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if f.count() != before {
+		t.Fatal("held request reached the provider during peak")
+	}
+	if v := reg.Get("ses_s"); v.LastPaused.IsZero() {
+		t.Fatal("waiting session not marked as paused")
+	}
+	reg.SetPausePeak("ses_s", false) // e.g. switch turned off in the UI
+	select {
+	case r := <-done:
+		if r.status != 200 || !strings.Contains(r.ct, "text/event-stream") ||
+			!strings.Contains(r.body, ": goproxy") || !strings.Contains(r.body, "[DONE]") {
+			t.Fatalf("held stream: status %d ct %q body %s", r.status, r.ct, r.body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("held request did not continue after the pause ended")
+	}
+	if f.count() != before+1 {
+		t.Fatalf("provider hits %d, want %d", f.count(), before+1)
+	}
+}
+
+// When the provider then fails, the error arrives as an SSE error event (the
+// 200 headers were already sent during the hold).
+func TestHeldStreamUpstreamErrorBecomesSSEError(t *testing.T) {
+	w := httptest.NewRecorder()
+	c := &committedSSE{ResponseWriter: w}
+	c.WriteHeader(http.StatusTooManyRequests)
+	_, _ = c.Write([]byte(`{"error":{"message":"busy"}}` + "\n"))
+	if got := w.Body.String(); got != "data: {\"error\":{\"message\":\"busy\"}}\n\n" {
+		t.Fatalf("sse error = %q", got)
 	}
 }
