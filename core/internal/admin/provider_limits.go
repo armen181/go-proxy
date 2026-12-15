@@ -90,6 +90,10 @@ func (s *Server) costFunc() store.CostFunc {
 func (s *Server) statsCost() func(*store.RequestRecord) float64 {
 	cf := s.costFunc()
 	return func(rec *store.RequestRecord) float64 {
+		t := rec.Tokens
+		if t.Input+t.Output+t.Cached+t.CacheWrite == 0 {
+			return rec.EstimatedCost // nothing to re-price from
+		}
 		if _, charged, known := cf(rec); known {
 			return charged
 		}
