@@ -22,6 +22,10 @@ import (
 // Retention is how long an idle session stays listed.
 const Retention = 25 * time.Hour
 
+// KeepFor is how long a session (and its name) is kept after its last
+// request, so statistics can name sessions over a 7-day window.
+const KeepFor = 14 * 24 * time.Hour
+
 const (
 	maxPromptName = 60
 	maxTitle      = 100
@@ -297,13 +301,13 @@ func (r *Registry) List(now time.Time) []View {
 	return out
 }
 
-// Flush prunes sessions idle longer than Retention and writes the registry
+// Flush prunes sessions idle longer than KeepFor and writes the registry
 // (atomically) when it changed.
 func (r *Registry) Flush() error {
 	r.mu.Lock()
 	now := time.Now()
 	for id, s := range r.sessions {
-		if now.Sub(s.LastSeen) > Retention {
+		if now.Sub(s.LastSeen) > KeepFor {
 			delete(r.sessions, id)
 			r.dirty = true
 		}

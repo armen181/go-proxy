@@ -140,3 +140,24 @@ func TestCustomPauseWindowsPerSessionInheritedBySubagents(t *testing.T) {
 		t.Fatal("unknown session must return false")
 	}
 }
+
+// Statistics name sessions from the registry for up to two weeks, while the
+// Sessions page still lists only the last 25 hours.
+func TestFlushKeepsNamesForTwoWeeks(t *testing.T) {
+	r := New("")
+	now := time.Now()
+	r.Observe(Request{ID: "old", FirstPrompt: "fix the router", Time: now.Add(-3 * 24 * time.Hour)})
+	r.Observe(Request{ID: "ancient", FirstPrompt: "old work", Time: now.Add(-15 * 24 * time.Hour)})
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if l := r.List(now); len(l) != 0 {
+		t.Fatalf("listed sessions older than 25h: %+v", l)
+	}
+	if v := r.Get("old"); v.Name == "" {
+		t.Fatalf("3-day-old session name lost: %+v", v)
+	}
+	if v := r.Get("ancient"); v.ID != "" {
+		t.Fatalf("15-day-old session kept: %+v", v)
+	}
+}
