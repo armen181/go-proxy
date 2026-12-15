@@ -87,6 +87,13 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	if rec.ReplayID == "" {
 		sc = s.newSessionCtx(r, body)
 	}
+	// Session attribution and the stream flag are set before any early return
+	// below, so rejected requests (context overflow, proxy token, cache guard)
+	// still land in their opencode session instead of "Other traffic".
+	if sc != nil {
+		rec.SessionID, rec.ParentSessionID = sc.id, sc.parent
+	}
+	rec.Stream = requestIsStreaming(body)
 	var guard *cacheGuardTurn
 	// Title requests carry the session id but different messages; they
 	// would reset the cache guard's turn-to-turn comparison.
@@ -249,10 +256,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// off-peak. The request is held just under opencode's header timeout,
 	// then answered 429 + Retry-After; opencode retries by itself. If the
 	// window ends during the hold, the request simply goes through.
-	if sc != nil {
-		rec.SessionID, rec.ParentSessionID = sc.id, sc.parent
-	}
-	rec.Stream = requestIsStreaming(body)
 	if paused, end := s.peakPaused(sc, model, time.Now()); paused && requestIsStreaming(body) {
 		// Streaming (opencode's main requests): hold the connection open
 		// until the pause ends, then forward on the same response.
@@ -3226,14 +3229,16 @@ func (s *Server) recordVisionRead(main store.RequestRecord, ru vision.ReadUsage)
 	// LatencyMS from the start we pass it).
 	start := time.Now().Add(-time.Duration(ru.LatencyMS) * time.Millisecond)
 	rec := store.RequestRecord{
-		Time:      start.UTC(),
-		Model:     ru.Model,
-		AccountID: ru.AccountID,
-		Provider:  ru.Engine,
-		UserID:    main.UserID,
-		UserName:  main.UserName,
-		Status:    ru.Status,
-		Tokens:    ru.Tokens,
+		Time:            start.UTC(),
+		Model:           ru.Model,
+		AccountID:       ru.AccountID,
+		Provider:        ru.Engine,
+		UserID:          main.UserID,
+		UserName:        main.UserName,
+		SessionID:       main.SessionID,
+		ParentSessionID: main.ParentSessionID,
+		Status:          ru.Status,
+		Tokens:          ru.Tokens,
 	}
 	if ru.Error != "" {
 		rec.Error = ru.Error
