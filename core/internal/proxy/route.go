@@ -995,6 +995,23 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		return false
 	}
 
+	// exhausted writes the one clear all-accounts-limited reply (never the
+	// raw upstream body) and publishes the same all.limited event the router
+	// path emits. Used when the chain runs out after a limit was seen, even
+	// when the last candidate's own error is a non-limit one (e.g. 401).
+	exhausted := func() (int, string, error, store.Tokens) {
+		e := s.opts.Router.ExhaustedError(model, candidates)
+		if s.opts.Bus != nil {
+			s.opts.Bus.Publish(Event{
+				Type:    EventAllLimited,
+				Message: "all accounts limited: " + e.Message,
+				Request: &store.RequestRecord{Model: model},
+			})
+		}
+		writeSynthesizedLimit(w, e)
+		return e.StatusCode, lastAcct, e, store.Tokens{}
+	}
+
 	for i, acctID := range candidates {
 		acct, ok := s.opts.Accounts.Get(acctID)
 		if !ok {
@@ -1149,6 +1166,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if hasMore(i) {
 				continue
 			}
+			if sawLimit {
+				return exhausted()
+			}
 			writeUpstreamError(w, resp, uerr, errBody)
 			return resp.StatusCode, acctID, uerr, store.Tokens{}
 
@@ -1160,6 +1180,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if hasMore(i) {
 				continue
 			}
+			if sawLimit {
+				return exhausted()
+			}
 			writeUpstreamError(w, resp, uerr, errBody)
 			return resp.StatusCode, acctID, uerr, store.Tokens{}
 
@@ -1168,6 +1191,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if resp.StatusCode >= 500 && classRetries < retryClassMax && hasMore(i) {
 				classRetries++
 				continue
+			}
+			if sawLimit {
+				return exhausted()
 			}
 			writeUpstreamError(w, resp, uerr, errBody)
 			return resp.StatusCode, acctID, uerr, store.Tokens{}
@@ -1178,9 +1204,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// was already benched): one clear message naming when the first account
 	// comes back — never the raw upstream limit body.
 	if sawLimit {
-		e := s.opts.Router.ExhaustedError(model, candidates)
-		writeSynthesizedLimit(w, e)
-		return e.StatusCode, lastAcct, e, store.Tokens{}
+		return exhausted()
 	}
 
 	// Unreachable when candidates is non-empty; defensive. Guard against a nil
