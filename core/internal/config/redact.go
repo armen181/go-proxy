@@ -9,15 +9,20 @@ import (
 // values, email addresses and IPv4 addresses. They are compiled once per
 // Redactor build and applied before any user-supplied pattern.
 var builtinRedactPatterns = []string{
-	`sk-[A-Za-z0-9]{20,}`,
+	// Generic sk- keys, including the hyphenated families sk-ant-… (Anthropic)
+	// and sk-proj-… (OpenAI). \b keeps ordinary words such as "risk-…" intact.
+	`\bsk-[A-Za-z0-9_-]{20,}`,
 	// Open-Design runtime keys (sk-amr-…) and control-plane keys (vela_ctrl_…).
-	// The generic sk- pattern above stops at the hyphen in "sk-amr-", so these
-	// two are listed explicitly.
 	`sk-amr-[A-Za-z0-9_-]{8,}`,
 	`vela_ctrl_[A-Za-z0-9_-]{8,}`,
 	`user_[A-Za-z0-9]{20,}`,
-	`Bearer [A-Za-z0-9._-]{20,}`,
-	`x-api-key:\s*[A-Za-z0-9]+`,
+	// Authorization headers in any case, Basic and Bearer alike.
+	`(?i)authorization:\s*(?:bearer|basic)\s+\S+`,
+	// Bare bearer/basic credentials (any case).
+	`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{3,}`,
+	// JSON-encoded credential fields, e.g. "x-api-key": "…".
+	`(?i)"(?:x-api-key|authorization|api[_-]?key)"\s*:\s*"[^"]+"`,
+	`(?i)x-api-key:\s*[A-Za-z0-9_-]+`,
 	`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`,
 	`\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`,
 }

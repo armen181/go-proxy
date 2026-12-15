@@ -24,7 +24,8 @@
 //	--open-design-control-api-key-file  file holding the control key vela_ctrl_… (env OD_CONTROL_TOKEN also works; never persisted)
 //	--open-design-control-api-key   (deprecated) Open-Design control key
 //
-// Keys and request bodies are never logged.
+// Keys are never logged. Request bodies are stored only when captureBodies is
+// enabled; stored bodies are always redacted and kept for bodiesRetentionHours.
 package main
 
 import (
@@ -231,6 +232,7 @@ func run() error {
 	if err := st.SetBodiesMax(cfg.Settings.ReplayMaxBodiesMB); err != nil {
 		return fmt.Errorf("store bodies cap: %w", err)
 	}
+	st.SetBodiesRetention(time.Duration(cfg.Settings.BodiesRetentionHours) * time.Hour)
 
 	reg := accounts.NewRegistry(client, commandClient)
 	reg.SetOpenDesignClient(openDesignClient)
@@ -475,6 +477,10 @@ func run() error {
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// Retention: expired request records and captured bodies are pruned hourly,
+	// even when no traffic arrives (the window comes from settings; see
+	// bodiesRetentionHours).
+	st.StartRetention(ctx, time.Hour)
 	// Desktop notification when the cache guard stops a session
 	// (settings.notifications, default on; best effort via notify-send).
 	go notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() }).Watch(ctx, bus)

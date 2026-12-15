@@ -120,19 +120,20 @@ func TestIntegrationRedactError(t *testing.T) {
 	}
 }
 
-// TestIntegrationRedactOffRawCapture verifies that with capture on and
-// redaction off (the default) the stored body stays raw.
-func TestIntegrationRedactOffRawCapture(t *testing.T) {
+// TestCaptureImpliesRedaction verifies that capturing bodies implies redaction
+// even when RedactEnabled is off: the stored body is scrubbed, while the
+// request forwarded upstream still carries the raw body.
+func TestCaptureImpliesRedaction(t *testing.T) {
 	z := newZenMock(t)
 	z.usageBy["sk-a"] = usageOK
 	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
 
 	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
-	// m2Settings() has capture on, redaction off.
+	// m2Settings() has capture on and RedactEnabled off.
 	srv, _, st, _ := buildProxy(t, z, accts, nil, m2Settings())
 	ts := setupServer(t, srv)
 
-	body := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"email alice@example.com key sk-abcdefghijklmnopqrstuvwxyz"}]}`
+	body := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"email alice@example.com key sk-test-AAAAAAAAAAAAAAAAAAAAAA"}]}`
 	resp := doChat(t, ts.URL, body)
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -143,7 +144,10 @@ func TestIntegrationRedactOffRawCapture(t *testing.T) {
 		t.Fatalf("body not captured")
 	}
 	stored := string(got.RequestJSON)
-	if !strings.Contains(stored, "alice@example.com") || !strings.Contains(stored, "sk-abcdefghijklmnopqrstuvwxyz") {
-		t.Fatalf("raw capture must stay raw when redaction is off: %s", stored)
+	if strings.Contains(stored, "alice@example.com") || strings.Contains(stored, "sk-test-AAAAAAAAAAAAAAAAAAAAAA") {
+		t.Fatalf("stored body must be redacted when capture is on: %s", stored)
+	}
+	if !strings.Contains(stored, "[REDACTED]") {
+		t.Fatalf("stored body missing replacement marker: %s", stored)
 	}
 }

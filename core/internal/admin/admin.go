@@ -404,31 +404,32 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		"time":       time.Now().UTC(),
 		"settings": func() map[string]any {
 			m := map[string]any{
-				"proxyPort":           cfg.Settings.ProxyPort,
-				"proxyBind":           cfg.Settings.ProxyBind,
-				"adminBind":           cfg.Settings.AdminBind,
-				"adminPort":           cfg.Settings.AdminPort,
-				"switchThreshold":     cfg.Settings.SwitchThreshold,
-				"pollIntervalSec":     cfg.Settings.PollIntervalSec,
-				"autostart":           cfg.Settings.Autostart,
-				"notifications":       cfg.Settings.NotificationsEnabled(),
-				"proxyTokenSet":       cfg.Settings.ProxyToken != "",
-				"responseCache":       cfg.Settings.ResponseCache,
-				"responseCacheMaxMB":  cfg.Settings.ResponseCacheMaxMB,
-				"captureBodies":       cfg.Settings.CaptureBodies,
-				"captureResponses":    cfg.Settings.CaptureResponses,
-				"replayMaxBodiesMB":   cfg.Settings.ReplayMaxBodiesMB,
-				"mirrorEnabled":       cfg.Settings.MirrorEnabled,
-				"mirrorAccountId":     cfg.Settings.MirrorAccountID,
-				"mirrorModelOverride": cfg.Settings.MirrorModelOverride,
-				"mirrorEndpoint":      cfg.Settings.MirrorEndpoint,
-				"redactEnabled":       cfg.Settings.RedactEnabled,
-				"redactPatterns":      cfg.Settings.RedactPatterns,
-				"redactReplacement":   cfg.Settings.RedactReplacement,
-				"webhookURL":          cfg.Settings.WebhookURL,
-				"webhookSecretSet":    cfg.Settings.WebhookSecret != "",
-				"webhookEvents":       cfg.Settings.WebhookEventsResolved(),
-				"adminUsername":       cfg.AdminAuthUsername(),
+				"proxyPort":            cfg.Settings.ProxyPort,
+				"proxyBind":            cfg.Settings.ProxyBind,
+				"adminBind":            cfg.Settings.AdminBind,
+				"adminPort":            cfg.Settings.AdminPort,
+				"switchThreshold":      cfg.Settings.SwitchThreshold,
+				"pollIntervalSec":      cfg.Settings.PollIntervalSec,
+				"autostart":            cfg.Settings.Autostart,
+				"notifications":        cfg.Settings.NotificationsEnabled(),
+				"proxyTokenSet":        cfg.Settings.ProxyToken != "",
+				"responseCache":        cfg.Settings.ResponseCache,
+				"responseCacheMaxMB":   cfg.Settings.ResponseCacheMaxMB,
+				"captureBodies":        cfg.Settings.CaptureBodies,
+				"captureResponses":     cfg.Settings.CaptureResponses,
+				"replayMaxBodiesMB":    cfg.Settings.ReplayMaxBodiesMB,
+				"bodiesRetentionHours": cfg.Settings.BodiesRetentionHours,
+				"mirrorEnabled":        cfg.Settings.MirrorEnabled,
+				"mirrorAccountId":      cfg.Settings.MirrorAccountID,
+				"mirrorModelOverride":  cfg.Settings.MirrorModelOverride,
+				"mirrorEndpoint":       cfg.Settings.MirrorEndpoint,
+				"redactEnabled":        cfg.Settings.RedactEnabled,
+				"redactPatterns":       cfg.Settings.RedactPatterns,
+				"redactReplacement":    cfg.Settings.RedactReplacement,
+				"webhookURL":           cfg.Settings.WebhookURL,
+				"webhookSecretSet":     cfg.Settings.WebhookSecret != "",
+				"webhookEvents":        cfg.Settings.WebhookEventsResolved(),
+				"adminUsername":        cfg.AdminAuthUsername(),
 			}
 			if cfg.Settings.GlobalVPN != nil {
 				m["globalVpn"] = map[string]any{
@@ -1497,6 +1498,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if body.PeakHours == nil {
 			body.PeakHours = prevSettings.PeakHours
 		}
+		// bodiesRetentionHours is a plain int: absent (0) keeps the stored value
+		// so a whitelisted UI save cannot silently reset the retention window.
+		if body.BodiesRetentionHours == 0 {
+			body.BodiesRetentionHours = prevSettings.BodiesRetentionHours
+		}
 		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
 			c.Settings = body
 			return nil
@@ -1504,6 +1510,16 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
+		}
+		if s.opts.Store != nil {
+			// Turning capture off must not leave previously captured prompts on
+			// disk.
+			if prevSettings.CaptureBodies && !cfg.Settings.CaptureBodies {
+				if err := s.opts.Store.PurgeBodies(); err != nil {
+					s.log.Printf("admin: purge captured bodies: %v", err)
+				}
+			}
+			s.opts.Store.SetBodiesRetention(time.Duration(cfg.Settings.BodiesRetentionHours) * time.Hour)
 		}
 		if s.opts.Router != nil {
 			s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())

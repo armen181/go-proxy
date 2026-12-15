@@ -149,8 +149,10 @@ opencode-facing surface.
   recreating the file (accounts lost).
 - Admin API requires a per-launch token; the web UI has its own
   username/password (`~/.config/goproxy/admin-credentials.json`).
-- Keys and prompt bodies are never logged; request log stores
-  model/latency/status only.
+- Keys are never logged. Request bodies (prompts) are stored only when
+  *Capture request bodies* is enabled; stored bodies are always redacted and
+  kept for `bodiesRetentionHours` (default 24). Turning capture off deletes
+  the stored bodies. The request log stores model/latency/status only.
 - TLS to upstream only (system trust store).
 
 ## Testing
