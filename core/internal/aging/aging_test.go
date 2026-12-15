@@ -186,8 +186,6 @@ func TestNoSavingsSkipped(t *testing.T) {
 func TestReceiptFormat(t *testing.T) {
 	text := "hello world " + strings.Repeat("z", 3000)
 	rcpt := BuildReceipt(text, "bash")
-	if !strings.Contains(rcpt, "51200") { // not this; check dynamic pieces below
-	}
 	sum := sha256.Sum256([]byte(text))
 	if !strings.Contains(rcpt, "sha256:"+hex.EncodeToString(sum[:])) {
 		t.Fatalf("receipt missing sha256")

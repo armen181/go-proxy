@@ -88,20 +88,6 @@ func (c *CommandClient) SetDial(fn func(ctx context.Context, network, addr strin
 	}
 }
 
-// NewCommandClientWithClient builds a client with a custom *http.Client
-// (used by tests).
-func NewCommandClientWithClient(baseURL string, hc *http.Client) *CommandClient {
-	if baseURL == "" {
-		baseURL = CommandBaseURL
-	}
-	baseURL = strings.TrimRight(baseURL, "/")
-	var tr *http.Transport
-	if ht, ok := hc.Transport.(*http.Transport); ok {
-		tr = ht
-	}
-	return &CommandClient{baseURL: baseURL, transport: tr, http: hc, plan: newPlanCache()}
-}
-
 // BaseURL returns the configured base URL.
 func (c *CommandClient) BaseURL() string { return c.baseURL }
 
@@ -343,7 +329,7 @@ func (c *CommandClient) fetchSubscription(ctx context.Context, key string) (*com
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, ParseCommandError(resp, body)
@@ -374,7 +360,7 @@ func (c *CommandClient) fetchCredits(ctx context.Context, key string) (*commandC
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, ParseCommandError(resp, body)
@@ -397,7 +383,7 @@ func (c *CommandClient) fetchMonthlySpend(ctx context.Context, key string) (floa
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return 0, ParseCommandError(resp, body)
@@ -421,7 +407,7 @@ func (c *CommandClient) Whoami(ctx context.Context, key string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return "", ParseCommandError(resp, body)
@@ -468,15 +454,6 @@ func (c *CommandClient) Models(ctx context.Context, key string) ([]Model, error)
 // decides availability per account/plan at probe time (403 = plan-gated or not
 // recognized); only slugs that stream successfully are registered.
 var commandCatalog = goatCatalog
-
-// commandCatalogSlugs is just the slug list for probing.
-func commandCatalogSlugs() []string {
-	out := make([]string, 0, len(commandCatalog))
-	for _, m := range commandCatalog {
-		out = append(out, m.Slug)
-	}
-	return out
-}
 
 // CommandCatalogEntry is one model of the GOAT-plan Command Code catalog:
 // gateway slug, display name, per-1M-token USD prices and the embedded
@@ -640,7 +617,7 @@ func (c *CommandClient) probeModel(ctx context.Context, key, slug string) bool {
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return false
 	}
@@ -766,4 +743,18 @@ func indexByte(b []byte, c byte) int {
 		}
 	}
 	return -1
+}
+
+// NewCommandClientWithClient builds a client with a custom *http.Client
+// (used by tests).
+func NewCommandClientWithClient(baseURL string, hc *http.Client) *CommandClient {
+	if baseURL == "" {
+		baseURL = CommandBaseURL
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	var tr *http.Transport
+	if ht, ok := hc.Transport.(*http.Transport); ok {
+		tr = ht
+	}
+	return &CommandClient{baseURL: baseURL, transport: tr, http: hc, plan: newPlanCache()}
 }

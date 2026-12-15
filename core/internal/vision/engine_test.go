@@ -141,9 +141,6 @@ func TestReaderRetryOn429(t *testing.T) {
 	calls := 0
 	srv := fakeOpenAI(t, 200, `{"choices":[{"message":{"content":"ok after retry"}}]}`, func(_ *http.Request, _ []byte) {
 		calls++
-		if calls == 1 {
-			// first call → 429 handled by the fake below
-		}
 	})
 	// Override: return 429 on the first call only.
 	srv.Close()

@@ -723,9 +723,7 @@ func (c *Config) Normalize() *Config {
 	if c.Settings.GlobalVPN != nil {
 		c.Settings.GlobalVPN.AuthUser = strings.TrimSpace(c.Settings.GlobalVPN.AuthUser)
 		c.Settings.GlobalVPN.AuthPass = strings.TrimSpace(c.Settings.GlobalVPN.AuthPass)
-		if !c.Settings.GlobalVPN.Enabled {
-			// keep creds but disabled — no validation
-		}
+		// Credentials are kept even when the global VPN is disabled; no validation.
 	}
 	// Users: an id-less user gets a stable id derived from its token hash.
 	// Only a true duplicate id drops the user; users without a token hash
@@ -844,12 +842,6 @@ var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // mirrorProviderHosts are the provider hosts a mirror endpoint may target.
 var mirrorProviderHosts = []string{"opencode.ai", "api.commandcode.ai", "amr-link.open-design.ai"}
-
-// ValidateMirrorEndpoint accepts an empty endpoint (no override) or an https
-// URL without userinfo whose host is a known provider host.
-func ValidateMirrorEndpoint(raw string) error {
-	return validateMirrorEndpoint(raw, "")
-}
 
 func validateMirrorEndpoint(raw string, openDesignUpstream string) error {
 	if raw == "" {
@@ -1202,17 +1194,17 @@ func (c *Config) Save(path, password string) error {
 	}
 	tmp := f.Name()
 	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(tmp)
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return err
 	}
 	// Best-effort backup of the previous file (the last good copy).
@@ -1222,12 +1214,12 @@ func (c *Config) Save(path, password string) error {
 		}
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return err
 	}
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
-		d.Close()
+		_ = d.Close()
 	}
 	return nil
 }

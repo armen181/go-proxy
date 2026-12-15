@@ -229,7 +229,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
 	}
-	defer st.Close()
+	defer func() {
+		if err := st.Close(); err != nil {
+			log.Printf("store close: %v", err)
+		}
+	}()
 	// Apply the configured bodies ring cap (M2; settings.ReplayMaxBodiesMB).
 	if err := st.SetBodiesMax(cfg.Settings.ReplayMaxBodiesMB); err != nil {
 		return fmt.Errorf("store bodies cap: %w", err)
@@ -468,7 +472,7 @@ func run() error {
 	}
 	adminLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", adminBind, cfg.Settings.AdminPort))
 	if err != nil {
-		proxyLn.Close()
+		_ = proxyLn.Close()
 		return fmt.Errorf("admin %s:%d: %w", adminBind, cfg.Settings.AdminPort, err)
 	}
 

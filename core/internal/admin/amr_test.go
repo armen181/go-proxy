@@ -30,13 +30,13 @@ const (
 func fakeAMRLink(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/v1/models":
+		switch r.URL.Path {
+		case "/v1/models":
 			assertQuery(t, r, "all", "true")
 			assertQuery(t, r, "include_internal", "true")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-v4.1-flash","enabled":true},{"id":"claude-opus-5","enabled":false}]}`))
-		case r.URL.Path == "/v1/chat/completions":
+		case "/v1/chat/completions":
 			var body struct {
 				Model  string `json:"model"`
 				Stream bool   `json:"stream"`

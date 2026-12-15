@@ -150,7 +150,7 @@ func (p *Portal) createSession(ctx context.Context) error {
 		return fmt.Errorf("CreateSession: portal returned no session handle")
 	}
 	p.session = dbus.ObjectPath(path)
-	p.conn.Export(sessionObject{}, p.session, ifaceSession)
+	_ = p.conn.Export(sessionObject{}, p.session, ifaceSession)
 	return nil
 }
 
@@ -291,7 +291,7 @@ func (p *Portal) Close() {
 		// The session object is implemented by the client: emit Closed so the
 		// portal releases the binding, then unexport.
 		_ = p.conn.Emit(session, ifaceSession+".Closed", map[string]dbus.Variant{})
-		p.conn.Export(nil, session, ifaceSession)
+		_ = p.conn.Export(nil, session, ifaceSession)
 	}
 }
 

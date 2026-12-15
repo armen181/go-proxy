@@ -219,16 +219,6 @@ func ValidLanguage(code string) bool {
 	return false
 }
 
-// LanguageName returns the display name for a locale code.
-func LanguageName(code string) string {
-	for _, l := range Locales {
-		if l.Code == code {
-			return l.Name
-		}
-	}
-	return code
-}
-
 // NormalizeTrigger canonicalizes an XDG trigger like "ctrl+alt+space" to
 // "CTRL+ALT+space". Empty means invalid.
 func NormalizeTrigger(trigger string) string {

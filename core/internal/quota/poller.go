@@ -193,21 +193,6 @@ func (p *Poller) Stop() {
 	<-done
 }
 
-// SetFetchers swaps the usage fetchers (used when per-provider VPN dialers rebuild).
-func (p *Poller) SetFetchers(fetch UsageFetcher, commandFetch UsageFetcher) {
-	p.mu.Lock()
-	p.fetch = fetch
-	p.opts.CommandFetch = commandFetch
-	p.mu.Unlock()
-}
-
-// Interval returns the current normal poll period.
-func (p *Poller) Interval() time.Duration {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.opts.Interval
-}
-
 // SetInterval changes the normal poll period of a running (or idle) poller
 // without a restart. The next poll is rescheduled relative to the last one.
 // Non-positive values are ignored.
@@ -314,17 +299,6 @@ func (p *Poller) interval(fast bool) time.Duration {
 	return p.opts.Interval
 }
 
-// pollAll schedules a poll for every account, paused ones included: the
-// dashboard, the tray and the group cards render a quota gauge for paused
-// accounts too, so skipping them leaves those gauges frozen at whatever value
-// they held when the account was paused — an account paused while exhausted
-// kept reporting 100% for weeks after its plan had refreshed. Disabled accounts
-// are already excluded from routing, so polling them costs one request per
-// interval and keeps the display honest.
-func (p *Poller) pollAll() {
-	p.dispatchAll(p.currentCtx())
-}
-
 // dispatchAll starts a scheduled poll for every account and drops bookkeeping
 // for accounts that no longer exist. It returns without waiting for fetches.
 func (p *Poller) dispatchAll(ctx context.Context) {
@@ -386,23 +360,6 @@ func (p *Poller) dispatch(ctx context.Context, id string, forced, cooldown bool)
 		defer func() { <-p.sem }()
 		p.pollWith(ctx, id, forced)
 	}()
-}
-
-// currentCtx returns the root context of the running poller, or a background
-// context when the poller is not running (direct calls in tests).
-func (p *Poller) currentCtx() context.Context {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.ctx != nil {
-		return p.ctx
-	}
-	return context.Background()
-}
-
-// pollAccount performs one usage fetch for the account, applying backoff on
-// failures and emitting events on success/transition.
-func (p *Poller) pollAccount(id string, forced bool) {
-	p.pollWith(p.currentCtx(), id, forced)
 }
 
 func (p *Poller) pollWith(ctx context.Context, id string, forced bool) {
@@ -492,4 +449,11 @@ func (p *Poller) findAccount(id string) (AccountRef, bool) {
 		}
 	}
 	return AccountRef{}, false
+}
+
+// Interval returns the current normal poll period.
+func (p *Poller) Interval() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.opts.Interval
 }

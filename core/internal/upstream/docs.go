@@ -141,7 +141,7 @@ func fetchGoDocs(ctx context.Context) (*GoDocs, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fetch docs: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fetch docs: status %d", resp.StatusCode)
 	}
@@ -262,17 +262,6 @@ func setGoDocsCache(docs *GoDocs) {
 	defer docsMu.Unlock()
 	docsData = docs
 	docsAt = time.Now()
-	docsFailUntil = time.Time{}
-	docsFails = 0
-}
-
-// ResetGoDocsCacheForTest clears the process-wide docs cache. Tests use it to
-// isolate catalog state between cases.
-func ResetGoDocsCacheForTest() {
-	docsMu.Lock()
-	defer docsMu.Unlock()
-	docsData = nil
-	docsAt = time.Time{}
 	docsFailUntil = time.Time{}
 	docsFails = 0
 }
@@ -480,4 +469,15 @@ func (c *Client) ForceGoDocs(ctx context.Context) (*GoDocs, error) {
 	}
 	setGoDocsCache(docs)
 	return docs, nil
+}
+
+// ResetGoDocsCacheForTest clears the process-wide docs cache. Tests use it to
+// isolate catalog state between cases.
+func ResetGoDocsCacheForTest() {
+	docsMu.Lock()
+	defer docsMu.Unlock()
+	docsData = nil
+	docsAt = time.Time{}
+	docsFailUntil = time.Time{}
+	docsFails = 0
 }

@@ -86,13 +86,6 @@ func (m *DockerManager) GlobalVPNEnabled() bool {
 	return m.globalVPN != nil && m.globalVPN.Enabled
 }
 
-// SetExecFn overrides docker command execution (for tests).
-func (m *DockerManager) SetExecFn(fn func(ctx context.Context, args ...string) ([]byte, error)) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.execFn = fn
-}
-
 func (m *DockerManager) dockerExec(ctx context.Context, args ...string) ([]byte, error) {
 	if m.execFn != nil {
 		return m.execFn(ctx, args...)
@@ -844,7 +837,7 @@ func fetchIPViaProxy(ctx context.Context, proxyURL *url.URL) string {
 	if err != nil {
 		return ""
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	buf := make([]byte, 64)
 	n, _ := resp.Body.Read(buf)
 	ip := strings.TrimSpace(string(buf[:n]))
@@ -868,18 +861,6 @@ func (m *DockerManager) List() map[string]Status {
 
 // GetStatus returns a snapshot of statuses (compat with Manager.GetStatus).
 func (m *DockerManager) GetStatus() map[string]Status { return m.List() }
-
-// StatusFor returns status for one account with liveness check.
-func (m *DockerManager) StatusFor(accountID string) (Status, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	st, ok := m.status[accountID]
-	if !ok {
-		return Status{AccountID: accountID}, false
-	}
-	m.refreshOneLocked(context.Background(), accountID, st)
-	return *st, true
-}
 
 // waitForHealthyLocked waits up to timeout for the container to become healthy
 // (Running && tun0 up). Called between container starts inside SyncAccounts while
@@ -905,30 +886,6 @@ func (m *DockerManager) waitForHealthyLocked(ctx context.Context, accountID stri
 		time.Sleep(500 * time.Millisecond)
 	}
 	m.logger.Printf("vpn-docker: %s waitForHealthy timed out after %s, proceeding to next", name, timeout)
-}
-
-// Health reports container health (running + tun0).
-func (m *DockerManager) Health(ctx context.Context, accountID string) error {
-	m.mu.Lock()
-	st, ok := m.status[accountID]
-	if ok && !st.Connected {
-		m.mu.Unlock()
-		return fmt.Errorf("container not running: %s", st.Error)
-	}
-	m.mu.Unlock()
-	name := containerNameFor(accountID)
-	out, err := m.dockerExec(ctx, "inspect", "--format", "{{.State.Running}}", name)
-	if err != nil {
-		return fmt.Errorf("inspect %s: %w", name, err)
-	}
-	if strings.TrimSpace(string(out)) != "true" {
-		return fmt.Errorf("container %s not running", name)
-	}
-	out2, err := m.dockerExec(ctx, "exec", name, "ip", "link", "show", "tun0")
-	if err != nil {
-		return fmt.Errorf("tun0 not found in %s: %s: %w", name, strings.TrimSpace(string(out2)), err)
-	}
-	return nil
 }
 
 // Close kills all VPN containers.

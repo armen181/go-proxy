@@ -5,7 +5,7 @@ GO ?= go
 CORE_DIR := core
 DEB_SCRIPT := packaging/linux/build-deb.sh
 
-.PHONY: core core-test core-clean linux-deb clean check fmt-check vet test-race test-offline docs-check
+.PHONY: core core-test core-clean linux-deb clean check fmt-check vet lint test-race test-offline docs-check
 
 core:
 	cd $(CORE_DIR) && $(GO) build -trimpath -ldflags '-s -w' -o goproxyd ./cmd/goproxyd
@@ -21,7 +21,10 @@ linux-deb:
 # when the native ayatana .pc is installed (CI installs it), no override applies.
 TRAY_ENV := $(if $(shell pkg-config --exists ayatana-appindicator3-0.1 && echo yes),,PKG_CONFIG_PATH=$(CURDIR)/core/internal/tray/pkgconfig CGO_CFLAGS=-I$(CURDIR)/core/internal/tray/include)
 
-check: fmt-check vet test-race docs-check
+# golangci-lint v2 (config: .golangci.yml). Falls back to the go-install location.
+GOLANGCI_LINT ?= $(or $(shell command -v golangci-lint 2>/dev/null),$(HOME)/go/bin/golangci-lint)
+
+check: fmt-check vet lint test-race docs-check
 
 # Checks AGENTS.md against the tree; set OLD_SECRET to also scan for a leaked literal.
 docs-check:
@@ -32,6 +35,9 @@ fmt-check:
 
 vet:
 	cd $(CORE_DIR) && $(TRAY_ENV) go vet ./...
+
+lint:
+	cd $(CORE_DIR) && $(TRAY_ENV) $(GOLANGCI_LINT) run ./...
 
 test-race:
 	cd $(CORE_DIR) && $(TRAY_ENV) go test -race -count=1 ./...

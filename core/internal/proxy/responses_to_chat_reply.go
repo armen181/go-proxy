@@ -168,65 +168,6 @@ func chatChunkFrame(id string, created int64, model string, delta map[string]any
 	}
 }
 
-// responsesReplyToChatChunks renders a non-streaming responses object as chat
-// chunk frames: one per output item (reasoning, content, tool call), then a
-// final frame carrying finish_reason and usage. nil when raw does not parse.
-func responsesReplyToChatChunks(raw []byte, model string) [][]byte {
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil
-	}
-	id := chatIDOf(doc["id"])
-	created := int64(intAny(doc["created_at"]))
-	var frames [][]byte
-	add := func(v any) {
-		if b, err := json.Marshal(v); err == nil {
-			frames = append(frames, b)
-		}
-	}
-	toolIdx := 0
-	hasCalls := false
-	for _, it := range toAnySlice(doc["output"]) {
-		im, ok := it.(map[string]any)
-		if !ok {
-			continue
-		}
-		switch strAny(im["type"]) {
-		case "reasoning":
-			if t := extractReasoningText(im); t != "" {
-				add(chatChunkFrame(id, created, model, map[string]any{"reasoning_content": t}, nil))
-			}
-		case "message":
-			var sb strings.Builder
-			for _, p := range toAnySlice(im["content"]) {
-				if pm, ok := p.(map[string]any); ok && strAny(pm["type"]) == "output_text" {
-					sb.WriteString(strAny(pm["text"]))
-				}
-			}
-			if sb.Len() > 0 {
-				add(chatChunkFrame(id, created, model, map[string]any{"content": sb.String()}, nil))
-			}
-		case "function_call":
-			hasCalls = true
-			add(chatChunkFrame(id, created, model, map[string]any{"tool_calls": []any{map[string]any{
-				"index": toolIdx,
-				"id":    responsesCallID(im),
-				"type":  "function",
-				"function": map[string]any{
-					"name":      strAny(im["name"]),
-					"arguments": normalizeChatArgs(im["arguments"]),
-				},
-			}}}, nil))
-			toolIdx++
-		}
-	}
-	final := chatChunkFrame(id, created, model, map[string]any{}, responsesFinishReason(
-		strAny(doc["status"]), strAny(toMapAny(doc["incomplete_details"])["reason"]), hasCalls))
-	final["usage"] = chatUsageMap(responsesUsageToTokens(toMapAny(doc["usage"])))
-	add(final)
-	return frames
-}
-
 // translateResponsesStreamToChat converts upstream responses SSE into chat
 // chunk SSE, frame by frame. It ends with `data: [DONE]`. A stream that stops
 // before response.completed is reported as an error frame, never as a clean
@@ -359,7 +300,7 @@ func responsesErrorMessage(ev map[string]any) string {
 // clients get chat chunk SSE; non-streaming clients get a chat.completion.
 // Conversion failure passes the raw upstream bytes through.
 func (s *Server) pipeResponsesAsChat(w http.ResponseWriter, resp *http.Response, streaming bool, model string) store.Tokens {
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if streaming {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")

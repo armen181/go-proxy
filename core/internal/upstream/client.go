@@ -141,38 +141,6 @@ func isImageModality(v string) bool {
 	return v == "image" || v == "vision" || strings.HasPrefix(v, "image/")
 }
 
-// decodeModelList decodes an OpenAI-style {"data": [...]} envelope one entry
-// at a time. Entries that are not objects, have no id, or repeat an id are
-// skipped and counted; only a missing data array is an error. It logs one
-// summary line with the decoded and skipped counts (never bodies).
-func decodeModelList(r io.Reader, logf func(string, ...any)) ([]Model, int, error) {
-	var env struct {
-		Data []json.RawMessage `json:"data"`
-	}
-	if err := json.NewDecoder(r).Decode(&env); err != nil {
-		return nil, 0, fmt.Errorf("decode models: %w", err)
-	}
-	if env.Data == nil {
-		return nil, 0, errors.New("decode models: no data array")
-	}
-	seen := make(map[string]bool, len(env.Data))
-	models := make([]Model, 0, len(env.Data))
-	skipped := 0
-	for _, item := range env.Data {
-		var m Model
-		if err := json.Unmarshal(item, &m); err != nil || m.ID == "" || seen[m.ID] {
-			skipped++
-			continue
-		}
-		seen[m.ID] = true
-		models = append(models, m)
-	}
-	if logf != nil {
-		logf("upstream: models decoded=%d skipped=%d", len(models), skipped)
-	}
-	return models, skipped, nil
-}
-
 // modelsCacheTTL is how long the public OpenCode catalog is cached (6h).
 const modelsCacheTTL = 6 * time.Hour
 
@@ -222,24 +190,6 @@ func NewWithDialContext(baseURL string, dialFn func(ctx context.Context, network
 			Transport: tr,
 		},
 		catalog: NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, "", nil),
-	}
-}
-
-// NewWithClient builds a client with a custom *http.Client (used by tests).
-func NewWithClient(baseURL string, hc *http.Client) *Client {
-	if baseURL == "" {
-		baseURL = DefaultBaseURL
-	}
-	baseURL = strings.TrimRight(baseURL, "/")
-	var tr *http.Transport
-	if ht, ok := hc.Transport.(*http.Transport); ok {
-		tr = ht
-	}
-	return &Client{
-		baseURL:   baseURL,
-		transport: tr,
-		http:      hc,
-		catalog:   NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, "", nil),
 	}
 }
 
@@ -293,7 +243,7 @@ func (c *Client) fetchModels(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, &Error{StatusCode: resp.StatusCode, Type: "HTTPError", Message: string(body)}
@@ -347,7 +297,7 @@ func (c *Client) Usage(ctx context.Context, key string) (quota.Usage, error) {
 	if err != nil {
 		return quota.Usage{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return quota.Usage{}, ParseError(resp, body)
@@ -395,4 +345,22 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 // URL joins a path onto the base URL (for pass-through routing).
 func (c *Client) URL(path string) (*url.URL, error) {
 	return url.Parse(c.baseURL + path)
+}
+
+// NewWithClient builds a client with a custom *http.Client (used by tests).
+func NewWithClient(baseURL string, hc *http.Client) *Client {
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	var tr *http.Transport
+	if ht, ok := hc.Transport.(*http.Transport); ok {
+		tr = ht
+	}
+	return &Client{
+		baseURL:   baseURL,
+		transport: tr,
+		http:      hc,
+		catalog:   NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, "", nil),
+	}
 }

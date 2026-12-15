@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1504,33 +1503,6 @@ func TestIntegrationToolResultAgingDisabledSetting(t *testing.T) {
 	if got := z.lastBody("/v1/chat/completions"); got != reqBody {
 		t.Fatalf("explicit-off: upstream body changed:\n got %s\nwant %s", got, reqBody)
 	}
-}
-
-// flakyUpstream closes the connection before headers for the first `fails`
-// requests, then serves a normal chat completion — simulating transient
-// transport resets.
-type flakyUpstream struct {
-	fails    int32
-	attempts atomic.Int32
-}
-
-func (f *flakyUpstream) handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := f.attempts.Add(1)
-		if n <= f.fails {
-			hj, ok := w.(http.Hijacker)
-			if !ok {
-				panic("no hijacker")
-			}
-			conn, _, err := hj.Hijack()
-			if err == nil {
-				conn.Close()
-			}
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(successBody))
-	})
 }
 
 // --- OpenCode identity headers (F4) ---

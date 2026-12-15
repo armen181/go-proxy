@@ -47,12 +47,6 @@ func Guard(next http.Handler, allow func(host string) bool) http.Handler {
 	})
 }
 
-// AllowLoopbackAnd allows localhost, 127.0.0.0/8, ::1 and the extra entries
-// (exact hostnames or IP literals, case-insensitive).
-func AllowLoopbackAnd(extra []string) func(string) bool {
-	return func(host string) bool { return allowedStatic(host, extra) }
-}
-
 // AllowLocal is AllowLoopbackAnd plus: the dynamic extra list (read on every
 // check, so settings edits apply without a restart), every IP address
 // currently assigned to this machine (refreshed at most every 60 s, so DHCP

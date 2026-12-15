@@ -319,7 +319,7 @@ func TestDuplicateImagesOneRead(t *testing.T) {
 func TestConcurrentReadsBoundedAndOrdered(t *testing.T) {
 	rd := newFakeReader()
 	for i := 1; i <= 6; i++ {
-		rd.addOK("engine-a", fmt.Sprintf("%s", fullEvidence))
+		rd.addOK("engine-a", fullEvidence)
 	}
 	b := testBridge(rd, []Engine{{AccountID: "acct-a", Model: "engine-a"}})
 
@@ -430,7 +430,7 @@ func TestFallbackInFlightLeaderFailureResolves(t *testing.T) {
 	// (CacheHits) — never a placeholder.
 	close(results)
 	for stats := range results {
-		if stats.EvidenceReplaced != 1 && !(stats.CacheHits == 1 && stats.EvidenceReplaced == 0) {
+		if stats.EvidenceReplaced != 1 && (stats.CacheHits != 1 || stats.EvidenceReplaced != 0) {
 			t.Fatalf("stats = %+v, want evidence (replaced or cache hit)", stats)
 		}
 	}

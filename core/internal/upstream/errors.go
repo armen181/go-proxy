@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -283,16 +282,6 @@ func ParseError(resp *http.Response, body []byte) *Error {
 		e.Cause = "rate_limit"
 	}
 	return e
-}
-
-// ParseErrorResponse is a convenience wrapper: reads the (capped) body and
-// calls ParseError.
-func ParseErrorResponse(resp *http.Response) (*Error, error) {
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	return ParseError(resp, body), nil
 }
 
 // ParseCommandError parses a Command Code gateway error response. Shapes:

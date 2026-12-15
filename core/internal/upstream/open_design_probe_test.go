@@ -84,8 +84,8 @@ func TestProbeLimitsBurstAndTier(t *testing.T) {
 		release  = make(chan struct{})
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/v1/models":
+		switch r.URL.Path {
+		case "/v1/models":
 			if r.URL.Query().Get("all") != "true" || r.URL.Query().Get("include_internal") != "true" {
 				t.Errorf("catalog query = %q, want all=true&include_internal=true", r.URL.RawQuery)
 			}
@@ -96,7 +96,7 @@ func TestProbeLimitsBurstAndTier(t *testing.T) {
 				{"id":"claude-opus-5","enabled":false},
 				{"id":"gpt-6-sol","enabled":false}
 			]}`))
-		case r.URL.Path == "/v1/chat/completions":
+		case "/v1/chat/completions":
 			atomic.AddInt32(&chatHits, 1)
 			var body struct {
 				Model     string `json:"model"`

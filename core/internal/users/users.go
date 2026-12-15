@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
-	"github.com/goproxy/goproxy-core/internal/store"
 )
 
 // ErrNotFound is returned when a user id is unknown.
@@ -334,13 +333,6 @@ func (r *Registry) ByToken(token string) string {
 	return id
 }
 
-// Count returns the number of users.
-func (r *Registry) Count() int {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return len(r.users)
-}
-
 // ModelAllowed reports whether a user may use a model under their allow/deny
 // lists. Matching is normalized (vendor prefix stripped, lowercase,
 // non-alphanumerics removed — see normalizeModelName), so "deepseek-v4-flash"
@@ -468,18 +460,6 @@ func clampInt(v int) int {
 		return 0
 	}
 	return v
-}
-
-// MonthlySpend sums the estimated USD cost of the user's requests in the UTC
-// calendar month containing now, over the given records. It is a thin wrapper
-// over the usage ledger: the proxy's budget check reads the durable ledger
-// (store.UsageLedger.MonthSpend) directly, not a request-log slice.
-func (r *Registry) MonthlySpend(recs []store.RequestRecord, userID string, now time.Time) float64 {
-	l := store.NewUsageLedger()
-	for i := range recs {
-		l.Add(recs[i])
-	}
-	return l.MonthSpend(userID, now)
 }
 
 func clone(u *User) *User {

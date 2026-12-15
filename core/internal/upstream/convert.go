@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"sort"
 	"strings"
@@ -200,14 +199,6 @@ func contentText(c any) string {
 	default:
 		return ""
 	}
-}
-
-// ConvertOpenAIRequest converts a chat.completions request body into the
-// gateway envelope (marshaled JSON). It returns the gateway body bytes and
-// the stable thread id (for the x-session-id header).
-func ConvertOpenAIRequest(body []byte) ([]byte, string, error) {
-	out, threadID, _, err := ConvertOpenAIRequestMapped(body)
-	return out, threadID, err
 }
 
 // ConvertOpenAIRequestMapped is ConvertOpenAIRequest plus the wire-name
@@ -1016,44 +1007,4 @@ func intAny(v any) int {
 	default:
 		return 0
 	}
-}
-
-// ConvertGatewayStream reads the gateway NDJSON stream from r and writes
-// OpenAI SSE frames to w (data: {...}\n\n, ending with data: [DONE]).
-func ConvertGatewayStream(r io.Reader, w io.Writer) error {
-	conv := &CommandStreamConverter{}
-	var writeErr error
-	_, readErr := ScanLines(r, func(line string) bool {
-		for _, ev := range conv.FeedLine(line) {
-			if err := writeSSE(w, ev); err != nil {
-				writeErr = err
-				return true // abort
-			}
-		}
-		return false
-	})
-	if writeErr != nil {
-		return writeErr
-	}
-	if readErr != nil {
-		// A truncated gateway stream must not be finished as a clean stop.
-		return readErr
-	}
-	for _, ev := range conv.Finish() {
-		if err := writeSSE(w, ev); err != nil {
-			return err
-		}
-	}
-	_, err := io.WriteString(w, "data: [DONE]\n\n")
-	return err
-}
-
-// writeSSE writes one data: frame.
-func writeSSE(w io.Writer, chunk map[string]any) error {
-	b, err := json.Marshal(chunk)
-	if err != nil {
-		return err
-	}
-	_, err = io.WriteString(w, "data: "+string(b)+"\n\n")
-	return err
 }

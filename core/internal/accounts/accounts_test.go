@@ -130,7 +130,7 @@ func TestRegistryApplyUsageAndCooldown(t *testing.T) {
 	}
 
 	limitUsage := quota.Usage{Monthly: quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: time.Now().Add(time.Hour)}}
-	prev, next = reg.ApplyUsage(acct.ID, limitUsage)
+	_, next = reg.ApplyUsage(acct.ID, limitUsage)
 	if next != quota.StateRateLimited {
 		t.Fatalf("ApplyUsage limited = %v", next)
 	}

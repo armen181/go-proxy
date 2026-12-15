@@ -44,12 +44,3 @@ var builtinModelProtocols = map[string]ModelProtocol{
 func DefaultModelProtocols() map[string]ModelProtocol {
 	return builtinModelProtocols
 }
-
-// ProtocolForModel returns the upstream protocol for a model ID, defaulting
-// to "chat" for unknown / uncatalogued models.
-func ProtocolForModel(m string) ModelProtocol {
-	if p, ok := builtinModelProtocols[m]; ok {
-		return p
-	}
-	return ProtocolChat
-}

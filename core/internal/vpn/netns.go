@@ -170,11 +170,6 @@ func SetupVethForAccount(accountID, hostCIDR, nsCIDR string) error {
 	return nil
 }
 
-// HostIP exports hostIP for external use (e.g. tests, manager).
-func HostIP(cidr string) string {
-	return hostIP(cidr)
-}
-
 // DialViaAccountNS returns a DialContext that executes the dial inside the
 // account's NetNS via setns(2). If the NetNS does not exist or setns fails,
 // it falls back to a direct dial.
@@ -194,14 +189,14 @@ func DialViaAccountNS(accountID string) func(ctx context.Context, network, addr 
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
 		}
-		defer unix.Close(origNS)
+		defer func() { _ = unix.Close(origNS) }()
 
 		targetNS, err := unix.Open(nsPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
 		}
-		defer unix.Close(targetNS)
+		defer func() { _ = unix.Close(targetNS) }()
 
 		if err := unix.Setns(targetNS, unix.CLONE_NEWNET); err != nil {
 			var d net.Dialer

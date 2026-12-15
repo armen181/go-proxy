@@ -67,15 +67,6 @@ const (
 	imageTokenCost = 1600
 )
 
-// modelContextLimit returns the upstream-enforced context window (tokens)
-// for a model, or 0 when unknown (no guard — forward unchanged and let the
-// upstream answer honestly). The table lives in config (shared with the model
-// facts the admin/UI expose); DeepSeek V4 keeps the enforced 1000000
-// (per the live 400; normalized to 1000000 in the tables).
-func modelContextLimit(model string) int {
-	return contextLimitOf(config.FactsFor(config.ProviderOpenCode, model))
-}
-
 // contextLimitOf is the guard budget source: the input limit when the catalog
 // publishes one (gpt-5.6-luna: 922k input inside a 1.05M window), else the
 // context window. 0 means unknown (no guard).
@@ -171,34 +162,6 @@ func jsonValueTokens(v any) int {
 		}
 		return len(b)/charsPerToken + 1
 	}
-}
-
-// imageParts counts image content parts in a decoded message/item (OpenAI
-// chat image_url, Responses input_image, Anthropic image) and the JSON bytes
-// they occupy.
-func imageParts(v any) (count, jsonBytes int) {
-	switch x := v.(type) {
-	case map[string]any:
-		switch strAny(x["type"]) {
-		case "image_url", "input_image", "image":
-			if b, err := json.Marshal(x); err == nil {
-				return 1, len(b)
-			}
-			return 1, 0
-		}
-		for _, e := range x {
-			c, n := imageParts(e)
-			count += c
-			jsonBytes += n
-		}
-	case []any:
-		for _, e := range x {
-			c, n := imageParts(e)
-			count += c
-			jsonBytes += n
-		}
-	}
-	return count, jsonBytes
 }
 
 // cacheStableKeepFrom widens a minimal cut (units[:minKeepFrom] dropped) so
@@ -389,14 +352,6 @@ func groupChatUnits(msgs []any) (pinned []any, units []chatUnit) {
 	}
 	flush()
 	return pinned, units
-}
-
-// enforceChatContextLimit estimates a chat.completions body and truncates
-// oldest-first when over budget. Returns (body, nil, nil) when under budget
-// (body unchanged), (newBody, trunc, nil) when truncated, or
-// (nil, nil, over) when unsalvageable. Unknown models pass through.
-func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncation, *contextOverflow) {
-	return enforceChatContextLimitFacts(body, model, config.FactsFor(config.ProviderOpenCode, model))
 }
 
 // enforceChatContextLimitFacts is enforceChatContextLimit with the model's
@@ -684,12 +639,6 @@ func countRespItems(units []respUnit) int {
 		n += len(u.items)
 	}
 	return n
-}
-
-// enforceResponsesContextLimit is the responses-shape counterpart of
-// enforceChatContextLimit (same contract).
-func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTruncation, *contextOverflow) {
-	return enforceResponsesContextLimitFacts(body, model, config.FactsFor(config.ProviderOpenCode, model))
 }
 
 // enforceResponsesContextLimitFacts is enforceResponsesContextLimit with the

@@ -137,10 +137,10 @@ func (c *CommandClient) CheckEntitlement(ctx context.Context, key string) (entit
 	if err != nil {
 		return false, false // transient network error: don't remember
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	switch {
-	case resp.StatusCode == http.StatusOK:
+	switch resp.StatusCode {
+	case http.StatusOK:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		// The 200 body is the plan's own model list: keep it (typed, tolerant)
 		// so the account's real catalog is visible per key. A body that does
@@ -151,7 +151,7 @@ func (c *CommandClient) CheckEntitlement(ctx context.Context, key string) (entit
 		c.plan.remember(key, true)
 		return true, true
 
-	case resp.StatusCode == http.StatusForbidden:
+	case http.StatusForbidden:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		ue := ParseCommandError(resp, body)
 		if !IsPlanGatedError(ue) {
@@ -202,28 +202,4 @@ func (c *CommandClient) RememberNotEntitled(key string) {
 		return
 	}
 	c.plan.remember(key, false)
-}
-
-// planResetForTest shrinks the re-check window so tests can exercise the
-// window lapse without sleeping for hours.
-func (c *CommandClient) planResetForTest() {
-	if c.plan == nil {
-		return
-	}
-	c.plan.mu.Lock()
-	defer c.plan.mu.Unlock()
-	for k, e := range c.plan.ents {
-		e.checkedAt = time.Time{}
-		c.plan.ents[k] = e
-	}
-}
-
-// planLenForTest reports how many decisions are remembered (tests).
-func (c *CommandClient) planLenForTest() int {
-	if c == nil || c.plan == nil {
-		return 0
-	}
-	c.plan.mu.Lock()
-	defer c.plan.mu.Unlock()
-	return len(c.plan.ents)
 }

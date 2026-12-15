@@ -6,50 +6,12 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
-
-// chunkedCommandMock is a fake Command Code gateway that writes its NDJSON
-// stream in two writes separated by a controlled delay, so an incremental
-// reader must deliver the first frame before EOF.
-type chunkedCommandMock struct {
-	mu     sync.Mutex
-	events []string // NDJSON lines (joined with \n on the wire)
-	delay  time.Duration
-}
-
-func (m *chunkedCommandMock) handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var gb struct {
-			Params struct {
-				Model string `json:"model"`
-			} `json:"params"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&gb)
-		m.mu.Lock()
-		events := m.events
-		delay := m.delay
-		m.mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		// First write: everything but the final line.
-		first := strings.Join(events[:len(events)-1], "\n") + "\n"
-		_, _ = w.Write([]byte(first))
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		time.Sleep(delay)
-		// Second write: the finish line.
-		_, _ = w.Write([]byte(events[len(events)-1] + "\n"))
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-	})
-}
 
 // TestCommandToSSEReaderIncremental: the reader must deliver the first SSE
 // frame before the upstream EOF. A slow reader source that blocks between the
