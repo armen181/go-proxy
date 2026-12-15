@@ -130,6 +130,9 @@ type Server struct {
 	od     *odLogins
 	// odCatalog caches the Open-Design model list for /api/state (hourly).
 	odCatalog openDesignCatalog
+	// refresh runs the background catalog and VPN refreshes that /api/state
+	// starts instead of waiting on them (at most one per key).
+	refresh bgRefresh
 }
 
 // New builds the admin server.
@@ -434,6 +437,10 @@ func (s *Server) attachLocalUsage(views []AccountView) {
 }
 
 // buildState assembles the full snapshot (Section 5.6 GET /api/state).
+//
+// It never waits on the network: catalogs are read from their caches, and a
+// refresh that is due runs in the background. The response then carries
+// catalogStale=true until the refresh lands.
 func (s *Server) buildState(showKeys bool) map[string]any {
 	cfg := s.opts.Live.Get()
 	accts := s.opts.Registry.List()
@@ -444,7 +451,12 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 	s.attachLocalUsage(accView)
 	rs := s.opts.Router.Snapshot()
 	warnings := append([]string{}, s.opts.Warnings...)
-	return map[string]any{
+	catalogStale := s.kickCatalogRefresh()
+	odModels, odFresh := s.openDesignCached()
+	if !odFresh {
+		catalogStale = true
+	}
+	state := map[string]any{
 		"warnings":   warnings,
 		"cacheGuard": s.cacheGuardState(cfg),
 		"sessions":   s.sessionsSummary(),
@@ -516,7 +528,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		// Open-Design model list (from the account's /v1/models, cached
 		// hourly) with Coding Plan membership, credit multiplier and GoProxy
 		// list prices. Empty when no enabled open-design account exists.
-		"openDesignModels": s.openDesignModels(),
+		"openDesignModels": odModels,
 		// Per-model vision capability ("can this model see images"), keyed by
 		// normalized bare model id and merged from both providers. The app
 		// asks this cheaply instead of computing it from the catalogs.
@@ -544,6 +556,69 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		// exposed here.
 		"metricsPath": "/api/metrics",
 	}
+	// catalogStale is present (true) only while a catalog is served from a
+	// stale cache or none; the UI may show it, and it is absent otherwise.
+	if catalogStale {
+		state["catalogStale"] = true
+	}
+	return state
+}
+
+// kickCatalogRefresh starts a background refresh of the OpenCode model list
+// and of the docs catalog when either is not fresh. It never waits. The result
+// reports whether either catalog is stale now.
+func (s *Server) kickCatalogRefresh() bool {
+	if s.opts.Client == nil {
+		return false
+	}
+	_, modelsFresh := s.opts.Client.CachedModels()
+	if !modelsFresh {
+		s.refresh.start("models", func() {
+			ctx, cancel := context.WithTimeout(context.Background(), backgroundRefreshTimeout)
+			defer cancel()
+			_, _ = s.opts.Client.Models(ctx)
+		})
+	}
+	_, docsFresh := upstream.PeekGoDocs()
+	if !docsFresh {
+		s.refresh.start("docs", func() {
+			ctx, cancel := context.WithTimeout(context.Background(), backgroundRefreshTimeout)
+			defer cancel()
+			_, _ = s.opts.Client.GoDocs(ctx)
+		})
+	}
+	return !modelsFresh || !docsFresh
+}
+
+// backgroundRefreshTimeout caps one background catalog or VPN refresh.
+const backgroundRefreshTimeout = 10 * time.Second
+
+// bgRefresh starts background work for a key and refuses to start a second
+// run for the same key while one is in flight.
+type bgRefresh struct {
+	mu      sync.Mutex
+	running map[string]bool
+}
+
+func (b *bgRefresh) start(key string, fn func()) {
+	b.mu.Lock()
+	if b.running[key] {
+		b.mu.Unlock()
+		return
+	}
+	if b.running == nil {
+		b.running = make(map[string]bool)
+	}
+	b.running[key] = true
+	b.mu.Unlock()
+	go func() {
+		defer func() {
+			b.mu.Lock()
+			delete(b.running, key)
+			b.mu.Unlock()
+		}()
+		fn()
+	}()
 }
 
 // modelCatalogView is the admin wire shape of one docs catalog entry.
@@ -563,9 +638,7 @@ type modelCatalogView struct {
 // fallback built from the flat price table + default protocols (offline). The
 // API never breaks on a docs fetch failure.
 func (s *Server) modelCatalog() map[string]modelCatalogView {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if docs, err := s.opts.Client.GoDocs(ctx); err == nil && len(docs.Models) > 0 {
+	if docs, _ := upstream.PeekGoDocs(); docs != nil && len(docs.Models) > 0 {
 		out := make(map[string]modelCatalogView, len(docs.Models))
 		for id, m := range docs.Models {
 			out[id] = modelCatalogView{
@@ -614,7 +687,7 @@ func (s *Server) priceTable() map[string]PriceView {
 		out[id] = PriceView{In: p.In, Out: p.Out, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, U: p.U}
 	}
 	// Docs first-tier prices win when the catalog is reachable.
-	if docs, err := s.opts.Client.GoDocs(context.Background()); err == nil {
+	if docs, _ := upstream.PeekGoDocs(); docs != nil {
 		for id, m := range docs.Models {
 			if len(m.Tiers) == 0 {
 				continue
@@ -627,10 +700,8 @@ func (s *Server) priceTable() map[string]PriceView {
 }
 
 func (s *Server) modelProtocols() map[string]string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	models, err := s.opts.Client.Models(ctx)
-	if err != nil {
+	models, _ := s.opts.Client.CachedModels()
+	if models == nil {
 		return nil
 	}
 	out := make(map[string]string, len(models))
@@ -639,7 +710,7 @@ func (s *Server) modelProtocols() map[string]string {
 	}
 	// Docs-derived protocols win when available (they are the verified
 	// endpoint mapping for each model).
-	if docs, err := s.opts.Client.GoDocs(ctx); err == nil {
+	if docs, _ := upstream.PeekGoDocs(); docs != nil {
 		for id, m := range docs.Models {
 			out[id] = m.Protocol
 		}
@@ -648,10 +719,8 @@ func (s *Server) modelProtocols() map[string]string {
 }
 
 func (s *Server) modelIDs() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	models, err := s.opts.Client.Models(ctx)
-	if err != nil {
+	models, _ := s.opts.Client.CachedModels()
+	if models == nil {
 		return nil
 	}
 	out := make([]string, 0, len(models))
@@ -684,9 +753,7 @@ func (s *Server) visionModels() map[string]bool {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if models, err := s.opts.Client.Models(ctx); err == nil {
+	if models, _ := s.opts.Client.CachedModels(); models != nil {
 		for _, m := range models {
 			if m.Vision {
 				out[upstream.NormalizeModelName(m.ID)] = true
@@ -768,9 +835,7 @@ func (s *Server) providerVisionModels() map[string][]string {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if models, err := s.opts.Client.Models(ctx); err == nil {
+	if models, _ := s.opts.Client.CachedModels(); models != nil {
 		for _, m := range models {
 			if m.Vision {
 				out["opencode"] = append(out["opencode"], m.ID)
@@ -2346,11 +2411,11 @@ func (s *Server) vpnStatus() map[string]any {
 		for k, v := range s.opts.VPN.GetStatus() {
 			if v.Connected && v.EgressIP == "" {
 				key := k
-				go func() {
+				s.refresh.start("vpn-egress:"+key, func() {
 					ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 					defer cancel()
 					_ = s.opts.VPN.EgressIPForAccount(ctx, key)
-				}()
+				})
 			}
 			out[k] = v
 		}
@@ -2369,7 +2434,7 @@ func (s *Server) vpnStatus() map[string]any {
 				}
 				if need {
 					if _, ok := s.opts.DockerVPN.ProxyURLForAccount(key); ok {
-						go func() {
+						s.refresh.start("vpn-egress-docker:"+key, func() {
 							ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 							defer cancel()
 							// Retry a few times until tun0 ready; ignore "tun0 not ready" errors.
@@ -2383,7 +2448,7 @@ func (s *Server) vpnStatus() map[string]any {
 								case <-time.After(2 * time.Second):
 								}
 							}
-						}()
+						})
 					}
 				}
 			}
@@ -2434,27 +2499,36 @@ func decodeJSON(r *http.Request, v any) error {
 }
 
 // hostEgressForFix returns the cached host egress IP for stale-cache detection.
-// We fetch once at startup; if fetch fails, empty string means no filtering.
+// The lookup runs once per process in the background, so a status read never
+// waits on it; until it lands (or if it fails) the result is "", which means
+// no filtering.
 var hostEgressOnce sync.Once
+var hostEgressMu sync.Mutex
 var hostEgressIP string
 
 func hostEgressForFix() string {
-	hostEgressOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		defer cancel()
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.ipify.org", nil)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		buf := make([]byte, 64)
-		n, _ := resp.Body.Read(buf)
-		if ip := strings.TrimSpace(string(buf[:n])); ip != "" {
-			hostEgressIP = ip
-		}
-	})
+	hostEgressOnce.Do(func() { go fetchHostEgress() })
+	hostEgressMu.Lock()
+	defer hostEgressMu.Unlock()
 	return hostEgressIP
+}
+
+func fetchHostEgress() {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.ipify.org", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	buf := make([]byte, 64)
+	n, _ := resp.Body.Read(buf)
+	if ip := strings.TrimSpace(string(buf[:n])); ip != "" {
+		hostEgressMu.Lock()
+		hostEgressIP = ip
+		hostEgressMu.Unlock()
+	}
 }
 
 // redactSecretSettings returns a copy of the settings with shared secrets

@@ -778,6 +778,7 @@ func TestAdminAccountResponsesMaskKeys(t *testing.T) {
 func TestAdminStateModelProtocols(t *testing.T) {
 	zen := mockZen(t, testModelsJSON)
 	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	warmCatalogs(t, client)
 	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -851,6 +852,7 @@ func TestAdminStateModelCatalog(t *testing.T) {
 
 	zen := mockZen(t, testModelsJSON)
 	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	warmCatalogs(t, client)
 	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -926,6 +928,7 @@ func TestAdminStateModelCatalogOffline(t *testing.T) {
 
 	zen := mockZen(t, testModelsJSON)
 	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	warmCatalogs(t, client)
 	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -1039,6 +1042,7 @@ func TestAdminRefreshCatalogUpstreamFailure(t *testing.T) {
 func TestAdminStatePrices(t *testing.T) {
 	zen := mockZen(t, testModelsJSON)
 	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	warmCatalogs(t, client)
 	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()

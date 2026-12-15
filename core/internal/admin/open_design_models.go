@@ -49,7 +49,36 @@ type openDesignCatalog struct {
 // Refreshes happen at most once per openDesignModelsTTL; a failed refresh
 // keeps the last good list.
 func (s *Server) openDesignModels() []openDesignModelView {
-	return s.openDesignModelsCached(false)
+	out, _ := s.openDesignCached()
+	return out
+}
+
+// openDesignCached returns the Open-Design list held in memory and whether it
+// is fresh. It never waits on the network: when the list is due and an
+// open-design account exists, one background refresh is started (at most one
+// in flight). fresh is true when no refresh is needed or possible.
+func (s *Server) openDesignCached() ([]openDesignModelView, bool) {
+	c := &s.odCatalog
+	c.mu.Lock()
+	out := append([]openDesignModelView{}, c.models...)
+	fresh := !c.at.IsZero() && time.Since(c.at) < openDesignModelsTTL
+	c.mu.Unlock()
+	if fresh || !s.openDesignConfigured() {
+		return out, true
+	}
+	s.refresh.start("open-design", func() {
+		_, _ = s.openDesignModelsFetch(false)
+	})
+	return out, false
+}
+
+// openDesignConfigured reports whether an enabled open-design account and a
+// client exist, so a catalog fetch can be made.
+func (s *Server) openDesignConfigured() bool {
+	if s.opts.OpenDesign == nil || s.opts.Live == nil {
+		return false
+	}
+	return enabledKey(s.opts.Live.Get().Accounts, config.ProviderOpenDesign) != ""
 }
 
 // openDesignModelsCached is openDesignModels; force bypasses the hourly cache
@@ -72,15 +101,21 @@ func (s *Server) openDesignModelsFetch(force bool) ([]openDesignModelView, error
 		return out, errors.New("no enabled open-design account")
 	}
 
+	// The fetch runs without holding the lock, so /api/state reads of the
+	// cached list never wait on it.
 	c := &s.odCatalog
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !force && !c.at.IsZero() && time.Since(c.at) < openDesignModelsTTL {
-		return append(out, c.models...), nil
+		out = append(out, c.models...)
+		c.mu.Unlock()
+		return out, nil
 	}
+	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), openDesignModelsTimeout)
 	defer cancel()
 	models, err := s.opts.OpenDesign.ModelsForce(ctx, key)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.at = time.Now()
 	if err != nil {
 		s.log.Printf("open-design model catalog refresh failed: %v", err)

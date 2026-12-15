@@ -129,6 +129,15 @@ func CachedGoDocs() *GoDocs {
 	return nil
 }
 
+// PeekGoDocs returns the docs catalog held in the cache regardless of its age,
+// and whether it is fresh (inside docsCacheTTL). It never fetches. A nil result
+// means nothing has been fetched yet.
+func PeekGoDocs() (*GoDocs, bool) {
+	docsMu.RLock()
+	defer docsMu.RUnlock()
+	return docsData, docsData != nil && time.Since(docsAt) < docsCacheTTL
+}
+
 // fetchGoDocs fetches and parses the docs page. Fetches are rate-limited to
 // one in-flight request (a concurrent refresh waits on the in-flight one).
 func fetchGoDocs(ctx context.Context) (*GoDocs, error) {
