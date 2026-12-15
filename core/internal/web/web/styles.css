@@ -1774,3 +1774,10 @@ input[type="range"].range::-moz-range-thumb {
 .od-login .od-steps { margin: 0 0 12px 18px; padding: 0; }
 .od-login .od-code { font-size: 15px; letter-spacing: 1px; padding: 2px 6px; border-radius: 4px; background: var(--surface-2); }
 .od-login .od-ok { display: flex; align-items: center; gap: 6px; color: var(--green, #16a34a); }
+
+/* Cache guard banner (sessions stopped because the prompt cache kept missing) */
+.cg-banner { border: 1px solid rgba(220, 38, 38, 0.35); background: rgba(220, 38, 38, 0.07); border-radius: 10px; padding: 12px 14px; margin: 0 0 16px; }
+.cg-banner .cg-title { display: flex; align-items: flex-start; gap: 8px; font-weight: 600; margin-bottom: 8px; }
+.cg-banner .cg-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid rgba(220, 38, 38, 0.15); font-size: 13px; flex-wrap: wrap; }
+.cg-banner .cg-sid { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.cg-banner .cg-row .btn { margin-left: auto; }

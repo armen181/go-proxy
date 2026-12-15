@@ -157,6 +157,7 @@
         es.addEventListener('config.changed', function (e) { onEvent('config.changed', e.data); });
         es.addEventListener('models.refreshed', function (e) { onEvent('models.refreshed', e.data); });
         es.addEventListener('all.limited', function (e) { onEvent('all.limited', e.data); });
+        es.addEventListener('cache.blocked', function (e) { onEvent('cache.blocked', e.data); });
       }
       return es;
     }

@@ -112,6 +112,10 @@
         state.toast('All accounts limited', 'error');
         scheduleRefresh('full');
         break;
+      case 'cache.blocked':
+        state.toast('GoProxy stopped a session: its prompt cache keeps missing. See the dashboard.', 'error');
+        scheduleRefresh('full');
+        break;
       case 'account.state':
         // Toast on rate-limited / invalid transitions (avoid spamming:
         // only when the state actually changes).

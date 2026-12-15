@@ -360,6 +360,9 @@ const (
 	WebhookEventAccountState  = "account.state"
 	WebhookEventQuotaUpdated  = "quota.updated"
 	WebhookEventConfigChanged = "config.changed"
+	// WebhookEventCacheBlocked: the cache guard stopped a session whose
+	// prompt cache kept missing.
+	WebhookEventCacheBlocked = "cache.blocked"
 )
 
 // DefaultWebhookEvents is the event list applied when a webhook URL is set but
@@ -426,7 +429,7 @@ func normalizeWebhookEvents(events []string) []string {
 	out := make([]string, 0, len(events))
 	for _, e := range events {
 		switch e {
-		case WebhookEventAllLimited, WebhookEventAccountState, WebhookEventQuotaUpdated, WebhookEventConfigChanged:
+		case WebhookEventAllLimited, WebhookEventAccountState, WebhookEventQuotaUpdated, WebhookEventConfigChanged, WebhookEventCacheBlocked:
 		default:
 			continue
 		}

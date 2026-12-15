@@ -533,6 +533,43 @@
   // Dashboard: stub with live status line + account card placeholders. Full
   // gauges/live-line land in Phase 4; this already renders per-account
   // health so the shell has real data to chew on.
+  // cacheGuardBannerInner lists sessions the cache guard stopped because
+  // their prompt cache kept missing (each further request would re-send the
+  // whole context at full price). Starting a new session in opencode is the
+  // usual way out; Unblock lets this one continue anyway.
+  function cacheGuardBannerInner(d) {
+    var cg = (d && d.cacheGuard) || {};
+    var blocked = cg.blocked || [];
+    if (!blocked.length) return '';
+    var rows = blocked.map(function (s) {
+      var sid = String(s.id || '');
+      var short = sid.length > 18 ? sid.slice(0, 8) + '\u2026' + sid.slice(-6) : sid;
+      var wasted = s.wastedTokens >= 1e6 ? (s.wastedTokens / 1e6).toFixed(1) + 'M' : Math.round((s.wastedTokens || 0) / 1000) + 'k';
+      var when = s.blockedAt ? new Date(s.blockedAt).toLocaleTimeString() : '';
+      return '<div class="cg-row"><span class="cg-sid" title="' + escapeHtml(sid) + '">' + escapeHtml(short) + '</span>' +
+        '<span class="muted">' + escapeHtml((s.model || '') + ' \u00b7 ' + (s.misses || 0) + '/' + (s.evaluated || 0) +
+          ' misses \u00b7 ~' + wasted + ' tokens re-sent' + (s.cause ? ' \u00b7 cause: ' + s.cause : '') + (when ? ' \u00b7 at ' + when : '')) + '</span>' +
+        '<button class="btn btn-ghost btn-sm" data-action="cg-unblock" data-sid="' + escapeHtml(sid) + '">Unblock</button></div>';
+    }).join('');
+    return '<div class="cg-banner"><div class="cg-title">' + icon('alert', 16) +
+      ' Stopped ' + blocked.length + ' session' + (blocked.length > 1 ? 's' : '') +
+      ': the prompt cache kept missing, so every request re-sent the whole context at full price. ' +
+      'Start a new session in opencode, or unblock to continue.</div>' + rows + '</div>';
+  }
+
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest && e.target.closest('[data-action="cg-unblock"]');
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var sid = btn.getAttribute('data-sid');
+    btn.disabled = true;
+    api.post('/api/cache-guard/sessions/' + encodeURIComponent(sid) + '/unblock')
+      .then(function () { return state.refresh(); })
+      .then(function () { toast('Session unblocked', 'success'); })
+      .catch(function () { btn.disabled = false; toast('Unblock failed', 'error'); });
+  });
+
   function renderDashboard(d) {
     var accounts0 = (d && d.accounts) || [];
     var preferred = (d && d.routing && d.routing.preferred) || '';
@@ -555,6 +592,8 @@
         '<h3>Core not reachable</h3><p>The goproxyd daemon is not answering on the admin port.</p>' +
         '<button class="btn btn-primary" id="err-retry">Retry</button></div>';
     }
+
+    html += '<div id="cg-banner">' + cacheGuardBannerInner(d) + '</div>';
 
     var accounts = (d && d.accounts) || [];
     if (!accounts.length && !((d && d.groups) || []).length) {
@@ -1082,6 +1121,11 @@
   // structural mismatch (account added/removed/reordered) falls back to a
   // full render. Returns true when patched.
   function patchDashboard(d) {
+    var cgb = $('#cg-banner', viewEl);
+    if (cgb) {
+      var cgh = cacheGuardBannerInner(d);
+      if (cgb._fp !== cgh) { cgb._fp = cgh; cgb.innerHTML = cgh; }
+    }
     var grid = $('.account-grid', viewEl);
     var accs = (d && d.accounts) || [];
     if (!grid) {
@@ -3367,8 +3411,9 @@
   }
 
   // webhookEventChips renders the webhook event toggle chips.
-  var WEBHOOK_EVENT_NAMES = ['all.limited', 'account.state', 'quota.updated', 'config.changed'];
+  var WEBHOOK_EVENT_NAMES = ['all.limited', 'account.state', 'quota.updated', 'config.changed', 'cache.blocked'];
   var WEBHOOK_EVENT_LABELS = {
+    'cache.blocked': 'Session stopped by the cache guard',
     'all.limited': 'All accounts limited',
     'account.state': 'Account state (limited/invalid)',
     'quota.updated': 'Quota updated (state change)',
