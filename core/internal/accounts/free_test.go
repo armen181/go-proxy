@@ -15,6 +15,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 )
 
 // freeCatalogServer serves a fake public Zen catalog with free models.
@@ -39,7 +40,7 @@ func freeCatalogServer(t *testing.T, ids []string) *httptest.Server {
 func TestAddFreeAccountWithoutKey(t *testing.T) {
 	srv := freeCatalogServer(t, []string{"kimi-k3", "mimo-v2.5-free", "big-pickle"})
 	defer srv.Close()
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.SetFreeClient(upstream.NewWithClient(srv.URL, srv.Client()))
 	acct, err := reg.Add(context.Background(), "Free", "", true, config.ProviderOpenCodeFree)
 	if err != nil {
@@ -53,7 +54,7 @@ func TestAddFreeAccountWithoutKey(t *testing.T) {
 func TestAddFreeAccountRejectsEmptyCatalog(t *testing.T) {
 	srv := freeCatalogServer(t, []string{"kimi-k3"})
 	defer srv.Close()
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.SetFreeClient(upstream.NewWithClient(srv.URL, srv.Client()))
 	if _, err := reg.Add(context.Background(), "Free", "", true, config.ProviderOpenCodeFree); err == nil {
 		t.Fatal("Add free with paid-only catalog succeeded, want error")
@@ -61,7 +62,7 @@ func TestAddFreeAccountRejectsEmptyCatalog(t *testing.T) {
 }
 
 func TestPaidAccountStillRequiresKey(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	if _, err := reg.Add(context.Background(), "Paid", "", true, config.ProviderOpenCode); err == nil {
 		t.Fatal("Add paid without key succeeded, want error")
 	}
@@ -70,7 +71,7 @@ func TestPaidAccountStillRequiresKey(t *testing.T) {
 func TestFreeCooldownRecoversWithoutPoller(t *testing.T) {
 	srv := freeCatalogServer(t, []string{"mimo-v2.5-free"})
 	defer srv.Close()
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.SetFreeClient(upstream.NewWithClient(srv.URL, srv.Client()))
 	acct, err := reg.Add(context.Background(), "Free", "", true, config.ProviderOpenCodeFree)
 	if err != nil {

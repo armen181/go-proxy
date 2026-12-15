@@ -14,7 +14,7 @@ import (
 
 // NordVPN endpoints. Overridable in tests.
 var (
-	nordOVPNBase = "https://downloads.nordcdn.com/configs/files/ovpn_udp/servers"
+	nordOVPNBase     = "https://downloads.nordcdn.com/configs/files/ovpn_udp/servers"
 	nordAPIRecommend = "https://api.nordvpn.com/v1/servers/recommendations"
 	nordAPIServers   = "https://api.nordvpn.com/v1/servers"
 )

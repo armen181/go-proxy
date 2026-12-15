@@ -115,6 +115,7 @@ func dockerIsInactiveState(state string) bool {
 //   - Global VPN enabled: Active = Enabled && State not rate-limited/invalid (ignores per-account VPN flag),
 //     capped at 3 sorted by ID, each gets a distinct Nord hostname via GetRecommendedHostnames.
 //   - Legacy per-account: Active = Enabled && VPN.Enabled && State not rate-limited/invalid.
+//
 // At most 3 active; overflow disabled with Error="max 3 tunnels - disabled", sorted by ID.
 //
 // Global mode fetches Nord hosts + ovpns OUTSIDE the manager lock so the

@@ -13,6 +13,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 )
 
 // TestProviderPathPrefix covers every provider-scoped base-URL prefix.
@@ -121,7 +122,7 @@ func TestOpenDesignProviderRoutes(t *testing.T) {
 	odSrv := httptest.NewServer(od.handler())
 	defer odSrv.Close()
 
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.AddKnown("od1", "sk-amr-account", true, config.ProviderOpenDesign)
 	rtr := router.New()
 	rtr.Rebuild(reg, nil, config.DefaultSwitchThreshold)
@@ -220,7 +221,7 @@ func TestOpenDesignCatalogUsesDefaultKey(t *testing.T) {
 	odSrv := httptest.NewServer(od.handler())
 	defer odSrv.Close()
 
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	rtr := router.New()
 	rtr.Rebuild(reg, nil, config.DefaultSwitchThreshold)
 	live := config.NewLiveConfig(config.New())
@@ -280,7 +281,7 @@ func TestOpenDesignUpgradesDeepSeekV41FlashTo1214(t *testing.T) {
 	odSrv := httptest.NewServer(od.handler())
 	defer odSrv.Close()
 
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.AddKnown("od1", "sk-amr-account", true, config.ProviderOpenDesign)
 	rtr := router.New()
 	rtr.Rebuild(reg, nil, config.DefaultSwitchThreshold)

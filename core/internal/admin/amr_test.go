@@ -15,6 +15,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 )
 
 // The verbatim AMR link error bodies (see /tmp/opencode/amr-final/REPORT.md).
@@ -75,7 +76,7 @@ func buildAMRAdmin(t *testing.T, link *httptest.Server) (*store.Store, *httptest
 	seedTestAdminAuth(t, cfg)
 	live := config.NewLiveConfig(cfg)
 
-	client := upstream.New(upstream.DefaultBaseURL)
+	client := upstream.New(upstreamtest.NewFakeOpenCode(t).URL)
 	reg := accounts.NewRegistry(client, nil)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()

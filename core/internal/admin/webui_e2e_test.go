@@ -23,6 +23,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 	"github.com/goproxy/goproxy-core/internal/web"
 )
 
@@ -37,7 +38,7 @@ func buildWebUITestServer(t *testing.T) (*Server, *httptest.Server) {
 	seedTestAdminAuth(t, cfg)
 	live := config.NewLiveConfig(cfg)
 
-	client := upstream.New(upstream.DefaultBaseURL)
+	client := upstream.New(upstreamtest.NewFakeOpenCode(t).URL)
 	reg := accounts.NewRegistry(client, nil)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
