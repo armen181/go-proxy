@@ -7,6 +7,7 @@ package pricing
 
 import (
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
@@ -131,25 +132,88 @@ func Multiplier(provider config.ProviderKind, model string) float64 {
 	return 1
 }
 
-// Cost returns the list-price value of the tokens and the amount the
-// provider charges against the plan. known is false (and both are 0) when
-// the model has no price row: an unknown price is not guessed.
-func (p Pricer) Cost(provider config.ProviderKind, model string, t store.Tokens, at time.Time) (list, charged float64, known bool) {
-	row, ok := p.Prices[model]
-	if !ok {
-		return 0, 0, false
+// LiveRate is one live price point, per 1M tokens.
+type LiveRate struct {
+	Price, CacheRead, CacheWrite float64
+}
+
+// LivePrice is a model's live catalog price for one request: the input and
+// output rates at the request's context tier, and the time factor. Factor 0
+// means the catalog publishes no multiplier, so the built-in peak rule applies.
+type LivePrice struct {
+	Input, Output LiveRate
+	Factor        float64
+}
+
+// LiveSource prices a model from a live provider catalog. contextTokens is
+// the request's input (context) size and at its time. ok is false when the
+// catalog has no price for the model.
+type LiveSource func(model string, contextTokens int, at time.Time) (LivePrice, bool)
+
+var (
+	liveMu      sync.RWMutex
+	liveCatalog = map[config.ProviderKind]LiveSource{}
+)
+
+// SetLiveCatalog installs (or, with nil, removes) the live price source of one
+// provider. The catalog stores call it on every successful refresh.
+func SetLiveCatalog(p config.ProviderKind, s LiveSource) {
+	liveMu.Lock()
+	defer liveMu.Unlock()
+	if s == nil {
+		delete(liveCatalog, p)
+		return
 	}
-	in, out := row.In, row.Out
+	liveCatalog[p] = s
+}
+
+func liveFor(p config.ProviderKind, model string, contextTokens int, at time.Time) (LivePrice, bool) {
+	liveMu.RLock()
+	src := liveCatalog[p]
+	liveMu.RUnlock()
+	if src == nil {
+		return LivePrice{}, false
+	}
+	return src(model, contextTokens, at)
+}
+
+// peakFactor is the built-in DeepSeek peak doubling for a provider and model.
+func (p Pricer) peakFactor(provider config.ProviderKind, model string, at time.Time) float64 {
 	if peakProviders[provider] && p.Peak.Applies(model) {
 		if active, _ := p.Peak.Active(at); active {
-			in, out = in*2, out*2
+			return 2
 		}
+	}
+	return 1
+}
+
+// Cost returns the list-price value of the tokens and the amount the
+// provider charges against the plan. The live catalog price is consulted
+// first (its context tier from the request's input tokens; its multiplier
+// replaces the built-in peak doubling), then the price table. known is false
+// (and both are 0) when neither has a price: an unknown price is not guessed.
+func (p Pricer) Cost(provider config.ProviderKind, model string, t store.Tokens, at time.Time) (list, charged float64, known bool) {
+	var in, out, cacheRead, cacheWrite float64
+	if lp, ok := liveFor(provider, model, t.Input, at); ok {
+		factor := lp.Factor
+		if factor == 0 {
+			factor = p.peakFactor(provider, model, at)
+		}
+		in, out = lp.Input.Price*factor, lp.Output.Price*factor
+		cacheRead, cacheWrite = lp.Input.CacheRead, lp.Input.CacheWrite
+	} else {
+		row, ok := p.Prices[model]
+		if !ok {
+			return 0, 0, false
+		}
+		factor := p.peakFactor(provider, model, at)
+		in, out = row.In*factor, row.Out*factor
+		cacheRead, cacheWrite = row.CacheRead, row.CacheWrite
 	}
 	fresh := t.Input - t.Cached - t.CacheWrite
 	if fresh < 0 {
 		fresh = 0
 	}
-	cacheRead, cacheWrite := row.CacheRead, row.CacheWrite
 	if cacheRead == 0 {
 		cacheRead = in
 	}

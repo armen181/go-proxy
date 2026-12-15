@@ -1,5 +1,26 @@
 package config
 
+// CurrentPricesVersion is the shipped-price revision. Version 1 corrected the
+// DeepSeek rows (V4 Pro, V4 Flash). Normalize drops stored rows that still
+// equal the superseded shipped values, so an upgraded config picks up the
+// built-in row again; any other stored row is an operator edit and is kept.
+const CurrentPricesVersion = 1
+
+// supersededPriceRows are the shipped rows replaced at a PricesVersion bump.
+var supersededPriceRows = PriceTable{
+	"deepseek-v4-pro":   {Model: "deepseek-v4-pro", In: 0.435, Out: 0.87, CacheRead: 0.003625, U: 15},
+	"deepseek-v4-flash": {Model: "deepseek-v4-flash", In: 0.14, Out: 0.28, CacheRead: 0.0028, U: 60},
+}
+
+// dropShippedPriceRows removes rows that equal a superseded shipped row.
+func dropShippedPriceRows(t PriceTable) {
+	for model, old := range supersededPriceRows {
+		if row, ok := t[model]; ok && row == old {
+			delete(t, model)
+		}
+	}
+}
+
 // DefaultPriceTable is the built-in per-model price table from Section 12 of
 // ARCHITECTURE.md (per-1M-token USD; U = monthly usage allowance embedded per
 // model). It ships as config so it can be updated without a release. It is

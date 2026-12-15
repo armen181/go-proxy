@@ -516,6 +516,9 @@ type Config struct {
 	Groups   []ProviderGroup `json:"groups,omitempty"`
 	Settings Settings        `json:"settings"`
 	Prices   PriceTable      `json:"prices"`
+	// PricesVersion is the shipped-price revision the stored Prices were
+	// normalized to (see CurrentPricesVersion). Additive: 0 on older configs.
+	PricesVersion int `json:"pricesVersion,omitempty"`
 	// AdminAuth is the web UI login (username + Argon2id-hashed password).
 	// It is seeded with the default login on first run / legacy configs.
 	AdminAuth *AdminAuth `json:"adminAuth,omitempty"`
@@ -669,6 +672,10 @@ func (c *Config) Normalize() *Config {
 	}
 	if c.Prices == nil {
 		c.Prices = DefaultPriceTable()
+	}
+	if c.PricesVersion < CurrentPricesVersion {
+		dropShippedPriceRows(c.Prices)
+		c.PricesVersion = CurrentPricesVersion
 	}
 	// Account ids. An empty or invalid id is replaced by an id derived from
 	// the account itself (stable across loads, so it survives a restart) and
