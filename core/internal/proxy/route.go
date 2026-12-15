@@ -792,12 +792,8 @@ func (s *Server) mirrorRequest(ctx context.Context, body []byte, path, method st
 	// Model override: rewrite the body's model field when configured.
 	mirrorBody := body
 	if cfg.model != "" {
-		var m map[string]any
-		if json.Unmarshal(body, &m) == nil {
-			m["model"] = cfg.model
-			if b, err := json.Marshal(m); err == nil {
-				mirrorBody = b
-			}
+		if env, err := parseEnvelope(body); err == nil && env.Set("model", cfg.model) == nil {
+			mirrorBody = env.Bytes()
 		}
 		rec.Model = cfg.model
 	}
@@ -1489,21 +1485,18 @@ var openDesignModelUpgrades = map[string]string{
 // upgradeOpenDesignModel rewrites the body's model per openDesignModelUpgrades,
 // returning the body unchanged when it carries no upgraded id.
 func upgradeOpenDesignModel(body []byte) []byte {
-	var doc map[string]any
-	if json.Unmarshal(body, &doc) != nil {
-		return body
-	}
-	id, _ := doc["model"].(string)
-	to, ok := openDesignModelUpgrades[id]
-	if !ok {
-		return body
-	}
-	doc["model"] = to
-	b, err := json.Marshal(doc)
+	env, err := parseEnvelope(body)
 	if err != nil {
 		return body
 	}
-	return b
+	to, ok := openDesignModelUpgrades[env.Model]
+	if !ok {
+		return body
+	}
+	if err := env.Set("model", to); err != nil {
+		return body
+	}
+	return env.Bytes()
 }
 
 // openDesignRequest builds the outbound request for an open-design account:
@@ -1579,19 +1572,10 @@ func openCodeSessionIDFor(req *http.Request, body []byte) string {
 		}
 	}
 	if seed == "" {
-		var doc struct {
-			Model    string            `json:"model"`
-			Messages []json.RawMessage `json:"messages"`
-			Input    []json.RawMessage `json:"input"`
-		}
-		if err := json.Unmarshal(body, &doc); err == nil {
-			seed = doc.Model
-			first := doc.Messages
-			if len(first) == 0 {
-				first = doc.Input
-			}
-			if len(first) > 0 {
-				seed += "|" + string(first[0])
+		if env, err := parseEnvelope(body); err == nil && env.seedShapeOK() {
+			seed = env.Model
+			if first := env.firstMessage(); first != nil {
+				seed += "|" + string(first)
 			}
 		}
 	}
@@ -3116,6 +3100,13 @@ func extractReasoningText(mm map[string]any) string {
 // and tool content. Returns changed=true when the body was rewritten and
 // must be forwarded in its sanitized form.
 func sanitizeChatBody(body []byte, model string) ([]byte, bool) {
+	// Fast path: the sanitizer only acts on tool roles, tool_calls and their
+	// ids, and all of them spell "tool" in the body. A body without that
+	// substring (and without \u escapes, which could spell it) has no tool
+	// flow to repair, so it is returned as received without a full decode.
+	if !bytes.Contains(body, []byte(`\u`)) && !bytes.Contains(body, []byte("tool")) {
+		return body, false
+	}
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return body, false

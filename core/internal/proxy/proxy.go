@@ -402,14 +402,12 @@ func (s *Server) openDesignKey() string {
 // (unless it already carries one) so the router resolves that provider's
 // accounts. The body keeps the bare id — each upstream maps it itself.
 func pinModel(body []byte, pin config.ProviderKind) []byte {
-	var doc struct {
-		Model string `json:"model"`
-	}
-	if json.Unmarshal(body, &doc) != nil || doc.Model == "" {
+	env, err := parseEnvelope(body)
+	if err != nil || env.Model == "" {
 		return body
 	}
 	for _, p := range []string{"commandcode/", "opencode-go/", "open-design/"} {
-		if strings.HasPrefix(doc.Model, p) {
+		if strings.HasPrefix(env.Model, p) {
 			return body
 		}
 	}
@@ -420,16 +418,10 @@ func pinModel(body []byte, pin config.ProviderKind) []byte {
 	case config.ProviderOpenDesign:
 		prefix = "open-design/"
 	}
-	var m map[string]any
-	if json.Unmarshal(body, &m) != nil {
+	if err := env.Set("model", prefix+env.Model); err != nil {
 		return body
 	}
-	m["model"] = prefix + doc.Model
-	nb, err := json.Marshal(m)
-	if err != nil {
-		return body
-	}
-	return nb
+	return env.Bytes()
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -583,21 +575,15 @@ func (s *Server) handleInference(style upstream.AuthStyle, _ bool) http.HandlerF
 // model id (provider-scoped, used for routing so opencode and commandcode
 // resolve to different accounts) and the normalized body for forwarding.
 func extractModel(body []byte) (original string, normalized string, out []byte) {
-	var doc struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
+	env, err := parseEnvelope(body)
+	if err != nil {
 		return "", "", body
 	}
-	original = doc.Model
-	normalized = normalizeModel(doc.Model)
+	original = env.Model
+	normalized = normalizeModel(original)
 	if normalized != original {
-		var m map[string]any
-		if json.Unmarshal(body, &m) == nil {
-			m["model"] = normalized
-			if b, err := json.Marshal(m); err == nil {
-				return original, normalized, b
-			}
+		if err := env.Set("model", normalized); err == nil {
+			return original, normalized, env.Bytes()
 		}
 	}
 	return original, normalized, body

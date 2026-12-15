@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"reflect"
 	"unicode/utf8"
 
 	"github.com/goproxy/goproxy-core/internal/config"
@@ -85,24 +86,30 @@ func clampMaxOutput(body []byte, maxOut int) []byte {
 	if maxOut <= 0 {
 		return body
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(body, &doc); err != nil {
+	env, err := parseEnvelope(body)
+	if err != nil {
 		return body
 	}
 	changed := false
 	for _, k := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
-		if n := intAny(doc[k]); n > maxOut {
-			doc[k] = maxOut
-			changed = true
+		raw, ok := env.fields[k]
+		if !ok {
+			continue
+		}
+		var v any
+		if json.Unmarshal(raw, &v) != nil {
+			continue
+		}
+		if n := intAny(v); n > maxOut {
+			if env.Set(k, maxOut) == nil {
+				changed = true
+			}
 		}
 	}
 	if !changed {
 		return body
 	}
-	if nb, err := json.Marshal(doc); err == nil {
-		return nb
-	}
-	return body
+	return env.Bytes()
 }
 
 // estimateTextTokens approximates the token cost of a text string. ASCII
@@ -361,17 +368,41 @@ func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]
 	if limit <= 0 {
 		return body, nil, nil
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(body, &doc); err != nil {
+	env, err := parseEnvelope(body)
+	if err != nil {
 		return body, nil, nil
 	}
-	raw, ok := doc["messages"].([]any)
-	if !ok || len(raw) == 0 {
+	rawMsgs, err := chatMessagesOf(env)
+	if err != nil || len(rawMsgs) == 0 {
 		return body, nil, nil
+	}
+	// Only the messages are decoded in full; the other top-level values the
+	// estimate reads (tools, output caps) are decoded alone and the rest of
+	// the body is forwarded as received.
+	raw := make([]any, len(rawMsgs))
+	for i, m := range rawMsgs {
+		if json.Unmarshal(m, &raw[i]) != nil {
+			return body, nil, nil
+		}
+	}
+	doc := map[string]any{}
+	for _, k := range []string{"tools", "max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		if v, ok := env.fields[k]; ok {
+			var dv any
+			if json.Unmarshal(v, &dv) == nil {
+				doc[k] = dv
+			}
+		}
 	}
 	// Sanitize first (idempotent — serveInference already ran it): grouping
 	// below assumes the tool-flow invariant holds.
-	msgs, _ := sanitizeChatMessages(raw, model)
+	msgs, msgsChanged := sanitizeChatMessages(raw, model)
+	// idx maps each decoded message to its received bytes while the sanitizer
+	// has changed nothing, so kept messages are spliced in without re-encoding.
+	var idx map[uintptr]json.RawMessage
+	if !msgsChanged {
+		idx = chatRawIndex(msgs, rawMsgs)
+	}
 
 	toolsTokens := 0
 	if t, ok := doc["tools"].([]any); ok && len(t) > 0 {
@@ -450,9 +481,11 @@ func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]
 	}
 	// Re-sanitize the stitched history (drops any orphan the cut exposed)
 	// and verify the result fits; shrink one more unit while over.
-	out, _ = sanitizeChatMessages(out, model)
-	doc["messages"] = out
-	nb, err := json.Marshal(doc)
+	out, outChanged := sanitizeChatMessages(out, model)
+	if outChanged {
+		idx = nil
+	}
+	nb, err := encodeChatHistory(env, out, idx)
 	if err != nil {
 		return body, nil, nil
 	}
@@ -470,9 +503,11 @@ func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]
 		for _, u := range units[keepFrom:] {
 			out = append(out, u.msgs...)
 		}
-		out, _ = sanitizeChatMessages(out, model)
-		doc["messages"] = out
-		if nb2, err := json.Marshal(doc); err == nil {
+		out, outChanged = sanitizeChatMessages(out, model)
+		if outChanged {
+			idx = nil
+		}
+		if nb2, err := encodeChatHistory(env, out, idx); err == nil {
 			nb = nb2
 		}
 		estAfter = toolsTokens + 8
@@ -767,4 +802,52 @@ func writeContextOverflow(w http.ResponseWriter, path, model string, over *conte
 		},
 	})
 	log.Printf("proxy: context guard rejected model %s: est ~%d tokens > %d window (budget ~%d)", model, over.Estimated, over.Limit, over.Budget)
+}
+
+// chatMessagesOf returns the raw elements of the "messages" array. It fails
+// when the key is absent or is not an array. Unlike Messages it never falls
+// back to "input".
+func chatMessagesOf(env *reqEnvelope) ([]json.RawMessage, error) {
+	v, ok := env.fields["messages"]
+	if !ok {
+		return nil, errNotObject
+	}
+	return splitJSONArray(v)
+}
+
+// chatRawIndex maps the identity of each decoded message map to the bytes it
+// was decoded from. msgs and raw must be the same messages in the same order.
+func chatRawIndex(msgs []any, raw []json.RawMessage) map[uintptr]json.RawMessage {
+	if len(msgs) != len(raw) {
+		return nil
+	}
+	idx := make(map[uintptr]json.RawMessage, len(msgs))
+	for i, m := range msgs {
+		if mm, ok := m.(map[string]any); ok {
+			idx[reflect.ValueOf(mm).Pointer()] = raw[i]
+		}
+	}
+	return idx
+}
+
+// encodeChatHistory sets the envelope's messages to out and returns the body.
+// A message that is still the received map (see chatRawIndex) keeps its bytes;
+// anything new, merged or synthesized is encoded.
+func encodeChatHistory(env *reqEnvelope, out []any, idx map[uintptr]json.RawMessage) ([]byte, error) {
+	raws := make([]json.RawMessage, len(out))
+	for i, m := range out {
+		if mm, ok := m.(map[string]any); ok && idx != nil {
+			if b, ok := idx[reflect.ValueOf(mm).Pointer()]; ok {
+				raws[i] = b
+				continue
+			}
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		raws[i] = b
+	}
+	env.SetMessages(raws)
+	return env.Bytes(), nil
 }

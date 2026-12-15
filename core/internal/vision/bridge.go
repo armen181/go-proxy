@@ -762,6 +762,11 @@ func stripProviderPrefix(m string) string {
 // "messages" are considered; a message "content" that is a string (no parts)
 // cannot carry an image.
 func hasImage(body []byte) int {
+	// Every image part spells "image" (image_url, input_image) in the body;
+	// without it, or a \u escape that could hide it, there is nothing to find.
+	if !bytes.Contains(body, []byte("image")) && !bytes.Contains(body, []byte(`\u`)) {
+		return 0
+	}
 	var doc struct {
 		Messages []struct {
 			Content json.RawMessage `json:"content"`
