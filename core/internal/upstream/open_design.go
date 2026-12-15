@@ -2,15 +2,15 @@ package upstream
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 )
 
@@ -38,9 +38,13 @@ type OpenDesignClient struct {
 	control   *OpenDesignControlClient
 	transport *http.Transport
 	http      *http.Client
-	modelsMu  sync.RWMutex
-	models    []Model
-	modelsAt  time.Time
+	catalog   *CatalogStore
+}
+
+// newOpenDesignCatalog builds the Open-Design model store (no persistence until
+// SetCatalogDir).
+func newOpenDesignCatalog() *CatalogStore {
+	return NewCatalogStore(config.ProviderOpenDesign, openDesignModelsCacheTTL, "", nil)
 }
 
 // NewOpenDesignClient builds a client with default settings (TLS, no overall
@@ -67,6 +71,7 @@ func NewOpenDesignClientWithDialContext(baseURL, defaultKey string, dialFn func(
 		http: &http.Client{
 			Transport: tr,
 		},
+		catalog: newOpenDesignCatalog(),
 	}
 }
 
@@ -81,7 +86,7 @@ func NewOpenDesignClientWithClient(baseURL, defaultKey string, hc *http.Client) 
 	if ht, ok := hc.Transport.(*http.Transport); ok {
 		tr = ht
 	}
-	return &OpenDesignClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc}
+	return &OpenDesignClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc, catalog: newOpenDesignCatalog()}
 }
 
 // Transport returns the underlying http.Transport (for VPN per-provider cloning).
@@ -122,45 +127,56 @@ func (c *OpenDesignClient) keyFor(key string) string {
 	return c.defaultKey
 }
 
-// Models returns the cached model catalog (refreshing it when older than 4h).
-// key may be empty — the client's default token is used then.
-func (c *OpenDesignClient) Models(ctx context.Context, key string) ([]Model, error) {
-	c.modelsMu.RLock()
-	cached, fresh := c.models, time.Since(c.modelsAt) < openDesignModelsCacheTTL && c.modelsAt.After(time.Time{})
-	c.modelsMu.RUnlock()
-	if fresh {
-		return cached, nil
-	}
-	return c.ModelsForce(ctx, key)
+// SetCatalogDir persists the catalog under dir/catalog/open-design.json and
+// loads the boot copy from there. Call once at startup, before first use.
+func (c *OpenDesignClient) SetCatalogDir(dir string) {
+	c.catalog = NewCatalogStore(config.ProviderOpenDesign, openDesignModelsCacheTTL, filepath.Join(dir, "catalog", string(config.ProviderOpenDesign)+".json"), nil)
 }
 
-// ModelsForce fetches the catalog unconditionally and replaces the cache.
+// Models returns the cached model catalog (a projection of CatalogStore.Get),
+// refreshing it when expired. key may be empty — the client's default token is
+// used then.
+func (c *OpenDesignClient) Models(ctx context.Context, key string) ([]Model, error) {
+	cat, err := c.catalog.Get(ctx, c.fetchModels(key))
+	if err != nil {
+		return nil, err
+	}
+	return modelsFromCatalog(cat), nil
+}
+
+// ModelsForce fetches the catalog unconditionally. An empty upstream list never
+// replaces a non-empty cache.
 func (c *OpenDesignClient) ModelsForce(ctx context.Context, key string) ([]Model, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiURL("/v1/models"), nil)
+	cat, err := c.catalog.Refresh(ctx, c.fetchModels(key))
+	if errors.Is(err, errEmptyCatalog) && cat != nil {
+		return modelsFromCatalog(cat), nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.keyFor(key))
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
+	return modelsFromCatalog(cat), nil
+}
+
+// fetchModels returns the fetch function for the raw /v1/models body with the
+// Bearer token for key (or the default token).
+func (c *OpenDesignClient) fetchModels(key string) func(context.Context) ([]byte, error) {
+	return func(ctx context.Context) ([]byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiURL("/v1/models"), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.keyFor(key))
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			return nil, ParseError(resp, body)
+		}
+		return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return nil, ParseError(resp, body)
-	}
-	var list struct {
-		Data []Model `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&list); err != nil {
-		return nil, fmt.Errorf("decode open-design models: %w", err)
-	}
-	c.modelsMu.Lock()
-	c.models = list.Data
-	c.modelsAt = time.Now()
-	c.modelsMu.Unlock()
-	return list.Data, nil
 }
 
 // Validate performs a live key check (a forced catalog fetch, bypassing the

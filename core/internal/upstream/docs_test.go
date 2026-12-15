@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // docsFixture reads the saved live docs HTML.
@@ -194,4 +196,53 @@ func epTable(t *testing.T, html string) string {
 		t.Fatalf("endpoints table not found")
 	}
 	return table
+}
+
+func TestDocsServesStaleOnError(t *testing.T) {
+	ResetGoDocsCacheForTest()
+	defer ResetGoDocsCacheForTest()
+
+	var ok atomic.Bool
+	ok.Store(true)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if !ok.Load() {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write(docsFixture(t))
+	}))
+	defer srv.Close()
+	old := DocsURL
+	DocsURL = srv.URL
+	defer func() { DocsURL = old }()
+
+	c := New("http://unused")
+	if _, err := c.GoDocs(context.Background()); err != nil {
+		t.Fatalf("first GoDocs: %v", err)
+	}
+
+	// Expire the cache, then make the page fail.
+	docsMu.Lock()
+	docsAt = time.Now().Add(-25 * time.Hour)
+	docsMu.Unlock()
+	ok.Store(false)
+
+	docs, err := c.GoDocs(context.Background())
+	if err != nil || docs == nil || len(docs.Models) == 0 {
+		t.Fatalf("GoDocs on failed refresh: docs=%v err=%v, want the stale catalog", docs != nil, err)
+	}
+
+	// Negative cache: calls during the back-off window do not hit the page.
+	before := hits.Load()
+	for i := 0; i < 5; i++ {
+		if _, err := c.GoDocs(context.Background()); err != nil {
+			t.Fatalf("GoDocs during back-off: %v", err)
+		}
+	}
+	if n := hits.Load() - before; n != 0 {
+		t.Fatalf("page fetched %d times during back-off, want 0", n)
+	}
 }

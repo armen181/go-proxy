@@ -220,6 +220,8 @@ func run() error {
 	client := upstream.New(*upstreamBase)
 	commandClient := upstream.NewCommandClient(*commandcodeUpstream)
 	openDesignClient := upstream.NewOpenDesignClient(cfg.OpenDesignUpstream, cfg.OpenDesignAPIKey)
+	client.SetCatalogDir(*dataDir)
+	openDesignClient.SetCatalogDir(*dataDir)
 	openDesignControlClient := upstream.NewOpenDesignControlClient(cfg.OpenDesignControlUpstream, cfg.OpenDesignControlKey)
 	openDesignClient.SetControlClient(openDesignControlClient)
 	live := config.NewLiveConfig(cfg)
