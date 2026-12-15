@@ -1744,8 +1744,7 @@ func assembleCommandChatCompletion(r io.Reader, model string, toolNames map[stri
 	var toolCalls []map[string]any
 	var errMsg string
 
-	sc := &lineScanner{r: r}
-	sc.scan(func(line string) bool {
+	_, readErr := upstream.ScanLines(r, func(line string) bool {
 		for _, ev := range conv.FeedLine(line) {
 			if e, ok := ev["error"].(map[string]any); ok {
 				errMsg = strAny(e["message"])
@@ -1804,6 +1803,11 @@ func assembleCommandChatCompletion(r io.Reader, model string, toolNames map[stri
 			usage = chatUsageToTokens(u)
 		}
 	}
+	if errMsg == "" && readErr != nil {
+		// The gateway stream broke before its finish event. Reporting it as a
+		// clean stop would present a cut-off answer as complete.
+		errMsg = "upstream stream read failed: " + readErr.Error()
+	}
 	if errMsg != "" {
 		return nil, store.Tokens{}, errMsg
 	}
@@ -1859,6 +1863,8 @@ type commandToSSEReader struct {
 	conv    *upstream.CommandStreamConverter
 	// frames is the queue of pre-rendered SSE frames pending delivery.
 	frames []string
+	// scanFrom is the offset into partial already known to hold no newline.
+	scanFrom int
 	// errMsg is a mid-stream gateway error (emitted as an error frame before
 	// the stream ends, codex-router relay.mjs:138-151).
 	errMsg string
@@ -1900,6 +1906,12 @@ func (r *commandToSSEReader) Read(p []byte) (int, error) {
 		if n > 0 {
 			r.ingest(chunk[:n])
 		}
+		if r.errMsg != "" {
+			// A gateway error line or an oversized line ended the stream: stop
+			// reading upstream so nothing that follows can be converted.
+			r.drain()
+			continue
+		}
 		if err == io.EOF {
 			r.drain()
 			continue // loop back: pending now has the terminal frames
@@ -1922,14 +1934,22 @@ func (r *commandToSSEReader) Read(p []byte) (int, error) {
 // ingest feeds one upstream chunk into the partial-line buffer and the
 // converter, queueing any produced frames.
 func (r *commandToSSEReader) ingest(chunk []byte) {
+	if r.errMsg != "" {
+		return
+	}
 	r.partial = append(r.partial, chunk...)
 	for {
-		idx := bytes.IndexByte(r.partial, '\n')
+		// scanFrom skips bytes already known to hold no newline, so a long
+		// line is scanned once rather than once per 4KB chunk.
+		idx := bytes.IndexByte(r.partial[r.scanFrom:], '\n')
 		if idx < 0 {
+			r.scanFrom = len(r.partial)
 			break
 		}
-		line := strings.TrimSpace(string(r.partial[:idx]))
-		r.partial = r.partial[idx+1:]
+		end := r.scanFrom + idx
+		line := strings.TrimSpace(string(r.partial[:end]))
+		r.partial = r.partial[end+1:]
+		r.scanFrom = 0
 		if line == "" {
 			continue
 		}
@@ -1941,6 +1961,12 @@ func (r *commandToSSEReader) ingest(chunk []byte) {
 			r.partial = nil
 			return
 		}
+	}
+	if len(r.partial) > upstream.MaxStreamLine {
+		// One line without a newline past the cap: a broken or hostile
+		// upstream. Fail the stream rather than buffer without bound.
+		r.errMsg = upstream.ErrLineTooLong.Error()
+		r.partial = nil
 	}
 }
 
@@ -2061,41 +2087,6 @@ func intAny(v any) int {
 		return t
 	default:
 		return 0
-	}
-}
-
-// lineScanner splits an io.Reader into lines, calling fn per non-empty
-// trimmed line. It returns true as soon as fn returns true.
-type lineScanner struct {
-	r   io.Reader
-	buf []byte
-}
-
-func (s *lineScanner) scan(fn func(line string) bool) bool {
-	if s == nil || s.r == nil {
-		return false
-	}
-	chunk := make([]byte, 4096)
-	for {
-		n, err := s.r.Read(chunk)
-		s.buf = append(s.buf, chunk[:n]...)
-		for {
-			idx := bytes.IndexByte(s.buf, '\n')
-			if idx < 0 {
-				break
-			}
-			line := strings.TrimSpace(string(s.buf[:idx]))
-			s.buf = s.buf[idx+1:]
-			if line == "" {
-				continue
-			}
-			if fn(line) {
-				return true
-			}
-		}
-		if err != nil {
-			return false
-		}
 	}
 }
 

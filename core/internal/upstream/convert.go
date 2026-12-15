@@ -762,6 +762,11 @@ func (c *CommandStreamConverter) Finish() []map[string]any {
 // FeedLine processes one NDJSON line (used by the model probe and the
 // proxy's stream converter).
 func (c *CommandStreamConverter) FeedLine(line string) []map[string]any {
+	if c.finished {
+		// The turn has terminated (finish or error): nothing after it may
+		// reach the client.
+		return nil
+	}
 	payload := line
 	if strings.HasPrefix(payload, "data:") {
 		payload = strings.TrimSpace(payload[len("data:"):])
@@ -920,15 +925,23 @@ func intAny(v any) int {
 // OpenAI SSE frames to w (data: {...}\n\n, ending with data: [DONE]).
 func ConvertGatewayStream(r io.Reader, w io.Writer) error {
 	conv := &CommandStreamConverter{}
-	sc := &commandLineScanner{r: r}
-	sc.scan(func(line string) bool {
+	var writeErr error
+	_, readErr := ScanLines(r, func(line string) bool {
 		for _, ev := range conv.FeedLine(line) {
 			if err := writeSSE(w, ev); err != nil {
+				writeErr = err
 				return true // abort
 			}
 		}
 		return false
 	})
+	if writeErr != nil {
+		return writeErr
+	}
+	if readErr != nil {
+		// A truncated gateway stream must not be finished as a clean stop.
+		return readErr
+	}
 	for _, ev := range conv.Finish() {
 		if err := writeSSE(w, ev); err != nil {
 			return err
