@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -51,6 +52,112 @@ func (e *Error) IsUsageLimit() bool { return e.Type == "GoUsageLimitError" }
 // IsAuthError reports whether e is an authentication error (401).
 func (e *Error) IsAuthError() bool {
 	return e.Type == "AuthError" || e.StatusCode == http.StatusUnauthorized
+}
+
+// LimitKind separates the two reasons an account must step aside: a short
+// rate limit ("wait a minute") and an exhausted quota or balance ("switch
+// until the reset").
+type LimitKind int
+
+const (
+	// LimitNone: the error is not a limit (auth, bad request, 5xx, …).
+	LimitNone LimitKind = iota
+	// LimitRate: an ordinary rate limit; the account is usable again soon.
+	LimitRate
+	// LimitQuota: quota, credits or wallet balance exhausted; the account is
+	// unusable until its plan window resets (or it is topped up).
+	LimitQuota
+)
+
+func (k LimitKind) String() string {
+	switch k {
+	case LimitRate:
+		return "rate"
+	case LimitQuota:
+		return "quota"
+	}
+	return "none"
+}
+
+// quotaWording is matched case-insensitively against an error's type,
+// message and raw body. Every provider words exhaustion differently:
+// Open-Design "insufficient_balance … quota is exhausted", Command Code
+// "insufficient credits", OpenCode Go "GoUsageLimitError" / usage limits.
+var quotaWording = []string{
+	"insufficient_balance",
+	"insufficient balance",
+	"quota is exhausted",
+	"quota exhausted",
+	"insufficient credits",
+	"out of credits",
+	"usage limit",
+	"billing hard limit",
+}
+
+// ClassifyLimit reports whether e means the account hit a limit, and which
+// kind. Quota wording wins over a 429 status: a 429 that says "usage limit"
+// is an exhausted quota, not a short rate limit.
+func ClassifyLimit(e *Error) LimitKind {
+	if e == nil {
+		return LimitNone
+	}
+	if e.IsUsageLimit() || e.Cause == "quota_exhausted" || e.StatusCode == http.StatusPaymentRequired {
+		return LimitQuota
+	}
+	hay := strings.ToLower(e.Type + " " + e.Message + " " + e.Raw)
+	for _, w := range quotaWording {
+		if strings.Contains(hay, w) {
+			return LimitQuota
+		}
+	}
+	if e.StatusCode == http.StatusTooManyRequests || e.Cause == "rate_limit" {
+		return LimitRate
+	}
+	return LimitNone
+}
+
+var resetTimeRe = regexp.MustCompile(`(?i)reset(?:s|ting)?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))`)
+
+// ParseResetTime extracts the reset instant a provider states in an error
+// message, e.g. Open-Design's "Coding Plan quota resets at
+// 2026-12-19T18:28:22Z".
+func ParseResetTime(s string) (time.Time, bool) {
+	m := resetTimeRe.FindStringSubmatch(s)
+	if m == nil {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, m[1])
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+var modelNotFoundWording = []string{"not found", "not supported", "does not exist", "unknown", "invalid model", "not available"}
+
+// IsModelNotFound reports whether e says the requested model does not exist
+// on this provider (as opposed to the account being unusable). A fallback
+// provider answering this is skipped without being benched.
+func IsModelNotFound(e *Error) bool {
+	if e == nil {
+		return false
+	}
+	if e.StatusCode == http.StatusNotFound {
+		return true
+	}
+	if e.StatusCode != http.StatusBadRequest && e.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	msg := strings.ToLower(e.Message + " " + e.Raw)
+	if !strings.Contains(msg, "model") {
+		return false
+	}
+	for _, w := range modelNotFoundWording {
+		if strings.Contains(msg, w) {
+			return true
+		}
+	}
+	return false
 }
 
 // retryAfterSecs parses the retry-after header. It accepts a plain integer
