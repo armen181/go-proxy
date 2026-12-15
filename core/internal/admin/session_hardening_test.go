@@ -27,6 +27,7 @@ func loginFrom(t *testing.T, srv *Server, remote, username, password string) *ht
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = remote
+	req.Host = "127.0.0.1:4881" // a loopback Host, as a real browser or curl sends
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	return rec

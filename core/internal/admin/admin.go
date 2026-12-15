@@ -25,6 +25,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/netguard"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/proxy"
@@ -72,7 +73,10 @@ type Options struct {
 	// Save persists the config (called after admin mutations).
 	Save    func() error
 	Version string
-	Logger  *log.Logger
+	// Warnings are startup warnings shown in the web UI (for example a bind
+	// that fell back to loopback because no auth is configured).
+	Warnings []string
+	Logger   *log.Logger
 	// DataDir is the goproxy data directory (for admin-credentials.json).
 	DataDir string
 	// ODControl reads Open-Design control-plane data (provider check).
@@ -129,7 +133,7 @@ func New(opts Options) *Server {
 		opts.Logger = log.Default()
 	}
 	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore()}
-	s.handler = s.routes()
+	s.handler = netguard.Guard(s.routes(), netguard.AllowLocal(s.allowedHosts))
 	// Own the webhook notifier (M5): constructed from the initial settings.
 	// It is rebuilt from the live config inside handleSettings PUT.
 	if s.opts.WebhookNotifier == nil {
@@ -141,6 +145,14 @@ func New(opts Options) *Server {
 
 // Handler returns the http.Handler (used by httptest and the daemon).
 func (s *Server) Handler() http.Handler { return s.handler }
+
+// allowedHosts returns the live settings' extra Host/Origin names for netguard.
+func (s *Server) allowedHosts() []string {
+	if s.opts.Live == nil {
+		return nil
+	}
+	return s.opts.Live.Get().Settings.AllowedHosts
+}
 
 func (s *Server) SetOnSettingsChanged(fn func(trayEnabled *bool)) { s.opts.OnSettingsChanged = fn }
 
@@ -423,7 +435,9 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 	}
 	s.attachLocalUsage(accView)
 	rs := s.opts.Router.Snapshot()
+	warnings := append([]string{}, s.opts.Warnings...)
 	return map[string]any{
+		"warnings":   warnings,
 		"cacheGuard": s.cacheGuardState(cfg),
 		"sessions":   s.sessionsSummary(),
 		"version":    s.opts.Version,
@@ -1477,6 +1491,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		prev := s.opts.Live.Get().Settings.ProxyToken
 		if body.ProxyToken == "" {
 			body.ProxyToken = prev
+		}
+		// Preserve the allowed Host/Origin names unless the payload sends them
+		// (a PUT that omits the field must not drop the LAN allow-list).
+		if body.AllowedHosts == nil {
+			body.AllowedHosts = s.opts.Live.Get().Settings.AllowedHosts
 		}
 		// Preserve the notifications toggle unless the payload explicitly
 		// sends it (absent field = keep the current value; default true).

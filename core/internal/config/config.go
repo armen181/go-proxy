@@ -183,9 +183,15 @@ type Settings struct {
 	// and clients that don't send the field keep the default instead of
 	// silently flipping to false.
 	Notifications *bool `json:"notifications"`
-	// ProxyToken, when set, is the only API key the proxy accepts from
-	// opencode (optional; empty means accept anything on loopback).
+	// ProxyToken, when set, is an API key the proxy accepts from opencode
+	// (optional). Auth is required (no anonymous access) when it is set, when
+	// at least one API user is enabled, or when the proxy binds non-loopback.
 	ProxyToken string `json:"proxyToken,omitempty"`
+	// AllowedHosts lists extra Host/Origin names (DNS names or IP literals)
+	// that the web UI, admin API and proxy accept besides loopback, this
+	// machine's own addresses and hostname. Rejected names are logged once per
+	// hour so you can add them here.
+	AllowedHosts []string `json:"allowedHosts,omitempty"`
 	// CrossProviderFailover lets a provider-pinned request (/open-design/v1,
 	// /opencode-go/v1, /commandcode/v1) fall back to the SAME model on the
 	// other providers' accounts when every account of the pinned provider is

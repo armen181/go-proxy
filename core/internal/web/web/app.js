@@ -1128,6 +1128,17 @@
       (peakTxt ? ' <span class="muted">· ' + escapeHtml(peakTxt) + '</span>' : '') + '</span><span class="sess-summary-go">Open →</span></a>';
   }
 
+  // warningsBannerInner renders the daemon's startup warnings (for example a
+  // bind that fell back to loopback because no auth is configured). An empty
+  // list renders nothing.
+  function warningsBannerInner(d) {
+    var list = (d && d.warnings) || [];
+    if (!list.length) return '';
+    return '<div class="warn-banner" role="alert"><div class="warn-title">' + icon('alert', 16) +
+      '<span>Attention needed</span></div>' +
+      list.map(function (m) { return '<p class="warn-line">' + escapeHtml(m) + '</p>'; }).join('') + '</div>';
+  }
+
   function renderDashboard(d) {
     var accounts0 = (d && d.accounts) || [];
     var preferred = (d && d.routing && d.routing.preferred) || '';
@@ -1143,7 +1154,8 @@
       '<div class="view-actions dash-actions">' +
       '<select class="field-select dash-pref" id="dash-preferred" title="Preferred account for un-pinned models">' + prefOptions + '</select>' +
       '<button class="btn btn-secondary dash-recheck" id="dash-recheck"><span>' + icon('refresh', 15) + '</span> Re-check</button>' +
-      '</div></div>';
+      '</div></div>' +
+      '<div id="dash-warnings">' + warningsBannerInner(d) + '</div>';
 
     if (!state.live) {
       return html + '<div class="error-state"><div class="error-icon">' + icon('alert', 26) + '</div>' +
@@ -1837,6 +1849,11 @@
     if (cgb) {
       var cgh = cacheGuardBannerInner(d);
       if (cgb._fp !== cgh) { cgb._fp = cgh; cgb.innerHTML = cgh; }
+    }
+    var wb = $('#dash-warnings', viewEl);
+    if (wb) {
+      var wh = warningsBannerInner(d);
+      if (wb._fp !== wh) { wb._fp = wh; wb.innerHTML = wh; }
     }
     var grid = $('.account-grid', viewEl);
     var accs = (d && d.accounts) || [];

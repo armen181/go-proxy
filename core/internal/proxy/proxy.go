@@ -16,6 +16,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/netguard"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
@@ -54,8 +55,11 @@ type Options struct {
 	// Users is the API user registry used to attribute requests to users by
 	// their bearer token (may be nil — requests then have no user).
 	Users *users.Registry
-	Store *store.Store
-	Bus   *EventBus
+	// ProxyBind is the effective listen address (after config.EffectiveBind).
+	// Anything other than loopback requires auth for every request.
+	ProxyBind string
+	Store     *store.Store
+	Bus       *EventBus
 	// Live returns the current config (settings reads, e.g. proxy token).
 	Live func() *config.Config
 	// Poller is used to trigger immediate re-polls after GoUsageLimitError.
@@ -106,7 +110,7 @@ type Server struct {
 // New builds the proxy server and its request handler.
 func New(opts Options) *Server {
 	s := &Server{opts: opts, started: time.Now(), Responses: NewResponseCapture()}
-	s.handler = s.routes()
+	s.handler = netguard.Guard(s.routes(), netguard.AllowLocal(s.allowedHosts))
 	return s
 }
 
@@ -257,6 +261,10 @@ func (s *Server) handleProviderModels(kind config.ProviderKind) http.HandlerFunc
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if _, ok := s.authorize(r); !ok {
+			writeAuthError(w, "Invalid API key provided.")
+			return
+		}
 		var data []any
 		switch kind {
 		case config.ProviderCommandCode:
@@ -382,6 +390,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if _, ok := s.authorize(r); !ok {
+		writeAuthError(w, "Invalid API key provided.")
 		return
 	}
 	models, err := s.opts.Client.Models(r.Context())

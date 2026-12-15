@@ -4341,6 +4341,13 @@
                     "version": {
                       "type": "string"
                     },
+                    "warnings": {
+                      "type": "array",
+                      "description": "Startup warnings for the web UI banner (for example a bind that fell back to loopback)",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
                     "accounts": {
                       "type": "array",
                       "items": {

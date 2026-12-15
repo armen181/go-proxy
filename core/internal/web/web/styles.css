@@ -2313,3 +2313,8 @@ input[type="range"].range::-moz-range-thumb {
     color: var(--muted);
   }
 }
+
+/* Startup warnings banner (dashboard): bind fallbacks and similar */
+.warn-banner { border: 1px solid rgba(217, 119, 6, 0.45); background: rgba(217, 119, 6, 0.08); border-radius: 10px; padding: 12px 14px; margin: 0 0 16px; }
+.warn-banner .warn-title { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 6px; }
+.warn-banner .warn-line { margin: 4px 0; font-size: 13px; word-break: break-word; }

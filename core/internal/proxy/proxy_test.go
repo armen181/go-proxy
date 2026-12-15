@@ -935,6 +935,8 @@ func TestIntegrationModelAccessAllowed(t *testing.T) {
 // TestIntegrationModelAccessUnknownUser verifies requests without a matching
 // (enabled) user token route normally — model access control only applies to
 // attributed users.
+// With an enabled API user the proxy requires auth (S1/S6): a request with no
+// user key is refused before routing and never reaches the upstream.
 func TestIntegrationModelAccessUnknownUser(t *testing.T) {
 	z := newZenMock(t)
 	z.usageBy["sk-a"] = usageOK
@@ -955,11 +957,11 @@ func TestIntegrationModelAccessUnknownUser(t *testing.T) {
 	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("unattributed request status = %d, want 200 (normal routing)", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unattributed request status = %d, want 401 (auth required)", resp.StatusCode)
 	}
-	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
-		t.Fatalf("upstream not called for unattributed request")
+	if z.callsFor("/v1/chat/completions:sk-a") != 0 {
+		t.Fatalf("upstream called for an unauthenticated request")
 	}
 }
 
