@@ -132,6 +132,10 @@
       var active = item.getAttribute('data-view') === name;
       item.classList.toggle('active', active);
       item.setAttribute('aria-current', active ? 'page' : 'false');
+      if (active) {
+        var topTitle = $('#topbar-title');
+        if (topTitle) topTitle.textContent = item.querySelector('.nav-label').textContent;
+      }
     });
     // The fadeUp animation runs only on real navigation (hash change, boot).
     // Data re-renders (the 2s stats refresh, SSE ticks) must NOT re-trigger
@@ -152,6 +156,15 @@
   // ------------------------------------------------------------------
   // Topbar + nav state
   // ------------------------------------------------------------------
+  // Mobile nav drawer open state lives on #app-shell as a class (CSP-safe).
+  function setNavOpen(open) {
+    var shell = $('#app-shell');
+    if (!shell) return;
+    shell.classList.toggle('nav-open', !!open);
+    var btn = $('#nav-toggle');
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
   function updateTopbar() {
     var d = state.data;
     var dot = $('#topbar .status-dot');
@@ -300,8 +313,18 @@
     // --- nav: click → hash ---
     navItems.forEach(function (item) {
       item.addEventListener('click', function () {
+        setNavOpen(false);
         location.hash = '#/' + item.getAttribute('data-view');
       });
+    });
+
+    // --- mobile drawer (≤768px): hamburger, backdrop, Escape ---
+    $('#nav-toggle').addEventListener('click', function () {
+      setNavOpen(!$('#app-shell').classList.contains('nav-open'));
+    });
+    $('#nav-backdrop').addEventListener('click', function () { setNavOpen(false); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && $('#app-shell').classList.contains('nav-open')) setNavOpen(false);
     });
 
     // --- collapse toggle (localStorage) ---
@@ -425,7 +448,7 @@
     }
 
     // --- hash router ---
-    window.addEventListener('hashchange', function () { renderView(true); });
+    window.addEventListener('hashchange', function () { setNavOpen(false); renderView(true); });
 
     // --- boot: session check ---
     if (api.getSession()) {
@@ -6038,7 +6061,7 @@
   function renderBarsInto(box, series, metricKey, force) {
     var m = STATS_METRICS[metricKey] || STATS_METRICS.tokens;
     var buckets = chartBuckets(series);
-    var width = Math.max(320, (box.clientWidth || 900) - 4);
+    var width = Math.max(240, (box.clientWidth || 900) - 4);
     var fp = metricKey + '|' + width + '|' + JSON.stringify(series || null);
     if (!force && box._fp === fp) return null;
     box._fp = fp;
