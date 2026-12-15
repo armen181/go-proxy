@@ -1,0 +1,35 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - ineffassign
+    - staticcheck
+    - unused
+  settings:
+    errcheck:
+      # Writes to HTTP/SSE response writers: a failed write means the client
+      # went away, which the connection layer already handles.
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+    staticcheck:
+      checks:
+        - all
+        - -ST1000
+        - -ST1003
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+        # Error-last signature changes touch hot-path proxy functions; kept as-is.
+        - -ST1008
+  exclusions:
+    rules:
+      # Tests may ignore Close errors.
+      - path: _test\.go
+        linters:
+          - errcheck
+        text: "Close"

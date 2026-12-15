@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"container/list"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -91,20 +90,6 @@ func (c *ResponseCache) Put(key [32]byte, status int, ct string, body []byte) {
 	c.evictLocked()
 }
 
-// Len returns the number of cached entries (for tests/diagnostics).
-func (c *ResponseCache) Len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.entries)
-}
-
-// Size returns the total cached body bytes (for tests/diagnostics).
-func (c *ResponseCache) Size() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.used
-}
-
 func (c *ResponseCache) evictLocked() {
 	for c.used > c.max {
 		el := c.lru.Back()
@@ -183,11 +168,6 @@ func responseHasToolCalls(body []byte) bool {
 		return true
 	}
 	return bytes.Contains(body, []byte(`"finish_reason":"tool_calls"`))
-}
-
-// cacheKeyHex renders a cache key as hex (used in the request log for hits).
-func cacheKeyHex(key [32]byte) string {
-	return hex.EncodeToString(key[:])
 }
 
 // cacheCaptureWriter wraps the client ResponseWriter during a forward so the

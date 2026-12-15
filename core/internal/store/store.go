@@ -216,13 +216,13 @@ func New(dataDir string) (*Store, error) {
 	}
 	bodies, err := NewRequestLogWithRetention(filepath.Join(dataDir, "request_bodies.log"), DefaultMaxBodiesBytes, DefaultBodiesRetention)
 	if err != nil {
-		reqLog.Close()
+		_ = reqLog.Close()
 		return nil, err
 	}
 	ledger, err := openLedgerSeeded(filepath.Join(dataDir, ledgerFileName), reqLog)
 	if err != nil {
-		reqLog.Close()
-		bodies.Close()
+		_ = reqLog.Close()
+		_ = bodies.Close()
 		return nil, err
 	}
 	return &Store{Log: reqLog, Bodies: bodies, Ledger: ledger, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention}, nil
@@ -450,12 +450,12 @@ func NewRequestLogWithRetention(path string, maxBytes int64, retention time.Dura
 	}
 	l := &RequestLog{path: path, max: maxBytes, retention: retention, f: f}
 	if err := l.repairTornTail(); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	st, err := f.Stat()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	l.size = st.Size()
@@ -512,7 +512,7 @@ func probeOldest(path string, size int64) time.Time {
 	if err != nil {
 		return time.Time{}
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	n := size
 	if n > openProbeMax {
 		n = openProbeMax
@@ -700,8 +700,8 @@ func (l *RequestLog) rewriteLocked(keep []byte) error {
 	committed := false
 	defer func() {
 		if !committed {
-			tmp.Close()
-			os.Remove(tmpName)
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
 		}
 	}()
 	if err := rewriteWrite(tmp, keep); err != nil {
@@ -718,7 +718,8 @@ func (l *RequestLog) rewriteLocked(keep []byte) error {
 	}
 	committed = true
 	if l.f != nil {
-		l.f.Close()
+		// The rewritten file is already committed; the old handle is replaced below.
+		_ = l.f.Close()
 	}
 	l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
@@ -738,7 +739,7 @@ func (l *RequestLog) readAllLines(n int) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 64<<20)
 	var lines [][]byte

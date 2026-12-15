@@ -778,7 +778,7 @@ func translateChatStreamToResponses(dst io.Writer, src io.Reader, model string) 
 // the raw upstream bytes through (debuggable, same as untranslated behavior).
 func (s *Server) pipeChatAsResponses(w http.ResponseWriter, resp *http.Response, streaming bool, model string) store.Tokens {
 	if streaming {
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")
@@ -789,7 +789,7 @@ func (s *Server) pipeChatAsResponses(w http.ResponseWriter, resp *http.Response,
 		}
 		return translateChatStreamToResponses(w, resp.Body, model)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes))
 	if err != nil {
 		writeBadGateway(w, err)

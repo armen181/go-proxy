@@ -262,12 +262,6 @@ func (m *e2eMirrorMock) callsFor(key string) int {
 	return m.calls[key]
 }
 
-func (m *e2eMirrorMock) modelFor(key string) string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.models[key]
-}
-
 // buildE2EMirrorStack wires a proxy + admin server against two independent
 // mock upstreams (one per account) so mirroring can be verified end to end.
 // It returns the proxy/admin servers, the two mocks, the store and the

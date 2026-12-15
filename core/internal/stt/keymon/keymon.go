@@ -138,14 +138,6 @@ func (m *Monitor) Capture(fn func(Combo)) {
 	m.mu.Unlock()
 }
 
-// CancelCapture leaves capture mode without a new combination.
-func (m *Monitor) CancelCapture() {
-	m.mu.Lock()
-	m.capture = false
-	m.onCap = nil
-	m.mu.Unlock()
-}
-
 // Close stops all readers.
 func (m *Monitor) Close() {
 	close(m.stop)
@@ -321,9 +313,6 @@ func (m *Monitor) readLoop(d *device) {
 		m.handleKeyFrom(d, code, value)
 	}
 }
-
-// handleKey is the device-less entry point used by tests.
-func (m *Monitor) handleKey(code uint16, value int32) { m.handleKeyFrom(nil, code, value) }
 
 func (m *Monitor) handleKeyFrom(d *device, code uint16, value int32) {
 	m.mu.Lock()

@@ -7,10 +7,8 @@
 package vpn
 
 import (
-	"context"
 	"os"
 	"os/exec"
-	"strings"
 )
 
 // hasDisplay reports whether a graphical polkit agent is likely available.
@@ -40,18 +38,6 @@ func privileged(args ...string) (string, error) {
 	return string(out), err
 }
 
-// privilegedRun is like privileged but returns only error (for Run cases).
-func privilegedRun(args ...string) error {
-	_, err := privileged(args...)
-	if err != nil {
-		// Try to give a helpful message.
-		if strings.Contains(err.Error(), "Permission denied") || strings.Contains(err.Error(), "Operation not permitted") {
-			return err
-		}
-	}
-	return err
-}
-
 // privilegedCommand returns a *exec.Cmd that will run via pkexec when a
 // graphical polkit agent is available (hasDisplay), otherwise directly.
 // Used for long-running processes (openvpn) that need Start/Wait handling —
@@ -67,16 +53,4 @@ func privilegedCommand(args ...string) *exec.Cmd {
 		return exec.Command("")
 	}
 	return exec.Command(args[0], args[1:]...)
-}
-
-// privilegedCommandContext is privilegedCommand with a Context.
-func privilegedCommandContext(ctx context.Context, args ...string) *exec.Cmd {
-	if hasDisplay() {
-		pkArgs := append([]string{args[0]}, args[1:]...)
-		return exec.CommandContext(ctx, "pkexec", pkArgs...)
-	}
-	if len(args) == 0 {
-		return exec.CommandContext(ctx, "")
-	}
-	return exec.CommandContext(ctx, args[0], args[1:]...)
 }

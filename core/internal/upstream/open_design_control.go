@@ -87,20 +87,6 @@ func NewOpenDesignControlClientWithDialContext(baseURL, defaultKey string, dialF
 	}
 }
 
-// NewOpenDesignControlClientWithClient builds a client with a custom
-// *http.Client (used by tests).
-func NewOpenDesignControlClientWithClient(baseURL, defaultKey string, hc *http.Client) *OpenDesignControlClient {
-	if strings.TrimSpace(baseURL) == "" {
-		baseURL = "https://amr-api.open-design.ai"
-	}
-	baseURL = strings.TrimRight(baseURL, "/")
-	var tr *http.Transport
-	if ht, ok := hc.Transport.(*http.Transport); ok {
-		tr = ht
-	}
-	return &OpenDesignControlClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc}
-}
-
 // Transport returns the underlying http.Transport (for VPN per-provider cloning).
 func (c *OpenDesignControlClient) Transport() *http.Transport { return c.transport }
 
@@ -407,7 +393,7 @@ func (c *OpenDesignControlClient) getJSON(ctx context.Context, url, key string) 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, err
@@ -526,4 +512,18 @@ func redactControlError(err error) string {
 
 func isKeyChar(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.'
+}
+
+// NewOpenDesignControlClientWithClient builds a client with a custom
+// *http.Client (used by tests).
+func NewOpenDesignControlClientWithClient(baseURL, defaultKey string, hc *http.Client) *OpenDesignControlClient {
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = "https://amr-api.open-design.ai"
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	var tr *http.Transport
+	if ht, ok := hc.Transport.(*http.Transport); ok {
+		tr = ht
+	}
+	return &OpenDesignControlClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc}
 }

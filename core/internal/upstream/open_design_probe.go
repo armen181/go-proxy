@@ -211,7 +211,7 @@ func (c *OpenDesignClient) probeChat(ctx context.Context, key, model string, str
 	if err != nil {
 		return 0, nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	rb, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return resp.StatusCode, rb, err
@@ -236,7 +236,7 @@ func (c *OpenDesignClient) probeCatalog(ctx context.Context, key string) ([]open
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, ParseError(resp, body)

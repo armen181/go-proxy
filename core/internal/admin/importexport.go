@@ -125,7 +125,7 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body: " + err.Error()})
 		return
 	}
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 	incoming := &config.Config{}
 	if err := json.Unmarshal(body, incoming); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid config JSON: " + err.Error()})

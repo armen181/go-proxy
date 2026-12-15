@@ -2425,7 +2425,7 @@ func (s *Server) rebuildWebhook(cfg *config.Config) {
 }
 
 func decodeJSON(r *http.Request, v any) error {
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 	// Bound the body (defense against multi-GB allocations); import uses its
 	// own larger limit.
 	r.Body = http.MaxBytesReader(nil, r.Body, 4<<20)
@@ -2447,7 +2447,7 @@ func hostEgressForFix() string {
 		if err != nil {
 			return
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		buf := make([]byte, 64)
 		n, _ := resp.Body.Read(buf)
 		if ip := strings.TrimSpace(string(buf[:n])); ip != "" {

@@ -5,7 +5,7 @@ GO ?= go
 CORE_DIR := core
 DEB_SCRIPT := packaging/linux/build-deb.sh
 
-.PHONY: core core-test core-clean linux-deb clean check fmt-check vet test-race test-offline
+.PHONY: core core-test core-clean linux-deb clean check fmt-check vet lint test-race test-offline
 
 core:
 	cd $(CORE_DIR) && $(GO) build -trimpath -ldflags '-s -w' -o goproxyd ./cmd/goproxyd
@@ -19,13 +19,19 @@ linux-deb:
 # Tray package needs the ayatana shim (see core/internal/tray/pkgconfig).
 TRAY_ENV = PKG_CONFIG_PATH=$(CURDIR)/core/internal/tray/pkgconfig CGO_CFLAGS=-I/tmp/ayatana-compat
 
-check: fmt-check vet test-race
+# golangci-lint v2 (config: .golangci.yml). Falls back to the go-install location.
+GOLANGCI_LINT ?= $(or $(shell command -v golangci-lint 2>/dev/null),$(HOME)/go/bin/golangci-lint)
+
+check: fmt-check vet lint test-race
 
 fmt-check:
 	@test -z "$$(gofmt -l core)" || (gofmt -l core; exit 1)
 
 vet:
 	cd $(CORE_DIR) && $(TRAY_ENV) go vet ./...
+
+lint:
+	cd $(CORE_DIR) && $(TRAY_ENV) $(GOLANGCI_LINT) run ./...
 
 test-race:
 	cd $(CORE_DIR) && $(TRAY_ENV) go test -race -count=1 ./...

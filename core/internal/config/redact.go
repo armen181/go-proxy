@@ -58,11 +58,6 @@ func NewRedactor(s Settings) *Redactor {
 	return &Redactor{patterns: patterns, replacement: replacement}
 }
 
-// Enabled reports whether this Redactor has any work to do.
-func (r *Redactor) Enabled() bool {
-	return r != nil && len(r.patterns) > 0
-}
-
 // Redact returns s with every compiled pattern's matches replaced by the
 // configured replacement. A nil receiver is a no-op passthrough.
 func (r *Redactor) Redact(s string) string {

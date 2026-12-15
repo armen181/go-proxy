@@ -181,7 +181,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// a chat-native client can send the same broken shape directly (split
 	// parallel calls, trailing orphan calls, orphan tool outputs), so repair
 	// every chat body before forwarding.
-	if path == "/v1/chat/completions" {
+	switch path {
+	case "/v1/chat/completions":
 		if nb, changed := sanitizeChatBody(body, model); changed {
 			log.Printf("proxy: sanitized chat tool flow for model %s: %d->%d bytes", model, len(body), len(nb))
 			body = nb
@@ -203,7 +204,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("msgs-dropped=%d est-before=%d est-after=%d limit=%d", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
 			body = nb
 		}
-	} else if path == "/v1/responses" {
+	case "/v1/responses":
 		// Same guard for responses-native models (muse-spark, grok,
 		// gpt-5.6-luna): their input lists grow the same unbounded way.
 		if nb, trunc, over := enforceResponsesContextLimitFacts(body, model, facts); over != nil {
@@ -359,7 +360,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	if rec.ID == "" && (captureBodies(snap) || captureResponsesEnabled(snap)) {
 		rec.ID = newRequestID()
 	}
-	if captureBodies(snap) && rec.Captured == false && rec.ID != "" {
+	if captureBodies(snap) && !rec.Captured && rec.ID != "" {
 		if s.opts.Store != nil {
 			stored := append([]byte(nil), body...)
 			redacted := false
@@ -841,7 +842,7 @@ func (s *Server) forwardToAccount(ctx context.Context, acct *accounts.Account, b
 		if err != nil {
 			return 0, acct.ID, err, store.Tokens{}
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode < 400 {
 			tokens := parseStreamingUsage(resp)
 			return resp.StatusCode, acct.ID, nil, tokens
@@ -869,7 +870,7 @@ func (s *Server) forwardToAccount(ctx context.Context, acct *accounts.Account, b
 		if err != nil {
 			return 0, acct.ID, err, store.Tokens{}
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode < 400 {
 			tokens := parseStreamingUsage(resp)
 			return resp.StatusCode, acct.ID, nil, tokens
@@ -896,7 +897,7 @@ func (s *Server) forwardToAccount(ctx context.Context, acct *accounts.Account, b
 	if err != nil {
 		return 0, acct.ID, err, store.Tokens{}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 400 {
 		tokens := parseStreamingUsage(resp)
 		return resp.StatusCode, acct.ID, nil, tokens
@@ -1198,7 +1199,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 
 		// Pre-stream error: parse and classify.
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		// Open-Design rejects effort values its models do not know with a 400
 		// enumerating the accepted set; rewrite the effort (alias xhigh→max
 		// when possible, else drop it) and retry the SAME account once.
@@ -1213,12 +1214,13 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 						return finishSuccess(resp, acctID, &acct)
 					}
 					errBody, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-					resp.Body.Close()
+					_ = resp.Body.Close()
 				}
 			}
 		}
 		var uerr *upstream.Error
-		if acct.Provider == config.ProviderCommandCode {
+		switch acct.Provider {
+		case config.ProviderCommandCode:
 			uerr = upstream.ParseCommandError(resp, errBody)
 			// A 403 with the plan-gate shape ("upgrade_required" / "Your Go
 			// plan doesn't include API access") is the gateway's honest
@@ -1228,9 +1230,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				s.opts.Command.RememberNotEntitled(acct.Key)
 				s.opts.Accounts.MarkNoApiAccess(acctID)
 			}
-		} else if acct.Provider == config.ProviderOpenDesign {
+		case config.ProviderOpenDesign:
 			uerr = upstream.ParseOpenDesignError(resp, errBody)
-		} else {
+		default:
 			uerr = upstream.ParseError(resp, errBody)
 		}
 		lastErr = uerr
@@ -1422,15 +1424,6 @@ func (s *Server) forwardWithTransportRetry(ctx context.Context, acct *accounts.A
 	return resp, err
 }
 
-// doForward rewrites auth for the target format and issues the upstream
-// request. The context has no deadline (streaming); the transport enforces a
-// 120s response-header timeout. Command Code accounts are converted to the
-// gateway envelope and forwarded to /alpha/generate; the returned response
-// body is the gateway NDJSON stream (converted back in pipeResponse).
-func (s *Server) doForward(ctx context.Context, acct *accounts.Account, body []byte, path string, style upstream.AuthStyle) (*http.Response, error) {
-	return s.doForwardMethod(ctx, acct, body, path, http.MethodPost, style)
-}
-
 // doForwardMethod is doForward with an explicit method (replays reuse the
 // captured method).
 func (s *Server) doForwardMethod(ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle) (*http.Response, error) {
@@ -1557,12 +1550,6 @@ func applyOpenCodeIdentity(req *http.Request, body []byte) {
 	if req.Header.Get("x-opencode-request") == "" {
 		req.Header.Set("x-opencode-request", newRequestID())
 	}
-}
-
-// openCodeSessionID derives a stable conversation id from a request body
-// (used by tests and by callers without request headers).
-func openCodeSessionID(body []byte) string {
-	return openCodeSessionIDFor(nil, body)
 }
 
 // openCodeSessionIDFor derives the x-opencode-session value for one request.
@@ -1757,7 +1744,7 @@ func applyAuth(req *http.Request, key string, style upstream.AuthStyle) {
 // write). The status line is already sent by then, so the caller records it
 // on the request instead of retrying.
 func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isCommand bool, streaming bool, model string) (store.Tokens, error) {
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	copyInferenceHeaders(w.Header(), resp.Header)
 	if isCommand && !streaming {
 		// Non-streaming caller: assemble the chat.completions body from the
@@ -1828,7 +1815,7 @@ func (s *Server) pipeCommandNonStreaming(w http.ResponseWriter, status int, mode
 // the untranslated commandcode behavior).
 func (s *Server) pipeCommandAsResponses(w http.ResponseWriter, resp *http.Response, streaming bool, model string) store.Tokens {
 	if streaming {
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")
@@ -1842,7 +1829,7 @@ func (s *Server) pipeCommandAsResponses(w http.ResponseWriter, resp *http.Respon
 		}
 		return translateChatStreamToResponses(w, conv, model)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	chatBody, usage, gatewayErr := assembleCommandChatCompletion(resp.Body, model, upstream.ToolNameRestore(resp.Request))
 	if gatewayErr != "" {
 		body := map[string]any{"error": map[string]any{"type": "commandcode_generate_error", "message": gatewayErr}}
@@ -2598,13 +2585,14 @@ func chatToResponses(body []byte) ([]byte, bool) {
 			for _, p := range v {
 				if pm, ok := p.(map[string]any); ok {
 					pt, _ := pm["type"].(string)
-					if pt == "text" {
+					switch pt {
+					case "text":
 						t := "input_text"
 						if role == "assistant" {
 							t = "output_text"
 						}
 						parts = append(parts, map[string]any{"type": t, "text": pm["text"]})
-					} else if pt == "image_url" {
+					case "image_url":
 						// preserve image as input_image for vision bridge later
 						if iu, ok := pm["image_url"].(map[string]any); ok {
 							if u, ok := iu["url"].(string); ok {
@@ -3508,7 +3496,7 @@ func benchUntilUncapped(e *upstream.Error, acct accounts.Account, kind upstream.
 	if e.RetryAfterSecs > 0 {
 		return now.Add(time.Duration(e.RetryAfterSecs) * time.Second)
 	}
-	if kind == upstream.LimitQuota && !(acct.QuotaAdvisory || acct.Quota.Advisory) {
+	if kind == upstream.LimitQuota && !acct.QuotaAdvisory && !acct.Quota.Advisory {
 		// A usage-limit error names the window it hit: the bench follows that
 		// window's reset, not the soonest reset of any window.
 		if name, named := limitWindowFor(e); named {

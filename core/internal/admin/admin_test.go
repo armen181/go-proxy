@@ -3080,7 +3080,7 @@ func TestAdminGroupsCRUD(t *testing.T) {
 
 	// GET /api/groups/{id}.
 	resp = authReq(t, http.MethodGet, ts.URL+"/api/groups/"+created.ID, testToken, nil)
-	body, _ = io.ReadAll(resp.Body)
+	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET group status = %d", resp.StatusCode)

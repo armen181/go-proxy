@@ -117,12 +117,6 @@ func (z *featuresZen) callsFor(name string) int {
 	return z.calls[name]
 }
 
-func (z *featuresZen) lastBody(path string) string {
-	z.mu.Lock()
-	defer z.mu.Unlock()
-	return string(z.bodies[path])
-}
-
 func bearerOf(h string) string {
 	if strings.HasPrefix(strings.ToLower(h), "bearer ") {
 		return strings.TrimSpace(h[len("bearer "):])

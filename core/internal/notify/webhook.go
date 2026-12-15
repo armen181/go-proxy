@@ -109,20 +109,6 @@ func (n *WebhookNotifier) Stop() {
 	}
 }
 
-// Events returns the event types this notifier listens for (for tests/debug).
-func (n *WebhookNotifier) Events() []string {
-	out := make([]string, 0, len(n.events))
-	for e := range n.events {
-		out = append(out, e)
-	}
-	return out
-}
-
-// Enabled reports whether the notifier will actually fire (URL + events set).
-func (n *WebhookNotifier) Enabled() bool {
-	return n.url != "" && len(n.events) > 0
-}
-
 // run drains the bus channel until it is closed by Stop().
 func (n *WebhookNotifier) run(ch <-chan proxy.Event) {
 	for e := range ch {
@@ -249,21 +235,6 @@ func disallowedWebhookIP(ip net.IP) bool {
 	return ip.Equal(webhookIPv6Metadata)
 }
 
-// ValidateWebhookURL checks a webhook URL for scheme/host validity and, when
-// the host is an IP literal, that it is not link-local/unspecified. Hostname
-// targets are checked again at dial time (newWebhookClient).
-func ValidateWebhookURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("webhookURL %q must be a valid http(s) URL", raw)
-	}
-	host := u.Hostname()
-	if ip := net.ParseIP(host); ip != nil && disallowedWebhookIP(ip) {
-		return fmt.Errorf("webhookURL %q must not target a link-local or unspecified address", raw)
-	}
-	return nil
-}
-
 // logURL renders the webhook URL for logging with any embedded userinfo
 // (https://user:pass@host/) removed.
 func (n *WebhookNotifier) logURL() string {
@@ -328,7 +299,7 @@ func (n *WebhookNotifier) post(body []byte) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &statusError{code: resp.StatusCode}
 	}

@@ -93,20 +93,6 @@ func NewOpenDesignClientWithDialContext(baseURL, defaultKey string, dialFn func(
 	}
 }
 
-// NewOpenDesignClientWithClient builds a client with a custom *http.Client
-// (used by tests).
-func NewOpenDesignClientWithClient(baseURL, defaultKey string, hc *http.Client) *OpenDesignClient {
-	if baseURL == "" {
-		baseURL = "https://amr-link.open-design.ai/v1"
-	}
-	baseURL = strings.TrimRight(baseURL, "/")
-	var tr *http.Transport
-	if ht, ok := hc.Transport.(*http.Transport); ok {
-		tr = ht
-	}
-	return &OpenDesignClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc, catalog: newOpenDesignCatalog()}
-}
-
 // Transport returns the underlying http.Transport (for VPN per-provider cloning).
 func (c *OpenDesignClient) Transport() *http.Transport { return c.transport }
 
@@ -188,7 +174,7 @@ func (c *OpenDesignClient) fetchModels(key string) func(context.Context) ([]byte
 		if err != nil {
 			return nil, err
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			return nil, ParseError(resp, body)
@@ -267,7 +253,7 @@ func (c *OpenDesignClient) validateKey(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return ParseError(resp, body)
@@ -296,4 +282,18 @@ func (c *OpenDesignClient) NewInferenceRequest(ctx context.Context, method, path
 // Do executes a prepared request (used by the proxy's inference path).
 func (c *OpenDesignClient) Do(req *http.Request) (*http.Response, error) {
 	return c.http.Do(req)
+}
+
+// NewOpenDesignClientWithClient builds a client with a custom *http.Client
+// (used by tests).
+func NewOpenDesignClientWithClient(baseURL, defaultKey string, hc *http.Client) *OpenDesignClient {
+	if baseURL == "" {
+		baseURL = "https://amr-link.open-design.ai/v1"
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	var tr *http.Transport
+	if ht, ok := hc.Transport.(*http.Transport); ok {
+		tr = ht
+	}
+	return &OpenDesignClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc, catalog: newOpenDesignCatalog()}
 }

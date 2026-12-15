@@ -65,15 +65,6 @@ func (c *transportCache) get(account, key string, mk func() *http.Transport) *ht
 	return cl
 }
 
-// closeIdle closes idle connections on every cached client.
-func (c *transportCache) closeIdle() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, ent := range c.m {
-		ent.client.CloseIdleConnections()
-	}
-}
-
 // requiresVPN reports whether the account may egress only through a tunnel:
 // a per-account VPN is enabled, or the global VPN is on.
 func (s *Server) requiresVPN(acct *accounts.Account) bool {

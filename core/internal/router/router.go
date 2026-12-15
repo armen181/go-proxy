@@ -61,15 +61,6 @@ type account struct {
 	stale bool
 }
 
-// group mirrors config.ProviderGroup inside the immutable snapshot.
-type group struct {
-	enabled  bool
-	paused   bool
-	accounts []string        // ordered member account ids
-	allowed  map[string]bool // allow-list (normalized model names); nil = unrestricted
-	order    []string        // allow-list order preserved (display + stable fallback)
-}
-
 type snapshot struct {
 	threshold float64
 	order     []string             // global priority order
@@ -104,13 +95,6 @@ func New() *Router {
 	r := &Router{}
 	r.cur.Store(&snapshot{threshold: config.DefaultSwitchThreshold})
 	return r
-}
-
-// Rebuild replaces the routing snapshot from the registry and config. Call it
-// whenever accounts, rules, groups, threshold, cooldowns, or the preferred
-// account change (the daemon wires it to registry.SetOnChange).
-func (r *Router) Rebuild(reg *accounts.Registry, rules []config.RoutingRule, threshold float64) {
-	r.RebuildFull(reg, rules, threshold, nil)
 }
 
 // RebuildFull replaces the routing snapshot including the provider-group
@@ -202,9 +186,6 @@ func (r *Router) SetPreferred(id string) error {
 	return nil
 }
 
-// Preferred returns the manual override account id ("" if none).
-func (r *Router) Preferred() string { return r.cur.Load().preferred }
-
 // SetPaused enables/disables the kill-switch: when paused, Pick always fails.
 func (r *Router) SetPaused(paused bool) {
 	r.mu.Lock()
@@ -214,9 +195,6 @@ func (r *Router) SetPaused(paused bool) {
 	s2.paused = paused
 	r.cur.Store(&s2)
 }
-
-// Paused reports the kill-switch state.
-func (r *Router) Paused() bool { return r.cur.Load().paused }
 
 // Candidates returns the ordered candidate account ids for a model:
 // exact pin chain → wildcard "*" chain → global order (with the preferred
@@ -594,11 +572,6 @@ func (r *Router) Snapshot() Snapshot {
 	}
 }
 
-// GroupCount returns the number of configured provider groups.
-func (r *Router) GroupCount() int {
-	return len(r.cur.Load().groups)
-}
-
 // GroupOf returns the provider group id that owns an account ("" when the
 // account is not in any group).
 func (r *Router) GroupOf(accountID string) string {
@@ -631,3 +604,18 @@ func copyRules(rules []config.RoutingRule) []config.RoutingRule {
 	}
 	return out
 }
+
+// Rebuild replaces the routing snapshot from the registry and config. Call it
+// whenever accounts, rules, groups, threshold, cooldowns, or the preferred
+// account change (the daemon wires it to registry.SetOnChange).
+func (r *Router) Rebuild(reg *accounts.Registry, rules []config.RoutingRule, threshold float64) {
+	r.RebuildFull(reg, rules, threshold, nil)
+}
+
+// GroupCount returns the number of configured provider groups.
+func (r *Router) GroupCount() int {
+	return len(r.cur.Load().groups)
+}
+
+// Paused reports the kill-switch state.
+func (r *Router) Paused() bool { return r.cur.Load().paused }

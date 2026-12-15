@@ -76,21 +76,6 @@ func NewBridge(o Options) *Bridge {
 	return b
 }
 
-// rankedVision returns the ranked chain of vision-capable enabled accounts
-// (cheapest first, up to 3). Ranking uses the cheap-tier hint regex on the
-// model id, mirroring codex-router's engineCostRank; ties keep the registry
-// order (stable sort).
-//
-// Provider-aware: every enabled account maps to the cheapest vision-capable
-// model (from knownVisionModels filtered by capable), not to a name guess.
-// A name-based override is kept only when the account name explicitly mentions
-// a known vision model that is also capable — otherwise the name is ignored
-// (live accounts are command.181 / akna / hovhannis, so name-guessing always
-// returned "" and the bridge stripped).
-func rankedVision(reg *accounts.Registry, capable func(bareModel string) bool) func() []Engine {
-	return rankedVisionWithProvider(reg, capable, "", "")
-}
-
 // rankedVisionWithProvider is provider-affine: when preferredProvider != ""
 // the primary bucket (that provider's enabled accounts) is exhausted before
 // the secondary bucket (other providers). preferredModel, when vision-capable,

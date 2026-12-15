@@ -195,14 +195,6 @@ var gzipCacheCount atomic.Int64
 
 const maxGzipCacheEntries = 1024
 
-// ResetGzipCacheForTest clears the per-path compression cache (tests that
-// rebuild the handler with a different web.Version must not serve stale
-// cached bytes).
-func ResetGzipCacheForTest() {
-	gzipCache = sync.Map{}
-	gzipCacheCount.Store(0)
-}
-
 // Gzip compresses compressible responses when the client accepts gzip. The
 // compressed bytes are cached per path so repeated requests are served from
 // memory without recompressing. Clients that do not ask for gzip always get
@@ -231,7 +223,7 @@ func Gzip(next http.Handler) http.Handler {
 			key:           key,
 			pathGzippable: gzipExtensions[strings.ToLower(path.Ext(r.URL.Path))],
 		}
-		defer gw.Close() // finalize the gzip stream once the handler returns
+		defer func() { _ = gw.Close() }() // finalize the gzip stream once the handler returns
 		next.ServeHTTP(gw, r)
 	})
 }
@@ -394,4 +386,12 @@ func (g *gzipWriter) Flush() {
 	if f, ok := g.w.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// ResetGzipCacheForTest clears the per-path compression cache (tests that
+// rebuild the handler with a different web.Version must not serve stale
+// cached bytes).
+func ResetGzipCacheForTest() {
+	gzipCache = sync.Map{}
+	gzipCacheCount.Store(0)
 }

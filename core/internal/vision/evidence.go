@@ -107,8 +107,3 @@ func FenceEvidence(reply string) string {
 	b.WriteString(evidenceClose)
 	return b.String()
 }
-
-// isUnreadable reports whether a reply is a placeholder (read failed).
-func isUnreadable(s string) bool {
-	return strings.HasPrefix(s, "[Image ") && strings.Contains(s, "could not be read:")
-}

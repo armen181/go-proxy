@@ -49,7 +49,7 @@ func FetchOVPN(ctx context.Context, hostname string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("fetch ovpn %s: %w", host, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024))
 		return "", fmt.Errorf("fetch ovpn %s: http %d %s", host, resp.StatusCode, strings.TrimSpace(string(b)))
@@ -174,10 +174,8 @@ func GetRecommendedHostnames(ctx context.Context, count int) ([]string, error) {
 			rand.Shuffle(len(hosts), func(i, j int) { hosts[i], hosts[j] = hosts[j], hosts[i] })
 			return hosts[:count], nil
 		}
-		if err == nil && len(hosts) > 0 {
-			// Partial — fall through to fallback pool handling below
-			// to fill remaining, but we already tried. Return what we have.
-		}
+		// Partial — fall through to fallback pool handling below to fill
+		// remaining, but we already tried. Return what we have.
 	}
 	// Fallback pool
 	pool := append([]string(nil), nordFallbackHosts...)
@@ -253,7 +251,7 @@ func fetchNordHostsFromURL(ctx context.Context, rawURL string) ([]nordHostInfo, 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024))
 		return nil, fmt.Errorf("nord api %d %s", resp.StatusCode, strings.TrimSpace(string(b)))

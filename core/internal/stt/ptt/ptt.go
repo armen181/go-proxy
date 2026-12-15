@@ -184,13 +184,6 @@ func (c *Controller) Stop() { c.send(cmdStop) }
 // Cancel aborts a session without transcribing.
 func (c *Controller) Cancel() { c.send(cmdCancel) }
 
-// Update swaps the settings used by the next session.
-func (c *Controller) Update(cfg settings.Settings) {
-	c.mu.Lock()
-	c.cfg = cfg
-	c.mu.Unlock()
-}
-
 func (c *Controller) send(cmd command) {
 	select {
 	case c.cmds <- cmd:
@@ -233,7 +226,6 @@ func (c *Controller) loop() {
 			if state != StateListening || session == nil {
 				continue
 			}
-			state = StateTranscribing
 			c.status(StateTranscribing, "")
 			c.finish(session)
 			session = nil

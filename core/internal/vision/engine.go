@@ -247,7 +247,7 @@ func (r *Reader) readOpenCode(ctx context.Context, e Engine, body []byte, key st
 	if err != nil {
 		return readResult{}, err // transport → retryable
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return r.extractOpenAIBody(resp)
 }
 
@@ -266,7 +266,7 @@ func (r *Reader) readLocal(ctx context.Context, e Engine, body []byte) (readResu
 	if err != nil {
 		return readResult{}, err // transport → retryable
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return r.extractOpenAIBody(resp)
 }
 
@@ -346,7 +346,7 @@ func (r *Reader) readCommand(ctx context.Context, e Engine, body []byte, key str
 	if err != nil {
 		return readResult{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		if retryableStatus(resp.StatusCode) {
 			return readResult{}, fmt.Errorf("vision engine returned %d", resp.StatusCode)
