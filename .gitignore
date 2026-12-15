@@ -21,8 +21,6 @@ admin-credentials.json
 auth.txt
 request_bodies.log
 
-# --- local design notes (not part of the repo) ---
-docs/superpowers/specs/
 
 # --- misc ---
 *.log
