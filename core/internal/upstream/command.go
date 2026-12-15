@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -172,10 +173,7 @@ func (b flexBool) Bool() bool { return bool(b) }
 func commandWindow(used, cap float64, exceeded bool, resetMs int64) quota.Window {
 	w := quota.Window{Status: "ok", Allowance: cap}
 	if cap > 0 {
-		w.Percent = used / cap * 100
-	}
-	if w.Percent > 100 {
-		w.Percent = 100
+		w.Percent = clampPercent(used / cap * 100)
 	}
 	if exceeded || w.Percent >= 100 {
 		w.Status = "rate-limited"
@@ -279,10 +277,24 @@ func (c *CommandClient) monthlyWindow(ctx context.Context, key string, credits *
 	}
 	w := quota.Window{Status: "ok", Allowance: remaining}
 	if summaryErr == nil {
-		w.Percent = spent / (spent + remaining) * 100
+		w.Percent = clampPercent(spent / (spent + remaining) * 100)
 		w.Allowance = spent + remaining
 	}
 	return w
+}
+
+// clampPercent bounds a usage percent to [0, 100]; NaN and -Inf become 0,
+// +Inf becomes 100.
+func clampPercent(p float64) float64 {
+	switch {
+	case math.IsNaN(p):
+		return 0
+	case p < 0:
+		return 0
+	case p > 100:
+		return 100
+	}
+	return p
 }
 
 // Usage fetches the quota view for a key from GET /alpha/billing/credits,

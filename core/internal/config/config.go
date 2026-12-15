@@ -397,6 +397,12 @@ func (s Settings) WebhookEventsResolved() []string {
 	return append([]string(nil), s.WebhookEvents...)
 }
 
+// MaxPollIntervalSec bounds the quota poll period (one day).
+const MaxPollIntervalSec = 86400
+
+// MaxSizeMB bounds every *MB setting (0 keeps the default).
+const MaxSizeMB = 4096
+
 // DefaultResponseCacheMaxMB is the default response cache size cap in MB.
 const DefaultResponseCacheMaxMB = 64
 
@@ -924,6 +930,22 @@ func (c *Config) Validate() error {
 	}
 	if c.Settings.PollIntervalSec < 5 {
 		return fmt.Errorf("pollIntervalSec %d too small (min 5)", c.Settings.PollIntervalSec)
+	}
+	if c.Settings.PollIntervalSec > MaxPollIntervalSec {
+		return fmt.Errorf("pollIntervalSec %d too large (max %d)", c.Settings.PollIntervalSec, MaxPollIntervalSec)
+	}
+	// Every size cap in MB is bounded so a typo cannot ask for an unbounded
+	// in-memory or on-disk ring.
+	for _, mb := range []struct {
+		name  string
+		value int
+	}{
+		{"responseCacheMaxMB", c.Settings.ResponseCacheMaxMB},
+		{"replayMaxBodiesMB", c.Settings.ReplayMaxBodiesMB},
+	} {
+		if mb.value < 0 || mb.value > MaxSizeMB {
+			return fmt.Errorf("%s %d out of range [0, %d]", mb.name, mb.value, MaxSizeMB)
+		}
 	}
 	// Web UI login: when configured, the username must be non-empty and the
 	// Argon2id hash+salt must have the expected lengths.

@@ -348,12 +348,10 @@ func (r *Reader) readCommand(ctx context.Context, e Engine, body []byte, key str
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		switch resp.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
-			return readResult{}, nonRetryable(fmt.Errorf("vision engine returned %d", resp.StatusCode))
-		default:
-			return readResult{}, fmt.Errorf("vision engine returned %d", resp.StatusCode) // retryable (429/5xx)
+		if retryableStatus(resp.StatusCode) {
+			return readResult{}, fmt.Errorf("vision engine returned %d", resp.StatusCode)
 		}
+		return readResult{}, nonRetryable(fmt.Errorf("vision engine returned %d", resp.StatusCode))
 	}
 	cap := r.maxBytes
 	if cap <= 0 {
@@ -416,6 +414,17 @@ func (e *nonRetryableErr) Error() string { return e.err.Error() }
 func (e *nonRetryableErr) Unwrap() error { return e.err }
 
 func nonRetryable(err error) error { return &nonRetryableErr{err: err} }
+
+// retryableStatus reports whether an engine HTTP status is transient: request
+// timeout, too early, rate limit, or any 5xx. Every other 4xx (including 400
+// for a malformed request, which repeats identically) is not retried.
+func retryableStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return true
+	}
+	return code >= 500
+}
 
 // contentString flattens an OpenAI content value (string or part list).
 func contentString(c any) string {

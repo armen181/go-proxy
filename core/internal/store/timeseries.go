@@ -38,6 +38,10 @@ func BuildUserTimeSeries(recs []RequestRecord, since time.Time, userID, model st
 	if bucketSize <= 0 {
 		bucketSize = time.Hour
 	}
+	// Buckets are whole seconds; a sub-second size would divide by zero.
+	if bucketSize < time.Second {
+		bucketSize = time.Second
+	}
 	ts := &UserTimeSeries{UserID: userID, BucketSize: bucketSize}
 	modelSeen := map[string]bool{}
 	buckets := map[int64]*TimeSeriesBucket{}

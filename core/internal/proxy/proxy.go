@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
@@ -89,11 +90,11 @@ type Server struct {
 	opts    Options
 	handler http.Handler
 	started time.Time
-	// cache is the bounded local response cache (M1). It is created lazily at
-	// most once (enabled when ResponseCache is on; size from
-	// ResponseCacheMaxMB). cacheOnce guards concurrent creation.
-	cache     *ResponseCache
-	cacheOnce sync.Once
+	// cacheState is the bounded local response cache (M1) for the current
+	// live settings: nil while ResponseCache is off, rebuilt when the size
+	// changes. cacheMu serializes rebuilds; readers never lock.
+	cacheState atomic.Pointer[responseCacheState]
+	cacheMu    sync.Mutex
 	// redactCache caches the M4 Redactor for the current live settings
 	// (redactMu guards concurrent rebuilds).
 	redactMu            sync.Mutex
@@ -121,11 +122,11 @@ func New(opts Options) *Server {
 // redactor returns the cached M4 Redactor for the current live settings,
 // rebuilding it when the redaction-relevant settings change. It returns nil
 // when redaction is disabled.
-func (s *Server) redactor() *config.Redactor {
-	if s.opts.Live == nil {
+func (s *Server) redactor(snap *config.Config) *config.Redactor {
+	if snap == nil {
 		return nil
 	}
-	st := s.opts.Live().Settings
+	st := snap.Settings
 	// Capturing bodies implies redaction: anything persisted is scrubbed,
 	// even when the explicit redactEnabled toggle is off.
 	st.RedactEnabled = st.RedactEnabled || st.CaptureBodies
@@ -158,36 +159,46 @@ func settingsEqualForRedaction(a, b config.Settings) bool {
 	return true
 }
 
-// responseCache returns the shared response cache, creating it on first use
-// from the live settings (enabled + size). It stays disabled when the setting
-// is off.
-func (s *Server) responseCache() *ResponseCache {
-	s.cacheOnce.Do(func() {
-		if !s.cacheEnabled() {
-			return
-		}
-		s.cache = NewResponseCache(int64(s.cacheMaxMB()) << 20)
-	})
-	return s.cache
+// responseCacheState pairs a cache with the byte cap it was built for.
+type responseCacheState struct {
+	cache    *ResponseCache
+	maxBytes int64
 }
 
-// cacheEnabled reads the live response-cache setting (nil Live → off).
-func (s *Server) cacheEnabled() bool {
-	if s.opts.Live == nil {
-		return false
+// responseCache returns the shared response cache for the settings snapshot
+// snap. It returns nil when ResponseCache is off; turning it off drops the
+// cached entries, and a size change rebuilds the cache.
+func (s *Server) responseCache(snap *config.Config) *ResponseCache {
+	if snap == nil || !snap.Settings.ResponseCache {
+		s.cacheState.Store(nil)
+		return nil
 	}
-	return s.opts.Live().Settings.ResponseCache
+	mb := snap.Settings.ResponseCacheMaxMB
+	if mb <= 0 {
+		mb = config.DefaultResponseCacheMaxMB
+	}
+	want := int64(mb) << 20
+	if cur := s.cacheState.Load(); cur != nil && cur.maxBytes == want {
+		return cur.cache
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if cur := s.cacheState.Load(); cur != nil && cur.maxBytes == want {
+		return cur.cache
+	}
+	next := &responseCacheState{cache: NewResponseCache(want), maxBytes: want}
+	s.cacheState.Store(next)
+	return next.cache
 }
 
-// cacheMaxMB reads the live cache size setting, falling back to the default.
-func (s *Server) cacheMaxMB() int {
+// liveCfg returns the current live config, or nil when none is wired. Request
+// paths take one snapshot and pass it down instead of re-reading (each read
+// deep-clones the config).
+func (s *Server) liveCfg() *config.Config {
 	if s.opts.Live == nil {
-		return config.DefaultResponseCacheMaxMB
+		return nil
 	}
-	if mb := s.opts.Live().Settings.ResponseCacheMaxMB; mb > 0 {
-		return mb
-	}
-	return config.DefaultResponseCacheMaxMB
+	return s.opts.Live()
 }
 
 // Handler returns the http.Handler (used by httptest and the daemon).
@@ -423,11 +434,15 @@ func pinModel(body []byte, pin config.ProviderKind) []byte {
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	var port int
+	if snap := s.liveCfg(); snap != nil {
+		port = snap.Settings.ProxyPort
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":         "ok",
 		"activeAccounts": s.opts.Router.HealthyCount(),
 		"proxyVersion":   Version,
-		"proxyPort":      s.opts.Live().Settings.ProxyPort,
+		"proxyPort":      port,
 		"uptime":         time.Since(s.started).Truncate(time.Second).String(),
 	})
 }

@@ -94,6 +94,9 @@ func (s *Server) routeInferencePinned(w http.ResponseWriter, r *http.Request, pa
 // ReplayID). It is the shared path for live requests (routeInference),
 // admin-initiated replays (M2) and traffic mirroring (M2).
 func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, method string, style upstream.AuthStyle, body []byte, rec *store.RequestRecord) {
+	// One settings snapshot per request: every live-setting read below uses
+	// it, so a mid-request settings change cannot split the request's view.
+	snap := s.liveCfg()
 	start := rec.Time
 	if start.IsZero() {
 		start = time.Now()
@@ -118,7 +121,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	var guard *cacheGuardTurn
 	// Title requests carry the session id but different messages; they
 	// would reset the cache guard's turn-to-turn comparison.
-	if s.opts.CacheWatch != nil && rec.ReplayID == "" && s.cacheGuardOn() && (sc == nil || !sc.title) {
+	if s.opts.CacheWatch != nil && rec.ReplayID == "" && cacheGuardOn(snap) && (sc == nil || !sc.title) {
 		guard = newCacheGuardTurn(r, body)
 	}
 
@@ -333,8 +336,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// per candidate). Disabled / never-configured → no-op, body unchanged.
 	// The retention state may be nil (retention TTL 0): MaybeRetain is nil-safe
 	// and then reports "no retention needed", so aging still applies.
-	if s.opts.Live != nil {
-		st := s.opts.Live().Settings.ToolResultAging
+	if snap != nil {
+		st := snap.Settings.ToolResultAging
 		if st != nil && st.Enabled {
 			out, ast, changed := aging.MaybeAge(body, aging.Options{MinBytes: st.MinBytes, Frontier: st.Frontier}, s.opts.Aging.MaybeRetain)
 			if changed {
@@ -342,32 +345,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				rec.ToolResultsAged = ast.Aged
 				rec.ToolResultBytesSaved = ast.BytesSaved
 			}
-		}
-	}
-
-	// 3e. Response cache (M1): when enabled, a non-streaming request with an
-	// identical normalized identity is served from memory — no upstream call,
-	// no token usage, no re-billing. Cache hits are recorded with Status=200
-	// and CacheHit=true; tokens stay zero (unknown). The cache stays nil for
-	// streaming requests (never cached, per the safety rule). Replays (M2)
-	// bypass the cache WRITE (they are real requests) but may still read.
-	var cache *ResponseCache
-	if s.cacheEnabled() && !requestIsStreaming(body) {
-		cache = s.responseCache()
-		key := cacheKey(method, path, routeModel, body)
-		if hit, ok := cache.Get(key); ok {
-			w.Header().Set("Content-Type", hit.ct)
-			w.Header().Set("X-GoProxy-Cache", "hit")
-			w.WriteHeader(hit.status)
-			_, _ = w.Write(hit.body)
-			if s.captureResponsesEnabled() && rec.ID != "" {
-				s.captureResponse(rec.ID, hit.status, hit.ct, hit.body, false)
-			}
-			rec.Status = http.StatusOK
-			rec.CacheHit = true
-			rec.Error = ""
-			s.finish(*rec, start)
-			return
 		}
 	}
 
@@ -379,14 +356,18 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// Also assign an ID when response capture is enabled (so request and
 	// response can be correlated via Inspect even if request bodies are not
 	// captured — the ID is still needed for the response ring).
-	if rec.ID == "" && (s.captureBodies() || s.captureResponsesEnabled()) {
+	if rec.ID == "" && (captureBodies(snap) || captureResponsesEnabled(snap)) {
 		rec.ID = newRequestID()
 	}
-	if s.captureBodies() && rec.Captured == false && rec.ID != "" {
+	if captureBodies(snap) && rec.Captured == false && rec.ID != "" {
 		if s.opts.Store != nil {
 			stored := append([]byte(nil), body...)
-			if r := s.redactor(); r != nil {
-				stored = []byte(r.Redact(string(stored)))
+			redacted := false
+			if r := s.redactor(snap); r != nil {
+				if red := r.Redact(string(stored)); red != string(stored) {
+					stored = []byte(red)
+					redacted = true
+				}
 			}
 			// Only append the body once per request (first time we have an ID).
 			// Re-check that we haven't already captured for this ID by seeing
@@ -398,6 +379,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				Method:      method,
 				Path:        path,
 				RequestJSON: stored,
+				RouteModel:  routeModel,
+				Redacted:    redacted,
 			}); err != nil {
 				log.Printf("proxy: capture request body: %v", err)
 			} else {
@@ -433,6 +416,38 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
+	// 3e. Response cache (M1), placed after every body rewrite (aging, vision
+	// bridge) so the key is computed once from the body that is actually
+	// forwarded: a later identical request then hits the entry this request
+	// stores. When enabled, a non-streaming request with an identical
+	// normalized identity is served from memory — no upstream call, no token
+	// usage, no re-billing. Cache hits are recorded with Status=200 and
+	// CacheHit=true; tokens stay zero (unknown). The cache stays nil for
+	// streaming requests (never cached, per the safety rule). Replays (M2)
+	// bypass the cache WRITE (they are real requests) but may still read.
+	var cache *ResponseCache
+	var cKey [32]byte
+	if !requestIsStreaming(body) {
+		cache = s.responseCache(snap)
+	}
+	if cache != nil {
+		cKey = cacheKey(method, path, routeModel, body)
+		if hit, ok := cache.Get(cKey); ok {
+			w.Header().Set("Content-Type", hit.ct)
+			w.Header().Set("X-GoProxy-Cache", "hit")
+			w.WriteHeader(hit.status)
+			_, _ = w.Write(hit.body)
+			if captureResponsesEnabled(snap) && rec.ID != "" {
+				s.captureResponse(rec.ID, hit.status, hit.ct, hit.body, false)
+			}
+			rec.Status = http.StatusOK
+			rec.CacheHit = true
+			rec.Error = ""
+			s.finish(*rec, start)
+			return
+		}
+	}
+
 	// 4. Pick the first candidate.
 	pick := s.opts.Router.Pick(routeModel)
 	if pick.AccountID == "" {
@@ -463,7 +478,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// is not itself a replay or a mirror is also forwarded to the mirror
 	// account. The mirrored copy is fire-and-forget: failures only land on
 	// the mirror's own record and never affect the primary response.
-	if s.mirrorEnabled() && rec.ReplayID == "" && !rec.Mirrored && !requestIsStreaming(body) {
+	if mirrorEnabled(snap) && rec.ReplayID == "" && !rec.Mirrored && !requestIsStreaming(body) {
 		if s.startMirror(ctx, body, path, method, style, routeModel, model, rec) {
 			rec.Mirrored = true
 		}
@@ -492,7 +507,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// Wrap for response capture (Inspect) when enabled — captures the final
 	// bytes sent to the client (including cache hits and streamed responses).
 	var rtw *respTeeWriter
-	if s.captureResponsesEnabled() && rec.ID != "" {
+	if captureResponsesEnabled(snap) && rec.ID != "" {
 		rtw = &respTeeWriter{ResponseWriter: w}
 		w = rtw
 	}
@@ -535,12 +550,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// Estimated cost from the parsed tokens via the per-model price table
 	// (estimator-only data; Section 5.5). The live config's price table wins
 	// when present, else the built-in defaults.
-	prices := config.DefaultPriceTable()
-	if s.opts.Live != nil {
-		if live := s.opts.Live(); live != nil && len(live.Prices) > 0 {
-			prices = live.Prices
-		}
-	}
+	prices := livePrices(snap)
 	// What the provider charges against the plan (list price, DeepSeek peak
 	// doubling where charged, Open-Design credit multipliers); models
 	// without a price keep the conservative flat estimate.
@@ -562,8 +572,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// recorded the body during the pipeResponse copy). Tool-calling responses
 	// are excluded inside Put (replaying one without executing the tool is
 	// wrong).
-	if cache != nil && cw != nil && cw.cacheable && len(cw.body) > 0 {
-		cache.Put(cacheKey(method, path, routeModel, body), cw.status, cw.ct, cw.body)
+	// A response cut short by a copy error (finalErr) is never stored.
+	if cache != nil && cw != nil && cw.cacheable && finalErr == nil && len(cw.body) > 0 && json.Valid(cw.body) {
+		cache.Put(cKey, cw.status, cw.ct, cw.body)
 	}
 	if rtw != nil {
 		s.captureResponse(rec.ID, rtw.status, rtw.ct, rtw.body, rtw.truncated)
@@ -571,12 +582,18 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	s.finish(*rec, start)
 }
 
-// captureBodies reads the live captureBodies setting.
-func (s *Server) captureBodies() bool {
-	if s.opts.Live == nil {
-		return false
+// livePrices returns the live config's price table when it has one, else the
+// built-in default. It copies only when the live table is absent.
+func livePrices(snap *config.Config) config.PriceTable {
+	if snap != nil && len(snap.Prices) > 0 {
+		return snap.Prices
 	}
-	return s.opts.Live().Settings.CaptureBodies
+	return config.DefaultPriceTable()
+}
+
+// captureBodies reports the captureBodies setting of the snapshot.
+func captureBodies(snap *config.Config) bool {
+	return snap != nil && snap.Settings.CaptureBodies
 }
 
 // ReplayRequest replays a captured request body (M2). It returns the replayed
@@ -585,6 +602,9 @@ func (s *Server) captureBodies() bool {
 // "admin" when unknown), carry ReplayID=<original id>, and bypass the
 // response cache WRITE so a replay never poisons the shared cache.
 func (s *Server) ReplayRequest(body store.BodyRecord) (*store.RequestRecord, error) {
+	if body.Redacted {
+		return nil, store.ErrBodyRedacted
+	}
 	start := time.Now().UTC()
 	rec := &store.RequestRecord{Time: start, ReplayID: body.ID}
 	// Best-effort: look up the original record for its user attribution. The
@@ -609,8 +629,27 @@ func (s *Server) ReplayRequest(body store.BodyRecord) (*store.RequestRecord, err
 	// the original record. Use a synthetic request-less context via a
 	// recorder writer: the caller streams the real response out.
 	recw := &replayWriter{}
-	s.serveInference(recw, nil, body.Path, body.Method, s.styleForPath(body.Path), body.RequestJSON, rec)
+	s.serveInference(recw, nil, body.Path, body.Method, s.styleForPath(body.Path), replayBody(body), rec)
 	return rec, nil
+}
+
+// replayBody returns the stored body with its model set back to the
+// provider-scoped route model, so the replay keeps the original provider pin
+// (the stored copy has the prefix stripped by extractModel).
+func replayBody(body store.BodyRecord) []byte {
+	if body.RouteModel == "" {
+		return body.RequestJSON
+	}
+	var m map[string]any
+	if err := json.Unmarshal(body.RequestJSON, &m); err != nil {
+		return body.RequestJSON
+	}
+	m["model"] = body.RouteModel
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body.RequestJSON
+	}
+	return out
 }
 
 // styleForPath resolves the auth style for a replayed path.
@@ -652,11 +691,11 @@ func (w *replayWriter) Write(p []byte) (int, error) {
 func (w *replayWriter) Flush() { w.flushed = true }
 
 // mirrorSettings resolves the mirror configuration (nil when disabled).
-func (s *Server) mirrorSettings() *mirrorConfig {
-	if s.opts.Live == nil {
+func mirrorSettings(snap *config.Config) *mirrorConfig {
+	if snap == nil {
 		return nil
 	}
-	st := s.opts.Live().Settings
+	st := snap.Settings
 	if !st.MirrorEnabled || st.MirrorAccountID == "" {
 		return nil
 	}
@@ -668,8 +707,8 @@ func (s *Server) mirrorSettings() *mirrorConfig {
 }
 
 // mirrorEnabled reports whether traffic mirroring is configured (M2).
-func (s *Server) mirrorEnabled() bool {
-	return s.mirrorSettings() != nil
+func mirrorEnabled(snap *config.Config) bool {
+	return mirrorSettings(snap) != nil
 }
 
 // mirrorConfig is the resolved mirror target for one request.
@@ -697,7 +736,7 @@ func (s *Server) mirrorSemaphore() chan struct{} {
 // the body and the primary record, detached from the client's context, under
 // a bounded timeout. When every slot is busy the copy is dropped and logged.
 func (s *Server) startMirror(ctx context.Context, body []byte, path, method string, style upstream.AuthStyle, routeModel, model string, primary *store.RequestRecord) bool {
-	cfg := s.mirrorSettings()
+	cfg := mirrorSettings(s.liveCfg())
 	if cfg == nil {
 		return false
 	}
@@ -732,7 +771,7 @@ func (s *Server) startMirror(ctx context.Context, body []byte, path, method stri
 // ReplayID unset, and the same user attribution as the primary. Errors land
 // on the returned record's Error field — the primary path is never affected.
 func (s *Server) mirrorRequest(ctx context.Context, body []byte, path, method string, style upstream.AuthStyle, routeModel, model string, primary *store.RequestRecord) *store.RequestRecord {
-	cfg := s.mirrorSettings()
+	cfg := mirrorSettings(s.liveCfg())
 	if cfg == nil {
 		return nil
 	}
@@ -848,9 +887,9 @@ func (s *Server) forwardToAccount(ctx context.Context, acct *accounts.Account, b
 	if err != nil {
 		return 0, acct.ID, err, store.Tokens{}
 	}
+	copyForwardHeaders(req.Header, s.lastIncomingHeaders(ctx, path))
 	applyAuth(req, acct.Key, style)
 	req.Header.Set("Content-Type", "application/json")
-	copyForwardHeaders(req.Header, s.lastIncomingHeaders(ctx, path))
 	req.Header.Set("User-Agent", "opencode/1.18.29")
 	applyOpenCodeIdentity(req, body)
 	resp, err := s.send(req, acct)
@@ -1004,8 +1043,8 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			tokens := s.pipeCommandAsResponses(w, resp, requestIsStreaming(body), model)
 			return resp.StatusCode, acctID, nil, tokens
 		}
-		tokens := s.pipeResponse(w, resp, acct.Provider == config.ProviderCommandCode, requestIsStreaming(body), model)
-		return resp.StatusCode, acctID, nil, tokens
+		tokens, copyErr := s.pipeResponse(w, resp, acct.Provider == config.ProviderCommandCode, requestIsStreaming(body), model)
+		return resp.StatusCode, acctID, copyErr, tokens
 	}
 
 	// sawLimit records that at least one candidate was skipped or benched for a
@@ -1488,8 +1527,8 @@ func (s *Server) openDesignRequest(ctx context.Context, acct *accounts.Account, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	copyForwardHeaders(req.Header, s.lastIncomingHeaders(ctx, path))
+	req.Header.Set("Content-Type", "application/json")
 	return req, nil
 }
 
@@ -1675,10 +1714,14 @@ type incomingHeadersKey struct{}
 func copyForwardHeaders(dst, src http.Header) {
 	for k, vs := range src {
 		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-forwarded-") {
+			continue
+		}
 		switch lk {
 		case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade",
 			"authorization", "x-api-key", "content-length", "host", "accept-encoding",
-			"content-encoding", "te", "trailer":
+			"content-encoding", "te", "trailer",
+			"cookie", "proxy-authorization", "forwarded":
 			continue
 		}
 		for _, v := range vs {
@@ -1709,7 +1752,11 @@ func applyAuth(req *http.Request, key string, style upstream.AuthStyle) {
 // Command Code responses (gateway NDJSON) are converted to OpenAI SSE on the
 // fly; a caller that asked for a whole response (stream:false) gets one JSON
 // body assembled from the stream instead of an SSE stream it never asked for.
-func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isCommand bool, streaming bool, model string) store.Tokens {
+//
+// The returned error is the first failed copy (an upstream read or a client
+// write). The status line is already sent by then, so the caller records it
+// on the request instead of retrying.
+func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isCommand bool, streaming bool, model string) (store.Tokens, error) {
 	defer resp.Body.Close()
 	copyInferenceHeaders(w.Header(), resp.Header)
 	if isCommand && !streaming {
@@ -1717,7 +1764,7 @@ func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isComm
 		// converted chunks and write it once, with a real Content-Length
 		// (codex-router relay.mjs:111-130). Headers are not yet committed,
 		// so a mid-stream gateway error can still surface as a 502.
-		return s.pipeCommandNonStreaming(w, resp.StatusCode, model, resp)
+		return s.pipeCommandNonStreaming(w, resp.StatusCode, model, resp), nil
 	}
 	if isCommand {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -1734,19 +1781,17 @@ func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isComm
 			conv := &upstream.CommandStreamConverter{}
 			conv.RestoreToolNames(upstream.ToolNameRestore(resp.Request))
 			pr := &sniffReader{r: &commandToSSEReader{src: resp.Body, conv: conv}}
-			_, _ = io.Copy(fw, pr)
-			tokens = pr.tokens
-			return tokens
+			_, copyErr := io.Copy(fw, pr)
+			return pr.tokens, copyErr
 		}
 		// Sniff a small prefix so we can parse usage for JSON/SSE responses
 		// while still streaming transparently.
 		pr := &sniffReader{r: resp.Body}
-		_, _ = io.Copy(fw, pr)
-		tokens = pr.tokens
-	} else {
-		_, _ = io.Copy(w, resp.Body)
+		_, copyErr := io.Copy(fw, pr)
+		return pr.tokens, copyErr
 	}
-	return tokens
+	_, copyErr := io.Copy(w, resp.Body)
+	return tokens, copyErr
 }
 
 // pipeCommandNonStreaming drains the gateway NDJSON stream, converts it to
@@ -1829,8 +1874,8 @@ func assembleCommandChatCompletion(r io.Reader, model string, toolNames map[stri
 	// Read the whole gateway stream, converting chunk-by-chunk.
 	conv := &upstream.CommandStreamConverter{}
 	conv.RestoreToolNames(toolNames)
-	var content string
-	var reasoningContent string
+	var content strings.Builder
+	var reasoningContent strings.Builder
 	var finishReason string
 	var usage store.Tokens
 	var toolCalls []map[string]any
@@ -1849,14 +1894,14 @@ func assembleCommandChatCompletion(r io.Reader, model string, toolNames map[stri
 			c0, _ := choices[0].(map[string]any)
 			delta, _ := c0["delta"].(map[string]any)
 			if t, ok := delta["content"].(string); ok {
-				content += t
+				content.WriteString(t)
 			}
 			// Keep thinking-mode reasoning in its own field so the
 			// responses translation can round-trip it (folding it into
 			// content breaks the next turn with "reasoning_content must
 			// be passed back").
 			if t, ok := delta["reasoning_content"].(string); ok {
-				reasoningContent += t
+				reasoningContent.WriteString(t)
 			}
 			if tcs, ok := delta["tool_calls"].([]any); ok {
 				for _, tc := range tcs {
@@ -1906,12 +1951,12 @@ func assembleCommandChatCompletion(r io.Reader, model string, toolNames map[stri
 	if finishReason == "" {
 		finishReason = "stop"
 	}
-	message := map[string]any{"role": "assistant", "content": content}
-	if content == "" && len(toolCalls) == 0 {
+	message := map[string]any{"role": "assistant", "content": content.String()}
+	if content.Len() == 0 && len(toolCalls) == 0 {
 		message["content"] = nil
 	}
-	if reasoningContent != "" {
-		message["reasoning_content"] = reasoningContent
+	if reasoningContent.Len() > 0 {
+		message["reasoning_content"] = reasoningContent.String()
 	}
 	if len(toolCalls) > 0 {
 		message["tool_calls"] = toolCalls
@@ -2413,10 +2458,10 @@ func estimateInputTokens(body []byte) int {
 
 // proxyToken returns the optional enforcement token.
 func (s *Server) proxyToken() string {
-	if s.opts.Live == nil {
-		return ""
+	if snap := s.liveCfg(); snap != nil {
+		return snap.Settings.ProxyToken
 	}
-	return s.opts.Live().Settings.ProxyToken
+	return ""
 }
 
 // limitWindowFor returns the quota window a usage-limit error is attributed
@@ -3400,12 +3445,7 @@ func (s *Server) recordVisionRead(main store.RequestRecord, ru vision.ReadUsage)
 	}
 	// Estimated cost from the parsed tokens via the per-model price table
 	// (estimator-only data, same as the main request path).
-	prices := config.DefaultPriceTable()
-	if s.opts.Live != nil {
-		if live := s.opts.Live(); live != nil && len(live.Prices) > 0 {
-			prices = live.Prices
-		}
-	}
+	prices := livePrices(s.liveCfg())
 	rec.EstimatedCost = estimateCost(ru.Model, ru.Tokens, prices)
 	s.finish(rec, start)
 }
@@ -3417,7 +3457,7 @@ func (s *Server) finish(rec store.RequestRecord, start time.Time) {
 	// before anything is persisted or streamed. The SSE event carries the
 	// scrubbed error too (it is built from rec below).
 	if rec.Error != "" {
-		if r := s.redactor(); r != nil {
+		if r := s.redactor(s.liveCfg()); r != nil {
 			rec.Error = r.Redact(rec.Error)
 		}
 	}

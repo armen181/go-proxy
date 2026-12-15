@@ -79,25 +79,24 @@ func (c *RecordCache) Get(engineModel, effort, accountID, imageURL, question str
 	}
 	cutoff := c.now().Add(-cacheTTL)
 	rd, ok := rec.readings[question]
-	if !ok || rd.at.Before(cutoff) {
-		// Expired or unknown question: drop the record if empty.
-		if !ok {
-			for q, r := range rec.readings {
-				if r.at.Before(cutoff) {
-					delete(rec.readings, q)
-					c.bytes -= len(r.evidence)
-				}
-			}
-			if len(rec.readings) == 0 {
-				delete(c.entries, key)
-				c.removeOrder(key)
-			}
-		}
-		return ""
+	if ok && !rd.at.Before(cutoff) {
+		rec.lastUse = c.now()
+		c.touch(key)
+		return rd.evidence
 	}
-	rec.lastUse = c.now()
-	c.touch(key)
-	return rd.evidence
+	// Expired or unknown question: drop every expired reading (their bytes
+	// are released) and drop the record once it holds nothing.
+	for q, r := range rec.readings {
+		if r.at.Before(cutoff) {
+			delete(rec.readings, q)
+			c.bytes -= len(r.evidence)
+		}
+	}
+	if len(rec.readings) == 0 {
+		delete(c.entries, key)
+		c.removeOrder(key)
+	}
+	return ""
 }
 
 // Put stores evidence for a key (replacing the same question's reading).

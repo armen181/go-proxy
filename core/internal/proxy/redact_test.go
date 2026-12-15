@@ -1,11 +1,13 @@
 package proxy
 
 import (
+	"errors"
 	"io"
 	"strings"
 	"testing"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/store"
 )
 
 // redactSettings returns m2Settings (capture on) with redaction enabled and a
@@ -70,13 +72,13 @@ func TestIntegrationRedactCapture(t *testing.T) {
 		t.Fatalf("upstream body was redacted: %s", upstreamBody)
 	}
 
-	// Replaying the redacted body must work (status 200, no crash).
-	replayed, err := srv.ReplayRequest(got)
-	if err != nil {
-		t.Fatalf("ReplayRequest: %v", err)
+	// A redacted stored body is not what the client sent, so replaying it is
+	// refused rather than forwarding the scrubbed text upstream (P24).
+	if !got.Redacted {
+		t.Fatalf("stored body not flagged as redacted")
 	}
-	if replayed.Status != 200 {
-		t.Fatalf("replayed status = %d, want 200: %s", replayed.Status, replayed.Error)
+	if _, err := srv.ReplayRequest(got); !errors.Is(err, store.ErrBodyRedacted) {
+		t.Fatalf("ReplayRequest error = %v, want ErrBodyRedacted", err)
 	}
 }
 

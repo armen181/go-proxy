@@ -31,6 +31,10 @@ const (
 	MaxRetentionFiles = 512
 	// MaxRetentionBytes is the on-disk total-bytes cap (512 MiB).
 	MaxRetentionBytes = 512 << 20
+	// expireInterval bounds how often the expiry scan runs.
+	expireInterval = time.Minute
+	// staleStageAge is how old an orphaned .stage.* file must be to be removed.
+	staleStageAge = time.Hour
 )
 
 // resultRe is the store's own file pattern: 64-hex stem + ".result".
@@ -41,8 +45,10 @@ var resultRe = regexp.MustCompile(`^[0-9a-f]{64}\.result$`)
 // on-disk store of original results. Nil-safe by design: a nil *State behaves
 // like receipts-only mode.
 type State struct {
-	mu   sync.Mutex
-	seen map[string]struct{}
+	mu sync.Mutex
+	// seen maps a stored result's hash to when it was stored (mtime for
+	// seeded entries). Eviction drops the oldest by this time.
+	seen map[string]time.Time
 	dir  string
 	ttl  int // days; <= 0 = receipts only (no originals persisted)
 	// maxFiles / maxBytes are the on-disk caps (R3.3). The defaults are
@@ -50,6 +56,9 @@ type State struct {
 	// cap via the maxBytes field.
 	maxFiles int
 	maxBytes int64
+	// lastExpire is when the expiry pass last ran (it runs at most once per
+	// expireInterval, not on every write).
+	lastExpire time.Time
 	// files / bytes are the current store usage, seeded at startup from the
 	// directory so the caps are enforced from the first write.
 	files int
@@ -62,7 +71,7 @@ type State struct {
 // receipts-only). The seen set is seeded from existing .result file names.
 func NewState(dir string, ttlDays int) *State {
 	s := &State{
-		seen:     map[string]struct{}{},
+		seen:     map[string]time.Time{},
 		dir:      dir,
 		ttl:      ttlDays,
 		maxFiles: MaxRetentionFiles,
@@ -97,7 +106,7 @@ func (s *State) seedSeen() {
 		if err != nil {
 			continue
 		}
-		s.seen[strings.TrimSuffix(e.Name(), ".result")] = struct{}{}
+		s.seen[strings.TrimSuffix(e.Name(), ".result")] = info.ModTime()
 		s.files++
 		s.bytes += info.Size()
 		if len(s.seen) > seenMax {
@@ -136,7 +145,7 @@ func (s *State) MaybeRetain(text string) bool {
 	// TTL expiry runs on the next write (doc §3.6: "expiry runs on the next
 	// write, not on a timer") — BEFORE the cap check so expired files free
 	// space (the store self-drains at the caps, §2.3).
-	if s.ttl > 0 {
+	if s.ttl > 0 && time.Since(s.lastExpire) >= expireInterval {
 		s.expireLocked()
 	}
 	if s.atCapLocked() {
@@ -148,7 +157,7 @@ func (s *State) MaybeRetain(text string) bool {
 		log.Printf("aging: retain %s: %v (forwarding unaged)", hash, err)
 		return false // write failure: caller forwards uncompacted
 	}
-	s.seen[hash] = struct{}{}
+	s.seen[hash] = time.Now()
 	if len(s.seen) > seenMax {
 		s.evictOldest()
 	}
@@ -198,13 +207,26 @@ func (s *State) writeLocked(hash, text string) error {
 // write, doc §3.6). It also drops them from the seen set and the usage
 // counters. Assumes the caller holds s.mu.
 func (s *State) expireLocked() {
+	s.lastExpire = time.Now()
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return
 	}
-	cutoff := time.Now().AddDate(0, 0, -s.ttl)
+	cutoff := s.lastExpire.AddDate(0, 0, -s.ttl)
+	staleStage := s.lastExpire.Add(-staleStageAge)
 	for _, e := range entries {
-		if e.IsDir() || !resultRe.MatchString(e.Name()) {
+		if e.IsDir() {
+			continue
+		}
+		// Orphaned stage files (a write that crashed before its rename) are
+		// never counted; drop them once they are an hour old.
+		if strings.HasPrefix(e.Name(), ".") && strings.Contains(e.Name(), ".stage.") {
+			if info, err := e.Info(); err == nil && info.ModTime().Before(staleStage) {
+				_ = os.Remove(filepath.Join(s.dir, e.Name()))
+			}
+			continue
+		}
+		if !resultRe.MatchString(e.Name()) {
 			continue
 		}
 		info, err := e.Info()
@@ -227,7 +249,13 @@ func (s *State) evictOldest() {
 	for h := range s.seen {
 		hashes = append(hashes, h)
 	}
-	sort.Strings(hashes)
+	sort.Slice(hashes, func(i, j int) bool {
+		ti, tj := s.seen[hashes[i]], s.seen[hashes[j]]
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return hashes[i] < hashes[j]
+	})
 	over := len(hashes) - seenMax
 	for i := 0; i < over; i++ {
 		delete(s.seen, hashes[i])
