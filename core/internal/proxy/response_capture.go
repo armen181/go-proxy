@@ -1,9 +1,10 @@
 package proxy
 
 import (
-	"github.com/goproxy/goproxy-core/internal/config"
 	"net/http"
 	"sync"
+
+	"github.com/goproxy/goproxy-core/internal/config"
 )
 
 // responseCaptureMax is the per-response capture cap (512 KB). Larger
