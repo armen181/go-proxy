@@ -67,6 +67,10 @@ type ControlPlan struct {
 	// Note is a non-fatal caveat (a refused billing summary, a window with an
 	// unknown duration, …).
 	Note string `json:"note,omitempty"`
+	// Shared is true when the reading was taken with the operator's fallback
+	// control key rather than the account's own: the usage then belongs to the
+	// whole workspace, not to this account.
+	Shared bool `json:"shared,omitempty"`
 }
 
 // ControlWindow is one raw allowance window from the control plane. Durations

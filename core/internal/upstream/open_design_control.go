@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/quota"
@@ -45,7 +47,20 @@ type OpenDesignControlClient struct {
 	defaultKey string
 	transport  *http.Transport
 	http       *http.Client
+	// readings caches successful control-plane readings per control-key
+	// fingerprint for controlReadingTTL (never the key itself).
+	readingsMu sync.Mutex
+	readings   map[string]controlReading
 }
+
+// controlReading is one cached successful reading.
+type controlReading struct {
+	usage quota.Usage
+	at    time.Time
+}
+
+// controlReadingTTL is how long a control-plane reading is reused.
+const controlReadingTTL = 60 * time.Second
 
 // NewOpenDesignControlClient builds a control-plane client.
 func NewOpenDesignControlClient(baseURL, defaultKey string) *OpenDesignControlClient {
@@ -132,10 +147,14 @@ func (c *OpenDesignControlClient) UsageFor(ctx context.Context, acct quota.Accou
 	if key == "" {
 		return unsupportedControl("no control key configured; Coding Plan usage unavailable"), nil
 	}
+	shared := strings.TrimSpace(acct.ControlKey) == ""
+	if u, ok := c.cachedReading(key); ok {
+		return u, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, ControlPlaneTimeout)
 	defer cancel()
 
-	plan := &quota.ControlPlan{ReadAt: time.Now().UTC()}
+	plan := &quota.ControlPlan{ReadAt: time.Now().UTC(), Shared: shared}
 
 	// 1) workspace
 	workspace, err := c.readWorkspace(ctx, key)
@@ -163,7 +182,31 @@ func (c *OpenDesignControlClient) UsageFor(ctx context.Context, acct quota.Accou
 	}
 
 	u := usageFromControlPlan(plan)
+	c.storeReading(key, u)
 	return u, nil
+}
+
+// cachedReading returns a successful reading for key younger than
+// controlReadingTTL.
+func (c *OpenDesignControlClient) cachedReading(key string) (quota.Usage, bool) {
+	c.readingsMu.Lock()
+	defer c.readingsMu.Unlock()
+	r, ok := c.readings[keyFingerprint(key)]
+	if !ok || time.Since(r.at) >= controlReadingTTL {
+		return quota.Usage{}, false
+	}
+	return r.usage, true
+}
+
+// storeReading caches a successful reading. Failed reads are not cached, so a
+// transient control-plane error is retried on the next poll.
+func (c *OpenDesignControlClient) storeReading(key string, u quota.Usage) {
+	c.readingsMu.Lock()
+	defer c.readingsMu.Unlock()
+	if c.readings == nil {
+		c.readings = map[string]controlReading{}
+	}
+	c.readings[keyFingerprint(key)] = controlReading{usage: u, at: time.Now()}
 }
 
 // Usage satisfies quota.UsageFetcher for callers that only have a runtime key.
@@ -254,8 +297,9 @@ func (c *OpenDesignControlClient) readWorkspace(ctx context.Context, key string)
 
 // readPreflight performs GET /api/v1/workspaces/{id}/billing/preflight.
 func (c *OpenDesignControlClient) readPreflight(ctx context.Context, key, workspaceID string) (controlPreflight, error) {
-	url := c.apiURL("/api/v1/workspaces/" + workspaceID + "/billing/preflight")
-	body, err := c.getJSON(ctx, url, key)
+	// The workspace id is one path segment: escape it so it cannot add segments.
+	endpoint := c.apiURL("/api/v1/workspaces/" + url.PathEscape(workspaceID) + "/billing/preflight")
+	body, err := c.getJSON(ctx, endpoint, key)
 	if err != nil {
 		return controlPreflight{}, err
 	}

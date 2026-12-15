@@ -9,6 +9,20 @@
 
   var loginScreen, appShell, viewEl, navItems, toastStack, modalRoot;
 
+  // One-line summary of a POST /api/actions/refresh-models reply: the model
+  // count per provider, with any provider's own error appended.
+  function catalogRefreshSummary(res) {
+    var parts = [];
+    var names = [['opencode', 'OpenCode'], ['open-design', 'Open-Design'], ['commandcode', 'Command Code']];
+    names.forEach(function (n) {
+      var p = (res && res[n[0]]) || {};
+      var part = n[1] + ' ' + (p.models || 0);
+      if (p.error) part += ' (' + p.error + ')';
+      parts.push(part);
+    });
+    return 'Catalog refreshed: ' + parts.join(', ');
+  }
+
   // ------------------------------------------------------------------
   // Toasts
   // ------------------------------------------------------------------
@@ -3826,7 +3840,7 @@
       refresh.disabled = true;
       api.post('/api/actions/refresh-models').then(function (res) {
         state.refreshQuiet();
-        toast('Catalog refreshed: ' + (res && res.count || 0) + ' models', 'success');
+        toast(catalogRefreshSummary(res), 'success');
       }).catch(function (err) {
         toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
       }).finally(function () {
@@ -5465,9 +5479,8 @@
       refresh.classList.add('is-loading');
       refresh.disabled = true;
       api.post('/api/actions/refresh-models').then(function (res) {
-        return state.refresh();
-      }).then(function () {
-        toast('Catalog refreshed', 'success');
+        var summary = catalogRefreshSummary(res);
+        return state.refresh().then(function () { toast(summary, 'success'); });
       }).catch(function (err) {
         toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
       }).finally(function () {

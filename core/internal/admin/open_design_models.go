@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -54,26 +55,28 @@ func (s *Server) openDesignModels() []openDesignModelView {
 // openDesignModelsCached is openDesignModels; force bypasses the hourly cache
 // (the Models page "Refresh catalog" action).
 func (s *Server) openDesignModelsCached(force bool) []openDesignModelView {
+	out, _ := s.openDesignModelsFetch(force)
+	return out
+}
+
+// openDesignModelsFetch is openDesignModelsCached that also reports why the
+// list could not be refreshed: no client, no enabled open-design account, or
+// the upstream fetch failed (the last good list is still returned then).
+func (s *Server) openDesignModelsFetch(force bool) ([]openDesignModelView, error) {
 	out := []openDesignModelView{}
 	if s.opts.OpenDesign == nil || s.opts.Live == nil {
-		return out
+		return out, errors.New("open-design provider not configured")
 	}
-	key := ""
-	for _, a := range s.opts.Live.Get().Accounts {
-		if a.Provider == config.ProviderOpenDesign && a.Enabled && a.Key != "" {
-			key = a.Key
-			break
-		}
-	}
+	key := enabledKey(s.opts.Live.Get().Accounts, config.ProviderOpenDesign)
 	if key == "" {
-		return out
+		return out, errors.New("no enabled open-design account")
 	}
 
 	c := &s.odCatalog
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !force && !c.at.IsZero() && time.Since(c.at) < openDesignModelsTTL {
-		return append(out, c.models...)
+		return append(out, c.models...), nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), openDesignModelsTimeout)
 	defer cancel()
@@ -81,10 +84,21 @@ func (s *Server) openDesignModelsCached(force bool) []openDesignModelView {
 	c.at = time.Now()
 	if err != nil {
 		s.log.Printf("open-design model catalog refresh failed: %v", err)
-		return append(out, c.models...)
+		return append(out, c.models...), err
 	}
 	c.models = buildOpenDesignModelViews(models)
-	return append(out, c.models...)
+	return append(out, c.models...), nil
+}
+
+// enabledKey returns the key of the first enabled account of provider p, or
+// "" when there is none. The key is used for upstream calls only.
+func enabledKey(accts []config.Account, p config.ProviderKind) string {
+	for _, a := range accts {
+		if a.Provider == p && a.Enabled && a.Key != "" {
+			return a.Key
+		}
+	}
+	return ""
 }
 
 // buildOpenDesignModelViews maps the Open-Design catalog onto the Coding Plan

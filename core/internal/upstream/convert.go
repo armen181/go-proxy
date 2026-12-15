@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -97,6 +99,10 @@ type gatewayParams struct {
 	MaxTokens       int              `json:"max_tokens,omitempty"`
 	Temperature     *float64         `json:"temperature,omitempty"`
 	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
+	ToolChoice      json.RawMessage  `json:"tool_choice,omitempty"`
+	TopP            *float64         `json:"top_p,omitempty"`
+	Stop            json.RawMessage  `json:"stop,omitempty"`
+	ResponseFormat  json.RawMessage  `json:"response_format,omitempty"`
 	Stream          bool             `json:"stream"`
 }
 
@@ -107,6 +113,9 @@ type openAIMessage struct {
 	ToolCallID string `json:"tool_call_id"`
 	// Name is the tool name some callers carry on a tool (result) message.
 	Name string `json:"name"`
+	// ID is the upstream message id an assistant turn carries when the client
+	// replays one (used to salt the stable thread id per conversation).
+	ID string `json:"id"`
 	// ReasoningContent is the thinking-mode replay field; the gateway wants it
 	// as a reasoning part so DeepSeek-style histories survive the conversion.
 	ReasoningContent string `json:"reasoning_content"`
@@ -134,13 +143,25 @@ func StableThreadID(body []byte) (string, error) {
 	}
 	var seed []string
 	seed = append(seed, doc.Model)
+	users := 0
 	for _, m := range doc.Messages {
+		if m.Role == "assistant" && m.ID != "" {
+			// The first assistant message id identifies the conversation
+			// exactly; it is the salt when the client replays it.
+			seed = append(seed, "assistant-id:"+m.ID)
+			break
+		}
 		if m.Role != "system" && m.Role != "user" {
 			continue
 		}
 		seed = append(seed, contentText(m.Content))
 		if m.Role == "user" {
-			break // seed = system prompt + first user turn only
+			// Without an assistant id, the first two user turns salt the id:
+			// two conversations that open with the same prompt still diverge.
+			users++
+			if users == 2 {
+				break
+			}
 		}
 	}
 	digest := sha256.Sum256([]byte(strings.Join(seed, "\x00")))
@@ -194,16 +215,24 @@ func ConvertOpenAIRequest(body []byte) ([]byte, string, error) {
 // tool names were bounded to the gateway's 64-char function-name limit.
 func ConvertOpenAIRequestMapped(body []byte) ([]byte, string, map[string]string, error) {
 	var doc struct {
-		Model           string          `json:"model"`
-		Messages        []openAIMessage `json:"messages"`
-		Tools           []any           `json:"tools"`
-		MaxTokens       int             `json:"max_tokens"`
-		Temperature     *float64        `json:"temperature"`
-		ReasoningEffort string          `json:"reasoning_effort"`
-		Stream          bool            `json:"stream"`
+		Model               string          `json:"model"`
+		Messages            []openAIMessage `json:"messages"`
+		Tools               []any           `json:"tools"`
+		MaxTokens           int             `json:"max_tokens"`
+		MaxCompletionTokens int             `json:"max_completion_tokens"`
+		Temperature         *float64        `json:"temperature"`
+		TopP                *float64        `json:"top_p"`
+		ToolChoice          json.RawMessage `json:"tool_choice"`
+		Stop                json.RawMessage `json:"stop"`
+		ResponseFormat      json.RawMessage `json:"response_format"`
+		ReasoningEffort     string          `json:"reasoning_effort"`
+		Stream              bool            `json:"stream"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, "", nil, fmt.Errorf("%w: %v", ErrMalformedBody, err)
+	}
+	if err := checkConvertFields(body); err != nil {
+		return nil, "", nil, err
 	}
 
 	threadID, err := StableThreadID(body)
@@ -242,8 +271,11 @@ func ConvertOpenAIRequestMapped(body []byte) ([]byte, string, map[string]string,
 	if !hasSystem {
 		gb.Params.System = neutralSystemPrompt
 	}
-	if doc.MaxTokens > 0 {
+	if doc.MaxTokens > 0 || doc.MaxCompletionTokens > 0 {
 		gb.Params.MaxTokens = doc.MaxTokens
+		if gb.Params.MaxTokens == 0 {
+			gb.Params.MaxTokens = doc.MaxCompletionTokens
+		}
 	} else {
 		// The gateway has no max_tokens default of its own; send the CLI's
 		// 64k ceiling so the caller's turn is not capped by whatever the
@@ -256,8 +288,22 @@ func ConvertOpenAIRequestMapped(body []byte) ([]byte, string, map[string]string,
 	if doc.ReasoningEffort != "" {
 		gb.Params.ReasoningEffort = doc.ReasoningEffort
 	}
-	if tools := convertTools(doc.Tools, nameMap); len(tools) > 0 {
-		gb.Params.Tools = tools
+	// tool_choice "none" means no tool may be called: the tools are dropped
+	// rather than sent with a choice the gateway may not honour.
+	if string(doc.ToolChoice) != `"none"` {
+		if tools := convertTools(doc.Tools, nameMap); len(tools) > 0 {
+			gb.Params.Tools = tools
+		}
+		if len(doc.ToolChoice) > 0 && string(doc.ToolChoice) != "null" {
+			gb.Params.ToolChoice = doc.ToolChoice
+		}
+	}
+	gb.Params.TopP = doc.TopP
+	if len(doc.Stop) > 0 && string(doc.Stop) != "null" {
+		gb.Params.Stop = doc.Stop
+	}
+	if len(doc.ResponseFormat) > 0 && string(doc.ResponseFormat) != "null" {
+		gb.Params.ResponseFormat = doc.ResponseFormat
 	}
 
 	out, err := json.Marshal(gb)
@@ -265,6 +311,52 @@ func ConvertOpenAIRequestMapped(body []byte) ([]byte, string, map[string]string,
 		return nil, "", nil, err
 	}
 	return out, threadID, toolNameRestore(nameMap), nil
+}
+
+// convertIgnoredFields are chat.completions request fields with no effect on
+// the gateway that clients send routinely (bookkeeping, telemetry, service
+// hints). They are accepted and dropped. Any other top-level field the
+// converter does not map is rejected with a 400 that names it.
+var convertIgnoredFields = map[string]bool{
+	"user": true, "metadata": true, "store": true, "stream_options": true,
+	"parallel_tool_calls": true, "service_tier": true, "prompt_cache_key": true,
+	"safety_identifier": true,
+}
+
+// convertMappedFields are the top-level fields the converter maps.
+var convertMappedFields = map[string]bool{
+	"model": true, "messages": true, "tools": true, "tool_choice": true,
+	"max_tokens": true, "max_completion_tokens": true, "temperature": true,
+	"top_p": true, "stop": true, "response_format": true,
+	"reasoning_effort": true, "stream": true,
+}
+
+// loggedUnknownFields remembers which unsupported fields were already logged.
+var loggedUnknownFields sync.Map
+
+// checkConvertFields rejects only a malformed body. A top-level field that is
+// neither mapped nor a known ignorable one is not forwarded (the gateway
+// envelope is built from mapped fields only) and is logged once per field
+// name: an extra client field must never take a Command Code account out of
+// service.
+func checkConvertFields(body []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		return fmt.Errorf("%w: %v", ErrMalformedBody, err)
+	}
+	var unknown []string
+	for k := range top {
+		if !convertMappedFields[k] && !convertIgnoredFields[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	sort.Strings(unknown)
+	for _, k := range unknown {
+		if _, seen := loggedUnknownFields.LoadOrStore(k, true); !seen {
+			log.Printf("upstream: command code: dropping unsupported request field %q", k)
+		}
+	}
+	return nil
 }
 
 // convertMessages maps OpenAI messages to gateway wire messages. System
