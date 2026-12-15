@@ -1,0 +1,99 @@
+package sessions
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+var t0 = time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+
+func TestNamePrefersTitleThenFirstPrompt(t *testing.T) {
+	r := New("")
+	r.Observe(Request{ID: "ses_aaaaaaaaaaaa111111", Model: "deepseek-v4.1-flash", Account: "akna", Time: t0,
+		FirstPrompt: "  Please   refactor the router\nso that failover respects groups and also add tests for every branch  "})
+	v := r.Get("ses_aaaaaaaaaaaa111111")
+	if v.Name != "Please refactor the router so that failover respects groups…" {
+		t.Fatalf("fallback name = %q", v.Name)
+	}
+	r.SetTitle("ses_aaaaaaaaaaaa111111", "Router failover respects groups\nextra line")
+	if v := r.Get("ses_aaaaaaaaaaaa111111"); v.Name != "Router failover respects groups" || v.Title != "Router failover respects groups" {
+		t.Fatalf("titled name = %q", v.Name)
+	}
+	r.Observe(Request{ID: "ses_bbbbbbbbbbbb222222", Time: t0})
+	if v := r.Get("ses_bbbbbbbbbbbb222222"); v.Name != "Session …222222" {
+		t.Fatalf("anonymous name = %q", v.Name)
+	}
+}
+
+func TestObserveAccumulatesAndKeepsFirstPrompt(t *testing.T) {
+	r := New("")
+	r.Observe(Request{ID: "s1", Time: t0, FirstPrompt: "first", Input: 100, Cached: 90, Output: 5})
+	r.Observe(Request{ID: "s1", Time: t0.Add(time.Minute), FirstPrompt: "second", Input: 200, Cached: 10, Output: 7, Model: "m2"})
+	v := r.Get("s1")
+	if v.Requests != 2 || v.InputTokens != 300 || v.CachedTokens != 100 || v.OutputTokens != 12 {
+		t.Fatalf("stats %+v", v)
+	}
+	if v.Name != "first" || v.Model != "m2" || !v.LastSeen.Equal(t0.Add(time.Minute)) || !v.FirstSeen.Equal(t0) {
+		t.Fatalf("view %+v", v)
+	}
+}
+
+func TestListLast25HoursWithSubagents(t *testing.T) {
+	r := New("")
+	r.Observe(Request{ID: "old", Time: t0.Add(-26 * time.Hour)})
+	r.Observe(Request{ID: "parent", Time: t0.Add(-time.Hour)})
+	r.Observe(Request{ID: "child", ParentID: "parent", Time: t0.Add(-30 * time.Minute)})
+	list := r.List(t0)
+	if len(list) != 2 {
+		t.Fatalf("list = %+v", list)
+	}
+	if list[0].ID != "child" || list[0].ParentID != "parent" || list[1].ID != "parent" {
+		t.Fatalf("order/parent: %+v", list)
+	}
+}
+
+func TestPauseFlagInheritedBySubagents(t *testing.T) {
+	r := New("")
+	r.Observe(Request{ID: "parent", Time: t0})
+	r.Observe(Request{ID: "child", ParentID: "parent", Time: t0})
+	if r.PausePeak("child", "parent") {
+		t.Fatal("not paused yet")
+	}
+	if !r.SetPausePeak("parent", true) {
+		t.Fatal("set on known session")
+	}
+	if !r.PausePeak("child", "parent") || !r.PausePeak("parent", "") {
+		t.Fatal("pause not applied/inherited")
+	}
+	if r.SetPausePeak("nope", true) {
+		t.Fatal("unknown session must return false")
+	}
+}
+
+func TestResumeUntil(t *testing.T) {
+	r := New("")
+	r.Observe(Request{ID: "s", Time: t0})
+	r.SetPausePeak("s", true)
+	end := t0.Add(time.Hour)
+	r.ResumeUntil("s", end)
+	if !r.Resumed("s", "", t0.Add(30*time.Minute)) || r.Resumed("s", "", end.Add(time.Second)) {
+		t.Fatal("resume window wrong")
+	}
+}
+
+func TestPersistAndReload(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sessions.json")
+	r := New(p)
+	r.Observe(Request{ID: "s", Time: time.Now(), FirstPrompt: "hello world"})
+	r.SetTitle("s", "Greeting")
+	r.SetPausePeak("s", true)
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	r2 := New(p)
+	v := r2.Get("s")
+	if v.Name != "Greeting" || !v.PausePeak || v.Requests != 1 {
+		t.Fatalf("reloaded %+v", v)
+	}
+}

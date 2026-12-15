@@ -1,0 +1,345 @@
+// Package sessions keeps a small registry of the opencode sessions that used
+// the proxy recently (last 25 hours): a human name (opencode's own title,
+// else the start of the first prompt), activity statistics, and the
+// per-session "Pause in peak hours" switch. It persists to a JSON file so
+// names and switches survive restarts. opencode runs on another machine, so
+// everything here comes from the requests the proxy sees.
+package sessions
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+// Retention is how long an idle session stays listed.
+const Retention = 25 * time.Hour
+
+const (
+	maxPromptName = 60
+	maxTitle      = 100
+)
+
+// Request is one proxied request of a session.
+type Request struct {
+	ID       string
+	ParentID string
+	Model    string
+	Account  string
+	Time     time.Time
+	// FirstPrompt is the user's message text when this is the session's
+	// first request (later values are ignored).
+	FirstPrompt           string
+	Input, Cached, Output int
+}
+
+// View is a session as shown in the UI.
+type View struct {
+	ID           string    `json:"id"`
+	ParentID     string    `json:"parentId,omitempty"`
+	Name         string    `json:"name"`
+	Title        string    `json:"title,omitempty"`
+	FirstPrompt  string    `json:"firstPrompt,omitempty"`
+	Model        string    `json:"model,omitempty"`
+	Account      string    `json:"account,omitempty"`
+	FirstSeen    time.Time `json:"firstSeen"`
+	LastSeen     time.Time `json:"lastSeen"`
+	Requests     int       `json:"requests"`
+	InputTokens  int       `json:"inputTokens"`
+	CachedTokens int       `json:"cachedTokens"`
+	OutputTokens int       `json:"outputTokens"`
+	PausePeak    bool      `json:"pausePeak"`
+	ResumedUntil time.Time `json:"resumedUntil,omitempty"`
+}
+
+type session struct {
+	View
+}
+
+// Registry is safe for concurrent use.
+type Registry struct {
+	mu       sync.Mutex
+	path     string
+	sessions map[string]*session
+	dirty    bool
+}
+
+// New returns a registry persisted at path ("" = memory only), loading any
+// saved sessions.
+func New(path string) *Registry {
+	r := &Registry{path: path, sessions: map[string]*session{}}
+	if path != "" {
+		if b, err := os.ReadFile(path); err == nil {
+			var saved []View
+			if json.Unmarshal(b, &saved) == nil {
+				for _, v := range saved {
+					if v.ID != "" {
+						s := &session{View: v}
+						r.sessions[v.ID] = s
+					}
+				}
+			}
+		}
+	}
+	return r
+}
+
+// Observe records one request.
+func (r *Registry) Observe(q Request) {
+	if q.ID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.sessions[q.ID]
+	if s == nil {
+		s = &session{View: View{ID: q.ID, FirstSeen: q.Time}}
+		r.sessions[q.ID] = s
+	}
+	if q.ParentID != "" {
+		s.ParentID = q.ParentID
+	}
+	if s.FirstPrompt == "" && q.FirstPrompt != "" {
+		s.FirstPrompt = shortPrompt(q.FirstPrompt)
+	}
+	if q.Model != "" {
+		s.Model = q.Model
+	}
+	if q.Account != "" {
+		s.Account = q.Account
+	}
+	if q.Time.After(s.LastSeen) {
+		s.LastSeen = q.Time
+	}
+	if s.FirstSeen.IsZero() || q.Time.Before(s.FirstSeen) {
+		s.FirstSeen = q.Time
+	}
+	s.Requests++
+	s.InputTokens += q.Input
+	s.CachedTokens += q.Cached
+	s.OutputTokens += q.Output
+	r.dirty = true
+}
+
+// SetTitle stores opencode's generated title for a session.
+func (r *Registry) SetTitle(id, title string) {
+	title = cleanTitle(title)
+	if id == "" || title == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.sessions[id]
+	if s == nil {
+		s = &session{View: View{ID: id, FirstSeen: time.Now(), LastSeen: time.Now()}}
+		r.sessions[id] = s
+	}
+	s.Title = title
+	r.dirty = true
+}
+
+// SetPausePeak sets a session's switch; false when the session is unknown.
+func (r *Registry) SetPausePeak(id string, on bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.sessions[id]
+	if s == nil {
+		return false
+	}
+	s.PausePeak = on
+	if !on {
+		s.ResumedUntil = time.Time{}
+	}
+	r.dirty = true
+	return true
+}
+
+// PausePeak reports whether the session (or, for a subagent, its parent) has
+// "Pause in peak hours" on.
+func (r *Registry) PausePeak(id, parentID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s := r.sessions[id]; s != nil && s.PausePeak {
+		return true
+	}
+	if parentID == "" {
+		if s := r.sessions[id]; s != nil {
+			parentID = s.ParentID
+		}
+	}
+	if p := r.sessions[parentID]; parentID != "" && p != nil && p.PausePeak {
+		return true
+	}
+	return false
+}
+
+// ResumeUntil lifts the pause for a session until t (the end of the current
+// peak window); false when the session is unknown.
+func (r *Registry) ResumeUntil(id string, t time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.sessions[id]
+	if s == nil {
+		return false
+	}
+	s.ResumedUntil = t
+	r.dirty = true
+	return true
+}
+
+// Resumed reports whether a "Resume now" (on the session or its parent) is
+// in effect at now.
+func (r *Registry) Resumed(id, parentID string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s := r.sessions[id]; s != nil {
+		if now.Before(s.ResumedUntil) {
+			return true
+		}
+		if parentID == "" {
+			parentID = s.ParentID
+		}
+	}
+	if p := r.sessions[parentID]; parentID != "" && p != nil && now.Before(p.ResumedUntil) {
+		return true
+	}
+	return false
+}
+
+// Get returns one session's view (zero View when unknown).
+func (r *Registry) Get(id string) View {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s := r.sessions[id]; s != nil {
+		return s.view()
+	}
+	return View{}
+}
+
+// List returns sessions seen within Retention of now, most recent first.
+func (r *Registry) List(now time.Time) []View {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]View, 0, len(r.sessions))
+	for _, s := range r.sessions {
+		if now.Sub(s.LastSeen) <= Retention {
+			out = append(out, s.view())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].LastSeen.After(out[j].LastSeen) })
+	return out
+}
+
+// Flush prunes sessions idle longer than Retention and writes the registry
+// (atomically) when it changed.
+func (r *Registry) Flush() error {
+	r.mu.Lock()
+	now := time.Now()
+	for id, s := range r.sessions {
+		if now.Sub(s.LastSeen) > Retention {
+			delete(r.sessions, id)
+			r.dirty = true
+		}
+	}
+	if r.path == "" || !r.dirty {
+		r.mu.Unlock()
+		return nil
+	}
+	views := make([]View, 0, len(r.sessions))
+	for _, s := range r.sessions {
+		views = append(views, s.View)
+	}
+	r.dirty = false
+	r.mu.Unlock()
+	b, err := json.Marshal(views)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(r.path), ".sessions-*.tmp")
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	return os.Rename(tmp.Name(), r.path)
+}
+
+// RunFlusher flushes every interval until stop is closed (and once at stop).
+func (r *Registry) RunFlusher(stop <-chan struct{}, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			_ = r.Flush()
+			return
+		case <-t.C:
+			_ = r.Flush()
+		}
+	}
+}
+
+func (s *session) view() View {
+	v := s.View
+	switch {
+	case v.Title != "":
+		v.Name = v.Title
+	case v.FirstPrompt != "":
+		v.Name = v.FirstPrompt
+	default:
+		id := v.ID
+		if len(id) > 6 {
+			id = id[len(id)-6:]
+		}
+		v.Name = "Session …" + id
+	}
+	return v
+}
+
+// shortPrompt collapses whitespace and cuts to ~60 characters at a word
+// boundary.
+func shortPrompt(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if utf8.RuneCountInString(s) <= maxPromptName {
+		return s
+	}
+	r := []rune(s)[:maxPromptName]
+	cut := string(r)
+	if i := strings.LastIndex(cut, " "); i > maxPromptName*2/3 {
+		cut = cut[:i]
+	}
+	return strings.TrimSpace(cut) + "…"
+}
+
+// cleanTitle keeps the first non-empty line, without surrounding quotes,
+// at most 100 characters.
+func cleanTitle(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.Trim(strings.TrimSpace(line), "\"'`*#")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if utf8.RuneCountInString(line) > maxTitle {
+			line = string([]rune(line)[:maxTitle]) + "…"
+		}
+		return line
+	}
+	return ""
+}
