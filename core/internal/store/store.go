@@ -7,10 +7,12 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -28,19 +30,21 @@ const DefaultMaxLogBytes = 5 << 20
 // (64 MB by default; adjustable via settings.ReplayMaxBodiesMB).
 const DefaultMaxBodiesBytes = 64 << 20
 
+// ErrRecordTooLarge is returned when a record exceeds half the ring cap.
+var ErrRecordTooLarge = errors.New("store: record too large for ring")
+
+// readFile and rewriteWrite are indirections so tests can count full-file
+// reads and inject write failures.
+var readFile = os.ReadFile
+
+var rewriteWrite = func(f *os.File, b []byte) error {
+	_, err := f.Write(b)
+	return err
+}
+
 // DefaultRetentionDays is how long request history is kept (30 days). Entries
 // older than this are pruned on append.
 const DefaultRetentionDays = 30
-
-// indexByte returns the index of c in b, or -1.
-func indexByte(b []byte, c byte) int {
-	for i, x := range b {
-		if x == c {
-			return i
-		}
-	}
-	return -1
-}
 
 // StateSnapshot is the non-secret persisted state.
 type StateSnapshot struct {
@@ -269,7 +273,13 @@ func (s *Store) AppendBody(rec BodyRecord) error {
 	}
 	// Bodies never touch the request log; the ring cap + retention are the
 	// same trim logic as requests.log.
-	return s.Bodies.AppendRaw(rec)
+	err := s.Bodies.AppendRaw(rec)
+	if errors.Is(err, ErrRecordTooLarge) {
+		// Oversized bodies are dropped by design (they would thrash the ring).
+		log.Printf("store: dropped oversized request body (%d bytes)", len(rec.RequestJSON))
+		return nil
+	}
+	return err
 }
 
 // GetBody returns the captured body record for a request id ("" when absent).
@@ -331,6 +341,15 @@ func (s *Store) LoadState() (StateSnapshot, error) {
 }
 
 // RequestLog is the JSONL request history with a size ring buffer.
+//
+// Invariants:
+//   - oldest is the time of the earliest record in the file (zero = unknown).
+//     Appends consult it instead of re-reading the file. A full rewrite runs
+//     only when oldest is past the retention cutoff (at most once per
+//     pruneInterval), or when the file is over its cap.
+//   - Rewrites are atomic: the new content goes to a temp file in the same
+//     directory and is renamed over the log. The live handle is swapped only
+//     after the rename succeeds, so a failed rewrite leaves appends working.
 type RequestLog struct {
 	mu        sync.Mutex
 	path      string
@@ -338,7 +357,18 @@ type RequestLog struct {
 	retention time.Duration
 	f         *os.File
 	size      int64
+	oldest    time.Time
+	lastPrune time.Time
 }
+
+const (
+	// pruneCheckMinSize: below this size the retention scan is skipped.
+	pruneCheckMinSize = 64 * 1024
+	// pruneInterval bounds how often an append may trigger a full rewrite.
+	pruneInterval = 10 * time.Minute
+	// openProbeMax bounds how much of the file is read to seed oldest on open.
+	openProbeMax = 1 << 20
+)
 
 // NewRequestLog opens (or creates) the log file.
 func NewRequestLog(path string, maxBytes int64) (*RequestLog, error) {
@@ -346,14 +376,11 @@ func NewRequestLog(path string, maxBytes int64) (*RequestLog, error) {
 }
 
 // NewRequestLogWithRetention opens the log with an explicit retention window.
+// A torn last line (crash mid-write) is cut off so the next record starts on a
+// fresh line; every complete record is kept.
 func NewRequestLogWithRetention(path string, maxBytes int64, retention time.Duration) (*RequestLog, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
-		return nil, err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
 		return nil, err
 	}
 	if maxBytes <= 0 {
@@ -362,12 +389,95 @@ func NewRequestLogWithRetention(path string, maxBytes int64, retention time.Dura
 	if retention <= 0 {
 		retention = DefaultRetentionDays * 24 * time.Hour
 	}
-	return &RequestLog{path: path, max: maxBytes, retention: retention, f: f, size: st.Size()}, nil
+	l := &RequestLog{path: path, max: maxBytes, retention: retention, f: f}
+	if err := l.repairTornTail(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	l.size = st.Size()
+	l.oldest = probeOldest(path, l.size)
+	return l, nil
+}
+
+// repairTornTail truncates the file to its last newline when the file does not
+// end in one. Scans backwards in chunks, so a long torn line costs no more
+// than the line itself.
+func (l *RequestLog) repairTornTail() error {
+	st, err := l.f.Stat()
+	if err != nil {
+		return err
+	}
+	size := st.Size()
+	if size == 0 {
+		return nil
+	}
+	last := make([]byte, 1)
+	if _, err := l.f.ReadAt(last, size-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	const chunk = 64 << 10
+	var cut int64
+	for end := size; end > 0; {
+		start := end - chunk
+		if start < 0 {
+			start = 0
+		}
+		b := make([]byte, end-start)
+		if _, err := l.f.ReadAt(b, start); err != nil {
+			return err
+		}
+		if i := bytes.LastIndexByte(b, '\n'); i >= 0 {
+			cut = start + int64(i) + 1
+			break
+		}
+		end = start
+	}
+	return l.f.Truncate(cut)
+}
+
+// probeOldest reads at most openProbeMax bytes from the head of the file and
+// returns the time of its first record (zero when unknown).
+func probeOldest(path string, size int64) time.Time {
+	if size == 0 {
+		return time.Time{}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return time.Time{}
+	}
+	defer f.Close()
+	n := size
+	if n > openProbeMax {
+		n = openProbeMax
+	}
+	buf := make([]byte, n)
+	m, _ := io.ReadFull(f, buf)
+	return firstLineTime(buf[:m])
+}
+
+// firstLineTime returns the record time of the first line in b (zero when b
+// has no parseable first line).
+func firstLineTime(b []byte) time.Time {
+	if len(b) == 0 {
+		return time.Time{}
+	}
+	if i := bytes.IndexByte(b, '\n'); i >= 0 {
+		b = b[:i]
+	}
+	return lineTime(b)
 }
 
 // Append records one request. Entries older than the retention window are
-// pruned, and if the file exceeds the size cap it is trimmed to the most
-// recent half before the append lands.
+// pruned (when due), and if the file would exceed the size cap it is trimmed
+// to the most recent half before the append lands.
 func (l *RequestLog) Append(rec RequestRecord) error {
 	return l.appendJSON(rec)
 }
@@ -380,16 +490,20 @@ func (l *RequestLog) AppendRaw(v any) error {
 }
 
 func (l *RequestLog) appendJSON(v any) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	// Time-based retention: drop entries older than the window. Only do the
-	// scan when the file is non-trivial (avoids re-reading tiny logs).
-	if l.size > 64*1024 {
+	if int64(len(data)) > l.max/2 {
+		return ErrRecordTooLarge
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.ensureOpenLocked(); err != nil {
+		return err
+	}
+	if l.pruneDueLocked(time.Now()) {
 		if err := l.pruneLocked(); err != nil {
 			return err
 		}
@@ -399,12 +513,44 @@ func (l *RequestLog) appendJSON(v any) error {
 			return err
 		}
 	}
+	wasEmpty := l.size == 0
 	n, err := l.f.Write(data)
 	if err != nil {
 		return err
 	}
 	l.size += int64(n)
+	if wasEmpty {
+		l.oldest = firstLineTime(data)
+	}
 	return nil
+}
+
+// ensureOpenLocked reopens the handle when a failed rewrite left it closed.
+func (l *RequestLog) ensureOpenLocked() error {
+	if l.f != nil {
+		return nil
+	}
+	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	l.f = f
+	return nil
+}
+
+// pruneDueLocked reports whether an append should run the retention scan. It
+// never reads the file: it uses the in-memory oldest timestamp.
+func (l *RequestLog) pruneDueLocked(now time.Time) bool {
+	if l.size <= pruneCheckMinSize {
+		return false
+	}
+	if !l.lastPrune.IsZero() && now.Sub(l.lastPrune) < pruneInterval {
+		return false
+	}
+	if l.oldest.IsZero() {
+		return true // unknown: check, the rewrite re-establishes oldest
+	}
+	return l.oldest.Before(now.Add(-l.retention))
 }
 
 // lineTime extracts the JSON "time" field from one JSONL line (any record
@@ -422,25 +568,21 @@ func lineTime(line []byte) time.Time {
 // pruneLocked rewrites the file keeping only entries newer than the retention
 // window. No-op when the earliest entry is still within the window.
 func (l *RequestLog) pruneLocked() error {
-	cutoff := time.Now().Add(-l.retention)
-	data, err := os.ReadFile(l.path)
+	now := time.Now()
+	l.lastPrune = now
+	cutoff := now.Add(-l.retention)
+	data, err := readFile(l.path)
 	if err != nil {
 		return err
 	}
 	// Fast path: check the first line's timestamp.
-	first := data
-	if idx := indexByte(first, '\n'); idx >= 0 {
-		first = first[:idx]
+	if t := firstLineTime(data); !t.IsZero() && t.After(cutoff) {
+		l.oldest = t
+		return nil
 	}
-	if len(first) > 0 {
-		if t := lineTime(first); !t.IsZero() && t.After(cutoff) {
-			return nil // nothing older than the window
-		}
-	}
-	// Rewrite keeping only lines with Time > cutoff.
 	var keep []byte
 	for len(data) > 0 {
-		idx := indexByte(data, '\n')
+		idx := bytes.IndexByte(data, '\n')
 		var line []byte
 		if idx < 0 {
 			line, data = data, nil
@@ -455,53 +597,77 @@ func (l *RequestLog) pruneLocked() error {
 			keep = append(keep, '\n')
 		}
 	}
-	if err := l.f.Close(); err != nil {
-		return err
-	}
-	if err := os.WriteFile(l.path, keep, 0o600); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	l.f = f
-	l.size = int64(len(keep))
-	return nil
+	return l.rewriteLocked(keep)
 }
 
-// trimLocked rewrites the file keeping only the last half of the ring.
+// trimLocked rewrites the file keeping only the most recent half of the cap.
 func (l *RequestLog) trimLocked() error {
-	if err := l.f.Close(); err != nil {
-		return err
-	}
-	data, err := os.ReadFile(l.path)
+	data, err := readFile(l.path)
 	if err != nil {
 		return err
 	}
-	keepBytes := l.max / 2
-	var keep []byte
-	if int64(len(data)) > keepBytes {
-		// Find the first complete line starting at or after len(data)-keepBytes.
-		start := int64(len(data)) - keepBytes
-		i := start
-		for i > 0 && data[i-1] != '\n' {
-			i--
+	return l.rewriteLocked(trimKeep(data, l.max/2))
+}
+
+// trimKeep returns the complete lines of data that fit in keepBytes, starting
+// at the first newline at or after the cut point. When no complete line fits,
+// it keeps nothing.
+func trimKeep(data []byte, keepBytes int64) []byte {
+	if int64(len(data)) <= keepBytes {
+		return data
+	}
+	start := int64(len(data)) - keepBytes
+	if start > 0 && data[start-1] == '\n' {
+		return data[start:]
+	}
+	idx := bytes.IndexByte(data[start:], '\n')
+	if idx < 0 {
+		return nil
+	}
+	return data[start+int64(idx)+1:]
+}
+
+// rewriteLocked atomically replaces the log with keep (nil empties it). The
+// content goes to a temp file in the same directory, is synced, then renamed
+// over the log. The old handle stays in use until the rename has succeeded, so
+// an error before that leaves appends working. If the reopen fails after the
+// rename, l.f stays nil and ensureOpenLocked retries on the next append.
+func (l *RequestLog) rewriteLocked(keep []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(l.path), filepath.Base(l.path)+".rewrite-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			tmp.Close()
+			os.Remove(tmpName)
 		}
-		keep = append(keep, data[i:]...)
-	} else {
-		keep = data
-	}
-	if err := os.WriteFile(l.path, keep, 0o600); err != nil {
+	}()
+	if err := rewriteWrite(tmp, keep); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, l.path); err != nil {
+		return err
+	}
+	committed = true
+	if l.f != nil {
+		l.f.Close()
+	}
+	l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
-		return err
+		l.f = nil
 	}
-	l.f = f
 	l.size = int64(len(keep))
-	return nil
+	l.oldest = firstLineTime(keep)
+	return err
 }
 
 // readAllLines returns all non-empty JSONL lines (newest first, capped at n
@@ -509,10 +675,6 @@ func (l *RequestLog) trimLocked() error {
 func (l *RequestLog) readAllLines(n int) ([][]byte, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err := l.f.Sync(); err != nil {
-		// Best-effort: still read.
-		_ = err
-	}
 	f, err := os.Open(l.path)
 	if err != nil {
 		return nil, err
@@ -576,6 +738,9 @@ func (l *RequestLog) RecentRaw(n int) ([]map[string]any, error) {
 func (l *RequestLog) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.f == nil {
+		return nil
+	}
 	return l.f.Close()
 }
 
@@ -597,45 +762,11 @@ func (l *RequestLog) SetRetention(d time.Duration) {
 	l.mu.Unlock()
 }
 
-// Purge empties the ring. The replacement is written to a temp file in the same
-// directory and renamed over the log, so a crash leaves either the old or the
-// empty file, never a partial one.
+// Purge empties the ring atomically (see rewriteLocked).
 func (l *RequestLog) Purge() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	dir := filepath.Dir(l.path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(l.path)+".purge-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := l.f.Close(); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, l.path); err != nil {
-		os.Remove(tmpName)
-		// Reopen the original so the ring keeps working.
-		if f, oerr := os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600); oerr == nil {
-			l.f = f
-		}
-		return err
-	}
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	l.f = f
-	l.size = 0
-	return nil
+	return l.rewriteLocked(nil)
 }
 
 // SetBodiesRetention sets how long captured bodies are kept (settings
