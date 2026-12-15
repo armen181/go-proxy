@@ -101,6 +101,10 @@ type Bridge struct {
 	// Capability is the injected per-model vision capability lookup. When
 	// nil, no model is vision-capable.
 	Capability CapabilityFunc
+	// CapabilityRoute, when set, is consulted with the full route model
+	// (provider prefix kept) and takes precedence over Capability, so the
+	// answer can be provider-scoped.
+	CapabilityRoute func(routeModel string) bool
 	// Reader performs the actual vision-engine reads (nil → strip path).
 	Reader ImageReader
 	// Resolve returns the engine to use; when nil, the bridge falls back to
@@ -230,7 +234,13 @@ func (b *Bridge) MaybeBridge(ctx context.Context, routeModel string, body []byte
 	// 2. Vision-capable model → passthrough (never bridged). The lookup
 	// receives the bare model id (provider prefix stripped; the injected
 	// source normalizes further as needed).
-	if b.Capability != nil && b.Capability(stripProviderPrefix(routeModel)) {
+	capable := false
+	if b.CapabilityRoute != nil {
+		capable = b.CapabilityRoute(routeModel)
+	} else if b.Capability != nil {
+		capable = b.Capability(stripProviderPrefix(routeModel))
+	}
+	if capable {
 		return body, stats
 	}
 

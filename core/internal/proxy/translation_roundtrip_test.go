@@ -116,7 +116,7 @@ func TestMuseSparkChatClientStreamingGetsChunks(t *testing.T) {
 
 // P18: an explicit client output cap is forwarded unchanged; the 256k default
 // only fills an absent limit.
-func TestMuseSparkBumpBeforeGuardAndRespectsClient(t *testing.T) {
+func TestMuseSparkClientLimitRespectedAbsentStaysAbsent(t *testing.T) {
 	up := &responsesOnlyUpstream{}
 	h := museHarness(t, up, museReply, museSSE)
 	body := `{"model":"muse-spark-1.2-contributor","max_tokens":32000,"messages":[{"role":"user","content":"hi"}]}`
@@ -138,8 +138,10 @@ func TestMuseSparkBumpBeforeGuardAndRespectsClient(t *testing.T) {
 	}
 	var sent2 map[string]any
 	_ = json.Unmarshal([]byte(up2.body), &sent2)
-	if sent2["max_output_tokens"] != float64(256000) {
-		t.Fatalf("absent limit must default to 256000, got %v", sent2["max_output_tokens"])
+	// Facts registry (Task 29): the hard-coded 256000 default is gone; an
+	// absent limit stays absent and the upstream default applies.
+	if v, present := sent2["max_output_tokens"]; present {
+		t.Fatalf("absent limit must stay absent, got %v", v)
 	}
 }
 

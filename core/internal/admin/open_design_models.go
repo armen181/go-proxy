@@ -109,7 +109,7 @@ func buildOpenDesignModelViews(models []upstream.Model) []openDesignModelView {
 		if pub, ok := pricing.OpenDesignPublishedMultiplier(m.ID); ok {
 			v.PublishedMultiplier = pub
 		}
-		if cw := config.ContextWindowFor(m.ID); cw > 0 {
+		if cw := config.FactsFor(config.ProviderOpenDesign, m.ID).ContextWindow; cw > 0 {
 			v.ContextWindow = cw
 		}
 		if row, ok := byKey[pricing.ModelKey(m.ID)]; ok {
