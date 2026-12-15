@@ -1872,17 +1872,38 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// maxStatsHours caps every hours/minutes window (400 days): larger values
+// would overflow time.Duration and produce absurd bucket lists.
+const maxStatsHours = 24 * 400
+
+// clampedQueryInt parses a window query value. Values above max, negative
+// values and values overflowing int (ErrRange) all clamp to max; a value that
+// is not a number at all returns ok=false (the caller's default applies).
+func clampedQueryInt(raw string, max int) (int, bool) {
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return max, true
+		}
+		return 0, false
+	}
+	if n < 0 || n > max {
+		return max, true
+	}
+	return n, true
+}
+
 // statsSince is the window start for a stats query: `?minutes=N` (N > 0)
 // when given, else `?hours=N` (default 24h). Zero time = all history.
 func statsSince(q url.Values, now time.Time) time.Time {
 	if v := q.Get("minutes"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+		if parsed, ok := clampedQueryInt(v, maxStatsHours*60); ok && parsed > 0 {
 			return now.Add(-time.Duration(parsed) * time.Minute)
 		}
 	}
 	hours := 24
 	if v := q.Get("hours"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
+		if parsed, ok := clampedQueryInt(v, maxStatsHours); ok {
 			hours = parsed
 		}
 	}
@@ -1935,7 +1956,7 @@ func (s *Server) handleStatsTimeseries(w http.ResponseWriter, r *http.Request) {
 	model := q.Get("model")
 	hours := 24
 	if v := q.Get("hours"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
+		if parsed, ok := clampedQueryInt(v, maxStatsHours); ok {
 			hours = parsed
 		}
 	}
