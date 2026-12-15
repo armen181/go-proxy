@@ -297,7 +297,8 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 	}
 	var latencySum int64
 	cacheObservedInput, cacheObservedRead := 0, 0
-	users := map[string]int{} // user id -> index in s.Users
+	users := map[string]int{}            // user id -> index in s.Users
+	userNameAt := map[string]time.Time{} // user id -> time of the name kept
 	for i := range recs {
 		rec := &recs[i]
 		if !q.Since.IsZero() && rec.Time.Before(q.Since) {
@@ -312,8 +313,11 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 				users[rec.UserID] = len(s.Users)
 				s.Users = append(s.Users, UserRef{UserID: rec.UserID})
 			}
-			if rec.UserName != "" {
+			// Keep the NEWEST name by record time (a rename leaves older
+			// records with the old name); do not rely on slice order.
+			if rec.UserName != "" && !rec.Time.Before(userNameAt[rec.UserID]) {
 				s.Users[users[rec.UserID]].UserName = rec.UserName
+				userNameAt[rec.UserID] = rec.Time
 			}
 		}
 		if q.UserID != "" && rec.UserID != q.UserID {
