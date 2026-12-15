@@ -2155,15 +2155,25 @@ func (s *sniffReader) Read(p []byte) (int, error) {
 		}
 		// Re-parse on every read: the usage chunk only shows up once the
 		// stream progresses. Parsing once at 256 bytes misses it.
-		if len(s.buf) >= 256 {
-			tokens := parseUsageTokens(s.buf)
-			if tokens.Reported || tokens.Input > 0 || tokens.Output > 0 || tokens.Total > 0 ||
-				tokens.Cached > 0 || tokens.CacheWrite > 0 {
-				s.tokens = tokens
-			}
+		if len(s.buf) >= 256 || err != nil {
+			s.parse()
 		}
 	}
+	// A reply shorter than 256 bytes is only parsed once the stream ends
+	// (err != nil at EOF), so tiny replies still record their usage.
+	if err != nil && len(s.buf) < 256 && n == 0 {
+		s.parse()
+	}
 	return n, err
+}
+
+// parse extracts usage from the buffered tail and keeps it when it found any.
+func (s *sniffReader) parse() {
+	tokens := parseUsageTokens(s.buf)
+	if tokens.Reported || tokens.Input > 0 || tokens.Output > 0 || tokens.Total > 0 ||
+		tokens.Cached > 0 || tokens.CacheWrite > 0 {
+		s.tokens = tokens
+	}
 }
 
 // writeUpstreamError passes an upstream error response through unchanged
