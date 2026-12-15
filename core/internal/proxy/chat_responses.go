@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
 // newRespID mints an OpenAI-shaped id with the given prefix (resp_/msg_/fc_).
@@ -408,7 +409,9 @@ func translateChatStreamToResponses(dst io.Writer, src io.Reader, model string) 
 	sawUpstreamError := false
 	upstreamErrMsg := ""
 
-	flushToolDones := func() {
+	// flushToolDones closes every started function call with the given item
+	// status ("completed", or "incomplete" when the stream was truncated).
+	flushToolDones := func(status string) {
 		for _, tkey := range toolOrder {
 			tc := tools[tkey]
 			if !tc.added {
@@ -420,7 +423,7 @@ func translateChatStreamToResponses(dst io.Writer, src io.Reader, model string) 
 				"call_id":   tc.id,
 				"name":      tc.name,
 				"arguments": tc.args.String(),
-				"status":    "completed",
+				"status":    status,
 			}
 			ev.emitJSON("response.output_item.done", map[string]any{
 				"type":            "response.output_item.done",
@@ -432,15 +435,23 @@ func translateChatStreamToResponses(dst io.Writer, src io.Reader, model string) 
 		}
 	}
 
-	sc := &lineScanner{r: src}
-	sc.scan(func(line string) bool {
+	// sawDone records the upstream's [DONE] sentinel; together with
+	// finish_reason and the read error it tells a complete stream from a
+	// truncated one.
+	sawDone := false
+	_, readErr := upstream.ScanLines(src, func(line string) bool {
 		if line == "[DONE]" || strings.HasPrefix(line, "[DONE]") {
+			sawDone = true
 			return false
 		}
 		payload := line
 		if strings.HasPrefix(line, "data:") {
 			payload = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if payload == "[DONE]" || payload == "" {
+			if payload == "[DONE]" {
+				sawDone = true
+				return false
+			}
+			if payload == "" {
 				return false
 			}
 		}
@@ -684,7 +695,33 @@ func translateChatStreamToResponses(dst io.Writer, src io.Reader, model string) 
 		})
 		finals = append(finals, finalItem{idx: msgIndex, item: msgItem})
 	}
-	flushToolDones()
+	// A stream that ends (or fails) before its finish_reason or [DONE] is a
+	// truncation. It must never be reported as response.completed: the client
+	// would treat a half-written tool call or answer as final.
+	truncated := !sawUpstreamError && (readErr != nil || (finishReason == "" && !sawDone))
+	if truncated {
+		log.Printf("proxy: chat->responses upstream stream truncated for model %s (read error: %v)", model, readErr)
+		flushToolDones("incomplete")
+		ev.emitJSON("response.failed", map[string]any{
+			"type":            "response.failed",
+			"sequence_number": ev.seq,
+			"response": map[string]any{
+				"id":         respID,
+				"object":     "response",
+				"created_at": createdAt,
+				"model":      model,
+				"status":     "failed",
+				"output":     finalOutput(),
+				"usage":      responsesUsage(tokens),
+				"error": map[string]any{
+					"code":    "upstream_stream_truncated",
+					"message": "upstream stream ended before the response completed",
+				},
+			},
+		})
+		return tokens
+	}
+	flushToolDones("completed")
 
 	if sawUpstreamError {
 		// Surface the failure honestly: a response.failed event carries the

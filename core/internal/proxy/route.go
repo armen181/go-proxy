@@ -1753,8 +1753,7 @@ func assembleCommandChatCompletion(r io.Reader, model string, toolNames map[stri
 	var toolCalls []map[string]any
 	var errMsg string
 
-	sc := &lineScanner{r: r}
-	sc.scan(func(line string) bool {
+	_, readErr := upstream.ScanLines(r, func(line string) bool {
 		for _, ev := range conv.FeedLine(line) {
 			if e, ok := ev["error"].(map[string]any); ok {
 				errMsg = strAny(e["message"])
@@ -1813,6 +1812,11 @@ func assembleCommandChatCompletion(r io.Reader, model string, toolNames map[stri
 			usage = chatUsageToTokens(u)
 		}
 	}
+	if errMsg == "" && readErr != nil {
+		// The gateway stream broke before its finish event. Reporting it as a
+		// clean stop would present a cut-off answer as complete.
+		errMsg = "upstream stream read failed: " + readErr.Error()
+	}
 	if errMsg != "" {
 		return nil, store.Tokens{}, errMsg
 	}
@@ -1868,6 +1872,8 @@ type commandToSSEReader struct {
 	conv    *upstream.CommandStreamConverter
 	// frames is the queue of pre-rendered SSE frames pending delivery.
 	frames []string
+	// scanFrom is the offset into partial already known to hold no newline.
+	scanFrom int
 	// errMsg is a mid-stream gateway error (emitted as an error frame before
 	// the stream ends, codex-router relay.mjs:138-151).
 	errMsg string
@@ -1909,6 +1915,12 @@ func (r *commandToSSEReader) Read(p []byte) (int, error) {
 		if n > 0 {
 			r.ingest(chunk[:n])
 		}
+		if r.errMsg != "" {
+			// A gateway error line or an oversized line ended the stream: stop
+			// reading upstream so nothing that follows can be converted.
+			r.drain()
+			continue
+		}
 		if err == io.EOF {
 			r.drain()
 			continue // loop back: pending now has the terminal frames
@@ -1931,14 +1943,22 @@ func (r *commandToSSEReader) Read(p []byte) (int, error) {
 // ingest feeds one upstream chunk into the partial-line buffer and the
 // converter, queueing any produced frames.
 func (r *commandToSSEReader) ingest(chunk []byte) {
+	if r.errMsg != "" {
+		return
+	}
 	r.partial = append(r.partial, chunk...)
 	for {
-		idx := bytes.IndexByte(r.partial, '\n')
+		// scanFrom skips bytes already known to hold no newline, so a long
+		// line is scanned once rather than once per 4KB chunk.
+		idx := bytes.IndexByte(r.partial[r.scanFrom:], '\n')
 		if idx < 0 {
+			r.scanFrom = len(r.partial)
 			break
 		}
-		line := strings.TrimSpace(string(r.partial[:idx]))
-		r.partial = r.partial[idx+1:]
+		end := r.scanFrom + idx
+		line := strings.TrimSpace(string(r.partial[:end]))
+		r.partial = r.partial[end+1:]
+		r.scanFrom = 0
 		if line == "" {
 			continue
 		}
@@ -1950,6 +1970,12 @@ func (r *commandToSSEReader) ingest(chunk []byte) {
 			r.partial = nil
 			return
 		}
+	}
+	if len(r.partial) > upstream.MaxStreamLine {
+		// One line without a newline past the cap: a broken or hostile
+		// upstream. Fail the stream rather than buffer without bound.
+		r.errMsg = upstream.ErrLineTooLong.Error()
+		r.partial = nil
 	}
 }
 
@@ -2073,79 +2099,66 @@ func intAny(v any) int {
 	}
 }
 
-// lineScanner splits an io.Reader into lines, calling fn per non-empty
-// trimmed line. It returns true as soon as fn returns true.
-type lineScanner struct {
-	r   io.Reader
-	buf []byte
-}
+// sniffWindow is how much of a reply the sniffer keeps at each end: the first
+// sniffWindow bytes (Anthropic message_start and any early usage) and the last
+// sniffWindow bytes (the final usage of a chat, Responses or SSE reply).
+const sniffWindow = 64 << 10
 
-func (s *lineScanner) scan(fn func(line string) bool) bool {
-	if s == nil || s.r == nil {
-		return false
-	}
-	chunk := make([]byte, 4096)
-	for {
-		n, err := s.r.Read(chunk)
-		s.buf = append(s.buf, chunk[:n]...)
-		for {
-			idx := bytes.IndexByte(s.buf, '\n')
-			if idx < 0 {
-				break
-			}
-			line := strings.TrimSpace(string(s.buf[:idx]))
-			s.buf = s.buf[idx+1:]
-			if line == "" {
-				continue
-			}
-			if fn(line) {
-				return true
-			}
-		}
-		if err != nil {
-			return false
-		}
-	}
-}
-
-// sniffReader wraps an io.Reader, buffering a prefix to parse token usage
-// (estimator data only — Section 5.5).
+// sniffReader forwards a reply unchanged while recording its usage. It keeps a
+// head and a tail window and parses them once, when the reply ends (EOF or a
+// read error), so a reply of any size is sniffed in one pass with no per-read
+// re-parse. A reply shorter than sniffWindow is parsed whole.
 type sniffReader struct {
 	r      io.Reader
-	buf    []byte
+	head   []byte
+	tail   []byte
+	total  int
+	parsed bool
 	tokens store.Tokens
 }
 
 func (s *sniffReader) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
 	if n > 0 {
-		// Sliding TAIL window: usage (incl. cached tokens) arrives in the
-		// final SSE chunk / end of the JSON body, so keep the last 64 KB, not
-		// the first. (The old head window froze at 64 KB — once len(buf) hit
-		// the cap the append guard `len(buf) < head` stayed false forever and
-		// usage beyond 64 KB was never parsed, silently zeroing token counts
-		// and per-user budget enforcement for every non-trivial response.)
-		s.buf = append(s.buf, p[:n]...)
-		if len(s.buf) > 64*1024 {
-			s.buf = s.buf[len(s.buf)-64*1024:]
-		}
-		// Re-parse on every read: the usage chunk only shows up once the
-		// stream progresses. Parsing once at 256 bytes misses it.
-		if len(s.buf) >= 256 || err != nil {
-			s.parse()
-		}
+		s.observe(p[:n])
 	}
-	// A reply shorter than 256 bytes is only parsed once the stream ends
-	// (err != nil at EOF), so tiny replies still record their usage.
-	if err != nil && len(s.buf) < 256 && n == 0 {
+	if err != nil && !s.parsed {
 		s.parse()
 	}
 	return n, err
 }
 
-// parse extracts usage from the buffered tail and keeps it when it found any.
+// observe appends one chunk to the head window and the sliding tail window.
+func (s *sniffReader) observe(b []byte) {
+	s.total += len(b)
+	if room := sniffWindow - len(s.head); room > 0 {
+		k := min(room, len(b))
+		s.head = append(s.head, b[:k]...)
+	}
+	s.tail = append(s.tail, b...)
+	// Trim lazily: let the tail grow to twice the window, then keep the last
+	// window, so the copy cost is amortized instead of per read.
+	if len(s.tail) > 2*sniffWindow {
+		s.tail = append(s.tail[:0:0], s.tail[len(s.tail)-sniffWindow:]...)
+	}
+}
+
+// parse extracts usage once the reply has ended. A whole reply is parsed from
+// the head. A larger one folds the head (early usage) and the tail (final
+// usage) together, the tail winning for any counter it reports.
 func (s *sniffReader) parse() {
-	tokens := parseUsageTokens(s.buf)
+	s.parsed = true
+	var tokens store.Tokens
+	if s.total <= len(s.head) {
+		tokens = parseUsageTokens(s.head)
+	} else {
+		tokens = parseUsageTokens(s.head)
+		if tail, ok := parseTailUsage(s.tail); ok {
+			tokens = mergeUsage(tokens, tail)
+		} else {
+			tokens = mergeUsage(tokens, parseUsageTokens(s.tail))
+		}
+	}
 	if tokens.Reported || tokens.Input > 0 || tokens.Output > 0 || tokens.Total > 0 ||
 		tokens.Cached > 0 || tokens.CacheWrite > 0 {
 		s.tokens = tokens

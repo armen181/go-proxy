@@ -616,8 +616,7 @@ func (c *CommandClient) probeModel(ctx context.Context, key, slug string) bool {
 	// A model is available only when the stream contains a finish event
 	// (filters out 200-with-error streams).
 	conv := &CommandStreamConverter{}
-	sc := &commandLineScanner{r: resp.Body}
-	sc.scan(func(line string) bool {
+	_, _ = ScanLines(resp.Body, func(line string) bool {
 		conv.FeedLine(line)
 		return conv.Finished()
 	})
@@ -672,37 +671,59 @@ func (c *CommandClient) Do(req *http.Request) (*http.Response, error) {
 	return c.http.Do(req)
 }
 
-// commandLineScanner splits an io.Reader into lines, calling fn per
-// non-empty trimmed line. It returns true as soon as fn returns true.
-type commandLineScanner struct {
-	r   io.Reader
-	buf []byte
-}
+// MaxStreamLine caps one NDJSON line of a gateway stream. The cap is per line,
+// never per stream: a stream may run for hours and carry gigabytes in total.
+// 16 MiB is about 30x the largest real line seen (a tool call whose arguments
+// carry a few hundred KB of file content) and bounds the memory one hostile or
+// broken upstream can pin per request.
+const MaxStreamLine = 16 << 20
 
-func (s *commandLineScanner) scan(fn func(line string) bool) bool {
-	if s == nil || s.r == nil {
-		return false
+// ErrLineTooLong is returned by ScanLines when one line exceeds MaxStreamLine.
+var ErrLineTooLong = errors.New("upstream stream line exceeds 16 MiB")
+
+// ScanLines splits r into lines and calls fn with each non-empty trimmed line
+// until fn returns true (stopped). A read error or EOF in the middle of a line
+// still delivers that trailing partial line to fn before returning, so a final
+// record without a newline is never dropped. The returned error is the read
+// error (io.EOF is reported as nil) or ErrLineTooLong.
+func ScanLines(r io.Reader, fn func(line string) bool) (bool, error) {
+	if r == nil {
+		return false, nil
 	}
 	chunk := make([]byte, 4096)
+	var buf []byte
+	scanned := 0 // bytes of buf already known to hold no newline
 	for {
-		n, err := s.r.Read(chunk)
-		s.buf = append(s.buf, chunk[:n]...)
+		n, readErr := r.Read(chunk)
+		buf = append(buf, chunk[:n]...)
 		for {
-			idx := indexByte(s.buf, '\n')
+			idx := bytes.IndexByte(buf[scanned:], '\n')
 			if idx < 0 {
+				scanned = len(buf)
 				break
 			}
-			line := strings.TrimSpace(string(s.buf[:idx]))
-			s.buf = s.buf[idx+1:]
+			end := scanned + idx
+			line := strings.TrimSpace(string(buf[:end]))
+			buf = buf[end+1:]
+			scanned = 0
 			if line == "" {
 				continue
 			}
 			if fn(line) {
-				return true
+				return true, nil
 			}
 		}
-		if err != nil {
-			return false
+		if len(buf) > MaxStreamLine {
+			return false, ErrLineTooLong
+		}
+		if readErr != nil {
+			if line := strings.TrimSpace(string(buf)); line != "" && fn(line) {
+				return true, nil
+			}
+			if errors.Is(readErr, io.EOF) {
+				return false, nil
+			}
+			return false, readErr
 		}
 	}
 }
