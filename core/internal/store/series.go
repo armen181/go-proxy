@@ -2,6 +2,7 @@ package store
 
 import (
 	"math"
+	"sort"
 	"time"
 )
 
@@ -63,13 +64,45 @@ func BucketFor(hours int) time.Duration {
 	return time.Duration(math.Ceil(float64(hours)*60/48)) * time.Minute
 }
 
-// alignDown returns the start of the bucket containing t. Buckets align to
-// the server's local clock, so daily bars start at local midnight.
+// alignDown returns the start of the bucket containing t. Buckets of one hour
+// or longer align to the server's local clock (daily bars start at local
+// midnight, hourly at the local hour) and the local offset is taken at the
+// bucket boundary itself, so DST changes do not drift the bars. Shorter
+// buckets align to the UTC grid: a half-hour or 45-minute offset zone must
+// not move 2-minute buckets onto odd minutes.
 func alignDown(t time.Time, size time.Duration) time.Time {
-	_, off := t.In(time.Local).Zone()
 	sec := int64(size / time.Second)
-	u := t.Unix() + int64(off)
-	return time.Unix((u-((u%sec)+sec)%sec)-int64(off), 0).UTC()
+	if size < time.Hour {
+		return time.Unix(t.Unix()-floorMod(t.Unix(), sec), 0).UTC()
+	}
+	_, off := t.In(time.Local).Zone()
+	start := alignLocal(t.Unix(), int64(off), sec)
+	// The offset in force at the candidate start may differ (DST): realign
+	// with that offset so the boundary is the local-clock boundary.
+	if _, off2 := time.Unix(start, 0).In(time.Local).Zone(); off2 != off {
+		start = alignLocal(t.Unix(), int64(off2), sec)
+	}
+	return time.Unix(start, 0).UTC()
+}
+
+// alignLocal floors unix to a multiple of sec on the local clock whose UTC
+// offset is off seconds.
+func alignLocal(unix, off, sec int64) int64 {
+	u := unix + off
+	return u - floorMod(u, sec) - off
+}
+
+// floorMod is the non-negative remainder of a / m (m > 0) with floor
+// semantics, so instants before the Unix epoch align correctly.
+func floorMod(a, m int64) int64 {
+	return ((a % m) + m) % m
+}
+
+// nextBucketStart returns the start of the bucket after the one starting at
+// b. It floors b+1.5 buckets, which lands on b+1 bucket on every grid even
+// when a DST change makes the local day 23 or 25 hours long.
+func nextBucketStart(b time.Time, size time.Duration) time.Time {
+	return alignDown(b.Add(size+size/2), size)
 }
 
 func (q SeriesQuery) matches(rec *RequestRecord) bool {
@@ -107,15 +140,22 @@ func BuildSeries(recs []RequestRecord, q SeriesQuery) *Series {
 		return out
 	}
 	start := alignDown(since, q.Bucket)
-	for b := start; b.Before(q.Until); b = b.Add(q.Bucket) {
+	for b := start; b.Before(q.Until); {
 		out.Buckets = append(out.Buckets, SeriesBucket{Time: b})
+		next := nextBucketStart(b, q.Bucket)
+		if !next.After(b) { // defensive: alignment must always advance
+			break
+		}
+		b = next
 	}
 	for i := range recs {
 		rec := &recs[i]
 		if rec.Time.Before(since) || !rec.Time.Before(q.Until) || !q.matches(rec) {
 			continue
 		}
-		idx := int(rec.Time.Sub(start) / q.Bucket)
+		// Buckets are not uniform across a DST change, so find the bucket by
+		// its start time rather than by dividing the offset by the size.
+		idx := sort.Search(len(out.Buckets), func(i int) bool { return out.Buckets[i].Time.After(rec.Time) }) - 1
 		if idx < 0 || idx >= len(out.Buckets) {
 			continue
 		}
