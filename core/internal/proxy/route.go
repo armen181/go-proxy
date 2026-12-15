@@ -442,7 +442,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		rtw = &respTeeWriter{ResponseWriter: w}
 		w = rtw
 	}
-	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, w, body, path, style, cands, model, translatedToChat)
+	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, w, body, path, style, cands, model, translatedToChat, pinnedProvider(routeModel))
 	rec.AccountID = accountID
 	// Record which provider group served the request (the picked account's
 	// owning group; "" when the request resolved through flat routing).
@@ -815,13 +815,13 @@ func newRequestID() string {
 // forwardWithRetry runs the retry state machine across the candidate chain and
 // returns the final response status, the account used, the last error (if any)
 // and any parsed token usage.
-func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, body []byte, path string, style upstream.AuthStyle, candidates []string, model string, translatedToChat bool) (int, string, error, store.Tokens) {
-	return s.forwardWithRetryMethod(ctx, w, body, path, http.MethodPost, style, candidates, model, translatedToChat)
+func (s *Server) forwardWithRetry(ctx context.Context, w http.ResponseWriter, body []byte, path string, style upstream.AuthStyle, candidates []string, model string, translatedToChat bool, home config.ProviderKind) (int, string, error, store.Tokens) {
+	return s.forwardWithRetryMethod(ctx, w, body, path, http.MethodPost, style, candidates, model, translatedToChat, home)
 }
 
 // forwardWithRetryMethod is forwardWithRetry with an explicit method (replays
 // reuse the captured method).
-func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat bool) (int, string, error, store.Tokens) {
+func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat bool, home config.ProviderKind) (int, string, error, store.Tokens) {
 	var lastErr error
 	classRetries := 0
 
@@ -863,21 +863,26 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// "all accounts exhausted" error instead of a raw upstream limit body.
 	sawLimit := false
 	lastAcct := ""
-	// firstProvider is the provider the chain starts with (the pinned one for
-	// /open-design/v1, /opencode-go/v1, /commandcode/v1). Accounts of other
-	// providers form the fallback tier (router: crossProviderFailover).
-	var firstProvider config.ProviderKind
+	// An account already benched anywhere in the chain counts: the chain is
+	// rotated so the router's pick leads, so a benched pinned account may
+	// only come up after the fallback accounts have answered.
 	for _, id := range candidates {
-		if a, ok := s.opts.Accounts.Get(id); ok {
-			firstProvider = a.Provider
+		if a, ok := s.opts.Accounts.Get(id); ok && a.Enabled && !a.Invalid && time.Now().Before(a.CooldownUntil) {
+			sawLimit = true
 			break
 		}
 	}
+	// home is the provider the request is pinned to (/open-design/v1,
+	// /opencode-go/v1, /commandcode/v1; "" for unpinned ids). It comes from
+	// the route, never from the chain order: once the pinned account is
+	// benched, the chain leads with a fallback-tier account. Accounts of other
+	// providers form the fallback tier (router: crossProviderFailover).
+	//
 	// canServe filters what a provider cannot carry: the Command Code gateway
 	// converter speaks OpenAI chat only, so an Anthropic /v1/messages request
-	// never falls back to it (a Command Code-pinned request still goes there).
+	// never goes to it unless the client pinned Command Code itself.
 	canServe := func(a accounts.Account) bool {
-		return !(path == "/v1/messages" && a.Provider == config.ProviderCommandCode && firstProvider != config.ProviderCommandCode)
+		return !(path == "/v1/messages" && a.Provider == config.ProviderCommandCode && home != config.ProviderCommandCode)
 	}
 	// hasMore reports whether a later candidate can still be tried now. The
 	// router snapshot may lag the registry by a moment, so eligibility is
@@ -926,7 +931,15 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				sendBody = nb
 			}
 		}
-		resp, err := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, style)
+		// OpenCode's Anthropic endpoint authenticates with x-api-key +
+		// anthropic-version, whatever route the request came in on (an
+		// /open-design/v1/messages request falling back to OpenCode arrives
+		// with the Bearer style).
+		acctStyle := style
+		if acct.Provider == config.ProviderOpenCode && path == "/v1/messages" {
+			acctStyle = upstream.AuthXAPIKey
+		}
+		resp, err := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
 		if err != nil {
 			// A malformed client body is not an upstream failure: it does not
 			// depend on the account, so failover cannot help and a 502 would
@@ -1017,8 +1030,10 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		}
 
 		// A fallback provider that does not carry this model is skipped
-		// without a bench: the account itself is fine.
-		if acct.Provider != firstProvider && upstream.IsModelNotFound(uerr) {
+		// without a bench: the account itself is fine. When it was the last
+		// option after limits, the client gets the clear all-exhausted
+		// message (the model does exist on the pinned provider).
+		if acct.Provider != home && upstream.IsModelNotFound(uerr) && (hasMore(i) || sawLimit) {
 			s.logf("account %s (%s) does not serve %s; trying the next provider", acctID, acct.Provider, model)
 			continue
 		}
@@ -3140,12 +3155,24 @@ func eligibleNow(acct accounts.Account, now time.Time) bool {
 	return acct.Enabled && !acct.Invalid && !now.Before(acct.CooldownUntil)
 }
 
+// maxBench caps any bench: a stated reset months away is more likely bogus
+// (or echoed text) than real, and an over-long bench is invisible downtime.
+const maxBench = 35 * 24 * time.Hour
+
 // benchUntil decides how long an account that answered with a quota or rate
 // limit stays out of rotation. In order: the reset time the provider states
 // in the error ("quota resets at <RFC3339>"), Retry-After, the account's own
 // quota reset (authoritative providers only), else 1h for an exhausted quota
 // and 60s for a rate limit.
 func benchUntil(e *upstream.Error, acct accounts.Account, kind upstream.LimitKind, now time.Time) time.Time {
+	until := benchUntilUncapped(e, acct, kind, now)
+	if limit := now.Add(maxBench); until.After(limit) {
+		return limit
+	}
+	return until
+}
+
+func benchUntilUncapped(e *upstream.Error, acct accounts.Account, kind upstream.LimitKind, now time.Time) time.Time {
 	for _, src := range []string{e.Message, e.Raw} {
 		if t, ok := upstream.ParseResetTime(src); ok && t.After(now) {
 			return t
@@ -3189,4 +3216,18 @@ func bareModelBody(body []byte) []byte {
 		return body
 	}
 	return nb
+}
+
+// pinnedProvider reports the provider a scoped model id pins
+// ("open-design/…", "opencode-go/…", "commandcode/…"); "" for bare ids.
+func pinnedProvider(routeModel string) config.ProviderKind {
+	switch {
+	case strings.HasPrefix(routeModel, "commandcode/"):
+		return config.ProviderCommandCode
+	case strings.HasPrefix(routeModel, "opencode-go/"):
+		return config.ProviderOpenCode
+	case strings.HasPrefix(routeModel, "open-design/"):
+		return config.ProviderOpenDesign
+	}
+	return ""
 }

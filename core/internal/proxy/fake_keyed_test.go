@@ -143,3 +143,7 @@ func (h *failoverHarness) post(t *testing.T, path, body string) (int, string, ht
 	}
 	return resp.StatusCode, b.String(), resp.Header
 }
+
+func accountsAccountForTest() accounts.Account {
+	return accounts.Account{ID: "x", Enabled: true, Provider: config.ProviderOpenDesign}
+}
