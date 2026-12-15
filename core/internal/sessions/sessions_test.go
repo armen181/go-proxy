@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"github.com/goproxy/goproxy-core/internal/peak"
 	"path/filepath"
 	"testing"
 	"time"
@@ -111,5 +112,31 @@ func TestPausedAttemptMarksWaitingWithoutCounting(t *testing.T) {
 	v := r.Get("s")
 	if v.Requests != 1 || !v.LastPaused.Equal(t0.Add(time.Minute)) || !v.LastSeen.Equal(t0.Add(time.Minute)) {
 		t.Fatalf("paused attempt: %+v", v)
+	}
+}
+
+func TestCustomPauseWindowsPerSessionInheritedBySubagents(t *testing.T) {
+	r := New("")
+	r.Observe(Request{ID: "parent", Time: t0})
+	r.Observe(Request{ID: "child", ParentID: "parent", Time: t0})
+	if w := r.PauseWindows("child", "parent"); w != nil {
+		t.Fatalf("no custom windows yet, got %v", w)
+	}
+	win := []peak.WindowSpec{{Days: []string{"tue"}, From: "08:00", To: "08:05"}}
+	if !r.SetPauseWindows("parent", win) {
+		t.Fatal("set on known session")
+	}
+	if got := r.PauseWindows("child", "parent"); len(got) != 1 || got[0].From != "08:00" {
+		t.Fatalf("child must inherit parent's custom hours, got %v", got)
+	}
+	if v := r.Get("parent"); len(v.PauseWindows) != 1 {
+		t.Fatalf("view lacks custom hours: %+v", v)
+	}
+	r.SetPauseWindows("parent", nil) // back to the default schedule
+	if w := r.PauseWindows("parent", ""); w != nil {
+		t.Fatalf("cleared, got %v", w)
+	}
+	if r.SetPauseWindows("nope", win) {
+		t.Fatal("unknown session must return false")
 	}
 }

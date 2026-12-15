@@ -20,7 +20,8 @@ const maxCacheCaptureBytes = 64 << 20
 // normalized request identity. Only non-streaming requests with a 2xx JSON
 // response are cached (M1: "cache identical requests to avoid re-billing
 // upstream"). It is safe for concurrent use.
-type ResponseCache struct {	mu      sync.Mutex
+type ResponseCache struct {
+	mu      sync.Mutex
 	max     int64 // total byte cap of cached bodies
 	used    int64
 	entries map[[32]byte]*list.Element

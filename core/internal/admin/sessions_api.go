@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -20,6 +21,42 @@ type sessionView struct {
 	CacheHitPct *float64 `json:"cacheHitPct,omitempty"`
 	Waiting     bool     `json:"waiting"`
 	Blocked     bool     `json:"blocked"`
+	// PauseHours is the schedule that pauses this session: its own hours
+	// (custom) or the global peak schedule, with its status now.
+	PauseHours pauseHoursView `json:"pauseHours"`
+}
+
+type pauseHoursView struct {
+	Custom    bool              `json:"custom"`
+	Windows   []peak.WindowSpec `json:"windows"`
+	Active    bool              `json:"active"`
+	WindowEnd time.Time         `json:"windowEnd,omitempty"`
+	NextStart time.Time         `json:"nextStart,omitempty"`
+	NextEnd   time.Time         `json:"nextEnd,omitempty"`
+}
+
+// sessionSchedule returns the schedule pausing a session: its own hours
+// (or its parent's), else the global one.
+func (s *Server) sessionSchedule(id, parentID string) (peak.Schedule, bool) {
+	if w := s.opts.Sessions.PauseWindows(id, parentID); len(w) > 0 {
+		if sched, err := peak.Parse(w, nil); err == nil {
+			return sched, true
+		}
+	}
+	if s.opts.PeakSchedule == nil {
+		return peak.Schedule{}, false
+	}
+	return s.opts.PeakSchedule(), false
+}
+
+func hoursView(sched peak.Schedule, custom bool, now time.Time) pauseHoursView {
+	v := pauseHoursView{Custom: custom, Windows: sched.Specs}
+	if v.Windows == nil {
+		v.Windows = []peak.WindowSpec{}
+	}
+	v.Active, v.WindowEnd = sched.Active(now)
+	v.NextStart, v.NextEnd = sched.Next(now)
+	return v
 }
 
 type peakView struct {
@@ -57,7 +94,9 @@ func (s *Server) sessionViews(now time.Time) ([]sessionView, peakView) {
 			pct := float64(int(1000*float64(v.CachedTokens)/float64(v.InputTokens))) / 10
 			sv.CacheHitPct = &pct
 		}
-		sv.Waiting = pv.Active && s.opts.Sessions.PausePeak(v.ID, v.ParentID) &&
+		sched, custom := s.sessionSchedule(v.ID, v.ParentID)
+		sv.PauseHours = hoursView(sched, custom, now)
+		sv.Waiting = sv.PauseHours.Active && s.opts.Sessions.PausePeak(v.ID, v.ParentID) &&
 			!s.opts.Sessions.Resumed(v.ID, v.ParentID, now) && now.Sub(v.LastPaused) < waitingRecency
 		if s.opts.CacheWatch != nil {
 			_, sv.Blocked = s.opts.CacheWatch.Blocked(v.ID)
@@ -119,24 +158,46 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case action == "" && r.Method == http.MethodPut:
-		var body struct {
-			PausePeak *bool `json:"pausePeak"`
-		}
-		if err := decodeJSON(r, &body); err != nil || body.PausePeak == nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": `body must be {"pausePeak": true|false}`})
+		var body map[string]json.RawMessage
+		if err := decodeJSON(r, &body); err != nil || (body["pausePeak"] == nil && body["pauseWindows"] == nil) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": `body must set "pausePeak" (true|false) and/or "pauseWindows" ([…] or null)`})
 			return
 		}
-		s.opts.Sessions.SetPausePeak(id, *body.PausePeak)
+		if raw, ok := body["pauseWindows"]; ok {
+			var windows []peak.WindowSpec
+			if string(raw) != "null" {
+				if err := json.Unmarshal(raw, &windows); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "pauseWindows: " + err.Error()})
+					return
+				}
+				if _, err := peak.Parse(windows, nil); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+			}
+			s.opts.Sessions.SetPauseWindows(id, windows)
+		}
+		if raw, ok := body["pausePeak"]; ok {
+			var on bool
+			if err := json.Unmarshal(raw, &on); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "pausePeak must be true or false"})
+				return
+			}
+			s.opts.Sessions.SetPausePeak(id, on)
+		}
 		_ = s.opts.Sessions.Flush()
 		s.publish(proxy.EventConfigChanged, "", "session "+id+" peak pause updated")
 		writeJSON(w, http.StatusOK, s.opts.Sessions.Get(id))
 	case action == "resume" && r.Method == http.MethodPost:
-		pv, _, _ := s.peakNow(time.Now())
-		if !pv.Active {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "it is not peak hours now; nothing to resume"})
+		view := s.opts.Sessions.Get(id)
+		sched, _ := s.sessionSchedule(id, view.ParentID)
+		active, end := sched.Active(time.Now())
+		if !active {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "this session is not in its pause hours now; nothing to resume"})
 			return
 		}
-		s.opts.Sessions.ResumeUntil(id, pv.WindowEnd)
+		s.opts.Sessions.ResumeUntil(id, end)
+		pv := peakView{WindowEnd: end}
 		_ = s.opts.Sessions.Flush()
 		s.publish(proxy.EventConfigChanged, "", "session "+id+" resumed for this peak window")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resumedUntil": pv.WindowEnd})

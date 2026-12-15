@@ -260,7 +260,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	} else if paused {
 		if !waitForOffPeak(ctx, end) {
 			if ctx.Err() == nil {
-				writePeakPause(w, end)
+				writePeakPause(w, end, s.pauseLabel(sc))
 			}
 			s.opts.Sessions.Observe(sessions.Request{ID: sc.id, ParentID: sc.parent, Model: model,
 				FirstPrompt: sc.firstPrompt, Time: time.Now(), Paused: true})

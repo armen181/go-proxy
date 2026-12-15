@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/goproxy/goproxy-core/internal/peak"
 )
 
 // Retention is how long an idle session stays listed.
@@ -60,6 +62,9 @@ type View struct {
 	ResumedUntil time.Time `json:"resumedUntil,omitempty"`
 	// LastPaused is the last attempt held back for peak hours.
 	LastPaused time.Time `json:"lastPaused,omitempty"`
+	// PauseWindows are this session's own pause hours (UTC); empty = the
+	// global peak schedule. Subagents inherit their parent's.
+	PauseWindows []peak.WindowSpec `json:"pauseWindows,omitempty"`
 }
 
 type session struct {
@@ -176,6 +181,44 @@ func (r *Registry) SetPausePeak(id string, on bool) bool {
 	}
 	r.dirty = true
 	return true
+}
+
+// SetPauseWindows sets a session's own pause hours (nil/empty = back to the
+// global schedule); false when the session is unknown. Callers validate.
+func (r *Registry) SetPauseWindows(id string, windows []peak.WindowSpec) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.sessions[id]
+	if s == nil {
+		return false
+	}
+	if len(windows) == 0 {
+		s.PauseWindows = nil
+	} else {
+		s.PauseWindows = append([]peak.WindowSpec(nil), windows...)
+	}
+	s.ResumedUntil = time.Time{}
+	r.dirty = true
+	return true
+}
+
+// PauseWindows returns the session's own pause hours, or its parent's for a
+// subagent; nil when it follows the global schedule.
+func (r *Registry) PauseWindows(id, parentID string) []peak.WindowSpec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s := r.sessions[id]; s != nil {
+		if len(s.PauseWindows) > 0 {
+			return append([]peak.WindowSpec(nil), s.PauseWindows...)
+		}
+		if parentID == "" {
+			parentID = s.ParentID
+		}
+	}
+	if p := r.sessions[parentID]; parentID != "" && p != nil && len(p.PauseWindows) > 0 {
+		return append([]peak.WindowSpec(nil), p.PauseWindows...)
+	}
+	return nil
 }
 
 // PausePeak reports whether the session (or, for a subagent, its parent) has

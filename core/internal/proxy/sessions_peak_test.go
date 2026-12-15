@@ -236,3 +236,26 @@ func TestHeldStreamUpstreamErrorBecomesSSEError(t *testing.T) {
 		t.Fatalf("sse error = %q", got)
 	}
 }
+
+// A session's own pause hours override the global schedule (and apply to any
+// model); other sessions keep the global schedule.
+func TestCustomSessionHoursOverrideGlobal(t *testing.T) {
+	never, _ := peak.Parse(nil, nil)
+	h, reg, f := peakHarness(t, never)
+	body := chatWith("glm-5.3", "You are an AI agent running in OpenCode.", "work", false)
+	sessionPost(t, h.ts.URL, "ses_custom", "", body)
+	sessionPost(t, h.ts.URL, "ses_plain", "", body)
+	reg.SetPausePeak("ses_custom", true)
+	reg.SetPausePeak("ses_plain", true)
+	reg.SetPauseWindows("ses_custom", []peak.WindowSpec{{Days: []string{"*"}, From: "00:00", To: "23:59"}})
+	before := f.count()
+	if status, _, _ := sessionPost(t, h.ts.URL, "ses_custom", "", body); status != 429 {
+		t.Fatalf("session with custom hours covering now: status %d, want 429", status)
+	}
+	if status, _, _ := sessionPost(t, h.ts.URL, "ses_plain", "", body); status != 200 {
+		t.Fatalf("session on the (never) global schedule: status %d, want 200", status)
+	}
+	if f.count() != before+1 {
+		t.Fatalf("provider hits %d, want %d", f.count(), before+1)
+	}
+}

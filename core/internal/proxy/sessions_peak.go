@@ -155,14 +155,27 @@ func (s *Server) peakSchedule() (peak.Schedule, bool) {
 	return s.opts.PeakSchedule(), true
 }
 
+// sessionSchedule is the schedule that pauses this session: its own hours
+// when set (custom=true; they apply to any model), else the global peak
+// schedule (DeepSeek models only).
+func (s *Server) sessionSchedule(sc *sessionCtx) (peak.Schedule, bool, bool) {
+	if w := s.opts.Sessions.PauseWindows(sc.id, sc.parent); len(w) > 0 {
+		if sched, err := peak.Parse(w, nil); err == nil {
+			return sched, true, true
+		}
+	}
+	sched, ok := s.peakSchedule()
+	return sched, false, ok
+}
+
 // peakPaused reports whether this request must wait for off-peak, and when
 // the current peak window ends.
 func (s *Server) peakPaused(sc *sessionCtx, model string, now time.Time) (bool, time.Time) {
 	if sc == nil || sc.title || s.opts.Sessions == nil {
 		return false, time.Time{}
 	}
-	sched, ok := s.peakSchedule()
-	if !ok || !sched.Applies(model) {
+	sched, custom, ok := s.sessionSchedule(sc)
+	if !ok || (!custom && !sched.Applies(model)) {
 		return false, time.Time{}
 	}
 	active, end := sched.Active(now)
@@ -196,7 +209,15 @@ func waitForOffPeak(ctx context.Context, end time.Time) bool {
 // writePeakPause answers a paused request as a plain rate limit (opencode
 // then waits Retry-After and retries by itself). The wording must not read
 // like a quota/usage limit, which opencode classifies differently.
-func writePeakPause(w http.ResponseWriter, end time.Time) {
+// pauseLabel names what a session is waiting for, for messages.
+func (s *Server) pauseLabel(sc *sessionCtx) string {
+	if _, custom, _ := s.sessionSchedule(sc); custom {
+		return "this session's pause hours"
+	}
+	return "DeepSeek peak hours"
+}
+
+func writePeakPause(w http.ResponseWriter, end time.Time, label string) {
 	left := time.Until(end)
 	secs := int((left + time.Second - 1) / time.Second)
 	if secs > peakRetryAfter {
@@ -205,8 +226,8 @@ func writePeakPause(w http.ResponseWriter, end time.Time) {
 	if secs < 1 {
 		secs = 1
 	}
-	msg := fmt.Sprintf("Paused for DeepSeek peak hours until %s UTC (%s left). GoProxy lets this session continue automatically after peak.",
-		end.UTC().Format("15:04"), roundDuration(left))
+	msg := fmt.Sprintf("Paused for %s until %s UTC (%s left). GoProxy lets this session continue automatically afterwards.",
+		label, end.UTC().Format("15:04"), roundDuration(left))
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Retry-After", fmt.Sprintf("%d", secs))
 	w.WriteHeader(http.StatusTooManyRequests)
@@ -376,12 +397,12 @@ func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter
 		}
 		if now.Sub(started) > peakStreamHoldMax {
 			b, _ := json.Marshal(map[string]any{"error": map[string]any{"type": "rate_limit_error", "code": "peak_pause",
-				"message": "Paused for DeepSeek peak hours; still waiting after " + roundDuration(now.Sub(started)) + "."}})
+				"message": "Paused for " + s.pauseLabel(sc) + "; still waiting after " + roundDuration(now.Sub(started)) + "."}})
 			fmt.Fprintf(w, "data: %s\n\n", b)
 			flush()
 			return false
 		}
-		if _, err := fmt.Fprintf(w, ": goproxy: paused for DeepSeek peak hours until %s UTC\n\n", until.UTC().Format("15:04")); err != nil {
+		if _, err := fmt.Fprintf(w, ": goproxy: paused for %s until %s UTC\n\n", s.pauseLabel(sc), until.UTC().Format("15:04")); err != nil {
 			return false
 		}
 		flush()

@@ -575,7 +575,7 @@
   // ------------------------------------------------------------------
   // Sessions: opencode sessions of the last 25 hours + "Pause in peak hours"
   // ------------------------------------------------------------------
-  var sessState = { data: null, timer: null, inflight: null, lastFetch: 0, open: {} };
+  var sessState = { data: null, timer: null, inflight: null, lastFetch: 0, open: {}, edit: null };
 
   function fetchSessions() {
     if (sessState.inflight) return sessState.inflight;
@@ -603,9 +603,10 @@
     return true;
   }
 
-  function paintSessions() {
+  function paintSessions(force) {
     var el = $('#sess-body', viewEl);
     if (!el || CURRENT_VIEW !== 'sessions') return;
+    if (sessState.edit && !force) return; // an hours editor is open
     var html = sessionsBodyHTML(sessState.data);
     if (el._fp !== html) { el._fp = html; el.innerHTML = html; }
   }
@@ -691,8 +692,9 @@
   }
 
   function sessionStatus(s, p) {
+    var h = s.pauseHours || p;
     if (s.blocked) return { cls: 'badge-red', text: 'Stopped by cache guard' };
-    if (s.waiting) return { cls: 'badge-amber', text: 'Waiting for off-peak · continues ' + localHM(new Date(p.windowEnd)) };
+    if (s.waiting) return { cls: 'badge-amber', text: (h.custom ? 'Waiting (pause hours)' : 'Waiting for off-peak') + ' \u00b7 continues ' + localHM(new Date(h.windowEnd)) };
     var idle = (Date.now() - new Date(s.lastSeen).getTime()) / 60000;
     if (idle < 10) return { cls: 'badge-green', text: 'Working' };
     return { cls: 'badge-grey', text: 'Idle' };
@@ -731,12 +733,13 @@
     tops.forEach(function (s) {
       var st = sessionStatus(s, p);
       var subs = kids[s.id] || [];
-      var applies = !s.model || modelMatches(s.model, p.models);
+      var hrs = s.pauseHours || { custom: false, windows: p.windows, active: p.active, windowEnd: p.windowEnd };
+      var applies = hrs.custom || !s.model || modelMatches(s.model, p.models);
       var hint;
-      if (!applies) hint = 'Only DeepSeek has peak pricing — this session uses ' + s.model + '.';
-      else if (s.waiting) hint = 'Waiting now; opencode continues by itself at ' + localHM(new Date(p.windowEnd)) + '.';
-      else if (s.pausePeak && p.active) hint = 'Peak hours now — the next request will wait until ' + localHM(new Date(p.windowEnd)) + '.';
-      else hint = 'During peak hours opencode waits and continues by itself afterwards — no need to type “continue”.';
+      if (!applies) hint = 'Only DeepSeek has peak pricing \u2014 this session uses ' + s.model + '. Set custom hours to pause it anyway.';
+      else if (s.waiting) hint = 'Waiting now; opencode continues by itself at ' + localHM(new Date(hrs.windowEnd)) + '.';
+      else if (s.pausePeak && hrs.active) hint = 'Pause hours now \u2014 the next request will wait until ' + localHM(new Date(hrs.windowEnd)) + '.';
+      else hint = 'During its pause hours opencode waits and continues by itself afterwards \u2014 no need to type \u201ccontinue\u201d.';
       html += '<div class="card sess-card' + (s.waiting ? ' is-waiting' : '') + (s.blocked ? ' is-blocked' : '') + '">' +
         '<div class="sess-head"><div class="sess-name" title="' + escapeHtml(s.id) + '">' + escapeHtml(s.name) + '</div>' +
         '<span class="badge ' + st.cls + '">' + escapeHtml(st.text) + '</span></div>' +
@@ -748,7 +751,7 @@
         '<div class="sess-actions">' +
         (s.waiting ? '<button class="btn btn-secondary btn-sm" data-action="sess-resume" data-sid="' + escapeHtml(s.id) + '">Resume now</button>' : '') +
         (s.blocked ? '<button class="btn btn-secondary btn-sm" data-action="cg-unblock" data-sid="' + escapeHtml(s.id) + '">Unblock</button>' : '') +
-        '</div></div>';
+        '</div></div>' + pauseHoursLine(s, hrs);
       if (subs.length) {
         var open = !!sessState.open[s.id];
         html += '<button class="sess-subs-toggle" data-action="sess-subs" data-sid="' + escapeHtml(s.id) + '">' +
@@ -776,7 +779,7 @@
     cb.disabled = true;
     api.put('/api/sessions/' + encodeURIComponent(sid), { pausePeak: on }).then(function () {
       toast(on ? 'This session will wait during peak hours' : 'Peak-hour pause off for this session', 'success');
-      return fetchSessions().then(paintSessions);
+      return fetchSessions().then(function () { paintSessions(true); });
     }).catch(function () {
       cb.checked = !on;
       cb.disabled = false;
@@ -797,8 +800,156 @@
     el.disabled = true;
     api.post('/api/sessions/' + encodeURIComponent(sid) + '/resume').then(function () {
       toast('Resumed — this session runs now, during peak hours', 'success');
-      return fetchSessions().then(paintSessions);
+      return fetchSessions().then(function () { paintSessions(true); });
     }).catch(function () { el.disabled = false; toast('Resume failed', 'error'); });
+  });
+
+  // ---- per-session pause hours (windows are UTC; shown/edited in local time)
+  var DAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+  var DAY_NAMES = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' };
+
+  function pad2(n) { return n < 10 ? '0' + n : String(n); }
+
+  // Reference week: Monday 2026-01-05 (UTC). Local conversions go through it.
+  function utcSpecToLocal(day, hhmm) {
+    var i = day === '*' ? 0 : DAY_KEYS.indexOf(day);
+    var t = hhmm.split(':');
+    var d = new Date(Date.UTC(2026, 0, 5 + i, +t[0], +t[1]));
+    return { day: DAY_KEYS[(d.getDay() + 6) % 7], hm: pad2(d.getHours()) + ':' + pad2(d.getMinutes()) };
+  }
+
+  function hoursSummary(windows) {
+    if (!windows || !windows.length) return 'none';
+    var groups = {};
+    windows.forEach(function (w) {
+      (w.days || []).forEach(function (d) {
+        (d === '*' ? DAY_KEYS : [d]).forEach(function (dd) {
+          var a = utcSpecToLocal(dd, w.from), b = utcSpecToLocal(dd, w.to);
+          var key = a.hm + '–' + b.hm;
+          (groups[key] = groups[key] || []).push(a.day);
+        });
+      });
+    });
+    return Object.keys(groups).map(function (k) {
+      var ds = groups[k].filter(function (v, i, arr) { return arr.indexOf(v) === i; })
+        .sort(function (x, y) { return DAY_KEYS.indexOf(x) - DAY_KEYS.indexOf(y); });
+      var label = ds.join(',') === 'mon,tue,wed,thu,fri' ? 'Mon–Fri' :
+        ds.length === 7 ? 'Every day' : ds.map(function (d) { return DAY_NAMES[d]; }).join(', ');
+      return label + ' ' + k;
+    }).join(' · ');
+  }
+
+  function pauseHoursLine(s, hrs) {
+    var editing = sessState.edit && sessState.edit.id === s.id;
+    var line = '<div class="sess-hours"><span class="muted">Pause hours:</span> ' +
+      (hrs.custom ? '<strong>Custom</strong> — ' : 'DeepSeek peak — ') + escapeHtml(hoursSummary(hrs.windows)) +
+      ' <span class="muted">(your time)</span>' +
+      (editing ? '' : ' <button class="btn-link" data-action="sess-hours-edit" data-sid="' + escapeHtml(s.id) + '">Change</button>') + '</div>';
+    if (!editing) return line;
+    var e = sessState.edit;
+    var off = e.mode === 'custom' ? '' : ' disabled';
+    var dayBoxes = DAY_KEYS.map(function (d) {
+      return '<label class="sess-day"><input type="checkbox" data-hours-day="' + d + '"' + (e.days.indexOf(d) >= 0 ? ' checked' : '') + off + '> ' + DAY_NAMES[d] + '</label>';
+    }).join('');
+    return line + '<div class="sess-hours-editor" data-sid="' + escapeHtml(s.id) + '">' +
+      '<label class="sess-radio"><input type="radio" name="hours-mode" value="default"' + (e.mode === 'default' ? ' checked' : '') +
+      '> DeepSeek peak hours <span class="muted">(default)</span></label>' +
+      '<label class="sess-radio"><input type="radio" name="hours-mode" value="custom"' + (e.mode === 'custom' ? ' checked' : '') +
+      '> Custom hours for this session</label>' +
+      '<div class="sess-hours-custom' + (e.mode === 'custom' ? '' : ' is-disabled') + '">' +
+      '<label>From <input type="time" class="field-input" data-hours-from value="' + escapeHtml(e.from) + '"' + off + '></label>' +
+      '<label>To <input type="time" class="field-input" data-hours-to value="' + escapeHtml(e.to) + '"' + off + '></label>' +
+      '<div class="sess-days">' + dayBoxes + '</div>' +
+      '<p class="muted">Your local time. Custom hours pause this session whatever model it uses; its subagents follow.</p></div>' +
+      '<div class="sess-hours-buttons"><button class="btn btn-ghost btn-sm" data-action="sess-hours-cancel">Cancel</button>' +
+      '<button class="btn btn-primary btn-sm" data-action="sess-hours-save" data-sid="' + escapeHtml(s.id) + '">Save</button></div></div>';
+  }
+
+  // localToUTCWindows converts local days + from/to into UTC window specs
+  // (a range crossing UTC midnight is expressed as from > to).
+  function localToUTCWindows(days, from, to) {
+    var f = from.split(':'), t = to.split(':');
+    var mins = ((+t[0] * 60 + +t[1]) - (+f[0] * 60 + +f[1]) + 1440) % 1440;
+    if (mins === 0) return null;
+    var groups = {};
+    days.forEach(function (d) {
+      var i = DAY_KEYS.indexOf(d);
+      var start = new Date(2026, 0, 5 + i, +f[0], +f[1]); // local Monday 2026-01-05 + i
+      var end = new Date(start.getTime() + mins * 60000);
+      var day = DAY_KEYS[(start.getUTCDay() + 6) % 7];
+      var key = pad2(start.getUTCHours()) + ':' + pad2(start.getUTCMinutes()) + '-' + pad2(end.getUTCHours()) + ':' + pad2(end.getUTCMinutes());
+      (groups[key] = groups[key] || []).push(day);
+    });
+    return Object.keys(groups).map(function (k) {
+      var p = k.split('-');
+      return { days: groups[k], from: p[0], to: p[1] };
+    });
+  }
+
+  function openHoursEditor(sid) {
+    var s = ((sessState.data && sessState.data.sessions) || []).filter(function (x) { return x.id === sid; })[0];
+    var hrs = (s && s.pauseHours) || {};
+    var e = { id: sid, mode: hrs.custom ? 'custom' : 'default', from: '10:00', to: '14:00', days: ['mon', 'tue', 'wed', 'thu', 'fri'] };
+    if (hrs.custom && hrs.windows && hrs.windows.length) {
+      var w0 = hrs.windows[0], d0 = w0.days[0] === '*' ? 'mon' : w0.days[0];
+      e.from = utcSpecToLocal(d0, w0.from).hm;
+      e.to = utcSpecToLocal(d0, w0.to).hm;
+      e.days = [];
+      hrs.windows.forEach(function (ww) {
+        (ww.days || []).forEach(function (d) {
+          (d === '*' ? DAY_KEYS : [d]).forEach(function (dd) {
+            var ld = utcSpecToLocal(dd, ww.from).day;
+            if (e.days.indexOf(ld) < 0) e.days.push(ld);
+          });
+        });
+      });
+    }
+    sessState.edit = e;
+    paintSessions(true);
+  }
+
+  function readHoursEditor() {
+    var ed = $('.sess-hours-editor', viewEl);
+    var e = sessState.edit;
+    if (!ed || !e) return e;
+    var m = ed.querySelector('input[name="hours-mode"]:checked');
+    e.mode = m ? m.value : e.mode;
+    var f = ed.querySelector('[data-hours-from]'), t = ed.querySelector('[data-hours-to]');
+    if (f && f.value) e.from = f.value;
+    if (t && t.value) e.to = t.value;
+    e.days = Array.prototype.slice.call(ed.querySelectorAll('[data-hours-day]:checked')).map(function (x) { return x.getAttribute('data-hours-day'); });
+    return e;
+  }
+
+  document.addEventListener('change', function (e) {
+    if (e.target && e.target.name === 'hours-mode') { readHoursEditor(); paintSessions(true); }
+  });
+
+  document.addEventListener('click', function (e) {
+    var el = e.target.closest && e.target.closest('[data-action="sess-hours-edit"],[data-action="sess-hours-cancel"],[data-action="sess-hours-save"]');
+    if (!el) return;
+    e.preventDefault();
+    var act = el.getAttribute('data-action');
+    if (act === 'sess-hours-edit') { openHoursEditor(el.getAttribute('data-sid')); return; }
+    if (act === 'sess-hours-cancel') { sessState.edit = null; paintSessions(true); return; }
+    var ed = readHoursEditor();
+    var payload;
+    if (ed.mode === 'default') payload = { pauseWindows: null };
+    else {
+      if (!ed.days.length) { toast('Pick at least one day', 'error'); return; }
+      var wins = localToUTCWindows(ed.days, ed.from, ed.to);
+      if (!wins) { toast('From and To must differ', 'error'); return; }
+      payload = { pauseWindows: wins };
+    }
+    el.disabled = true;
+    api.put('/api/sessions/' + encodeURIComponent(ed.id), payload).then(function () {
+      toast(ed.mode === 'default' ? 'Back to DeepSeek peak hours' : 'Custom pause hours saved', 'success');
+      sessState.edit = null;
+      return fetchSessions().then(function () { paintSessions(true); });
+    }).catch(function (err) {
+      el.disabled = false;
+      toast('Could not save: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+    });
   });
 
   // sessionsSummaryHTML is the dashboard's one-line Sessions card.

@@ -1808,3 +1808,16 @@ input[type="range"].range::-moz-range-thumb {
 .sess-sub-name { font-weight: 500; }
 .sess-summary { display: flex; align-items: center; gap: 10px; padding: 10px 14px; margin: 0 0 16px; text-decoration: none; color: inherit; font-size: 13.5px; }
 .sess-summary .sess-summary-go { margin-left: auto; color: var(--muted); }
+
+.sess-hours { margin-top: 10px; font-size: 13px; }
+.btn-link { background: none; border: 0; padding: 0; color: var(--blue, #1565c0); cursor: pointer; font: inherit; text-decoration: underline; }
+.sess-hours-editor { margin-top: 10px; padding: 12px; border-radius: 8px; background: var(--surface-2); display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.sess-radio { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.sess-hours-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding-left: 22px; }
+.sess-hours-custom.is-disabled { opacity: .55; }
+.sess-hours-custom label { display: inline-flex; align-items: center; gap: 6px; }
+.sess-hours-custom input[type=time] { width: auto; padding: 4px 8px; }
+.sess-hours-custom p { flex-basis: 100%; margin: 0; }
+.sess-days { display: flex; flex-wrap: wrap; gap: 8px; }
+.sess-day { display: inline-flex; align-items: center; gap: 4px; }
+.sess-hours-buttons { display: flex; justify-content: flex-end; gap: 8px; }

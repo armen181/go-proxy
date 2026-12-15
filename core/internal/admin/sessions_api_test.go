@@ -143,3 +143,54 @@ func TestSessionsSummaryInState(t *testing.T) {
 		t.Fatalf("state.sessions = %v", sum)
 	}
 }
+
+func TestSessionsAPICustomHours(t *testing.T) {
+	never, _ := peak.Parse(nil, nil)
+	ts, reg := buildSessionsAdmin(t, never)
+	reg.Observe(sessions.Request{ID: "s1", Time: time.Now()})
+	put := func(body map[string]any) int {
+		resp := authReq(t, http.MethodPut, ts.URL+"/api/sessions/s1", testToken, body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := put(map[string]any{"pauseWindows": []any{map[string]any{"days": []string{"*"}, "from": "00:00", "to": "23:59"}}}); code != 200 {
+		t.Fatalf("set custom hours = %d", code)
+	}
+	if w := reg.PauseWindows("s1", ""); len(w) != 1 {
+		t.Fatalf("stored windows = %v", w)
+	}
+	// The session's own schedule is reported (active now), unlike the global one.
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/sessions", testToken, nil)
+	var out struct {
+		Sessions []struct {
+			ID         string `json:"id"`
+			PauseHours struct {
+				Custom    bool              `json:"custom"`
+				Active    bool              `json:"active"`
+				WindowEnd time.Time         `json:"windowEnd"`
+				Windows   []peak.WindowSpec `json:"windows"`
+			} `json:"pauseHours"`
+		} `json:"sessions"`
+		Peak struct {
+			Active bool `json:"active"`
+		} `json:"peak"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if len(out.Sessions) != 1 || !out.Sessions[0].PauseHours.Custom || !out.Sessions[0].PauseHours.Active || out.Peak.Active {
+		t.Fatalf("view = %+v", out)
+	}
+	if code := put(map[string]any{"pauseWindows": []any{map[string]any{"days": []string{"funday"}, "from": "1", "to": "2"}}}); code != 400 {
+		t.Fatalf("invalid hours = %d, want 400", code)
+	}
+	if code := put(map[string]any{"pauseWindows": nil}); code != 200 || reg.PauseWindows("s1", "") != nil {
+		t.Fatalf("clear custom hours = %d, windows %v", code, reg.PauseWindows("s1", ""))
+	}
+	// Resume now uses the session's own window.
+	put(map[string]any{"pausePeak": true, "pauseWindows": []any{map[string]any{"days": []string{"*"}, "from": "00:00", "to": "23:59"}}})
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/sessions/s1/resume", testToken, nil)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("resume during the session's own window = %d", resp.StatusCode)
+	}
+}
