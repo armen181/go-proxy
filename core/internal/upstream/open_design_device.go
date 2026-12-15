@@ -36,8 +36,10 @@ type DeviceAuthorization struct {
 	DeviceSecret  string
 	UserCode      string
 	ActivationURL string
-	PollInterval  time.Duration
-	ExpiresAt     time.Time
+	// PollInterval is the vendor's requested poll interval; 0 when it gave
+	// none (the caller applies its own default).
+	PollInterval time.Duration
+	ExpiresAt    time.Time
 }
 
 // DeviceToken is one poll result. ControlKey is set only when approved.
@@ -78,7 +80,6 @@ func (c *OpenDesignControlClient) StartDeviceAuthorization(ctx context.Context, 
 		DeviceSecret:  doc.DeviceSecret,
 		UserCode:      doc.UserCode,
 		ActivationURL: doc.ActivationURL,
-		PollInterval:  2 * time.Second,
 	}
 	var secs float64
 	if json.Unmarshal(doc.PollIntervalSeconds, &secs) == nil && secs > 0 {

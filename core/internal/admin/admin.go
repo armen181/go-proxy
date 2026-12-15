@@ -103,6 +103,9 @@ type Server struct {
 	// webhookMu serializes rebuildWebhook (settings PUT vs config import can
 	// run concurrently; both stop/replace opts.WebhookNotifier).
 	webhookMu sync.Mutex
+	// od tracks Open-Design "Sign in for usage" flows (od_login.go).
+	odOnce sync.Once
+	od     *odLogins
 }
 
 // New builds the admin server.
@@ -1033,6 +1036,10 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 2 && parts[1] == "clear-cooldown" {
 		s.handleClearCooldown(w, r, id)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "od-login" {
+		s.handleODLogin(w, r, id)
 		return
 	}
 
