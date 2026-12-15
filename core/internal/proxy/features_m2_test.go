@@ -82,18 +82,14 @@ func TestFeaturesM2ReplayAndMirroring(t *testing.T) {
 		if primary.callsFor("sk-primary") != 1 {
 			t.Fatalf("primary calls = %d, want 1", primary.callsFor("sk-primary"))
 		}
+		recs := waitForRecords(t, st, 2)
 		if mirror.callsFor("sk-mirror") != 1 {
 			t.Fatalf("mirror calls = %d, want 1", mirror.callsFor("sk-mirror"))
-		}
-
-		recs, err := st.Log.Recent(0)
-		if err != nil {
-			t.Fatalf("recent: %v", err)
 		}
 		if len(recs) != 2 {
 			t.Fatalf("log len = %d, want 2 (primary + mirror)", len(recs))
 		}
-		primaryRec, mirrorRec := recs[0], recs[1]
+		primaryRec, mirrorRec := recordByAccount(recs, primaryID), recordByAccount(recs, mirrorID)
 		if !primaryRec.Mirrored || primaryRec.AccountID != primaryID {
 			t.Fatalf("primary record wrong: %+v", primaryRec)
 		}
@@ -120,18 +116,16 @@ func TestFeaturesM2ReplayAndMirroring(t *testing.T) {
 			t.Fatalf("primary response wrong: %s", body)
 		}
 
-		recs, err := st.Log.Recent(0)
-		if err != nil {
-			t.Fatalf("recent: %v", err)
+		recs := waitForRecords(t, st, 4)
+		if p := recordByAccount(recs, primaryID); p.Status != 200 || !p.Mirrored {
+			t.Fatalf("primary record wrong: %+v", p)
 		}
-		if recs[0].Status != 200 || !recs[0].Mirrored {
-			t.Fatalf("primary record wrong: %+v", recs[0])
+		m := recordByAccount(recs, mirrorID)
+		if !m.Mirrored || m.Status == 200 {
+			t.Fatalf("mirror record should carry the failure: %+v", m)
 		}
-		if !recs[1].Mirrored || recs[1].Status == 200 {
-			t.Fatalf("mirror record should carry the failure: %+v", recs[1])
-		}
-		if recs[1].Error == "" {
-			t.Fatalf("mirror record missing error: %+v", recs[1])
+		if m.Error == "" {
+			t.Fatalf("mirror record missing error: %+v", m)
 		}
 
 		// Reset the forced failure so the replay subtest runs clean.

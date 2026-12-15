@@ -481,8 +481,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// account. The mirrored copy is fire-and-forget: failures only land on
 	// the mirror's own record and never affect the primary response.
 	if s.mirrorEnabled() && rec.ReplayID == "" && !rec.Mirrored && !requestIsStreaming(body) {
-		if mrec := s.mirrorRequest(ctx, body, path, method, style, routeModel, model, rec); mrec != nil {
-			s.finish(*mrec, mrec.Time)
+		if s.startMirror(ctx, body, path, method, style, routeModel, model, rec) {
 			rec.Mirrored = true
 		}
 	}
@@ -695,6 +694,53 @@ type mirrorConfig struct {
 	accountID string
 	model     string // empty = same model
 	endpoint  string // empty = account's default upstream
+}
+
+// mirrorMaxInFlight bounds concurrent mirror copies; mirrorTimeout bounds each.
+const (
+	mirrorMaxInFlight = 4
+	mirrorTimeout     = 2 * time.Minute
+)
+
+// mirrorSemaphore returns the slot channel that bounds in-flight mirrors.
+func (s *Server) mirrorSemaphore() chan struct{} {
+	s.mirrorOnce.Do(func() { s.mirrorSlots = make(chan struct{}, mirrorMaxInFlight) })
+	return s.mirrorSlots
+}
+
+// startMirror launches the mirror copy in the background so it never delays
+// the primary response. It reports whether a copy was launched (the primary
+// record is flagged Mirrored only then). The copy runs on its own copies of
+// the body and the primary record, detached from the client's context, under
+// a bounded timeout. When every slot is busy the copy is dropped and logged.
+func (s *Server) startMirror(ctx context.Context, body []byte, path, method string, style upstream.AuthStyle, routeModel, model string, primary *store.RequestRecord) bool {
+	cfg := s.mirrorSettings()
+	if cfg == nil {
+		return false
+	}
+	if _, ok := s.opts.Accounts.Get(cfg.accountID); !ok {
+		return false
+	}
+	sem := s.mirrorSemaphore()
+	select {
+	case sem <- struct{}{}:
+	default:
+		s.logf("mirror dropped for %s: %d copies already in flight", model, mirrorMaxInFlight)
+		return false
+	}
+	bodyCopy := append([]byte(nil), body...)
+	snapshot := *primary
+	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mirrorTimeout)
+	go func() {
+		defer func() {
+			cancel()
+			<-sem
+		}()
+		if mrec := s.mirrorRequest(mctx, bodyCopy, path, method, style, routeModel, model, &snapshot); mrec != nil {
+			s.finish(*mrec, mrec.Time)
+		}
+	}()
+	return true
 }
 
 // mirrorRequest forwards a copy of body to the mirror account and returns a

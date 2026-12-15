@@ -48,6 +48,8 @@ type zenResult struct {
 	body   string
 	// headers added to error responses
 	extraHeaders map[string]string
+	// delay holds the reply back (cancelled with the request).
+	delay time.Duration
 }
 
 const successBody = `{"id":"chatcmpl-test","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hello from zen"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`
@@ -106,6 +108,13 @@ func (z *zenMock) handler() http.Handler {
 		z.capturedAuth[r.URL.Path] = append(z.capturedAuth[r.URL.Path], key)
 		z.mu.Unlock()
 		res, ok := z.chatBy[key]
+		if ok && res.delay > 0 {
+			select {
+			case <-time.After(res.delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"Missing API key."}}`))
