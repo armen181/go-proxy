@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package keymon watches the system keyboards through /dev/input/event*
 // (evdev) and reports when the configured key combination is pressed and
 // released. This is the only way an ordinary Wayland application can observe

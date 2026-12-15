@@ -16,8 +16,10 @@ core-test:
 linux-deb:
 	bash $(DEB_SCRIPT)
 
-# Tray package needs the ayatana shim (core/internal/tray/include + pkgconfig).
-TRAY_ENV = PKG_CONFIG_PATH=$(CURDIR)/core/internal/tray/pkgconfig CGO_CFLAGS=-I$(CURDIR)/core/internal/tray/include
+# Tray package needs ayatana-appindicator3. Hosts that only ship the classic
+# appindicator3 use the in-repo shim (core/internal/tray/include + pkgconfig);
+# when the native ayatana .pc is installed (CI installs it), no override applies.
+TRAY_ENV := $(if $(shell pkg-config --exists ayatana-appindicator3-0.1 && echo yes),,PKG_CONFIG_PATH=$(CURDIR)/core/internal/tray/pkgconfig CGO_CFLAGS=-I$(CURDIR)/core/internal/tray/include)
 
 check: fmt-check vet test-race docs-check
 

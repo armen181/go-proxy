@@ -1,12 +1,14 @@
-# GoProxy CI — Go core (goproxyd) build + test per ARCHITECTURE.md §10 and §11:
+# GoProxy CI: Go core checks on Linux, cross-OS daemon builds.
 #
-#   * matrix of windows-latest / macos-latest / ubuntu-latest
-#   * core: `go build -trimpath`, `go test ./...`, `go vet ./...`
-#     (unit + golden tests on recorded upstream fixtures in core/testdata)
-#   * artifacts: goproxyd binary per platform
+#   * linux:  apt deps for the tray (ayatana-appindicator), `make check`
+#             (gofmt, go vet, race tests), `go mod tidy -diff`, govulncheck,
+#             gitleaks, and the .deb package (build-deb.sh).
+#   * cross:  `go build ./cmd/goproxyd` on windows-latest and macos-latest.
+#             The tray and per-account netns are Linux-only; the daemon
+#             builds without them (see core/internal/tray/tray_other.go and
+#             core/internal/vpn/netns_other.go).
 #
-# Linux additionally runs the .deb packaging (build-deb.sh) — needs dpkg-deb
-# which is preinstalled on ubuntu-latest.
+# The Go version comes from core/go.mod (`go` directive); do not pin it here.
 
 name: CI
 
@@ -15,23 +17,69 @@ on:
     branches: [main, master]
   pull_request:
 
-env:
-  GOPROXY_CORE_VERSION: "1.24"
+permissions:
+  contents: read
 
 jobs:
-  build:
-    name: ${{ matrix.os }}
+  linux:
+    name: linux (make check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gitleaks scans history
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Install tray build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev
+
+      - name: Make check (gofmt, vet, race tests)
+        run: make check
+
+      - name: Go module tidy
+        working-directory: core
+        run: go mod tidy -diff
+
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          cd core && govulncheck ./...
+
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build .deb
+        shell: bash
+        run: bash packaging/linux/build-deb.sh
+
+      - name: Upload .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: goproxy-linux-deb
+          path: packaging/linux/out/*.deb
+
+  cross:
+    name: ${{ matrix.os }} (daemon build)
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            core_bin: goproxyd
-          - os: macos-latest
-            core_bin: goproxyd
           - os: windows-latest
             core_bin: goproxyd.exe
-
+          - os: macos-latest
+            core_bin: goproxyd
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
 
@@ -42,38 +90,15 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GOPROXY_CORE_VERSION }}
+          go-version-file: core/go.mod
           cache-dependency-path: core/go.sum
 
-      # --- Go core ------------------------------------------------------
-      - name: Core - vet
-        working-directory: core
-        run: go vet ./...
-
-      - name: Core - test
-        working-directory: core
-        run: go test ./...
-
-      - name: Core - build daemon
+      - name: Build daemon
         working-directory: core
         run: go build -trimpath -ldflags "-s -w" -o ${{ matrix.core_bin }} ./cmd/goproxyd
 
-      # --- artifacts -----------------------------------------------------
       - name: Upload daemon artifact
         uses: actions/upload-artifact@v4
         with:
           name: goproxy-${{ matrix.os }}-${{ matrix.core_bin }}
           path: core/${{ matrix.core_bin }}
-
-      # --- Linux .deb packaging ------------------------------------------
-      - name: Linux - build .deb
-        if: runner.os == 'Linux'
-        shell: bash
-        run: bash packaging/linux/build-deb.sh
-
-      - name: Linux - upload .deb
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: goproxy-linux-deb
-          path: packaging/linux/out/*.deb
