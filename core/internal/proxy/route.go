@@ -250,7 +250,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	if paused, end := s.peakPaused(sc, model, time.Now()); paused && requestIsStreaming(body) {
 		// Streaming (opencode's main requests): hold the connection open
 		// until the pause ends, then forward on the same response.
-		if !s.holdStreamForOffPeak(ctx, w, sc, model, end) {
+		chatClient := path == "/v1/chat/completions" && !translatedToChat
+		if !s.holdStreamForOffPeak(ctx, w, sc, model, end, chatClient) {
 			rec.Status = 499
 			rec.Error = "paused for peak hours: client left or hold limit reached"
 			s.finish(*rec, start)

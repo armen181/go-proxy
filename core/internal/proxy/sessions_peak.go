@@ -369,7 +369,7 @@ func completionTextJSON(b []byte) string {
 // It reports true when the request should now be forwarded on the same
 // (already 200/SSE) response, false when the client left or the safety cap
 // was hit (an SSE error event was written).
-func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter, sc *sessionCtx, model string, end time.Time) bool {
+func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter, sc *sessionCtx, model string, end time.Time, chatClient bool) bool {
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -379,6 +379,20 @@ func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
+	}
+	if chatClient {
+		// Visible in opencode: the reply starts with why it is waiting and
+		// when it continues; the model's answer follows on the same stream.
+		b, _ := json.Marshal(map[string]any{
+			"id": "chatcmpl-goproxy-pause", "object": "chat.completion.chunk",
+			"created": time.Now().Unix(), "model": model,
+			"choices": []map[string]any{{"index": 0, "finish_reason": nil,
+				"delta": map[string]any{"role": "assistant", "content": pauseNotice(s.pauseLabel(sc), end, time.Now())}}},
+		})
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+			return false
+		}
+		flush()
 	}
 	started := time.Now()
 	var lastMark time.Time
@@ -412,6 +426,17 @@ func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter
 		case <-t.C:
 		}
 	}
+}
+
+// pauseNotice is the line opencode shows while a request waits: what it is
+// waiting for and when it continues (proxy-local time, plus UTC).
+func pauseNotice(label string, end, now time.Time) string {
+	at := end.Local().Format("15:04")
+	if end.Local().Format("2006-01-02") != now.Local().Format("2006-01-02") {
+		at = end.Local().Format("Mon 15:04")
+	}
+	return fmt.Sprintf("\u23f8 GoProxy: Paused for %s. This session continues automatically at %s (%s UTC) \u2014 no need to type anything. To continue now, press \"Resume now\" on the GoProxy Sessions page.\n\n",
+		label, at, end.UTC().Format("15:04"))
 }
 
 // committedSSE wraps a response whose 200/SSE headers were already sent

@@ -259,3 +259,55 @@ func TestCustomSessionHoursOverrideGlobal(t *testing.T) {
 		t.Fatalf("provider hits %d, want %d", f.count(), before+1)
 	}
 }
+
+// While a chat stream is held, opencode must show why: the first event is a
+// visible assistant text chunk naming when the session continues.
+func TestHeldStreamShowsVisiblePauseNotice(t *testing.T) {
+	h, reg, _ := peakHarness(t, alwaysPeak(t))
+	old := peakKeepAlive
+	peakKeepAlive = 20 * time.Millisecond
+	t.Cleanup(func() { peakKeepAlive = old })
+	body := chatWith("deepseek-v4.1-flash", "You are an AI agent running in OpenCode.", "work", true)
+	sessionPost(t, h.ts.URL, "ses_n", "", body)
+	reg.SetPausePeak("ses_n", true)
+	done := make(chan string, 1)
+	go func() {
+		_, b, _ := sessionPost(t, h.ts.URL, "ses_n", "", body)
+		done <- b
+	}()
+	time.Sleep(150 * time.Millisecond)
+	reg.SetPausePeak("ses_n", false)
+	var got string
+	select {
+	case got = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("held request did not continue")
+	}
+	first := ""
+	for _, line := range strings.Split(got, "\n") {
+		if strings.HasPrefix(line, "data: ") {
+			first = strings.TrimPrefix(line, "data: ")
+			break
+		}
+	}
+	var chunk struct {
+		Object  string `json:"object"`
+		Choices []struct {
+			Delta struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal([]byte(first), &chunk); err != nil || chunk.Object != "chat.completion.chunk" || len(chunk.Choices) != 1 {
+		t.Fatalf("first event is not a chat chunk: %q (%v)", first, err)
+	}
+	text := chunk.Choices[0].Delta.Content
+	if chunk.Choices[0].Delta.Role != "assistant" || !strings.Contains(text, "Paused") ||
+		!strings.Contains(text, "continues automatically") || !strings.Contains(text, "UTC") {
+		t.Fatalf("pause notice = %q", text)
+	}
+	if !strings.Contains(got, "[DONE]") {
+		t.Fatalf("real answer did not follow the notice: %s", got)
+	}
+}
