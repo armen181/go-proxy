@@ -34,8 +34,8 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 	if env["kdf"] != "argon2id" {
 		t.Fatalf("kdf = %v, want argon2id", env["kdf"])
 	}
-	if _, ok := env["data"]; !ok {
-		t.Fatalf("envelope missing data")
+	if _, ok := env["ct"]; !ok {
+		t.Fatalf("v2 envelope missing ct")
 	}
 	if strings.Contains(string(data), "sk-secret-key-value") {
 		t.Fatalf("plaintext key leaked in encrypted payload")
@@ -73,11 +73,11 @@ func TestTamperDetection(t *testing.T) {
 		t.Fatalf("Marshal: %v", err)
 	}
 	// Flip a byte inside the ciphertext and re-encode the envelope.
-	var env encryptedEnvelope
+	var env envelopeV2
 	if err := json.Unmarshal(data, &env); err != nil {
 		t.Fatalf("unmarshal env: %v", err)
 	}
-	env.Data[len(env.Data)/2] ^= 0x01
+	env.CT[len(env.CT)/2] ^= 0x01
 	tampered, err := json.Marshal(env)
 	if err != nil {
 		t.Fatalf("remarshal: %v", err)

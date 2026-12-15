@@ -2,9 +2,14 @@ package config
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/json"
 	"os"
 	"testing"
+
+	"golang.org/x/crypto/argon2"
 )
 
 // TestHashPasswordRoundTrip: HashPassword + VerifyPassword match for the
@@ -213,5 +218,194 @@ func TestAdminAuthRoundTripThroughConfig(t *testing.T) {
 	}
 	if !VerifyPassword(pw, loaded.AdminAuth.PasswordHash, loaded.AdminAuth.Salt) {
 		t.Fatalf("password no longer verifies after round-trip")
+	}
+}
+
+// legacyEnvelopeForTest reproduces the envelope written by the pre-v2 code
+// (kdf argon2id, version 1, Argon2id t=1, no AAD). It is kept independent of
+// the production Marshal so the back-compat test cannot drift with it.
+func legacyEnvelopeForTest(t *testing.T, v any, password string) []byte {
+	t.Helper()
+	plain, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		t.Fatal(err)
+	}
+	key := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
+	defer clear(key)
+	nonce := make([]byte, 12)
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatal(err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := gcm.Seal(nil, nonce, plain, nil)
+	out, err := json.Marshal(map[string]any{
+		"kdf": "argon2id", "version": 1,
+		"salt": salt, "nonce": nonce, "data": sealed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// mutateEnvelopeForTest decodes an envelope, applies mutate and re-encodes it.
+func mutateEnvelopeForTest(t *testing.T, data []byte, mutate func(m map[string]any)) []byte {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("decode envelope: %v", err)
+	}
+	mutate(m)
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("encode envelope: %v", err)
+	}
+	return out
+}
+
+type envelopePayloadForTest struct {
+	Name  string   `json:"name"`
+	Keys  []string `json:"keys"`
+	Count int      `json:"count"`
+}
+
+// TestMarshalRecordsArgonParams: a new envelope is v2 and stores the Argon2id
+// cost parameters it was sealed with.
+func TestMarshalRecordsArgonParams(t *testing.T) {
+	data, err := Marshal(envelopePayloadForTest{Name: "x"}, "pw")
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if m["v"] != float64(2) {
+		t.Fatalf("v = %v, want 2", m["v"])
+	}
+	if m["t"] != float64(3) {
+		t.Fatalf("t = %v, want 3", m["t"])
+	}
+	if m["m"] != float64(65536) {
+		t.Fatalf("m = %v, want 65536", m["m"])
+	}
+	if m["p"] != float64(argonThreads) {
+		t.Fatalf("p = %v, want %d", m["p"], argonThreads)
+	}
+	var got envelopePayloadForTest
+	if err := Unmarshal(data, "pw", &got); err != nil {
+		t.Fatalf("Unmarshal v2: %v", err)
+	}
+	if got.Name != "x" {
+		t.Fatalf("round trip lost payload: %+v", got)
+	}
+}
+
+// TestUnmarshalLegacyEnvelopeNoParams: an envelope written by the pre-change
+// code (t=1, no stored parameters, no AAD) still decrypts.
+func TestUnmarshalLegacyEnvelopeNoParams(t *testing.T) {
+	want := envelopePayloadForTest{Name: "legacy", Keys: []string{"a", "b"}, Count: 7}
+	data := legacyEnvelopeForTest(t, want, "old-pw")
+	var got envelopePayloadForTest
+	if err := Unmarshal(data, "old-pw", &got); err != nil {
+		t.Fatalf("legacy envelope rejected: %v", err)
+	}
+	if got.Name != want.Name || got.Count != want.Count || len(got.Keys) != 2 {
+		t.Fatalf("legacy payload mismatch: %+v", got)
+	}
+	if err := Unmarshal(data, "wrong", &got); err == nil {
+		t.Fatalf("legacy envelope decrypted with a wrong password")
+	}
+}
+
+// TestLegacyEnvelopeUpgradesToV2OnSave: a legacy file loads, and the next
+// Marshal of the same payload writes v2.
+func TestLegacyEnvelopeUpgradesToV2OnSave(t *testing.T) {
+	data := legacyEnvelopeForTest(t, envelopePayloadForTest{Name: "up"}, "pw")
+	var got envelopePayloadForTest
+	if err := Unmarshal(data, "pw", &got); err != nil {
+		t.Fatalf("Unmarshal legacy: %v", err)
+	}
+	upgraded, err := Marshal(got, "pw")
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(upgraded, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["v"] != float64(2) {
+		t.Fatalf("re-saved envelope v = %v, want 2", m["v"])
+	}
+}
+
+// TestUnmarshalRejectsBadVersion: an unknown envelope version is an error.
+func TestUnmarshalRejectsBadVersion(t *testing.T) {
+	data, err := Marshal(envelopePayloadForTest{}, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := mutateEnvelopeForTest(t, data, func(m map[string]any) { m["v"] = float64(9) })
+	var got envelopePayloadForTest
+	if err := Unmarshal(bad, "pw", &got); err == nil {
+		t.Fatalf("envelope with v=9 accepted")
+	}
+}
+
+// TestUnmarshalRejectsShortSalt: salts shorter than 16 bytes are rejected.
+func TestUnmarshalRejectsShortSalt(t *testing.T) {
+	data, err := Marshal(envelopePayloadForTest{}, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := mutateEnvelopeForTest(t, data, func(m map[string]any) {
+		m["salt"] = b64(make([]byte, 8))
+	})
+	var got envelopePayloadForTest
+	if err := Unmarshal(bad, "pw", &got); err == nil {
+		t.Fatalf("envelope with an 8-byte salt accepted")
+	}
+}
+
+// TestUnmarshalRejectsWeakParams: t<1 and m<8192 are rejected.
+func TestUnmarshalRejectsWeakParams(t *testing.T) {
+	data, err := Marshal(envelopePayloadForTest{}, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(m map[string]any){
+		"t=0":    func(m map[string]any) { m["t"] = float64(0) },
+		"m=1024": func(m map[string]any) { m["m"] = float64(1024) },
+	} {
+		bad := mutateEnvelopeForTest(t, data, mut)
+		var got envelopePayloadForTest
+		if err := Unmarshal(bad, "pw", &got); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+}
+
+// TestEnvelopeAADBindsParams: changing a stored Argon2 parameter in the JSON
+// makes decryption fail (the parameters are bound as GCM additional data).
+func TestEnvelopeAADBindsParams(t *testing.T) {
+	data, err := Marshal(envelopePayloadForTest{Name: "aad"}, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := mutateEnvelopeForTest(t, data, func(m map[string]any) { m["t"] = float64(4) })
+	var got envelopePayloadForTest
+	if err := Unmarshal(tampered, "pw", &got); err == nil {
+		t.Fatalf("envelope with a tampered t decrypted")
 	}
 }

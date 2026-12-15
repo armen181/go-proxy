@@ -129,13 +129,20 @@ func run() error {
 		*dataDir = filepath.Dir(*configPath)
 	}
 
-	// Config: load or create.
+	// Config: load or create. Permissions first, so the config dir is 0700
+	// before any secret is written into it. A failure here is a warning only.
+	if err := checkDataDirPerms(*dataDir, log.Printf); err != nil {
+		log.Printf("WARN data dir permissions: %v", err)
+	}
 	cfg, created, err := config.LoadOrCreate(*configPath, *password)
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 	if created {
 		log.Printf("created default config at %s", *configPath)
+	}
+	if *password == "" {
+		log.Printf("WARN config is stored in plaintext; pass --password to encrypt it")
 	}
 	// Open-Design runtime wiring: base URL + API token (flag, else the
 	// OD_API_TOKEN env) mirrored onto the runtime config. Both fields are
