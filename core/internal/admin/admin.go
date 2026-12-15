@@ -1525,6 +1525,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if body.PeakHours == nil {
 			body.PeakHours = prevSettings.PeakHours
 		}
+		// pollIntervalSec is a plain int: absent (0) keeps the stored interval
+		// instead of silently resetting it to the default.
+		if body.PollIntervalSec == 0 {
+			body.PollIntervalSec = prevSettings.PollIntervalSec
+		}
 		// bodiesRetentionHours is a plain int: absent (0) keeps the stored value
 		// so a whitelisted UI save cannot silently reset the retention window.
 		if body.BodiesRetentionHours == 0 {
@@ -1550,6 +1555,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.opts.Router != nil {
 			s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
+		}
+		if s.opts.Poller != nil {
+			s.opts.Poller.SetInterval(time.Duration(cfg.Settings.PollIntervalSec) * time.Second)
 		}
 		if s.opts.CacheWatch != nil {
 			s.opts.CacheWatch.SetConfig(cachewatch.ConfigFrom(cfg.Settings.CacheGuard))
