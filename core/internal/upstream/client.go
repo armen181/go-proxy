@@ -11,8 +11,10 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -47,24 +49,38 @@ type Model struct {
 	// /v1/models when present (the upstream may expose inputModalities or a
 	// dedicated vision flag); the docs/catalog path does not populate it.
 	Vision bool `json:"vision,omitempty"`
+	// ContextLength and MaxOutput come from limit.context/limit.output
+	// (OpenCode) or the flat context_length/max_output_tokens (Open-Design).
+	ContextLength int `json:"context_length,omitempty"`
+	MaxOutput     int `json:"max_output_tokens,omitempty"`
 }
 
-// UnmarshalJSON supports multiple upstream shapes for the vision flag:
-// - {"vision": true}
-// - {"input_modalities": ["text","image"]} / {"inputModalities": [...]}
-// - {"modalities": ["image"]} as a fallback.
-// When none are present Vision stays false; the caller (admin
-// providerVisionModels) applies a per-provider fallback list.
+// UnmarshalJSON supports the upstream shapes for the vision flag:
+//   - {"vision": true}
+//   - {"input_modalities": ["text","image"]} / {"inputModalities": [...]}
+//   - {"modalities": ["image"]} (legacy list form)
+//   - {"modalities": {"input": ["text","image/png"]}} (current OpenCode form)
+//
+// A modalities value in any other shape yields Vision=false and no error, so
+// one odd entry cannot fail the whole catalog. When none are present Vision
+// stays false; the caller (admin providerVisionModels) applies a per-provider
+// fallback list.
 func (m *Model) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		ID               string   `json:"id"`
-		Object           string   `json:"object"`
-		Created          int64    `json:"created"`
-		OwnedBy          string   `json:"owned_by"`
-		VisionRaw        *bool    `json:"vision"`
-		InputModalities  []string `json:"input_modalities"`
-		InputModalities2 []string `json:"inputModalities"`
-		Modalities       []string `json:"modalities"`
+		ID               string          `json:"id"`
+		Object           string          `json:"object"`
+		Created          int64           `json:"created"`
+		OwnedBy          string          `json:"owned_by"`
+		VisionRaw        *bool           `json:"vision"`
+		InputModalities  []string        `json:"input_modalities"`
+		InputModalities2 []string        `json:"inputModalities"`
+		Modalities       json.RawMessage `json:"modalities"`
+		ContextFlat      int             `json:"context_length"`
+		MaxOutputFlat    int             `json:"max_output_tokens"`
+		Limit            *struct {
+			Context int `json:"context"`
+			Output  int `json:"output"`
+		} `json:"limit"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -73,19 +89,88 @@ func (m *Model) UnmarshalJSON(data []byte) error {
 	m.Object = raw.Object
 	m.Created = raw.Created
 	m.OwnedBy = raw.OwnedBy
+	m.ContextLength = raw.ContextFlat
+	m.MaxOutput = raw.MaxOutputFlat
+	if raw.Limit != nil {
+		if raw.Limit.Context > 0 {
+			m.ContextLength = raw.Limit.Context
+		}
+		if raw.Limit.Output > 0 {
+			m.MaxOutput = raw.Limit.Output
+		}
+	}
 	if raw.VisionRaw != nil {
 		m.Vision = *raw.VisionRaw
 	}
 	if m.Vision {
 		return nil
 	}
-	for _, v := range append(append(raw.InputModalities, raw.InputModalities2...), raw.Modalities...) {
-		if strings.EqualFold(v, "image") || strings.EqualFold(v, "vision") {
+	inputs := append(append([]string{}, raw.InputModalities...), raw.InputModalities2...)
+	inputs = append(inputs, modalityList(raw.Modalities)...)
+	for _, v := range inputs {
+		if isImageModality(v) {
 			m.Vision = true
 			break
 		}
 	}
 	return nil
+}
+
+// modalityList extracts input modalities from either the object form
+// {"input": [...]} or the legacy list form [...]. Any other shape yields nil.
+func modalityList(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var obj struct {
+		Input []string `json:"input"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		return obj.Input
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		return list
+	}
+	return nil
+}
+
+// isImageModality reports whether a modality name denotes image input.
+func isImageModality(v string) bool {
+	v = strings.ToLower(strings.TrimSpace(v))
+	return v == "image" || v == "vision" || strings.HasPrefix(v, "image/")
+}
+
+// decodeModelList decodes an OpenAI-style {"data": [...]} envelope one entry
+// at a time. Entries that are not objects, have no id, or repeat an id are
+// skipped and counted; only a missing data array is an error. It logs one
+// summary line with the decoded and skipped counts (never bodies).
+func decodeModelList(r io.Reader, logf func(string, ...any)) ([]Model, int, error) {
+	var env struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(r).Decode(&env); err != nil {
+		return nil, 0, fmt.Errorf("decode models: %w", err)
+	}
+	if env.Data == nil {
+		return nil, 0, errors.New("decode models: no data array")
+	}
+	seen := make(map[string]bool, len(env.Data))
+	models := make([]Model, 0, len(env.Data))
+	skipped := 0
+	for _, item := range env.Data {
+		var m Model
+		if err := json.Unmarshal(item, &m); err != nil || m.ID == "" || seen[m.ID] {
+			skipped++
+			continue
+		}
+		seen[m.ID] = true
+		models = append(models, m)
+	}
+	if logf != nil {
+		logf("upstream: models decoded=%d skipped=%d", len(models), skipped)
+	}
+	return models, skipped, nil
 }
 
 // modelsCacheTTL is how long the public catalog is cached (Section 5.1: 24h).
@@ -188,17 +273,20 @@ func (c *Client) ModelsForce(ctx context.Context) ([]Model, error) {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, &Error{StatusCode: resp.StatusCode, Type: "HTTPError", Message: string(body)}
 	}
-	var list struct {
-		Data []Model `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&list); err != nil {
-		return nil, fmt.Errorf("decode models: %w", err)
+	models, _, err := decodeModelList(io.LimitReader(resp.Body, 8<<20), log.Printf)
+	if err != nil {
+		return nil, err
 	}
 	c.modelsMu.Lock()
-	c.models = list.Data
+	defer c.modelsMu.Unlock()
+	// An empty catalog must not wipe a non-empty cache (a transient bad
+	// response would otherwise hide every model until the next refresh).
+	if len(models) == 0 && len(c.models) > 0 {
+		return c.models, nil
+	}
+	c.models = models
 	c.modelsAt = time.Now()
-	c.modelsMu.Unlock()
-	return list.Data, nil
+	return models, nil
 }
 
 // AuthHeaders returns the header set for the given auth style. It is used by

@@ -29,6 +29,9 @@ import (
 type zenMock struct {
 	t       *testing.T
 	usageBy map[string]string // key → usage JSON
+	// modelsFixture names a file under core/testdata served at /v1/models.
+	// Empty means models.json.
+	modelsFixture string
 	// chatBy maps key → chat endpoint behavior: status + body.
 	chatBy map[string]zenResult
 	mu     sync.Mutex
@@ -70,7 +73,11 @@ func newZenMock(t *testing.T) *zenMock {
 func (z *zenMock) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
-		data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "models.json"))
+		name := z.modelsFixture
+		if name == "" {
+			name = "models.json"
+		}
+		data, err := os.ReadFile(filepath.Join("..", "..", "testdata", name))
 		if err != nil {
 			z.t.Fatalf("read models fixture: %v", err)
 		}
