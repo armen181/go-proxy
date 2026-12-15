@@ -350,7 +350,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// by compact receipts in the forwarded body; the aged body flows through
 	// the retry/failover machinery unchanged (one aging pass per request, not
 	// per candidate). Disabled / never-configured → no-op, body unchanged.
-	if s.opts.Aging != nil {
+	// The retention state may be nil (retention TTL 0): MaybeRetain is nil-safe
+	// and then reports "no retention needed", so aging still applies.
+	if s.opts.Live != nil {
 		st := s.opts.Live().Settings.ToolResultAging
 		if st != nil && st.Enabled {
 			out, ast, changed := aging.MaybeAge(body, aging.Options{MinBytes: st.MinBytes, Frontier: st.Frontier}, s.opts.Aging.MaybeRetain)
