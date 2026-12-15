@@ -1821,3 +1821,18 @@ input[type="range"].range::-moz-range-thumb {
 .sess-days { display: flex; flex-wrap: wrap; gap: 8px; }
 .sess-day { display: inline-flex; align-items: center; gap: 4px; }
 .sess-hours-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* ---- StackedBars (Statistics activity chart) ---- */
+.bars-chart { display: block; max-width: 100%; }
+.bars-grid { stroke: var(--border); stroke-dasharray: 3 3; }
+.bars-axis { stroke: var(--border); }
+.bars-label { font-size: 11px; fill: var(--muted); }
+.bars-hover { fill: rgba(100, 116, 139, .12); }
+.bars-hit { cursor: crosshair; }
+.chart-tip-title { font-weight: 600; }
+.bar-fresh { fill: #1E88E5; }
+.bar-cached { fill: #90CAF9; }
+.bar-out { fill: #43A047; }
+.bar-ok { fill: #1E88E5; }
+.bar-err { fill: #E53935; }
+.bar-speed { fill: #8E24AA; }
