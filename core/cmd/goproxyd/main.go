@@ -41,7 +41,9 @@ import (
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/admin"
 	"github.com/goproxy/goproxy-core/internal/aging"
+	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
@@ -221,6 +223,9 @@ func run() error {
 	}
 
 	bus := proxy.NewEventBus()
+	// Prompt-cache guard: blocks a session whose cache keeps missing
+	// (settings.cacheGuard); blocks live in memory only.
+	cacheWatch := cachewatch.New(cachewatch.ConfigFrom(cfg.Settings.CacheGuard))
 
 	saveConfig := func() error {
 		// Keep the live config's Accounts/Users in sync with the registries
@@ -328,6 +333,7 @@ func run() error {
 	}
 
 	proxySrv := proxy.New(proxy.Options{
+		CacheWatch:     cacheWatch,
 		Accounts:       reg,
 		Router:         rtr,
 		Client:         client,
@@ -349,6 +355,7 @@ func run() error {
 	// binary invalidates the browser's cached styles/scripts.
 	web.Version = Version
 	adminSrv := admin.New(admin.Options{
+		CacheWatch: cacheWatch,
 		Token:      token,
 		Registry:   reg,
 		Router:     rtr,
@@ -420,6 +427,9 @@ func run() error {
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// Desktop notification when the cache guard stops a session
+	// (settings.notifications, default on; best effort via notify-send).
+	go notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() }).Watch(ctx, bus)
 	defer stop()
 	select {
 	case <-ctx.Done():

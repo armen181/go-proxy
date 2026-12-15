@@ -153,6 +153,13 @@ func New(cfg Config) *Watcher {
 	return &Watcher{cfg: sanitize(cfg), sessions: map[string]*session{}}
 }
 
+// Config returns the active configuration.
+func (w *Watcher) Config() Config {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cfg
+}
+
 // SetConfig replaces the configuration (settings change).
 func (w *Watcher) SetConfig(cfg Config) {
 	w.mu.Lock()

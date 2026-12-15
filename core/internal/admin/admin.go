@@ -22,6 +22,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/aging"
+	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/proxy"
@@ -53,7 +54,10 @@ type Options struct {
 	Store  *store.Store
 	Bus    *proxy.EventBus
 	Poller *quota.Poller
-	Live   *config.LiveConfig
+	// CacheWatch is the prompt-cache guard (nil: feature off; the cache
+	// guard endpoints then report it disabled).
+	CacheWatch *cachewatch.Watcher
+	Live       *config.LiveConfig
 	// Proxy is the proxy server, wired so admin replays (M2) can re-forward a
 	// captured body through the normal proxy path. May be nil (replay then
 	// returns 503).
@@ -139,6 +143,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/auth/change-password", s.handleChangePassword)
 	mux.HandleFunc("/api/vpn/status", s.auth(s.handleVPNStatus))
 	mux.HandleFunc("/api/state", s.auth(s.handleState))
+	mux.HandleFunc("/api/cache-guard", s.auth(s.handleCacheGuard))
+	mux.HandleFunc("/api/cache-guard/", s.auth(s.handleCacheGuardItem))
 	mux.HandleFunc("/api/events", s.auth(s.handleEvents))
 	mux.HandleFunc("/api/accounts", s.auth(s.handleAccounts))
 	mux.HandleFunc("/api/accounts/", s.auth(s.handleAccountItem))
@@ -358,8 +364,9 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 	s.attachLocalUsage(accView)
 	rs := s.opts.Router.Snapshot()
 	return map[string]any{
-		"version": s.opts.Version,
-		"time":    time.Now().UTC(),
+		"cacheGuard": s.cacheGuardState(cfg),
+		"version":    s.opts.Version,
+		"time":       time.Now().UTC(),
 		"settings": func() map[string]any {
 			m := map[string]any{
 				"proxyPort":           cfg.Settings.ProxyPort,
@@ -1445,6 +1452,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if body.CrossProviderFailover == nil {
 			body.CrossProviderFailover = prevSettings.CrossProviderFailover
 		}
+		if body.CacheGuard == nil {
+			body.CacheGuard = prevSettings.CacheGuard
+		}
 		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
 			c.Settings = body
 			return nil
@@ -1455,6 +1465,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.opts.Router != nil {
 			s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
+		}
+		if s.opts.CacheWatch != nil {
+			s.opts.CacheWatch.SetConfig(cachewatch.ConfigFrom(cfg.Settings.CacheGuard))
 		}
 		if err := s.persistConfig(); err != nil {
 			s.log.Printf("admin: persist config: %v", err)
