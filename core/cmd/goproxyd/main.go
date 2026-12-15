@@ -213,15 +213,7 @@ func run() error {
 
 	// Restore last-known state so the dashboard is correct before first poll.
 	if snap, err := st.LoadState(); err == nil {
-		restore := make([]accounts.SnapshotAccount, 0, len(snap.Accounts))
-		for _, a := range snap.Accounts {
-			restore = append(restore, accounts.SnapshotAccount{
-				ID: a.ID, Name: a.Name, Enabled: a.Enabled, Provider: a.Provider,
-				State: a.State, Quota: a.Quota, CooldownUntil: a.CooldownUntil, Invalid: a.Invalid,
-				CooldownReason: a.CooldownReason, NoApiAccess: a.NoApiAccess,
-			})
-		}
-		reg.RestoreState(restore)
+		restoreAccountState(reg, snap)
 	}
 
 	bus := proxy.NewEventBus()
@@ -406,12 +398,6 @@ func run() error {
 		// path); both live in core/internal/web.
 		WebUI: web.Gzip(web.Handler()),
 	})
-	// SPIKE: check Open-Design's usage API shapes once after startup.
-	go func() {
-		time.Sleep(90 * time.Second)
-		adminSrv.ProbeProvidersOnce(context.Background())
-	}()
-
 	// Listeners: the proxy binds to ProxyBind and the admin API / web UI to
 	// AdminBind (both default 127.0.0.1; 0.0.0.0/:: for LAN access).
 	proxyLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Settings.ProxyBind, cfg.Settings.ProxyPort))
@@ -674,6 +660,21 @@ func applySBCCacheCaps(cfg *config.Config) {
 	}
 }
 
+// restoreAccountState applies a loaded state.json to the registry. It is the
+// read side of saveState: both map store.StateAccount <-> accounts.SnapshotAccount.
+func restoreAccountState(reg *accounts.Registry, snap store.StateSnapshot) {
+	restore := make([]accounts.SnapshotAccount, 0, len(snap.Accounts))
+	for _, a := range snap.Accounts {
+		restore = append(restore, accounts.SnapshotAccount{
+			ID: a.ID, Name: a.Name, Enabled: a.Enabled, Provider: a.Provider,
+			State: a.State, Quota: a.Quota,
+			CooldownUntil: a.CooldownUntil, CooldownManual: a.CooldownManual, CooldownLimit: a.CooldownLimit,
+			CooldownReason: a.CooldownReason, Invalid: a.Invalid, NoApiAccess: a.NoApiAccess,
+		})
+	}
+	reg.RestoreState(restore)
+}
+
 // saveState persists the non-secret snapshot after quota changes.
 func saveState(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
 	rs := rtr.Snapshot()
@@ -687,8 +688,9 @@ func saveState(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
 	for _, s := range snaps {
 		out.Accounts = append(out.Accounts, store.StateAccount{
 			ID: s.ID, Name: s.Name, Enabled: s.Enabled, Provider: s.Provider,
-			State: s.State, Quota: s.Quota, CooldownUntil: s.CooldownUntil, Invalid: s.Invalid,
-			CooldownReason: s.CooldownReason, NoApiAccess: s.NoApiAccess,
+			State: s.State, Quota: s.Quota,
+			CooldownUntil: s.CooldownUntil, CooldownManual: s.CooldownManual, CooldownLimit: s.CooldownLimit,
+			CooldownReason: s.CooldownReason, Invalid: s.Invalid, NoApiAccess: s.NoApiAccess,
 		})
 	}
 	if err := st.SaveState(out); err != nil {

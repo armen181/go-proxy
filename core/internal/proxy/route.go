@@ -87,6 +87,13 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	if rec.ReplayID == "" {
 		sc = s.newSessionCtx(r, body)
 	}
+	// Session attribution and the stream flag are set before any early return
+	// below, so rejected requests (context overflow, proxy token, cache guard)
+	// still land in their opencode session instead of "Other traffic".
+	if sc != nil {
+		rec.SessionID, rec.ParentSessionID = sc.id, sc.parent
+	}
+	rec.Stream = requestIsStreaming(body)
 	var guard *cacheGuardTurn
 	// Title requests carry the session id but different messages; they
 	// would reset the cache guard's turn-to-turn comparison.
@@ -249,10 +256,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// off-peak. The request is held just under opencode's header timeout,
 	// then answered 429 + Retry-After; opencode retries by itself. If the
 	// window ends during the hold, the request simply goes through.
-	if sc != nil {
-		rec.SessionID, rec.ParentSessionID = sc.id, sc.parent
-	}
-	rec.Stream = requestIsStreaming(body)
 	if paused, end := s.peakPaused(sc, model, time.Now()); paused && requestIsStreaming(body) {
 		// Streaming (opencode's main requests): hold the connection open
 		// until the pause ends, then forward on the same response.
@@ -995,6 +998,23 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		return false
 	}
 
+	// exhausted writes the one clear all-accounts-limited reply (never the
+	// raw upstream body) and publishes the same all.limited event the router
+	// path emits. Used when the chain runs out after a limit was seen, even
+	// when the last candidate's own error is a non-limit one (e.g. 401).
+	exhausted := func() (int, string, error, store.Tokens) {
+		e := s.opts.Router.ExhaustedError(model, candidates)
+		if s.opts.Bus != nil {
+			s.opts.Bus.Publish(Event{
+				Type:    EventAllLimited,
+				Message: "all accounts limited: " + e.Message,
+				Request: &store.RequestRecord{Model: model},
+			})
+		}
+		writeSynthesizedLimit(w, e)
+		return e.StatusCode, lastAcct, e, store.Tokens{}
+	}
+
 	for i, acctID := range candidates {
 		acct, ok := s.opts.Accounts.Get(acctID)
 		if !ok {
@@ -1149,6 +1169,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if hasMore(i) {
 				continue
 			}
+			if sawLimit {
+				return exhausted()
+			}
 			writeUpstreamError(w, resp, uerr, errBody)
 			return resp.StatusCode, acctID, uerr, store.Tokens{}
 
@@ -1160,6 +1183,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if hasMore(i) {
 				continue
 			}
+			if sawLimit {
+				return exhausted()
+			}
 			writeUpstreamError(w, resp, uerr, errBody)
 			return resp.StatusCode, acctID, uerr, store.Tokens{}
 
@@ -1168,6 +1194,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if resp.StatusCode >= 500 && classRetries < retryClassMax && hasMore(i) {
 				classRetries++
 				continue
+			}
+			if sawLimit {
+				return exhausted()
 			}
 			writeUpstreamError(w, resp, uerr, errBody)
 			return resp.StatusCode, acctID, uerr, store.Tokens{}
@@ -1178,9 +1207,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// was already benched): one clear message naming when the first account
 	// comes back — never the raw upstream limit body.
 	if sawLimit {
-		e := s.opts.Router.ExhaustedError(model, candidates)
-		writeSynthesizedLimit(w, e)
-		return e.StatusCode, lastAcct, e, store.Tokens{}
+		return exhausted()
 	}
 
 	// Unreachable when candidates is non-empty; defensive. Guard against a nil
@@ -2128,15 +2155,25 @@ func (s *sniffReader) Read(p []byte) (int, error) {
 		}
 		// Re-parse on every read: the usage chunk only shows up once the
 		// stream progresses. Parsing once at 256 bytes misses it.
-		if len(s.buf) >= 256 {
-			tokens := parseUsageTokens(s.buf)
-			if tokens.Reported || tokens.Input > 0 || tokens.Output > 0 || tokens.Total > 0 ||
-				tokens.Cached > 0 || tokens.CacheWrite > 0 {
-				s.tokens = tokens
-			}
+		if len(s.buf) >= 256 || err != nil {
+			s.parse()
 		}
 	}
+	// A reply shorter than 256 bytes is only parsed once the stream ends
+	// (err != nil at EOF), so tiny replies still record their usage.
+	if err != nil && len(s.buf) < 256 && n == 0 {
+		s.parse()
+	}
 	return n, err
+}
+
+// parse extracts usage from the buffered tail and keeps it when it found any.
+func (s *sniffReader) parse() {
+	tokens := parseUsageTokens(s.buf)
+	if tokens.Reported || tokens.Input > 0 || tokens.Output > 0 || tokens.Total > 0 ||
+		tokens.Cached > 0 || tokens.CacheWrite > 0 {
+		s.tokens = tokens
+	}
 }
 
 // writeUpstreamError passes an upstream error response through unchanged
@@ -3202,14 +3239,16 @@ func (s *Server) recordVisionRead(main store.RequestRecord, ru vision.ReadUsage)
 	// LatencyMS from the start we pass it).
 	start := time.Now().Add(-time.Duration(ru.LatencyMS) * time.Millisecond)
 	rec := store.RequestRecord{
-		Time:      start.UTC(),
-		Model:     ru.Model,
-		AccountID: ru.AccountID,
-		Provider:  ru.Engine,
-		UserID:    main.UserID,
-		UserName:  main.UserName,
-		Status:    ru.Status,
-		Tokens:    ru.Tokens,
+		Time:            start.UTC(),
+		Model:           ru.Model,
+		AccountID:       ru.AccountID,
+		Provider:        ru.Engine,
+		UserID:          main.UserID,
+		UserName:        main.UserName,
+		SessionID:       main.SessionID,
+		ParentSessionID: main.ParentSessionID,
+		Status:          ru.Status,
+		Tokens:          ru.Tokens,
 	}
 	if ru.Error != "" {
 		rec.Error = ru.Error

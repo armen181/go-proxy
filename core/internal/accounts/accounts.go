@@ -839,6 +839,7 @@ func (r *Registry) SnapshotForState() []SnapshotAccount {
 				QuotaAdvisory:  a.QuotaAdvisory,
 				CooldownUntil:  a.CooldownUntil,
 				CooldownManual: a.CooldownManual,
+				CooldownLimit:  a.CooldownLimit,
 				CooldownReason: a.CooldownReason,
 				Invalid:        a.Invalid,
 				NoApiAccess:    a.NoApiAccess,
@@ -860,6 +861,7 @@ type SnapshotAccount struct {
 	QuotaAdvisory  bool                `json:"quotaAdvisory,omitempty"`
 	CooldownUntil  time.Time           `json:"cooldownUntil,omitempty"`
 	CooldownManual bool                `json:"cooldownManual,omitempty"`
+	CooldownLimit  quota.WindowName    `json:"cooldownLimit,omitempty"`
 	CooldownReason string              `json:"cooldownReason,omitempty"`
 	Invalid        bool                `json:"invalid,omitempty"`
 	NoApiAccess    bool                `json:"noApiAccess,omitempty"`
@@ -877,6 +879,7 @@ func (r *Registry) RestoreState(snaps []SnapshotAccount) {
 			if !s.CooldownUntil.IsZero() && s.CooldownUntil.After(time.Now()) {
 				a.CooldownUntil = s.CooldownUntil
 				a.CooldownManual = s.CooldownManual
+				a.CooldownLimit = s.CooldownLimit
 				a.CooldownReason = s.CooldownReason
 				// Keep the saved state (set above): a bench that named no
 				// quota window (Open-Design, rate limit) never meant

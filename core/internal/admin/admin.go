@@ -1088,10 +1088,6 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		s.handleODLogin(w, r, id)
 		return
 	}
-	if len(parts) == 2 && parts[1] == "provider-probe" {
-		s.handleProviderProbe(w, r, id)
-		return
-	}
 
 	switch r.Method {
 	case http.MethodGet:
@@ -1888,17 +1884,38 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// maxStatsHours caps every hours/minutes window (400 days): larger values
+// would overflow time.Duration and produce absurd bucket lists.
+const maxStatsHours = 24 * 400
+
+// clampedQueryInt parses a window query value. Values above max, negative
+// values and values overflowing int (ErrRange) all clamp to max; a value that
+// is not a number at all returns ok=false (the caller's default applies).
+func clampedQueryInt(raw string, max int) (int, bool) {
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return max, true
+		}
+		return 0, false
+	}
+	if n < 0 || n > max {
+		return max, true
+	}
+	return n, true
+}
+
 // statsSince is the window start for a stats query: `?minutes=N` (N > 0)
 // when given, else `?hours=N` (default 24h). Zero time = all history.
 func statsSince(q url.Values, now time.Time) time.Time {
 	if v := q.Get("minutes"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+		if parsed, ok := clampedQueryInt(v, maxStatsHours*60); ok && parsed > 0 {
 			return now.Add(-time.Duration(parsed) * time.Minute)
 		}
 	}
 	hours := 24
 	if v := q.Get("hours"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
+		if parsed, ok := clampedQueryInt(v, maxStatsHours); ok {
 			hours = parsed
 		}
 	}
@@ -1951,7 +1968,7 @@ func (s *Server) handleStatsTimeseries(w http.ResponseWriter, r *http.Request) {
 	model := q.Get("model")
 	hours := 24
 	if v := q.Get("hours"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
+		if parsed, ok := clampedQueryInt(v, maxStatsHours); ok {
 			hours = parsed
 		}
 	}
@@ -1993,6 +2010,9 @@ func (s *Server) handleRefreshModels(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// The Open-Design catalog is cached for an hour; the refresh action must
+	// not leave it stale.
+	s.openDesignModelsCached(true)
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	models, err := s.opts.Client.ModelsForce(ctx)
@@ -2245,6 +2265,7 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 		s.log.Printf("admin: persist config: %v", err)
 	}
 	s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
+	s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
 	s.rebuildWebhook(cfg)
 	s.publish(proxy.EventConfigChanged, "", "config imported")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": len(cfg.Accounts), "users": len(cfg.Users)})

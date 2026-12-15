@@ -3,7 +3,6 @@ package admin
 import (
 	"math"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/store"
@@ -44,7 +43,7 @@ func (s *Server) handleStatsSeries(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	hours := 24
 	if v := q.Get("hours"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
+		if parsed, ok := clampedQueryInt(v, maxStatsHours); ok {
 			hours = parsed
 		}
 	}

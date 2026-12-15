@@ -14,6 +14,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 )
 
 const odSecretKey = "sk-amr-SECRET-do-not-leak"
@@ -50,7 +51,7 @@ func buildODModelsAdmin(t *testing.T, link *httptest.Server, accts []config.Acco
 	cfg.Accounts = accts
 	seedTestAdminAuth(t, cfg)
 	live := config.NewLiveConfig(cfg)
-	client := upstream.New(upstream.DefaultBaseURL)
+	client := upstream.New(upstreamtest.NewFakeOpenCode(t).URL)
 	reg := accounts.NewRegistry(client, nil)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
@@ -168,5 +169,27 @@ func TestAdminStateOpenDesignModelsNoAccount(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&hits); n != 0 {
 		t.Fatalf("catalog requests = %d, want 0 without an open-design account", n)
+	}
+}
+
+// Item 12: "Refresh catalog" (POST /api/actions/refresh-models) also
+// force-refreshes the cached Open-Design model list, not only the OpenCode one.
+func TestRefreshModelsForcesOpenDesignCatalog(t *testing.T) {
+	var hits int32
+	link := fakeODCatalog(t, &hits)
+	ts := buildODModelsAdmin(t, link, []config.Account{
+		{ID: "od1", Name: "AMR", Key: odSecretKey, Enabled: true, Provider: config.ProviderOpenDesign},
+	})
+	stateOf(t, ts)
+	if n := atomic.LoadInt32(&hits); n != 1 {
+		t.Fatalf("catalog requests after first state read = %d, want 1", n)
+	}
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/actions/refresh-models", testToken, nil)
+	body := bodyOf(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("refresh-models status = %d: %s", resp.StatusCode, body)
+	}
+	if n := atomic.LoadInt32(&hits); n != 2 {
+		t.Fatalf("catalog requests after refresh-models = %d, want 2 (forced refresh)", n)
 	}
 }
