@@ -5,9 +5,12 @@ package peak
 
 import (
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
 )
 
 const week = 7 * 24 * 60 // minutes
@@ -169,4 +172,27 @@ func (s Schedule) Next(t time.Time) (time.Time, time.Time) {
 	start := monday.Add(time.Duration(best) * time.Minute)
 	_, end := s.Active(start)
 	return start, end
+}
+
+// FromSettings builds the schedule from settings.peakHours (nil or invalid →
+// the DeepSeek default; an invalid override is logged).
+func FromSettings(ph *config.PeakHoursSettings) Schedule {
+	if ph == nil || len(ph.Windows) == 0 {
+		if ph != nil && len(ph.Models) > 0 {
+			s := DeepSeek()
+			s.Models = ph.Models
+			return s
+		}
+		return DeepSeek()
+	}
+	specs := make([]WindowSpec, 0, len(ph.Windows))
+	for _, w := range ph.Windows {
+		specs = append(specs, WindowSpec{Days: w.Days, From: w.From, To: w.To})
+	}
+	s, err := Parse(specs, ph.Models)
+	if err != nil {
+		log.Printf("peak: invalid settings.peakHours (%v); using the DeepSeek default", err)
+		return DeepSeek()
+	}
+	return s
 }

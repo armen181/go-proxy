@@ -194,6 +194,9 @@ type Settings struct {
 	// CacheGuard blocks a session whose prompt cache keeps missing (nil =
 	// on with defaults; see internal/cachewatch).
 	CacheGuard *CacheGuardSettings `json:"cacheGuard,omitempty"`
+	// PeakHours overrides the peak-hour schedule used by "Pause in peak
+	// hours" (nil = DeepSeek: Mon–Fri 01:00–04:00 and 06:00–10:00 UTC).
+	PeakHours *PeakHoursSettings `json:"peakHours,omitempty"`
 	// ResponseCache enables the local response cache: identical non-streaming
 	// requests are served from memory instead of being re-billed upstream
 	// (default OFF — opt-in).
@@ -749,6 +752,20 @@ type CacheGuardSettings struct {
 	Window         int     `json:"window,omitempty"`
 	MinInputTokens int     `json:"minInputTokens,omitempty"`
 	MissRatio      float64 `json:"missRatio,omitempty"`
+}
+
+// PeakHoursSettings is the peak schedule: UTC windows and the model-name
+// patterns they apply to.
+type PeakHoursSettings struct {
+	Windows []PeakWindow `json:"windows,omitempty"`
+	Models  []string     `json:"models,omitempty"`
+}
+
+// PeakWindow is one weekly window: days (mon…sun or "*"), "HH:MM"–"HH:MM" UTC.
+type PeakWindow struct {
+	Days []string `json:"days"`
+	From string   `json:"from"`
+	To   string   `json:"to"`
 }
 
 // CacheGuardOn reports whether the prompt-cache guard is enabled (default on).

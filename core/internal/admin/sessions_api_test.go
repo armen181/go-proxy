@@ -1,0 +1,145 @@
+package admin
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/peak"
+	"github.com/goproxy/goproxy-core/internal/sessions"
+)
+
+func buildSessionsAdmin(t *testing.T, sched peak.Schedule) (*httptest.Server, *sessions.Registry) {
+	t.Helper()
+	srv, _, _, _, _, _ := buildAdmin(t)
+	reg := sessions.New("")
+	srv.opts.Sessions = reg
+	srv.opts.PeakSchedule = func() peak.Schedule { return sched }
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, reg
+}
+
+type sessionsResp struct {
+	Sessions []struct {
+		ID        string   `json:"id"`
+		ParentID  string   `json:"parentId"`
+		Name      string   `json:"name"`
+		PausePeak bool     `json:"pausePeak"`
+		Waiting   bool     `json:"waiting"`
+		Blocked   bool     `json:"blocked"`
+		CacheHit  *float64 `json:"cacheHitPct"`
+	} `json:"sessions"`
+	Peak struct {
+		Active    bool      `json:"active"`
+		WindowEnd time.Time `json:"windowEnd"`
+		NextStart time.Time `json:"nextStart"`
+	} `json:"peak"`
+}
+
+func getSessions(t *testing.T, url string) sessionsResp {
+	t.Helper()
+	resp := authReq(t, http.MethodGet, url+"/api/sessions", testToken, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET /api/sessions = %d", resp.StatusCode)
+	}
+	var out sessionsResp
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestSessionsAPIListToggleResume(t *testing.T) {
+	always, _ := peak.Parse([]peak.WindowSpec{{Days: []string{"*"}, From: "00:00", To: "23:59"}}, nil)
+	ts, reg := buildSessionsAdmin(t, always)
+	now := time.Now()
+	reg.Observe(sessions.Request{ID: "ses_main", Time: now, FirstPrompt: "Fix the router", Input: 1000, Cached: 900})
+	reg.Observe(sessions.Request{ID: "ses_sub", ParentID: "ses_main", Time: now})
+
+	out := getSessions(t, ts.URL)
+	if len(out.Sessions) != 2 || !out.Peak.Active || out.Peak.WindowEnd.IsZero() {
+		t.Fatalf("list = %+v", out)
+	}
+	var main *struct {
+		ID        string   `json:"id"`
+		ParentID  string   `json:"parentId"`
+		Name      string   `json:"name"`
+		PausePeak bool     `json:"pausePeak"`
+		Waiting   bool     `json:"waiting"`
+		Blocked   bool     `json:"blocked"`
+		CacheHit  *float64 `json:"cacheHitPct"`
+	}
+	for i := range out.Sessions {
+		if out.Sessions[i].ID == "ses_main" {
+			main = &out.Sessions[i]
+		}
+	}
+	if main == nil || main.Name != "Fix the router" || main.CacheHit == nil || *main.CacheHit != 90 {
+		t.Fatalf("main session = %+v", main)
+	}
+
+	resp := authReq(t, http.MethodPut, ts.URL+"/api/sessions/ses_main", testToken, map[string]any{"pausePeak": true})
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !reg.PausePeak("ses_main", "") {
+		t.Fatalf("toggle status %d", resp.StatusCode)
+	}
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/sessions/nope", testToken, map[string]any{"pausePeak": true})
+	resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Fatalf("unknown session toggle = %d", resp.StatusCode)
+	}
+
+	reg.Observe(sessions.Request{ID: "ses_main", Time: time.Now(), Paused: true})
+	if out := getSessions(t, ts.URL); !findWaiting(out, "ses_main") {
+		t.Fatalf("paused session not shown as waiting: %+v", out.Sessions)
+	}
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/sessions/ses_main/resume", testToken, nil)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !reg.Resumed("ses_main", "", time.Now()) {
+		t.Fatalf("resume status %d", resp.StatusCode)
+	}
+	if out := getSessions(t, ts.URL); findWaiting(out, "ses_main") {
+		t.Fatal("resumed session still waiting")
+	}
+}
+
+func findWaiting(out sessionsResp, id string) bool {
+	for _, s := range out.Sessions {
+		if s.ID == id {
+			return s.Waiting
+		}
+	}
+	return false
+}
+
+func TestSessionsResumeOffPeakIsConflict(t *testing.T) {
+	never, _ := peak.Parse(nil, nil)
+	ts, reg := buildSessionsAdmin(t, never)
+	reg.Observe(sessions.Request{ID: "s", Time: time.Now()})
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/sessions/s/resume", testToken, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("resume off-peak = %d, want 409", resp.StatusCode)
+	}
+}
+
+func TestSessionsSummaryInState(t *testing.T) {
+	always, _ := peak.Parse([]peak.WindowSpec{{Days: []string{"*"}, From: "00:00", To: "23:59"}}, nil)
+	ts, reg := buildSessionsAdmin(t, always)
+	reg.Observe(sessions.Request{ID: "a", Time: time.Now()})
+	reg.Observe(sessions.Request{ID: "b", Time: time.Now()})
+	reg.SetPausePeak("b", true)
+	reg.Observe(sessions.Request{ID: "b", Time: time.Now(), Paused: true})
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+	var st map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	sum, _ := st["sessions"].(map[string]any)
+	if sum["active"] != float64(2) || sum["waiting"] != float64(1) || sum["pausedSwitch"] != float64(1) {
+		t.Fatalf("state.sessions = %v", sum)
+	}
+}

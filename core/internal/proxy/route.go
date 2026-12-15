@@ -21,6 +21,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
+	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/vision"
@@ -79,8 +80,15 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	rec.Model = model
 	// Cache guard: identify the session and fingerprint the history as the
 	// client sent it (before any proxy rewrite).
+	// opencode session (Sessions page, peak-hour pause, title capture).
+	var sc *sessionCtx
+	if rec.ReplayID == "" {
+		sc = s.newSessionCtx(r, body)
+	}
 	var guard *cacheGuardTurn
-	if s.opts.CacheWatch != nil && rec.ReplayID == "" && s.cacheGuardOn() {
+	// Title requests carry the session id but different messages; they
+	// would reset the cache guard's turn-to-turn comparison.
+	if s.opts.CacheWatch != nil && rec.ReplayID == "" && s.cacheGuardOn() && (sc == nil || !sc.title) {
 		guard = newCacheGuardTurn(r, body)
 	}
 
@@ -230,6 +238,24 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			writeCacheGuardBlocked(w, guard.session, info)
 			rec.Status = http.StatusBadRequest
 			rec.Error = "cache guard: session blocked (prompt cache keeps missing)"
+			s.finish(*rec, start)
+			return
+		}
+	}
+
+	// 2c. Peak-hour pause: a session marked "Pause in peak hours" waits for
+	// off-peak. The request is held just under opencode's header timeout,
+	// then answered 429 + Retry-After; opencode retries by itself. If the
+	// window ends during the hold, the request simply goes through.
+	if paused, end := s.peakPaused(sc, model, time.Now()); paused {
+		if !waitForOffPeak(ctx, end) {
+			if ctx.Err() == nil {
+				writePeakPause(w, end)
+			}
+			s.opts.Sessions.Observe(sessions.Request{ID: sc.id, ParentID: sc.parent, Model: model,
+				FirstPrompt: sc.firstPrompt, Time: time.Now(), Paused: true})
+			rec.Status = http.StatusTooManyRequests
+			rec.Error = "paused for peak hours"
 			s.finish(*rec, start)
 			return
 		}
@@ -461,6 +487,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		rtw = &respTeeWriter{ResponseWriter: w}
 		w = rtw
 	}
+	var tcap *titleCapture
+	if sc != nil && sc.title {
+		tcap = &titleCapture{ResponseWriter: w}
+		w = tcap
+	}
 	status, accountID, finalErr, tokens := s.forwardWithRetry(ctx, w, body, path, style, cands, model, translatedToChat, pinnedProvider(routeModel))
 	rec.AccountID = accountID
 	// Record which provider group served the request (the picked account's
@@ -480,6 +511,13 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	rec.Tokens = tokens
 	if guard != nil {
 		s.observeCacheGuard(guard, body, accountID, model, status, tokens)
+	}
+	if sc != nil {
+		title := ""
+		if tcap != nil && status == http.StatusOK {
+			title = extractCompletionText(tcap.buf.Bytes())
+		}
+		s.recordSession(sc, model, accountID, tokens, title)
 	}
 	// Estimated cost from the parsed tokens via the per-model price table
 	// (estimator-only data; Section 5.5). The live config's price table wins

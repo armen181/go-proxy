@@ -36,6 +36,9 @@ type Request struct {
 	// first request (later values are ignored).
 	FirstPrompt           string
 	Input, Cached, Output int
+	// Paused marks an attempt the proxy held back for peak hours: it keeps
+	// the session listed as active and waiting, but is not a request.
+	Paused bool
 }
 
 // View is a session as shown in the UI.
@@ -55,6 +58,8 @@ type View struct {
 	OutputTokens int       `json:"outputTokens"`
 	PausePeak    bool      `json:"pausePeak"`
 	ResumedUntil time.Time `json:"resumedUntil,omitempty"`
+	// LastPaused is the last attempt held back for peak hours.
+	LastPaused time.Time `json:"lastPaused,omitempty"`
 }
 
 type session struct {
@@ -119,11 +124,25 @@ func (r *Registry) Observe(q Request) {
 	if s.FirstSeen.IsZero() || q.Time.Before(s.FirstSeen) {
 		s.FirstSeen = q.Time
 	}
+	r.dirty = true
+	if q.Paused {
+		if q.Time.After(s.LastPaused) {
+			s.LastPaused = q.Time
+		}
+		return
+	}
 	s.Requests++
 	s.InputTokens += q.Input
 	s.CachedTokens += q.Cached
 	s.OutputTokens += q.Output
 	r.dirty = true
+}
+
+// Known reports whether the session has been seen.
+func (r *Registry) Known(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sessions[id] != nil
 }
 
 // SetTitle stores opencode's generated title for a session.

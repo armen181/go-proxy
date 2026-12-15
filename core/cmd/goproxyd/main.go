@@ -44,9 +44,11 @@ import (
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/notify"
+	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
+	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/tray"
 	"github.com/goproxy/goproxy-core/internal/upstream"
@@ -226,6 +228,13 @@ func run() error {
 	// Prompt-cache guard: blocks a session whose cache keeps missing
 	// (settings.cacheGuard); blocks live in memory only.
 	cacheWatch := cachewatch.New(cachewatch.ConfigFrom(cfg.Settings.CacheGuard))
+	// Recent opencode sessions (Sessions page, "Pause in peak hours"),
+	// persisted so names and switches survive restarts.
+	sessionReg := sessions.New(filepath.Join(*dataDir, "sessions.json"))
+	sessionStop := make(chan struct{})
+	defer close(sessionStop)
+	go sessionReg.RunFlusher(sessionStop, 5*time.Second)
+	peakSchedule := func() peak.Schedule { return peak.FromSettings(live.Get().Settings.PeakHours) }
 
 	saveConfig := func() error {
 		// Keep the live config's Accounts/Users in sync with the registries
@@ -334,6 +343,8 @@ func run() error {
 
 	proxySrv := proxy.New(proxy.Options{
 		CacheWatch:     cacheWatch,
+		Sessions:       sessionReg,
+		PeakSchedule:   peakSchedule,
 		Accounts:       reg,
 		Router:         rtr,
 		Client:         client,
@@ -355,24 +366,26 @@ func run() error {
 	// binary invalidates the browser's cached styles/scripts.
 	web.Version = Version
 	adminSrv := admin.New(admin.Options{
-		CacheWatch: cacheWatch,
-		Token:      token,
-		Registry:   reg,
-		Router:     rtr,
-		Client:     client,
-		Command:    commandClient,
-		OpenDesign: openDesignClient,
-		Users:      userReg,
-		Store:      st,
-		Bus:        bus,
-		Poller:     poller,
-		Live:       live,
-		Proxy:      proxySrv,
-		Save:       saveConfig,
-		DataDir:    *dataDir,
-		VPN:        vpnMgr,
-		DockerVPN:  dockerMgr,
-		Version:    Version,
+		CacheWatch:   cacheWatch,
+		Sessions:     sessionReg,
+		PeakSchedule: peakSchedule,
+		Token:        token,
+		Registry:     reg,
+		Router:       rtr,
+		Client:       client,
+		Command:      commandClient,
+		OpenDesign:   openDesignClient,
+		Users:        userReg,
+		Store:        st,
+		Bus:          bus,
+		Poller:       poller,
+		Live:         live,
+		Proxy:        proxySrv,
+		Save:         saveConfig,
+		DataDir:      *dataDir,
+		VPN:          vpnMgr,
+		DockerVPN:    dockerMgr,
+		Version:      Version,
 		// M5: initial webhook settings. The admin server owns the notifier
 		// and rebuilds it on every settings PUT (config changes take effect
 		// without a restart).

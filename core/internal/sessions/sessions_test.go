@@ -97,3 +97,19 @@ func TestPersistAndReload(t *testing.T) {
 		t.Fatalf("reloaded %+v", v)
 	}
 }
+
+func TestPausedAttemptMarksWaitingWithoutCounting(t *testing.T) {
+	r := New("")
+	if r.Known("s") {
+		t.Fatal("unknown session reported known")
+	}
+	r.Observe(Request{ID: "s", Time: t0})
+	if !r.Known("s") {
+		t.Fatal("known session reported unknown")
+	}
+	r.Observe(Request{ID: "s", Time: t0.Add(time.Minute), Paused: true})
+	v := r.Get("s")
+	if v.Requests != 1 || !v.LastPaused.Equal(t0.Add(time.Minute)) || !v.LastSeen.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("paused attempt: %+v", v)
+	}
+}

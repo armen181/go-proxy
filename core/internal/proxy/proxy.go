@@ -16,8 +16,10 @@ import (
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
+	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
@@ -35,9 +37,14 @@ type Options struct {
 	// CacheWatch tracks per-session prompt-cache misses and blocks sessions
 	// that keep missing (nil disables the cache guard).
 	CacheWatch *cachewatch.Watcher
-	Accounts   *accounts.Registry
-	Router     *router.Router
-	Client     *upstream.Client
+	// Sessions lists recent opencode sessions (names, stats, peak-pause
+	// switch); nil disables session tracking and the peak-hour pause.
+	Sessions *sessions.Registry
+	// PeakSchedule returns the current peak-hour schedule (nil: no pause).
+	PeakSchedule func() peak.Schedule
+	Accounts     *accounts.Registry
+	Router       *router.Router
+	Client       *upstream.Client
 	// Command is the Command Code gateway client (nil disables the
 	// commandcode provider on the inference path).
 	Command *upstream.CommandClient

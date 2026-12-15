@@ -25,9 +25,11 @@ import (
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/notify"
+	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
+	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
@@ -57,7 +59,11 @@ type Options struct {
 	// CacheWatch is the prompt-cache guard (nil: feature off; the cache
 	// guard endpoints then report it disabled).
 	CacheWatch *cachewatch.Watcher
-	Live       *config.LiveConfig
+	// Sessions / PeakSchedule back the Sessions page and the peak-hour
+	// pause (nil: off).
+	Sessions     *sessions.Registry
+	PeakSchedule func() peak.Schedule
+	Live         *config.LiveConfig
 	// Proxy is the proxy server, wired so admin replays (M2) can re-forward a
 	// captured body through the normal proxy path. May be nil (replay then
 	// returns 503).
@@ -144,6 +150,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/vpn/status", s.auth(s.handleVPNStatus))
 	mux.HandleFunc("/api/state", s.auth(s.handleState))
 	mux.HandleFunc("/api/cache-guard", s.auth(s.handleCacheGuard))
+	mux.HandleFunc("/api/sessions", s.auth(s.handleSessions))
+	mux.HandleFunc("/api/sessions/", s.auth(s.handleSessionItem))
 	mux.HandleFunc("/api/cache-guard/", s.auth(s.handleCacheGuardItem))
 	mux.HandleFunc("/api/events", s.auth(s.handleEvents))
 	mux.HandleFunc("/api/accounts", s.auth(s.handleAccounts))
@@ -365,6 +373,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 	rs := s.opts.Router.Snapshot()
 	return map[string]any{
 		"cacheGuard": s.cacheGuardState(cfg),
+		"sessions":   s.sessionsSummary(),
 		"version":    s.opts.Version,
 		"time":       time.Now().UTC(),
 		"settings": func() map[string]any {
@@ -1454,6 +1463,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.CacheGuard == nil {
 			body.CacheGuard = prevSettings.CacheGuard
+		}
+		if body.PeakHours == nil {
+			body.PeakHours = prevSettings.PeakHours
 		}
 		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
 			c.Settings = body

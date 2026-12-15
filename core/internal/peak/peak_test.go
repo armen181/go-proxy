@@ -1,6 +1,7 @@
 package peak
 
 import (
+	"github.com/goproxy/goproxy-core/internal/config"
 	"testing"
 	"time"
 )
@@ -85,5 +86,19 @@ func TestAppliesToModels(t *testing.T) {
 		if got := s.Applies(model); got != want {
 			t.Errorf("Applies(%q) = %v", model, got)
 		}
+	}
+}
+
+func TestFromSettings(t *testing.T) {
+	if s := FromSettings(nil); len(s.Specs) != 2 || !s.Applies("deepseek-v4.1-flash") {
+		t.Fatalf("nil settings must give the DeepSeek default: %+v", s.Specs)
+	}
+	s := FromSettings(&config.PeakHoursSettings{Windows: []config.PeakWindow{{Days: []string{"sat"}, From: "10:00", To: "11:00"}}, Models: []string{"kimi"}})
+	if len(s.Specs) != 1 || !s.Applies("kimi-k3") || s.Applies("deepseek-v4") {
+		t.Fatalf("custom: %+v", s)
+	}
+	bad := FromSettings(&config.PeakHoursSettings{Windows: []config.PeakWindow{{Days: []string{"x"}, From: "1", To: "2"}}})
+	if len(bad.Specs) != 2 {
+		t.Fatal("invalid settings must fall back to the default")
 	}
 }
