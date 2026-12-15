@@ -33,6 +33,7 @@ package proxy
 // an upstream call that can only 400.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -58,6 +59,12 @@ const (
 	// estimator-vs-upstream-tokenizer drift cannot push a truncated request
 	// back over the limit.
 	contextSafetyMargin = 2048
+	// imageTokenCost is what one image part counts for. Images travel as
+	// base64 (hundreds of KB) but are billed a few hundred tokens (~180
+	// measured on deepseek-v4.1-flash); 1600 covers high-detail vision
+	// models. Counting the base64 length instead inflated screenshot-heavy
+	// sessions ~3x and trimmed them far below the real window.
+	imageTokenCost = 1600
 )
 
 // modelContextLimit returns the upstream-enforced context window (tokens)
@@ -71,13 +78,76 @@ func modelContextLimit(model string) int {
 
 // estimateJSONTokens approximates the token cost of one message/item as
 // JSON-bytes/4 plus framing overhead. Conservative by construction (JSON
-// syntax counts as content).
+// syntax counts as content). Image parts count imageTokenCost each instead of
+// their base64 length.
 func estimateJSONTokens(v any) int {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return 0
 	}
-	return len(b)/charsPerToken + perMessageOverhead
+	n := len(b)
+	images := 0
+	if bytes.Contains(b, []byte(`image`)) {
+		var imageBytes int
+		images, imageBytes = imageParts(v)
+		n -= imageBytes
+	}
+	return n/charsPerToken + images*imageTokenCost + perMessageOverhead
+}
+
+// imageParts counts image content parts in a decoded message/item (OpenAI
+// chat image_url, Responses input_image, Anthropic image) and the JSON bytes
+// they occupy.
+func imageParts(v any) (count, jsonBytes int) {
+	switch x := v.(type) {
+	case map[string]any:
+		switch strAny(x["type"]) {
+		case "image_url", "input_image", "image":
+			if b, err := json.Marshal(x); err == nil {
+				return 1, len(b)
+			}
+			return 1, 0
+		}
+		for _, e := range x {
+			c, n := imageParts(e)
+			count += c
+			jsonBytes += n
+		}
+	case []any:
+		for _, e := range x {
+			c, n := imageParts(e)
+			count += c
+			jsonBytes += n
+		}
+	}
+	return count, jsonBytes
+}
+
+// cacheStableKeepFrom widens a minimal cut (units[:minKeepFrom] dropped) so
+// the dropped prefix ends on a chunk boundary of cumulative estimated tokens.
+// The boundary depends only on the (unchanging) oldest history, so a
+// conversation that keeps growing keeps the SAME cut — and the same prompt
+// prefix, which the upstream prompt cache needs — until it has grown by a
+// whole chunk, instead of moving the cut (a cache miss) on every turn. The
+// newest unit is always kept.
+func cacheStableKeepFrom(unitTokens []int, minKeepFrom, chunk int) int {
+	if minKeepFrom <= 0 || chunk <= 0 || len(unitTokens) == 0 {
+		return minKeepFrom
+	}
+	need := 0
+	for _, t := range unitTokens[:minKeepFrom] {
+		need += t
+	}
+	target := ((need + chunk - 1) / chunk) * chunk
+	last := len(unitTokens) - 1
+	cum := 0
+	for k := 0; k < last; k++ {
+		if k >= minKeepFrom && cum >= target {
+			return k
+		}
+		cum += unitTokens[k]
+	}
+	return last
 }
 
 // outputReserve reads the client's requested completion budget from the
@@ -309,6 +379,13 @@ func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncat
 		}
 		keptTokens = candidate
 		keepFrom--
+	}
+	{
+		tok := make([]int, len(units))
+		for i, u := range units {
+			tok[i] = u.tokens
+		}
+		keepFrom = cacheStableKeepFrom(tok, keepFrom, budget/4)
 	}
 	droppedUnits := keepFrom // units[:keepFrom] are dropped
 	droppedMsgs := countMsgs(units[:keepFrom])
@@ -587,6 +664,13 @@ func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTr
 		}
 		keptTokens = candidate
 		keepFrom--
+	}
+	{
+		tok := make([]int, len(units))
+		for i, u := range units {
+			tok[i] = u.tokens
+		}
+		keepFrom = cacheStableKeepFrom(tok, keepFrom, budget/4)
 	}
 	droppedItems := countRespItems(units[:keepFrom])
 	if droppedItems == 0 {
