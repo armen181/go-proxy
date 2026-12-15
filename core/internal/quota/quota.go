@@ -118,9 +118,10 @@ func Classify(u Usage, threshold float64) State {
 }
 
 // HardLimited reports whether any window is rate-limited (status
-// "rate-limited") or at 100%.
+// "rate-limited") or at 100%. A window whose reset time has passed no longer
+// counts: the account has regained quota locally, before the next poll.
 func (u Usage) HardLimited() bool {
-	for _, w := range u.Windows() {
+	for _, w := range u.effectiveWindows(time.Now()) {
 		if w.Status == "rate-limited" || w.Percent >= 100 {
 			return true
 		}
@@ -128,10 +129,36 @@ func (u Usage) HardLimited() bool {
 	return false
 }
 
+// EffectiveAt returns the window as it stands at now: once its reset time has
+// passed it is ok with zero percent, whatever the last poll said.
+func (w Window) EffectiveAt(now time.Time) Window {
+	if !w.ResetsAt.IsZero() && !now.Before(w.ResetsAt) {
+		w.Status = "ok"
+		w.Percent = 0
+	}
+	return w
+}
+
+// effectiveWindows returns the three windows as they stand at now.
+func (u Usage) effectiveWindows(now time.Time) []Window {
+	ws := u.Windows()
+	for i := range ws {
+		ws[i] = ws[i].EffectiveAt(now)
+	}
+	return ws
+}
+
+// ResetFor returns the reset time of the named window only (zero when the
+// window carries none). A usage-limit error names the window it hit, so the
+// bench follows that window instead of the soonest reset of any window.
+func (u Usage) ResetFor(name WindowName) time.Time {
+	return u.Window(name).ResetsAt
+}
+
 // MaxPercent returns the maximum percent across windows (0 if unknown).
 func (u Usage) MaxPercent() float64 {
 	m := 0.0
-	for _, w := range u.Windows() {
+	for _, w := range u.effectiveWindows(time.Now()) {
 		if w.Percent > m {
 			m = w.Percent
 		}

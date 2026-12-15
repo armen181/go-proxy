@@ -1189,10 +1189,22 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				s.opts.Command.RememberNotEntitled(acct.Key)
 				s.opts.Accounts.MarkNoApiAccess(acctID)
 			}
+		} else if acct.Provider == config.ProviderOpenDesign {
+			uerr = upstream.ParseOpenDesignError(resp, errBody)
 		} else {
 			uerr = upstream.ParseError(resp, errBody)
 		}
 		lastErr = uerr
+
+		// Open-Design plan gate (tier_request_kind_not_entitled): this account
+		// may not serve THIS model. Move to the next account without a bench;
+		// the account is not flagged — it keeps serving every other model.
+		if uerr.Cause == "plan_gated" && acct.Provider == config.ProviderOpenDesign {
+			s.logf("account %s is not entitled to %s; trying the next account", acctID, model)
+			if hasMore(i) {
+				continue
+			}
+		}
 
 		// Out of quota/balance or rate-limited: bench the account until its
 		// reset and send the SAME request to the next candidate. The client
@@ -1203,8 +1215,8 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			var limitName quota.WindowName
 			if kind == upstream.LimitQuota {
 				reason = "quota exhausted"
-				if uerr.LimitName != "" || uerr.IsUsageLimit() {
-					limitName = quotaWindowName(uerr.LimitName)
+				if name, named := limitWindowFor(uerr); named {
+					limitName = name
 				}
 			}
 			s.opts.Accounts.MarkBenched(acctID, until, limitName, reason)
@@ -1312,12 +1324,17 @@ func (s *Server) harvestRateLimits(acctID string, h http.Header) {
 	if !info.Reset.After(time.Now()) {
 		return
 	}
-	s.opts.Accounts.MarkCooldown(acctID, info.Reset, quota.WindowRolling)
+	// Empty window name: a transient cooldown. A per-minute counter must not
+	// mark the 5-hour window (or any window) exhausted; the poll decides that.
+	s.opts.Accounts.MarkCooldown(acctID, info.Reset, "")
 	if s.opts.Bus != nil {
 		s.opts.Bus.Publish(Event{
 			Type: EventAccountState, AccountID: acctID, State: "rate-limited",
 			Message: "rate-limit headers: cooldown until " + info.Reset.UTC().Format(time.RFC3339),
 		})
+	}
+	if s.opts.Poller != nil {
+		s.opts.Poller.Trigger(acctID)
 	}
 }
 
@@ -2402,6 +2419,16 @@ func (s *Server) proxyToken() string {
 	return s.opts.Live().Settings.ProxyToken
 }
 
+// limitWindowFor returns the quota window a usage-limit error is attributed
+// to: the window it names, or the monthly default for an unnamed usage limit
+// (the same attribution the failover loop applies when it marks the window).
+func limitWindowFor(e *upstream.Error) (quota.WindowName, bool) {
+	if e.LimitName != "" || e.IsUsageLimit() {
+		return quotaWindowName(e.LimitName), true
+	}
+	return "", false
+}
+
 // quotaWindowName maps an upstream limitName to a quota.WindowName.
 func quotaWindowName(name string) quota.WindowName {
 	switch name {
@@ -3442,7 +3469,13 @@ func benchUntilUncapped(e *upstream.Error, acct accounts.Account, kind upstream.
 		return now.Add(time.Duration(e.RetryAfterSecs) * time.Second)
 	}
 	if kind == upstream.LimitQuota && !(acct.QuotaAdvisory || acct.Quota.Advisory) {
-		if t := acct.Quota.EarliestReset(); t.After(now) {
+		// A usage-limit error names the window it hit: the bench follows that
+		// window's reset, not the soonest reset of any window.
+		if name, named := limitWindowFor(e); named {
+			if t := acct.Quota.ResetFor(name); t.After(now) {
+				return t
+			}
+		} else if t := acct.Quota.EarliestReset(); t.After(now) {
 			return t
 		}
 	}
