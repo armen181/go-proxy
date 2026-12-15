@@ -37,6 +37,7 @@ type odMock struct {
 	mu       sync.Mutex
 	authSeen []string
 	paths    []string
+	bodies   []string
 	models   string
 	chat     string
 }
@@ -52,9 +53,11 @@ func (m *odMock) handler() http.Handler {
 		_, _ = w.Write([]byte(m.models))
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
 		m.mu.Lock()
 		m.authSeen = append(m.authSeen, r.Header.Get("Authorization"))
 		m.paths = append(m.paths, r.URL.Path)
+		m.bodies = append(m.bodies, string(b))
 		m.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(m.chat))
@@ -69,6 +72,23 @@ func (m *odMock) lastAuth() string {
 		return ""
 	}
 	return m.authSeen[len(m.authSeen)-1]
+}
+
+// lastModel is the model id of the last inference body the mock received.
+func (m *odMock) lastModel(t *testing.T) string {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.bodies) == 0 {
+		t.Fatalf("no inference body reached the open-design upstream")
+	}
+	var doc struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal([]byte(m.bodies[len(m.bodies)-1]), &doc); err != nil {
+		t.Fatalf("decode upstream body: %v", err)
+	}
+	return doc.Model
 }
 
 func (m *odMock) lastPath() string {
@@ -248,5 +268,67 @@ func TestNormalizeAndPinOpenDesignModel(t *testing.T) {
 	}
 	if doc.Model != "open-design/deepseek-v4.1-flash" {
 		t.Fatalf("re-pinned model = %q", doc.Model)
+	}
+}
+
+// TestOpenDesignUpgradesDeepSeekV41FlashTo1214: Open-Design ships the
+// December 14 build of DeepSeek V4.1 Flash as its own id
+// (deepseek-v4.1-flash-1214). Requests for the plain id are sent upstream as
+// the 1214 build; other models and the explicit 1214 id pass unchanged.
+func TestOpenDesignUpgradesDeepSeekV41FlashTo1214(t *testing.T) {
+	od := newODMock()
+	odSrv := httptest.NewServer(od.handler())
+	defer odSrv.Close()
+
+	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg.AddKnown("od1", "sk-amr-account", true, config.ProviderOpenDesign)
+	rtr := router.New()
+	rtr.Rebuild(reg, nil, config.DefaultSwitchThreshold)
+	live := config.NewLiveConfig(config.New())
+	s := New(Options{
+		Accounts:   reg,
+		Router:     rtr,
+		OpenDesign: upstream.NewOpenDesignClientWithClient(odSrv.URL+"/v1", "", &http.Client{}),
+		Live:       live.Get,
+	})
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	cases := []struct{ sent, want string }{
+		{"deepseek-v4.1-flash", "deepseek-v4.1-flash-1214"},
+		{"open-design/deepseek-v4.1-flash", "deepseek-v4.1-flash-1214"},
+		{"deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214"},
+		{"glm-5.3-flash", "glm-5.3-flash"},
+	}
+	for _, c := range cases {
+		resp, err := http.Post(ts.URL+"/open-design/v1/chat/completions", "application/json",
+			strings.NewReader(`{"model":"`+c.sent+`","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+		if err != nil {
+			t.Fatalf("%s: %v", c.sent, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status = %d body = %s", c.sent, resp.StatusCode, b)
+		}
+		if got := od.lastModel(t); got != c.want {
+			t.Errorf("client model %q reached upstream as %q, want %q", c.sent, got, c.want)
+		}
+	}
+
+	// A responses-API client is translated to chat for Open-Design; the
+	// translated request is upgraded too.
+	resp, err := http.Post(ts.URL+"/open-design/v1/responses", "application/json",
+		strings.NewReader(`{"model":"deepseek-v4.1-flash","input":"hi","stream":false}`))
+	if err != nil {
+		t.Fatalf("responses: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("responses status = %d body = %s", resp.StatusCode, b)
+	}
+	if got := od.lastModel(t); got != "deepseek-v4.1-flash-1214" {
+		t.Errorf("responses request reached upstream as %q, want deepseek-v4.1-flash-1214", got)
 	}
 }
