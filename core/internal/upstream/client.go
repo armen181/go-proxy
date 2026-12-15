@@ -14,14 +14,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 )
 
@@ -173,17 +173,15 @@ func decodeModelList(r io.Reader, logf func(string, ...any)) ([]Model, int, erro
 	return models, skipped, nil
 }
 
-// modelsCacheTTL is how long the public catalog is cached (Section 5.1: 24h).
-const modelsCacheTTL = 24 * time.Hour
+// modelsCacheTTL is how long the public OpenCode catalog is cached (6h).
+const modelsCacheTTL = 6 * time.Hour
 
 // Client talks to one Zen base URL.
 type Client struct {
 	baseURL   string
 	transport *http.Transport
 	http      *http.Client
-	modelsMu  sync.RWMutex
-	models    []Model
-	modelsAt  time.Time
+	catalog   *CatalogStore
 }
 
 // Transport returns the underlying http.Transport (for VPN per-provider cloning).
@@ -223,6 +221,7 @@ func NewWithDialContext(baseURL string, dialFn func(ctx context.Context, network
 		http: &http.Client{
 			Transport: tr,
 		},
+		catalog: NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, "", nil),
 	}
 }
 
@@ -236,26 +235,48 @@ func NewWithClient(baseURL string, hc *http.Client) *Client {
 	if ht, ok := hc.Transport.(*http.Transport); ok {
 		tr = ht
 	}
-	return &Client{baseURL: baseURL, transport: tr, http: hc}
+	return &Client{
+		baseURL:   baseURL,
+		transport: tr,
+		http:      hc,
+		catalog:   NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, "", nil),
+	}
 }
 
 // BaseURL returns the configured base URL.
 func (c *Client) BaseURL() string { return c.baseURL }
 
-// Models returns the cached model catalog, refreshing it from the public
-// endpoint when the cache is older than 24h (or on demand via ModelsForce).
-func (c *Client) Models(ctx context.Context) ([]Model, error) {
-	c.modelsMu.RLock()
-	cached, fresh := c.models, time.Since(c.modelsAt) < modelsCacheTTL && c.modelsAt.After(time.Time{})
-	c.modelsMu.RUnlock()
-	if fresh {
-		return cached, nil
-	}
-	return c.ModelsForce(ctx)
+// SetCatalogDir persists the catalog under dir/catalog/opencode.json and loads
+// the boot copy from there. Call once at startup, before first use.
+func (c *Client) SetCatalogDir(dir string) {
+	c.catalog = NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, filepath.Join(dir, "catalog", string(config.ProviderOpenCode)+".json"), nil)
 }
 
-// ModelsForce fetches the catalog unconditionally and replaces the cache.
+// Models returns the model catalog (a projection of CatalogStore.Get), refreshing
+// it from the public endpoint when it is expired or failed recently.
+func (c *Client) Models(ctx context.Context) ([]Model, error) {
+	cat, err := c.catalog.Get(ctx, c.fetchModels)
+	if err != nil {
+		return nil, err
+	}
+	return modelsFromCatalog(cat), nil
+}
+
+// ModelsForce fetches the catalog unconditionally. An empty upstream list
+// never replaces a non-empty cache.
 func (c *Client) ModelsForce(ctx context.Context) ([]Model, error) {
+	cat, err := c.catalog.Refresh(ctx, c.fetchModels)
+	if errors.Is(err, errEmptyCatalog) && cat != nil {
+		return modelsFromCatalog(cat), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return modelsFromCatalog(cat), nil
+}
+
+// fetchModels GETs the raw /v1/models body.
+func (c *Client) fetchModels(ctx context.Context) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/models", nil)
 	if err != nil {
 		return nil, err
@@ -269,20 +290,25 @@ func (c *Client) ModelsForce(ctx context.Context) ([]Model, error) {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, &Error{StatusCode: resp.StatusCode, Type: "HTTPError", Message: string(body)}
 	}
-	models, _, err := decodeModelList(io.LimitReader(resp.Body, 8<<20), log.Printf)
-	if err != nil {
-		return nil, err
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
+// modelsFromCatalog projects a catalog onto the wire Model shape used by
+// /v1/models.
+func modelsFromCatalog(cat *Catalog) []Model {
+	out := make([]Model, 0, len(cat.Models))
+	for _, m := range cat.Models {
+		out = append(out, Model{
+			ID:            m.ID,
+			Object:        "model",
+			Created:       m.Created,
+			OwnedBy:       m.OwnedBy,
+			Vision:        m.Vision,
+			ContextLength: m.Limit.Context,
+			MaxOutput:     m.Limit.Output,
+		})
 	}
-	c.modelsMu.Lock()
-	defer c.modelsMu.Unlock()
-	// An empty catalog must not wipe a non-empty cache (a transient bad
-	// response would otherwise hide every model until the next refresh).
-	if len(models) == 0 && len(c.models) > 0 {
-		return c.models, nil
-	}
-	c.models = models
-	c.modelsAt = time.Now()
-	return models, nil
+	return out
 }
 
 // AuthHeaders returns the header set for the given auth style. It is used by
