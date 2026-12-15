@@ -470,22 +470,16 @@ func clampInt(v int) int {
 	return v
 }
 
-// MonthlySpend sums the estimated USD cost of the user's proxied requests in
-// the calendar month containing now. Records with a matching UserID whose
-// Time falls in the same year+month window are included.
+// MonthlySpend sums the estimated USD cost of the user's requests in the UTC
+// calendar month containing now, over the given records. It is a thin wrapper
+// over the usage ledger: the proxy's budget check reads the durable ledger
+// (store.UsageLedger.MonthSpend) directly, not a request-log slice.
 func (r *Registry) MonthlySpend(recs []store.RequestRecord, userID string, now time.Time) float64 {
-	var spent float64
+	l := store.NewUsageLedger()
 	for i := range recs {
-		rec := &recs[i]
-		if rec.UserID != userID {
-			continue
-		}
-		if rec.Time.Year() != now.Year() || rec.Time.Month() != now.Month() {
-			continue
-		}
-		spent += rec.EstimatedCost
+		l.Add(recs[i])
 	}
-	return spent
+	return l.MonthSpend(userID, now)
 }
 
 func clone(u *User) *User {

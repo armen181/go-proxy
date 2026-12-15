@@ -69,3 +69,19 @@ func BuildLocalUsage(recs []RequestRecord, accountID string, now time.Time) Loca
 	}
 	return u
 }
+
+// WithLedger raises the 7d and 30d windows to the durable ledger's totals
+// when the ledger has seen more requests than the request-log ring (the ring
+// holds only days of history). The 5h window stays ring-based: the ledger is
+// day-granular. A nil ledger leaves u unchanged.
+func (u *LocalUsage) WithLedger(l *UsageLedger, accountID string, now time.Time) {
+	if l == nil || accountID == "" {
+		return
+	}
+	if w := l.AccountWindow(accountID, now, LocalUsageWindow7d); w.Requests > u.Window7d.Requests {
+		u.Window7d = w
+	}
+	if w := l.AccountWindow(accountID, now, LocalUsageWindow30d); w.Requests > u.Window30d.Requests {
+		u.Window30d = w
+	}
+}

@@ -275,19 +275,17 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 
 	// 3. Per-user monthly budget enforcement: a user already over their
-	// calendar-month budget is rejected before routing. The check runs on the
-	// accumulated spend from the request log (estimated costs); a single
-	// request may still push the total slightly past the cap.
+	// UTC calendar-month budget is rejected before routing. The spend comes
+	// from the durable usage ledger (never the 5 MB request log), so it is
+	// complete and survives restarts. A single request may still push the
+	// total slightly past the cap.
 	if rec.UserID != "" && s.opts.Users != nil {
 		if u, ok := s.opts.Users.Get(rec.UserID); ok && u.MonthlyBudget > 0 {
-			var recs []store.RequestRecord
-			if s.opts.Store != nil && s.opts.Store.Log != nil {
-				var err error
-				if recs, err = s.opts.Store.Log.Recent(0); err != nil {
-					log.Printf("proxy: read request log for budget check: %v", err)
-				}
+			var spent float64
+			if s.opts.Store != nil {
+				spent = s.opts.Store.Ledger.MonthSpend(rec.UserID, start)
 			}
-			if s.opts.Users.MonthlySpend(recs, rec.UserID, start) >= u.MonthlyBudget {
+			if spent >= u.MonthlyBudget {
 				writeBudgetExceeded(w)
 				rec.Status = http.StatusTooManyRequests
 				rec.Error = "user monthly budget exceeded"
@@ -3384,6 +3382,10 @@ func (s *Server) finish(rec store.RequestRecord, start time.Time) {
 		if err := s.opts.Store.Log.Append(rec); err != nil {
 			log.Printf("proxy: record request: %v", err)
 		}
+	}
+	// The durable ledger gets every finished request (budgets, local usage).
+	if s.opts.Store != nil {
+		s.opts.Store.Ledger.Add(rec)
 	}
 	if s.opts.Bus != nil {
 		s.opts.Bus.Publish(Event{Type: EventRequestDone, Request: &rec})
