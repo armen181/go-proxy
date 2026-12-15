@@ -70,7 +70,7 @@
 
 ```bash
 cd core
-export PKG_CONFIG_PATH="$PWD/internal/tray/pkgconfig" CGO_CFLAGS="-I/tmp/ayatana-compat"   # needed for ./... (tray); ../goproxy.sh build creates the shim
+export PKG_CONFIG_PATH="$PWD/internal/tray/pkgconfig" CGO_CFLAGS="-I$PWD/internal/tray/include"   # needed for ./... (tray); the shim header is tracked in-repo
 go build ./... && go vet ./... && go test -count=1 ./...
 ```
 

@@ -16,8 +16,8 @@ core-test:
 linux-deb:
 	bash $(DEB_SCRIPT)
 
-# Tray package needs the ayatana shim (see core/internal/tray/pkgconfig).
-TRAY_ENV = PKG_CONFIG_PATH=$(CURDIR)/core/internal/tray/pkgconfig CGO_CFLAGS=-I/tmp/ayatana-compat
+# Tray package needs the ayatana shim (core/internal/tray/include + pkgconfig).
+TRAY_ENV = PKG_CONFIG_PATH=$(CURDIR)/core/internal/tray/pkgconfig CGO_CFLAGS=-I$(CURDIR)/core/internal/tray/include
 
 check: fmt-check vet test-race
 

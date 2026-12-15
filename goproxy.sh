@@ -6,8 +6,9 @@
 # its lifecycle in the background.
 #
 # Commands:
-#   ./goproxy.sh build           build goproxyd
-#   ./goproxy.sh run             run in foreground (systemd ExecStart)
+#   ./goproxy.sh build           build goproxyd (the only command that compiles)
+#   ./goproxy.sh run             run in foreground (systemd ExecStart); never rebuilds
+#   ./goproxy.sh install         copy the built goproxyd to ~/.local/bin (for the unit)
 #   ./goproxy.sh start           start (or restart if already running)
 #   ./goproxy.sh stop            stop gracefully (SIGTERM → SIGKILL)
 #   ./goproxy.sh restart         stop then start
@@ -44,13 +45,15 @@ HEALTH_URL="http://127.0.0.1:4881/healthz"
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
 # The systray C code includes <libayatana-appindicator/...>, but this host
-# ships classic libappindicator only; internal/tray/pkgconfig points at
-# /tmp/ayatana-compat with a forwarding header. /tmp is wiped on reboot, so
-# recreate the shim before every tray build.
+# ships classic libappindicator only. The forwarding header is tracked in
+# core/internal/tray/include (pointed at by internal/tray/pkgconfig and
+# CGO_CFLAGS), so nothing lives in /tmp. Recreate it only if it is missing.
+TRAY_INCLUDE_DIR="$CORE_DIR/internal/tray/include"
+TRAY_CGO_CFLAGS="-I$TRAY_INCLUDE_DIR"
+TRAY_PKG_CONFIG_PATH="$CORE_DIR/internal/tray/pkgconfig"
 ensure_ayatana_shim() {
-  local shim="/tmp/ayatana-compat/libayatana-appindicator/app-indicator.h"
-  local classic="/usr/include/libappindicator3-0.1/libappindicator/app-indicator.h"
-  if [[ -f "$shim" || ! -f "$classic" ]]; then
+  local shim="$TRAY_INCLUDE_DIR/libayatana-appindicator/app-indicator.h"
+  if [[ -f "$shim" ]]; then
     return 0
   fi
   mkdir -p "$(dirname "$shim")"
@@ -196,16 +199,15 @@ cmd_build() {
   ensure_ayatana_shim
   echo "[goproxy] building goproxyd..."
   if [[ "${GOPROXY_SKIP_VET:-0}" != "1" ]]; then
-    ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$CORE_DIR/internal/tray/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-      CGO_CFLAGS="-I/tmp/ayatana-compat" go vet ./... )
+    ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$TRAY_PKG_CONFIG_PATH${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+      CGO_CFLAGS="$TRAY_CGO_CFLAGS" go vet ./... )
   fi
   ( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$BIN_PATH" ./cmd/goproxyd )
   echo "[goproxy] built $BIN_PATH"
-  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0 2>&1 | head -1; then
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0; then
     echo "[goproxy] building tray (goproxyd-tray)..."
-    if ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$CORE_DIR/internal/tray/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-         CGO_CFLAGS="-I/tmp/ayatana-compat" go build -trimpath -ldflags '-s -w' -o "$CORE_DIR/goproxyd-tray" ./cmd/goproxy-tray ) 2>&1; then
-      cp "$CORE_DIR/goproxyd-tray" "$CORE_DIR/goproxy-tray" 2>&1 | head -5 || true
+    if ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$TRAY_PKG_CONFIG_PATH${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+         CGO_CFLAGS="$TRAY_CGO_CFLAGS" go build -trimpath -ldflags '-s -w' -o "$CORE_DIR/goproxyd-tray" ./cmd/goproxy-tray ) 2>&1; then
       echo "[goproxy] built $CORE_DIR/goproxyd-tray"
     else
       echo "[goproxy] tray build skipped (no tray deps — run goproxy-tray manually with PKG_CONFIG_PATH/CGO_CFLAGS)"
@@ -213,10 +215,9 @@ cmd_build() {
   fi
 }
 
+# cmd_run never compiles: systemd restarts it on failure, and a rebuild from a
+# dirty tree there turns a compile error into a crash loop. Build explicitly.
 cmd_run() {
-  if needs_rebuild; then
-    cmd_build
-  fi
   [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
   mkdir -p "$DEF_DATA_DIR"
   ensure_admin_token_file
@@ -225,6 +226,16 @@ cmd_run() {
     --config "$DEF_CONFIG" \
     --data-dir "$DEF_DATA_DIR" \
     "${SECRET_ARGS[@]}"
+}
+
+# install copies the built binary to ~/.local/bin/goproxyd (the path the
+# reference unit in packaging/systemd/goproxy.service ExecStart uses).
+cmd_install() {
+  [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
+  local dest="$HOME/.local/bin/goproxyd"
+  mkdir -p "$(dirname "$dest")"
+  install -m 0755 "$BIN_PATH" "$dest"
+  echo "[goproxy] installed $dest"
 }
 
 cmd_start() {
@@ -540,7 +551,8 @@ Usage: goproxy.sh <command> [args]
 
 Commands:
   build             Build goproxyd (go vet + go build)
-  run               Run in foreground (for systemd ExecStart; builds if needed)
+  run               Run in foreground (for systemd ExecStart); never builds, run `build` first
+  install           Copy the built goproxyd to ~/.local/bin/goproxyd
   start             Start the daemon (restarts if already running); waits for /healthz
   stop              Stop the daemon (SIGTERM → SIGKILL fallback)
   restart           Stop then start
@@ -562,6 +574,7 @@ EOF
 case "${1:-help}" in
   build)    cmd_build ;;
   run)      cmd_run ;;
+  install)  cmd_install ;;
   start)    cmd_start ;;
   stop)     cmd_stop ;;
   restart)  cmd_restart ;;
