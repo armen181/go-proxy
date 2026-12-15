@@ -48,13 +48,12 @@ func TestBuildStats(t *testing.T) {
 	if s.PerModel["deepseek-v4-flash"] == nil || s.PerModel["deepseek-v4-flash"].Requests != 2 {
 		t.Fatalf("perModel deepseek = %+v", s.PerModel["deepseek-v4-flash"])
 	}
-	// TPS: flash has 150 output tokens over a 20s span (first..last) → 7.5.
-	if s.PerModel["deepseek-v4-flash"].TPS != 7.5 {
-		t.Fatalf("flash TPS = %v, want 7.5", s.PerModel["deepseek-v4-flash"].TPS)
-	}
-	// glm-5.2: 25 output / 20s span → 1.25.
-	if s.PerModel["glm-5.2"].TPS != 1.25 {
-		t.Fatalf("glm TPS = %v, want 1.25", s.PerModel["glm-5.2"].TPS)
+	// TPS is generation speed and needs first-token timing; these records
+	// have none, so speed is "not measured" (it used to be output tokens
+	// divided by the whole window's span, which is not a speed).
+	if s.PerModel["deepseek-v4-flash"].TPS != 0 || s.PerModel["glm-5.2"].TPS != 0 || s.SpeedSamples != 0 {
+		t.Fatalf("speed without timing: flash %v, glm %v, samples %d",
+			s.PerModel["deepseek-v4-flash"].TPS, s.PerModel["glm-5.2"].TPS, s.SpeedSamples)
 	}
 
 	// Per-user-model.
