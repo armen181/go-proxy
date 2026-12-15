@@ -96,20 +96,9 @@ _is_goproxyd() {
   [[ "$pg" == "$pid" ]]
 }
 
-get_token() {
-  if [[ -n "${GOPROXY_ADMIN_TOKEN:-}" ]]; then
-    printf '%s' "$GOPROXY_ADMIN_TOKEN"
-    return 0
-  fi
-  if [[ -f "$TOKEN_FILE" ]]; then
-    local t
-    t="$(tr -d ' \t\r\n' < "$TOKEN_FILE" 2>/dev/null || true)"
-    if [[ -n "$t" ]]; then
-      printf '%s' "$t"
-      return 0
-    fi
-  fi
-  # Generate a stable token and persist it (chmod 600).
+# random_secret prints a fresh 32-byte base64 secret. It fails instead of
+# falling back to a weak source (the old /dev/zero branch was predictable).
+random_secret() {
   local t=""
   if command -v openssl >/dev/null 2>&1; then
     t="$(openssl rand -base64 32 2>/dev/null || true)"
@@ -117,29 +106,56 @@ get_token() {
   if [[ -z "$t" ]] && [[ -r /dev/urandom ]]; then
     t="$(head -c 32 /dev/urandom 2>/dev/null | base64 2>/dev/null || true)"
   fi
-  if [[ -z "$t" ]]; then
-    t="$(head -c 32 /dev/zero 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
-    t="$(printf '%s' "$t" | head -c 44)"
-  fi
   t="$(printf '%s' "$t" | tr -d ' \t\r\n')"
-  [[ -n "$t" ]] || die "failed to generate admin token"
-  mkdir -p "$(dirname "$TOKEN_FILE")"
-  printf '%s' "$t" > "$TOKEN_FILE"
-  chmod 600 "$TOKEN_FILE"
+  [[ -n "$t" ]] || die "failed to generate a secret (need openssl or /dev/urandom)"
   printf '%s' "$t"
 }
 
-# get_od_control_key returns the Open-Design control key from OD_CONTROL_TOKEN
-# or the file written by scripts/open-design-login.sh ("" when neither exists).
-# It is passed as a runtime flag (never persisted) and the per-account key in
-# the UI always wins over it.
-get_od_control_key() {
-  if [[ -n "${OD_CONTROL_TOKEN:-}" ]]; then
-    printf '%s' "$OD_CONTROL_TOKEN"
+# tighten_secret_file makes a secret file owner-only. The daemon refuses to
+# read a secret file that group or others can access, so a loose file is fixed
+# here instead of crash-looping the service.
+tighten_secret_file() {
+  local f="$1"
+  if [[ -n "$(find "$f" -perm /077 -print -quit 2>/dev/null)" ]]; then
+    chmod 600 "$f"
+  fi
+}
+
+# ensure_admin_token_file makes sure the admin token exists in TOKEN_FILE
+# (created 0600 under umask 077). GOPROXY_ADMIN_TOKEN, when set, wins and the
+# daemon reads it from its environment, so no file is needed.
+ensure_admin_token_file() {
+  if [[ -n "${GOPROXY_ADMIN_TOKEN:-}" ]]; then
     return 0
   fi
-  if [[ -f "$OD_CONTROL_KEY_FILE" ]]; then
-    tr -d ' \t\r\n' < "$OD_CONTROL_KEY_FILE" 2>/dev/null || true
+  if [[ -f "$TOKEN_FILE" ]]; then
+    local t
+    t="$(tr -d ' \t\r\n' < "$TOKEN_FILE" 2>/dev/null || true)"
+    if [[ -n "$t" ]]; then
+      tighten_secret_file "$TOKEN_FILE"
+      return 0
+    fi
+  fi
+  local t
+  t="$(random_secret)"
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  local tmp="$TOKEN_FILE.tmp.$$"
+  ( umask 077; printf '%s\n' "$t" > "$tmp" )
+  mv -f "$tmp" "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+}
+
+# daemon_secret_args fills the global array SECRET_ARGS with the secret-related
+# goproxyd arguments. Secret values never appear on the command line: the
+# daemon reads them from files, or from its environment (inherited unchanged).
+daemon_secret_args() {
+  SECRET_ARGS=()
+  if [[ -z "${GOPROXY_ADMIN_TOKEN:-}" ]]; then
+    SECRET_ARGS+=(--admin-token-file "$TOKEN_FILE")
+  fi
+  if [[ -z "${OD_CONTROL_TOKEN:-}" && -f "$OD_CONTROL_KEY_FILE" ]]; then
+    tighten_secret_file "$OD_CONTROL_KEY_FILE"
+    SECRET_ARGS+=(--open-design-control-api-key-file "$OD_CONTROL_KEY_FILE")
   fi
 }
 
@@ -202,19 +218,13 @@ cmd_run() {
     cmd_build
   fi
   [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
-  local tok od_key
-  tok="$(get_token)"
-  od_key="$(get_od_control_key)"
   mkdir -p "$DEF_DATA_DIR"
-  local od_args=()
-  if [[ -n "$od_key" ]]; then
-    od_args=(--open-design-control-api-key "$od_key")
-  fi
+  ensure_admin_token_file
+  daemon_secret_args
   exec "$BIN_PATH" \
     --config "$DEF_CONFIG" \
     --data-dir "$DEF_DATA_DIR" \
-    --admin-token "$tok" \
-    "${od_args[@]}"
+    "${SECRET_ARGS[@]}"
 }
 
 cmd_start() {
@@ -244,28 +254,21 @@ cmd_start() {
     echo "[goproxy] up (PID ${sys_pid:-?}, systemd) → $WEB_URL"
     return 0
   fi
-  local tok od_key
-  tok="$(get_token)"
-  od_key="$(get_od_control_key)"
   mkdir -p "$DEF_DATA_DIR"
-  local od_args=()
-  if [[ -n "$od_key" ]]; then
-    od_args=(--open-design-control-api-key "$od_key")
-  fi
+  ensure_admin_token_file
+  daemon_secret_args
   echo "[goproxy] starting goproxyd..."
   echo "[goproxy]   web UI:     $WEB_URL"
   echo "[goproxy]   token file: $TOKEN_FILE"
   echo "[goproxy]   data dir:   $DEF_DATA_DIR"
   echo "[goproxy]   log:        $LOG_FILE"
-  if [[ -n "$od_key" ]]; then
+  if [[ " ${SECRET_ARGS[*]} " == *" --open-design-control-api-key-file "* ]]; then
     echo "[goproxy]   open-design control key: $OD_CONTROL_KEY_FILE"
   fi
-  # shellcheck disable=SC2086
   nohup "$BIN_PATH" \
     --config "$DEF_CONFIG" \
     --data-dir "$DEF_DATA_DIR" \
-    --admin-token "$tok" \
-    "${od_args[@]}" \
+    "${SECRET_ARGS[@]}" \
     >>"$LOG_FILE" 2>&1 &
   local pid="$!"
   printf '%s' "$pid" > "$PID_FILE"

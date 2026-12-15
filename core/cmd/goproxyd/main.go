@@ -7,16 +7,22 @@
 // Flags:
 //
 //	--config              path to the config file (default ~/.config/goproxy/config.json)
-//	--password            config decryption password (empty = plaintext dev mode)
+//	--password            (deprecated; visible in argv) config decryption password
+//	--password-file       file holding the config password (mode 0600)
+//	                      env GOPROXY_PASSWORD also works
 //	--data-dir            directory for state.json and requests.log
-//	--admin-token         session token for the admin API; if omitted, the first
+//	--admin-token-file    file holding the admin API token (mode 0600); preferred
+//	                      over --admin-token, which is visible in argv
+//	--admin-token         (deprecated) session token; if omitted, the first
 //	                      line of stdin is read (Flutter sidecar handoff)
 //	--upstream            upstream Zen base URL (default https://opencode.ai/zen/go)
 //	--commandcode-upstream  Command Code gateway base URL (default https://api.commandcode.ai)
 //	--open-design-upstream  Open-Design AMR link API base URL (default https://amr-link.open-design.ai/v1)
-//	--open-design-api-key   Open-Design API token (default OD_API_TOKEN env; never persisted)
+//	--open-design-api-key-file      file holding the Open-Design API token (env OD_API_TOKEN also works; never persisted)
+//	--open-design-api-key   (deprecated) Open-Design API token
 //	--open-design-control-upstream  Open-Design control-plane base URL (default https://amr-api.open-design.ai)
-//	--open-design-control-api-key   Open-Design control key vela_ctrl_… (default OD_CONTROL_TOKEN env; never persisted)
+//	--open-design-control-api-key-file  file holding the control key vela_ctrl_… (env OD_CONTROL_TOKEN also works; never persisted)
+//	--open-design-control-api-key   (deprecated) Open-Design control key
 //
 // Keys and request bodies are never logged.
 package main
@@ -73,21 +79,43 @@ func run() error {
 	fs := flag.NewFlagSet("goproxyd", flag.ContinueOnError)
 	var (
 		configPath                = fs.String("config", "", "config file path (default ~/.config/goproxy/config.json)")
-		password                  = fs.String("password", "", "config decryption password (empty = plaintext dev mode)")
+		password                  = fs.String("password", "", "(deprecated: visible in argv; use --password-file or GOPROXY_PASSWORD) config decryption password")
+		passwordFile              = fs.String("password-file", "", "file holding the config decryption password (empty = plaintext dev mode)")
 		dataDir                   = fs.String("data-dir", "", "data dir for state.json + requests.log (default = config dir)")
-		adminToken                = fs.String("admin-token", "", "admin API session token (default: read first line of stdin)")
+		adminToken                = fs.String("admin-token", "", "(deprecated: visible in argv; use --admin-token-file) admin API session token (default: read first line of stdin)")
+		adminTokenFile            = fs.String("admin-token-file", "", "file holding the admin API session token (mode 0600)")
 		upstreamBase              = fs.String("upstream", upstream.DefaultBaseURL, "upstream Zen base URL")
 		commandcodeUpstream       = fs.String("commandcode-upstream", upstream.CommandBaseURL, "Command Code gateway base URL")
 		openDesignUpstream        = fs.String("open-design-upstream", config.DefaultOpenDesignUpstream, "Open-Design AMR link API base URL")
-		openDesignAPIKey          = fs.String("open-design-api-key", os.Getenv("OD_API_TOKEN"), "Open-Design API token (default OD_API_TOKEN env)")
+		openDesignAPIKey          = fs.String("open-design-api-key", "", "(deprecated: visible in argv; use --open-design-api-key-file or OD_API_TOKEN) Open-Design API token")
+		openDesignAPIKeyFile      = fs.String("open-design-api-key-file", "", "file holding the Open-Design API token (mode 0600)")
 		openDesignControlUpstream = fs.String("open-design-control-upstream", config.DefaultOpenDesignControlUpstream, "Open-Design control-plane base URL (Coding Plan usage)")
-		openDesignControlAPIKey   = fs.String("open-design-control-api-key", os.Getenv("OD_CONTROL_TOKEN"), "Open-Design control-plane key vela_ctrl_… (default OD_CONTROL_TOKEN env)")
+		openDesignControlAPIKey   = fs.String("open-design-control-api-key", "", "(deprecated: visible in argv; use --open-design-control-api-key-file or OD_CONTROL_TOKEN) Open-Design control-plane key vela_ctrl_…")
+		openDesignControlKeyFile  = fs.String("open-design-control-api-key-file", "", "file holding the Open-Design control key vela_ctrl_… (mode 0600)")
 		memLimitFlag              = fs.String("mem-limit", "", "soft heap limit (e.g. 64MiB, 128MiB); overrides GOMEMLIMIT; SBC default 64MiB when GOPROXY_SBC=1")
 	)
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
 	}
 	applyMemoryTuning(*memLimitFlag)
+
+	// Secrets: file / LoadCredential / env first; the argv flags are a
+	// deprecated last resort (see resolveSecret).
+	configPassword, _, err := resolveSecret("config-password", *password, *passwordFile, "GOPROXY_PASSWORD")
+	if err != nil {
+		return err
+	}
+	*password = configPassword
+	odAPIKey, _, err := resolveSecret("od-api-key", *openDesignAPIKey, *openDesignAPIKeyFile, "OD_API_TOKEN")
+	if err != nil {
+		return err
+	}
+	*openDesignAPIKey = odAPIKey
+	odControlKey, _, err := resolveSecret("od-control-key", *openDesignControlAPIKey, *openDesignControlKeyFile, "OD_CONTROL_TOKEN")
+	if err != nil {
+		return err
+	}
+	*openDesignControlAPIKey = odControlKey
 
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -136,8 +164,11 @@ func run() error {
 	// SBC low-RAM: cap caches to 16 MiB when operator left defaults.
 	applySBCCacheCaps(cfg)
 
-	// Admin token: flag, else first line of stdin (sidecar handoff).
-	token := *adminToken
+	// Admin token: credential/file/env/flag, else first line of stdin (sidecar handoff).
+	token, _, err := resolveSecret("admin-token", *adminToken, *adminTokenFile, "GOPROXY_ADMIN_TOKEN")
+	if err != nil {
+		return err
+	}
 	if token == "" {
 		token, err = readTokenFromStdin()
 		if err != nil {
