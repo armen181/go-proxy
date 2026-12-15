@@ -831,6 +831,7 @@
     html += ' <span class="badge ' + providerCls + '">' + escapeHtml(providerLabel) + '</span>' + (vpnBadge ? ' ' + vpnBadge : '') + '</div>';
     html += '<span class="badge ' + statusBadgeCls(stateName) + '">' + escapeHtml(stateName) + '</span></div>';
     html += '<div class="account-key">' + escapeHtml(a.keyMasked || '') + '</div>';
+    html += benchLine(a);
     html += controlPlanLine(a);
     html += localUsageLine(a);
 
@@ -858,6 +859,39 @@
     html += '</div>';
     return html;
   }
+
+  // benchLine shows an account the proxy took out of rotation after it
+  // answered "out of quota/balance" or "rate limited": when it comes back,
+  // why, and a Clear button (e.g. after topping up the wallet early).
+  function benchLine(a) {
+    if (!a.cooldownUntil) return '';
+    var t = new Date(a.cooldownUntil).getTime();
+    if (!isFinite(t) || t <= Date.now()) return '';
+    var when = new Date(t);
+    var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+    var stamp = when.getFullYear() + '-' + pad(when.getMonth() + 1) + '-' + pad(when.getDate()) +
+      ' ' + pad(when.getHours()) + ':' + pad(when.getMinutes());
+    var back = FMT.countdown(a.cooldownUntil).replace(/^resets/, 'back');
+    return '<div class="bench-line"><span>Benched until ' + escapeHtml(stamp) + ' \u00b7 ' +
+      escapeHtml(a.cooldownReason || 'limit') + ' \u00b7 ' + escapeHtml(back) + '</span>' +
+      ' <button class="btn btn-ghost btn-sm" data-action="acct-clear-cooldown" data-aid="' +
+      escapeHtml(a.id) + '" title="Put this account back into rotation now">Clear</button></div>';
+  }
+
+  // One delegated listener: account cards are re-rendered in place, so a
+  // per-card listener would be lost on the next patch.
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest && e.target.closest('[data-action="acct-clear-cooldown"]');
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var id = btn.getAttribute('data-aid');
+    btn.disabled = true;
+    api.post('/api/accounts/' + encodeURIComponent(id) + '/clear-cooldown')
+      .then(function () { return state.refresh(); })
+      .then(function () { toast('Account back in rotation', 'success'); })
+      .catch(function () { btn.disabled = false; toast('Could not clear the bench', 'error'); });
+  });
 
   function accountStatus(a) {
     if (!a.enabled) return 'paused';
