@@ -81,6 +81,9 @@ type snapshot struct {
 	preferred string            // manual override for un-pinned models
 	paused    bool
 	builtAt   time.Time
+	// version is the registry version this snapshot was built from. A
+	// rebuild that read an older registry must not replace a newer snapshot.
+	version uint64
 }
 
 // Router holds the current routing snapshot.
@@ -113,10 +116,12 @@ func (r *Router) Rebuild(reg *accounts.Registry, rules []config.RoutingRule, thr
 // RebuildFull replaces the routing snapshot including the provider-group
 // layer. groups may be nil (flat routing, unchanged behavior).
 func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule, threshold float64, groups []config.ProviderGroup) {
-	list := reg.List()
+	// One consistent read: accounts, order and the version they belong to.
+	list, order, version := reg.ListWithVersion()
 	s := &snapshot{
 		threshold: threshold,
-		order:     reg.Order(),
+		order:     order,
+		version:   version,
 		rules:     append([]config.RoutingRule(nil), rules...),
 		groups:    append([]config.ProviderGroup(nil), groups...),
 		accounts:  make(map[string]account, len(list)),
@@ -159,9 +164,15 @@ func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule,
 	// Preserve the preferred override across rebuilds unless it vanished. The
 	// whole load→mutate→Store runs under r.mu so a concurrent SetPreferred/
 	// SetPaused cannot race the rebuild (a lost store could silently revert
-	// the kill-switch, a preferred account, or a cooldown mark).
+	// the kill-switch, a preferred account, or a cooldown mark). A snapshot
+	// built from an older registry version than the current one is dropped:
+	// the newer rebuild that followed the mutation already carries it.
 	r.mu.Lock()
 	prev := r.cur.Load()
+	if version < prev.version {
+		r.mu.Unlock()
+		return
+	}
 	if prev.preferred != "" {
 		if _, ok := s.accounts[prev.preferred]; ok {
 			s.preferred = prev.preferred

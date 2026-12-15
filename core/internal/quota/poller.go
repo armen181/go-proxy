@@ -272,12 +272,15 @@ func (p *Poller) pollAccount(id string, forced bool) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	fetcher := p.fetch
+	// SetFetchers swaps these under p.mu; read them the same way.
+	p.mu.Lock()
+	fetcher, commandFetch, openDesignFetch := p.fetch, p.opts.CommandFetch, p.opts.OpenDesignFetch
+	p.mu.Unlock()
 	switch acct.Provider {
 	case config.ProviderCommandCode:
-		fetcher = p.opts.CommandFetch
+		fetcher = commandFetch
 	case config.ProviderOpenDesign:
-		fetcher = p.opts.OpenDesignFetch
+		fetcher = openDesignFetch
 	}
 	if fetcher == nil {
 		p.src.ApplyPollFailure(id, fmt.Errorf("no usage fetcher for provider %q", acct.Provider))
