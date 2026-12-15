@@ -58,6 +58,12 @@ type StateAccount struct {
 	State         quota.State         `json:"state"`
 	Quota         quota.Usage         `json:"quota"`
 	CooldownUntil time.Time           `json:"cooldownUntil,omitempty"`
+	// CooldownLimit names the quota window the bench is attributed to, so a
+	// restart keeps the rate-limited window and a later clear can lift it.
+	CooldownLimit quota.WindowName `json:"cooldownLimit,omitempty"`
+	// CooldownManual records an operator cooldown, which a healthy poll must
+	// not lift (it would be lost across a restart otherwise).
+	CooldownManual bool `json:"cooldownManual,omitempty"`
 	// CooldownReason says why the account is benched (shown in the UI).
 	CooldownReason string `json:"cooldownReason,omitempty"`
 	Invalid        bool   `json:"invalid,omitempty"`
