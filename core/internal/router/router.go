@@ -122,7 +122,7 @@ func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule,
 		threshold: threshold,
 		order:     order,
 		version:   version,
-		rules:     append([]config.RoutingRule(nil), rules...),
+		rules:     copyRules(rules),
 		groups:    append([]config.ProviderGroup(nil), groups...),
 		accounts:  make(map[string]account, len(list)),
 		groupOf:   make(map[string]string, len(list)),
@@ -619,4 +619,15 @@ type Snapshot struct {
 	Paused    bool                   `json:"paused"`
 	Accounts  int                    `json:"accountCount"`
 	BuiltAt   time.Time              `json:"builtAt"`
+}
+
+// copyRules deep-copies routing rules so a snapshot never shares chain slices
+// with the caller's config (a later in-place edit must not reach routing).
+func copyRules(rules []config.RoutingRule) []config.RoutingRule {
+	out := make([]config.RoutingRule, len(rules))
+	for i, r := range rules {
+		out[i] = r
+		out[i].Chain = append([]string(nil), r.Chain...)
+	}
+	return out
 }

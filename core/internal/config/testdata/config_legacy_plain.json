@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "accounts": [
+    {"id": "acct-416793", "name": "Work", "key": "sk-test-legacy-1", "enabled": true},
+    {"id": "od1", "name": "Personal", "key": "sk-test-legacy-2", "enabled": false}
+  ],
+  "routing": [
+    {"model": "*", "chain": ["acct-416793", "od1"]}
+  ],
+  "settings": {
+    "proxyPort": 4880,
+    "adminPort": 4881,
+    "switchThreshold": 0.9,
+    "pollIntervalSec": 60
+  }
+}
