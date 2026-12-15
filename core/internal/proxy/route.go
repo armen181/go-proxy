@@ -2717,7 +2717,7 @@ func responsesToChat(body []byte) ([]byte, bool) {
 	// assistant message instead of forwarding an upstream-400 shape.
 	flushPendingCalls()
 	dropOrphanReasoning(strAny(doc["model"]))
-	messages = sanitizeChatMessages(messages, strAny(doc["model"]))
+	messages, _ = sanitizeChatMessages(messages, strAny(doc["model"]))
 	out := make(map[string]any, len(doc)+2)
 	for k, v := range doc {
 		switch k {
@@ -2916,8 +2916,10 @@ func sanitizeChatBody(body []byte, model string) ([]byte, bool) {
 	if !ok || len(raw) == 0 {
 		return body, false
 	}
-	fixed := sanitizeChatMessages(raw, model)
-	if len(fixed) == len(raw) && messagesEqual(raw, fixed) {
+	// sanitizeChatMessages mutates raw's maps in place, so comparing raw with
+	// its output after the fact can never detect a change; it reports one.
+	fixed, changed := sanitizeChatMessages(raw, model)
+	if !changed {
 		return body, false
 	}
 	doc["messages"] = fixed
@@ -2926,21 +2928,6 @@ func sanitizeChatBody(body []byte, model string) ([]byte, bool) {
 		return body, false
 	}
 	return nb, true
-}
-
-// messagesEqual reports whether two chat message lists are identical JSON.
-func messagesEqual(a, b []any) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		ab, err1 := json.Marshal(a[i])
-		bb, err2 := json.Marshal(b[i])
-		if err1 != nil || err2 != nil || string(ab) != string(bb) {
-			return false
-		}
-	}
-	return true
 }
 
 // isAssistantToolCalls reports whether m is an assistant message carrying a
@@ -3016,25 +3003,29 @@ func mergeAssistantText(a, b any) any {
 // normalizeAssistantToolCall fills the fields the upstream requires on a
 // tool_call entry: a non-empty id, a function object, and string arguments.
 // It returns the call's id and name.
-func normalizeAssistantToolCall(tm map[string]any, model string) (id, name string) {
+func normalizeAssistantToolCall(tm map[string]any, model string) (id, name string, changed bool) {
 	id = strAny(tm["id"])
 	if id == "" {
 		// An empty id can never match a tool output.
 		id = newRespID("call_")
 		tm["id"] = id
+		changed = true
 		log.Printf("proxy: sanitized chat for model %s: synthesized empty tool_call id", model)
 	}
 	fn, _ := tm["function"].(map[string]any)
 	if fn == nil {
 		fn = map[string]any{}
 		tm["function"] = fn
+		changed = true
 	}
 	if _, ok := fn["arguments"].(string); !ok {
 		fn["arguments"] = normalizeChatArgs(fn["arguments"])
+		changed = true
 	} else if fn["arguments"] == "" {
 		fn["arguments"] = "{}"
+		changed = true
 	}
-	return id, strAny(fn["name"])
+	return id, strAny(fn["name"]), changed
 }
 
 // synthesizedToolResult builds the explicit "no result recorded" tool message
@@ -3071,7 +3062,10 @@ func synthesizedToolResult(id, name string) map[string]any {
 //
 // Non-tool flows pass through untouched: pure text assistants are never
 // merged with each other, only into an adjacent tool_calls turn.
-func sanitizeChatMessages(msgs []any, model string) []any {
+//
+// changed reports whether ANY mutation, merge, drop or synthesis happened,
+// including in-place normalizations of the input maps.
+func sanitizeChatMessages(msgs []any, model string) (out []any, changed bool) {
 	// Pass 1: merge consecutive assistant messages when at least one side
 	// carries tool_calls. This covers BOTH split shapes the upstream
 	// rejects in thinking mode (verified live against deepseek-flash):
@@ -3087,6 +3081,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 	for _, m := range msgs {
 		if n := len(merged); n > 0 && mergeableAssistants(merged[n-1], m) {
 			merged[n-1] = mergeAssistants(merged[n-1].(map[string]any), m.(map[string]any), model)
+			changed = true
 			continue
 		}
 		merged = append(merged, m)
@@ -3094,7 +3089,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 	// Pass 2: linkage walk. pendingNames holds the unanswered ids of the
 	// open assistant turn (declaration order preserved by pendingOrder);
 	// openIdx is its index in out (-1 when none open).
-	out := make([]any, 0, len(merged))
+	out = make([]any, 0, len(merged))
 	var pendingOrder []string
 	pendingNames := map[string]string{}
 	openIdx := -1
@@ -3111,6 +3106,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 			if name, ok := pendingNames[id]; ok {
 				out = append(out, synthesizedToolResult(id, name))
 				synthesized++
+				changed = true
 			}
 		}
 		openIdx = -1
@@ -3132,7 +3128,10 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 			flushOpen()
 			for _, tc := range mm["tool_calls"].([]any) {
 				if tm, ok := tc.(map[string]any); ok {
-					id, name := normalizeAssistantToolCall(tm, model)
+					id, name, mutated := normalizeAssistantToolCall(tm, model)
+					if mutated {
+						changed = true
+					}
 					pendingOrder = append(pendingOrder, id)
 					pendingNames[id] = name
 				}
@@ -3145,6 +3144,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 				id, _ = mm["toolCallId"].(string)
 				if id != "" {
 					mm["tool_call_id"] = id
+					changed = true
 				}
 			}
 			if openIdx >= 0 && id != "" {
@@ -3155,8 +3155,10 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 					case string:
 					case nil:
 						mm["content"] = ""
+						changed = true
 					default:
 						mm["content"] = stringifyToolOutput(mm["content"])
+						changed = true
 					}
 					out = append(out, mm)
 					// The turn stays open: more tool messages for the same
@@ -3165,6 +3167,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 				}
 			}
 			orphanTools++
+			changed = true
 			// A standalone tool message with no matching open call would
 			// make the upstream reject the whole request; carry the outcome
 			// in a user message so the model still sees it.
@@ -3193,7 +3196,7 @@ func sanitizeChatMessages(msgs []any, model string) []any {
 	if orphanTools > 0 {
 		log.Printf("proxy: sanitized chat for model %s: carried %d orphan tool outcome(s) as user messages", model, orphanTools)
 	}
-	return out
+	return out, changed
 }
 
 // recordVisionRead appends a synthetic request record for one bridged read
