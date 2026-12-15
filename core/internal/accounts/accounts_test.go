@@ -11,6 +11,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 )
 
 // errPollTest stands in for an upstream usage-poll failure.
@@ -54,7 +55,7 @@ func TestMaskKey(t *testing.T) {
 }
 
 func TestRegistryCRUD(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	// No network calls for AddKnown.
 	a := reg.AddKnown("Work", "sk-test", true, config.ProviderOpenCode)
 	if a.ID == "" {
@@ -79,7 +80,7 @@ func TestRegistryCRUD(t *testing.T) {
 }
 
 func TestRegistryOrder(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	a1 := reg.AddKnown("A", "sk-a", true, config.ProviderOpenCode)
 	a2 := reg.AddKnown("B", "sk-b", true, config.ProviderOpenCode)
 	if err := reg.SetOrder([]string{a2.ID, a1.ID}); err != nil {
@@ -152,14 +153,14 @@ func TestRegistryApplyConfigAndRestoreState(t *testing.T) {
 		{ID: "a1", Name: "Work", Key: "sk-1", Enabled: true},
 		{ID: "a2", Name: "Personal", Key: "sk-2", Enabled: false},
 	}
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.ApplyConfig(cfg)
 	if len(reg.List()) != 2 {
 		t.Fatalf("ApplyConfig loaded %d accounts", len(reg.List()))
 	}
 	snaps := reg.SnapshotForState()
 	// Restore into a fresh registry.
-	reg2 := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg2 := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg2.ApplyConfig(cfg)
 	u := quota.Usage{Monthly: quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: time.Now().Add(9 * 24 * time.Hour)}}
 	snaps[0].Quota = u
@@ -172,7 +173,7 @@ func TestRegistryApplyConfigAndRestoreState(t *testing.T) {
 }
 
 func TestRegistryPollerSourceContract(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.AddKnown("A", "sk-a", true, config.ProviderOpenCode)
 	refs := reg.PollerAccounts()
 	if len(refs) != 1 || refs[0].Key != "sk-a" {
@@ -206,7 +207,7 @@ func TestRegistryCommandCodeAdd(t *testing.T) {
 	}))
 	defer srv.Close()
 	command := upstream.NewCommandClientWithClient(srv.URL, &http.Client{})
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), command)
 
 	acct, err := reg.Add(context.Background(), "Command", "sk-cmd", true, config.ProviderCommandCode)
 	if err != nil {
@@ -249,7 +250,7 @@ func TestRegistryCommandCodeAddPlanGated(t *testing.T) {
 	}))
 	defer srv.Close()
 	command := upstream.NewCommandClientWithClient(srv.URL, &http.Client{})
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), command)
 
 	acct, err := reg.Add(context.Background(), "GoPlan", "sk-go", true, config.ProviderCommandCode)
 	if err != nil {
@@ -269,7 +270,7 @@ func TestRegistryCommandCodeAddPlanGated(t *testing.T) {
 }
 
 func TestRegistryCommandCodeWithoutClient(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	if _, err := reg.Add(context.Background(), "C", "k", true, config.ProviderCommandCode); err == nil {
 		t.Fatal("expected error when command client is nil")
 	}
@@ -294,7 +295,7 @@ func TestRegistryOpenDesignAdd(t *testing.T) {
 	}))
 	defer srv.Close()
 	od := upstream.NewOpenDesignClientWithClient(srv.URL+"/v1", "", &http.Client{})
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.SetOpenDesignClient(od)
 
 	acct, err := reg.Add(context.Background(), "Open-Design", "sk-amr-test", true, config.ProviderOpenDesign)
@@ -315,7 +316,7 @@ func TestRegistryOpenDesignAdd(t *testing.T) {
 		t.Fatal("expected validation failure for a rejected key")
 	}
 	// Without the client the provider reports a clear configuration error.
-	reg2 := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg2 := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	if _, err := reg2.Add(context.Background(), "X", "sk-x", true, config.ProviderOpenDesign); err == nil {
 		t.Fatal("expected error when open-design client is nil")
 	}
@@ -338,7 +339,7 @@ func healthyUsage(percent float64) quota.Usage {
 // otherwise one GoUsageLimitError benched the account for the full retry-after
 // (up to the monthly reset, days away) after it had already recovered.
 func TestApplyUsageRetiresUpstreamCooldown(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	a := reg.AddKnown("a", "sk-a", true, config.ProviderOpenCode)
 
 	reg.MarkCooldown(a.ID, time.Now().Add(48*time.Hour), quota.WindowMonthly)
@@ -363,7 +364,7 @@ func TestApplyUsageRetiresUpstreamCooldown(t *testing.T) {
 // TestApplyUsageKeepsCooldownWhileStillHot: a poll that still shows a hot
 // window leaves the cooldown in place.
 func TestApplyUsageKeepsCooldownWhileStillHot(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	a := reg.AddKnown("a", "sk-a", true, config.ProviderOpenCode)
 	until := time.Now().Add(48 * time.Hour)
 	reg.MarkCooldown(a.ID, until, quota.WindowMonthly)
@@ -381,7 +382,7 @@ func TestApplyUsageKeepsCooldownWhileStillHot(t *testing.T) {
 // TestApplyUsageKeepsManualCooldown: an operator-imposed cooldown is not an
 // upstream signal and must survive a healthy poll until it is cleared.
 func TestApplyUsageKeepsManualCooldown(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	a := reg.AddKnown("a", "sk-a", true, config.ProviderOpenCode)
 
 	until := time.Now().Add(48 * time.Hour)
@@ -413,7 +414,7 @@ func TestApplyUsageKeepsManualCooldown(t *testing.T) {
 // not only when an account changes state — or routing runs on a percent that
 // can be a whole poll interval stale.
 func TestApplyUsageNotifiesOnEveryPoll(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	var notifies int
 	reg.SetOnChange(func() { notifies++ })
 	a := reg.AddKnown("a", "sk-a", true, config.ProviderOpenCode)
@@ -431,7 +432,7 @@ func TestApplyUsageNotifiesOnEveryPoll(t *testing.T) {
 // TestApplyPollFailureMarksStale: a broken usage endpoint must not leave an
 // account routing on an arbitrarily old percent forever.
 func TestApplyPollFailureMarksStale(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	a := reg.AddKnown("a", "sk-a", true, config.ProviderOpenCode)
 	reg.ApplyUsage(a.ID, healthyUsage(10))
 
@@ -461,14 +462,14 @@ func TestApplyPollFailureMarksStale(t *testing.T) {
 
 // TestApplyPollFailureUnknownAccount: a failure for a deleted account is a no-op.
 func TestApplyPollFailureUnknownAccount(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.ApplyPollFailure("missing", errPollTest) // must not panic
 }
 
 // TestHasHotAccount drives the poller's fast-mode heuristic: fast polling
 // while any account sits within the margin of the switch threshold.
 func TestHasHotAccount(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	if reg.HasHotAccount() {
 		t.Fatal("empty registry reported hot")
 	}
@@ -508,7 +509,7 @@ func TestHasHotAccount(t *testing.T) {
 
 // TestApplyUsageUnknownAccount: a poll result for a deleted account is a no-op.
 func TestApplyUsageUnknownAccount(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	prev, next := reg.ApplyUsage("missing", healthyUsage(10))
 	if prev != quota.StateUnknown || next != quota.StateUnknown {
 		t.Fatalf("ApplyUsage(missing) = %v/%v, want unknown/unknown", prev, next)
@@ -519,7 +520,7 @@ func TestApplyUsageUnknownAccount(t *testing.T) {
 // display-only. It is stored for the gauges but never classifies the account,
 // never makes it hot, and never clears/dirties cooldown state.
 func TestAdvisoryUsageNeverChangesState(t *testing.T) {
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	a := reg.AddKnown("od1", "sk-amr-runtime", true, config.ProviderOpenDesign)
 	key := "vela_ctrl_control"
 	if _, err := reg.Update(a.ID, UpdatePatch{ControlKey: &key}); err != nil {
@@ -570,7 +571,7 @@ func TestControlKeyConfigRoundTrip(t *testing.T) {
 		ID: "a1", Name: "OD", Key: "sk-amr-runtime", ControlKey: "vela_ctrl_control",
 		Enabled: true, Provider: config.ProviderOpenDesign,
 	}}
-	reg := NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.ApplyConfig(cfg)
 
 	out := reg.ConfigAccounts()

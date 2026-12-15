@@ -10,6 +10,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 )
 
 // errPoll stands in for an upstream poll failure.
@@ -18,7 +19,7 @@ var errPoll = errors.New("poll failed")
 // buildRegistry creates a registry with the given ids and per-account quotas.
 func buildRegistry(t *testing.T, ids []string, quotaByID map[string]quota.Usage) *accounts.Registry {
 	t.Helper()
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	cfg := config.New()
 	for _, id := range ids {
 		cfg.Accounts = append(cfg.Accounts, config.Account{ID: id, Name: id, Key: "sk-" + id, Enabled: true})
@@ -46,7 +47,7 @@ func limitedUsage() quota.Usage {
 // providers (buildRegistry leaves Provider empty).
 func buildProviderRegistry(t *testing.T, accts []config.Account, quotaByID map[string]quota.Usage) *accounts.Registry {
 	t.Helper()
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	cfg := config.New()
 	cfg.Accounts = accts
 	reg.ApplyConfig(cfg)

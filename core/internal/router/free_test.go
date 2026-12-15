@@ -13,13 +13,14 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 )
 
 // buildMixedRegistry creates a registry with one paid (Go) and one free
 // account, both healthy.
 func buildMixedRegistry(t *testing.T) *accounts.Registry {
 	t.Helper()
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	cfg := config.New()
 	cfg.Accounts = append(cfg.Accounts,
 		config.Account{ID: "paid", Name: "paid", Key: "sk-paid", Enabled: true, Provider: config.ProviderOpenCode},

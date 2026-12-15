@@ -12,11 +12,11 @@ import (
 // bytes with LRU eviction and a 1h TTL. A cache hit never replays one
 // account's spend for another — the key includes the engine account.
 const (
-	cacheMaxEntries    = 128
-	cacheMaxBytes      = 8 << 20 // 8 MB
-	cacheTTL           = time.Hour
-	cacheSBCEntries    = 32
-	cacheSBCBytes      = 2 << 20 // 2 MB in SBC/low-RAM mode
+	cacheMaxEntries = 128
+	cacheMaxBytes   = 8 << 20 // 8 MB
+	cacheTTL        = time.Hour
+	cacheSBCEntries = 32
+	cacheSBCBytes   = 2 << 20 // 2 MB in SBC/low-RAM mode
 )
 
 // reading is one cached evidence transcript for a question.

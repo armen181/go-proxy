@@ -22,6 +22,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 	"github.com/goproxy/goproxy-core/internal/users"
 	"github.com/goproxy/goproxy-core/internal/vision"
 	"github.com/goproxy/goproxy-core/internal/web"
@@ -31,7 +32,7 @@ const testToken = "test-token-123"
 
 func buildAdmin(t *testing.T) (*Server, *accounts.Registry, *router.Router, *store.Store, *proxy.EventBus, *config.LiveConfig) {
 	t.Helper()
-	return buildAdminWithClient(t, upstream.New(upstream.DefaultBaseURL))
+	return buildAdminWithClient(t, upstream.New(upstreamtest.NewFakeOpenCode(t).URL))
 }
 
 // buildAdminWithClient assembles the admin server against a custom upstream
@@ -296,7 +297,7 @@ func TestAdminAccountsCRUD(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Create (key is fake; registry.Add probes → will fail against DefaultBaseURL).
+	// Create (key is fake; registry.Add probes against the hermetic fake upstream).
 	// Instead exercise the update/delete paths on the pre-seeded account.
 	resp := authReq(t, http.MethodPut, ts.URL+"/api/accounts", testToken, map[string]any{
 		"id": "a1", "name": "Renamed",
@@ -420,7 +421,7 @@ func buildAdminWithProxy(t *testing.T) (*Server, *store.Store) {
 	cfg := config.New()
 	cfg.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
 	live := config.NewLiveConfig(cfg)
-	client := upstream.New(upstream.DefaultBaseURL)
+	client := upstream.New(upstreamtest.NewFakeOpenCode(t).URL)
 	reg := accounts.NewRegistry(client, nil)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
@@ -493,7 +494,7 @@ func TestAdminRequestBodyAndReplay(t *testing.T) {
 	}
 
 	// POST replay → the replayed record summary. The proxy has no usable
-	// upstream (DefaultBaseURL), so the replay may fail upstream — but the
+	// upstream (the hermetic fake), so the replay may fail upstream — but the
 	// endpoint must return the record outcome, not a transport error.
 	resp2 := authReq(t, http.MethodPost, ts.URL+"/api/requests/"+id+"/replay", testToken, nil)
 	body2 := bodyOf(t, resp2)
@@ -1230,7 +1231,7 @@ func TestAdminCommandCodeAccountRoundTrip(t *testing.T) {
 	}))
 	t.Cleanup(cmdSrv.Close)
 
-	client := upstream.New(upstream.DefaultBaseURL)
+	client := upstream.New(upstreamtest.NewFakeOpenCode(t).URL)
 	command := upstream.NewCommandClientWithClient(cmdSrv.URL, &http.Client{})
 
 	cfg := config.New()
@@ -1314,7 +1315,7 @@ func TestAdminStateNoApiAccess(t *testing.T) {
 	}))
 	t.Cleanup(cmdSrv.Close)
 
-	client := upstream.New(upstream.DefaultBaseURL)
+	client := upstream.New(upstreamtest.NewFakeOpenCode(t).URL)
 	command := upstream.NewCommandClientWithClient(cmdSrv.URL, &http.Client{})
 
 	cfg := config.New()
@@ -1390,7 +1391,7 @@ func TestAdminStateCommandCatalog(t *testing.T) {
 	command := upstream.NewCommandClient("https://example.invalid")
 	cfg := config.New()
 	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), command)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -1404,7 +1405,7 @@ func TestAdminStateCommandCatalog(t *testing.T) {
 		Token:    testToken,
 		Registry: reg,
 		Router:   rtr,
-		Client:   upstream.New(upstream.DefaultBaseURL),
+		Client:   upstream.New(upstreamtest.NewFakeOpenCode(t).URL),
 		Command:  command,
 		Store:    st,
 		Bus:      bus,
@@ -1469,7 +1470,7 @@ func TestAdminStateVision(t *testing.T) {
 		Local: &config.LocalVision{BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen2.5vl:3b"},
 	}
 	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), command)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -1483,7 +1484,7 @@ func TestAdminStateVision(t *testing.T) {
 		Token:    testToken,
 		Registry: reg,
 		Router:   rtr,
-		Client:   upstream.New(upstream.DefaultBaseURL),
+		Client:   upstream.New(upstreamtest.NewFakeOpenCode(t).URL),
 		Command:  command,
 		Store:    st,
 		Bus:      bus,
@@ -1581,7 +1582,7 @@ func TestAdminStateVisionPinError(t *testing.T) {
 		Enabled: true, Engine: "acct-ghost", Effort: "low",
 	}
 	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), command)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -1604,7 +1605,7 @@ func TestAdminStateVisionPinError(t *testing.T) {
 		Token:    testToken,
 		Registry: reg,
 		Router:   rtr,
-		Client:   upstream.New(upstream.DefaultBaseURL),
+		Client:   upstream.New(upstreamtest.NewFakeOpenCode(t).URL),
 		Command:  command,
 		Store:    st,
 		Bus:      bus,
@@ -1663,7 +1664,7 @@ func buildAdminWithUsers(t *testing.T) (*Server, *users.Registry) {
 	t.Helper()
 	cfg := config.New()
 	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.ApplyConfig(cfg)
 	userReg := users.NewRegistry()
 	userReg.ApplyConfig(cfg)
@@ -1679,7 +1680,7 @@ func buildAdminWithUsers(t *testing.T) (*Server, *users.Registry) {
 		Token:    testToken,
 		Registry: reg,
 		Router:   rtr,
-		Client:   upstream.New(upstream.DefaultBaseURL),
+		Client:   upstream.New(upstreamtest.NewFakeOpenCode(t).URL),
 		Users:    userReg,
 		Store:    st,
 		Bus:      bus,
@@ -2872,7 +2873,7 @@ func TestAdminToolResultAgingStateAndPurge(t *testing.T) {
 		Enabled: true, MinBytes: 32768, Frontier: 4, RetentionTTLDays: 7,
 	}
 	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -2884,7 +2885,7 @@ func TestAdminToolResultAgingStateAndPurge(t *testing.T) {
 
 	srv := New(Options{
 		Token: testToken, Registry: reg, Router: rtr,
-		Client: upstream.New(upstream.DefaultBaseURL), Store: store2,
+		Client: upstream.New(upstreamtest.NewFakeOpenCode(t).URL), Store: store2,
 		Live: live, Aging: st, Version: "test",
 	})
 	ts := httptest.NewServer(srv.Handler())
