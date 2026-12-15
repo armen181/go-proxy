@@ -6,6 +6,7 @@
 package pricing
 
 import (
+	"strings"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
@@ -27,18 +28,83 @@ var peakProviders = map[config.ProviderKind]bool{
 	config.ProviderCommandCode: true,
 }
 
-// openDesignMultipliers are Open-Design's Coding Plan credit multipliers
-// (open-design.ai/model-credits, 2026-12-14). V4.1 Flash is calibrated, not
-// the published 0.5x: on 2026-12-15 three Go windows showed used credits =
-// list price here x 10,000 (+-3%), i.e. charged at list price.
-// deepseek-v4.1-flash is served as the 1214 build.
-var openDesignMultipliers = map[string]float64{
-	"deepseek-v4.1-flash-1214":     1,
-	"deepseek-v4.1-flash":          1,
-	"deepseek-v4.1-flash-eco":      0.27,
-	"deepseek-v4-flash":            1,
-	"deepseek-v4-flash-vision-exp": 1,
-	"deepseek-v4-pro":              1,
+// openDesignPlan is one Open-Design Coding Plan model (open-design.ai/
+// model-credits, 2026-12-14): every entry is included in the Go plan. Keys
+// are ModelKey-normalized ids. Multiplier is the calibrated credits-per-dollar
+// value GoProxy charges with; Published is the marketing value when it
+// differs (0 = same). V4.1 Flash is calibrated, not the published 0.5x: on
+// 2026-12-15 three Go windows showed used credits = list price here x 10,000
+// (+-3%), i.e. charged at list price.
+type openDesignPlan struct {
+	Name       string
+	Multiplier float64
+	Published  float64
+}
+
+var openDesignPlanModels = map[string]openDesignPlan{
+	"deepseekv41flash1214":     {"DeepSeek V4.1 Flash", 1, 0},
+	"deepseekv41flash":         {"DeepSeek V4.1 Flash", 1, 0.5},
+	"deepseekv41flasheco":      {"DeepSeek V4.1 Flash Eco", 0.27, 0},
+	"deepseekv4flash":          {"DeepSeek V4 Flash", 1, 0},
+	"deepseekv4flashvisionexp": {"DeepSeek V4 Flash Vision Exp", 1, 0},
+	"deepseekv4pro":            {"DeepSeek V4 Pro", 1, 0},
+	"claudehaiku55":            {"Claude Haiku 5.5", 4, 0},
+	"gpt6luna":                 {"GPT-6 Luna", 4, 0},
+	"mimov26flash":             {"MiMo V2.6 Flash", 4, 0},
+	"mimov26pro":               {"MiMo V2.6 Pro", 4, 0},
+	"minimaxm4":                {"MiniMax M4", 1, 0},
+	"minimaxm31flash":          {"MiniMax M3.1 Flash", 1, 0},
+	"hunyuan4flash":            {"Hunyuan 4 Flash", 1, 0},
+	"hy4preview":               {"Hy4 Preview", 1, 0},
+	"glm53flash":               {"GLM-5.3 Flash", 1, 0},
+	"kimik27code":              {"Kimi K2.7 Code", 1, 0},
+}
+
+// ModelKey is the cross-provider model identity used for plan and price
+// matching: the vendor prefix (after the last "/") dropped, lowercased, and
+// every non-alphanumeric removed, so "open-design/DeepSeek-V4.1 Flash" and
+// "deepseek-v4.1-flash" share one key.
+func ModelKey(model string) string {
+	if i := strings.LastIndexByte(model, '/'); i >= 0 {
+		model = model[i+1:]
+	}
+	var b strings.Builder
+	for _, r := range strings.ToLower(model) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// openDesignPlanFor looks up the Coding Plan entry for a model id.
+func openDesignPlanFor(model string) (openDesignPlan, bool) {
+	p, ok := openDesignPlanModels[ModelKey(model)]
+	return p, ok
+}
+
+// InOpenDesignPlan reports whether an Open-Design model is included in the
+// Go plan (every Coding Plan model is).
+func InOpenDesignPlan(model string) bool {
+	_, ok := openDesignPlanFor(model)
+	return ok
+}
+
+// OpenDesignDisplayName is the published display name of a Coding Plan model
+// ("" when the model is not in the plan).
+func OpenDesignDisplayName(model string) string {
+	p, _ := openDesignPlanFor(model)
+	return p.Name
+}
+
+// OpenDesignPublishedMultiplier returns the published (marketing) multiplier
+// when it differs from the calibrated one that GoProxy charges with.
+func OpenDesignPublishedMultiplier(model string) (float64, bool) {
+	p, ok := openDesignPlanFor(model)
+	if !ok || p.Published == 0 {
+		return 0, false
+	}
+	return p.Published, true
 }
 
 // openDesignCreditsPerUSD converts a charged dollar into Open-Design Coding
@@ -58,8 +124,8 @@ func Credits(provider config.ProviderKind, charged float64) float64 {
 // price for model (1 when the provider has no multipliers).
 func Multiplier(provider config.ProviderKind, model string) float64 {
 	if provider == config.ProviderOpenDesign {
-		if m, ok := openDesignMultipliers[model]; ok {
-			return m
+		if p, ok := openDesignPlanFor(model); ok {
+			return p.Multiplier
 		}
 	}
 	return 1

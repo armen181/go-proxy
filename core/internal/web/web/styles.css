@@ -1582,6 +1582,33 @@ input[type="range"].range::-moz-range-thumb {
   flex: none;
 }
 
+/* Models page: Open-Design badge colours, muted placeholders, legend and
+   Go-plan chip (classes only — the CSP forbids style= attributes). */
+.winner-od { background: rgba(106, 27, 154, .12); color: #6A1B9A; }
+.dual-price .dp-tag.od { color: #6A1B9A; }
+.np {
+  color: var(--muted);
+  font-size: 12px;
+  font-style: italic;
+  cursor: help;
+  border-bottom: 1px dotted var(--border);
+}
+.models-legend {
+  margin: 0 0 12px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.models-legend .dp-tag { font-size: 10px; font-weight: 700; margin-right: 2px; }
+.models-legend .dp-tag.oc { color: var(--teal); }
+.models-legend .dp-tag.cc { color: var(--indigo); }
+.models-legend .dp-tag.od { color: #6A1B9A; }
+.plan-badge {
+  background: rgba(46, 125, 50, .12);
+  color: var(--green);
+}
+.pm-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.od-row td { vertical-align: middle; }
+
 /* dual provider price cells (Best Price) */
 .dual-price { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
 .dual-price .dp-row { font-size: 12.5px; line-height: 1.35; }
