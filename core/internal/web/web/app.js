@@ -5003,7 +5003,9 @@
     });
     ((d && d.openDesignModels) || []).forEach(function (e) {
       if (!e || !e.id) return;
-      var g = slot(state.normalizeModel(e.id));
+      // Open-Design build suffixes (deepseek-v4.1-flash-1214) are the same
+      // model GoProxy serves for the plain id, so they join its row.
+      var g = slot(state.normalizeModel(e.id.replace(/-\d{4}$/, '')));
       if (!g.od) g.od = e.id;
     });
     return order.map(function (k) { return groups[k]; });

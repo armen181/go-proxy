@@ -1632,7 +1632,7 @@ input[type="range"].range::-moz-range-thumb {
 .pm-id { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 11px; color: var(--muted); display: block; margin-top: 1px; }
 
 /* winner badges */
-.winner-oc, .winner-cc {
+.winner-oc, .winner-cc, .winner-od {
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
