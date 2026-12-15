@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/config"
@@ -103,7 +104,17 @@ func TestAdminStateOpenDesignModels(t *testing.T) {
 		{ID: "od2", Name: "Disabled", Key: "sk-amr-other", Enabled: false, Provider: config.ProviderOpenDesign},
 	})
 
-	body, st := stateOf(t, ts)
+	// The catalog refreshes in the background, so the first state read may
+	// still be empty (catalogStale). Poll until it lands; no request waits.
+	var body string
+	var st map[string]any
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		body, st = stateOf(t, ts)
+		if raw, _ := st["openDesignModels"].([]any); len(raw) == 3 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if strings.Contains(body, odSecretKey) || strings.Contains(body, "sk-amr-other") {
 		t.Fatalf("/api/state leaks an Open-Design key")
 	}
@@ -181,6 +192,11 @@ func TestRefreshModelsForcesOpenDesignCatalog(t *testing.T) {
 		{ID: "od1", Name: "AMR", Key: odSecretKey, Enabled: true, Provider: config.ProviderOpenDesign},
 	})
 	stateOf(t, ts)
+	// The first state read only starts the catalog fetch in the background;
+	// wait for that single request to land.
+	for deadline := time.Now().Add(5 * time.Second); atomic.LoadInt32(&hits) < 1 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if n := atomic.LoadInt32(&hits); n != 1 {
 		t.Fatalf("catalog requests after first state read = %d, want 1", n)
 	}

@@ -101,6 +101,19 @@ func (s *CatalogStore) Get(ctx context.Context, fetch func(context.Context) ([]b
 	return cat, err
 }
 
+// Peek returns the held catalog (possibly stale) without fetching anything,
+// and whether it is fresh (not stale and inside the TTL). It never waits on
+// the network, so callers that must answer quickly use it and refresh in the
+// background. A nil catalog means nothing is held yet.
+func (s *CatalogStore) Peek() (*Catalog, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cur == nil {
+		return nil, false
+	}
+	return s.cur, !s.cur.Stale && time.Since(s.cur.FetchedAt) < s.ttl
+}
+
 // Refresh fetches now (joining an in-flight refresh when there is one). On
 // failure it returns the held catalog, marked Stale, together with the error;
 // the error is nil only when the fetch succeeded.

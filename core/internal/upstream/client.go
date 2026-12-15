@@ -212,6 +212,17 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	return modelsFromCatalog(cat), nil
 }
 
+// CachedModels returns the model list held in the catalog without touching the
+// network, and whether that list is fresh. A nil list means no catalog is held
+// yet. Callers that need a refresh start one in the background (see Models).
+func (c *Client) CachedModels() ([]Model, bool) {
+	cat, fresh := c.catalog.Peek()
+	if cat == nil {
+		return nil, false
+	}
+	return modelsFromCatalog(cat), fresh
+}
+
 // ModelsForce fetches the catalog unconditionally. An empty upstream list
 // never replaces a non-empty cache.
 func (c *Client) ModelsForce(ctx context.Context) ([]Model, error) {

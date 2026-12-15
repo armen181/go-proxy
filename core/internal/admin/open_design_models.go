@@ -42,24 +42,39 @@ type openDesignCatalog struct {
 	at     time.Time
 }
 
-// openDesignModels returns the Open-Design catalog for the UI. The first
+// openDesignCached returns the Open-Design list for /api/state and whether it
+// is fresh. It never waits on the network: when the list is due and an
+// open-design account exists, one background refresh is started (at most one
+// in flight). fresh is true when no refresh is needed or possible. The first
 // enabled open-design account supplies the key; the key is used for the
-// upstream call only and never appears in the result. Without such an account
-// (or without a configured client) the list is empty and nothing is fetched.
-// Refreshes happen at most once per openDesignModelsTTL; a failed refresh
-// keeps the last good list.
-func (s *Server) openDesignModels() []openDesignModelView {
-	return s.openDesignModelsCached(false)
+// upstream call only and never appears in the result. Refreshes happen at most
+// once per openDesignModelsTTL; a failed refresh keeps the last good list.
+func (s *Server) openDesignCached() ([]openDesignModelView, bool) {
+	c := &s.odCatalog
+	c.mu.Lock()
+	out := append([]openDesignModelView{}, c.models...)
+	fresh := !c.at.IsZero() && time.Since(c.at) < openDesignModelsTTL
+	c.mu.Unlock()
+	if fresh || !s.openDesignConfigured() {
+		return out, true
+	}
+	s.refresh.start("open-design", func() {
+		_, _ = s.openDesignModelsFetch(false)
+	})
+	return out, false
 }
 
-// openDesignModelsCached is openDesignModels; force bypasses the hourly cache
-// (the Models page "Refresh catalog" action).
-func (s *Server) openDesignModelsCached(force bool) []openDesignModelView {
-	out, _ := s.openDesignModelsFetch(force)
-	return out
+// openDesignConfigured reports whether an enabled open-design account and a
+// client exist, so a catalog fetch can be made.
+func (s *Server) openDesignConfigured() bool {
+	if s.opts.OpenDesign == nil || s.opts.Live == nil {
+		return false
+	}
+	return enabledKey(s.opts.Live.Get().Accounts, config.ProviderOpenDesign) != ""
 }
 
-// openDesignModelsFetch is openDesignModelsCached that also reports why the
+// openDesignModelsFetch fetches the list (force bypasses the hourly cache; the
+// refresh-models action forces). It also reports why the
 // list could not be refreshed: no client, no enabled open-design account, or
 // the upstream fetch failed (the last good list is still returned then).
 func (s *Server) openDesignModelsFetch(force bool) ([]openDesignModelView, error) {
@@ -72,15 +87,21 @@ func (s *Server) openDesignModelsFetch(force bool) ([]openDesignModelView, error
 		return out, errors.New("no enabled open-design account")
 	}
 
+	// The fetch runs without holding the lock, so /api/state reads of the
+	// cached list never wait on it.
 	c := &s.odCatalog
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !force && !c.at.IsZero() && time.Since(c.at) < openDesignModelsTTL {
-		return append(out, c.models...), nil
+		out = append(out, c.models...)
+		c.mu.Unlock()
+		return out, nil
 	}
+	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), openDesignModelsTimeout)
 	defer cancel()
 	models, err := s.opts.OpenDesign.ModelsForce(ctx, key)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.at = time.Now()
 	if err != nil {
 		s.log.Printf("open-design model catalog refresh failed: %v", err)
