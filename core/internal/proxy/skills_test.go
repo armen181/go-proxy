@@ -335,15 +335,15 @@ func TestSkillModelsOfTheOnlyProvider(t *testing.T) {
 		routable[m.ID] = m.Providers
 	}
 	only := []skillProvider{{Title: "OpenCode Go"}, {Title: "Command Code", Enabled: true}, {Title: "Open-Design"}}
-	list, total := srv.skillModelList(httptest.NewRequest(http.MethodGet, "/skill.md", nil), only)
+	list := srv.skillModelList(httptest.NewRequest(http.MethodGet, "/skill.md", nil), only)
 	want := 0
 	for _, served := range routable {
 		if slices.Contains(served, "Command Code") {
 			want++
 		}
 	}
-	if total != want || len(list) != min(want, skillModelLimit) {
-		t.Fatalf("listed %d of %d, want %d models", len(list), total, want)
+	if want == 0 || len(list) != want {
+		t.Fatalf("%d models, want %d (and more than none)", len(list), want)
 	}
 	for _, m := range list {
 		if !slices.Contains(routable[m.ID], "Command Code") {

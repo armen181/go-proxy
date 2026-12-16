@@ -172,15 +172,15 @@ func (s *Server) skillFactsFor(r *http.Request, base string) skillFacts {
 			Pinned:  base + providerPathPrefix(k) + "/v1",
 		})
 	}
-	f.Models, f.ModelTotal = s.skillModelList(r, f.Providers)
+	models := s.skillModelList(r, f.Providers)
+	f.Models, f.ModelTotal = models[:min(len(models), skillModelLimit)], len(models)
 	return f
 }
 
 // skillModelList is what opencode is offered: each model once, under the id
 // that GoProxy routes. Models that only providers without an enabled account
-// serve are left out. The default model comes first; the returned total is the
-// size of the whole list.
-func (s *Server) skillModelList(r *http.Request, providers []skillProvider) ([]skillModel, int) {
+// serve are left out. The default model comes first.
+func (s *Server) skillModelList(r *http.Request, providers []skillProvider) []skillModel {
 	enabled := map[string]bool{}
 	for _, p := range providers {
 		enabled[p.Title] = p.Enabled
@@ -197,8 +197,7 @@ func (s *Server) skillModelList(r *http.Request, providers []skillProvider) ([]s
 			out = append(out, sm)
 		}
 	}
-	total := len(out)
-	return out[:min(total, skillModelLimit)], total
+	return out
 }
 
 // skillDoc is one published skill: its directory name, description and body.
