@@ -2238,6 +2238,33 @@ input[type="range"].range::-moz-range-thumb {
 .api-token-row .setting-sub { display: block; margin-top: 2px; }
 .api-token-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 
+/* AI access to Remote PCs (MCP) settings card and key dialogs */
+.mcp-warn { color: var(--amber); }
+.mcp-card { margin-top: 10px; }
+.mcp-switch { cursor: pointer; }
+.mcp-keys-head { margin-top: 14px; }
+.mcp-key-row { align-items: center; }
+.mcp-key-btns { display: flex; gap: 6px; flex: none; }
+.mcp-pcs { border: none; padding: 0; margin: 12px 0 0; min-width: 0; }
+.mcp-pcs legend { padding: 0; margin-bottom: 4px; }
+.mcp-pc { display: flex; align-items: center; gap: 8px; min-height: 44px; overflow-wrap: anywhere; }
+.mcp-snippet { white-space: pre-wrap; margin: 0; }
+.mcp-detail {
+  font: 12px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; overflow: hidden;
+  max-height: 4.2em; margin: 6px 0 0; padding: 6px 8px;
+  background: var(--surface-2); border-radius: 6px; cursor: pointer;
+}
+.mcp-detail.open { max-height: none; }
+.mcp-access { font-size: 13px; margin: 0 0 8px; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  .mcp-key-row { flex-wrap: wrap; }
+  .mcp-key-btns { width: 100%; }
+  .mcp-key-btns .btn, .mcp-card .btn, .mcp-card .api-token-actions .btn { flex: 1 1 auto; min-height: 44px; }
+  .mcp-pc { min-height: 44px; }
+  .mcp-detail { font-size: 12px; }
+}
+
 /* ---------- keyboard focus (all viewports) ----------
    Visible ring for keyboard users only; mouse clicks show no ring. */
 :focus-visible {

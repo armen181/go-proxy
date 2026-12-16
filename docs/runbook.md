@@ -482,13 +482,28 @@ page or signing out closes it.
 Lets an AI client (for example Claude Code or Codex) run commands on a PC, or get a
 short SSH login for its own key. See SECURITY.md before you turn it on.
 
-1. Switch it on with `PUT /api/mcp` (`{"enabled": true, "password": "<admin password>"}`,
-   web login). `GET /api/mcp` shows the address to give the client: `…/mcp`. (A web UI
-   page for this is not in this build yet; use the API.)
-2. Create a key with the PCs it may use (`POST /api/mcp/keys`, web login). The key is
-   shown once; store it in the client's own secret store.
-3. Client setup: an HTTP MCP server at that address with the header
-   `Authorization: Bearer <key>`.
+1. Open Settings and find "AI access to Remote PCs (MCP)". Turn the switch on (the
+   admin password is asked if the web login is older than 10 minutes). The card shows
+   the address to give the client, with a copy button. API: `PUT /api/mcp` with
+   `{"enabled": true, "password": "<admin password>"}`.
+2. Create a key with "New key": give it a name and tick the PCs it may use (none is
+   ticked by default). The key is shown once, with a copy button and setup text for
+   opencode, Claude Code and Codex. Store it in the client's own secret store. The
+   setup text reads it from the environment variable `GOPROXY_MCP_KEY`; set it with
+   `export GOPROXY_MCP_KEY=<key>` in the shell (or the service) that starts the client.
+   API: `POST /api/mcp/keys`.
+3. Connect a client:
+   - opencode (`opencode.json`): `{"mcp":{"servers":{"goproxy-pcs":{"type":"remote","url":"<address>","headers":{"Authorization":"Bearer {env:GOPROXY_MCP_KEY}"},"timeout":{"execution":620000}}}}}`.
+     Restart opencode afterwards (`opencode service restart`); the variable must be set where its service starts.
+   - Claude Code: `claude mcp add --transport http goproxy-pcs <address> --header "Authorization: Bearer $GOPROXY_MCP_KEY"`.
+   - Codex (`~/.codex/config.toml`): `[mcp_servers.goproxy-pcs]`, `url = "<address>"`,
+     `bearer_token_env_var = "GOPROXY_MCP_KEY"`, `tool_timeout_sec = 620`.
+4. Change a key with "Edit" (name, PCs; adding a PC may ask for the admin password).
+   The key itself cannot be shown again: make a new key if it is lost.
+
+To take access away: "Delete" the key (its running commands end and its temporary
+logins are taken back), remove a PC from a key, or switch the whole server off. The
+PC page lists the commands and SSH grants with the key's name under Activity.
 
 What the PC needs for `get_ssh_access`: sshd, `awk`, `cmp`, `mv`, and GNU or BSD
 `date`. The expiry is written in the PC's local time. A PC without these answers with

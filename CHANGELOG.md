@@ -6,6 +6,15 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 ## Unreleased
 
+### AI access to Remote PCs (web UI)
+
+- Settings card "AI access to Remote PCs (MCP)": on/off switch, the MCP address with
+  a copy button, keys with their PCs and last use, and create, edit and delete dialogs.
+  A new key is shown once with setup text for opencode, Claude Code and Codex.
+- PC page: command and SSH-grant entries in Activity open on click, and a line shows
+  which keys may use the PC.
+- Dialogs with `dismissible: false` now also ignore Escape.
+
 ### Agent skill documents
 
 - `/skill.md`, `/skills`, `/llms.txt` and the new `/.well-known/skills/` routes

@@ -58,12 +58,15 @@
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape' || !openModals.length) return;
     e.preventDefault();
-    openModals[openModals.length - 1].close();
+    var top = openModals[openModals.length - 1];
+    if (top.canDismiss && !top.canDismiss()) return;
+    top.close();
   });
 
   function openModal(title, bodyEl, opts) {
     opts = opts || {};
     var opener = document.activeElement;
+    var dismissible = opts.dismissible !== false;
     var overlay = document.createElement('div');
     overlay.className = 'modal-backdrop';
     var box = document.createElement('div');
@@ -111,19 +114,27 @@
       entry = null;
       openModals = openModals.filter(function (m) { return m.close !== closeModal; });
       overlay.remove();
+      if (opts.onClose) opts.onClose();
       // Return focus to whatever opened the dialog, if it is still on the page.
       if (opener && opener.focus && document.body.contains(opener)) opener.focus();
     }
     entry = { close: closeModal };
+    entry.canDismiss = function () { return dismissible; };
     openModals.push(entry);
-    closeBtn.addEventListener('click', closeModal);
-    if (opts.dismissible !== false) {
-      overlay.addEventListener('click', function (e) {
-        if (e.target === overlay) closeModal();
-      });
-    }
+    closeBtn.addEventListener('click', function () { if (dismissible) closeModal(); });
+    overlay.addEventListener('click', function (e) {
+      if (e.target === overlay && dismissible) closeModal();
+    });
     closeBtn.focus();
-    return { close: closeModal, overlay: overlay, body: bodyWrap };
+    // setDismissible(false) keeps the dialog open until its own button closes it
+    // (Escape, the close button and a click beside it are then ignored).
+    return {
+      close: closeModal, overlay: overlay, body: bodyWrap,
+      setDismissible: function (v) {
+        dismissible = !!v;
+        closeBtn.hidden = !dismissible;
+      }
+    };
   }
 
   function confirmDialog(msg, opts) {
@@ -2431,15 +2442,21 @@
     html += machWebSectionHTML(v);
     html += machUsageSectionHTML(v);
 
-    html += '<section class="card machine-section"><div class="card-header"><h3>Activity</h3></div>';
+    html += '<section class="card machine-section"><div class="card-header"><h3>Activity</h3></div>' +
+      '<div id="mach-mcp-access"></div>';
     if (!acts.length) {
       html += '<p class="muted">Nothing yet.</p>';
     } else {
       html += '<ol class="machine-activity">' + acts.map(function (a) {
+        // MCP calls: the command or the SSH grant, in a block that opens on click.
+        var mcpCall = /^(Command by |SSH access by )/.test(a.action || '');
+        var detail = !a.detail ? '' : mcpCall
+          ? '<pre class="mcp-detail" role="button" tabindex="0" aria-expanded="false">' + escapeHtml(a.detail) + '</pre>'
+          : '<div class="muted">' + escapeHtml(a.detail) + '</div>';
         return '<li><span class="machine-act-time">' + escapeHtml(new Date(a.time).toLocaleString()) + '</span> ' +
           '<strong>' + escapeHtml(a.action) + '</strong> ' +
           '<span class="badge ' + (a.result === 'ok' ? 'badge-green' : 'badge-red') + '">' + escapeHtml(a.result) + '</span>' +
-          (a.detail ? '<div class="muted">' + escapeHtml(a.detail) + '</div>' : '') + '</li>';
+          detail + '</li>';
       }).join('') + '</ol>';
     }
     html += '</section>';
@@ -2452,6 +2469,14 @@
     // section, whose node is put back below.
     var focused = mach.models && mach.models.node.contains(document.activeElement) ? document.activeElement : null;
     el.innerHTML = html;
+    var actList = $('.machine-activity', el);
+    if (actList) actList.addEventListener('click', function (e) {
+      var pre = e.target.closest && e.target.closest('.mcp-detail');
+      if (!pre) return;
+      var open = pre.classList.toggle('open');
+      pre.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    loadMachineMcpAccess(v.id);
     attachMachModels(v, focused);
     // One handler on the holder: the panel inside is redrawn while a job runs.
     $('#mach-job-holder', el).addEventListener('click', function (e) {
@@ -5875,6 +5900,14 @@
       '<div class="setting-row"><div class="setting-label">Sign-ins waiting for approval</div>' +
       '<a class="btn btn-secondary btn-sm" href="#opencode-approve" id="set-oc-pending">Review sign-ins</a></div>');
 
+    // 11d. AI access to Remote PCs (MCP): switch, address, keys. wireMcpCard loads
+    // GET /api/mcp and GET /api/machines and fills #set-mcp.
+    html += settingsCard('AI access to Remote PCs (MCP)', 'network',
+      '<p class="setting-note">AI tools with a key can run commands on the PCs you choose.</p>' +
+      '<p class="setting-note mcp-warn">Whoever has a key can do what the PC\'s user can do, and text that a model reads can trick it. ' +
+      'Start with a PC you can afford to lose.</p>' +
+      '<div id="set-mcp" class="mcp-card"><div class="setting-sub">Loading\u2026</div></div>');
+
     // 12. Core
     html += settingsCard('Core', 'gear', '<div class="dl-row">' +
       '<span class="dl-label">Core daemon</span>' +
@@ -5895,6 +5928,7 @@
     viewEl.innerHTML = html;
     wireSettingsView(d);
     wireApiTokens();
+    wireMcpCard();
   }
 
   // wireApiTokens loads the device-token list and wires create/revoke for the
@@ -5990,6 +6024,378 @@
         toast('Copy failed', 'error');
       });
     });
+  }
+
+  // ------------------------------------------------------------------
+  // AI access to Remote PCs (MCP) settings card
+  // ------------------------------------------------------------------
+  // A key is shown only inside its create dialog: it is kept in no global,
+  // no storage and no URL, and closing the dialog removes it from the page.
+
+  // mcpSend runs one MCP call. When the server wants the admin password (a web
+  // login older than 10 minutes), a dialog asks for it and the call is repeated.
+  // The promise rejects with {cancelled: true} when that dialog is closed.
+  function mcpSend(method, path, body, title, hint) {
+    return api[method](path, body, { quiet: true }).catch(function (e) {
+      if (!(e && e.status === 401 && e.data && e.data.error === 'password required')) throw e;
+      return mcpAskPassword(title, hint, function (pw) {
+        return api[method](path, Object.assign({}, body, { password: pw }), { quiet: true });
+      });
+    });
+  }
+
+  // mcpAskPassword opens the admin password dialog. send(pw) runs the call; a
+  // failure shows in the dialog, which stays open.
+  function mcpAskPassword(title, hint, send) {
+    return new Promise(function (resolve, reject) {
+      var body = document.createElement('div');
+      body.innerHTML = '<p class="term-pw-hint">' + escapeHtml(hint) + ' It is asked again after 10 minutes.</p>' +
+        machineField('mcp-pw-in', 'Admin password', 'password', '', '') +
+        '<div class="machine-dlg-err" id="mcp-pw-err" hidden></div>';
+      var dlg = openModal(title, body, {
+        onClose: function () { reject({ cancelled: true }); },
+        actions: [
+          { label: 'Cancel' },
+          {
+            label: 'Continue',
+            variant: 'btn-primary',
+            onClick: function () {
+              var pw = $('#mcp-pw-in', body).value;
+              if (!pw) { errShow('mcp-pw-err', body, 'Enter the admin password.'); return false; }
+              send(pw).then(function (res) {
+                resolve(res);
+                dlg.close();
+              }, function (e) {
+                errShow('mcp-pw-err', body, termErrText(e, 'Could not check the password.'));
+              });
+              return false;
+            }
+          }
+        ]
+      });
+      var pwIn = $('#mcp-pw-in', body);
+      pwIn.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        dlg.overlay.querySelector('.modal-footer .btn-primary').click();
+      });
+      pwIn.focus();
+    });
+  }
+
+  // mcpChecked lists the PC ids ticked in a key form.
+  function mcpChecked(root) {
+    return Array.prototype.map.call(root.querySelectorAll('.mcp-pc-in:checked'), function (c) {
+      return c.value;
+    });
+  }
+
+  // mcpFormHTML is the name and PC checkboxes of the create and edit dialogs.
+  function mcpFormHTML(name, selected, machines) {
+    var pcs = machines.length ? machines.map(function (m) {
+      return '<label class="mcp-pc"><input type="checkbox" class="mcp-pc-in" value="' + escapeHtml(m.id) + '"' +
+        (selected.indexOf(m.id) >= 0 ? ' checked' : '') + '><span>' + escapeHtml(m.name || m.id) + '</span></label>';
+    }).join('') : '<p class="setting-note">No Remote PCs yet.</p>';
+    return '<div class="field"><label class="field-label" for="mcp-name">Name</label>' +
+      '<input type="text" class="field-input" id="mcp-name" maxlength="64" placeholder="e.g. Laptop AI tool" value="' + escapeHtml(name) + '"></div>' +
+      '<fieldset class="mcp-pcs"><legend class="field-label">PCs this key may use</legend>' + pcs + '</fieldset>' +
+      '<div class="machine-dlg-err" id="mcp-form-err" hidden></div>';
+  }
+
+  // The setup text for each client. The key is read from GOPROXY_MCP_KEY.
+  function mcpSnippetOpencode(url) {
+    return JSON.stringify({ mcp: { servers: { 'goproxy-pcs': { type: 'remote', url: url, headers: { Authorization: 'Bearer {env:GOPROXY_MCP_KEY}' }, timeout: { execution: 620000 } } } } });
+  }
+  // The opencode service reads the variable when it starts, so it must be set there.
+  function mcpNoteOpencode() {
+    return 'Restart opencode afterwards (opencode service restart). GOPROXY_MCP_KEY must be set where the opencode service starts.';
+  }
+  function mcpSnippetClaude(url) {
+    return 'claude mcp add --transport http goproxy-pcs ' + url + ' --header "Authorization: Bearer $GOPROXY_MCP_KEY"';
+  }
+  function mcpSnippetCodex(url) {
+    return '[mcp_servers.goproxy-pcs]\nurl = "' + url + '"\nbearer_token_env_var = "GOPROXY_MCP_KEY"\ntool_timeout_sec = 620';
+  }
+
+  // showMcpKeyView turns the create dialog into the one-time key view.
+  function showMcpKeyView(dlg, res, url) {
+    var key = res.key || '';
+    var body = dlg.body;
+    body.innerHTML = '';
+    dlg.overlay.querySelector('.modal-header h3').textContent = 'Key created';
+    var intro = document.createElement('p');
+    intro.className = 'wiz-hint';
+    intro.innerHTML = '<strong>This is the only time you see it.</strong> Copy the key now and keep it safe. ' +
+      'If you lose it, delete the key and make a new one.';
+    body.appendChild(intro);
+
+    function copyBox(text, label, className) {
+      var box = document.createElement('div');
+      box.className = 'token-dialog';
+      var val = document.createElement('div');
+      val.className = 'token-value mono ' + (className || '');
+      val.textContent = text;
+      var btn = document.createElement('button');
+      btn.className = 'btn btn-secondary btn-sm token-copy';
+      btn.textContent = label;
+      btn.addEventListener('click', function () {
+        copyText(text).then(function () { toast('Copied', 'success'); }, function () { toast('Copy failed', 'error'); });
+      });
+      box.appendChild(val);
+      box.appendChild(btn);
+      return box;
+    }
+    body.appendChild(copyBox(key, 'Copy key'));
+
+    var exportLine = 'export GOPROXY_MCP_KEY=' + key;
+    var setupTitle = document.createElement('p');
+    setupTitle.className = 'setting-note';
+    setupTitle.textContent = 'Set the variable in the shell that starts your AI tool, then add the server to it:';
+    body.appendChild(setupTitle);
+    body.appendChild(copyBox(exportLine, 'Copy line'));
+
+    var sel = document.createElement('select');
+    sel.className = 'field-input';
+    sel.id = 'mcp-client';
+    [['opencode', 'opencode (opencode.json)'], ['claude', 'Claude Code'], ['codex', 'Codex (~/.codex/config.toml)']].forEach(function (o) {
+      var opt = document.createElement('option');
+      opt.value = o[0];
+      opt.textContent = o[1];
+      sel.appendChild(opt);
+    });
+    var label = document.createElement('label');
+    label.className = 'field-label';
+    label.setAttribute('for', 'mcp-client');
+    label.textContent = 'Tool';
+    body.appendChild(label);
+    body.appendChild(sel);
+
+    var current = '';
+    var pre = document.createElement('pre');
+    pre.className = 'token-value mono mcp-snippet';
+    var note = document.createElement('p');
+    note.className = 'setting-note';
+    body.appendChild(pre);
+    body.appendChild(note);
+    var snippetBtn = document.createElement('button');
+    snippetBtn.className = 'btn btn-secondary btn-sm token-copy';
+    snippetBtn.textContent = 'Copy setup';
+    body.appendChild(snippetBtn);
+    function show() {
+      var v = sel.value;
+      current = v === 'claude' ? mcpSnippetClaude(url) : v === 'codex' ? mcpSnippetCodex(url) : mcpSnippetOpencode(url);
+      pre.textContent = current;
+      note.textContent = v === 'opencode' ? mcpNoteOpencode() : '';
+    }
+    sel.addEventListener('change', show);
+    snippetBtn.addEventListener('click', function () {
+      copyText(current).then(function () { toast('Setup copied', 'success'); }, function () { toast('Copy failed', 'error'); });
+    });
+    show();
+
+    var footer = dlg.overlay.querySelector('.modal-footer');
+    footer.innerHTML = '';
+    var done = document.createElement('button');
+    done.className = 'btn btn-primary';
+    done.textContent = 'Done';
+    done.addEventListener('click', function () { dlg.close(); });
+    footer.appendChild(done);
+    dlg.setDismissible(false);
+  }
+
+  // openNewMcpKey is the create dialog. machines are the Remote PCs; reload
+  // refreshes the card behind it.
+  function openNewMcpKey(machines, url, reload) {
+    var holder = document.createElement('div');
+    holder.innerHTML = mcpFormHTML('', [], machines);
+    var dlg = openModal('New AI key', holder, {
+      width: '480px',
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Create',
+          variant: 'btn-primary',
+          onClick: function () {
+            var name = $('#mcp-name', holder).value.trim();
+            if (!name) { errShow('mcp-form-err', holder, 'Enter a name for the key.'); return false; }
+            mcpSend('post', '/api/mcp/keys', { name: name, machines: mcpChecked(holder) }, 'Create key',
+              'Creating a key needs the admin password.').then(function (res) {
+              reload();
+              showMcpKeyView(dlg, res, url);
+            }, function (e) {
+              if (e && e.cancelled) return;
+              errShow('mcp-form-err', holder, termErrText(e, 'Could not create the key.'));
+            });
+            return false; // stays open: the key is shown in this dialog
+          }
+        }
+      ]
+    });
+    $('#mcp-name', holder).focus();
+  }
+
+  // openEditMcpKey changes a key's name and PCs. The key itself is not shown again.
+  function openEditMcpKey(k, machines, reload) {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<p class="setting-note">The key itself cannot be shown again. If you lost it, delete this key and make a new one.</p>' +
+      mcpFormHTML(k.name || '', k.machines || [], machines);
+    var dlg = openModal('Edit key', holder, {
+      width: '480px',
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Save',
+          variant: 'btn-primary',
+          onClick: function () {
+            var name = $('#mcp-name', holder).value.trim();
+            if (!name) { errShow('mcp-form-err', holder, 'Enter a name for the key.'); return false; }
+            mcpSend('patch', '/api/mcp/keys/' + encodeURIComponent(k.id), { name: name, machines: mcpChecked(holder) }, 'Add a PC to the key',
+              'Adding a PC to a key needs the admin password.').then(function () {
+              dlg.close();
+              toast('Key saved', 'success');
+              reload();
+            }, function (e) {
+              if (e && e.cancelled) return;
+              errShow('mcp-form-err', holder, termErrText(e, 'Could not save the key.'));
+            });
+            return false;
+          }
+        }
+      ]
+    });
+  }
+
+  // wireMcpCard loads and draws the "AI access to Remote PCs (MCP)" card.
+  function wireMcpCard() {
+    var box = $('#set-mcp');
+    if (!box) return;
+    var st = { enabled: false, url: '', keys: [] };
+    var machines = [];
+
+    function load() {
+      box.innerHTML = '<div class="setting-sub">Loading…</div>';
+      Promise.all([api.get('/api/mcp', { quiet: true }), api.get('/api/machines', { quiet: true })]).then(function (res) {
+        st = res[0] || st;
+        st.keys = st.keys || [];
+        machines = (res[1] && res[1].machines) || [];
+        render();
+      }, function () {
+        box.innerHTML = '<div class="setting-sub">Could not load AI access settings.</div>';
+      });
+    }
+
+    function machineName(id) {
+      for (var i = 0; i < machines.length; i++) if (machines[i].id === id) return machines[i].name || id;
+      return '';
+    }
+
+    function keyPCs(k) {
+      var names = (k.machines || []).map(machineName).filter(Boolean);
+      return names.length ? names.join(', ') : 'no PCs';
+    }
+
+    function render() {
+      var html = '<label class="setting-row mcp-switch" for="set-mcp-enabled"><span class="setting-label">Allow AI tools to use Remote PCs' +
+        '<span class="setting-sub">When off, keys do not work and running commands end</span></span>' +
+        '<span class="setting-control"><span class="switch"><input type="checkbox" id="set-mcp-enabled"' + (st.enabled ? ' checked' : '') + '><span class="track"></span></span></span></label>' +
+        '<div class="setting-row"><div class="setting-label">Address for AI tools' +
+        '<span class="setting-sub">Put this address in the tool\'s config</span></div>' +
+        '<button class="btn btn-secondary btn-sm" id="set-mcp-copy">' + icon('copy', 13) + ' Copy</button></div>' +
+        '<div class="mono-hint mt-4" id="set-mcp-url">' + escapeHtml(st.url || '') + '</div>' +
+        '<div class="mcp-keys-head"><span class="setting-label">Keys</span></div>';
+      if (!st.keys.length) {
+        html += '<div class="setting-sub">No keys yet.</div>';
+      } else {
+        html += st.keys.map(function (k) {
+          var ago = k.lastUsed ? timeAgo(k.lastUsed) : '';
+          return '<div class="dl-row api-token-row mcp-key-row">' +
+            '<span class="dl-label">' + escapeHtml(k.name || '') + (k.active ? ' <span class="badge badge-green">running now</span>' : '') +
+            '<span class="setting-sub">' + escapeHtml(keyPCs(k)) + ' · last used ' + escapeHtml(ago || 'never') + '</span></span>' +
+            '<span class="mcp-key-btns"><button class="btn btn-secondary btn-sm" data-mcp-edit="' + escapeHtml(k.id) + '">Edit</button>' +
+            '<button class="btn btn-danger btn-sm" data-mcp-delete="' + escapeHtml(k.id) + '">Delete</button></span></div>';
+        }).join('');
+      }
+      html += '<div class="api-token-actions"><button class="btn btn-primary btn-sm" id="set-mcp-new"' + (machines.length ? '' : ' disabled') + '>' +
+        icon('plus', 13) + ' New key</button></div>';
+      if (!machines.length) {
+        html += '<p class="setting-note">Add a Remote PC first, on the <a href="#/machines">Remote PCs</a> page.</p>';
+      }
+      box.innerHTML = html;
+
+      $('#set-mcp-enabled', box).addEventListener('change', onSwitch);
+      $('#set-mcp-copy', box).addEventListener('click', function () {
+        copyText(st.url || '').then(function () { toast('Address copied', 'success'); }, function () { toast('Copy failed', 'error'); });
+      });
+      var newBtn = $('#set-mcp-new', box);
+      newBtn.addEventListener('click', function () { openNewMcpKey(machines, st.url || '', load); });
+    }
+
+    function onSwitch(e) {
+      var on = e.target.checked;
+      if (on) {
+        mcpSend('put', '/api/mcp', { enabled: true }, 'Turn on AI access', 'Turning on AI access needs the admin password.').then(function () {
+          toast('AI access is on', 'success');
+          load();
+        }, function (err) {
+          if (!(err && err.cancelled)) toast(termErrText(err, 'Could not turn it on.'), 'error');
+          load();
+        });
+        return;
+      }
+      var off = function () {
+        api.put('/api/mcp', { enabled: false }, { quiet: true }).then(function () {
+          toast('AI access is off', 'success');
+          load();
+        }, function (err) {
+          toast(termErrText(err, 'Could not turn it off.'), 'error');
+          load();
+        });
+      };
+      if (!st.keys.length) { off(); return; }
+      confirmDialog('Running commands end and temporary logins to the PCs are taken back. AI tools lose access until you turn it on again.', {
+        title: 'Turn off AI access?', confirmLabel: 'Turn off', danger: true
+      }).then(function (ok) {
+        if (ok) off(); else load(); // a cancel shows the real state again
+      });
+    }
+
+    box.addEventListener('click', function (e) {
+      var edit = e.target.closest && e.target.closest('[data-mcp-edit]');
+      var del = e.target.closest && e.target.closest('[data-mcp-delete]');
+      if (!edit && !del) return;
+      var id = (edit || del).getAttribute(edit ? 'data-mcp-edit' : 'data-mcp-delete');
+      var k = st.keys.filter(function (x) { return x.id === id; })[0];
+      if (!k) return;
+      if (edit) { openEditMcpKey(k, machines, load); return; }
+      confirmDialog('Delete "' + k.name + '"? Its running commands end and its temporary logins to the PCs are taken back.', {
+        title: 'Delete key', confirmLabel: 'Delete', danger: true
+      }).then(function (ok) {
+        if (!ok) return;
+        api.del('/api/mcp/keys/' + encodeURIComponent(id), { quiet: true }).then(function () {
+          toast('Key deleted', 'success');
+          load();
+        }, function (err) {
+          toast(termErrText(err, 'Delete failed'), 'error');
+        });
+      });
+    });
+
+    load();
+  }
+
+  // loadMachineMcpAccess shows, above the PC's activity list, which MCP keys may
+  // use this PC. The page may have been replaced while the call ran.
+  function loadMachineMcpAccess(id) {
+    api.get('/api/mcp', { quiet: true }).then(function (st) {
+      var box = viewEl.querySelector('#mach-mcp-access');
+      if (!box || CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id) return;
+      var names = ((st && st.keys) || []).filter(function (k) {
+        return (k.machines || []).indexOf(id) >= 0;
+      }).map(function (k) { return k.name || ''; });
+      if (!names.length) return;
+      box.innerHTML = '<p class="mcp-access"><strong>AI access:</strong> ' + escapeHtml(names.join(', ')) +
+        ' · <a href="#/settings">Settings</a></p>';
+    }, function () { /* the list still works without this line */ });
   }
 
   // settingsCard wraps a section title + body in a card.
