@@ -116,6 +116,12 @@ The key stored by opencode (`/connect`) is accepted when no proxy token is set.
 With `proxyToken` set, opencode must send that token as its API key (Bearer or
 `x-api-key`). Provider-scoped base URLs are listed in `AGENTS.md`.
 
+A coding agent can set itself up from `GET /skill.md` on the proxy listener. The
+document is built from this instance: its base URL, whether a key is needed, the
+providers with an enabled account, the current models, and the sign-in command.
+When the MCP server is on, `/.well-known/skills/goproxy-remote-pcs/SKILL.md` covers
+the Remote PCs tools. Both documents are public and hold no key.
+
 ### Connect opencode to GoProxy
 
 GoProxy can act as opencode's OpenCode Console sign-in server. The owner

@@ -6,6 +6,18 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 ## Unreleased
 
+### Agent skill documents
+
+- `/skill.md`, `/skills`, `/llms.txt` and the new `/.well-known/skills/` routes
+  (GET and HEAD) are built from the live instance: the public URL or the address
+  the caller used, whether a key is needed (the real auth rule), the providers with
+  an enabled account, the current model list (each model once, bare ids, default
+  first), the sign-in command, and the error meanings. A browser gets the markdown
+  as text.
+- The documents no longer tell an agent to read the admin token, and they no longer
+  list LAN addresses. When the MCP server is on, a second skill describes the
+  Remote PCs tools.
+
 ### Low-write mode and the daemon log
 
 - Low-write mode (Settings → Low-write mode, off by default) keeps SD card

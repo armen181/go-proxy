@@ -86,6 +86,9 @@ type Options struct {
 	// and usage routes). May be nil: those paths then 404. SetConsole can
 	// install it later, once the handler's collaborators exist.
 	Console http.Handler
+	// MCPEnabled reports whether the MCP server (Remote PCs) is on. Nil
+	// means off: the Remote PCs skill is then not served or listed.
+	MCPEnabled func() bool
 }
 
 // Server is the loopback HTTP proxy.
@@ -258,6 +261,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/skills.json", s.handleSkillsIndex)
 	mux.HandleFunc("/skill.md", s.handleSkillMD)
 	mux.HandleFunc("/llms.txt", s.handleLLMsTxt)
+	mux.HandleFunc("/.well-known/skills/index.json", s.handleWellKnownIndex)
+	mux.HandleFunc("/.well-known/skills/", s.handleWellKnownSkill)
 	// Provider-scoped base URLs: each provider gets its own /v1 surface (model
 	// list + inference) so a client can configure one base URL per provider and
 	// routing is pinned by the path. The merged /v1 surface stays for clients

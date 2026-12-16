@@ -72,7 +72,10 @@ Proxy listener (default `127.0.0.1:4880`):
   `/v1/models`, `/v1/usage`. The provider comes from the model id.
 - Provider-scoped: `/opencode-go/v1/*`, `/commandcode/v1/*`, `/open-design/v1/*`.
   Each serves models and the three inference paths, pinned to that provider.
-- Discovery: `/healthz`, `/skills`, `/skill.md`, `/llms.txt`.
+- Discovery: `/healthz`, `/skills`, `/skill.md`, `/llms.txt`, `/.well-known/skills/index.json`
+  and `/.well-known/skills/<name>/SKILL.md` (GET and HEAD, public, no secrets). The
+  Remote PCs skill (`goproxy-remote-pcs`) is served only while the MCP server is on.
+  The text is in `core/internal/proxy/skills_doc.go`; the facts come from live state.
 - opencode sign-in and usage: `/console/*` (device sign-in, Console API) and
   `/zen/go/v1/usage`. Never forwarded upstream. See `docs/API.md`.
 
