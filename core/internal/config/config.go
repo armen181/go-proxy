@@ -285,11 +285,9 @@ type Settings struct {
 	// TOOL_RESULT_AGING_REQUIREMENTS.md). Pointer + omitempty (three-case:
 	// never configured / off / on).
 	ToolResultAging *ToolResultAgingSettings `json:"toolResultAging,omitempty"`
-	// TrayEnabled enables the daemon tray icon (clock icon, click opens the
-	// web UI at http://127.0.0.1:<adminPort>/). A *bool so nil (absent from
-	// JSON) means "default" (ON): old configs and clients that don't send the
-	// field keep the default. When disabled no tray goroutine/GTK state is
-	// created — zero extra RAM beyond the 16 MB daemon.
+	// TrayEnabled is no longer used: the tray is a separate program
+	// (goproxy-tray) that the daemon never starts. The key is still read and
+	// written so old configs load and save unchanged; nothing reads it.
 	TrayEnabled *bool `json:"trayEnabled,omitempty"`
 
 	// GlobalVPN is the master VPN toggle (one Nord service credential pair
@@ -424,8 +422,6 @@ const MaxBodiesRetentionHours = 720
 // DefaultRedactReplacement is the substitution text for redaction matches.
 const DefaultRedactReplacement = "[REDACTED]"
 
-const DefaultTrayEnabled = true
-
 // Tool-result aging clamp bounds (TOOL_RESULT_AGING_REQUIREMENTS.md §3.5):
 // MinBytes below 1 KiB is rejected/clamped up; RetentionTTLDays lives in
 // {0} ∪ [1,365] (0 = receipts only — no originals persisted).
@@ -440,15 +436,6 @@ const (
 	// MaxToolResultAgingTTLDays is the ceiling for RetentionTTLDays.
 	MaxToolResultAgingTTLDays = 365
 )
-
-// TrayEnabledResolved reports whether the tray icon is enabled. Nil (absent
-// from JSON) means default ON so existing installs aren't silently flipped.
-func (s Settings) TrayEnabledResolved() bool {
-	if s.TrayEnabled == nil {
-		return DefaultTrayEnabled
-	}
-	return *s.TrayEnabled
-}
 
 // NotificationsEnabled resolves the notifications toggle with the default.
 func (s Settings) NotificationsEnabled() bool {
@@ -615,7 +602,6 @@ func DefaultSettings() Settings {
 		SwitchThreshold:    DefaultSwitchThreshold,
 		PollIntervalSec:    DefaultPollIntervalSec,
 		Notifications:      &t,
-		TrayEnabled:        &t,
 		ResponseCacheMaxMB: DefaultResponseCacheMaxMB,
 		ReplayMaxBodiesMB:  DefaultReplayMaxBodiesMB,
 		RedactReplacement:  DefaultRedactReplacement,
@@ -656,10 +642,6 @@ func (c *Config) Normalize() *Config {
 	if c.Settings.Notifications == nil {
 		t := true
 		c.Settings.Notifications = &t
-	}
-	if c.Settings.TrayEnabled == nil {
-		t := true
-		c.Settings.TrayEnabled = &t
 	}
 	if c.Settings.ResponseCacheMaxMB == 0 {
 		c.Settings.ResponseCacheMaxMB = DefaultResponseCacheMaxMB

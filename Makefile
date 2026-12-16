@@ -17,9 +17,9 @@ linux-deb:
 	bash $(DEB_SCRIPT)
 
 # Tray package needs ayatana-appindicator3. Hosts that only ship the classic
-# appindicator3 use the in-repo shim (core/internal/tray/include + pkgconfig);
+# appindicator3 use the in-repo shim (core/cmd/goproxy-tray/shim/include + pkgconfig);
 # when the native ayatana .pc is installed (CI installs it), no override applies.
-TRAY_ENV := $(if $(shell pkg-config --exists ayatana-appindicator3-0.1 && echo yes),,PKG_CONFIG_PATH=$(CURDIR)/core/internal/tray/pkgconfig CGO_CFLAGS=-I$(CURDIR)/core/internal/tray/include)
+TRAY_ENV := $(if $(shell pkg-config --exists ayatana-appindicator3-0.1 && echo yes),,PKG_CONFIG_PATH=$(CURDIR)/core/cmd/goproxy-tray/shim/pkgconfig CGO_CFLAGS=-I$(CURDIR)/core/cmd/goproxy-tray/shim/include)
 
 # golangci-lint v2 (config: .golangci.yml). Falls back to the go-install location.
 GOLANGCI_LINT ?= $(or $(shell command -v golangci-lint 2>/dev/null),$(HOME)/go/bin/golangci-lint)

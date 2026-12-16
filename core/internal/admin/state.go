@@ -222,7 +222,6 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 					"hasAuth":  cfg.Settings.GlobalVPN.AuthPass != "",
 				}
 			}
-			m["trayEnabled"] = cfg.Settings.TrayEnabledResolved()
 			if cfg.Settings.VisionBridge != nil {
 				m["visionBridge"] = cfg.Settings.VisionBridge
 			}

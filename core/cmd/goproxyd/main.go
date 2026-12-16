@@ -61,7 +61,6 @@ import (
 	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/terminal"
-	"github.com/goproxy/goproxy-core/internal/tray"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
 	"github.com/goproxy/goproxy-core/internal/vision"
@@ -276,7 +275,7 @@ func run() error {
 		c := live.Get()
 		rtr.RebuildFull(reg, c.Routing, c.Settings.SwitchThreshold, c.Groups)
 		// Persist the non-secret snapshot on every registry mutation (quota
-		// polls, cooldown marks, CRUD) so the tray is correct even before the
+		// polls, cooldown marks, CRUD) so the dashboard is correct even before the
 		// next poll.
 		saveState(st, reg, rtr)
 	})
@@ -344,7 +343,7 @@ func run() error {
 		OnQuotaUpdated: func(id string, u quota.Usage) {
 			bus.Publish(proxy.Event{Type: proxy.EventQuotaUpdated, AccountID: id, State: string(reg.StateFor(id)), Message: "quota polled"})
 			// Persist the snapshot after every successful poll (not just on
-			// state transitions) so the tray/dashboard survives restarts with
+			// state transitions) so the dashboard survives restarts with
 			// fresh data.
 			saveState(st, reg, rtr)
 		},
@@ -580,19 +579,11 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	trayCtl := tray.New(cfg.Settings.AdminPort)
-	trayCtl.Start(cfg.Settings.TrayEnabledResolved())
-	adminSrv.SetOnSettingsChanged(func(enabled *bool) {
-		if enabled != nil {
-			trayCtl.SetEnabled(*enabled)
-		}
-	})
-
 	errCh := make(chan error, 2)
 	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
 	go func() { errCh <- adminHTTP.Serve(adminLn) }()
-	log.Printf("goproxyd %s: proxy on %s:%d, admin on %s:%d, accounts=%d, poll=%ds tray=%v",
-		Version, proxyBind, cfg.Settings.ProxyPort, adminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec, cfg.Settings.TrayEnabledResolved())
+	log.Printf("goproxyd %s: proxy on %s:%d, admin on %s:%d, accounts=%d, poll=%ds",
+		Version, proxyBind, cfg.Settings.ProxyPort, adminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec)
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -613,7 +604,6 @@ func run() error {
 		}
 	}
 
-	trayCtl.Stop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = proxyHTTP.Shutdown(shutdownCtx)

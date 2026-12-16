@@ -114,10 +114,6 @@ type Options struct {
 	// "/" so the /api/* prefixes stay authoritative (the mux picks the most
 	// specific pattern) and everything else falls to the SPA.
 	WebUI http.Handler
-	// OnSettingsChanged is called after a successful PUT /api/settings with the
-	// new trayEnabled value (nil when not applicable). The daemon wires it to
-	// the tray controller so toggling the switch takes effect without a restart.
-	OnSettingsChanged func(trayEnabled *bool)
 }
 
 // Server is the admin HTTP server.
@@ -186,8 +182,6 @@ func (s *Server) allowedHosts() []string {
 	}
 	return s.opts.Live.Get().Settings.AllowedHosts
 }
-
-func (s *Server) SetOnSettingsChanged(fn func(trayEnabled *bool)) { s.opts.OnSettingsChanged = fn }
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()

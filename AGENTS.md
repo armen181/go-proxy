@@ -27,7 +27,8 @@ access is possible only with auth configured (see `SECURITY.md`).
 | Path | Contents |
 |---|---|
 | `core/cmd/goproxyd/` | daemon entry: flags, secret resolution, listeners, wiring |
-| `core/cmd/goproxy-tray/` | optional tray and push-to-talk (cgo) |
+| `core/cmd/goproxy-tray/` | standalone tray and push-to-talk (cgo). The daemon never starts it; `--url` points it at any GoProxy |
+| `core/internal/trayclient/` | the tray's event client: device token, `/api/events` ticket, reconnect (no cgo) |
 | `core/internal/proxy/` | hot path: inference routing, retries, translators, cache guard, mirror, replay |
 | `core/internal/router/`, `accounts/`, `quota/` | account selection, cooldowns and benches, usage windows, poller |
 | `core/internal/upstream/` | provider clients, catalogs (stale-on-error cache), Command Code conversion |
@@ -44,7 +45,7 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/usagepool/` | pool meters and per-model budgets from account quota windows (opencode usage) |
 | `core/internal/vpn/` | per-account Docker VPN egress (NetNS code is legacy) |
 | `core/internal/vision/`, `aging/`, `notify/` | image bridge, tool-result aging, webhooks |
-| `core/internal/stt/`, `tray/` | dictation and tray support |
+| `core/internal/stt/` | dictation support for the tray |
 | `docs/` | `architecture.md`, `runbook.md`, `API.md` (phone API), `adr/`, `design/`, `archive/` |
 | `goproxy.sh` | build, run, start, stop, status, logs, autostart |
 | `packaging/` | Linux packages; macOS and Windows scripts (see `docs/runbook.md`, open items) |
@@ -52,7 +53,7 @@ access is possible only with auth configured (see `SECURITY.md`).
 ## Build and test
 
 ```bash
-./goproxy.sh build      # go vet and build goproxyd (tray when gtk+-3.0 exists)
+./goproxy.sh build      # go vet and build goproxyd (and goproxy-tray when gtk+-3.0 exists)
 make check              # gofmt check, go vet, golangci-lint, race tests, docs check
 ```
 

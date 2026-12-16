@@ -102,7 +102,6 @@ settings.replayMaxBodiesMB
 settings.responseCache
 settings.responseCacheMaxMB
 settings.switchThreshold
-settings.trayEnabled
 settings.webhookEvents
 settings.webhookSecretSet
 settings.webhookURL

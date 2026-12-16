@@ -62,6 +62,22 @@ find_appimagetool
 log "building core (goproxyd, web UI embedded)..."
 ( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$CACHE_DIR/goproxyd" ./cmd/goproxyd )
 
+# Optional tray program (cgo). Without gtk+-3.0 and an appindicator the AppImage
+# still ships the daemon.
+HAVE_TRAY=0
+TRAY_SHIM="$CORE_DIR/cmd/goproxy-tray/shim"
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0; then
+  tray_env=()
+  if ! pkg-config --exists ayatana-appindicator3-0.1; then
+    tray_env=(PKG_CONFIG_PATH="$TRAY_SHIM/pkgconfig" CGO_CFLAGS="-I$TRAY_SHIM/include")
+  fi
+  if ( cd "$CORE_DIR" && env "${tray_env[@]}" go build -trimpath -ldflags '-s -w' -o "$CACHE_DIR/goproxy-tray" ./cmd/goproxy-tray ); then
+    HAVE_TRAY=1
+  else
+    warn "tray build skipped (no tray deps); the AppImage has the daemon only"
+  fi
+fi
+
 # --- assemble the AppDir ----------------------------------------------------
 APPDIR="$CACHE_DIR/AppDir"
 rm -rf "$APPDIR"
@@ -69,6 +85,16 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib/goproxy"
 
 install -m 0755 "$CACHE_DIR/goproxyd" "$APPDIR/usr/lib/goproxy/goproxyd"
 ln -s "../lib/goproxy/goproxyd" "$APPDIR/usr/bin/goproxy"
+if [[ "$HAVE_TRAY" == 1 ]]; then
+  install -m 0755 "$CACHE_DIR/goproxy-tray" "$APPDIR/usr/lib/goproxy/goproxy-tray"
+  ln -s "../lib/goproxy/goproxy-tray" "$APPDIR/usr/bin/goproxy-tray"
+  # Tray menu entry. The autostart template is not installed: the AppImage path
+  # changes per download, so copy it to ~/.config/autostart once (edit Exec).
+  mkdir -p "$APPDIR/usr/share/applications" "$APPDIR/usr/share/goproxy"
+  install -m 0644 "$SCRIPT_DIR/goproxy-tray.desktop" "$APPDIR/usr/share/applications/goproxy-tray.desktop"
+  sed -i 's|^Exec=/usr/lib/goproxy/goproxy-tray|Exec=goproxy-tray|' "$APPDIR/usr/share/applications/goproxy-tray.desktop"
+  install -m 0644 "$SCRIPT_DIR/goproxy-tray.desktop" "$APPDIR/usr/share/goproxy/goproxy-tray-autostart.desktop"
+fi
 # Also ship the management script when present.
 if [[ -f "$REPO_ROOT/goproxy.sh" ]]; then
   install -m 0755 "$REPO_ROOT/goproxy.sh" "$APPDIR/usr/lib/goproxy/goproxy.sh"

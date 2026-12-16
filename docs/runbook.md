@@ -21,6 +21,27 @@ make check                    # gofmt check, go vet, golangci-lint, race tests, 
 (`TRAY_ENV` in the Makefile). Running `go test ./...` by hand without those
 variables fails on `cmd/goproxy-tray` with `ayatana-appindicator3-0.1 not found`.
 
+### Tray program (standalone)
+
+`goproxy-tray` is not part of the daemon: goproxyd never starts it. Run it on
+the desktop and point it at a GoProxy with `--url` (default
+`http://localhost:4881`). A GoProxy in a container on another machine works too.
+With `--token-file` (a device token from Settings, file mode 0600) it shows
+desktop notifications from `/api/events`; `--admin-port` is kept as an alias for
+`--url http://localhost:PORT`. Without a token it only shows the menu.
+
+```bash
+./goproxy.sh tray start          # detached; URL from GOPROXY_TRAY_URL, token from ~/.config/goproxy/tray-token if present
+./goproxy.sh tray stop
+./goproxy.sh tray autostart on   # XDG autostart entry for the tray only
+```
+
+On the same PC as the daemon both can show a desktop notification. Turn off
+**Desktop notifications** in Settings if you use the tray's.
+
+A 401 (token removed or changed) is logged once and retried once a minute.
+Other stream errors reconnect with backoff from 1 s up to 60 s.
+
 Tests use `httptest` fakes and recorded fixtures in `core/testdata/`. They do not
 call provider APIs.
 

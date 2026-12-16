@@ -54,12 +54,31 @@ rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/_build"
 ( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$STAGE_DIR/_build/goproxyd" ./cmd/goproxyd )
 
+# The tray is a separate program (cgo). It is optional: without gtk+-3.0 and an
+# appindicator the package still installs the daemon.
+HAVE_TRAY=0
+TRAY_SHIM="$CORE_DIR/cmd/goproxy-tray/shim"
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0; then
+  tray_env=()
+  if ! pkg-config --exists ayatana-appindicator3-0.1; then
+    tray_env=(PKG_CONFIG_PATH="$TRAY_SHIM/pkgconfig" CGO_CFLAGS="-I$TRAY_SHIM/include")
+  fi
+  if ( cd "$CORE_DIR" && env "${tray_env[@]}" go build -trimpath -ldflags '-s -w' -o "$STAGE_DIR/_build/goproxy-tray" ./cmd/goproxy-tray ); then
+    HAVE_TRAY=1
+  else
+    log "tray build skipped (no tray deps); the package has the daemon only"
+  fi
+fi
+
 # --- 2. stage the daemon + script -----------------------------------------
 log "staging daemon..."
-mkdir -p "$STAGE_DIR/$PKG_ROOT"
+mkdir -p "$STAGE_DIR/$PKG_ROOT" "$STAGE_DIR/usr/bin"
 install -m 0755 "$STAGE_DIR/_build/goproxyd" "$STAGE_DIR/$PKG_ROOT/goproxyd"
+if [[ "$HAVE_TRAY" == 1 ]]; then
+  install -m 0755 "$STAGE_DIR/_build/goproxy-tray" "$STAGE_DIR/$PKG_ROOT/goproxy-tray"
+  ln -s "../lib/goproxy/goproxy-tray" "$STAGE_DIR/usr/bin/goproxy-tray"
+fi
 # Convenience wrapper so `goproxy` resolves.
-mkdir -p "$STAGE_DIR/usr/bin"
 ln -s "../lib/goproxy/goproxyd" "$STAGE_DIR/usr/bin/goproxy"
 # Management script (if present in repo root).
 if [[ -f "$REPO_ROOT/goproxy.sh" ]]; then
@@ -75,6 +94,15 @@ install -m 0644 "$SCRIPT_DIR/goproxy.desktop" \
 if [[ -f "$SCRIPT_DIR/icon.png" ]]; then
   install -m 0644 "$SCRIPT_DIR/icon.png" \
     "$STAGE_DIR/usr/share/icons/hicolor/256x256/apps/goproxy.png"
+fi
+if [[ "$HAVE_TRAY" == 1 ]]; then
+  # Tray menu entry, and the same entry as XDG autostart for the tray alone.
+  install -m 0644 "$SCRIPT_DIR/goproxy-tray.desktop" \
+    "$STAGE_DIR/usr/share/applications/goproxy-tray.desktop"
+  mkdir -p "$STAGE_DIR/etc/xdg/autostart"
+  sed 's/^X-GNOME-Autostart-enabled=false/X-GNOME-Autostart-enabled=true/' "$SCRIPT_DIR/goproxy-tray.desktop" \
+    > "$STAGE_DIR/etc/xdg/autostart/goproxy-tray.desktop"
+  chmod 0644 "$STAGE_DIR/etc/xdg/autostart/goproxy-tray.desktop"
 fi
 
 # --- 3. dpkg-deb ----------------------------------------------------------
@@ -120,4 +148,7 @@ fi
 log "done → $DEB"
 log "install with: sudo dpkg -i $OUT_DIR/goproxy_${VERSION}_${ARCH}.deb"
 log "install paths: /usr/lib/goproxy/goproxyd, /usr/bin/goproxy, /usr/share/applications/goproxy.desktop"
+if [[ "$HAVE_TRAY" == 1 ]]; then
+  log "tray: /usr/bin/goproxy-tray (autostart: /etc/xdg/autostart/goproxy-tray.desktop)"
+fi
 log "web UI: http://127.0.0.1:4881/ (after starting goproxyd; see goproxy.sh)"

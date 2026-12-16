@@ -135,10 +135,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				_ = s.opts.DockerVPN.SyncAccounts(refs)
 			}()
 		}
-		if s.opts.OnSettingsChanged != nil {
-			te := cfg.Settings.TrayEnabled
-			s.opts.OnSettingsChanged(te)
-		}
 		s.publish(proxy.EventConfigChanged, "", "settings updated")
 		writeSettingsWithRestart(w, redactSecretSettings(cfg.Settings), restart)
 	default:

@@ -12,6 +12,12 @@ Commit subjects are the detailed record: `git log --oneline`.
   and Raspberry Pi, all state in `docker/data`, first admin password from
   `docker/.env`, and `docs/docker.md` for setup, import and updates.
 
+- The tray is a standalone program (`goproxy-tray --url … [--token-file …]`):
+  goproxyd no longer starts, stops or knows about it, and the Settings "Tray icon"
+  switch is gone. Old `trayEnabled` values still load and save and do nothing.
+  Desktop notifications from a device token come from `/api/events`; use
+  `goproxy.sh tray start|stop|autostart`.
+
 ### Models in opencode
 
 - Open-Design models offer the thinking efforts of the same model in the

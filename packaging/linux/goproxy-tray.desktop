@@ -1,0 +1,15 @@
+# GoProxy tray template (Linux). The tray is a separate program from the
+# daemon; it connects to a GoProxy at --url. build-deb.sh installs this as the
+# menu entry and as /etc/xdg/autostart/goproxy-tray.desktop (autostart enabled).
+# For desktop notifications add --token-file <path to a 0600 device token>.
+[Desktop Entry]
+Type=Application
+Name=GoProxy tray
+GenericName=GoProxy tray icon
+Comment=Tray icon and desktop notifications for GoProxy (standalone program)
+Exec=/usr/lib/goproxy/goproxy-tray --url http://localhost:4881
+Icon=goproxy
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=false

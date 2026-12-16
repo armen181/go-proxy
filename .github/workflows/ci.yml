@@ -4,8 +4,8 @@
 #             (gofmt, go vet, golangci-lint, race tests, docs), `go mod tidy -diff`, govulncheck,
 #             gitleaks, and the .deb package (build-deb.sh).
 #   * cross:  `go vet ./...` and `go build ./cmd/goproxyd` on windows-latest and macos-latest.
-#             The tray and per-account netns are Linux-only; the daemon
-#             builds without them (see core/internal/tray/tray_other.go and
+#             The tray program and per-account netns are Linux-only; the
+#             daemon builds without them (see core/cmd/goproxy-tray and
 #             core/internal/vpn/netns_other.go).
 #
 # The Go version comes from core/go.mod (`go` directive); do not pin it here.

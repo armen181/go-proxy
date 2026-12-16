@@ -14,6 +14,9 @@
 #   ./goproxy.sh restart         stop then start
 #   ./goproxy.sh status          running/stopped + PID + uptime
 #   ./goproxy.sh logs [N|follow] tail N log lines (default 100), `follow` for -f
+#   ./goproxy.sh tray start      start the tray program (standalone, not the daemon)
+#   ./goproxy.sh tray stop       stop the tray program
+#   ./goproxy.sh tray autostart on|off|status   start the tray at login
 #   ./goproxy.sh help            this help
 #
 # Respects: GOPROXY_CONFIG, GOPROXY_DATA_DIR, GOPROXY_SKIP_VET, GOPROXY_ADMIN_TOKEN.
@@ -37,6 +40,14 @@ LOG_FILE="$DEF_DATA_DIR/goproxyd.log"
 TOKEN_FILE="$DEF_DATA_DIR/admin-token"
 # Optional Open Design control-plane key written by scripts/open-design-login.sh.
 OD_CONTROL_KEY_FILE="$DEF_DATA_DIR/open-design-control-key"
+# The tray is its own program. It talks to any GoProxy over HTTP and reads a
+# device token (mode 0600) for desktop notifications, if the file exists.
+TRAY_BIN="$CORE_DIR/goproxy-tray"
+TRAY_PID_FILE="$DEF_DATA_DIR/goproxy-tray.pid"
+TRAY_LOG_FILE="$DEF_DATA_DIR/goproxy-tray.log"
+TRAY_URL="${GOPROXY_TRAY_URL:-http://localhost:4881}"
+TRAY_TOKEN_FILE="${GOPROXY_TRAY_TOKEN_FILE:-$DEF_DATA_DIR/tray-token}"
+TRAY_AUTOSTART_FILE="$HOME/.config/autostart/goproxy-tray.desktop"
 
 WEB_URL="http://127.0.0.1:4881/"
 HEALTH_URL="http://127.0.0.1:4881/healthz"
@@ -46,11 +57,11 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 
 # The systray C code includes <libayatana-appindicator/...>, but this host
 # ships classic libappindicator only. The forwarding header is tracked in
-# core/internal/tray/include (pointed at by internal/tray/pkgconfig and
+# core/cmd/goproxy-tray/shim/include (pointed at by cmd/goproxy-tray/shim/pkgconfig and
 # CGO_CFLAGS), so nothing lives in /tmp. Recreate it only if it is missing.
-TRAY_INCLUDE_DIR="$CORE_DIR/internal/tray/include"
+TRAY_INCLUDE_DIR="$CORE_DIR/cmd/goproxy-tray/shim/include"
 TRAY_CGO_CFLAGS="-I$TRAY_INCLUDE_DIR"
-TRAY_PKG_CONFIG_PATH="$CORE_DIR/internal/tray/pkgconfig"
+TRAY_PKG_CONFIG_PATH="$CORE_DIR/cmd/goproxy-tray/shim/pkgconfig"
 ensure_ayatana_shim() {
   local shim="$TRAY_INCLUDE_DIR/libayatana-appindicator/app-indicator.h"
   if [[ -f "$shim" ]]; then
@@ -205,12 +216,12 @@ cmd_build() {
   ( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$BIN_PATH" ./cmd/goproxyd )
   echo "[goproxy] built $BIN_PATH"
   if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0; then
-    echo "[goproxy] building tray (goproxyd-tray)..."
+    echo "[goproxy] building tray program (goproxy-tray)..."
     if ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$TRAY_PKG_CONFIG_PATH${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-         CGO_CFLAGS="$TRAY_CGO_CFLAGS" go build -trimpath -ldflags '-s -w' -o "$CORE_DIR/goproxyd-tray" ./cmd/goproxy-tray ) 2>&1; then
-      echo "[goproxy] built $CORE_DIR/goproxyd-tray"
+         CGO_CFLAGS="$TRAY_CGO_CFLAGS" go build -trimpath -ldflags '-s -w' -o "$TRAY_BIN" ./cmd/goproxy-tray ) 2>&1; then
+      echo "[goproxy] built $TRAY_BIN"
     else
-      echo "[goproxy] tray build skipped (no tray deps — run goproxy-tray manually with PKG_CONFIG_PATH/CGO_CFLAGS)"
+      echo "[goproxy] tray build skipped (no tray deps; the daemon does not need it)"
     fi
   fi
 }
@@ -545,6 +556,92 @@ X-GNOME-Autostart-enabled=true
 DESKEOF
 }
 
+# The tray is a separate program: the daemon never starts it. `tray start`
+# launches it detached and returns, so the autostart entry can call it too.
+_tray_pid() {
+  local pid=""
+  [[ -f "$TRAY_PID_FILE" ]] || return 1
+  pid="$(tr -d ' \t\r\n' < "$TRAY_PID_FILE" 2>/dev/null || true)"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+  # Guard against a reused pid: only a goproxy-tray process counts.
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "goproxy-tray" || return 1
+  printf '%s' "$pid"
+}
+
+cmd_tray() {
+  local action="${1:-}"
+  case "$action" in
+    start)
+      local existing
+      if existing="$(_tray_pid)"; then
+        echo "[goproxy] tray already running (PID $existing)"
+        return 0
+      fi
+      [[ -x "$TRAY_BIN" ]] || die "[goproxy] tray not built at $TRAY_BIN (needs gtk+-3.0 and an appindicator; run ./goproxy.sh build)"
+      mkdir -p "$DEF_DATA_DIR"
+      local args=(--url "$TRAY_URL")
+      if [[ -f "$TRAY_TOKEN_FILE" ]]; then
+        args+=(--token-file "$TRAY_TOKEN_FILE")
+      else
+        echo "[goproxy] no token file at $TRAY_TOKEN_FILE: the tray runs without desktop notifications"
+      fi
+      nohup "$TRAY_BIN" "${args[@]}" >>"$TRAY_LOG_FILE" 2>&1 &
+      printf '%s' "$!" > "$TRAY_PID_FILE"
+      echo "[goproxy] tray started (PID $!) → $TRAY_URL"
+      ;;
+    stop)
+      local pid
+      if ! pid="$(_tray_pid)"; then
+        rm -f "$TRAY_PID_FILE"
+        echo "[goproxy] tray is not running"
+        return 0
+      fi
+      kill "$pid" 2>/dev/null || true
+      local i
+      for i in 1 2 3 4 5 6; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+      done
+      kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+      rm -f "$TRAY_PID_FILE"
+      echo "[goproxy] tray stopped"
+      ;;
+    autostart)
+      local sub="${2:-status}"
+      case "$sub" in
+        on|enable)
+          mkdir -p "$(dirname "$TRAY_AUTOSTART_FILE")"
+          cat > "$TRAY_AUTOSTART_FILE" <<DESKEOF
+[Desktop Entry]
+Type=Application
+Name=GoProxy tray
+Comment=Tray icon and desktop notifications for GoProxy (standalone; not the daemon)
+Exec="$ROOT_DIR/goproxy.sh" tray start
+Terminal=false
+X-GNOME-Autostart-enabled=true
+DESKEOF
+          echo "[goproxy] tray autostart is ON ($TRAY_AUTOSTART_FILE)"
+          ;;
+        off|disable)
+          rm -f "$TRAY_AUTOSTART_FILE"
+          echo "[goproxy] tray autostart is OFF"
+          ;;
+        status)
+          if [[ -f "$TRAY_AUTOSTART_FILE" ]]; then
+            echo "[goproxy] tray autostart: ON ($TRAY_AUTOSTART_FILE)"
+          else
+            echo "[goproxy] tray autostart: OFF"
+          fi
+          ;;
+        *) die "usage: goproxy.sh tray autostart [on|off|status]  (default: status)" ;;
+      esac
+      ;;
+    *)
+      die "usage: goproxy.sh tray [start|stop|autostart [on|off|status]]"
+      ;;
+  esac
+}
+
 usage() {
   cat <<'EOF'
 Usage: goproxy.sh <command> [args]
@@ -560,6 +657,9 @@ Commands:
   logs [N|follow]   Tail the daemon log (default 100 lines; `follow` for -f)
   autostart on|off  Enable/disable auto-start (systemd user service; Restart=always)
   autostart status  Show whether autostart is enabled (default)
+  tray start        Start the tray program (separate from the daemon; --url GOPROXY_TRAY_URL)
+  tray stop         Stop the tray program
+  tray autostart on|off|status  Start the tray at login (its own XDG autostart entry)
   help              Show this help
 
 Env:
@@ -568,6 +668,8 @@ Env:
   GOPROXY_ADMIN_TOKEN  Admin token  (default: ~/.config/goproxy/admin-token, auto-created)
   OD_CONTROL_TOKEN     Open-Design control key (vela_ctrl_…) passed to the daemon
   GOPROXY_SKIP_VET=1   Skip `go vet` during build
+  GOPROXY_TRAY_URL     GoProxy URL the tray connects to (default: http://localhost:4881)
+  GOPROXY_TRAY_TOKEN_FILE  Device token file for tray notifications (default: ~/.config/goproxy/tray-token)
 EOF
 }
 
@@ -581,6 +683,7 @@ case "${1:-help}" in
   status)   cmd_status ;;
   logs)     shift; cmd_logs "$@" ;;
   autostart) shift; cmd_autostart "$@" ;;
+  tray)     shift; cmd_tray "$@" ;;
   help|--help|-h) usage ;;
   *) die "unknown command: $1 (try ./goproxy.sh help)" ;;
 esac
