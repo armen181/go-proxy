@@ -17,6 +17,13 @@ import (
 	"github.com/goproxy/goproxy-core/internal/sessions"
 )
 
+// allDay covers every minute: 00:00–23:59 would leave out the last minute
+// before midnight, and a single window cannot span 24h.
+var allDay = []peak.WindowSpec{
+	{Days: []string{"*"}, From: "00:00", To: "12:00"},
+	{Days: []string{"*"}, From: "12:00", To: "00:00"},
+}
+
 // titleSystem is the start of opencode's title-agent system prompt (captured
 // from opencode v2.5.1).
 const titleSystem = "You name conversations so the user can find them later in a list of past sessions."
@@ -61,7 +68,7 @@ func (f *peakFake) count() int { f.mu.Lock(); defer f.mu.Unlock(); return f.hits
 
 // alwaysPeak is a schedule whose window covers every minute of the week.
 func alwaysPeak(t *testing.T) peak.Schedule {
-	s, err := peak.Parse([]peak.WindowSpec{{Days: []string{"*"}, From: "00:00", To: "23:59"}}, nil)
+	s, err := peak.Parse(allDay, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +254,7 @@ func TestCustomSessionHoursOverrideGlobal(t *testing.T) {
 	sessionPost(t, h.ts.URL, "ses_plain", "", body)
 	reg.SetPausePeak("ses_custom", true)
 	reg.SetPausePeak("ses_plain", true)
-	reg.SetPauseWindows("ses_custom", []peak.WindowSpec{{Days: []string{"*"}, From: "00:00", To: "23:59"}})
+	reg.SetPauseWindows("ses_custom", allDay)
 	before := f.count()
 	if status, _, _ := sessionPost(t, h.ts.URL, "ses_custom", "", body); status != 429 {
 		t.Fatalf("session with custom hours covering now: status %d, want 429", status)
@@ -325,4 +332,16 @@ func waitSessionPaused(t *testing.T, reg *sessions.Registry, id string) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("session %s never entered the peak hold", id)
+}
+
+// alwaysPeak must hold at every minute of the day, or the peak tests fail in
+// the last minute before midnight UTC.
+func TestAlwaysPeakCoversWholeDay(t *testing.T) {
+	s := alwaysPeak(t)
+	day := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	for _, off := range []time.Duration{0, 12 * time.Hour, 23*time.Hour + 59*time.Minute + 30*time.Second, 24*time.Hour - time.Second} {
+		if on, _ := s.Active(day.Add(off)); !on {
+			t.Errorf("alwaysPeak is off at %s", day.Add(off).Format("15:04:05"))
+		}
+	}
 }
