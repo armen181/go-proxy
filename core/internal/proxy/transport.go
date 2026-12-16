@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/vpn"
 )
@@ -142,4 +143,40 @@ func egressDial(base func(ctx context.Context, network, addr string) (net.Conn, 
 		}
 		return c, nil
 	}
+}
+
+// doWithVPN dispatches via provider dial (deprecated per-provider path).
+// Kept for backward compat; doWithVPNForAccount is the preferred entry.
+func (s *Server) doWithVPN(req *http.Request, provider string) (*http.Response, error) {
+	// Honor VPNDial provider fallback if configured (e.g. tests or legacy).
+	if s.opts.VPNDial != nil {
+		if dialFn := s.opts.VPNDial(provider); dialFn != nil {
+			var baseTr *http.Transport
+			isCommand := provider == string(config.ProviderCommandCode)
+			isOpenDesign := provider == string(config.ProviderOpenDesign)
+			if isCommand && s.opts.Command != nil {
+				baseTr = s.opts.Command.Transport()
+			} else if isOpenDesign && s.opts.OpenDesign != nil {
+				baseTr = s.opts.OpenDesign.Transport()
+			} else if s.opts.Client != nil {
+				baseTr = s.opts.Client.Transport()
+			}
+			if baseTr != nil {
+				tr := baseTr.Clone()
+				tr.DialContext = dialFn
+				cli := &http.Client{Transport: tr}
+				return cli.Do(req)
+			}
+		}
+	}
+	if provider == string(config.ProviderCommandCode) && s.opts.Command != nil {
+		return s.opts.Command.Do(req)
+	}
+	if provider == string(config.ProviderOpenDesign) && s.opts.OpenDesign != nil {
+		return s.opts.OpenDesign.Do(req)
+	}
+	if s.opts.Client != nil {
+		return s.opts.Client.Do(req)
+	}
+	return nil, fmt.Errorf("no upstream client for provider %q", provider)
 }
