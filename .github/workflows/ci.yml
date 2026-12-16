@@ -1,7 +1,7 @@
 # GoProxy CI: Go core checks on Linux, cross-OS daemon builds.
 #
 #   * linux:  apt deps for the tray (ayatana-appindicator), `make check`
-#             (gofmt, go vet, race tests), `go mod tidy -diff`, govulncheck,
+#             (gofmt, go vet, golangci-lint, race tests, docs), `go mod tidy -diff`, govulncheck,
 #             gitleaks, and the .deb package (build-deb.sh).
 #   * cross:  `go vet ./...` and `go build ./cmd/goproxyd` on windows-latest and macos-latest.
 #             The tray and per-account netns are Linux-only; the daemon

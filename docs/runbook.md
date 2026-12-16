@@ -14,7 +14,7 @@ appindicator shim, which `goproxy.sh` creates for you.
 
 ```bash
 ./goproxy.sh build            # go vet + go build; builds the tray too when gtk+-3.0 is present
-make check                    # gofmt check, go vet, race tests, docs check
+make check                    # gofmt check, go vet, golangci-lint, race tests, docs check
 ```
 
 `make check` sets `PKG_CONFIG_PATH` and `CGO_CFLAGS` for the tray package
@@ -38,8 +38,9 @@ Recommended, through the helper script (it reads secrets from files, never argv)
 ```
 
 `goproxy.sh run` is the foreground entry point used by the systemd unit. It
-rebuilds first when the sources are newer than the binary. That rebuild
-behaviour is planned to change (see *Open items*).
+never builds: run `./goproxy.sh build` after a code change, then restart the
+service. `./goproxy.sh install` copies the built daemon to `~/.local/bin/goproxyd`.
+A reference unit is in `packaging/systemd/goproxy.service`.
 
 Open the web UI at `http://127.0.0.1:4881/` (default admin listener).
 
@@ -163,7 +164,3 @@ is exhausted; `warnings` is empty or lists only things you intend.
 - Packaging still contains Flutter-era scripts (`packaging/macos/build-macos.sh`,
   `packaging/windows/build-windows.ps1`, `packaging/windows/installer.nsi`).
   Decide whether to delete them or rewrite them daemon-only.
-- `goproxy.sh run` rebuilds when sources are newer than the binary. Planned: the
-  run path should not build; building happens only through `./goproxy.sh build`.
-- The reference systemd unit is not in the repo yet; the unit installed on a
-  machine is managed outside it.

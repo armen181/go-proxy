@@ -71,13 +71,43 @@ Commit subjects are the detailed record: `git log --oneline`.
 - Device API tokens and the OpenAPI description for a phone app
   (`docs/API.md`).
 
-### Phase 4 and parts of Phase 5: not yet done
+### Phase 4: structure and performance
 
-- Phase 4 (parse-once request envelope, provider `Backend` split, admin split)
-  has not started.
-- Task 35 (CI that can pass), Task 37 (dead code and lint), Task 38 (timing
-  tests), Task 39 (ops hygiene: `goproxy.sh run` still rebuilds, no reference
-  systemd unit) and Task 40 (coverage) are open.
+- Requests are parsed once (`core/internal/proxy/envelope.go`): an untouched body
+  is forwarded byte for byte, large integers keep their digits and top-level key
+  order is kept. On a 4.5 MB chat, memory per request fell from about 7.9x to
+  2.8x the body size. The `/v1/responses` context guard, the translators and the
+  session and cache-guard readers still decode the whole body.
+- `route.go` is split by provider behind a `Backend` interface
+  (`backend_opencode.go`, `backend_commandcode.go`, `backend_opendesign.go`), with
+  the failover verdicts in a pure `classifyAttempt` pinned by a table test.
+- `admin.go` is split into area files. `/api/state` reads cached catalogs and
+  refreshes them in the background (at most one refresh per source), so a hung
+  upstream no longer stalls it; `catalogStale` marks stale lists. A golden test
+  pins the response's key set.
+
+### Phase 5: tooling and hygiene
+
+- CI: Linux `make check`, `go mod tidy -diff`, govulncheck, gitleaks and a .deb;
+  vet and build on Windows and macOS (the tray and NetNS VPN are Linux-only).
+- golangci-lint in `make check`; dead code removed or moved into test files.
+- Timing tests use clocks, channels and barriers instead of sleeps; the flaky
+  mirror and midnight peak-hour tests are fixed.
+- `goproxy.sh run` no longer builds; `./goproxy.sh install`; a reference systemd
+  unit in `packaging/systemd/`; the tray shim lives in the repo.
+- Tests for `Registry.Test`, `pipeCommandAsResponses`, `Config.Validate`, the
+  response capture, the push-to-talk state machine and password change.
+- Translated streams (Command Code as Responses, chat as Responses, Responses as
+  chat) always send `text/event-stream` and `no-cache`.
+
+### Left to the operator (plan Part B)
+
+- Dependency bumps (`x/crypto`, `x/sys`, `godbus`) and a Go toolchain update for
+  the standard-library findings govulncheck reports.
+- Rotating the admin token and the NordVPN password; rewriting git history that
+  still holds old credential literals.
+- The four `//go:build freewip` test files and `stash@{0}`; `internal/stt/hotkey`.
+- The Flutter-era packaging scripts for macOS and Windows.
 
 ### Docs and hygiene
 

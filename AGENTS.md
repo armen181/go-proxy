@@ -48,10 +48,12 @@ access is possible only with auth configured (see `SECURITY.md`).
 
 ```bash
 ./goproxy.sh build      # go vet and build goproxyd (tray when gtk+-3.0 exists)
-make check              # gofmt check, go vet, race tests, docs check
+make check              # gofmt check, go vet, golangci-lint, race tests, docs check
 ```
 
-`make check` exports the tray variables (`PKG_CONFIG_PATH`, `CGO_CFLAGS`). Run
+`make check` needs golangci-lint v2 on `PATH` or in `~/go/bin` (config:
+`.golangci.yml`). It exports the tray variables (`PKG_CONFIG_PATH`, `CGO_CFLAGS`)
+only when the native ayatana library is missing. Run
 `go` by hand only with the same variables, or `./...` fails on the tray package.
 The tests are hermetic: they use `httptest` servers and the fakes in
 `core/internal/upstream/upstreamtest`, with recorded data in `core/testdata/`.

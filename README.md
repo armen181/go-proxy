@@ -110,12 +110,14 @@ read without a proxy token.
 ## Build and test
 
 ```bash
-make check      # gofmt check, go vet, race tests, docs check (sets the tray build variables)
+make check      # gofmt check, go vet, golangci-lint, race tests, docs check (sets the tray build variables)
 ```
 
 Tests are hermetic: they use `httptest` servers and recorded fixtures in
-`core/testdata/`. The CI workflow (`.github/workflows/ci.yml`) is not yet a
-complete gate; `make check` is the local gate.
+`core/testdata/`. The CI workflow (`.github/workflows/ci.yml`) runs `make check`,
+`go mod tidy -diff`, govulncheck and gitleaks on Linux, and vets and builds the
+daemon on Windows and macOS. It has not run yet: the repository has no GitHub
+remote. `make check` is the local gate.
 
 ## Documentation
 
