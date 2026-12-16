@@ -75,8 +75,8 @@ func (s *Server) requiresVPN(acct *accounts.Account) bool {
 	return s.opts.GlobalVPNEnabled != nil && s.opts.GlobalVPNEnabled()
 }
 
-// send is the only outbound send for upstream requests (inference, replays
-// and mirror). Accounts without a VPN use the provider client as before.
+// send is the only outbound send for upstream requests (inference and
+// replays). Accounts without a VPN use the provider client as before.
 // Accounts that require a VPN go through their tunnel or return
 // errEgressUnavailable. There is no direct fallback.
 func (s *Server) send(req *http.Request, acct *accounts.Account) (*http.Response, error) {

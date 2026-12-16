@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -190,4 +191,23 @@ func TestSanitizeChatBodyKeepsTopLevel(t *testing.T) {
 	if !strings.Contains(string(out), `"seed":12345678901234567891,"model":"m"}`) {
 		t.Fatalf("top-level values changed: %s", out)
 	}
+}
+
+// Messages returns the elements of the "messages" array (or "input" for
+// responses-shaped bodies). A body without either returns nil.
+func (e *reqEnvelope) Messages() ([]json.RawMessage, error) {
+	if e.msgsReady {
+		return e.msgs, nil
+	}
+	v, ok := e.fields[e.msgKey]
+	if !ok {
+		e.msgsReady = true
+		return nil, nil
+	}
+	elems, err := splitJSONArray(v)
+	if err != nil {
+		return nil, err
+	}
+	e.msgs, e.msgsReady = elems, true
+	return elems, nil
 }

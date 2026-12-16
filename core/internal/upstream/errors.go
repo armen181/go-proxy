@@ -68,16 +68,6 @@ const (
 	LimitQuota
 )
 
-func (k LimitKind) String() string {
-	switch k {
-	case LimitRate:
-		return "rate"
-	case LimitQuota:
-		return "quota"
-	}
-	return "none"
-}
-
 // quotaWording is matched case-insensitively against an error's type,
 // message and raw body. Every provider words exhaustion differently:
 // Open-Design "insufficient_balance … quota is exhausted", Command Code

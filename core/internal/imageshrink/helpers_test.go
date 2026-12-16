@@ -119,3 +119,10 @@ func mustDecodeConfig(t testing.TB, data []byte) image.Config {
 }
 
 func image8x8() *image.NRGBA { return image.NewNRGBA(image.Rect(0, 0, 8, 8)) }
+
+// usedBytes reports the cost of the kept results.
+func (c *Cache) usedBytes() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.used
+}

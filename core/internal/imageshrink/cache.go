@@ -175,10 +175,3 @@ func (c *Cache) storeLocked(key string, out []byte) {
 	c.items[key] = c.order.PushFront(&entry{key: key, out: out, cost: cost})
 	c.used += cost
 }
-
-// usedBytes reports the cost of the kept results.
-func (c *Cache) usedBytes() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.used
-}
