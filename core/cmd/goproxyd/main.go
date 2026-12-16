@@ -52,6 +52,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/proxy"
@@ -447,8 +448,17 @@ func run() error {
 	// Cache-bust the embedded web assets with the build version so a rebuilt
 	// binary invalidates the browser's cached styles/scripts.
 	web.Version = Version
+	// Remote PCs (SSH). The key comment names this host so that the PC's
+	// authorized_keys shows where the key came from.
+	hostname, _ := os.Hostname()
+	machineSvc := machines.New(machines.Options{
+		Live:    live,
+		Save:    saveConfig,
+		Comment: "goproxy@" + hostname,
+	})
 	adminSrv := admin.New(admin.Options{
 		ODControl:    openDesignControlClient,
+		Machines:     machineSvc,
 		CacheWatch:   cacheWatch,
 		Sessions:     sessionReg,
 		PeakSchedule: peakSchedule,

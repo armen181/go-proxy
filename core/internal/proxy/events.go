@@ -29,6 +29,9 @@ const (
 	// EventOpencodeSigninPending fires when opencode starts a device sign-in
 	// that waits for approval in the admin UI (UserCode and IP are set).
 	EventOpencodeSigninPending = "opencode.signin.pending"
+	// EventMachineUpdated fires after a remote PC action or status check
+	// (MachineID is set); the UI re-reads that PC.
+	EventMachineUpdated = "machine.updated"
 )
 
 // Event is one bus event. Payload is kept small and JSON-friendly.
@@ -43,6 +46,8 @@ type Event struct {
 	// UserCode and IP are set on opencode.signin.pending events.
 	UserCode string `json:"userCode,omitempty"`
 	IP       string `json:"ip,omitempty"`
+	// MachineID is set on machine.updated events.
+	MachineID string `json:"machineId,omitempty"`
 }
 
 // EventBus is a small fan-out broadcaster for SSE subscribers. Subscribers
