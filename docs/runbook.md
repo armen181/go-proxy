@@ -471,7 +471,7 @@ longer. The wait is 600 s (10 minutes) by default.
   Settings" uses the general value. Save stores the value and runs a job that
   restarts opencode on the PC (a prompt that is running there stops) and checks
   that the running opencode has the value. Its last line says what is live, for
-  example "opencode on i5 now waits up to 10 minutes for the first answer."
+  example "opencode on pc-b now waits up to 10 minutes for the first answer."
 - An offline PC, or one without opencode or without a sign-in, keeps the value;
   it applies at the next start of opencode.
 - opencode reads the value when it starts. Changing the general value does not

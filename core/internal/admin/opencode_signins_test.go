@@ -323,7 +323,7 @@ func TestConnectCommand(t *testing.T) {
 	}
 
 	if _, err := f.live.Update(func(c *config.Config) error {
-		c.Settings.Opencode.PublicURL = "http://192.168.5.144:4880"
+		c.Settings.Opencode.PublicURL = "http://192.168.1.144:4880"
 		return nil
 	}); err != nil {
 		t.Fatalf("set publicURL: %v", err)
@@ -333,7 +333,7 @@ func TestConnectCommand(t *testing.T) {
 		Server string `json:"server"`
 	}
 	decodeSigninJSON(t, resp, &set)
-	if set.Server != "http://192.168.5.144:4880/console" {
+	if set.Server != "http://192.168.1.144:4880/console" {
 		t.Fatalf("publicURL server = %q", set.Server)
 	}
 }

@@ -407,4 +407,4 @@ Ask the human before running `./goproxy.sh build && systemctl --user restart gop
 
 - [ ] **Step 3: Live check** (with the human's yes; one tiny request)
 
-While the only account is exhausted, a request to `/open-design/v1/chat/completions` should return 429 with `Next available: 1-tari at 2026-12-19 18:28 UTC`, and no `insufficient_balance` text. Once the second account is added, the same request should return 200 from it.
+While the only account is exhausted, a request to `/open-design/v1/chat/completions` should return 429 with `Next available: od-account at 2026-12-19 18:28 UTC`, and no `insufficient_balance` text. Once the second account is added, the same request should return 200 from it.

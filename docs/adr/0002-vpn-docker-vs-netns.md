@@ -1,7 +1,7 @@
 # ADR 0002: Per-account VPN egress through Docker containers, not network namespaces
 
 - **Status:** accepted for the Docker path; the NetNS path is legacy.
-- **Source:** `VPN_DOCKER_FACTORY_HANDOVER.md` (handover, root of the repo) and
+- **Source:** `docs/archive/VPN_DOCKER_FACTORY_HANDOVER.md` (handover, archived) and
   `docs/design/VPN_PER_ACCOUNT_REQUIREMENTS.md`.
 
 ## Context

@@ -11,8 +11,8 @@ docs
 packaging
 scripts
 *.md
-COPY_CODEX_ROUTER.md
-VPN_DOCKER_FACTORY_HANDOVER.md
+docs/archive/COPY_CODEX_ROUTER.md
+docs/archive/VPN_DOCKER_FACTORY_HANDOVER.md
 
 # Built binaries, test output and backups.
 core/goproxyd

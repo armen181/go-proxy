@@ -45,7 +45,7 @@ type Deps struct {
 	Models        func(ctx context.Context) []Model // full list; the handler applies the Show-in-opencode filter
 	Accounts      func() []accounts.Account
 	Candidates    func(model string) []string  // router.Candidates: account IDs
-	AdminURL      func(r *http.Request) string // e.g. "http://192.168.5.144:4881"
+	AdminURL      func(r *http.Request) string // e.g. "http://192.168.1.144:4881"
 	Now           func() time.Time
 	Log           func(format string, args ...any) // may be nil
 }

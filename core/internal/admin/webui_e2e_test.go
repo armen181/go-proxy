@@ -639,7 +639,7 @@ func TestWebUIOpencodeSignin(t *testing.T) {
 	})
 
 	t.Run("pending sign-in is listed and approved", func(t *testing.T) {
-		_, userCode, err := srv.opts.Devices.Start("192.168.5.20", "opencode/2.5.1")
+		_, userCode, err := srv.opts.Devices.Start("192.168.1.20", "opencode/2.5.1")
 		if err != nil {
 			t.Fatalf("start sign-in: %v", err)
 		}
@@ -660,13 +660,13 @@ func TestWebUIOpencodeSignin(t *testing.T) {
 		if err := json.Unmarshal([]byte(body), &list); err != nil {
 			t.Fatalf("decode signins: %v", err)
 		}
-		if len(list.Pending) != 1 || list.Pending[0].UserCode != userCode || list.Pending[0].IP != "192.168.5.20" {
-			t.Fatalf("pending = %+v, want one sign-in %s from 192.168.5.20", list.Pending, userCode)
+		if len(list.Pending) != 1 || list.Pending[0].UserCode != userCode || list.Pending[0].IP != "192.168.1.20" {
+			t.Fatalf("pending = %+v, want one sign-in %s from 192.168.1.20", list.Pending, userCode)
 		}
 
 		// The approve view's default choice: a new user named after the PC.
 		resp, body = webUIReq(t, ts, http.MethodPost, "/api/opencode/signins/approve", auth,
-			`{"userCode":"`+userCode+`","newUserName":"opencode on 192.168.5.20"}`)
+			`{"userCode":"`+userCode+`","newUserName":"opencode on 192.168.1.20"}`)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("approve = %d: %s", resp.StatusCode, body)
 		}

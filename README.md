@@ -1,148 +1,210 @@
 # GoProxy
 
-A local proxy and account manager for AI coding agents. Point opencode (or
-Codex, Claude Code, or a phone app) at GoProxy once. GoProxy keeps several
-subscriptions and providers behind that one address, picks an account for each
-request, and fails over to the next one when a quota runs out.
+GoProxy is a program that runs on your own computer. Your AI coding tools
+(opencode, Codex, Claude Code, or a phone app) send their requests to GoProxy
+instead of to each provider. GoProxy keeps several accounts and providers
+behind one address. For each request it picks an account. When an account runs
+out of quota, it uses the next one.
 
-Providers:
+Supported providers:
 
 - **OpenCode Go** (`opencode.ai/zen/go`): subscription accounts with rolling,
-  weekly and monthly dollar windows.
-- **Command Code GOAT** (`api.commandcode.ai`): accounts converted from the
-  gateway format to OpenAI chat.
-- **Open-Design** (Coding Plan): model plane plus a control plane that reports
-  plan limits. Usage can be linked with a device sign-in.
+  weekly and monthly dollar limits.
+- **Command Code GOAT** (`api.commandcode.ai`): GOAT plan accounts. GoProxy
+  converts their requests to the OpenAI chat format.
+- **Open-Design** (Coding Plan): a model address, plus a control address that
+  shows your plan limits. You can connect usage with a device sign-in.
 
-The daemon `goproxyd` serves the proxy, the quota poller, the admin REST/SSE API
-and a web UI. The UI works in a desktop browser and on phones.
+The program has two parts. `goproxyd` is the daemon. It runs the proxy, checks
+quotas in the background, serves the admin API and serves the web UI. The web
+UI works in a desktop browser and on a phone.
 
-## Quick start
+## What it can do
 
-Requirements: Go 1.26 or newer (see `core/go.mod`; Go downloads the exact version it needs).
+- **Failover.** When an account is out of quota or rate-limited, GoProxy waits
+  for it to reset and uses another account or provider.
+- **Quota and statistics.** The dashboard shows quota meters. The Statistics
+  page shows totals, speed, time to first token, sessions, provider limits and
+  failed requests.
+- **Sessions.** Each opencode session is listed. You can pause a session during
+  peak hours. GoProxy warns when a session keeps missing its prompt cache, which
+  costs more on long chats.
+- **Remote PCs.** Add Linux or macOS computers on your local network over SSH.
+  Use a button to install or update opencode on a PC, connect it to GoProxy and
+  turn on its web UI. Open a terminal to a PC in the browser.
+- **AI access to Remote PCs (MCP).** AI clients can list your PCs, run commands
+  on them and get a short SSH login. Each client gets its own key, and each key
+  lists the PCs it may use. This is off by default. See `SECURITY.md` before you
+  turn it on.
+- **Phone.** The web UI has a phone layout with a tab bar at the bottom. You can
+  add it to the home screen. A phone app can use the admin API with a device
+  token.
+- **Low-write mode.** For SD cards (for example on a Raspberry Pi). Usage is
+  saved every 30 minutes, and the request list and daemon log stay in memory.
+  It is off by default.
+- **Smaller screenshots.** Optional. GoProxy can shrink screenshots before it
+  sends them. It is off by default.
+- **API users.** Give a token to another person or device. Usage is counted per
+  user.
+- **Dictation tray.** A separate program, `goproxy-tray`, shows a tray icon and
+  push-to-talk dictation. The daemon does not start it.
+
+## Quick start from source
+
+You need Go 1.26 or newer. `core/go.mod` names Go 1.27.5 as the toolchain, and
+Go downloads it for you.
 
 ```bash
 ./goproxy.sh build        # build goproxyd
 ./goproxy.sh start        # start in the background; waits for /healthz
 ```
 
-- Web UI and admin API: `http://127.0.0.1:4881/`. On first start a random web
-  password is written to `admin-credentials.json` in the data directory (mode
-  0600). Sign in with it, then change it when prompted.
-- Proxy: `http://127.0.0.1:4880`.
+- Web UI and admin API: `http://127.0.0.1:4881/`
+- Proxy: `http://127.0.0.1:4880`
 - `./goproxy.sh status | logs | restart | stop` manage the daemon.
-  `./goproxy.sh autostart on` installs the systemd user unit `goproxy.service`.
+- `./goproxy.sh autostart on` starts GoProxy at login (systemd user unit).
 
-Add accounts in the **Accounts** view. Each account has a provider, a key and
-an enabled flag.
+The data is in `~/.config/goproxy` by default. `goproxy.sh help` lists all
+commands and environment variables.
 
-To run GoProxy as a container on a PC or a Raspberry Pi, see
-[`docs/docker.md`](docs/docker.md).
+## Quick start from a release file
 
-## Point opencode at the proxy
+Each release has these files (see `docs/releases/`):
 
-Add this once to `~/.config/opencode/opencode.json`:
+| File | For |
+|---|---|
+| `goproxy_<version>_linux_amd64.tar.gz`, `_linux_arm64.tar.gz`, `_linux_armv7.tar.gz` | Linux programs |
+| `goproxy_<version>_amd64.deb` | Debian and Ubuntu (amd64) |
+| `goproxy_<version>_docker_amd64.tar.gz`, `_docker_arm64.tar.gz`, `_docker_armv7.tar.gz` | container images, for `docker load` |
+| `SHA256SUMS` | checksums |
+
+Check a file before you use it:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+For a `.deb`, run `sudo apt install ./goproxy_<version>_amd64.deb`. It puts
+`goproxyd` in `/usr/lib/goproxy` and links `goproxy` and `goproxy-tray` in
+`/usr/bin`.
+
+For a container on a PC, or on a Raspberry Pi, see [`docs/docker.md`](docs/docker.md).
+In short: copy `docker/.env.example` to `docker/.env`, set the first admin
+password, run `docker/goproxy-docker.sh build` to build the image, then
+`docker/goproxy-docker.sh up`. Release images are loaded as described in
+`docs/docker.md`.
+
+## First sign-in
+
+1. Open `http://127.0.0.1:4881/`.
+2. On the first start GoProxy makes a random password and writes it to
+   `admin-credentials.json` in the data folder (mode 0600). Sign in with it. You
+   must then choose a new password.
+3. Go to **Accounts** and add an account. Each account has a provider, a key and
+   an on/off switch. Keys are stored encrypted when you set a config password
+   (see `SECURITY.md`).
+
+Five wrong passwords in 15 minutes lock the sign-in for 15 minutes.
+
+## Connect opencode
+
+Use one of these three ways.
+
+**1. Sign-in (recommended, no key copied by hand).** The web UI shows the command
+for your address. It looks like this:
+
+```bash
+opencode auth login opencode --method device --answer server=http://<address>:4880/console
+```
+
+opencode shows a code. Approve it in the web UI. GoProxy then sends opencode its
+provider block. The address must be on your local network. You can set it in
+**Settings → opencode**.
+
+**2. Remote PC.** Add the PC under **Remote PCs**, then use **Setup OpenCode**
+on its page. GoProxy installs opencode there, connects it, and checks it.
+
+**3. Manual provider block.** Use this only when sign-in is not possible. The
+exact block for your instance, with its provider id and model list, is in
+`/skill.md` on the proxy address (`http://127.0.0.1:4880/skill.md`). This is the
+shape only; copy the real block from there:
 
 ```jsonc
 {
-  "$schema": "https://opencode.ai/config.json",
   "provider": {
-    "opencode-go": {
-      "options": { "baseURL": "http://127.0.0.1:4880" }
+    "goproxy": {
+      "package": "@ai-sdk/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:4880/v1" },
+      "models": { "<model id>": { "name": "<model id>" } }
     }
   }
 }
 ```
 
-Model ids select the provider:
+Model ids pick the provider when you use a prefix: `opencode-go/<model>`,
+`commandcode/<model>` or `open-design/<model>`. Model ids without a prefix are
+routed across all providers.
 
-- `opencode-go/<model>` pins OpenCode Go.
-- `commandcode/<gateway-slug>` pins Command Code, for example
-  `commandcode/deepseek/deepseek-v4-flash`.
-- `open-design/<model>` pins Open-Design.
-- Unprefixed ids are routed across all providers.
+### Codex and Claude Code
 
-Provider-scoped base URLs (`/opencode-go/v1`, `/commandcode/v1`,
-`/open-design/v1`) are also served, so each provider can get its own `baseURL`.
+`/skill.md` on the proxy address has the current setup for both:
 
-## Web UI
+- **Codex:** a provider block in `~/.codex/config.toml` with `wire_api = "responses"`
+  and the base URL `http://127.0.0.1:4880/v1`. The key is read from the
+  `GOPROXY_API_KEY` environment variable.
+- **Claude Code:** set `ANTHROPIC_BASE_URL` to `http://127.0.0.1:4880` (without
+  `/v1`) and `ANTHROPIC_AUTH_TOKEN` to your proxy key.
 
-Views: **Dashboard** (live quota gauges, routing target, usage), **Accounts**,
-**Routing** (pins and order), **Models** (OpenCode, Command Code, Open-Design and
-a best-price view), **Sessions** (per-session pause in peak hours, cache-miss
-warnings), **Statistics** (speed, sessions, provider limits, failed requests),
-**Settings** (ports, binds, tokens, users, device API tokens, capture and
-retention).
+## Network access and security
 
-## Phone app
+- By default GoProxy listens only on this machine (`127.0.0.1`).
+- To reach it from other devices on your network, set the bind address in
+  Settings. GoProxy accepts an address other than `127.0.0.1` only when a password
+  or a token is set up.
+- Keys are never shown in full. Prompts are not stored unless you turn on
+  **Capture request bodies**. Stored text is always redacted.
+- Do not put the admin port on the internet.
 
-The admin API is available to a phone app. Create a device API token in
-**Settings**, then use `Authorization: Bearer <token>` against
-`http://<this-machine-LAN-IP>:4881/api/...`. The endpoints are described in
-`docs/API.md`, and `GET /api/openapi.json` returns the OpenAPI description.
-LAN access requires authentication to be configured (see `SECURITY.md`).
-
-## Security
-
-- Defaults are loopback only (`127.0.0.1`). LAN binds are honoured only when
-  auth is configured. Full model: `SECURITY.md`.
-- Keys can be encrypted at rest with a password file (Argon2id, AES-256-GCM).
-  Without one, the config is plaintext and the daemon says so at startup.
-- Prompts are not stored unless **Capture request bodies** is enabled. Captured
-  bodies are redacted and kept for a limited time (`bodiesRetentionHours`).
-- Report a vulnerability privately; see `SECURITY.md`.
-
-## Agent skills API
-
-Coding agents can discover GoProxy and configure themselves:
-
-- `GET http://127.0.0.1:4880/skills`: skill index (JSON)
-- `GET http://127.0.0.1:4880/skill.md`: the Agent Skill document (markdown)
-- `GET http://127.0.0.1:4880/llms.txt`: llms.txt index
-- `GET http://127.0.0.1:4880/.well-known/skills/index.json`: skill discovery index,
-  with `/.well-known/skills/<name>/SKILL.md` for each skill
-
-The documents use this instance's address (or its public URL), its auth rule,
-its enabled providers and its current model list. They hold no key and no name
-of an account, a PC or a user.
-
-Model catalogs, with context length, output limit and vision flags:
-
-- `GET /v1/models`: merged catalog, scoped ids
-- `GET /opencode-go/v1/models`: OpenCode Go only
-- `GET /commandcode/v1/models`: Command Code only
-- `GET /open-design/v1/models`: Open-Design only
-
-These documents are generated from live settings and catalogs, and they can be
-read without a proxy token.
-
-## Build and test
-
-```bash
-make check      # gofmt check, go vet, golangci-lint, race tests, docs check (sets the tray build variables)
-```
-
-Tests are hermetic: they use `httptest` servers and recorded fixtures in
-`core/testdata/`. The CI workflow (`.github/workflows/ci.yml`) runs `make check`,
-`go mod tidy -diff`, govulncheck and gitleaks on Linux, and vets and builds the
-daemon on Windows and macOS. It has not run yet: the repository has no GitHub
-remote. `make check` is the local gate.
+Read [`SECURITY.md`](SECURITY.md) for the full model. To report a problem, use the
+private route described there.
 
 ## Documentation
 
 | Document | What it covers |
 |---|---|
-| `AGENTS.md` | guide for contributors and coding agents: layout, providers, endpoints, conventions |
-| `docs/architecture.md` | design and architecture (partly historical; see its status note) |
-| `docs/runbook.md` | build, run, flags, admin API, smoke test after a deploy |
-| `docs/API.md` | phone app API |
-| `SECURITY.md` | threat model, exposure, secrets, reporting |
-| `CHANGELOG.md` | changes by plan phase |
-| `docs/adr/` | architecture decision records |
-| `docs/design/` | requirement and design notes (each has a status line) |
-| `docs/archive/` | superseded reviews, notes and bug lists |
+| [`AGENTS.md`](AGENTS.md) | guide for contributors and coding agents: layout, providers, endpoints |
+| [`docs/runbook.md`](docs/runbook.md) | build, run, flags, Remote PCs, MCP, smoke test |
+| [`docs/docker.md`](docs/docker.md) | running GoProxy in a container (PC and Raspberry Pi) |
+| [`docs/API.md`](docs/API.md) | API for phone apps and scripts |
+| [`docs/architecture.md`](docs/architecture.md) | design (partly historical; see its status note) |
+| [`SECURITY.md`](SECURITY.md) | threat model, network exposure, secrets, reporting |
+| [`CHANGELOG.md`](CHANGELOG.md) | changes per version |
+| [`docs/releases/`](docs/releases/) | release texts for GitHub |
+| [`docs/adr/`](docs/adr/) | architecture decision records |
+| [`docs/design/`](docs/design/) | requirement and design notes (each has a status line) |
+| [`docs/superpowers/`](docs/superpowers/) | plans and specs written during development |
+| [`docs/archive/`](docs/archive/) | old reviews, notes and bug lists (not maintained) |
 
-## Packaging
+## Build and test
 
-`packaging/linux/build-deb.sh` builds a `.deb` (and, best effort, an AppImage).
-Scripts for macOS and Windows are in `packaging/` and are being reviewed.
+```bash
+make check      # gofmt check, go vet, golangci-lint, race tests, docs check
+```
+
+`make check` needs golangci-lint v2 (`PATH` or `~/go/bin`). The tests do not call
+provider APIs. They use `httptest` servers and recorded data in `core/testdata/`.
+
+The CI workflow (`.github/workflows/ci.yml`) runs the same checks on Linux, and
+it vets and builds the daemon on Windows and macOS.
+
+## Known limits
+
+Not tested yet, or tested only in part:
+
+- The Raspberry Pi container images have been built, but not run on a real Pi.
+- macOS as a Remote PC has not been tested.
+- The daemon has not been run on Windows or macOS. CI only compiles it there.
+- The AppImage build (`packaging/linux/build-appimage.sh`) is best effort and has
+  not been tested as a release file.
+- Remote PCs: Windows is not supported.
+- The web UI is for one admin user. There are no separate admin roles.

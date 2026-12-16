@@ -13,7 +13,7 @@ import (
 )
 
 // This file ports the Command Code gateway wire conversion from
-// /home/armen/commandcode-proxy/convert_reverse.py (see
+// a Python converter outside this repo (see
 // COMMANDCODE_INTERNAL_API.md for the protocol).
 //
 // The gateway speaks a proprietary envelope on POST /alpha/generate:

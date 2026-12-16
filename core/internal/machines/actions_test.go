@@ -56,7 +56,7 @@ case "$*" in
     if [ -s "$CTL/late" ]; then
       n=$(cat "$CTL/late"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$CTL/late"; exit 0; fi
     fi
-    echo "akna/akna-deep"
+    echo "acct-a/acct-a-deep"
     if [ -f "$CTL/loaded" ]; then cat "$CTL/served"; else echo "goproxy/old-model"; fi
     exit 0 ;;
   "api GET /api/model/default"*)

@@ -56,7 +56,7 @@
       AccessHash  string `json:"accessHash"`
       RefreshHash string `json:"refreshHash"`
       CreatedAt   string `json:"createdAt"`        // RFC 3339 UTC
-      Label       string `json:"label,omitempty"`  // e.g. "192.168.5.20" or a PC name
+      Label       string `json:"label,omitempty"`  // e.g. "192.168.1.20" or a PC name
   }
   // config.User gains: ConsoleTokens []ConsoleToken `json:"consoleTokens,omitempty"`
   type OpencodeSettings struct {
@@ -250,7 +250,7 @@
       Models     func(ctx context.Context) []Model        // full list; the handler applies the Show-in-opencode filter
       Accounts   func() []accounts.Account
       Candidates func(model string) []string               // router.Candidates: account IDs
-      AdminURL   func(r *http.Request) string               // e.g. "http://192.168.5.144:4881"
+      AdminURL   func(r *http.Request) string               // e.g. "http://192.168.1.144:4881"
       Now        func() time.Time
       Log        func(format string, args ...any)          // may be nil
   }

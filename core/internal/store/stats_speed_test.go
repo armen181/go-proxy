@@ -87,7 +87,7 @@ func TestSessionRollupIncludesSubagents(t *testing.T) {
 
 func TestStatsUserFilter(t *testing.T) {
 	a := streamed(0, 100, 5000, 1000)
-	a.UserID, a.UserName = "u1", "Armen"
+	a.UserID, a.UserName = "u1", "Test user"
 	b := streamed(time.Minute, 100, 5000, 1000)
 	b.UserID, b.UserName = "u2", "Ps5"
 	s := BuildStatsQuery([]RequestRecord{a, b}, StatsQuery{UserID: "u1"})

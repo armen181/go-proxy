@@ -12,11 +12,11 @@ func TestOpencodeSettingsDefaultsAndValidation(t *testing.T) {
 	if got.ProviderID != "goproxy" || got.WorkspaceName != "GoProxy" {
 		t.Fatalf("Resolved defaults = %q / %q", got.ProviderID, got.WorkspaceName)
 	}
-	custom := OpencodeSettings{ProviderID: "home-1", WorkspaceName: "Home", PublicURL: "http://192.168.5.144:4880/"}
+	custom := OpencodeSettings{ProviderID: "home-1", WorkspaceName: "Home", PublicURL: "http://192.168.1.144:4880/"}
 	if r := custom.Resolved(); r.ProviderID != "home-1" || r.WorkspaceName != "Home" {
 		t.Fatalf("Resolved overrode explicit values: %+v", r)
 	}
-	if r := custom.Resolved(); r.PublicURL != "http://192.168.5.144:4880" {
+	if r := custom.Resolved(); r.PublicURL != "http://192.168.1.144:4880" {
 		t.Fatalf("Resolved PublicURL = %q, want trailing slash stripped", r.PublicURL)
 	}
 

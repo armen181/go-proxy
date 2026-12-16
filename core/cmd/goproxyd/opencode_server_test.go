@@ -20,7 +20,7 @@ func TestMachineOpencodeServerFollowsRouteToPC(t *testing.T) {
 		{
 			name: "public URL wins",
 			s:    config.Settings{ProxyBind: "0.0.0.0", ProxyPort: 4880, Opencode: config.OpencodeSettings{PublicURL: "http://gp.lan:4880"}},
-			pc:   "192.168.5.20",
+			pc:   "192.168.1.20",
 			want: "http://gp.lan:4880/console",
 		},
 		{
@@ -31,14 +31,14 @@ func TestMachineOpencodeServerFollowsRouteToPC(t *testing.T) {
 		},
 		{
 			name: "specific bind address is what the PC must use",
-			s:    config.Settings{ProxyBind: "192.168.5.144", ProxyPort: 4880},
-			pc:   "192.168.5.20",
-			want: "http://192.168.5.144:4880/console",
+			s:    config.Settings{ProxyBind: "192.168.1.144", ProxyPort: 4880},
+			pc:   "192.168.1.20",
+			want: "http://192.168.1.144:4880/console",
 		},
 		{
 			name: "loopback-only proxy cannot serve a LAN PC",
 			s:    config.Settings{ProxyBind: "127.0.0.1", ProxyPort: 4880},
-			pc:   "192.168.5.20",
+			pc:   "192.168.1.20",
 			want: "",
 		},
 		{

@@ -5,15 +5,15 @@
 > Goal: each *account* (not provider) gets its own egress IP via NordVPN. Host PC network untouched. Max 3 tunnels simultaneously, only for accounts that are actually routable (enabled, not rate-limited, has routing).
 
 Source files:
-- OVPN (4): `/home/armen/Desktop/us9155.nordvpn.com.udp_2.6.ovpn` (2.56.190.59), `us9154` (2.56.190.52), `uk812` (77.81.191.3), `uk765` (89.35.28.131) — all `proto udp`, `auth-user-pass` bare → needs service creds file.
+- OVPN (4): `<folder>/us9155.nordvpn.com.udp_2.6.ovpn` (2.56.190.59), `us9154` (2.56.190.52), `uk812` (77.81.191.3), `uk765` (89.35.28.131) — all `proto udp`, `auth-user-pass` bare → needs service creds file.
 - Nord creds: `<nord-username>` / `<redacted>` (service creds; treat as Nord service username/password, encrypted at rest).
-- Accounts (3 today): `command.181` (`commandcode`), `akna` (`commandcode`), `hovhannis` (`opencode`) — from `~/.config/goproxy/config.json` `accounts[]`. Providers are `opencode` / `commandcode`, but routing is per-account.
+- Accounts (3 today): `acct-b` (`commandcode`), `acct-a` (`commandcode`), `acct-c` (`opencode`) — from `~/.config/goproxy/config.json` `accounts[]`. Providers are `opencode` / `commandcode`, but routing is per-account.
 
 ---
 
 ## 1. Problem
 
-Current VPN is **per-provider** (`Settings.ProviderVPN map[ProviderKind]*VPNConfig`). All `commandcode` accounts share one tunnel → same IP. User needs **per-account** isolated IPs: `akna` ≠ `command.181` ≠ `hovhannis` (when all three active).
+Current VPN is **per-provider** (`Settings.ProviderVPN map[ProviderKind]*VPNConfig`). All `commandcode` accounts share one tunnel → same IP. User needs **per-account** isolated IPs: `acct-a` ≠ `acct-b` ≠ `acct-c` (when all three active).
 
 ---
 
@@ -82,7 +82,7 @@ type AccountVPNConfig struct {
   - `EgressIP(ctx, accountID)` via `ip netns exec goproxy-acct-<id> curl -s https://api.ipify.org` (cached).
   - `Close()` kills all.
 
-- Host isolation: same veth `10.200.x.1/30` ↔ `10.200.x.2/30` per account (deterministic by account ID hash → 10.200.10-200), NAT MASQUERADE per /30, `ip_forward=1`. Host `default via 192.168.5.1 dev wlan0` untouched.
+- Host isolation: same veth `10.200.x.1/30` ↔ `10.200.x.2/30` per account (deterministic by account ID hash → 10.200.10-200), NAT MASQUERADE per /30, `ip_forward=1`. Host `default via 192.168.1.1 dev wlan0` untouched.
 
 ## 7. Proxy Wiring
 
@@ -117,7 +117,7 @@ type AccountVPNConfig struct {
 ## 11. Verification
 
 1. `go vet ./...` + `go test ./...` + `flutter analyze` + `esbuild app.js --bundle` clean.
-2. Manual: upload `us9155` to `akna`, `uk812` to `command.181`, `us9154` to `hovhannis`; `PUT` each; `GET /api/vpn/status` shows 3 entries `connected:true` with distinct `egressIp` (`2.56.190.59` vs `77.81.191.3` vs `2.56.190.52`); host `curl https://api.ipify.org` stays `87.241.137.47` (or original host IP, not Nord). Dashboard badges show teal distinct IPs, red when duplicate.
+2. Manual: upload `us9155` to `acct-a`, `uk812` to `acct-b`, `us9154` to `acct-c`; `PUT` each; `GET /api/vpn/status` shows 3 entries `connected:true` with distinct `egressIp` (`2.56.190.59` vs `77.81.191.3` vs `2.56.190.52`); host `curl https://api.ipify.org` stays `87.241.137.47` (or original host IP, not Nord). Dashboard badges show teal distinct IPs, red when duplicate.
 3. Limit: enable 4th account VPN → `PUT` returns 400 `max 3 tunnels`.
 4. Active-only: disable routing for one account or rate-limit it → its VPN `connected` stays but egress dial falls back; re-enable routing → reconnects.
 5. `vision` subagent validates screenshots: Settings VPN section visible, Dashboard egress IP badges distinct.

@@ -246,7 +246,7 @@ bridged body — the vision read is never repeated per retry.
 A bridged read is a **new upstream call** made by the proxy to the vision
 engine, using the vision engine's own account credential:
 
-- If the vision engine is one of the configured accounts (e.g. the `akna`
+- If the vision engine is one of the configured accounts (e.g. the `acct-a`
   account serving `gpt-5.6-luna`), the proxy calls the engine exactly as it
   would forward a normal request: pick the account → build the gateway/OpenAI
   request (chat.completions) → stream/non-stream the description.

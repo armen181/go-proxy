@@ -102,7 +102,7 @@ func (f *termFixture) addMachine(t *testing.T) string {
 	}
 	port, _ := strconv.Atoi(portStr)
 	code, out := f.call(t, http.MethodPost, "/api/machines", testToken,
-		map[string]any{"name": "Office", "host": host, "port": port, "user": "armen"})
+		map[string]any{"name": "Office", "host": host, "port": port, "user": "pcuser"})
 	if code != http.StatusCreated {
 		t.Fatalf("add = %d %v, want 201", code, out)
 	}

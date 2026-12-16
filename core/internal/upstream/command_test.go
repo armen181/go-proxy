@@ -87,7 +87,7 @@ func TestCommandUsage(t *testing.T) {
 	}
 }
 
-// TestCommandUsagePlanAnchoredPool reproduces a live GOAT account (akna): the
+// TestCommandUsagePlanAnchoredPool reproduces a live GOAT account (acct-a): the
 // gateway reports $15.76 of remaining monthly credits while the usage summary
 // shows $54.26 spent, so the true usage is 54.26/70 ≈ 77.5% — NOT 100%. The
 // pool must come from the plan, never from the balance alone.

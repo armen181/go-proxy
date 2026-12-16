@@ -16,7 +16,7 @@ func TestOpencodeAddressNeedsWebLogin(t *testing.T) {
 	t.Cleanup(ts.Close)
 	_, device := createAPIToken(t, ts.URL, "phone")
 
-	resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", device, map[string]any{"opencode": map[string]any{"publicURL": "http://192.168.5.66:4880"}})
+	resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", device, map[string]any{"opencode": map[string]any{"publicURL": "http://192.168.1.66:4880"}})
 	if body := bodyOf(t, resp); resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "web login required") {
 		t.Fatalf("device publicURL change: %d %s, want 403", resp.StatusCode, body)
 	}
@@ -24,17 +24,17 @@ func TestOpencodeAddressNeedsWebLogin(t *testing.T) {
 	if body := bodyOf(t, resp); resp.StatusCode != http.StatusOK {
 		t.Fatalf("device workspaceName change: %d %s, want 200", resp.StatusCode, body)
 	}
-	resp = authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{"opencode": map[string]any{"publicURL": "http://192.168.5.144:4880"}})
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{"opencode": map[string]any{"publicURL": "http://192.168.1.144:4880"}})
 	if body := bodyOf(t, resp); resp.StatusCode != http.StatusOK {
 		t.Fatalf("operator publicURL change: %d %s, want 200", resp.StatusCode, body)
 	}
 	// "opencode" is one settings key and is replaced as a whole, so a client
 	// sends the full object: the same address with another name is fine.
-	resp = authReq(t, http.MethodPut, ts.URL+"/api/settings", device, map[string]any{"opencode": map[string]any{"publicURL": "http://192.168.5.144:4880", "workspaceName": "Home GoProxy"}})
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/settings", device, map[string]any{"opencode": map[string]any{"publicURL": "http://192.168.1.144:4880", "workspaceName": "Home GoProxy"}})
 	if body := bodyOf(t, resp); resp.StatusCode != http.StatusOK {
 		t.Fatalf("device change keeping the address: %d %s, want 200", resp.StatusCode, body)
 	}
-	if got := srv.opts.Live.Get().Settings.Opencode; got.PublicURL != "http://192.168.5.144:4880" || got.WorkspaceName != "Home GoProxy" {
+	if got := srv.opts.Live.Get().Settings.Opencode; got.PublicURL != "http://192.168.1.144:4880" || got.WorkspaceName != "Home GoProxy" {
 		t.Fatalf("settings = %+v", got)
 	}
 	// Dropping the address is a change too.

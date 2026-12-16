@@ -92,7 +92,7 @@
   - Also accepts "pty-req"+"shell" by running `/bin/sh -i`, for Part 3.
 - [ ] **Step 1: Write the failing tests**
   ```go
-  func TestCheckAddressAllowsPrivateAndLoopback(t *testing.T) // 192.168.5.20, 10.0.0.2, 172.16.1.1, 127.0.0.1, ::1, fd00::1, fe80::1
+  func TestCheckAddressAllowsPrivateAndLoopback(t *testing.T) // 192.168.1.20, 10.0.0.2, 172.16.1.1, 127.0.0.1, ::1, fd00::1, fe80::1
   func TestCheckAddressRefusesPublic(t *testing.T)            // 8.8.8.8; name → [192.168.1.2, 1.1.1.1] refused (Review Focus 1)
   func TestGenerateIdentityRoundTrip(t *testing.T)            // Signer(pem).PublicKey() marshals to the line's key; comment kept
   func TestProbeAndPinnedDial(t *testing.T)                   // probe fp == ssh.FingerprintSHA256(server key); Dial with pinned key + password works; Run("echo hi") → "hi\n", Exit 0

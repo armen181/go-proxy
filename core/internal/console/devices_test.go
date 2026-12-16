@@ -78,13 +78,13 @@ func mustStart(t *testing.T, d *DeviceStore, ip string) (string, string) {
 
 func TestDeviceFlowPendingThenApproved(t *testing.T) {
 	d, clk, iss := newTestStore(t)
-	dc, uc := mustStart(t, d, "192.168.5.20")
+	dc, uc := mustStart(t, d, "192.168.1.20")
 
 	if got := d.Poll(dc); got.Status != "pending" {
 		t.Fatalf("first poll = %q, want pending", got.Status)
 	}
 	clk.Advance(3 * time.Second)
-	if err := d.Approve(uc, "user-1", "192.168.5.20"); err != nil {
+	if err := d.Approve(uc, "user-1", "192.168.1.20"); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 	if iss.count() != 1 {
@@ -97,7 +97,7 @@ func TestDeviceFlowPendingThenApproved(t *testing.T) {
 	if got.Access != "acc-user-1-1" || got.Refresh != "ref-user-1-1" {
 		t.Fatalf("tokens = %q / %q, want the issued pair", got.Access, got.Refresh)
 	}
-	if iss.calls[0].userID != "user-1" || iss.calls[0].label != "192.168.5.20" {
+	if iss.calls[0].userID != "user-1" || iss.calls[0].label != "192.168.1.20" {
 		t.Fatalf("issue got %+v", iss.calls[0])
 	}
 	clk.Advance(3 * time.Second)
@@ -112,7 +112,7 @@ func TestDeviceFlowPendingThenApproved(t *testing.T) {
 
 func TestDevicePollTooFastIsSlowDown(t *testing.T) {
 	d, clk, _ := newTestStore(t)
-	dc, _ := mustStart(t, d, "192.168.5.20")
+	dc, _ := mustStart(t, d, "192.168.1.20")
 
 	if got := d.Poll(dc); got.Status != "pending" {
 		t.Fatalf("first poll = %q, want pending", got.Status)
@@ -129,7 +129,7 @@ func TestDevicePollTooFastIsSlowDown(t *testing.T) {
 
 func TestDeviceDenied(t *testing.T) {
 	d, clk, iss := newTestStore(t)
-	dc, uc := mustStart(t, d, "192.168.5.20")
+	dc, uc := mustStart(t, d, "192.168.1.20")
 
 	if err := d.Deny(uc); err != nil {
 		t.Fatalf("Deny: %v", err)
@@ -153,7 +153,7 @@ func TestDeviceDenied(t *testing.T) {
 
 func TestDeviceCodeExpiresAfterTenMinutes(t *testing.T) {
 	d, clk, iss := newTestStore(t)
-	dc, uc := mustStart(t, d, "192.168.5.20")
+	dc, uc := mustStart(t, d, "192.168.1.20")
 
 	clk.Advance(599 * time.Second)
 	if got := d.Poll(dc); got.Status != "pending" {
@@ -180,18 +180,18 @@ func TestDeviceCodeExpiresAfterTenMinutes(t *testing.T) {
 func TestDeviceStartRateLimitedPerIP(t *testing.T) {
 	d, clk, _ := newTestStore(t)
 	for i := 0; i < 10; i++ {
-		if _, _, err := d.Start("192.168.5.20", "ua"); err != nil {
+		if _, _, err := d.Start("192.168.1.20", "ua"); err != nil {
 			t.Fatalf("start %d from one IP: %v", i+1, err)
 		}
 	}
-	if _, _, err := d.Start("192.168.5.20", "ua"); !errors.Is(err, ErrRateLimited) {
+	if _, _, err := d.Start("192.168.1.20", "ua"); !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("11th start within a minute = %v, want ErrRateLimited", err)
 	}
-	if _, _, err := d.Start("192.168.5.99", "ua"); err != nil {
+	if _, _, err := d.Start("192.168.1.99", "ua"); err != nil {
 		t.Fatalf("start from another IP: %v", err)
 	}
 	clk.Advance(61 * time.Second)
-	if _, _, err := d.Start("192.168.5.20", "ua"); err != nil {
+	if _, _, err := d.Start("192.168.1.20", "ua"); err != nil {
 		t.Fatalf("start after the minute window: %v", err)
 	}
 }
@@ -250,7 +250,7 @@ func TestApproveUnknownCode(t *testing.T) {
 
 func TestApproveTwiceIssuesOnce(t *testing.T) {
 	d, _, iss := newTestStore(t)
-	_, uc := mustStart(t, d, "192.168.5.20")
+	_, uc := mustStart(t, d, "192.168.1.20")
 	if err := d.Approve(uc, "user-1", "x"); err != nil {
 		t.Fatalf("first Approve: %v", err)
 	}
@@ -264,7 +264,7 @@ func TestApproveTwiceIssuesOnce(t *testing.T) {
 
 func TestApproveIssueErrorKeepsPending(t *testing.T) {
 	d, _, iss := newTestStore(t)
-	dc, uc := mustStart(t, d, "192.168.5.20")
+	dc, uc := mustStart(t, d, "192.168.1.20")
 	iss.err = errors.New("disk full")
 	if err := d.Approve(uc, "user-1", "x"); err == nil {
 		t.Fatal("Approve with failing issue returned nil")
@@ -283,9 +283,9 @@ func TestApproveIssueErrorKeepsPending(t *testing.T) {
 
 func TestListOldestFirstWithDetails(t *testing.T) {
 	d, clk, _ := newTestStore(t)
-	mustStart(t, d, "192.168.5.20")
+	mustStart(t, d, "192.168.1.20")
 	clk.Advance(time.Minute)
-	dc2, _, err := d.Start("192.168.5.30", "phone-ua")
+	dc2, _, err := d.Start("192.168.1.30", "phone-ua")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestListOldestFirstWithDetails(t *testing.T) {
 	if len(list) != 2 {
 		t.Fatalf("List = %d, want 2", len(list))
 	}
-	if list[0].IP != "192.168.5.20" || list[1].IP != "192.168.5.30" {
+	if list[0].IP != "192.168.1.20" || list[1].IP != "192.168.1.30" {
 		t.Fatalf("order = %s, %s; want oldest first", list[0].IP, list[1].IP)
 	}
 	if list[1].UserAgent != "phone-ua" {
@@ -309,8 +309,8 @@ func TestOnStartHookFires(t *testing.T) {
 	d, _, _ := newTestStore(t)
 	var got []Pending
 	d.OnStart(func(p Pending) { got = append(got, p) })
-	_, uc := mustStart(t, d, "192.168.5.20")
-	if len(got) != 1 || got[0].UserCode != uc || got[0].IP != "192.168.5.20" {
+	_, uc := mustStart(t, d, "192.168.1.20")
+	if len(got) != 1 || got[0].UserCode != uc || got[0].IP != "192.168.1.20" {
 		t.Fatalf("hook got %+v, want one pending for %s", got, uc)
 	}
 }
@@ -362,7 +362,7 @@ func TestApproveDoesNotBlockPolls(t *testing.T) {
 		return "acc", "ref", nil
 	}
 	d := NewDeviceStore(issue, clk.Now)
-	dc, uc := mustStart(t, d, "192.168.5.20")
+	dc, uc := mustStart(t, d, "192.168.1.20")
 
 	first := make(chan error, 1)
 	go func() { first <- d.Approve(uc, "user-1", "x") }()
@@ -412,7 +412,7 @@ func TestApproveDroppedWhenDeniedOrExpiredMeanwhile(t *testing.T) {
 			}
 			d = NewDeviceStore(issue, clk.Now)
 			var dc string
-			dc, uc = mustStart(t, d, "192.168.5.20")
+			dc, uc = mustStart(t, d, "192.168.1.20")
 			if err := d.Approve(uc, "user-1", "x"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("Approve = %v, want ErrNotFound", err)
 			}

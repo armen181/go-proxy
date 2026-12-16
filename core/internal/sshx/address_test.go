@@ -12,7 +12,7 @@ func noLookup(context.Context, string) ([]net.IP, error) {
 }
 
 func TestCheckAddressAllowsPrivateAndLoopback(t *testing.T) {
-	for _, host := range []string{"192.168.5.20", "10.0.0.2", "172.16.1.1", "127.0.0.1", "::1", "fd00::1", "fe80::1"} {
+	for _, host := range []string{"192.168.1.20", "10.0.0.2", "172.16.1.1", "127.0.0.1", "::1", "fd00::1", "fe80::1"} {
 		ip, err := CheckAddress(context.Background(), host, noLookup)
 		if err != nil {
 			t.Errorf("CheckAddress(%q) error: %v", host, err)

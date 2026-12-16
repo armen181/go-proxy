@@ -18,7 +18,7 @@
 
 ### Symptom
 
-When a request routes through a **Command Code** account (e.g. the `akna`
+When a request routes through a **Command Code** account (e.g. the `acct-a`
 account, `acct-416793`), the client receives **no partial output** — it waits
 the full generation time, then the entire message arrives at once. Streaming
 gives zero time-to-first-token benefit; the perceived behavior matches a
@@ -52,9 +52,9 @@ once.
 - Request log confirms the affected requests route through the Command Code
   account:
   ```
-  model=deepseek-v4-flash  acct=acct-416793  status=200  user=Armen  lat=4988ms
+  model=deepseek-v4-flash  acct=acct-416793  status=200  user=<name>  lat=4988ms
   ```
-  (`acct-416793` = `akna`, provider `commandcode`).
+  (`acct-416793` = `acct-a`, provider `commandcode`).
 
 ### Root cause
 

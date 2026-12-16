@@ -1,7 +1,9 @@
 # GoProxy — Docker VPN Factory Handover (for implementing LLM)
 
+> **Archived.** Moved from the repository root to `docs/archive/`. Historical notes; not maintained. Current state: `AGENTS.md`, `docs/architecture.md`, `docs/runbook.md`. It is the source of `docs/adr/0002-vpn-docker-vs-netns.md`.
+
 > **Status:** NetNS direct implementation failed — switching to Docker isolated VPN factory.
-> **Goal:** Each *account* (`akna` / `command.181` / `hovhannis`) gets its own egress IP via NordVPN, host untouched (`default via 192.168.5.1 dev wlan0`), max 3 tunnels, active-only, dashboard shows distinct IPs. GoProxy triggers VPNs on-demand as HTTP proxies via Docker.
+> **Goal:** Each *account* (`acct-a` / `acct-b` / `acct-c`) gets its own egress IP via NordVPN, host untouched (`default via 192.168.1.1 dev wlan0`), max 3 tunnels, active-only, dashboard shows distinct IPs. GoProxy triggers VPNs on-demand as HTTP proxies via Docker.
 
 ---
 
@@ -15,7 +17,7 @@
 3. Polkit rule `49-goproxy-vpn.rules` was added but still needs interactive agent; `systemd-run --user AmbientCapabilities` failed (`218/CAPABILITIES`).
 4. Even after disabling `providerVpn` (enabled:false) and making `SyncAccounts` async, startup still hit permission + crash loop when any account VPN was enabled.
 
-**Decision:** Move privileged networking into **Docker containers**. Host needs only `docker` group (already: `groups armen` includes `docker`), no `CAP_NET_ADMIN` on host process, no `pkexec`, no `ip netns` on host. Docker's `NET_ADMIN` is granted per-container via `--cap-add=NET_ADMIN --device /dev/net/tun`.
+**Decision:** Move privileged networking into **Docker containers**. Host needs only `docker` group (already: `groups <user>` includes `docker`), no `CAP_NET_ADMIN` on host process, no `pkexec`, no `ip netns` on host. Docker's `NET_ADMIN` is granted per-container via `--cap-add=NET_ADMIN --device /dev/net/tun`.
 
 **Artifacts to clean (before Docker switch):**
 ```bash
@@ -32,7 +34,7 @@ rm -rf ~/.config/goproxy/vpn
 
 ## 2. Application Overview (What You’re Extending)
 
-**Repo:** `/home/armen/IdeaProjects/go-proxy`, branch `feature/per-provider-vpn-netns` (+2950 lines vs master, 41 files), module `github.com/goproxy/goproxy-core` `go 1.24.5`, `golang.org/x/crypto`, `golang.org/x/sys`.
+**Repo:** `<repo>`, branch `feature/per-provider-vpn-netns` (+2950 lines vs master, 41 files), module `github.com/goproxy/goproxy-core` `go 1.24.5`, `golang.org/x/crypto`, `golang.org/x/sys`.
 
 **What it does:** Loopback proxy `127.0.0.1:4880` (configurable `0.0.0.0` for LAN) that fronts `opencode.ai/zen/go` (OpenCode Go, Bearer/`x-api-key`) + `api.commandcode.ai` (Command Code, gateway `POST /alpha/generate` + `GET /alpha/billing/credits`). Opencode CLI points once `baseURL: http://127.0.0.1:4880` (via `~/.config/opencode/opencode.json` `provider.opencode-go.options.baseURL`), daemon swaps accounts behind proxy as quotas exhaust. Admin REST/SSE `127.0.0.1:4881`, keys encrypted Argon2id→AES-GCM.
 
@@ -85,7 +87,7 @@ type AccountVPNConfig struct {
 **Goal:** Factory of max 3 VPN HTTP proxies. GoProxy tells factory "connect account `acct-416793` with this OVPN" → factory runs isolated VPN + proxy → returns `http://127.0.0.1:10801`.
 
 ```
-Host (wlan0 192.168.5.1, default route untouched)
+Host (wlan0 192.168.1.1, default route untouched)
 ┌─────────────────────────────────────────────────────────────┐
 │ goproxyd                                                    │
 │  proxy.route.go:doForwardMethod(acct)                       │
@@ -109,7 +111,7 @@ Host (wlan0 192.168.5.1, default route untouched)
 │  goproxy-vpn-acct-416793 → 77.81.191.3 (UK)                  │
 │  goproxy-vpn-acct-677941 → 2.56.190.59 (US)                  │
 │                                                             │
-│  Host browser → wlan0 → 192.168.5.1 (unchanged)              │
+│  Host browser → wlan0 → 192.168.1.1 (unchanged)              │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -176,13 +178,13 @@ func (s *Server) doWithVPNForAccount(req *http.Request, acct *accounts.Account) 
 
 **Admin API:** Keep `GET /api/vpn/status` (now account-keyed `map[accountID]Status{enabled,connected,egressIp,error,containerId,proxyPort}`), `GET /api/state → vpn` (same). `PUT /api/settings` ProviderVPN merge stays, but new `PUT /api/accounts {id, vpn:{enabled,ovpn,authUser,authPass}}` is the primary path. Already implemented `AccountVPNView` redaction, `SyncAccounts` call, max-3 check.
 
-**Flutter/Web UI:** Already shows per-account egress IP badge in `dashboard_tab.dart:176` (`state.vpn[account.id].egressIp`, duplicate red), `accounts_tab.dart` has `_AccountVpnDialog` (file picker 64KB, auth fields, `PUT /api/accounts`). Web `app.js` has `openAccountVPNConfig` modal, `vpnBadgeForAccount`, `state.js: vpnFor/vpnEgressIp`. Need to ensure `AppState.fromJson` parses `vpn` top-level `Map<String,dynamic>` account-keyed (already done). The Settings VPN section currently shows per-provider cards — migrate to per-account card list or keep both; for factory, per-account is correct: show 3 account cards with `akna`/`command.181`/`hovhannis` each with `enabled` toggle + file picker + IP badge.
+**Flutter/Web UI:** Already shows per-account egress IP badge in `dashboard_tab.dart:176` (`state.vpn[account.id].egressIp`, duplicate red), `accounts_tab.dart` has `_AccountVpnDialog` (file picker 64KB, auth fields, `PUT /api/accounts`). Web `app.js` has `openAccountVPNConfig` modal, `vpnBadgeForAccount`, `state.js: vpnFor/vpnEgressIp`. Need to ensure `AppState.fromJson` parses `vpn` top-level `Map<String,dynamic>` account-keyed (already done). The Settings VPN section currently shows per-provider cards — migrate to per-account card list or keep both; for factory, per-account is correct: show 3 account cards with `acct-a`/`acct-b`/`acct-c` each with `enabled` toggle + file picker + IP badge.
 
 ---
 
 ## 4. How to Build & Deploy (Everything the Next LLM Needs)
 
-**Prereqs:** `go ≥1.24.5` (`/tmp/opencode/go/bin/go`), `Flutter ≥3.24`, `Docker ≥29` (user `armen` in `docker` group, `/dev/net/tun` `crw-rw-rw`), `openvpn` not needed on host anymore (inside container).
+**Prereqs:** `go ≥1.24.5` (`go`), `Flutter ≥3.24`, `Docker ≥29` (user `<user>` in `docker` group, `/dev/net/tun` `crw-rw-rw`), `openvpn` not needed on host anymore (inside container).
 
 **Clean previous NetNS attempt (one-time):**
 ```bash
@@ -199,20 +201,20 @@ python3 -c "import json,pathlib; p=pathlib.Path.home()/'.config/goproxy/config.j
 **Build:**
 ```bash
 # Branch is feature/per-provider-vpn-netns — stay on it or merge to master after approval
-make -C /home/armen/IdeaProjects/go-proxy core GO=/tmp/opencode/go/bin/go  # → core/goproxyd
-/home/armen/Documents/flutter/bin/flutter build linux --release  # in app/ → build/linux/x64/release/bundle/goproxy_app
+make -C <repo> core GO=go  # → core/goproxyd
+flutter build linux --release  # in app/ → build/linux/x64/release/bundle/goproxy_app
 # Docker VPN image (NEW):
 docker build -t goproxy-vpn -f core/internal/vpn/Dockerfile core/internal/vpn/
 # Tests:
-make -C /home/armen/IdeaProjects/go-proxy core-test GO=/tmp/opencode/go/bin/go  # go test ./... + vet
-/home/armen/Documents/flutter/bin/flutter analyze && flutter test
+make -C <repo> core-test GO=go  # go test ./... + vet
+flutter analyze && flutter test
 /tmp/opencode/package/bin/esbuild core/internal/web/web/app.js --bundle --outfile=/dev/null
 ```
 
 **Run (dev):**
 ```bash
 # Host untouched: default route stays wlan0
-ip route show | head -1  # must stay default via 192.168.5.1 dev wlan0
+ip route show | head -1  # must stay default via 192.168.1.1 dev wlan0
 
 # Daemon (sidecar-managed by Flutter app, or headless):
 ./app/build/linux/x64/release/bundle/goproxy_app  # spawns goproxyd sidecar
@@ -230,8 +232,8 @@ ip route show | head -1  # must stay default via 192.168.5.1 dev wlan0
 # Login
 CREDS=$(cat ~/.config/goproxy/admin-credentials.json)
 SESS=$(curl -s -X POST http://127.0.0.1:4881/api/auth/login -H "Content-Type: application/json" -d "{\"username\":\"admin\",\"password\":\"$(jq -r .password ~/.config/goproxy/admin-credentials.json)\"}" | jq -r .session)
-# Upload per-account (use us9155→hovhannis, uk812→akna, us9154→command.181)
-for pair in "hovhannis:us9155" "akna:uk812" "command.181:us9154"; do
+# Upload per-account (use us9155→acct-c, uk812→acct-a, us9154→acct-b)
+for pair in "acct-c:us9155" "acct-a:uk812" "acct-b:us9154"; do
   name=${pair%%:*} ovpn=${pair##*:}
   id=$(curl -s http://127.0.0.1:4881/api/state -H "Authorization: Bearer $SESS" | jq -r ".accounts[] | select(.name==\"$name\") | .id")
   jq -n --arg ovpn "$(cat ~/Desktop/${ovpn}.nordvpn.com.udp_2.6.ovpn)" --arg user "<nord-username>" --arg pass "<redacted>" \
@@ -271,7 +273,7 @@ for id in $(curl -s http://127.0.0.1:4881/api/vpn/status -H "Authorization: Bear
 
 * **Secrets never logged:** `ovpn`/`authPass` blanked in `redactSecretSettings` + `AccountView.VPN`, stored `0600` + `auth.txt` `0600` inside container volume (`<dataDir>/vpn/<id>/`). `config.json` is plaintext unless `--password` is set — advise `<redacted>` rotation if reused elsewhere (it’s now admin + Nord password — should differ).
 * **Host untouched:** No `ip netns`, no `iptables`, no `ip_forward` when using Docker (unless you keep NetNS path as fallback — recommend removing it entirely and using Docker only).
-* **Privileges:** Only Docker containers get `NET_ADMIN`/`/dev/net/tun`; host daemon stays unprivileged (no `pkexec`). User must be in `docker` group (already: `groups armen` includes `docker`).
+* **Privileges:** Only Docker containers get `NET_ADMIN`/`/dev/net/tun`; host daemon stays unprivileged (no `pkexec`). User must be in `docker` group (already: `groups <user>` includes `docker`).
 * **Kill-switch:** `docker rm -f` on disable; `EgressIP` probe every `GET /api/state` (background `curl api.ipify.org` inside container). Failure → `connected:false, error:"openvpn exited"`, dial falls back to direct — never crashes proxy.
 * **DNS leak:** Container’s `resolv.conf` goes via tun after `redirect-gateway` pushed; optional `block-ipv6`.
 * **Port allocation:** Random `127.0.0.1:0` → inspect `docker port goproxy-vpn-<id> 1080` → cache `proxyPort` in `Status` → `ProxyURLForAccount` returns `http://127.0.0.1:<port>`.
@@ -282,7 +284,7 @@ for id in $(curl -s http://127.0.0.1:4881/api/vpn/status -H "Authorization: Bear
 ## 7. Current Branch State (for handoff)
 
 * Branch `feature/per-provider-vpn-netns` is **ahead of master** with ~41 files, VPN per-account types + NetNS code (to be replaced by Docker). Tests green (`go test ./internal/...` 13 packages `ok`, `flutter analyze` 1 warning, `esbuild` 166.5kb). Previous NetNS attempt left `<redacted>` in `~/.config/goproxy/config.json` `providerVpn[].authPass` — rotate after switching to per-account.
-* Provided OVPNs: `us9155`/`us9154`/`uk812`/`uk765` (4, all `udp 53`, `auth-user-pass` bare, `CA` only). Map `hovhannis→us9155`, `akna→uk812`, `command.181→us9154` for 3 distinct egress (recommended distinct US/UK split).
+* Provided OVPNs: `us9155`/`us9154`/`uk812`/`uk765` (4, all `udp 53`, `auth-user-pass` bare, `CA` only). Map `acct-c→us9155`, `acct-a→uk812`, `acct-b→us9154` for 3 distinct egress (recommended distinct US/UK split).
 * No `goproxy-vpn` image exists yet — that’s T1.
 
 Provide this file + `VPN_PER_ACCOUNT_REQUIREMENTS.md` + branch diff (`git -C go-proxy diff HEAD --stat`) to the next LLM; it has everything to implement Docker factory without re-investigating.
