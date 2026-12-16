@@ -26,7 +26,8 @@ from any directory too.
    clients) is shown in **Settings**.
 
 The password is read only on the first start, while `docker/data/admin-credentials.json`
-does not exist. Change it later in the web UI. Anyone on your LAN who can reach
+does not exist. Change it later in the web UI, and clear the line in
+`docker/.env` after the first start. Anyone on your LAN who can reach
 port 4881 can try to sign in, so keep the password long and do not forward the
 ports to the internet.
 
@@ -79,9 +80,8 @@ put `docker/data` on a USB SSD if you can.
    `docker/data/config.json` already exists.
 3. Start: `docker/goproxy-docker.sh up`.
 
-An encrypted `config.json` (one that needs a password file) is not supported in
-the container yet. Keep the setup in plain form for the container, or start the
-native daemon as before.
+An encrypted `config.json` works too: put its password in `docker/.env` as
+`GOPROXY_PASSWORD`.
 
 ## Updating
 
@@ -120,8 +120,9 @@ The same log is kept in memory and shown in the web UI. Docker keeps at most two
 Per-account VPN tunnels run as extra containers started by GoProxy. The
 container then needs the Docker socket of the host:
 
-1. Build the VPN image on the host, from the repository:
-   `docker build -t goproxy-vpn core/internal/vpn`
+1. Build both images on the host, from the repository:
+   `docker build -t goproxy-vpn core/internal/vpn` and
+   `docker/goproxy-docker.sh build --vpn`
 2. Find the group of the socket: `stat -c %g /var/run/docker.sock`, and put it
    in `docker/.env` as `DOCKER_SOCK_GID`.
 3. Start with `docker/goproxy-docker.sh up --vpn` (stop with `down --vpn`).
@@ -134,15 +135,15 @@ loopback.
 
 ## Bridge network variant
 
-The default uses host networking. That is needed for Remote PCs (they must see
-GoProxy's real LAN address) and for the VPN variant. If you do not need either,
-use a bridge network:
+The default uses host networking, so GoProxy finds its own LAN address and
+tells it to Remote PCs. The VPN variant needs it too. With a bridge network
+(Docker Desktop on Mac or Windows, for example) you set that address yourself:
 
 1. In `docker/compose.yaml`, replace `network_mode: host` with
    `ports: ["4880:4880", "4881:4881"]`.
-2. Set the addresses that clients use in **Settings**, for example the
-   opencode public URL (`settings.opencode.publicURL`), so links and phone
-   addresses are right. GoProxy does not need to detect the LAN address.
+2. In **Settings**, set the opencode address to
+   `http://<LAN address of this machine>:4880`. Without it GoProxy would give
+   Remote PCs the container's inner address, which they cannot reach.
 3. Start again with `docker/goproxy-docker.sh up`.
 
-Remote PC features and the VPN variant do not work in this mode.
+The VPN variant does not work in this mode.

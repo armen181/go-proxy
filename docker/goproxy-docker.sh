@@ -2,7 +2,8 @@
 # Run GoProxy in a container. Works from any directory.
 #
 # Usage:
-#   goproxy-docker.sh build [--platform P]     build the image (default: this machine)
+#   goproxy-docker.sh build [--vpn] [--platform P]
+#                                              build the image (default: this machine)
 #   goproxy-docker.sh export <file> [--platform P]
 #                                              build for P (default linux/arm64) and write a
 #                                              tar for "docker load -i <file>" on another machine
@@ -15,6 +16,7 @@
 #
 # Platforms: linux/amd64, linux/arm64, linux/arm/v7, linux/arm/v6.
 set -euo pipefail
+umask 077 # copied configs and tokens are never readable by others
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
@@ -43,7 +45,8 @@ usage() {
 Usage: goproxy-docker.sh <command> [options]
 
 Commands:
-  build [--platform P]          build the image for this machine or for P
+  build [--vpn] [--platform P]  build the image for this machine or for P
+                                (--vpn: the variant with the Docker CLI)
   export <file> [--platform P]  build for P (default linux/arm64) and write a tar
                                 for "docker load -i <file>" (Raspberry Pi)
   import [dir]                  copy an existing setup (default ~/.config/goproxy)
@@ -93,6 +96,20 @@ ensure_data_dir() {
   chmod 700 -- "$DATA_DIR"
 }
 
+# require_first_password stops before a first start that cannot work: without
+# a password the daemon exits, and Docker would restart it for ever.
+require_first_password() {
+  [[ ! -e "$DATA_DIR/admin-credentials.json" ]] || return 0
+  # After the first start the folder belongs to user 1000; another user cannot
+  # look inside, so ask the container's own check instead.
+  [[ -r "$DATA_DIR" ]] || return 0
+  local value=""
+  if [[ -f "$ENV_FILE" ]]; then
+    value="$(sed -n 's/^GOPROXY_ADMIN_PASSWORD=//p' -- "$ENV_FILE" | tail -n 1)"
+  fi
+  ((${#value} >= 8)) || die "first start: copy .env.example to $ENV_FILE and set GOPROXY_ADMIN_PASSWORD (at least 8 characters)"
+}
+
 parse_platform() {
   # Sets PLATFORM from "--platform P" in "$@"; the first argument is the default
   # ("" means this machine).
@@ -118,12 +135,17 @@ parse_platform() {
 
 cmd_build() {
   require_docker
+  local target=core image="$IMAGE"
+  if [[ "${1:-}" == "--vpn" ]]; then
+    target=vpn image="goproxy:vpn"
+    shift
+  fi
   parse_platform "" "$@"
-  local args=(build -t "$IMAGE" --target core)
+  local args=(build -t "$image" --target "$target")
   if [[ -n "$PLATFORM" ]]; then
     args+=(--platform "$PLATFORM")
   fi
-  info "building $IMAGE${PLATFORM:+ for $PLATFORM}"
+  info "building $image${PLATFORM:+ for $PLATFORM}"
   docker "${args[@]}" "$ROOT_DIR"
 }
 
@@ -177,9 +199,7 @@ cmd_up() {
     shift
   done
   ensure_data_dir
-  if [[ ! -e "$DATA_DIR/config.json" && ! -f "$ENV_FILE" ]]; then
-    die "first start: copy $SCRIPT_DIR/.env.example to $ENV_FILE and set GOPROXY_ADMIN_PASSWORD"
-  fi
+  require_first_password
   local files=(-f "$COMPOSE_FILE")
   if ((vpn)); then
     files+=(-f "$COMPOSE_VPN_FILE")
