@@ -13,11 +13,14 @@ import (
 // ledgerFileName is the durable ledger inside the data dir.
 const ledgerFileName = "usage-ledger.json"
 
+// ledgerFlushNormal and ledgerFlushLowWrite bound how often the flusher may
+// rewrite the ledger. Close always flushes, so a crash loses at most this long.
 const (
-	// ledgerFlushInterval bounds how often Add may rewrite the file. Shutdown
-	// (Store.Close) always flushes, so only a crash can lose the last few
-	// seconds of accounting.
-	ledgerFlushInterval = 5 * time.Second
+	ledgerFlushNormal   = 60 * time.Second
+	ledgerFlushLowWrite = 30 * time.Minute
+)
+
+const (
 	// ledgerRetainDays is how many UTC days are kept on load and flush.
 	ledgerRetainDays = 400
 	ledgerDayLayout  = "2006-01-02"
@@ -61,11 +64,25 @@ type UsageLedger struct {
 	entries   map[LedgerKey]*LedgerValue
 	dirty     bool
 	lastFlush time.Time
+	// flushEvery is how often the store's flusher may rewrite the file (see
+	// SetFlushInterval). Close always flushes.
+	flushEvery time.Duration
 }
 
 // NewUsageLedger returns an empty in-memory ledger (never persisted).
 func NewUsageLedger() *UsageLedger {
-	return &UsageLedger{entries: map[LedgerKey]*LedgerValue{}}
+	return &UsageLedger{entries: map[LedgerKey]*LedgerValue{}, flushEvery: ledgerFlushNormal, lastFlush: time.Now()}
+}
+
+// SetFlushInterval sets how often a dirty ledger is written by the flusher.
+// Add never writes; Close always does.
+func (l *UsageLedger) SetFlushInterval(d time.Duration) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.flushEvery = d
+	l.mu.Unlock()
 }
 
 // ledgerFile is the on-disk shape: a flat list, so keys need no custom JSON.
@@ -146,9 +163,6 @@ func (l *UsageLedger) Add(rec RequestRecord) {
 	v.CacheWrite += int64(rec.Tokens.CacheWrite)
 	v.Cost += rec.EstimatedCost
 	l.dirty = true
-	if time.Since(l.lastFlush) >= ledgerFlushInterval {
-		_ = l.flushLocked()
-	}
 }
 
 // MonthSpend is the estimated USD spent by userID in the UTC calendar month
@@ -208,6 +222,20 @@ func (l *UsageLedger) AccountWindow(accountID string, now time.Time, window time
 		CompletionTokens: int(t.Output),
 		TotalTokens:      int(t.Input + t.Output),
 	}
+}
+
+// flushIfDue writes the ledger when it is dirty and the flush interval has
+// passed since the last write. Called by the store's flusher.
+func (l *UsageLedger) flushIfDue(now time.Time) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.dirty || now.Sub(l.lastFlush) < l.flushEvery {
+		return nil
+	}
+	return l.flushLocked()
 }
 
 // Flush writes the ledger to its file (atomically, owner-only). A no-op for an

@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -196,8 +197,19 @@ type Store struct {
 	Ledger  *UsageLedger
 	dataDir string
 	mu      sync.Mutex
+	// modeMu serialises SetMode and SetBodiesMax, the two calls that change
+	// how the logs are held.
+	modeMu sync.Mutex
 	// bodiesRetention is the bodies-ring window (zero = DefaultBodiesRetention).
 	bodiesRetention time.Duration
+	// Throttled state.json writes (see SaveStateThrottled). stateKey is the
+	// canonical form of what is on disk (SavedAt cleared); statePending is the
+	// newest snapshot not yet written.
+	stateKey        []byte
+	statePending    []byte
+	statePendingKey []byte
+	stateLast       time.Time
+	stateEvery      time.Duration
 }
 
 // DefaultBodiesRetention is how long captured request bodies are kept unless
@@ -225,7 +237,7 @@ func New(dataDir string) (*Store, error) {
 		_ = bodies.Close()
 		return nil, err
 	}
-	return &Store{Log: reqLog, Bodies: bodies, Ledger: ledger, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention}, nil
+	return &Store{Log: reqLog, Bodies: bodies, Ledger: ledger, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention, stateEvery: normalStateEvery}, nil
 }
 
 // openLedgerSeeded opens the durable usage ledger. When the ledger file does
@@ -263,11 +275,14 @@ func openLedgerSeeded(path string, reqLog *RequestLog) (*UsageLedger, error) {
 	return ledger, nil
 }
 
-// Close flushes and closes both logs.
+// Close flushes the ledger and any pending state snapshot, then closes both
+// logs. Memory-held log records are not written; they are lost on restart by
+// design in low-write mode.
 func (s *Store) Close() error {
 	if s.Ledger != nil {
 		_ = s.Ledger.Flush()
 	}
+	_ = s.flushStatePending()
 	_ = s.Log.Close()
 	return s.Bodies.Close()
 }
@@ -280,11 +295,18 @@ func (s *Store) SetBodiesMax(mb int) error {
 	if mb <= 0 {
 		max = DefaultMaxBodiesBytes
 	}
+	s.modeMu.Lock()
+	defer s.modeMu.Unlock()
 	s.mu.Lock()
 	cur := s.Bodies
 	retention := s.bodiesRetention
 	s.mu.Unlock()
 	if cur == nil {
+		return nil
+	}
+	if cur.inMemory() {
+		// The memory backend has no file to reopen; only the cap changes.
+		cur.setMax(max)
 		return nil
 	}
 	if retention <= 0 {
@@ -319,20 +341,32 @@ type BodyRecord struct {
 	// Redacted marks a stored body that the redactor changed. It is not what
 	// the client sent, so it cannot be replayed (ErrBodyRedacted).
 	Redacted bool `json:"redacted,omitempty"`
+	// RequestGz is RequestJSON gzip-compressed, as written by AppendBody.
+	// Records written before compression carry RequestJSON only. GetBody
+	// unpacks it into RequestJSON and clears this field.
+	RequestGz []byte `json:"requestGz,omitempty"`
 }
 
 // ErrBodyRedacted is returned when a replay is requested for a body whose
 // stored copy was redacted.
 var ErrBodyRedacted = errors.New("body was redacted; replay unavailable")
 
-// AppendBody writes one captured request body to the bodies ring.
+// AppendBody writes one captured request body to the bodies ring. The body is
+// stored gzip-compressed (RequestGz); GetBody and RecentRaw hand it back plain.
 func (s *Store) AppendBody(rec BodyRecord) error {
 	if s.Bodies == nil {
 		return nil
 	}
+	gz, err := gzipBytes(rec.RequestJSON)
+	if err != nil {
+		return err
+	}
+	stored := rec
+	stored.RequestJSON = nil
+	stored.RequestGz = gz
 	// Bodies never touch the request log; the ring cap + retention are the
 	// same trim logic as requests.log.
-	err := s.Bodies.AppendRaw(rec)
+	err = s.Bodies.AppendRaw(stored)
 	if errors.Is(err, ErrRecordTooLarge) {
 		// Oversized bodies are dropped by design (they would thrash the ring).
 		log.Printf("store: dropped oversized request body (%d bytes)", len(rec.RequestJSON))
@@ -357,13 +391,21 @@ func (s *Store) GetBody(id string) (BodyRecord, bool) {
 			continue
 		}
 		if rec.ID == id {
+			if len(rec.RequestGz) > 0 {
+				raw, err := gunzipBytes(rec.RequestGz)
+				if err != nil {
+					return BodyRecord{}, false
+				}
+				rec.RequestJSON = raw
+				rec.RequestGz = nil
+			}
 			return rec, true
 		}
 	}
 	return BodyRecord{}, false
 }
 
-// SaveState writes the snapshot to state.json (atomic rename).
+// SaveState writes the snapshot to state.json (atomic rename) at once.
 func (s *Store) SaveState(snap StateSnapshot) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -375,12 +417,41 @@ func (s *Store) SaveState(snap StateSnapshot) error {
 	if err != nil {
 		return err
 	}
+	if err := s.writeStateFileLocked(data, stateKeyOf(snap)); err != nil {
+		return err
+	}
+	s.statePending = nil
+	return nil
+}
+
+// writeStateFileLocked writes data to state.json and records key as what is
+// now on disk.
+func (s *Store) writeStateFileLocked(data, key []byte) error {
 	path := filepath.Join(s.dataDir, "state.json")
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	s.stateKey = key
+	s.stateLast = time.Now()
+	return nil
+}
+
+// stateKeyOf is the canonical form of a snapshot without its SavedAt stamp.
+// Two snapshots with the same key differ only in when they were taken.
+func stateKeyOf(snap StateSnapshot) []byte {
+	snap.SavedAt = time.Time{}
+	if snap.Version == 0 {
+		snap.Version = 1
+	}
+	key, err := json.Marshal(snap)
+	if err != nil {
+		return nil
+	}
+	return key
 }
 
 // LoadState reads the last-known state.json (empty snapshot when absent).
@@ -396,6 +467,9 @@ func (s *Store) LoadState() (StateSnapshot, error) {
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return snap, fmt.Errorf("corrupt state.json: %w", err)
 	}
+	s.mu.Lock()
+	s.stateKey = stateKeyOf(snap)
+	s.mu.Unlock()
 	return snap, nil
 }
 
@@ -412,12 +486,17 @@ func (s *Store) LoadState() (StateSnapshot, error) {
 type RequestLog struct {
 	mu        sync.Mutex
 	path      string
-	max       int64
+	max       int64 // file cap in normal mode
+	memMax    int64 // memory cap in low-write mode (0 = max)
 	retention time.Duration
 	f         *os.File
 	size      int64
 	oldest    time.Time
 	lastPrune time.Time
+	// mem is true in low-write mode: the content lives in buf and the file is
+	// not touched (it stays on disk, unchanged, until the mode goes back).
+	mem bool
+	buf []byte
 }
 
 const (
@@ -554,32 +633,45 @@ func (l *RequestLog) appendJSON(v any) error {
 		return err
 	}
 	data = append(data, '\n')
-	if int64(len(data)) > l.max/2 {
-		return ErrRecordTooLarge
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err := l.ensureOpenLocked(); err != nil {
-		return err
+	if int64(len(data)) > l.capLocked()/2 {
+		return ErrRecordTooLarge
+	}
+	return l.appendLocked(data)
+}
+
+// appendLocked adds one complete line. Prune and trim run first when due; the
+// file handle is used only in normal mode.
+func (l *RequestLog) appendLocked(data []byte) error {
+	if !l.mem {
+		if err := l.ensureOpenLocked(); err != nil {
+			return err
+		}
 	}
 	if l.pruneDueLocked(time.Now()) {
 		if err := l.pruneLocked(); err != nil {
 			return err
 		}
 	}
-	if l.size+int64(len(data)) > l.max {
+	if l.size+int64(len(data)) > l.capLocked() {
 		if err := l.trimLocked(); err != nil {
 			return err
 		}
 	}
 	wasEmpty := l.size == 0
-	n, err := l.f.Write(data)
-	if err != nil {
-		return err
+	if l.mem {
+		l.buf = append(l.buf, data...)
+		l.size = int64(len(l.buf))
+	} else {
+		n, err := l.f.Write(data)
+		if err != nil {
+			return err
+		}
+		l.size += int64(n)
 	}
-	l.size += int64(n)
 	if wasEmpty {
-		l.oldest = firstLineTime(data)
+		l.oldest = plausibleTime(firstLineTime(data))
 	}
 	return nil
 }
@@ -630,37 +722,74 @@ func (l *RequestLog) pruneLocked() error {
 	now := time.Now()
 	l.lastPrune = now
 	cutoff := now.Add(-l.retention)
+	if l.mem {
+		l.buf, _ = keepLinesInPlace(l.buf, cutoff)
+		l.size = int64(len(l.buf))
+		l.oldest = plausibleTime(firstLineTime(l.buf))
+		return nil
+	}
 	data, err := readFile(l.path)
 	if err != nil {
 		return err
 	}
-	// Fast path: check the first line's timestamp.
-	if t := firstLineTime(data); !t.IsZero() && t.After(cutoff) {
+	// Fast path: the first line is recent, so the file is too.
+	if t := plausibleTime(firstLineTime(data)); !t.IsZero() && t.After(cutoff) {
 		l.oldest = t
 		return nil
 	}
-	var keep []byte
-	for len(data) > 0 {
-		idx := bytes.IndexByte(data, '\n')
-		var line []byte
-		if idx < 0 {
-			line, data = data, nil
-		} else {
-			line, data = data[:idx], data[idx+1:]
-		}
-		if len(line) == 0 {
-			continue
-		}
-		if t := lineTime(line); !t.IsZero() && t.After(cutoff) {
-			keep = append(keep, line...)
-			keep = append(keep, '\n')
-		}
+	keep, dropped := keepLinesInPlace(data, cutoff)
+	if dropped == 0 {
+		// Nothing expired: leave the file alone (no write for a no-op prune).
+		l.oldest = plausibleTime(firstLineTime(keep))
+		return nil
 	}
 	return l.rewriteLocked(keep)
 }
 
+// keepLinesInPlace keeps the lines that are not expired (see keepLine), moving
+// them to the front of data. It returns the kept prefix and how many lines were
+// dropped. Only the buffer it is given is used; no second copy is made.
+func keepLinesInPlace(data []byte, cutoff time.Time) ([]byte, int) {
+	w, dropped := 0, 0
+	for r := 0; r < len(data); {
+		next := len(data)
+		end := len(data)
+		if i := bytes.IndexByte(data[r:], '\n'); i >= 0 {
+			end = r + i
+			next = end + 1
+		}
+		line := data[r:end]
+		switch {
+		case len(line) == 0:
+		case keepLine(line, cutoff):
+			w += copy(data[w:], data[r:next])
+		default:
+			dropped++
+		}
+		r = next
+	}
+	return data[:w], dropped
+}
+
+// keepLine reports whether a record survives retention. A record whose time
+// is unknown (zero, or before plausibleYear) is kept: it leaves only through
+// the size cap, so a clock that was wrong at boot cannot empty the log.
+func keepLine(line []byte, cutoff time.Time) bool {
+	t := lineTime(line)
+	return plausibleTime(t).IsZero() || t.After(cutoff)
+}
+
 // trimLocked rewrites the file keeping only the most recent half of the cap.
 func (l *RequestLog) trimLocked() error {
+	if l.mem {
+		// In place: the newest half moves to the front, so no second buffer
+		// is allocated and the cost is paid once per half cap of appends.
+		n := copy(l.buf, trimKeep(l.buf, l.capLocked()/2))
+		l.buf = l.buf[:n]
+		l.size = int64(n)
+		l.oldest = plausibleTime(firstLineTime(l.buf))
+		return nil
+	}
 	data, err := readFile(l.path)
 	if err != nil {
 		return err
@@ -692,6 +821,27 @@ func trimKeep(data []byte, keepBytes int64) []byte {
 // an error before that leaves appends working. If the reopen fails after the
 // rename, l.f stays nil and ensureOpenLocked retries on the next append.
 func (l *RequestLog) rewriteLocked(keep []byte) error {
+	if err := l.writeAtomicLocked(keep); err != nil {
+		return err
+	}
+	if l.f != nil {
+		// The rewritten file is already committed; the old handle is replaced below.
+		_ = l.f.Close()
+	}
+	var err error
+	l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		l.f = nil
+	}
+	l.size = int64(len(keep))
+	l.oldest = plausibleTime(firstLineTime(keep))
+	return err
+}
+
+// writeAtomicLocked replaces the file with keep via a synced temp file and a
+// rename. It leaves the handle and the counters alone, so a failure at any
+// step leaves the log as it was.
+func (l *RequestLog) writeAtomicLocked(keep []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(l.path), filepath.Base(l.path)+".rewrite-*")
 	if err != nil {
 		return err
@@ -717,17 +867,7 @@ func (l *RequestLog) rewriteLocked(keep []byte) error {
 		return err
 	}
 	committed = true
-	if l.f != nil {
-		// The rewritten file is already committed; the old handle is replaced below.
-		_ = l.f.Close()
-	}
-	l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
-	if err != nil {
-		l.f = nil
-	}
-	l.size = int64(len(keep))
-	l.oldest = firstLineTime(keep)
-	return err
+	return nil
 }
 
 // readAllLines returns all non-empty JSONL lines (newest first, capped at n
@@ -735,19 +875,28 @@ func (l *RequestLog) rewriteLocked(keep []byte) error {
 func (l *RequestLog) readAllLines(n int) ([][]byte, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	f, err := os.Open(l.path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 64<<20)
+	return l.readAllLinesLocked(n)
+}
+
+// readAllLinesLocked reads from whichever backend is active, newest first.
+func (l *RequestLog) readAllLinesLocked(n int) ([][]byte, error) {
 	var lines [][]byte
-	for sc.Scan() {
-		lines = append(lines, append([]byte(nil), sc.Bytes()...))
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
+	if l.mem {
+		lines = splitLines(l.buf)
+	} else {
+		f, err := os.Open(l.path)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = f.Close() }()
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64*1024), 64<<20)
+		for sc.Scan() {
+			lines = append(lines, append([]byte(nil), sc.Bytes()...))
+		}
+		if err := sc.Err(); err != nil {
+			return nil, err
+		}
 	}
 	if n > 0 && len(lines) > n {
 		lines = lines[len(lines)-n:]
@@ -757,6 +906,23 @@ func (l *RequestLog) readAllLines(n int) ([][]byte, error) {
 		lines[i], lines[j] = lines[j], lines[i]
 	}
 	return lines, nil
+}
+
+// splitLines copies the non-empty lines of data.
+func splitLines(data []byte) [][]byte {
+	var lines [][]byte
+	for len(data) > 0 {
+		line := data
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line, data = data[:i], data[i+1:]
+		} else {
+			data = nil
+		}
+		if len(line) > 0 {
+			lines = append(lines, append([]byte(nil), line...))
+		}
+	}
+	return lines
 }
 
 // Recent returns the last n records (newest first).
@@ -789,9 +955,29 @@ func (l *RequestLog) RecentRaw(n int) ([]map[string]any, error) {
 		if err := json.Unmarshal(ln, &m); err != nil {
 			continue // tolerate partial/corrupt lines
 		}
+		expandGzBody(m)
 		out = append(out, m)
 	}
 	return out, nil
+}
+
+// expandGzBody turns a stored requestGz (base64 of gzip) back into requestJson
+// (base64 of the plain body), the shape exports have always had.
+func expandGzBody(m map[string]any) {
+	g, ok := m["requestGz"].(string)
+	if !ok {
+		return
+	}
+	delete(m, "requestGz")
+	gz, err := base64.StdEncoding.DecodeString(g)
+	if err != nil {
+		return
+	}
+	raw, err := gunzipBytes(gz)
+	if err != nil {
+		return
+	}
+	m["requestJson"] = base64.StdEncoding.EncodeToString(raw)
 }
 
 // Close flushes and closes the log file.
@@ -826,6 +1012,12 @@ func (l *RequestLog) SetRetention(d time.Duration) {
 func (l *RequestLog) Purge() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.mem {
+		l.buf = nil
+		l.size = 0
+		l.oldest = time.Time{}
+		return nil
+	}
 	return l.rewriteLocked(nil)
 }
 
