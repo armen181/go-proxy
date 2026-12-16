@@ -133,6 +133,24 @@ Out of scope: a compromised user account on the same machine (it can read
   closed" with the session length.
 - **Terminal limits.** At most 4 terminals open at once; a terminal closes after
   30 minutes with no traffic in either direction.
+- **PC actions need a web login.** Install, update, connect, disconnect, the web
+  UI settings, the job log and the web UI password are web login only. Phone
+  (device) tokens get 403. Actions run only the fixed scripts GoProxy has, over
+  `sh -s`.
+- **Web UI password.** opencode's web UI on a PC is protected by a password that
+  GoProxy generates or you set. The password travels only as the content of
+  `service.json` (written through a quoted heredoc, mode 600), never on a command
+  line. It is stored in `config.json` next to the account keys, so it is
+  encrypted when a config password is set and plaintext only in development mode.
+  It is never returned by the PC list or by a single PC's read, never logged, and
+  never appears in job output. The only route that returns it is
+  `POST /api/machines/{id}/webui/password`, after the admin password re-check.
+- **Web UI on the local network.** Turning it on lets anyone on the LAN who has
+  the password run commands on that PC as the user that runs opencode. Keep it off
+  unless needed, and rotate the password when it is no longer needed.
+- **Connect edits the PC's opencode files.** It approves only the sign-in code
+  its own command printed, removes only the `goproxy` provider block from `.json`
+  files after a backup, and never edits `.jsonc` files.
 - To revoke GoProxy's access to a PC, remove its line from `authorized_keys`
   (or use **Remove** with the key option in the web UI).
 

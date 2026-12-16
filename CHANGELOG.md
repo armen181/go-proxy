@@ -104,6 +104,17 @@ Commit subjects are the detailed record: `git log --oneline`.
 - Admin API: `POST /api/machines/{id}/terminal-ticket` (web login only) and the
   websocket `GET /api/machines/{id}/terminal?ticket=…`.
 - Docs: `docs/runbook.md` section 4a, `docs/API.md`, `SECURITY.md` (Remote PCs).
+- Set up opencode on a PC from its page, as jobs with a live log: Install,
+  Update, Connect (signs the PC in to GoProxy and approves only its own sign-in
+  code), Disconnect (signs out and revokes GoProxy's tokens for it).
+- Connect removes the old hand-made `goproxy` provider block from the PC's
+  `.json` config files after writing a backup. `.jsonc` files are never edited;
+  GoProxy names the lines to remove.
+- opencode's web UI on a PC can be turned on for the local network with a
+  generated or chosen password. The password is kept in `config.json` and is
+  shown only after a password re-check.
+- Admin API: `/api/machines/{id}/actions/*`, `/webui`, `/jobs/{jobId}` and
+  `/webui/password` (web login only), and a `machine.job` SSE event.
 
 ### Phase 4: structure and performance
 

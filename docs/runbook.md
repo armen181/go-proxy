@@ -188,6 +188,7 @@ clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
 | `/api/machines`, `/api/machines/{id}`, `/api/machines/ssh-key` | Remote PCs: list and read (device tokens allowed); add, rename, remove (web login only) |
 | `/api/machines/{id}/hostkey`, `/api/machines/{id}/install-key`, `/api/machines/{id}/check` | Remote PCs: confirm host key, install GoProxy's key, check status (web login only) |
 | `/api/machines/{id}/terminal-ticket`, `/api/machines/{id}/terminal` | Remote PCs: terminal ticket (web login only) and the terminal websocket (ticket only) |
+| `/api/machines/{id}/actions/{action}`, `/api/machines/{id}/webui`, `/api/machines/{id}/webui/password`, `/api/machines/{id}/jobs/{jobId}` | Remote PCs: opencode install, update, connect, disconnect; web UI settings and password; job status (web login only) |
 | `/api/stats`, `/api/stats/timeseries`, `/api/stats/series`, `/api/stats/failed`, `/api/stats/providers`, `/api/stats/providers/requests` | statistics |
 | `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/aging/purge` | actions |
 | `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import |
@@ -258,8 +259,124 @@ Each PC has an activity log (newest first) with the action, the result and a
 short detail. It never contains passwords, keys or script output. The log is in
 memory and is lost on restart.
 
-The opencode, Web UI and Usage sections of a PC are placeholders for now and
-are "Coming in a later update". The terminal is described below.
+The opencode, Web UI and Usage sections of a PC are described in the next
+subsection. The terminal is described after it.
+
+### Set up opencode on a PC from GoProxy
+
+A PC's page has actions for opencode. Each one runs as a job: the page shows a
+live log of the job's lines and the result. Only Linux and macOS are supported.
+Only a web login can start an action; phone (device) tokens get 403. One action
+runs at a time per PC. A second one is refused with "another action is running
+on this PC" until the first ends. Actions on different PCs run in parallel.
+
+**Install.** Runs `curl -fsSL https://opencode.ai/install | bash` on the PC
+(time limit 5 minutes), then checks the PC and shows the opencode version.
+
+**Update.** Runs `opencode upgrade` on the PC (time limit 5 minutes). It needs
+opencode to be installed already.
+
+**Connect.** Signs opencode on the PC in to GoProxy, so the PC uses GoProxy
+without a copied key (time limit 2 minutes). GoProxy:
+
+1. finds the opencode binary: `~/.opencode/bin/opencode` first, then `opencode`
+   on the PC's `PATH`;
+2. runs `opencode auth login opencode --method device` on the PC, with the
+   GoProxy address as its server (`<GoProxy address>/console`);
+3. reads the one-time code that command prints and approves that code for the
+   PC's GoProxy user. It approves no other pending sign-in, so a sign-in you
+   started elsewhere stays pending;
+4. removes the old hand-made `goproxy` provider block from the PC's opencode
+   config (details below).
+
+The PC's GoProxy user is named `opencode on <PC name>`. It is created the first
+time and reused after that. If the sign-in fails after the approval, the user's
+sign-in tokens are revoked, so a retry starts clean.
+
+**Disconnect.** Runs `opencode auth logout` on the PC for the sign-in labelled
+with your workspace name, then revokes the PC's GoProxy sign-in tokens (time
+limit 30 seconds). Use it to stop a PC from using GoProxy. It does not remove
+opencode.
+
+**What Connect changes on the PC:**
+
+- It runs the opencode sign-in command above. This writes opencode's own sign-in
+  credential on the PC. Disconnect removes it.
+- In `${XDG_CONFIG_HOME:-~/.config}/opencode/`, it looks at `opencode.json`,
+  `opencode.jsonc` and `config.json`. For each `.json` file that has a
+  `provider.goproxy` block, it:
+  - writes a backup next to it, named `<file>.bak-goproxy-<YYYYMMDD-HHMMSS>`
+    (mode 600), before any change;
+  - removes only the `goproxy` member and keeps every other byte of the file, such
+    as other providers and key order;
+  - writes the file through a temporary file and a rename, so it is never half
+    written.
+- The model ids of the old `goproxy` block are copied into GoProxy's
+  **Show in opencode** list, but only while that list has never been set. Later
+  changes to the list in GoProxy are not overwritten.
+- It never edits a `.jsonc` file, because removing a block safely would mean
+  rewriting its comments. If a `.jsonc` file still has a `goproxy` block, the job
+  log names the file and asks you to remove the block by hand.
+
+**Web UI.** opencode can serve its web UI from a background service on the PC.
+The **Web UI** section of a PC turns it on or off:
+
+- **Reachable from the local network** writes `hostname` `0.0.0.0` (on) or
+  `127.0.0.1` (off) into the service settings file
+  `${XDG_CONFIG_HOME:-~/.config}/opencode/service.json`. The **port** is kept
+  unless you change it; the default is `49374`. The **password** is kept unless you
+  rotate it. Other keys in `service.json` are kept.
+- GoProxy writes the file itself, with mode 600. The password is never put on a
+  command line, so it does not show in the PC's process list or shell history.
+- Then GoProxy restarts the service (`opencode service restart`).
+- **Show password** asks for the admin password again if the last entry is more
+  than 10 minutes old, the same as the terminal. **New password** creates a
+  new random password of 20 letters and digits.
+- GoProxy never shows the password in the PC list or in job logs.
+
+> **Risk.** Anyone with the web UI password can run commands on that PC as the
+> user that runs opencode. Turn the web UI on the local network only when you
+> need it, use a password you generated, and turn it off again when you are done.
+
+The **Usage** section shows the PC's GoProxy user, its requests and tokens for
+today and its cost for the week, from the existing per-user statistics. It also
+has **Revoke sign-in** (the same as `/api/users/{id}/console-revoke`) and
+**Reconnect** (runs Connect again).
+
+**Requirement for Connect: the PC must reach GoProxy.** The address GoProxy gives
+the PC is, in order:
+
+1. the opencode address in **Settings → opencode** if you set one;
+2. the proxy's bind address, if the proxy listens on one specific address;
+3. this computer's address on the network route to that PC.
+
+The proxy listens on `127.0.0.1` by default. A PC on the local network cannot
+reach that address. Either make the proxy listen on the LAN (`proxyBind`, which
+needs an admin password or token, see section 2) or set the address in **Settings
+→ opencode**. Otherwise Connect stops with "this PC cannot reach GoProxy" and
+changes nothing.
+
+**Troubleshooting**
+
+- **"this PC cannot reach GoProxy".** See the requirement above. Check that the
+  PC can open `http://<GoProxy address>:4880/healthz` (the default proxy port).
+- **"opencode is not installed; use Install first".** Run Install, or install
+  opencode on the PC yourself and check again.
+- **Two opencode installs.** If the PC has opencode both in `~/.opencode/bin` and
+  elsewhere on its `PATH`, GoProxy uses `~/.opencode/bin/opencode`. Remove the other
+  install, or make sure the one you want is in `~/.opencode/bin`.
+- **"the sign-in code is not pending" or "could not approve the sign-in".** The
+  sign-in took too long or was already used. Press Connect again.
+- **"sign-in did not print a code".** opencode did not start a sign-in. Run
+  `opencode auth login opencode --method device` on the PC yourself and read its
+  output.
+- **A `.jsonc` file still has the goproxy block.** GoProxy does not edit `.jsonc`
+  files. Open the file named in the job log and delete the `goproxy` block by hand.
+- **Job log lines are missing.** GoProxy hides any line that looks like it
+  contains a password, token or secret. Only the last 100 lines are kept.
+- **The job is still running.** Install and Update can take up to 5 minutes. The
+  page shows the job until it ends. A second action on the same PC is refused
+  with 409 until then.
 
 ### Terminal
 

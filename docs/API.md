@@ -125,6 +125,26 @@ device token gets 403 `{"error":"web login required"}`.
 | `/api/machines/{id}/check` | POST | 403 | run the status check now and return the result |
 | `/api/machines/{id}/terminal-ticket` | POST | 403 | get a one-time terminal ticket: `{"password"?, "cols"?, "rows"?}`; the password is needed when the web login's last password entry is over 10 minutes old |
 | `/api/machines/{id}/terminal?ticket=…` | GET (websocket) | ticket only | the PC's login shell; the ticket is the only credential |
+| `/api/machines/{id}/actions/{install\|update\|connect\|disconnect}` | POST | 403 | start an opencode action as a job; answers 202 `{"jobId"}`, or 409 when another action is running on that PC |
+| `/api/machines/{id}/webui` | POST | 403 | start a job that turns the PC's opencode web UI on the local network on or off: `{"lan", "port"?, "rotatePassword"?}`; answers 202 `{"jobId"}` |
+| `/api/machines/{id}/jobs/{jobId}` | GET | 403 | one job: `{"job"}` with `done`, `ok`, `error` and the last 100 output lines (secret-looking lines removed) |
+| `/api/machines/{id}/webui/password` | POST | 403 | read the web UI password GoProxy set on the PC: `{"password"?}`; the same recent-password re-check as the terminal; answers `{"password"}` |
+
+Notes on the PC actions:
+
+- The action, web UI and job routes are web login only. The operator admin
+  token also works; a device token gets 403.
+- Actions on one PC run one at a time. A second start while one runs gets 409.
+  Different PCs run in parallel.
+- Job output is not in the SSE stream. Each new output line, and the end of the
+  job, sends a `machine.job` event with `machineId`, `jobId` and `done`/`ok`
+  (on the end only). Fetch the lines with the job route.
+- The web UI password is sent in the JSON body of `webui/password` only, never in
+  the URL. It is returned only by that route, after the re-check. It is never
+  returned by `GET /api/machines` or `GET /api/machines/{id}`, and never appears in
+  job lines.
+- `POST /api/machines/{id}/webui` sends the password only as file content to the
+  PC, never on a command line. Its answer contains no password.
 
 Notes:
 
