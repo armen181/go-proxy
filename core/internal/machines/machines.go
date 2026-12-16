@@ -412,7 +412,7 @@ func (s *Service) statusOf(ctx context.Context, m config.Machine) Status {
 	if err != nil {
 		return Status{Error: err.Error()}
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	sctx, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
 	res, err := c.Run(sctx, StatusScript)
@@ -492,7 +492,7 @@ func (s *Service) removeKey(ctx context.Context, m config.Machine) error {
 	if err != nil {
 		return err
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	rctx, cancel := context.WithTimeout(ctx, installTimeout)
 	defer cancel()
 	res, err := c.Run(rctx, removeKeyScriptFor(line))
