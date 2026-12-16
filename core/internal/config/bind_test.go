@@ -36,3 +36,44 @@ func TestEffectiveAdminBindWarningNamesAdminBind(t *testing.T) {
 		t.Fatal(b, w)
 	}
 }
+
+func TestContainerBindWarningOnlyForLoopback(t *testing.T) {
+	if w := ContainerBindWarning("0.0.0.0", "0.0.0.0"); w != "" {
+		t.Fatalf("no warning expected for LAN binds, got %q", w)
+	}
+	w := ContainerBindWarning("127.0.0.1", "0.0.0.0")
+	if w == "" {
+		t.Fatalf("loopback proxyBind in a container must warn")
+	}
+	if strings.Contains(w, "\n") {
+		t.Fatalf("warning must be one line: %q", w)
+	}
+	for _, want := range []string{"settings.proxyBind", "0.0.0.0", "not reachable"} {
+		if !strings.Contains(w, want) {
+			t.Fatalf("warning %q lacks %q", w, want)
+		}
+	}
+	if w := ContainerBindWarning("0.0.0.0", "localhost"); !strings.Contains(w, "settings.adminBind") {
+		t.Fatalf("loopback adminBind must be named, got %q", w)
+	}
+}
+
+func TestApplyContainerDefaultsSetsLANBindsAndToken(t *testing.T) {
+	cfg := New()
+	if err := cfg.ApplyContainerDefaults(); err != nil {
+		t.Fatalf("ApplyContainerDefaults: %v", err)
+	}
+	if cfg.Settings.ProxyBind != "0.0.0.0" || cfg.Settings.AdminBind != "0.0.0.0" {
+		t.Fatalf("binds = %q %q, want 0.0.0.0", cfg.Settings.ProxyBind, cfg.Settings.AdminBind)
+	}
+	tok := cfg.Settings.ProxyToken
+	if len(tok) != 48 {
+		t.Fatalf("proxyToken length = %d, want 48 hex chars", len(tok))
+	}
+	if err := cfg.ApplyContainerDefaults(); err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	if cfg.Settings.ProxyToken != tok {
+		t.Fatalf("an existing proxyToken must not be replaced")
+	}
+}

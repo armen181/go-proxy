@@ -139,12 +139,27 @@ func run() error {
 	if err := checkDataDirPerms(*dataDir, log.Printf); err != nil {
 		log.Printf("WARN data dir permissions: %v", err)
 	}
+	inContainer := containerMode()
+	if inContainer {
+		if err := seedContainerAdmin(*dataDir); err != nil {
+			return err
+		}
+	}
 	cfg, created, err := config.LoadOrCreate(*configPath, *password)
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 	if created {
 		log.Printf("created default config at %s", *configPath)
+	}
+	if inContainer {
+		if created {
+			if err := cfg.ApplyContainerDefaults(); err != nil {
+				return err
+			}
+		} else if w := config.ContainerBindWarning(cfg.Settings.ProxyBind, cfg.Settings.AdminBind); w != "" {
+			log.Print(w)
+		}
 	}
 	if *password == "" {
 		log.Printf("WARN config is stored in plaintext; pass --password-file (or GOPROXY_PASSWORD) to encrypt it")
@@ -181,13 +196,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if token == "" {
+	// In the container there is no sidecar: stdin is /dev/null or a pipe, and
+	// the admin login comes from admin-credentials.json.
+	if token == "" && !inContainer {
 		token, err = readTokenFromStdin()
 		if err != nil {
 			return err
 		}
 	}
-	if token == "" {
+	if token == "" && !inContainer {
 		return fmt.Errorf("no --admin-token provided and stdin is a terminal; pass --admin-token or pipe it via stdin")
 	}
 

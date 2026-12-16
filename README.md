@@ -36,6 +36,9 @@ Requirements: Go 1.24 (see `core/go.mod`).
 Add accounts in the **Accounts** view. Each account has a provider, a key and
 an enabled flag.
 
+To run GoProxy as a container on a PC or a Raspberry Pi, see
+[`docs/docker.md`](docs/docker.md).
+
 ## Point opencode at the proxy
 
 Add this once to `~/.config/opencode/opencode.json`:

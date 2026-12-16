@@ -6,6 +6,12 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 ## Unreleased
 
+### Docker
+
+- GoProxy runs as a container (`docker/goproxy-docker.sh up`): one image for PC
+  and Raspberry Pi, all state in `docker/data`, first admin password from
+  `docker/.env`, and `docs/docker.md` for setup, import and updates.
+
 ### Models in opencode
 
 - Open-Design models offer the thinking efforts of the same model in the

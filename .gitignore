@@ -22,6 +22,10 @@ auth.txt
 request_bodies.log
 
 
+# --- container runtime (docker/): state volume and per-machine env ---
+docker/data/
+docker/.env
+
 # --- misc ---
 *.log
 .DS_Store

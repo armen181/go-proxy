@@ -47,6 +47,10 @@ type DockerManager struct {
 	status    map[string]*Status
 	logger    *log.Logger
 	globalVPN *config.GlobalVPNConfig
+	// container is set when the daemon runs in the GoProxy image
+	// (GOPROXY_CONTAINER=1). The host's /data is then not visible to the
+	// docker daemon, so the account files are copied in with docker cp.
+	container bool
 	// execFn allows tests to stub docker invocations (nil = real exec).
 	execFn func(ctx context.Context, args ...string) ([]byte, error)
 }
@@ -61,10 +65,45 @@ func NewDockerManager(dir string, logger *log.Logger) *DockerManager {
 		logger = log.New(os.Stderr, "vpn-docker: ", log.LstdFlags)
 	}
 	return &DockerManager{
-		dir:    dir,
-		status: make(map[string]*Status),
-		logger: logger,
+		dir:       dir,
+		status:    make(map[string]*Status),
+		logger:    logger,
+		container: os.Getenv("GOPROXY_CONTAINER") == "1",
 	}
+}
+
+// startContainerLocked creates and starts the VPN container and returns the
+// docker output (the container id). Outside the GoProxy image the account dir
+// is bind-mounted read-only at /ovpn. Inside it the files are copied with
+// docker cp before start, straight from the account dir (no temp file).
+func (m *DockerManager) startContainerLocked(ctx context.Context, name, vpnDir string) ([]byte, error) {
+	if !m.container {
+		return m.dockerExec(ctx, "run", "-d",
+			"--name", name,
+			"--cap-add=NET_ADMIN",
+			"--device", "/dev/net/tun",
+			"-p", "127.0.0.1:0:1080",
+			"-v", vpnDir+":/ovpn:ro",
+			dockerImage)
+	}
+	out, err := m.dockerExec(ctx, "create",
+		"--name", name,
+		"--cap-add=NET_ADMIN",
+		"--device", "/dev/net/tun",
+		"-p", "127.0.0.1:0:1080",
+		dockerImage)
+	if err != nil {
+		return out, err
+	}
+	if cpOut, err := m.dockerExec(ctx, "cp", vpnDir+"/.", name+":/ovpn"); err != nil {
+		_, _ = m.dockerExec(ctx, "rm", "-f", name)
+		return cpOut, fmt.Errorf("copy vpn files into %s: %w", name, err)
+	}
+	if startOut, err := m.dockerExec(ctx, "start", name); err != nil {
+		_, _ = m.dockerExec(ctx, "rm", "-f", name)
+		return startOut, fmt.Errorf("start %s: %w", name, err)
+	}
+	return out, nil
 }
 
 // SetGlobalVPN updates the global VPN config (copy). Thread-safe.
@@ -403,15 +442,7 @@ func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPN
 	}
 	_ = m.removeContainerLocked(ctx, ref.ID)
 
-	args := []string{"run", "-d",
-		"--name", name,
-		"--cap-add=NET_ADMIN",
-		"--device", "/dev/net/tun",
-		"-p", "127.0.0.1:0:1080",
-		"-v", vpnDir + ":/ovpn:ro",
-		dockerImage,
-	}
-	out, err := m.dockerExec(ctx, args...)
+	out, err := m.startContainerLocked(ctx, name, vpnDir)
 	if err != nil {
 		return fmt.Errorf("docker run %s: %s: %w", name, strings.TrimSpace(string(out)), err)
 	}
@@ -459,7 +490,7 @@ func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPN
 				m.logger.Printf("vpn-docker: %s AUTH_FAILED detected (%s), retrying once after 3.5s", name, tmp.Error)
 				_ = m.removeContainerLocked(ctx, ref.ID)
 				time.Sleep(3500 * time.Millisecond)
-				retryOut, retryErr := m.dockerExec(ctx, "run", "-d", "--name", name, "--cap-add=NET_ADMIN", "--device", "/dev/net/tun", "-p", "127.0.0.1:0:1080", "-v", vpnDir+":/ovpn:ro", dockerImage)
+				retryOut, retryErr := m.startContainerLocked(ctx, name, vpnDir)
 				if retryErr == nil {
 					cid2 := strings.TrimSpace(string(retryOut))
 					if cid2 == "" {
