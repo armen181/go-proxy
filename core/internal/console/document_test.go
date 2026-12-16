@@ -1,0 +1,81 @@
+package console
+
+import (
+	"encoding/json"
+	"os"
+	"reflect"
+	"testing"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+)
+
+func TestFilterModels(t *testing.T) {
+	all := []Model{{ID: "a"}, {ID: "b"}, {ID: "c"}}
+
+	if got := FilterModels(config.OpencodeSettings{}, all); len(got) != 3 {
+		t.Fatalf("ModelsSet false: got %d models, want all 3", len(got))
+	}
+	if got := FilterModels(config.OpencodeSettings{ModelsSet: true}, all); len(got) != 0 {
+		t.Fatalf("ModelsSet true and empty: got %d models, want 0", len(got))
+	}
+	got := FilterModels(config.OpencodeSettings{ModelsSet: true, Models: []string{"c", "a"}}, all)
+	if len(got) != 2 || got[0].ID != "a" || got[1].ID != "c" {
+		t.Fatalf("selected = %v, want catalog order [a c]", got)
+	}
+}
+
+func goldenModels() []Model {
+	return []Model{
+		{
+			ID: "model-a", Name: "Model A", Context: 200000, Output: 8000,
+			InputUSD: 0.5, OutputUSD: 2, CacheReadUSD: 0.1, CacheWriteUSD: 0.625,
+			Tools: true, Efforts: []string{"low", "high"},
+		},
+		{
+			ID: "model-b", Name: "Model B", Context: 128000,
+			Vision: true,
+		},
+	}
+}
+
+// normalize round-trips a value through JSON so that Go types (for example
+// []string) compare equal to what decoding the golden file produces.
+func normalize(t *testing.T, v any) any {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestConfigDocumentGolden(t *testing.T) {
+	got := ConfigDocument(config.OpencodeSettings{}.Resolved(), "http://gp.test:4880", goldenModels())
+
+	raw, err := os.ReadFile("testdata/config_document.golden.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want any
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatalf("golden file: %v", err)
+	}
+	if g := normalize(t, got); !reflect.DeepEqual(g, want) {
+		gb, _ := json.MarshalIndent(g, "", "  ")
+		t.Fatalf("config document differs from golden file; got:\n%s", gb)
+	}
+}
+
+func TestConfigDocumentOmitsZeroFields(t *testing.T) {
+	doc := normalize(t, ConfigDocument(config.OpencodeSettings{}.Resolved(), "http://gp.test", []Model{{ID: "free", Name: "Free"}}))
+	model := doc.(map[string]any)["providers"].(map[string]any)["goproxy"].(map[string]any)["models"].(map[string]any)["free"].(map[string]any)
+	for _, key := range []string{"limit", "cost", "variants"} {
+		if _, ok := model[key]; ok {
+			t.Fatalf("model has %q, want it omitted: %v", key, model)
+		}
+	}
+}
