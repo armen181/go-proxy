@@ -374,6 +374,7 @@
   .settings-card[data-sec="set:proxy"] { order: 11; }
   .settings-card[data-sec="set:opencode"] { order: 12; }
   .settings-card[data-sec="set:api-tokens-phone-app"] { order: 13; }
+  .settings-card[data-sec="set:screenshots"] { order: 14; }
   .set-group[data-grp="accounts"] { order: 20; }
   .settings-card[data-sec="set:switching"] { order: 21; }
   .settings-card[data-sec="set:global-vpn"] { order: 22; }

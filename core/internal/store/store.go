@@ -134,6 +134,11 @@ type RequestRecord struct {
 	// ToolResultBytesSaved is the estimated input bytes removed from the
 	// body by tool-result aging.
 	ToolResultBytesSaved int64 `json:"toolResultBytesSaved,omitempty"`
+	// ImagesShrunk is the number of screenshots replaced by a smaller version
+	// in this request's forwarded body (settings.shrinkImages). 0 = none.
+	ImagesShrunk int `json:"imagesShrunk,omitempty"`
+	// ImageBytesSaved is the decoded image bytes removed by shrinking.
+	ImageBytesSaved int64 `json:"imageBytesSaved,omitempty"`
 	// SessionID / ParentSessionID are the opencode session headers
 	// (x-opencode-session-id / x-opencode-parent-session-id) when present.
 	SessionID       string `json:"sessionId,omitempty"`

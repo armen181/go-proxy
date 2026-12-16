@@ -46,6 +46,7 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/usagepool/` | pool meters and per-model budgets from account quota windows (opencode usage) |
 | `core/internal/vpn/` | per-account Docker VPN egress (NetNS code is legacy) |
 | `core/internal/vision/`, `aging/`, `notify/` | image bridge, tool-result aging, desktop notifications |
+| `core/internal/imageshrink/` | screenshot shrink before sending (`settings.shrinkImages`): JPEG/PNG rewrite of base64 images in request bodies, in-memory cache by SHA-256 |
 | `core/internal/stt/` | dictation support for the tray |
 | `docs/` | `architecture.md`, `runbook.md`, `API.md` (phone API), `adr/`, `design/`, `archive/` |
 | `goproxy.sh` | build, run, start, stop, status, logs, autostart |

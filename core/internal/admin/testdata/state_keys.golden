@@ -99,6 +99,7 @@ settings.redactEnabled
 settings.redactPatterns
 settings.redactReplacement
 settings.replayMaxBodiesMB
+settings.shrinkImages
 settings.switchThreshold
 time
 toolResultAging

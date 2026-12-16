@@ -13,6 +13,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/imageshrink"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/pricing"
 	"github.com/goproxy/goproxy-core/internal/sessions"
@@ -400,6 +401,21 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			if stats.Bridged {
 				rec.VisionEngine = stats.Engine
 			}
+		}
+	}
+
+	// 3h. Screenshot shrink (settings.shrinkImages): after the vision bridge
+	// and before Pick, so every retry and failover sends the same smaller
+	// body. The captured body (3f) keeps the original bytes. Off: no work.
+	if snap != nil && s.shrink != nil && imageshrink.ValidLevel(snap.Settings.ShrinkImages) {
+		t0 := time.Now()
+		shrunk, st, err := imageshrink.RewriteBody(ctx, body, snap.Settings.ShrinkImages, s.shrink)
+		if err == nil && st.Images > 0 {
+			log.Printf("proxy: shrank %d images for model %s: %d->%d image bytes in %dms",
+				st.Images, model, st.BytesBefore, st.BytesAfter, time.Since(t0).Milliseconds())
+			body = shrunk
+			rec.ImagesShrunk = st.Images
+			rec.ImageBytesSaved = st.Saved()
 		}
 	}
 

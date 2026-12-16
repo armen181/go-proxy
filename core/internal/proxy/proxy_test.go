@@ -40,6 +40,9 @@ type zenMock struct {
 	// bodies records the last request body per endpoint (for upstream
 	// verification, e.g. M4 redaction must not touch the forwarded body).
 	bodies map[string][]byte
+	// allBodies records every inference request body in arrival order
+	// (all attempts, not only the last one).
+	allBodies []string
 }
 
 type zenResult struct {
@@ -136,6 +139,7 @@ func (z *zenMock) handler() http.Handler {
 			b, _ := io.ReadAll(r.Body)
 			z.mu.Lock()
 			z.bodies[r.URL.Path] = b
+			z.allBodies = append(z.allBodies, r.URL.Path+" "+string(b))
 			z.mu.Unlock()
 		}
 		w.WriteHeader(res.status)

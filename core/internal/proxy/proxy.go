@@ -16,6 +16,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/imageshrink"
 	"github.com/goproxy/goproxy-core/internal/netguard"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/quota"
@@ -114,11 +115,17 @@ type Server struct {
 	// ocModels memoizes the opencode model list served to the console
 	// handler (see opencode_models.go).
 	ocModels opencodeModelCache
+	// shrink keeps the shrunk screenshots (settings.shrinkImages) in memory.
+	shrink *imageshrink.Cache
 }
+
+// shrinkCacheBytes is the memory limit of the screenshot shrink cache.
+const shrinkCacheBytes = 32 << 20
 
 // New builds the proxy server and its request handler.
 func New(opts Options) *Server {
-	s := &Server{opts: opts, started: time.Now(), Responses: NewResponseCapture()}
+	s := &Server{opts: opts, started: time.Now(), Responses: NewResponseCapture(),
+		shrink: imageshrink.NewCache(shrinkCacheBytes, 0)}
 	if opts.Console != nil {
 		s.SetConsole(opts.Console)
 	}
