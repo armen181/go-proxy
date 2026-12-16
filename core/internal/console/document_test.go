@@ -54,7 +54,7 @@ func normalize(t *testing.T, v any) any {
 }
 
 func TestConfigDocumentGolden(t *testing.T) {
-	got := ConfigDocument(config.OpencodeSettings{}.Resolved(), "http://gp.test:4880", goldenModels())
+	got := ConfigDocument(config.OpencodeSettings{}.Resolved(), "http://gp.test:4880", goldenModels(), config.DefaultHeaderTimeoutSec)
 
 	raw, err := os.ReadFile("testdata/config_document.golden.json")
 	if err != nil {
@@ -71,11 +71,22 @@ func TestConfigDocumentGolden(t *testing.T) {
 }
 
 func TestConfigDocumentOmitsZeroFields(t *testing.T) {
-	doc := normalize(t, ConfigDocument(config.OpencodeSettings{}.Resolved(), "http://gp.test", []Model{{ID: "free", Name: "Free"}}))
+	doc := normalize(t, ConfigDocument(config.OpencodeSettings{}.Resolved(), "http://gp.test", []Model{{ID: "free", Name: "Free"}}, config.DefaultHeaderTimeoutSec))
 	model := doc.(map[string]any)["providers"].(map[string]any)["goproxy"].(map[string]any)["models"].(map[string]any)["free"].(map[string]any)
 	for _, key := range []string{"limit", "cost", "variants"} {
 		if _, ok := model[key]; ok {
 			t.Fatalf("model has %q, want it omitted: %v", key, model)
 		}
+	}
+}
+
+func TestConfigDocumentHeaderTimeoutMilliseconds(t *testing.T) {
+	doc := normalize(t, ConfigDocument(config.OpencodeSettings{}.Resolved(), "http://gp.test", nil, 1200))
+	settings := doc.(map[string]any)["providers"].(map[string]any)["goproxy"].(map[string]any)["settings"].(map[string]any)
+	if got := settings["headerTimeout"]; got != float64(1200000) {
+		t.Fatalf("headerTimeout = %v, want 1200000 (ms)", got)
+	}
+	if got := settings["baseURL"]; got != "http://gp.test/v1" {
+		t.Fatalf("baseURL = %v: other settings must stay", got)
 	}
 }

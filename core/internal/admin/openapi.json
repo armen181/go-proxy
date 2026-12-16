@@ -8306,6 +8306,83 @@
         }
       }
     },
+    "/api/machines/{id}/header-timeout": {
+      "put": {
+        "tags": [
+          "machines"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "summary": "Choose a remote PC's wait for the first answer",
+        "operationId": "put_api_machines_id_header_timeout",
+        "description": "Stores how long opencode on this PC waits for the first answer (0 or null = the general value from Settings; otherwise 60 to 3600 seconds). A job then restarts opencode there and checks that the running opencode has the value in its provider settings. A PC that is offline, without opencode or not signed in keeps the value; it applies at the next start of opencode. Web login or operator token only; device tokens get 403.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "headerTimeoutSec"
+                ],
+                "properties": {
+                  "headerTimeoutSec": {
+                    "type": "integer",
+                    "nullable": true,
+                    "description": "Seconds: 0 or null for the general value, else 60 to 3600."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Value saved; a job applies it on the PC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "jobId": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "headerTimeoutSec missing or outside 60 to 3600"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Web login required"
+          },
+          "404": {
+            "description": "Unknown PC"
+          },
+          "409": {
+            "description": "Value saved, but another action is running on this PC"
+          }
+        }
+      }
+    },
     "/api/machines/{id}/models": {
       "get": {
         "tags": [

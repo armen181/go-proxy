@@ -2600,7 +2600,8 @@
 
     // Replacing the page takes the focus away; remember it for the Models
     // section, whose node is put back below.
-    var focused = mach.models && mach.models.node.contains(document.activeElement) ? document.activeElement : null;
+    var focused = mach.models && mach.models.node.contains(document.activeElement) ? document.activeElement :
+      (mach.wait && mach.wait.node.contains(document.activeElement) ? document.activeElement : null);
     el.innerHTML = html;
     var actList = $('.machine-activity', el);
     if (actList) actList.addEventListener('click', function (e) {
@@ -2611,6 +2612,7 @@
     });
     loadMachineMcpAccess(v.id);
     attachMachModels(v, focused);
+    attachMachWait(v, focused);
     // One handler on the holder: the panel inside is redrawn while a job runs.
     $('#mach-job-holder', el).addEventListener('click', function (e) {
       if (e.target.closest('[data-job-close]')) closeJobPanel();
@@ -2815,6 +2817,10 @@
       if (mach.models && mach.models.machineId === j.machineId) {
         mach.models.result = { ok: j.ok, text: j.ok ? (j.lines[j.lines.length - 1] || 'Saved.') : 'Saved in GoProxy, but not live: ' + (j.error || 'unknown error') };
       }
+    } else if (j.label === WAIT_JOB) {
+      if (mach.wait && mach.wait.machineId === j.machineId) {
+        mach.wait.result = { ok: j.ok, text: j.ok ? (j.lines[j.lines.length - 1] || 'Saved.') : 'Saved in GoProxy, but not live: ' + (j.error || 'unknown error') };
+      }
     } else if (mach.models && !mach.models.dirty) {
       mach.models = null; // a setup can change the list
     }
@@ -2869,6 +2875,7 @@
     if (!h) return;
     h.innerHTML = machJobHTML();
     if (mach.models) updateMachModelsBar(mach.models);
+    if (mach.wait) updateWaitBar(mach.wait);
     var log = $('.machine-job-log', h);
     if (log) log.scrollTop = log.scrollHeight;
   }
@@ -2906,7 +2913,8 @@
       (st.opencodeUntested && !st.opencodeTooOld ? ' <span class="badge badge-amber">untested version</span>' : '') + '</p>' +
       '<p class="setting-note">Setup OpenCode installs or updates opencode, connects it to GoProxy, sets its default model and turns on its web UI with your password.</p>' +
       '<div class="machine-btns">' + setup + '</div>' +
-      '<details class="machine-more"' + (mach.moreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' + btns + '</div></details></section>';
+      '<details class="machine-more"' + (mach.moreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' + btns + '</div></details>' +
+      '<div id="mach-wait-slot"></div></section>';
   }
 
   // confirmConnect asks first: connecting changes which account opencode uses
@@ -3075,6 +3083,116 @@
       startJobPoll();
       followJob();
     }).catch(function (e) { errShow('mm-err', mm.node, machineErrText(e, 'Could not save the models.')); });
+  }
+
+  // ---- Wait for the first answer ----
+
+  // The wait opencode gives the first answer, per PC: the same choices as the
+  // Settings card, with "Same as Settings" first. It is its own node, so a
+  // live repaint keeps a value the owner picked but has not saved.
+  var WAIT_JOB = 'Save wait for the first answer';
+  var WAIT_DEFAULT_SEC = 600;
+  var WAIT_CHOICES_SEC = [300, 600, 900, 1200, 1800];
+
+  // waitLabel says a wait in words: "10 minutes", "1 minute", "90 seconds".
+  function waitLabel(sec) {
+    if (sec % 60 === 0) return (sec / 60) + (sec === 60 ? ' minute' : ' minutes');
+    return sec + ' seconds';
+  }
+
+  // waitOptionsHTML lists the choices; a stored value that is not one of them
+  // is listed too. withSame adds "Same as Settings" first, as value 0.
+  function waitOptionsHTML(current, withSame, general) {
+    var secs = WAIT_CHOICES_SEC.slice();
+    if (current && secs.indexOf(current) < 0) secs.push(current);
+    secs.sort(function (a, b) { return a - b; });
+    var out = [];
+    if (withSame) out.push('<option value="0"' + (!current ? ' selected' : '') + '>Same as Settings (' + waitLabel(general) + ')</option>');
+    secs.forEach(function (sec) {
+      var label = waitLabel(sec) + (sec === WAIT_DEFAULT_SEC && !withSame ? ' (default)' : '');
+      out.push('<option value="' + sec + '"' + (current === sec ? ' selected' : '') + '>' + escapeHtml(label) + '</option>');
+    });
+    return out.join('');
+  }
+
+  function waitBlockHTML(mw) {
+    return '<div class="mach-wait" id="mach-wait">' +
+      '<div class="setting-label">Wait for the first answer<span class="setting-sub">How long opencode on this PC waits for a reply to start. opencode reads it when it starts.</span></div>' +
+      '<div class="machine-dlg-err" id="mw-err" hidden></div>' +
+      '<select class="field-select wait-select" id="mw-sel" aria-label="Wait for the first answer">' +
+      waitOptionsHTML(mw.picked, true, mw.general) + '</select>' +
+      '<div class="machine-btns"><button class="btn btn-primary btn-sm" id="mw-save" disabled>Save</button>' +
+      '<span class="mw-note">Saving restarts opencode on this PC; a prompt that is running there stops.</span></div>' +
+      '<div class="mm-result" id="mw-result" role="status" hidden></div></div>';
+  }
+
+  // attachWaitNode puts the wait control into the opencode section after a
+  // repaint, and fills in the stored value unless the owner has changed it.
+  function attachMachWait(v, focused) {
+    var slot = $('#mach-wait-slot', viewEl);
+    if (!slot) return;
+    var general = waitGeneralSec();
+    var mw = mach.wait;
+    if (!mw || mw.machineId !== v.id) {
+      mw = mach.wait = { machineId: v.id, v: v, general: general, stored: 0, picked: 0, dirty: false, result: null, node: document.createElement('div') };
+      mw.node.className = 'mach-wait-node';
+      mw.node.innerHTML = waitBlockHTML(mw);
+      wireWaitNode(mw);
+    }
+    mw.v = v;
+    mw.general = general;
+    mw.stored = v.headerTimeoutSec || 0;
+    if (!mw.dirty) mw.picked = mw.stored;
+    mw.dirty = mw.picked !== mw.stored;
+    // The node stays (its focus too); only its choices are redrawn when they change.
+    var sel = $('#mw-sel', mw.node), key = mw.general + '|' + mw.picked;
+    if (mw.optKey !== key) { sel.innerHTML = waitOptionsHTML(mw.picked, true, mw.general); mw.optKey = key; }
+    sel.value = String(mw.picked);
+    slot.appendChild(mw.node);
+    if (focused && mw.node.contains(focused)) focused.focus({ preventScroll: true });
+    updateWaitBar(mw);
+  }
+
+  // waitGeneralSec is the general wait from Settings (the default when unset).
+  function waitGeneralSec() {
+    return (state.opencode && state.opencode.headerTimeoutSec) || WAIT_DEFAULT_SEC;
+  }
+
+  function wireWaitNode(mw) {
+    var sel = $('#mw-sel', mw.node);
+    sel.addEventListener('change', function () {
+      mw.picked = parseInt(this.value, 10);
+      mw.dirty = mw.picked !== mw.stored;
+      errShow('mw-err', mw.node, '');
+      updateWaitBar(mw);
+    });
+    $('#mw-save', mw.node).addEventListener('click', function () { saveMachWait(mw); });
+  }
+
+  function updateWaitBar(mw) {
+    var node = mw.node;
+    var save = $('#mw-save', node), box = $('#mw-result', node);
+    if (!save || !box) return;
+    var j = mach.job;
+    var running = !!(j && !j.done && j.label === WAIT_JOB && j.machineId === mw.machineId);
+    save.disabled = !mw.dirty || machineBusy(mw.v);
+    var res = mw.dirty ? null : mw.result;
+    box.hidden = !running && !res;
+    box.className = 'mm-result' + (running || !res ? '' : res.ok ? ' mm-ok' : ' mm-bad');
+    box.innerHTML = running ? '<span class="machine-spin" aria-hidden="true"></span> ' + escapeHtml(j.lines[j.lines.length - 1] || 'Saving') + '…' :
+      res ? escapeHtml(res.text) : '';
+  }
+
+  function saveMachWait(mw) {
+    api.put(machinePath(mw.machineId, '/header-timeout'), { headerTimeoutSec: mw.picked }).then(function (res) {
+      mw.stored = mw.picked;
+      mw.dirty = false;
+      mw.result = null;
+      mach.job = { machineId: mw.machineId, jobId: res.jobId, label: WAIT_JOB, lines: [], done: false, ok: false, error: '' };
+      paintMachinePage();
+      startJobPoll();
+      followJob();
+    }).catch(function (e) { errShow('mw-err', mw.node, machineErrText(e, 'Could not save the wait.')); });
   }
 
   // ---- Web UI ----
@@ -6086,6 +6204,10 @@
       '<div class="setting-control"><input type="text" class="field-input" id="set-oc-provider" placeholder="goproxy" value="' + escapeHtml(oc.providerID || '') + '"></div></div>' +
       '<div class="setting-row"><div class="setting-label">Workspace name</div>' +
       '<div class="setting-control"><input type="text" class="field-input" id="set-oc-workspace" placeholder="GoProxy" value="' + escapeHtml(oc.workspaceName || '') + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Wait for the first answer' +
+      '<span class="setting-sub">How long opencode waits for a reply to start before it gives up. Raise it when requests are large, for example with many screenshots. opencode reads it when it starts.</span></div>' +
+      '<div class="setting-control"><select class="field-select wait-select" id="set-oc-wait" aria-label="Wait for the first answer">' +
+      waitOptionsHTML(oc.headerTimeoutSec || WAIT_DEFAULT_SEC, false, 0) + '</select></div></div>' +
       '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-oc-save">' + icon('check', 13) + ' Save opencode settings</button></div>' +
       '<div class="oc-connect"><div class="setting-label">Connect opencode by hand' +
       '<span class="setting-sub">Run this in a terminal on the other PC</span></div>' +
@@ -7932,7 +8054,8 @@
           providerID: $('#set-oc-provider').value.trim(),
           workspaceName: $('#set-oc-workspace').value.trim(),
           models: cur.models || [],
-          modelsSet: !!cur.modelsSet
+          modelsSet: !!cur.modelsSet,
+          headerTimeoutSec: parseInt($('#set-oc-wait').value, 10)
         }
       });
     });

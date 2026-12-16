@@ -4,7 +4,8 @@
       "name": "GoProxy",
       "package": "@ai-sdk/openai-compatible",
       "settings": {
-        "baseURL": "http://gp.test:4880/v1"
+        "baseURL": "http://gp.test:4880/v1",
+        "headerTimeout": 600000
       },
       "models": {
         "model-a": {

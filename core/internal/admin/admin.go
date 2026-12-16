@@ -232,6 +232,7 @@ func (s *Server) routes() http.Handler {
 	// route here needs a web login or the operator token.
 	mux.HandleFunc("/api/machines/{id}/actions/{action}", s.authWeb(s.handleMachineAction))
 	mux.HandleFunc("/api/machines/{id}/models", s.machinesRoute(s.handleMachineModels, s.handleMachineModelsSave))
+	mux.HandleFunc("/api/machines/{id}/header-timeout", s.authWeb(s.handleMachineHeaderTimeout))
 	mux.HandleFunc("/api/machines/{id}/webui", s.authWeb(s.handleMachineWebUI))
 	mux.HandleFunc("/api/machines/{id}/webui/password", s.authWeb(s.handleMachineWebUIPassword))
 	mux.HandleFunc("/api/machines/{id}/jobs/{jobId}", s.authWeb(s.handleMachineJob))

@@ -67,6 +67,9 @@ case "$*" in
   "api GET /api/session/active"*)
     if [ -f "$CTL/active" ]; then cat "$CTL/active"; else echo '{"data":{}}'; fi
     exit 0 ;;
+  "debug config"*)
+    if [ -f "$CTL/loaded" ]; then printf '{"provider":{"goproxy":{"settings":{"headerTimeout":%s}}}}\n' "$(cat "$CTL/served_timeout" 2>/dev/null || echo 600000)"; else echo '{}'; fi
+    exit 0 ;;
   upgrade*) exit 0 ;;
 esac
 exit 1

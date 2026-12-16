@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 )
@@ -27,10 +28,15 @@ type machineJSON struct {
 	// ConsoleUserID is the GoProxy user this PC's opencode signs in as;
 	// WebUILAN/WebUIPort are the web UI settings GoProxy last applied. The
 	// web UI password is never part of this view.
-	ConsoleUserID string     `json:"consoleUserID,omitempty"`
-	WebUILAN      bool       `json:"webUILAN"`
-	WebUIPort     int        `json:"webUIPort,omitempty"`
-	Status        statusJSON `json:"status"`
+	ConsoleUserID string `json:"consoleUserID,omitempty"`
+	WebUILAN      bool   `json:"webUILAN"`
+	WebUIPort     int    `json:"webUIPort,omitempty"`
+	// HeaderTimeoutSec is the PC's own wait for the first answer (0 = the
+	// general value). HeaderTimeoutEffectiveSec, set in the detail only, is
+	// the wait that applies.
+	HeaderTimeoutSec          int        `json:"headerTimeoutSec"`
+	HeaderTimeoutEffectiveSec int        `json:"headerTimeoutEffectiveSec,omitempty"`
+	Status                    statusJSON `json:"status"`
 }
 
 type pendingKeyJSON struct {
@@ -68,7 +74,7 @@ func machineView(v machines.View) machineJSON {
 		ID: v.ID, Name: v.Name, Host: v.Host, Port: v.Port, User: v.User,
 		AddedAt: v.AddedAt, Confirmed: v.Confirmed, Fingerprint: v.Fingerprint,
 		ConsoleUserID: v.ConsoleUserID, WebUILAN: v.WebUILAN, WebUIPort: v.WebUIPort,
-		Status: statusOf(v.Status),
+		HeaderTimeoutSec: v.HeaderTimeoutSec, Status: statusOf(v.Status),
 	}
 	if v.PendingKey != nil {
 		m.PendingKey = &pendingKeyJSON{Fingerprint: v.PendingKey.Fingerprint, Changed: v.PendingKey.Changed}
@@ -234,7 +240,9 @@ func (s *Server) handleMachineGet(w http.ResponseWriter, r *http.Request) {
 		}
 		log = append(log, activityJSON{Time: a.Time, Action: a.Action, Result: a.Result, Detail: detail})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"machine": machineView(v), "activity": log})
+	detail := machineView(v)
+	detail.HeaderTimeoutEffectiveSec = config.PCHeaderTimeoutSec(s.opts.Live.Get().Settings.Opencode, v.Machine)
+	writeJSON(w, http.StatusOK, map[string]any{"machine": detail, "activity": log})
 }
 
 // handleMachineWrite dispatches PATCH (rename) and DELETE (forget) for one PC.

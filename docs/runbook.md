@@ -457,6 +457,27 @@ changes nothing.
   **Close**. A second action on the same PC is refused
   with 409 until then.
 
+### Wait for the first answer
+
+opencode gives up on a request whose reply has not started after a set time.
+Large requests (many screenshots: each step resends the earlier ones) can need
+longer. The wait is 600 s (10 minutes) by default.
+
+- **General:** Settings → opencode → Wait for the first answer (5, 10, 15, 20 or
+  30 minutes; a stored value of another length is listed too). It is saved with
+  the other opencode settings. It also covers computers that sign in to GoProxy
+  but are not Remote PCs.
+- **Per PC:** the PC's page → opencode → Wait for the first answer. "Same as
+  Settings" uses the general value. Save stores the value and runs a job that
+  restarts opencode on the PC (a prompt that is running there stops) and checks
+  that the running opencode has the value. Its last line says what is live, for
+  example "opencode on i5 now waits up to 10 minutes for the first answer."
+- An offline PC, or one without opencode or without a sign-in, keeps the value;
+  it applies at the next start of opencode.
+- opencode reads the value when it starts. Changing the general value does not
+  restart anything.
+- Limits: 60 to 3600 seconds (config `headerTimeoutSec`, API `headerTimeoutSec`).
+
 ### Terminal
 
 **Open terminal** (the dark button next to **Check now**, in the list and on a PC's

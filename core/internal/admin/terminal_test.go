@@ -50,6 +50,7 @@ type termFixture struct {
 	ts    *httptest.Server
 	ssh   *sshtest.Server
 	svc   *machines.Service
+	live  *config.LiveConfig
 	clock *fakeClock
 	bus   *proxy.EventBus
 	// models is what GoProxy would offer opencode.
@@ -63,7 +64,7 @@ func newTermFixture(t *testing.T) *termFixture {
 	live := config.NewLiveConfig(cfg)
 	bus := proxy.NewEventBus()
 	ms := machines.New(machines.Options{Live: live, Comment: "goproxy@test"})
-	f := &termFixture{}
+	f := &termFixture{live: live}
 	srv := New(Options{
 		OpencodeModels: f.listModels,
 		Token:          testToken, Live: live, Bus: bus, Machines: ms, Version: "test",

@@ -523,6 +523,9 @@ type Machine struct {
 	Models       []string `json:"models,omitempty"`
 	ModelsSet    bool     `json:"modelsSet,omitempty"`
 	DefaultModel string   `json:"defaultModel,omitempty"`
+	// HeaderTimeoutSec is how long opencode on this PC waits for the first
+	// answer; 0 follows the general setting (see PCHeaderTimeoutSec).
+	HeaderTimeoutSec int `json:"headerTimeoutSec,omitempty"`
 }
 
 // SSHIdentity is GoProxy's own SSH key, used to log in to remote PCs.
@@ -1118,6 +1121,11 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Settings.Opencode.validate(); err != nil {
 		return err
+	}
+	for _, m := range c.Machines {
+		if err := validHeaderTimeout(m.HeaderTimeoutSec); err != nil {
+			return fmt.Errorf("machine %q: %w", m.ID, err)
+		}
 	}
 	return nil
 }

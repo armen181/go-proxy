@@ -6,6 +6,20 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 ## Unreleased
 
+### opencode: wait time for the first answer, general and per PC
+
+- opencode gave up after its own 300 s when a request was large (many
+  screenshots), and GoProxy logged 499 "client canceled". The sign-in config now
+  sets `settings.headerTimeout`. The default is 600 s.
+- Settings → opencode → Wait for the first answer: 5, 10, 15, 20 or 30 minutes.
+  `settings.opencode.headerTimeoutSec` (0 or missing = 600; 60 to 3600).
+- Remote PC page → opencode → Wait for the first answer, "Same as Settings" first.
+  `PUT /api/machines/{id}/header-timeout` stores it and runs a job that restarts
+  opencode on the PC and checks the running opencode's value. Offline PCs keep
+  the value until opencode next starts.
+- The PC detail shows `headerTimeoutSec` and `headerTimeoutEffectiveSec`;
+  GET /api/state shows the general value under `settings.opencode`.
+
 ### Web UI: aligned account cards and Remote PC checks
 
 - Dashboard account cards keep the same six parts in the same order (head, key,

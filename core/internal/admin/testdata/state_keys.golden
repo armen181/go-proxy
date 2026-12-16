@@ -91,6 +91,9 @@ settings.lowWrite.enabled
 settings.lowWrite.memoryMB
 settings.machineCheckSec
 settings.notifications
+settings.opencode
+settings.opencode.headerTimeoutEffectiveSec
+settings.opencode.headerTimeoutSec
 settings.pollIntervalSec
 settings.proxyBind
 settings.proxyPort
