@@ -325,6 +325,33 @@ func TestSkillModelsAreTheLiveList(t *testing.T) {
 	}
 }
 
+// With only a Command Code account, the document lists that provider's models
+// under the prefixed ids that route, and nothing of the other providers.
+func TestSkillModelsOfTheOnlyProvider(t *testing.T) {
+	srv, _ := startSkillCase(t, skillCase{providers: 1})
+	srv.opts.Command = upstream.NewCommandClientWithClient("http://127.0.0.1:1", &http.Client{})
+	routable := map[string][]string{}
+	for _, m := range srv.OpencodeModels(context.Background()) {
+		routable[m.ID] = m.Providers
+	}
+	only := []skillProvider{{Title: "OpenCode Go"}, {Title: "Command Code", Enabled: true}, {Title: "Open-Design"}}
+	list, total := srv.skillModelList(httptest.NewRequest(http.MethodGet, "/skill.md", nil), only)
+	want := 0
+	for _, served := range routable {
+		if slices.Contains(served, "Command Code") {
+			want++
+		}
+	}
+	if total != want || len(list) != min(want, skillModelLimit) {
+		t.Fatalf("listed %d of %d, want %d models", len(list), total, want)
+	}
+	for _, m := range list {
+		if !slices.Contains(routable[m.ID], "Command Code") {
+			t.Errorf("%q does not route, or Command Code does not serve it", m.ID)
+		}
+	}
+}
+
 // The key belongs in the environment, not in the config file, and the block
 // asks for it only when a key is needed.
 func TestSkillManualBlockTakesTheKeyFromTheEnvironment(t *testing.T) {
