@@ -194,7 +194,7 @@ func (s *Server) handle(nc net.Conn) {
 	if err != nil {
 		return
 	}
-	defer sc.Close()
+	defer func() { _ = sc.Close() }()
 	// Commands still running when the client disconnects are killed.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -213,7 +213,7 @@ func (s *Server) handle(nc net.Conn) {
 }
 
 func (s *Server) session(ctx context.Context, ch ssh.Channel, reqs <-chan *ssh.Request) {
-	defer ch.Close()
+	defer func() { _ = ch.Close() }()
 	for req := range reqs {
 		switch req.Type {
 		case "pty-req", "env", "window-change":

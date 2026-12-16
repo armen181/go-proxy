@@ -189,7 +189,7 @@ func (c *Client) Run(ctx context.Context, script string) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	defer sess.Close()
+	defer func() { _ = sess.Close() }()
 	stdin, err := sess.StdinPipe()
 	if err != nil {
 		return res, err
