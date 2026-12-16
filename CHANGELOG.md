@@ -86,6 +86,12 @@ Commit subjects are the detailed record: `git log --oneline`.
   upstream no longer stalls it; `catalogStale` marks stale lists. A golden test
   pins the response's key set.
 
+- Failover: the 5xx / connection-reset budget (three failures) is per provider,
+  not per request. A provider that keeps failing is skipped and the request
+  moves on to the next provider instead of returning 502.
+- The vendor-prefix strip and the Open-Design effort repair edit the request
+  through the envelope too, so only the model or effort value changes.
+
 ### Phase 5: tooling and hygiene
 
 - CI: Linux `make check`, `go mod tidy -diff`, govulncheck, gitleaks and a .deb;
