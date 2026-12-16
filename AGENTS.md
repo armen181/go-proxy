@@ -33,6 +33,8 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/upstream/` | provider clients, catalogs (stale-on-error cache), Command Code conversion |
 | `core/internal/config/` | `Config`, `Settings`, validation, encrypted save/load, price and model facts |
 | `core/internal/admin/` | admin REST, SSE, web login, device tokens, OpenAPI |
+| `core/internal/sshx/` | Remote PCs: GoProxy's SSH identity, local-network address check, host-key pinning, `sh -s` runs |
+| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log |
 | `core/internal/web/web/` | embedded web UI (vanilla JS, no build step) |
 | `core/internal/netguard/` | Host and Origin guard for both listeners |
 | `core/internal/store/` | request log, bodies log (both rings), `state.json` |
@@ -81,7 +83,7 @@ The route table is in `core/internal/admin/admin.go`. The groups are:
 `/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/routing`,
 `/api/groups*`, `/api/settings`, `/api/sessions*`, `/api/cache-guard*`,
 `/api/requests*`, `/api/users*`, `/api/opencode/*`, `/api/tokens*`, `/api/stats*`,
-`/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/vpn/status`,
+`/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/machines*`, `/api/vpn/status`,
 `/api/metrics`, `/api/openapi.json`. Full details: `docs/runbook.md` section 4.
 The phone API is `docs/API.md`.
 
