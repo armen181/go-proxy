@@ -66,7 +66,9 @@
   function openModal(title, bodyEl, opts) {
     opts = opts || {};
     var opener = document.activeElement;
-    var dismissible = opts.dismissible !== false;
+    // dismissible: false only keeps a click beside the dialog from closing it.
+    // locked (setDismissible(false)) keeps it open until its own button closes it.
+    var locked = false;
     var overlay = document.createElement('div');
     overlay.className = 'modal-backdrop';
     var box = document.createElement('div');
@@ -119,11 +121,11 @@
       if (opener && opener.focus && document.body.contains(opener)) opener.focus();
     }
     entry = { close: closeModal };
-    entry.canDismiss = function () { return dismissible; };
+    entry.canDismiss = function () { return !locked; };
     openModals.push(entry);
-    closeBtn.addEventListener('click', function () { if (dismissible) closeModal(); });
+    closeBtn.addEventListener('click', function () { if (!locked) closeModal(); });
     overlay.addEventListener('click', function (e) {
-      if (e.target === overlay && dismissible) closeModal();
+      if (e.target === overlay && opts.dismissible !== false && !locked) closeModal();
     });
     closeBtn.focus();
     // setDismissible(false) keeps the dialog open until its own button closes it
@@ -131,8 +133,8 @@
     return {
       close: closeModal, overlay: overlay, body: bodyWrap,
       setDismissible: function (v) {
-        dismissible = !!v;
-        closeBtn.hidden = !dismissible;
+        locked = !v;
+        closeBtn.hidden = locked;
       }
     };
   }
@@ -2455,7 +2457,7 @@
           : '<div class="muted">' + escapeHtml(a.detail) + '</div>';
         return '<li><span class="machine-act-time">' + escapeHtml(new Date(a.time).toLocaleString()) + '</span> ' +
           '<strong>' + escapeHtml(a.action) + '</strong> ' +
-          '<span class="badge ' + (a.result === 'ok' ? 'badge-green' : 'badge-red') + '">' + escapeHtml(a.result) + '</span>' +
+          '<span class="badge ' + (a.result === 'ok' || /^exit 0 /.test(a.result || '') ? 'badge-green' : 'badge-red') + '">' + escapeHtml(a.result) + '</span>' +
           detail + '</li>';
       }).join('') + '</ol>';
     }
@@ -6104,7 +6106,7 @@
 
   // The setup text for each client. The key is read from GOPROXY_MCP_KEY.
   function mcpSnippetOpencode(url) {
-    return JSON.stringify({ mcp: { servers: { 'goproxy-pcs': { type: 'remote', url: url, headers: { Authorization: 'Bearer {env:GOPROXY_MCP_KEY}' }, timeout: { execution: 620000 } } } } });
+    return JSON.stringify({ mcp: { servers: { 'goproxy-pcs': { type: 'remote', url: url, headers: { Authorization: 'Bearer {env:GOPROXY_MCP_KEY}' }, timeout: { execution: 620000 } } } } }, null, 2);
   }
   // The opencode service reads the variable when it starts, so it must be set there.
   function mcpNoteOpencode() {
