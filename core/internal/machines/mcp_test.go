@@ -180,8 +180,8 @@ func TestParsePublicKeyRefusals(t *testing.T) {
 	edPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	edSSH, _ := ssh.NewPublicKey(edPub)
 	cert := &ssh.Certificate{Key: edSSH, CertType: ssh.UserCert, ValidBefore: ssh.CertTimeInfinity,
-		ValidPrincipals: []string{"armen"},
-		Permissions: ssh.Permissions{Extensions: map[string]string{"permit-pty": ""}}}
+		ValidPrincipals: []string{"user"},
+		Permissions:     ssh.Permissions{Extensions: map[string]string{"permit-pty": ""}}}
 	if err := cert.SignCert(rand.Reader, caSigner); err != nil {
 		t.Fatal(err)
 	}
