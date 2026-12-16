@@ -97,8 +97,9 @@ func (b *Buffer) Lines(n int) []string                 // newest last
 
 ### Task 3: setting, wiring, UI
 - `config.LowWriteSettings{Enabled bool; MemoryMB int}` at `settings.lowWrite`, validation
-  32 to 200, `Budget()` splitting the total: requests 15%, bodies 45%, tool results
-  20%, response cache 15%, log 5%.
+  32 to 200, `Budget()` splitting the total: requests 15% (at most 8 MB: every state
+  read scans it), tool results 20%, response cache 15%, log 5% (at most 2 MB),
+  bodies the rest.
 - `main.go`: one `applyStorage(settings)` at start and after every settings change,
   calling `store.SetMode`, `aging.SetMemoryMode`, `sessions.SetFlushInterval` (30 s normal, 0
   low), `upstream.SetCatalogLowWrite`, `logbuf.SetQuiet`. `OnQuotaUpdated` uses
