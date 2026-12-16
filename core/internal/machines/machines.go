@@ -374,6 +374,12 @@ func (s *Service) connect(ctx context.Context, m config.Machine) (*sshx.Client, 
 	defer cancel()
 	c, err := s.dial(cctx, m, ip, ssh.PublicKeys(signer))
 	if err != nil {
+		// Keep the typed host key error so callers can tell it apart; its
+		// text is the same as failureText's.
+		var hk *sshx.HostKeyError
+		if errors.As(err, &hk) {
+			return nil, hk
+		}
 		return nil, errors.New(failureText(cctx, err, "login failed"))
 	}
 	return c, nil
@@ -515,6 +521,12 @@ func (s *Service) Activity(id string) []Activity {
 		out = append(out, list[i])
 	}
 	return out
+}
+
+// RecordActivity appends one line to a PC's log. Detail must never hold
+// terminal input or output; the terminal audit uses it for open and close.
+func (s *Service) RecordActivity(id, action, result, detail string) {
+	s.record(id, action, result, detail)
 }
 
 func (s *Service) record(id, action, result, detail string) {

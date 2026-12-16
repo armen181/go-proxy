@@ -59,6 +59,9 @@ type sessionInfo struct {
 	exp        time.Time // absolute expiry
 	lastSeen   time.Time // last successful use (idle timeout)
 	mustChange bool      // password must be changed before anything else
+	// passwordAt is when the admin password was last entered in this
+	// session (password login or a terminal re-check). Zero: never.
+	passwordAt time.Time
 }
 
 // lockState tracks failed logins for one lockout key ("ip:<addr>" or
@@ -79,15 +82,18 @@ type sessionStore struct {
 	sessions map[string]sessionInfo
 	locks    map[string]*lockState
 	tickets  map[string]time.Time // ticket → expiry
-	kdf      chan struct{}        // bounds concurrent password verification
+	// termTickets are the one-shot terminal tickets (terminal.go).
+	termTickets map[string]termTicket
+	kdf         chan struct{} // bounds concurrent password verification
 }
 
 func newSessionStore() *sessionStore {
 	return &sessionStore{
-		sessions: make(map[string]sessionInfo),
-		locks:    make(map[string]*lockState),
-		tickets:  make(map[string]time.Time),
-		kdf:      make(chan struct{}, kdfSlots),
+		sessions:    make(map[string]sessionInfo),
+		locks:       make(map[string]*lockState),
+		tickets:     make(map[string]time.Time),
+		termTickets: make(map[string]termTicket),
+		kdf:         make(chan struct{}, kdfSlots),
 	}
 }
 
@@ -164,6 +170,17 @@ func (s *sessionStore) destroyAllExcept(keep string) {
 		if tok != keep {
 			delete(s.sessions, tok)
 		}
+	}
+	s.mu.Unlock()
+}
+
+// markPassword records that the admin password was just entered in token's
+// session.
+func (s *sessionStore) markPassword(token string) {
+	s.mu.Lock()
+	if info, ok := s.sessions[token]; ok {
+		info.passwordAt = s.now()
+		s.sessions[token] = info
 	}
 	s.mu.Unlock()
 }
@@ -352,7 +369,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			s.authFail(w, keys)
 			return
 		}
-		s.loginOK(w, keys, false)
+		s.loginOK(w, keys, false, false)
 		return
 	}
 
@@ -376,7 +393,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			s.authFail(w, keys)
 			return
 		}
-		s.loginOK(w, keys, aa.MustChange)
+		s.loginOK(w, keys, aa.MustChange, true)
 		return
 	}
 
@@ -394,7 +411,9 @@ func remoteHost(r *http.Request) string {
 }
 
 // loginOK clears the failure counters for keys and issues a session.
-func (s *Server) loginOK(w http.ResponseWriter, keys []string, mustChange bool) {
+// byPassword is true for a password login (it starts the terminal re-check
+// clock); the token login never does.
+func (s *Server) loginOK(w http.ResponseWriter, keys []string, mustChange, byPassword bool) {
 	for _, k := range keys {
 		s.sessions.resetFails(k)
 	}
@@ -402,6 +421,9 @@ func (s *Server) loginOK(w http.ResponseWriter, keys []string, mustChange bool) 
 	if tok == "" {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "session allocation failed"})
 		return
+	}
+	if byPassword {
+		s.sessions.markPassword(tok)
 	}
 	resp := map[string]any{"ok": true, "session": tok, "expiresIn": sessionDays}
 	if mustChange {
