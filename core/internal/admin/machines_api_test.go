@@ -250,3 +250,57 @@ func TestInstallKeyErrorHasNoPassword(t *testing.T) {
 		t.Fatalf("decode error echoes the password: %s", raw2)
 	}
 }
+
+// TestMachineCheckAutoFlag: a periodic check ({"auto": true}) stores the
+// status but adds no "Checked" entry to the activity list; Check now does.
+func TestMachineCheckAutoFlag(t *testing.T) {
+	f := newMachinesFixture(t, sshtest.Options{Password: testMachinePassword})
+	host, port := f.target(t)
+	code, out := f.call(t, http.MethodPost, "/api/machines", testToken,
+		map[string]any{"name": "Office", "host": host, "port": port, "user": "armen"})
+	if code != http.StatusCreated {
+		t.Fatalf("add = %d %v, want 201", code, out)
+	}
+	m, _ := out["machine"].(map[string]any)
+	id, _ := m["id"].(string)
+	fp, _ := m["fingerprint"].(string)
+	if code, out = f.call(t, http.MethodPost, "/api/machines/"+id+"/hostkey", testToken, map[string]any{"fingerprint": fp}); code != http.StatusOK {
+		t.Fatalf("confirm = %d %v", code, out)
+	}
+	if code, out = f.call(t, http.MethodPost, "/api/machines/"+id+"/install-key", testToken, map[string]any{"password": testMachinePassword}); code != http.StatusOK {
+		t.Fatalf("install-key = %d %v", code, out)
+	}
+
+	checked := func() int {
+		_, got := f.call(t, http.MethodGet, "/api/machines/"+id, testToken, nil)
+		n := 0
+		acts, _ := got["activity"].([]any)
+		for _, a := range acts {
+			if am, _ := a.(map[string]any); am["action"] == "Checked" {
+				n++
+			}
+		}
+		return n
+	}
+
+	if code, out = f.call(t, http.MethodPost, "/api/machines/"+id+"/check", testToken, map[string]any{"auto": true}); code != http.StatusOK {
+		t.Fatalf("auto check = %d %v, want 200", code, out)
+	}
+	if st, _ := out["status"].(map[string]any); st["online"] != true {
+		t.Fatalf("auto check status = %v, want online", st)
+	}
+	if n := checked(); n != 0 {
+		t.Fatalf("auto check added %d Checked entries, want 0", n)
+	}
+
+	if code, out = f.call(t, http.MethodPost, "/api/machines/"+id+"/check", testToken, nil); code != http.StatusOK {
+		t.Fatalf("manual check = %d %v, want 200", code, out)
+	}
+	if n := checked(); n != 1 {
+		t.Fatalf("manual check added %d Checked entries, want 1", n)
+	}
+
+	if code, _ = f.call(t, http.MethodPost, "/api/machines/"+id+"/check", testToken, map[string]any{"auto": "yes"}); code != http.StatusBadRequest {
+		t.Fatalf("non-boolean auto = %d, want 400", code)
+	}
+}

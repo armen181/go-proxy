@@ -4289,6 +4289,10 @@
                   "pollIntervalSec": {
                     "type": "integer"
                   },
+                  "machineCheckSec": {
+                    "type": "integer",
+                    "description": "How often the web UI re-checks open Remote PCs, in seconds: 0 (never, only Check now) or 15 to 3600. Default 60. Returned as the effective value."
+                  },
                   "notifications": {
                     "type": "boolean"
                   },
@@ -7574,7 +7578,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Connects with GoProxy's key, runs the status script (15 s) and stores the result. Operator token or web session only.",
+        "description": "Connects with GoProxy's key, runs the status script (15 s) and stores the result. Operator token or web session only. An optional body {\"auto\": true} marks the periodic re-check: the result is stored but no Checked entry is added to the PC's activity list.",
         "parameters": [
           {
             "name": "id",
@@ -7585,6 +7589,22 @@
             }
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "auto": {
+                    "type": "boolean",
+                    "description": "true for the web UI's periodic check (no activity entry)"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Status (online false with error when the check failed)",

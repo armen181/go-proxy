@@ -425,6 +425,17 @@ func (s *Service) Dial(ctx context.Context, id string) (*sshx.Client, error) {
 
 // Check connects with the key, runs StatusScript and stores the result.
 func (s *Service) Check(ctx context.Context, id string) Status {
+	return s.check(ctx, id, true)
+}
+
+// CheckAuto runs the same status check as Check, for the periodic re-check
+// (settings.machineCheckSec). It updates the stored status but adds no
+// "Checked" entry to the PC's activity list: only a Check now by hand does.
+func (s *Service) CheckAuto(ctx context.Context, id string) Status {
+	return s.check(ctx, id, false)
+}
+
+func (s *Service) check(ctx context.Context, id string, log bool) Status {
 	m, ok := s.find(id)
 	if !ok {
 		return Status{Error: ErrNotFound.Error()}
@@ -434,6 +445,9 @@ func (s *Service) Check(ctx context.Context, id string) Status {
 	s.mu.Lock()
 	s.status[id] = st
 	s.mu.Unlock()
+	if !log {
+		return st
+	}
 	result := "ok"
 	if st.Error != "" {
 		result = st.Error

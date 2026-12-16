@@ -1539,6 +1539,15 @@
     return '';
   }
 
+  // accountSlot wraps one part of an account card. Every card has the same
+  // six parts in the same order (head, key, bench, plan, tracked, bars), so
+  // the cards of a row share their track heights through subgrid. An empty
+  // part stays in place with no text and is hidden from screen readers.
+  function accountSlot(cls, inner) {
+    return '<div class="account-slot ' + cls + '"' + (inner ? '' : ' aria-hidden="true"') + '>' +
+      (inner || '') + '</div>';
+  }
+
   function accountCard(a, d) {
     var cls = 'account-card';
     var stateName = accountStatus(a);
@@ -1558,16 +1567,16 @@
     html += ' <span class="badge ' + providerCls + '">' + escapeHtml(providerLabel) + '</span>' + (vpnBadge ? ' ' + vpnBadge : '') + '</div>';
     html += '<span class="badge ' + statusBadgeCls(stateName) + '">' + escapeHtml(stateName) + '</span></div>';
     html += '<div class="account-key">' + escapeHtml(a.keyMasked || '') + '</div>';
-    html += benchLine(a);
-    html += controlPlanLine(a);
-    html += localUsageLine(a);
+    html += accountSlot('account-bench', benchLine(a));
+    html += accountSlot('account-plan', controlPlanLine(a));
+    html += accountSlot('account-tracked', localUsageLine(a));
 
     // Usage bars per window (5-hour / Weekly / Monthly; Open-Design reports only
     // the 5-hour and 7-day windows). Open-Design shows its control-plane credits;
     // the other providers show percent of the $ allowance. With no control key
     // the reading is unsupported: no bars, just the note.
     var gaugesUnsupported = a.provider === 'open-design' && a.quota && a.quota.unsupported;
-    if (!gaugesUnsupported) html += accountWindowsHTML(a);
+    html += accountSlot('account-bars', gaugesUnsupported ? '' : accountWindowsHTML(a));
     html += '</div>';
     return html;
   }
@@ -2142,9 +2151,10 @@
   // Remote PCs (#machines and #machines/<id>): Linux and macOS computers
   // GoProxy reaches over SSH. The API is core/internal/admin/machines.go.
   // ------------------------------------------------------------------
-  var MACHINE_RECHECK_MS = 60000;
-  var mach = { list: null, publicKey: '', timer: null, inflight: false, page: null,
-    job: null, jobTimer: null, revealed: null, usage: null, models: null };
+  // mach.lastCheck is the time of the last status check of any kind; the
+  // periodic check (settings.machineCheckSec) counts from it.
+  var mach = { list: null, publicKey: '', timer: null, inflight: false, pageBusy: false, lastCheck: 0,
+    page: null, job: null, jobTimer: null, revealed: null, usage: null, models: null };
 
   function machineIdFromHash() {
     var m = /^#\/?machines\/([^?\/]+)/.exec(location.hash);
@@ -2235,6 +2245,32 @@
       icon(on ? 'check' : 'x', 12) + ' ' + escapeHtml(on ? yes : no) + '</span>';
   }
 
+  // machWebReason says why the web UI cannot be opened from the network right
+  // now, or returns '' when it can.
+  function machWebReason(v) {
+    var st = v.status || {};
+    if (machineNeedsKey(v)) return 'Confirm this PC first';
+    if (!st.checked) return 'Not checked yet: use Check now first';
+    if (!st.online) return 'The PC is offline';
+    if (st.webUIHost !== '0.0.0.0') return "Turn the web UI on in this PC's settings";
+    if (!st.webUIOn) return 'The web UI is not reachable from the network';
+    return '';
+  }
+
+  // machOpenWebHTML is the "Open web UI" button: a link to the PC's web UI
+  // (new tab), or a disabled button that says why it is off.
+  function machOpenWebHTML(v, cls) {
+    var st = v.status || {};
+    var why = machWebReason(v);
+    if (why) {
+      return '<span class="' + cls + ' machine-webui is-disabled" aria-disabled="true" title="' +
+        escapeHtml(why) + '">Open web UI</span>';
+    }
+    var port = st.webUIPort || MACHINE_WEBUI_PORT;
+    return '<a class="' + cls + ' machine-webui" href="http://' + escapeHtml(machineHostPart(v)) + ':' + port +
+      '" target="_blank" rel="noopener" title="Open this PC\'s web UI in a new tab">Open web UI</a>';
+  }
+
   function machineRowHTML(v) {
     var st = v.status || {};
     var needs = machineNeedsKey(v);
@@ -2249,6 +2285,7 @@
       '<div class="machine-cell machine-checked"><span class="machine-label">Last checked</span>' + escapeHtml(machineCheckedText(st)) + '</div>' +
       '<div class="machine-cell machine-actions"><button class="btn btn-term btn-sm" data-term="' + escapeHtml(v.id) + '"' +
         (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+        machOpenWebHTML(v, 'btn btn-primary btn-sm') +
         '<button class="btn btn-secondary btn-sm" data-check="' + escapeHtml(v.id) + '"' +
         (needs ? ' disabled title="Confirm this PC first"' : '') + '>Check now</button></div>' +
       '</div>';
@@ -2282,6 +2319,10 @@
         checkNow(btn.getAttribute('data-check'), btn);
       });
     });
+    // The web UI button never opens the PC page (the row click does that).
+    $$('.machine-webui', viewEl).forEach(function (a) {
+      a.addEventListener('click', function (e) { e.stopPropagation(); });
+    });
   }
 
   function paintMachinesList() {
@@ -2314,8 +2355,11 @@
     return loadMachines().then(paintMachinesList).catch(function () {});
   }
 
-  function checkMachine(id) {
-    return api.post(machinePath(id, '/check'), {}).then(function (res) {
+  // checkMachine runs one status check. auto marks the periodic re-check,
+  // which the API stores without an activity entry; a manual check does add one.
+  function checkMachine(id, auto) {
+    mach.lastCheck = Date.now();
+    return api.post(machinePath(id, '/check'), auto ? { auto: true } : {}).then(function (res) {
       return (res && res.status) || {};
     });
   }
@@ -2340,32 +2384,60 @@
     if (!ids.length) return;
     mach.inflight = true;
     ids.reduce(function (p, id) {
-      return p.then(function () { return checkMachine(id).catch(function () {}); });
+      return p.then(function () { return checkMachine(id, true).catch(function () {}); });
     }, Promise.resolve()).then(function () {
       mach.inflight = false;
       return reloadMachineView();
     });
   }
 
+  // machineCheckSec is the Settings value in seconds: 0 means never (only
+  // Check now). A missing value means the default, 60.
+  function machineCheckSec() {
+    var st = state.data && state.data.settings;
+    var v = st && st.machineCheckSec;
+    return (typeof v === 'number' && isFinite(v) && v >= 0) ? v : 60;
+  }
+
+  // autoCheckPage re-checks the open PC and updates only its status parts
+  // (paintMachineStatus); the typed text, job log, Models and terminal stay.
+  function autoCheckPage(id) {
+    if (mach.pageBusy) return;
+    mach.pageBusy = true;
+    checkMachine(id, true).then(function (st) {
+      mach.pageBusy = false;
+      if (!mach.page || mach.page.id !== id || CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id) return;
+      mach.page.machine.status = st;
+      paintMachineStatus();
+    }).catch(function () { mach.pageBusy = false; });
+  }
+
   function stopMachinesTimer() {
     if (mach.timer) { clearInterval(mach.timer); mach.timer = null; }
   }
 
-  // The 60 s re-check runs only while the list is on screen and the tab is
-  // visible; leaving the view stops it (renderView).
+  // One 1 s ticker runs while a Remote PCs view is open (the list or a PC
+  // page). It checks when the settings interval has passed since the last
+  // check, and never while the tab is hidden, so a changed interval applies
+  // without a reload. Leaving the view stops it (renderView).
   function startMachinesTimer() {
-    stopMachinesTimer();
-    mach.timer = setInterval(function () {
-      if (CURRENT_VIEW !== 'machines' || machineIdFromHash() || document.hidden) return;
-      checkAllMachines();
-    }, MACHINE_RECHECK_MS);
+    if (mach.timer) return;
+    mach.timer = setInterval(machineAutoTick, 1000);
+  }
+
+  function machineAutoTick() {
+    if (CURRENT_VIEW !== 'machines' || document.hidden) return;
+    var sec = machineCheckSec();
+    if (sec <= 0) return;
+    if (Date.now() - mach.lastCheck < sec * 1000) return;
+    var id = machineIdFromHash();
+    if (id) autoCheckPage(id);
+    else checkAllMachines();
   }
 
   document.addEventListener('visibilitychange', function () {
-    if (CURRENT_VIEW !== 'machines' || machineIdFromHash()) return;
-    if (document.hidden) { stopMachinesTimer(); return; }
-    startMachinesTimer();
-    checkAllMachines();
+    if (document.hidden || CURRENT_VIEW !== 'machines') return;
+    machineAutoTick(); // only when the interval has passed since the last check
   });
 
   function renderMachinesView() {
@@ -2378,9 +2450,10 @@
     wireMachinesList();
     $('#mach-add', viewEl).addEventListener('click', openAddMachine);
     var firstLoad = !mach.timer;
+    startMachinesTimer();
     loadMachines().then(function () {
       paintMachinesList();
-      if (firstLoad) { startMachinesTimer(); checkAllMachines(); }
+      if (firstLoad && machineCheckSec() > 0) checkAllMachines();
     }).catch(function () {
       var el = $('#mach-body', viewEl);
       if (el && !mach.list) el.innerHTML = '<div class="error-state"><p>Could not load Remote PCs. Check the connection and try again.</p></div>';
@@ -2390,7 +2463,7 @@
   // ---- PC page ----
 
   function renderMachinePage(id) {
-    stopMachinesTimer();
+    startMachinesTimer();
     mach.revealed = null;
     mach.usage = null;
     viewEl.innerHTML = '<div class="machine-back"><a href="#/machines" class="btn btn-ghost btn-sm">&larr; Remote PCs</a></div>' +
@@ -2426,16 +2499,11 @@
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Overview</h3>' +
       '<div class="view-actions"><button class="btn btn-term btn-sm" id="mach-term-open"' + (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+      '<span id="mach-webui-slot">' + machOpenWebHTML(v, 'btn btn-primary btn-sm') + '</span>' +
       '<button class="btn btn-secondary btn-sm" id="mach-check"' + (needs ? ' disabled' : '') + '>Check now</button>' +
       '<button class="btn btn-secondary btn-sm" id="mach-rename">Rename</button></div></div>' +
-      '<div class="machine-facts">' +
-      machineFact('Status', machineBadgeHTML(v)) +
-      machineFact('System', escapeHtml(machineOSText(st))) +
-      machineFact('opencode', machineOpencodeHTML(st)) +
-      machineFact('Last checked', escapeHtml(machineCheckedText(st))) +
-      machineFact('Host key', '<span class="mono">' + escapeHtml(machineFingerprint(v)) + '</span>') +
-      '</div>' +
-      (!needs && !st.online && st.error ? '<p class="setting-note">' + escapeHtml(st.error) + '</p>' : '') +
+      '<div class="machine-facts" id="mach-facts">' + machFactsHTML(v) + '</div>' +
+      '<div id="mach-status-note">' + machStatusNoteHTML(v) + '</div>' +
       '</section>';
 
     html += '<div id="mach-job-holder">' + machJobHTML() + '</div>';
@@ -2494,6 +2562,46 @@
     if (to) to.addEventListener('click', function () { termOpen(v); });
     wireMachineSections(v, el);
     if (!mach.usage || mach.usage.machineId !== v.id) loadMachineUsage(v);
+  }
+
+  // machFactsHTML and machStatusNoteHTML are the status parts of the Overview
+  // (repainted by paintMachineStatus).
+  function machFactsHTML(v) {
+    var st = v.status || {};
+    return machineFact('Status', machineBadgeHTML(v)) +
+      machineFact('System', escapeHtml(machineOSText(st))) +
+      machineFact('opencode', machineOpencodeHTML(st)) +
+      machineFact('Last checked', escapeHtml(machineCheckedText(st))) +
+      machineFact('Host key', '<span class="mono">' + escapeHtml(machineFingerprint(v)) + '</span>');
+  }
+
+  function machStatusNoteHTML(v) {
+    var st = v.status || {};
+    return (!machineNeedsKey(v) && !st.online && st.error) ? '<p class="setting-note">' + escapeHtml(st.error) + '</p>' : '';
+  }
+
+  // paintMachineStatus repaints only the status parts of the open PC page
+  // after an automatic check: the facts, the note, the web UI link and state,
+  // and the Web UI controls' enabled state. Typed text, the job log, Models
+  // and the terminal are not touched.
+  function paintMachineStatus() {
+    var el = $('#mach-page', viewEl);
+    if (!el || !mach.page || mach.page.id !== machineIdFromHash()) return;
+    var v = mach.page.machine;
+    var st = v.status || {};
+    var facts = $('#mach-facts', el);
+    if (facts) facts.innerHTML = machFactsHTML(v);
+    var note = $('#mach-status-note', el);
+    if (note) note.innerHTML = machStatusNoteHTML(v);
+    var slot = $('#mach-webui-slot', el);
+    if (slot) slot.innerHTML = machOpenWebHTML(v, 'btn btn-primary btn-sm');
+    var line = $('#mach-web .machine-state', el);
+    if (line) line.textContent = machWebState(v);
+    var off = !(!!st.online && !machineNeedsKey(v) && !machineBusy(v)) || !!st.opencodeTooOld;
+    ['#mach-web-lan', '#mach-web-apply', '#mach-web-new'].forEach(function (sel) {
+      var c = $(sel, el);
+      if (c) c.disabled = off;
+    });
   }
 
   function confirmMachineKey(v, btn) {
@@ -2921,9 +3029,6 @@
     var port = st.webUIPort || MACHINE_WEBUI_PORT;
     var up = !!st.online && !machineNeedsKey(v) && !machineBusy(v);
     var dis = up && !(v.status || {}).opencodeTooOld ? '' : ' disabled'; // OpenCode 1 has no such web UI service
-    var open = lan && st.webUIOn ?
-      '<a class="btn btn-ghost btn-sm" href="http://' + escapeHtml(machineHostPart(v)) + ':' + port +
-      '" target="_blank" rel="noopener">Open</a>' : '';
     return '<section class="card machine-section" id="mach-web"><div class="card-header"><h3>Web UI</h3></div>' +
       '<p class="machine-state">' + escapeHtml(machWebState(v)) + '</p>' +
       '<label class="sess-switch machine-switch"><span class="switch"><input type="checkbox" id="mach-web-lan"' +
@@ -2934,7 +3039,7 @@
       '<div class="machine-btns">' +
       '<button class="btn btn-primary btn-sm" id="mach-web-apply"' + dis + '>Apply</button>' +
       '<button class="btn btn-secondary btn-sm" id="mach-web-show">Show password</button>' +
-      '<button class="btn btn-secondary btn-sm" id="mach-web-new"' + dis + '>New password</button>' + open + '</div>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-web-new"' + dis + '>New password</button></div>' +
       '<div id="mach-pw-box">' + machRevealedHTML(v) + '</div>' +
       '<p class="setting-note">Anyone with this password can run commands on ' + escapeHtml(v.name) + '.</p></section>';
   }
@@ -4206,7 +4311,9 @@
       if (c.tier) bits.push('plan ' + c.tier);
       if (c.hasBalance) bits.push('balance ' + FMT.money(c.balanceUsd || 0));
     }
-    (c.windows || []).forEach(function (w) {
+    // The usage bars already show each window's credits. The numbers are
+    // repeated here only when no bars are drawn (usage unsupported).
+    if (a.quota.unsupported) (c.windows || []).forEach(function (w) {
       if (!w) return;
       var label = w.name || (w.durationSeconds === 18000 ? '5h' : (w.durationSeconds === 604800 ? '7d' : 'window'));
       bits.push(label + ' ' + FMT.compact(w.usedCredits || 0) + '/' + FMT.compact(w.limitCredits || 0) + ' credits');
@@ -5904,6 +6011,12 @@
 
     // 11d. AI access to Remote PCs (MCP): switch, address, keys. wireMcpCard loads
     // GET /api/mcp and GET /api/machines and fills #set-mcp.
+    var mcSec = (typeof s.machineCheckSec === 'number') ? s.machineCheckSec : 60;
+    html += settingsCard('Remote PCs', 'network', '<div class="setting-row">' +
+      '<div class="setting-label">Check Remote PCs' +
+      '<span class="setting-sub">How often the open Remote PC pages refresh their status. Checks run only while the tab is visible.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-machine-check">' +
+      machineCheckOptions(mcSec) + '</select></div></div></div>');
     html += settingsCard('AI access to Remote PCs (MCP)', 'network',
       '<p class="setting-note">AI tools with a key can run commands on the PCs you choose.</p>' +
       '<p class="setting-note mcp-warn">Whoever has a key can do what the PC\'s user can do, and text that a model reads can trick it. ' +
@@ -6424,6 +6537,23 @@
     }).join('');
   }
 
+  // machineCheckOptions renders the "Check Remote PCs" choices. A value set
+  // through the API that is not in the list is added, so it is still shown.
+  function machineCheckOptions(current) {
+    var choices = [
+      { v: 0, label: 'Off (only Check now)' }, { v: 30, label: 'Every 30 seconds' },
+      { v: 60, label: 'Every minute' }, { v: 120, label: 'Every 2 minutes' },
+      { v: 300, label: 'Every 5 minutes' }, { v: 900, label: 'Every 15 minutes' }
+    ];
+    if (!choices.some(function (o) { return o.v === current; })) {
+      choices.push({ v: current, label: 'Every ' + current + ' seconds' });
+      choices.sort(function (a, b) { return a.v - b.v; });
+    }
+    return choices.map(function (o) {
+      return '<option value="' + o.v + '"' + (current === o.v ? ' selected' : '') + '>' + escapeHtml(o.label) + '</option>';
+    }).join('');
+  }
+
   // webhookEventChips renders the webhook event toggle chips.
   var WEBHOOK_EVENT_NAMES = ['all.limited', 'account.state', 'quota.updated', 'config.changed', 'cache.blocked'];
   var WEBHOOK_EVENT_LABELS = {
@@ -6534,6 +6664,13 @@
     if (pollSel) pollSel.addEventListener('change', function () {
       var v = parseInt(pollSel.value, 10);
       if (!isNaN(v)) saveSettings({ pollIntervalSec: v });
+    });
+
+    // --- Remote PCs check interval (applies on the next tick, no reload) ---
+    var mcSel = $('#set-machine-check');
+    if (mcSel) mcSel.addEventListener('change', function () {
+      var v = parseInt(mcSel.value, 10);
+      if (!isNaN(v)) saveSettings({ machineCheckSec: v });
     });
 
     // --- re-check quotas ---

@@ -848,3 +848,52 @@ func TestWebUILowWriteAndLogCards(t *testing.T) {
 		t.Fatal("styles.css missing the low-write or log rules")
 	}
 }
+
+// TestWebUIAlignedCardsAndCheckInterval: account cards keep six parts in a
+// fixed order (subgrid rows), the Remote PC "Open web UI" button sits between
+// Open terminal and Check now, and the Remote PC check interval is a Settings
+// select that drives the periodic check.
+func TestWebUIAlignedCardsAndCheckInterval(t *testing.T) {
+	_, ts := buildWebUITestServer(t)
+	_, appJS := webUIReq(t, ts, http.MethodGet, "/app.js", nil, "")
+	for _, want := range []string{
+		"accountSlot('account-bench'",
+		"accountSlot('account-plan'",
+		"accountSlot('account-tracked'",
+		"accountSlot('account-bars'",
+		"aria-hidden=\"true\"",
+		"Open web UI",
+		"machOpenWebHTML(",
+		"Turn the web UI on in this PC's settings",
+		"machine-webui",
+		"rel=\"noopener\"",
+		"id=\"mach-webui-slot\"",
+		"machineCheckSec",
+		"set-machine-check",
+		"Check Remote PCs",
+		"Off (only Check now)",
+		"Every minute",
+		"machineCheckOptions(",
+		"checkMachine(id, true)",
+		"machineAutoTick",
+		"autoCheckPage(",
+		"paintMachineStatus",
+		"document.hidden",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+	if strings.Contains(appJS, "MACHINE_RECHECK_MS") {
+		t.Fatal("app.js still uses the fixed MACHINE_RECHECK_MS constant")
+	}
+	if strings.Contains(appJS, "'Open'") {
+		t.Fatal("the old Open link in the Web UI section must be removed")
+	}
+	_, css := webUIReq(t, ts, http.MethodGet, "/styles.css", nil, "")
+	for _, want := range []string{"subgrid", ".account-bars { margin-top: auto; }", ".machine-actions .btn.is-disabled"} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("styles.css missing %q", want)
+		}
+	}
+}

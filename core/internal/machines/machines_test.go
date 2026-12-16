@@ -369,3 +369,39 @@ func TestCheckPrefersUserOpencodeInstall(t *testing.T) {
 		t.Fatalf("got %q at %q, want the user install 2.5.1 at %s", st.OpencodeVersion, st.OpencodePath, filepath.Join(userBin, "opencode"))
 	}
 }
+
+// TestCheckAutoStoresStatusWithoutActivity: the periodic check updates the
+// stored status but writes no "Checked" entry; Check still does.
+func TestCheckAutoStoresStatusWithoutActivity(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, sshtest.Options{Password: testPassword}, nil)
+	v := f.addAndConfirm(t)
+	if err := f.svc.InstallKey(ctx, v.ID, testPassword); err != nil {
+		t.Fatalf("InstallKey: %v", err)
+	}
+	countChecked := func() int {
+		n := 0
+		for _, a := range f.svc.Activity(v.ID) {
+			if a.Action == "Checked" {
+				n++
+			}
+		}
+		return n
+	}
+
+	st := f.svc.CheckAuto(ctx, v.ID)
+	if !st.Online {
+		t.Fatalf("CheckAuto = %+v, want online", st)
+	}
+	if got, _ := f.svc.Get(v.ID); !got.Status.Online || got.Status.Checked.IsZero() {
+		t.Fatalf("CheckAuto did not store the status: %+v", got.Status)
+	}
+	if n := countChecked(); n != 0 {
+		t.Fatalf("CheckAuto logged %d Checked entries, want 0", n)
+	}
+
+	f.svc.Check(ctx, v.ID)
+	if n := countChecked(); n != 1 {
+		t.Fatalf("Check logged %d Checked entries, want 1", n)
+	}
+}

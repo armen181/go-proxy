@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -364,7 +365,24 @@ func (s *Server) handleMachineCheck(w http.ResponseWriter, r *http.Request) {
 		machineErr(w, machines.ErrNotFound)
 		return
 	}
-	st := s.opts.Machines.Check(r.Context(), id)
+	// The web UI sends {"auto": true} for its periodic re-check; that check
+	// is not written to the PC's activity list. An empty body is a manual
+	// "Check now".
+	var body struct {
+		Auto bool `json:"auto"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body); err != nil && err != io.EOF {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "body must be JSON"})
+			return
+		}
+	}
+	var st machines.Status
+	if body.Auto {
+		st = s.opts.Machines.CheckAuto(r.Context(), id)
+	} else {
+		st = s.opts.Machines.Check(r.Context(), id)
+	}
 	s.publishMachine(id)
 	writeJSON(w, http.StatusOK, map[string]any{"status": statusOf(st)})
 }
