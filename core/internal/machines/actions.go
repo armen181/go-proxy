@@ -320,6 +320,27 @@ const keepOldOpencodeSh = `GP_BIN="$HOME/.opencode/bin/opencode"
 if [ -x "$GP_BIN" ]; then cp -p "$GP_BIN" "$GP_BIN-$GP_OLD.bak" || exit 1; fi
 `
 
+// minInstallFreeMB leaves room for the download, the unpacked program (about
+// 300 MB) and the copy of the old one.
+const minInstallFreeMB = 1024
+
+// requireFreeSpace fails when the PC's home disk is too full to install
+// opencode: running out half way would leave a broken program.
+func requireFreeSpace(ctx context.Context, c *sshx.Client) error {
+	res, err := c.Run(ctx, "df -Pk \"$HOME\" | awk 'NR==2 {print $4}'\n")
+	if err != nil {
+		return errors.New(failureText(ctx, err, "check failed"))
+	}
+	kb, err := strconv.ParseInt(strings.TrimSpace(string(res.Stdout)), 10, 64)
+	if err != nil {
+		return nil // unknown: let the installer decide
+	}
+	if mb := kb / 1024; mb < minInstallFreeMB {
+		return fmt.Errorf("only %d MB free on this PC's disk; opencode needs about %d MB to install", mb, minInstallFreeMB)
+	}
+	return nil
+}
+
 var opencodeVersionRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$`)
 
 // installedOpencode returns the version of the PC's opencode ("" when it does
@@ -403,6 +424,9 @@ func (s *Service) installOrUpdate(ctx context.Context, m config.Machine, a Actio
 	}
 	defer func() { _ = c.Close() }()
 
+	if err := requireFreeSpace(ctx, c); err != nil {
+		return err
+	}
 	script := installOpencode2Sh
 	failText := "opencode install failed"
 	if a == ActionUpdate {

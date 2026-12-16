@@ -59,6 +59,12 @@ func Start(t *testing.T, o Options) *Server {
 	t.Helper()
 	home := t.TempDir()
 	bin := t.TempDir()
+	// Plenty of free space: the disk of the machine running the tests must not
+	// decide their result. A test that needs a full disk overwrites this.
+	df := "#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho '/dev/test 100000000 1 99999999 1% /'\n"
+	if err := os.WriteFile(filepath.Join(bin, "df"), []byte(df), 0o755); err != nil { //nolint:gosec // a test script must be executable
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(filepath.Join(home, ".ssh"), 0o700); err != nil {
 		t.Fatal(err)
 	}

@@ -156,3 +156,27 @@ func TestConnectEditsCommentFreeJSONC(t *testing.T) {
 		t.Fatalf("backups = %v", b)
 	}
 }
+
+// A nearly full disk must stop an install before anything is downloaded or
+// replaced, and say why.
+func TestInstallAndUpdateNeedFreeSpace(t *testing.T) {
+	for _, a := range []Action{ActionInstall, ActionUpdate} {
+		af := newActFixture(t)
+		af.fakeCurl(t, false)
+		p := af.setVersion(t, "1.18.32")
+		df := "#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho '/dev/x 496000000 495900000 91136 100% /'\n"
+		if err := os.WriteFile(filepath.Join(af.srv.Bin, "df"), []byte(df), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		job := af.run(t, a, WebUIParams{})
+		if job.OK || !strings.Contains(job.Error, "89 MB free") {
+			t.Errorf("%s: job = %+v, want a not-enough-space error", a, job)
+		}
+		if af.curlCalls(t) != "" {
+			t.Errorf("%s downloaded anyway", a)
+		}
+		if _, err := os.Stat(p + "-1.18.32.bak"); err == nil {
+			t.Errorf("%s copied the old program onto a full disk", a)
+		}
+	}
+}
