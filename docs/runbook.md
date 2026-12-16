@@ -270,6 +270,22 @@ Only a web login can start an action; phone (device) tokens get 403. One action
 runs at a time per PC. A second one is refused with "another action is running
 on this PC" until the first ends. Actions on different PCs run in parallel.
 
+**Setup OpenCode** is the one button for a PC in any state. It asks for a web UI
+password of your choice (8 to 128 plain characters; the user name is
+`opencode`), then does three steps and skips the ones already done:
+
+1. installs OpenCode 2, or updates an older opencode to it;
+2. connects opencode to GoProxy;
+3. turns on opencode's web UI on the local network and checks from GoProxy that
+   it opens with that login.
+
+It ends with the address to open. If GoProxy cannot reach the web UI, the PC
+probably has a firewall: allow the port there, for example
+`sudo ufw allow 49374/tcp` in the PC's terminal. Installing needs about 1 GB of
+free disk space; with less, it says how much is free and changes nothing.
+Pressing it again later is safe; leave the field empty to keep the current
+password. The single steps below are under **Single steps**.
+
 **Install.** Downloads and runs the OpenCode 2 installer,
 `https://opencode.ai/v2/install`, on the PC (it needs `curl` there). The plain
 `opencode.ai/install` only installs OpenCode 1, which cannot work with GoProxy.

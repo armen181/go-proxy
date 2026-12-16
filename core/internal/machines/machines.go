@@ -98,20 +98,23 @@ type Service struct {
 
 	// act holds the running and recent actions (actions.go).
 	act *actions
+	// webUIWait is how long setup waits for the web UI to answer.
+	webUIWait time.Duration
 }
 
 // New returns a Service over the live config.
 func New(o Options) *Service {
 	s := &Service{
-		live:     o.Live,
-		save:     o.Save,
-		resolve:  o.Resolve,
-		now:      o.Now,
-		comment:  o.Comment,
-		status:   map[string]Status{},
-		pending:  map[string]*sshx.HostKeyError{},
-		activity: map[string][]Activity{},
-		act:      newActions(),
+		live:      o.Live,
+		save:      o.Save,
+		resolve:   o.Resolve,
+		now:       o.Now,
+		comment:   o.Comment,
+		status:    map[string]Status{},
+		pending:   map[string]*sshx.HostKeyError{},
+		activity:  map[string][]Activity{},
+		act:       newActions(),
+		webUIWait: 30 * time.Second,
 	}
 	if s.now == nil {
 		s.now = time.Now

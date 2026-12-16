@@ -2638,7 +2638,7 @@
     var st = v.status || {};
     if (!st.online) return st.checked ? 'The PC is offline, so its opencode state is unknown.' : 'Not checked yet.';
     if (!st.opencodePath) return 'Not installed';
-    if (st.opencodeTooOld) return 'Installed ' + st.opencodeVersion + '. That is OpenCode 1, which cannot work with GoProxy. Update to OpenCode 2 first.';
+    if (st.opencodeTooOld) return 'Installed ' + st.opencodeVersion + '. That is OpenCode 1, which cannot work with GoProxy; Setup OpenCode updates it.';
     if (st.connected) return 'Connected to GoProxy · ' + (st.lastUsed ? 'last used ' + agoText(st.lastUsed) : 'not used yet');
     return st.opencodeVersion ? 'Installed ' + st.opencodeVersion : 'Installed';
   }
@@ -2654,13 +2654,18 @@
         (on ? '' : ' disabled' + (why ? ' title="' + escapeHtml(why) + '"' : '')) + '>' + escapeHtml(label) + '</button>';
     }
     var btns = btn('mach-oc-install', 'Install', up && !installed) +
-      btn('mach-oc-update', st.opencodeTooOld ? 'Update to OpenCode 2' : 'Update', up && installed, st.opencodeTooOld ? 'btn-primary' : '') +
-      btn('mach-oc-connect', 'Connect to GoProxy', up && installed && !conn && !st.opencodeTooOld, st.opencodeTooOld ? '' : 'btn-primary') +
+      btn('mach-oc-update', st.opencodeTooOld ? 'Update to OpenCode 2' : 'Update', up && installed) +
+      btn('mach-oc-connect', 'Connect to GoProxy', up && installed && !conn && !st.opencodeTooOld) +
       btn('mach-oc-disconnect', 'Disconnect', up && conn);
+    // Everything in one go; the single steps stay available below.
+    var ready = conn && st.webUIOn && !st.opencodeTooOld;
+    var setup = btn('mach-oc-setup', 'Setup OpenCode', up, ready ? '' : 'btn-primary');
     return '<section class="card machine-section" id="mach-oc"><div class="card-header"><h3>opencode</h3></div>' +
       '<p class="machine-state">' + escapeHtml(machOpencodeLine(v)) +
       (st.opencodeUntested && !st.opencodeTooOld ? ' <span class="badge badge-amber">untested version</span>' : '') + '</p>' +
-      '<div class="machine-btns">' + btns + '</div></section>';
+      '<p class="setting-note">Setup OpenCode installs or updates opencode, connects it to GoProxy and turns on its web UI with your password.</p>' +
+      '<div class="machine-btns">' + setup + '</div>' +
+      '<details class="machine-more"' + (mach.moreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' + btns + '</div></details></section>';
   }
 
   // confirmConnect asks first: connecting changes which account opencode uses
@@ -2752,9 +2757,9 @@
     if (hide) hide.addEventListener('click', function () { mach.revealed = null; paintRevealed(); });
   }
 
-  // applyWebUI starts the web UI job from the form's values. rotate asks for
-  // a new password as well.
-  function applyWebUI(v, rotate) {
+  // applyWebUI starts the web UI job from the form's values and keeps the
+  // password.
+  function applyWebUI(v) {
     var port = parseInt($('#mach-web-port', viewEl).value, 10);
     if (!(port >= 1 && port <= 65535)) {
       errShow('mach-web-err', viewEl, 'Port must be between 1 and 65535.');
@@ -2762,17 +2767,77 @@
     }
     errShow('mach-web-err', viewEl, '');
     var lan = !!$('#mach-web-lan', viewEl).checked;
-    startMachineJob(v, '/webui', { lan: lan, port: port, rotatePassword: !!rotate },
-      rotate ? 'New web UI password' : 'Apply web UI settings');
+    startMachineJob(v, '/webui', { lan: lan, port: port }, 'Apply web UI settings');
+  }
+
+  var WEBUI_PW_MIN = 8;
+
+  // webPasswordFields is the password input of the setup and password dialogs.
+  function webPasswordFields(keep) {
+    return machineField('wp-pw', 'Web UI password', 'password', '', keep ? 'Leave empty to keep the current one' : 'At least ' + WEBUI_PW_MIN + ' characters') +
+      '<label class="wp-show"><input type="checkbox" id="wp-show"> Show it while typing</label>' +
+      '<p class="setting-note">In the web UI you sign in as <strong>opencode</strong> with this password. Anyone who has it can run commands on that PC.</p>';
+  }
+
+  // readWebPassword checks the typed password the way GoProxy does and
+  // returns null (with a message shown) when it cannot be used.
+  function readWebPassword(wrap, keep) {
+    var pw = $('#wp-pw', wrap).value;
+    if (!pw && keep) return '';
+    if (pw.length < WEBUI_PW_MIN || pw.length > 128) {
+      errShow('wp-err', wrap, 'Use 8 to 128 characters.');
+      return null;
+    }
+    if (!/^[ -~]+$/.test(pw)) {
+      errShow('wp-err', wrap, 'Use plain letters, digits, spaces and common symbols only.');
+      return null;
+    }
+    return pw;
+  }
+
+  function webPasswordDialog(title, introHTML, keep, okLabel, extraHTML, onOK) {
+    var wrap = document.createElement('div');
+    var dlg = openModal(title, wrap, {});
+    wrap.innerHTML = '<form id="wp-form" autocomplete="off">' + introHTML + webPasswordFields(keep) + (extraHTML || '') +
+      '<div class="machine-dlg-err" id="wp-err" hidden></div>' +
+      '<div class="modal-footer"><button type="button" class="btn" id="wp-cancel">Cancel</button>' +
+      '<button type="submit" class="btn btn-primary" id="wp-ok">' + escapeHtml(okLabel) + '</button></div></form>';
+    $('#wp-cancel', wrap).addEventListener('click', dlg.close);
+    $('#wp-show', wrap).addEventListener('change', function () { $('#wp-pw', wrap).type = this.checked ? 'text' : 'password'; });
+    $('#wp-form', wrap).addEventListener('submit', function (e) {
+      e.preventDefault();
+      var pw = readWebPassword(wrap, keep);
+      if (pw === null || onOK(pw, wrap) === false) return;
+      $('#wp-pw', wrap).value = '';
+      dlg.close();
+    });
+    $('#wp-pw', wrap).focus();
+  }
+
+  // setupOpencode is the one-button path: it says what will happen on this PC,
+  // asks for the web UI password, and starts the whole job.
+  function setupOpencode(v) {
+    var st = v.status || {};
+    var keep = !!v.webUIPort || !!v.webUILAN; // GoProxy already set a password on this PC
+    var first = !st.opencodePath ? 'Install OpenCode 2' :
+      st.opencodeTooOld ? 'Update opencode ' + st.opencodeVersion + ' to OpenCode 2. Close opencode on that PC first; the old program is kept' :
+        'opencode ' + (st.opencodeVersion || '') + ' is already installed';
+    var intro = '<ol class="setup-steps"><li>' + escapeHtml(first) + '</li>' +
+      '<li>' + (st.connected ? 'Already connected to GoProxy' : 'Connect it to GoProxy; it becomes the active account of that opencode') + '</li>' +
+      '<li>Turn on its web UI on your network and check that it opens</li></ol>';
+    var port = machineField('wp-port', 'Web UI port', 'number', String(v.webUIPort || st.webUIPort || MACHINE_WEBUI_PORT), '');
+    webPasswordDialog('Setup OpenCode on ' + v.name, intro, keep, 'Set up', port, function (pw, wrap) {
+      var n = parseInt($('#wp-port', wrap).value, 10);
+      if (!(n >= 1 && n <= 65535)) { errShow('wp-err', wrap, 'Port must be between 1 and 65535.'); return false; }
+      startMachineJob(v, '/actions/setup', { password: pw, port: n }, 'Setup OpenCode');
+    });
   }
 
   function confirmNewPassword(v) {
-    confirmDialog('Set a new password? The web UI restarts and the old password stops working.', {
-      title: 'New password',
-      confirmLabel: 'Set new password',
-      danger: true
-    }).then(function (ok) {
-      if (ok) applyWebUI(v, true);
+    var port = parseInt($('#mach-web-port', viewEl).value, 10) || MACHINE_WEBUI_PORT;
+    var lan = !!$('#mach-web-lan', viewEl).checked;
+    webPasswordDialog('New web UI password', '<p>The web UI restarts and the old password stops working.</p>', false, 'Set new password', '', function (pw) {
+      startMachineJob(v, '/webui', { lan: lan, port: port, password: pw }, 'New web UI password');
     });
   }
 
@@ -2907,11 +2972,14 @@
       var b = $('#' + id, el);
       if (b) b.addEventListener('click', fn);
     }
+    on('mach-oc-setup', function () { setupOpencode(v); });
+    var more = $('#mach-oc .machine-more', viewEl);
+    if (more) more.addEventListener('toggle', function () { mach.moreOpen = more.open; });
     on('mach-oc-install', function () { startMachineJob(v, '/actions/install', {}, 'Install opencode'); });
     on('mach-oc-update', function () { confirmUpdate(v); });
     on('mach-oc-connect', function () { confirmConnect(v); });
     on('mach-oc-disconnect', function () { confirmDisconnect(v); });
-    on('mach-web-apply', function () { applyWebUI(v, false); });
+    on('mach-web-apply', function () { applyWebUI(v); });
     on('mach-web-new', function () { confirmNewPassword(v); });
     on('mach-web-show', function () {
       machineRecheck(v, '/webui/password', 'Show the web UI password', function (res) {

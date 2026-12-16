@@ -695,10 +695,12 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"Today",
 		"Last 7 days",
 		"Admin password",
-		"Set a new password?",
+		"New web UI password",
 		// Browser terminal (Task 3): the button, the ticket and socket paths,
 		// the password re-check, the panel controls and the close texts.
 		"Open terminal",
+		"Setup OpenCode",
+		"/actions/setup",
 		"/terminal-ticket",
 		"/terminal",
 		"?ticket=",

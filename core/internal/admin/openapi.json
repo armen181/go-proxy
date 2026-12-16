@@ -7645,7 +7645,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Starts install, update, connect or disconnect as a background job on this PC and answers 202 with its jobId. One action runs per PC at a time (409 otherwise). Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
+        "description": "Starts install, update, connect, disconnect or setup as a background job on this PC and answers 202 with its jobId. setup does everything in one go: it installs OpenCode 2 or updates to it, connects opencode to GoProxy, and turns on its web UI on the local network with the given password (empty keeps the current one; 8 to 128 printable ASCII characters otherwise). One action runs per PC at a time (409 otherwise). Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
         "parameters": [
           {
             "name": "id",
@@ -7665,7 +7665,8 @@
                 "install",
                 "update",
                 "connect",
-                "disconnect"
+                "disconnect",
+                "setup"
               ]
             }
           }
@@ -7711,6 +7712,28 @@
                     "error": {
                       "type": "string"
                     }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "description": "Only for setup.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "format": "password",
+                    "description": "Web UI password; the user name is opencode."
+                  },
+                  "port": {
+                    "type": "integer",
+                    "description": "Web UI port (default 49374)."
                   }
                 }
               }
@@ -7762,6 +7785,11 @@
                   "rotatePassword": {
                     "type": "boolean",
                     "description": "Generate a new password"
+                  },
+                  "password": {
+                    "type": "string",
+                    "format": "password",
+                    "description": "The owner's own new password (8 to 128 printable ASCII characters); empty keeps or creates one."
                   }
                 }
               }

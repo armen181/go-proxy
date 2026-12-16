@@ -31,6 +31,7 @@ const (
 	ActionConnect    Action = "connect"
 	ActionDisconnect Action = "disconnect"
 	ActionWebUI      Action = "webui"
+	ActionSetup      Action = "setup" // all of it in one go (setup.go)
 )
 
 const (
@@ -75,6 +76,7 @@ type WebUIParams struct {
 	LAN            bool
 	Port           int // 0 keeps the current port
 	RotatePassword bool
+	Password       string // the owner's own choice; "" keeps or creates one
 }
 
 // Job is one action run on a PC. Lines holds the last 100 output lines with
@@ -134,12 +136,19 @@ func (s *Service) Start(id string, a Action, p WebUIParams) (string, error) {
 		return "", ErrNotFound
 	}
 	switch a {
-	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI:
+	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup:
 	default:
 		return "", errors.New("unknown action")
 	}
 	if p.Port < 0 || p.Port > 65535 {
 		return "", errors.New("port must be between 1 and 65535")
+	}
+	if p.Password != "" {
+		if err := checkWebUIPassword(p.Password); err != nil {
+			return "", err
+		}
+	} else if a == ActionSetup && m.WebUIPassword == "" {
+		return "", errors.New("choose a web UI password")
 	}
 	jobID, err := newID()
 	if err != nil {
@@ -229,6 +238,8 @@ func timeoutOf(a Action) time.Duration {
 		return longActionTimeout
 	case ActionConnect:
 		return signInTimeout
+	case ActionSetup:
+		return longActionTimeout + signInTimeout + 3*shortActionTimeout
 	default:
 		return shortActionTimeout
 	}
@@ -244,6 +255,8 @@ func actionTitle(a Action) string {
 		return "Connected to GoProxy"
 	case ActionDisconnect:
 		return "Disconnected from GoProxy"
+	case ActionSetup:
+		return "Set up OpenCode"
 	default:
 		return "Web UI changed"
 	}
@@ -295,6 +308,8 @@ func (s *Service) execute(ctx context.Context, m config.Machine, job *Job, p Web
 		return s.disconnectPC(ctx, m, emit)
 	case ActionWebUI:
 		return s.setWebUI(ctx, m, p, emit)
+	case ActionSetup:
+		return s.setupPC(ctx, m, p, emit)
 	}
 	return errors.New("unknown action")
 }
@@ -764,7 +779,9 @@ func (s *Service) setWebUI(ctx context.Context, m config.Machine, p WebUIParams,
 		doc["port"] = rawOf(p.Port)
 	}
 	password := existingPW
-	if p.RotatePassword || password == "" {
+	if p.Password != "" {
+		password = p.Password
+	} else if p.RotatePassword || password == "" {
 		password, err = newWebUIPassword()
 		if err != nil {
 			return errors.New("could not create a password")

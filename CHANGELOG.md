@@ -6,6 +6,12 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 ## Unreleased
 
+### Setup OpenCode
+
+- One button on a PC's page installs OpenCode 2 or updates to it, connects it to
+  GoProxy and turns on its web UI with a password you choose, then checks that
+  it opens.
+
 ### Changed behaviour to know about
 
 - Importing a config needs a web login; phone (device) tokens get 403.

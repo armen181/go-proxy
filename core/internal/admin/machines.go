@@ -393,6 +393,10 @@ func (s *Server) handleMachineAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a := machines.Action(r.PathValue("action"))
+	if a == machines.ActionSetup {
+		s.handleMachineSetup(w, r)
+		return
+	}
 	switch a {
 	case machines.ActionInstall, machines.ActionUpdate, machines.ActionConnect, machines.ActionDisconnect:
 	default:
@@ -402,7 +406,25 @@ func (s *Server) handleMachineAction(w http.ResponseWriter, r *http.Request) {
 	s.startMachineJob(w, r.PathValue("id"), a, machines.WebUIParams{})
 }
 
-// handleMachineWebUI implements POST {lan, port, rotatePassword}: it changes
+// handleMachineSetup implements POST /actions/setup {password, port}: the one
+// button that installs or updates opencode, connects it and opens its web UI
+// on the local network with the owner's password. An empty password keeps the
+// current one.
+func (s *Server) handleMachineSetup(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Password string `json:"password"`
+		Port     int    `json:"port"`
+	}
+	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	s.startMachineJob(w, r.PathValue("id"), machines.ActionSetup, machines.WebUIParams{
+		LAN: true, Port: body.Port, Password: body.Password,
+	})
+}
+
+// handleMachineWebUI implements POST {lan, port, rotatePassword, password}: it changes
 // the PC's opencode web UI settings as a job and answers 202 with the job id.
 func (s *Server) handleMachineWebUI(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -413,16 +435,17 @@ func (s *Server) handleMachineWebUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		LAN            bool `json:"lan"`
-		Port           int  `json:"port"`
-		RotatePassword bool `json:"rotatePassword"`
+		LAN            bool   `json:"lan"`
+		Port           int    `json:"port"`
+		RotatePassword bool   `json:"rotatePassword"`
+		Password       string `json:"password"`
 	}
 	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 		return
 	}
 	s.startMachineJob(w, r.PathValue("id"), machines.ActionWebUI, machines.WebUIParams{
-		LAN: body.LAN, Port: body.Port, RotatePassword: body.RotatePassword,
+		LAN: body.LAN, Port: body.Port, RotatePassword: body.RotatePassword, Password: body.Password,
 	})
 }
 

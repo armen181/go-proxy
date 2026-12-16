@@ -2447,6 +2447,10 @@ input[type="range"].range::-moz-range-thumb {
 .machine-check-item.is-on { color: var(--green); }
 .machine-state { font-size: 14px; margin: 0 0 4px; overflow-wrap: anywhere; }
 .machine-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+.machine-more { margin-top: 14px; }
+.machine-more summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
+.setup-steps { margin: 0 0 14px; padding-left: 20px; font-size: 13.5px; line-height: 1.6; }
+.wp-show { display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 2px 0 8px; }
 .machine-btns .btn:disabled { opacity: .5; cursor: not-allowed; }
 .machine-switch { display: flex; align-items: center; gap: 10px; margin: 12px 0 8px; font-size: 13.5px; cursor: pointer; }
 .machine-switch input:disabled + .track { opacity: .5; }
@@ -2458,4 +2462,6 @@ input[type="range"].range::-moz-range-thumb {
 .machine-pw-text { font: 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: var(--surface-2); padding: 4px 8px; border-radius: 6px; overflow-wrap: anywhere; }
 @media (max-width: 720px) {
   .machine-btns .btn { min-height: 44px; flex: 1 1 auto; }
+  .machine-section .card-header { flex-wrap: wrap; gap: 8px; }
+  .machine-section .card-header > :not(h3) { flex: 1 1 100%; margin: 0; }
 }

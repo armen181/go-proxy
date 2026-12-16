@@ -4,6 +4,7 @@ package admin
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -260,5 +261,33 @@ func TestMachineJobEvents(t *testing.T) {
 	}
 	if lines == 0 {
 		t.Fatal("no machine.job line event before the end")
+	}
+}
+
+// The setup button: web login only, the owner's password is checked before
+// anything starts and never comes back in an answer.
+func TestSetupActionRoute(t *testing.T) {
+	f, id, _ := newActionsFixture(t)
+	path := "/api/machines/" + id + "/actions/setup"
+	_, devTok := createAPIToken(t, f.ts.URL, "phone")
+	if code, _ := f.call(t, http.MethodPost, path, devTok, map[string]any{"password": "long enough 1"}); code != http.StatusForbidden {
+		t.Fatalf("device token = %d, want 403", code)
+	}
+	for _, body := range []map[string]any{{"password": "short"}, {}} {
+		code, out := f.call(t, http.MethodPost, path, testToken, body)
+		if code != http.StatusBadRequest || !strings.Contains(fmt.Sprint(out["error"]), "password") {
+			t.Errorf("%v = %d %v, want 400 about the password", body, code, out)
+		}
+	}
+	code, out := f.call(t, http.MethodPost, path, testToken, map[string]any{"password": "long enough 1", "port": 49374})
+	if code != http.StatusAccepted || out["jobId"] == nil {
+		t.Fatalf("setup = %d %v, want 202 with a job", code, out)
+	}
+	_, job := f.call(t, http.MethodGet, "/api/machines/"+id+"/jobs/"+fmt.Sprint(out["jobId"]), testToken, nil)
+	_, pc := f.call(t, http.MethodGet, "/api/machines/"+id, testToken, nil)
+	for _, v := range []any{job, pc} {
+		if raw, _ := json.Marshal(v); strings.Contains(string(raw), "long enough 1") {
+			t.Fatalf("answer contains the password: %s", raw)
+		}
 	}
 }
