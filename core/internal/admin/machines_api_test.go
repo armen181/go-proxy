@@ -300,6 +300,33 @@ func TestMachineCheckAutoFlag(t *testing.T) {
 		t.Fatalf("manual check added %d Checked entries, want 1", n)
 	}
 
+	// An automatic check that finds nothing new announces nothing: the event
+	// makes an open PC page draw itself again and drops what is being typed.
+	events, cancel := f.bus.Subscribe()
+	defer cancel()
+	announced := func() bool {
+		for {
+			select {
+			case e := <-events:
+				if e.Type == proxy.EventMachineUpdated && e.MachineID == id {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	}
+	auto := map[string]any{"auto": true}
+	f.call(t, http.MethodPost, "/api/machines/"+id+"/check", testToken, auto)
+	if announced() {
+		t.Error("an automatic check without a change announced the PC")
+	}
+	f.ssh.RotateHostKey() // the PC no longer passes its host key check
+	f.call(t, http.MethodPost, "/api/machines/"+id+"/check", testToken, auto)
+	if !announced() {
+		t.Error("an automatic check that found a new problem announced nothing")
+	}
+
 	if code, _ = f.call(t, http.MethodPost, "/api/machines/"+id+"/check", testToken, map[string]any{"auto": "yes"}); code != http.StatusBadRequest {
 		t.Fatalf("non-boolean auto = %d, want 400", code)
 	}

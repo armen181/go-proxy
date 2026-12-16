@@ -178,7 +178,6 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
 	s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
-	s.rebuildWebhook(cfg)
 	if s.opts.OnSettingsChanged != nil {
 		s.opts.OnSettingsChanged(cfg.Settings)
 	}
@@ -187,8 +186,8 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 // mergeImported fills the blank secrets and omitted sections of an imported
-// document from the current config. A sanitized export omits proxy and webhook
-// secrets, the global VPN password, account keys (keys=0), VPN profiles and
+// document from the current config. A sanitized export omits the proxy token,
+// the global VPN password, account keys (keys=0), VPN profiles and
 // passwords (keys=0), user token hashes, device API tokens and admin
 // credentials; importing such a document must not wipe them. A value the
 // document does provide always wins. replaceAdminAuth controls whether the
@@ -199,9 +198,6 @@ func mergeImported(cur, in *config.Config, replaceAdminAuth bool) *config.Config
 	}
 	if in.Settings.ProxyToken == "" {
 		in.Settings.ProxyToken = cur.Settings.ProxyToken
-	}
-	if in.Settings.WebhookSecret == "" {
-		in.Settings.WebhookSecret = cur.Settings.WebhookSecret
 	}
 	if cur.Settings.GlobalVPN != nil {
 		if in.Settings.GlobalVPN == nil {

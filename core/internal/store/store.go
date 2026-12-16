@@ -106,8 +106,8 @@ type RequestRecord struct {
 	EstimatedCost float64 `json:"estimatedCost,omitempty"`
 	Error         string  `json:"error,omitempty"`
 	BestEffort    bool    `json:"bestEffort,omitempty"`
-	// CacheHit marks a request served from the local response cache (no
-	// upstream call, no token usage).
+	// CacheHit is read from old request-log lines only. The response cache
+	// was removed; nothing sets it any more.
 	CacheHit bool `json:"cacheHit,omitempty"`
 	// ID is the unique request id (M2). It is generated when a request body
 	// is captured so the body can be fetched/replayed by id.
@@ -118,8 +118,8 @@ type RequestRecord struct {
 	// ReplayID, when set, is the id of the original request this record was
 	// replayed from (M2 replay API).
 	ReplayID string `json:"replayId,omitempty"`
-	// Mirrored marks a request that was traffic-mirrored to another account
-	// (M2). Both the primary record and the mirror's own record carry it.
+	// Mirrored is read from old request-log lines only. Traffic mirroring was
+	// removed; nothing sets it any more.
 	Mirrored bool `json:"mirrored,omitempty"`
 	// VisionReads is the number of vision-engine reads performed for this
 	// request (vision bridge). 0 = no bridged turn. Phase B populates it.

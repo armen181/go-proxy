@@ -40,8 +40,6 @@
     "redactEnabled": true,
     "redactPatterns": ["secret-[0-9]+"],
     "redactReplacement": "[redacted]",
-    "webhookURL": "https://hooks.example.invalid/goproxy",
-    "webhookEvents": ["all.limited"],
     "trayEnabled": true
   },
   "prices": {

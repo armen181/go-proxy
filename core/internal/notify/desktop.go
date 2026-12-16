@@ -1,3 +1,4 @@
+// Package notify shows desktop notifications for events the user must act on.
 package notify
 
 import (

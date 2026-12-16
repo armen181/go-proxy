@@ -222,13 +222,6 @@ type Settings struct {
 	// Opencode tunes how opencode sees GoProxy (sign-in address, provider
 	// name, workspace name, models shown in opencode).
 	Opencode OpencodeSettings `json:"opencode"`
-	// ResponseCache enables the local response cache: identical non-streaming
-	// requests are served from memory instead of being re-billed upstream
-	// (default OFF — opt-in).
-	ResponseCache bool `json:"responseCache,omitempty"`
-	// ResponseCacheMaxMB caps the total in-memory size of the response cache
-	// (default 64 MB; 0 → default).
-	ResponseCacheMaxMB int `json:"responseCacheMaxMB,omitempty"`
 	// CaptureBodies enables capturing proxied request bodies to the bodies
 	// log (request_bodies.log) so they can be replayed (M2). Default OFF —
 	// off keeps today's privacy behavior (requests.log stays content-free).
@@ -238,19 +231,6 @@ type Settings struct {
 	// Default OFF — opt-in like CaptureBodies. Bodies are capped per response
 	// and the ring holds only the most recent entries; nothing touches disk.
 	CaptureResponses bool `json:"captureResponses,omitempty"`
-	// MirrorEnabled enables traffic mirroring (M2): every non-streaming,
-	// non-replay request is also forwarded to MirrorAccountID. Mirror
-	// failures never affect the primary response.
-	MirrorEnabled bool `json:"mirrorEnabled,omitempty"`
-	// MirrorAccountID is the account mirrored traffic is forwarded to (via
-	// its provider/auth). Empty disables mirroring even when MirrorEnabled.
-	MirrorAccountID string `json:"mirrorAccountId,omitempty"`
-	// MirrorModelOverride optionally rewrites the model of mirrored requests
-	// (empty = same model as the primary).
-	MirrorModelOverride string `json:"mirrorModelOverride,omitempty"`
-	// MirrorEndpoint optionally overrides the full upstream URL for mirrored
-	// requests (empty = the mirror account's default upstream).
-	MirrorEndpoint string `json:"mirrorEndpoint,omitempty"`
 	// ReplayMaxBodiesMB caps the bodies log ring in MB (default 64; 0 →
 	// default).
 	ReplayMaxBodiesMB int `json:"replayMaxBodiesMB,omitempty"`
@@ -261,8 +241,9 @@ type Settings struct {
 	// RedactEnabled is the master toggle for the PII redaction layer (M4).
 	// When on, captured request bodies and stored error strings are scrubbed
 	// with the built-in + user-supplied RedactPatterns before persistence.
-	// Default OFF — off keeps today's raw-capture behavior. Redaction never
-	// touches what is sent upstream.
+	// The proxy ignores this field and always redacts (proxy.redactor); it
+	// stays so that older config files and API clients keep working.
+	// Redaction never touches what is sent upstream.
 	RedactEnabled bool `json:"redactEnabled,omitempty"`
 	// RedactPatterns are extra RE2 patterns (one per entry) applied on top of
 	// the built-in defaults when RedactEnabled. Empty = built-ins only.
@@ -270,20 +251,6 @@ type Settings struct {
 	// RedactReplacement is the substitution text for redaction matches
 	// (default "[REDACTED]").
 	RedactReplacement string `json:"redactReplacement,omitempty"`
-	// WebhookURL is the optional external alerting endpoint (M5). When set,
-	// relevant bus events (all.limited, account.state rate-limited/invalid,
-	// quota.updated state changes, config.changed) are POSTed to it as JSON.
-	WebhookURL string `json:"webhookURL,omitempty"`
-	// WebhookSecret is an optional shared secret sent as the X-Webhook-Secret
-	// header. It is never exposed via the admin API — /api/state only ships
-	// webhookSecretSet.
-	WebhookSecret string `json:"webhookSecret,omitempty"`
-	// WebhookEvents selects which event types trigger a webhook. Empty (with a
-	// URL set) means the default list: all.limited + account.state. Supported
-	// names: all.limited, account.state, quota.updated, config.changed.
-	// account.state events only fire for rate-limited/invalid transitions
-	// unless the generic name is explicitly listed.
-	WebhookEvents []string `json:"webhookEvents,omitempty"`
 	// VisionBridge enables reading images for text-only models (default OFF —
 	// opt-in, VISION_BRIDGE_REQUIREMENTS.md). It is a *VisionBridgeSettings so
 	// a nil (absent from JSON) means "never configured" (three-case semantics:
@@ -345,24 +312,22 @@ func (s Settings) LowWriteMemoryMB() int {
 // LowWriteBudget is how the memory total is shared between the parts that
 // keep data in memory, in bytes.
 type LowWriteBudget struct {
-	Requests      int64 // request list (at most 8 MB: every state read scans it)
-	ToolResults   int64 // retained tool results (aging)
-	ResponseCache int64 // response cache share (the cache also has its own setting)
-	Log           int64 // daemon log (at most 2 MB)
-	Bodies        int64 // captured request bodies: the rest
+	Requests    int64 // request list (at most 8 MB: every state read scans it)
+	ToolResults int64 // retained tool results (aging)
+	Log         int64 // daemon log (at most 2 MB)
+	Bodies      int64 // captured request bodies: the rest
 }
 
 // LowWriteBudget splits LowWriteMemoryMB: requests 15% (at most 8 MB), tool
-// results 20%, response cache 15%, log 5% (at most 2 MB), bodies the rest.
+// results 20%, log 5% (at most 2 MB), captured bodies the rest.
 func (s Settings) LowWriteBudget() LowWriteBudget {
 	total := int64(s.LowWriteMemoryMB()) << 20
 	b := LowWriteBudget{
-		Requests:      min(total*15/100, 8<<20),
-		ToolResults:   total * 20 / 100,
-		ResponseCache: total * 15 / 100,
-		Log:           min(total*5/100, 2<<20),
+		Requests:    min(total*15/100, 8<<20),
+		ToolResults: total * 20 / 100,
+		Log:         min(total*5/100, 2<<20),
 	}
-	b.Bodies = total - b.Requests - b.ToolResults - b.ResponseCache - b.Log
+	b.Bodies = total - b.Requests - b.ToolResults - b.Log
 	return b
 }
 
@@ -443,34 +408,6 @@ var ValidVisionEfforts = map[string]bool{
 	"high":   true,
 }
 
-// Supported webhook event names (M5).
-const (
-	WebhookEventAllLimited    = "all.limited"
-	WebhookEventAccountState  = "account.state"
-	WebhookEventQuotaUpdated  = "quota.updated"
-	WebhookEventConfigChanged = "config.changed"
-	// WebhookEventCacheBlocked: the cache guard stopped a session whose
-	// prompt cache kept missing.
-	WebhookEventCacheBlocked = "cache.blocked"
-)
-
-// DefaultWebhookEvents is the event list applied when a webhook URL is set but
-// no explicit list was configured: limit alerts + account state transitions.
-var DefaultWebhookEvents = []string{WebhookEventAllLimited, WebhookEventAccountState}
-
-// WebhookEventsResolved returns the effective webhook event list: the
-// configured list when non-empty, else the defaults when a URL is set, else
-// nil (webhook disabled).
-func (s Settings) WebhookEventsResolved() []string {
-	if s.WebhookURL == "" {
-		return nil
-	}
-	if len(s.WebhookEvents) == 0 {
-		return append([]string(nil), DefaultWebhookEvents...)
-	}
-	return append([]string(nil), s.WebhookEvents...)
-}
-
 // machineCheckPtr returns a pointer to v (for Settings.MachineCheckSec).
 func machineCheckPtr(v int) *int { return &v }
 
@@ -489,9 +426,6 @@ const MaxPollIntervalSec = 86400
 
 // MaxSizeMB bounds every *MB setting (0 keeps the default).
 const MaxSizeMB = 4096
-
-// DefaultResponseCacheMaxMB is the default response cache size cap in MB.
-const DefaultResponseCacheMaxMB = 64
 
 // DefaultReplayMaxBodiesMB is the default bodies log ring cap in MB.
 const DefaultReplayMaxBodiesMB = 64
@@ -523,26 +457,6 @@ const (
 // NotificationsEnabled resolves the notifications toggle with the default.
 func (s Settings) NotificationsEnabled() bool {
 	return s.Notifications == nil || *s.Notifications
-}
-
-// normalizeWebhookEvents deduplicates and drops unsupported event names
-// (preserving order). It never returns nil for a non-empty input.
-func normalizeWebhookEvents(events []string) []string {
-	seen := map[string]bool{}
-	out := make([]string, 0, len(events))
-	for _, e := range events {
-		switch e {
-		case WebhookEventAllLimited, WebhookEventAccountState, WebhookEventQuotaUpdated, WebhookEventConfigChanged, WebhookEventCacheBlocked:
-		default:
-			continue
-		}
-		if seen[e] {
-			continue
-		}
-		seen[e] = true
-		out = append(out, e)
-	}
-	return out
 }
 
 // PriceRow is the per-1M-token USD price entry for one model (Section 12 of
@@ -681,17 +595,16 @@ func New() *Config {
 func DefaultSettings() Settings {
 	t := true
 	return Settings{
-		ProxyPort:          DefaultProxyPort,
-		AdminPort:          DefaultAdminPort,
-		ProxyBind:          DefaultProxyBind,
-		AdminBind:          DefaultAdminBind,
-		SwitchThreshold:    DefaultSwitchThreshold,
-		PollIntervalSec:    DefaultPollIntervalSec,
-		MachineCheckSec:    machineCheckPtr(DefaultMachineCheckSec),
-		Notifications:      &t,
-		ResponseCacheMaxMB: DefaultResponseCacheMaxMB,
-		ReplayMaxBodiesMB:  DefaultReplayMaxBodiesMB,
-		RedactReplacement:  DefaultRedactReplacement,
+		ProxyPort:         DefaultProxyPort,
+		AdminPort:         DefaultAdminPort,
+		ProxyBind:         DefaultProxyBind,
+		AdminBind:         DefaultAdminBind,
+		SwitchThreshold:   DefaultSwitchThreshold,
+		PollIntervalSec:   DefaultPollIntervalSec,
+		MachineCheckSec:   machineCheckPtr(DefaultMachineCheckSec),
+		Notifications:     &t,
+		ReplayMaxBodiesMB: DefaultReplayMaxBodiesMB,
+		RedactReplacement: DefaultRedactReplacement,
 	}
 }
 
@@ -734,9 +647,6 @@ func (c *Config) Normalize() *Config {
 		t := true
 		c.Settings.Notifications = &t
 	}
-	if c.Settings.ResponseCacheMaxMB == 0 {
-		c.Settings.ResponseCacheMaxMB = DefaultResponseCacheMaxMB
-	}
 	if c.Settings.ReplayMaxBodiesMB == 0 {
 		c.Settings.ReplayMaxBodiesMB = DefaultReplayMaxBodiesMB
 	}
@@ -746,15 +656,6 @@ func (c *Config) Normalize() *Config {
 	if c.Settings.RedactReplacement == "" {
 		c.Settings.RedactReplacement = DefaultRedactReplacement
 	}
-	// M5: empty WebhookEvents + URL set → default list. Unknown event names
-	// are dropped (a typo must not break the whole settings PUT).
-	if c.Settings.WebhookURL != "" {
-		c.Settings.WebhookEvents = c.Settings.WebhookEventsResolved()
-	} else {
-		c.Settings.WebhookEvents = nil
-		c.Settings.WebhookSecret = ""
-	}
-	c.Settings.WebhookEvents = normalizeWebhookEvents(c.Settings.WebhookEvents)
 	// Vision bridge: three-case semantics — a nil block stays nil (never
 	// configured), an explicit block is the operator's answer taken verbatim.
 	// No default engine and no default effort are injected (opt-in).
@@ -960,35 +861,6 @@ func (s Settings) CrossProviderFailoverOn() bool {
 // paths (VPN directories), so they must never contain separators or dots.
 var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-// mirrorProviderHosts are the provider hosts a mirror endpoint may target.
-var mirrorProviderHosts = []string{"opencode.ai", "api.commandcode.ai", "amr-link.open-design.ai"}
-
-func validateMirrorEndpoint(raw string, openDesignUpstream string) error {
-	if raw == "" {
-		return nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return fmt.Errorf("mirrorEndpoint %q must be an https URL", raw)
-	}
-	if u.User != nil {
-		return fmt.Errorf("mirrorEndpoint must not contain credentials")
-	}
-	host := strings.ToLower(u.Hostname())
-	allowed := append([]string(nil), mirrorProviderHosts...)
-	if openDesignUpstream != "" {
-		if ou, err := url.Parse(openDesignUpstream); err == nil && ou.Hostname() != "" {
-			allowed = append(allowed, strings.ToLower(ou.Hostname()))
-		}
-	}
-	for _, h := range allowed {
-		if host == h {
-			return nil
-		}
-	}
-	return fmt.Errorf("mirrorEndpoint host %q is not a known provider host", host)
-}
-
 // ovpnBlockedDirectives are OpenVPN directives that run commands or load code
 // in the VPN container (root in a NET_ADMIN container). They are never
 // accepted from an admin-supplied config.
@@ -1068,7 +940,6 @@ func (c *Config) Validate() error {
 		name  string
 		value int
 	}{
-		{"responseCacheMaxMB", c.Settings.ResponseCacheMaxMB},
 		{"replayMaxBodiesMB", c.Settings.ReplayMaxBodiesMB},
 	} {
 		if mb.value < 0 || mb.value > MaxSizeMB {
@@ -1092,26 +963,6 @@ func (c *Config) Validate() error {
 	for i, p := range c.Settings.RedactPatterns {
 		if _, err := regexp.Compile(p); err != nil {
 			return fmt.Errorf("redactPatterns[%d] %q: %v", i, p, err)
-		}
-	}
-	// M5: a configured webhook URL must be http(s) with a host. IP-literal
-	// hosts must not be link-local (SSRF: cloud metadata 169.254.x.x) or
-	// unspecified; hostname targets are re-checked at dial time by the
-	// notifier.
-	if c.Settings.WebhookURL != "" {
-		u, err := url.Parse(c.Settings.WebhookURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("webhookURL %q must be a valid http(s) URL", c.Settings.WebhookURL)
-		}
-		if ip := net.ParseIP(u.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsUnspecified()) {
-			return fmt.Errorf("webhookURL %q must not target a link-local or unspecified address", c.Settings.WebhookURL)
-		}
-	}
-	// Mirror endpoint: receives the mirror account's real key, so it must be
-	// https to a known provider host (no userinfo, no foreign hosts).
-	if c.Settings.MirrorEndpoint != "" {
-		if err := validateMirrorEndpoint(c.Settings.MirrorEndpoint, c.OpenDesignUpstream); err != nil {
-			return err
 		}
 	}
 	// Vision bridge validation: only enforced when the block is present AND
@@ -1504,7 +1355,6 @@ func cloneConfig(c *Config) *Config {
 	cp.Settings.Opencode.Models = append([]string(nil), c.Settings.Opencode.Models...)
 	cp.Settings.AllowedHosts = append([]string(nil), c.Settings.AllowedHosts...)
 	cp.Settings.RedactPatterns = append([]string(nil), c.Settings.RedactPatterns...)
-	cp.Settings.WebhookEvents = append([]string(nil), c.Settings.WebhookEvents...)
 	if c.Settings.Notifications != nil {
 		v := *c.Settings.Notifications
 		cp.Settings.Notifications = &v

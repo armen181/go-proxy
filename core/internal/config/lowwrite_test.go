@@ -50,14 +50,14 @@ func TestLowWriteBudgetSplitsTheTotal(t *testing.T) {
 	if b.Requests != 8*mb || b.Log != 2*mb {
 		t.Fatalf("requests/log caps = %d/%d, want 8 MB and 2 MB", b.Requests, b.Log)
 	}
-	if b.ToolResults != 40*mb || b.ResponseCache != 30*mb {
-		t.Fatalf("tool results/cache = %d/%d, want 40 MB and 30 MB", b.ToolResults, b.ResponseCache)
+	if b.ToolResults != 40*mb || b.Bodies != 150*mb {
+		t.Fatalf("tool results/bodies = %d/%d, want 40 MB and 150 MB", b.ToolResults, b.Bodies)
 	}
-	if sum := b.Requests + b.ToolResults + b.ResponseCache + b.Log + b.Bodies; sum != 200*mb {
+	if sum := b.Requests + b.ToolResults + b.Log + b.Bodies; sum != 200*mb {
 		t.Fatalf("budget parts sum to %d, want %d", sum, 200*mb)
 	}
 	small := Settings{LowWrite: &LowWriteSettings{MemoryMB: 32}}.LowWriteBudget()
-	if small.Requests+small.ToolResults+small.ResponseCache+small.Log+small.Bodies != 32*mb {
+	if small.Requests+small.ToolResults+small.Log+small.Bodies != 32*mb {
 		t.Fatalf("32 MB budget does not add up: %+v", small)
 	}
 	if small.Requests > 8*mb || small.Bodies <= 0 {

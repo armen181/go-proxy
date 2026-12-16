@@ -23,6 +23,23 @@ Commit subjects are the detailed record: `git log --oneline`.
   while the tab is visible. Automatic checks are marked `auto` and add no activity
   entry.
 
+### Removed: mirror requests, response cache, webhook alerts
+
+- Removed three features that were unused and off by default: traffic
+  mirroring (settings `mirror*`), the local response cache (`responseCache`,
+  `responseCacheMaxMB`, header `X-GoProxy-Cache`) and webhook alerts
+  (`webhook*`, header `X-Webhook-Secret`). Replay of a captured request stays.
+- Settings page: the "Redaction" card is gone and redaction is now always on.
+  Before, error texts in the request log and responses shown by Inspect were
+  scrubbed only with that switch or body capture on. `redactEnabled` is ignored;
+  `redactPatterns` and `redactReplacement` still work. The card "Request
+  capture & mirroring" is now "Request capture".
+- Old `config.json` files with these keys still load. A save drops them. A PUT
+  with a removed key is ignored. Old request-log lines with `cacheHit` or
+  `mirrored` still load.
+- Removed metrics: `goproxy_cache_hits_total`, `goproxy_mirrored_total`.
+  `GET /api/state` no longer has the removed keys.
+
 ### AI access to Remote PCs (web UI)
 
 - Settings card "AI access to Remote PCs (MCP)": on/off switch, the MCP address with

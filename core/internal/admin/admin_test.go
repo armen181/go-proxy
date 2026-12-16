@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -2495,8 +2494,7 @@ func TestAdminMetrics(t *testing.T) {
 	srv, _, _, _, _, _ := buildAdmin(t)
 	recs := []store.RequestRecord{
 		{Time: time.Now().Add(-time.Minute), Model: "kimi-k3", Provider: "opencode", UserID: "u1",
-			Status: 200, LatencyMS: 12, Tokens: store.Tokens{Input: 10, Output: 5}, EstimatedCost: 0.001,
-			CacheHit: true},
+			Status: 200, LatencyMS: 12, Tokens: store.Tokens{Input: 10, Output: 5}, EstimatedCost: 0.001},
 		{Time: time.Now().Add(-30 * time.Second), Model: "deepseek-v4-flash", Provider: "opencode", UserID: "u2",
 			Status: 429, LatencyMS: 300, Tokens: store.Tokens{Input: 7, Output: 3}, ReplayID: "req-1"},
 	}
@@ -2536,7 +2534,6 @@ func TestAdminMetrics(t *testing.T) {
 		"goproxy_tokens_input_total 17",
 		"goproxy_tokens_output_total 8",
 		"goproxy_errors_total 1",
-		"goproxy_cache_hits_total 1",
 		"goproxy_replays_total 1",
 		"goproxy_latency_ms_sum 312",
 		"goproxy_latency_ms_count 2",
@@ -2661,214 +2658,6 @@ func TestAdminSettingsRedaction(t *testing.T) {
 	body2 := bodyOf(t, resp2)
 	if resp2.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid pattern status = %d, want 400: %s", resp2.StatusCode, body2)
-	}
-}
-
-// webhookRecorder captures webhook POSTs from the admin integration tests.
-type webhookRecorder struct {
-	mu      sync.Mutex
-	posts   []webhookPost
-	handler http.Handler
-}
-
-type webhookPost struct {
-	headers http.Header
-	body    map[string]any
-}
-
-func newWebhookRecorder(t *testing.T) *webhookRecorder {
-	t.Helper()
-	r := &webhookRecorder{}
-	r.handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		p := webhookPost{headers: req.Header.Clone()}
-		if err := json.NewDecoder(req.Body).Decode(&p.body); err != nil {
-			p.body = map[string]any{"_decode_error": err.Error()}
-		}
-		r.posts = append(r.posts, p)
-		w.WriteHeader(http.StatusOK)
-	})
-	return r
-}
-
-func (r *webhookRecorder) count() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.posts)
-}
-
-func (r *webhookRecorder) wait(t *testing.T, n int) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if r.count() >= n {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("webhook posts = %d, want >= %d", r.count(), n)
-}
-
-// TestWebhookFiresOnAllLimited verifies the full M5 integration path: a
-// configured webhook receives all.limited events with the correct headers,
-// and a settings PUT rebuilds the notifier so the new URL is used.
-func TestWebhookFiresOnAllLimited(t *testing.T) {
-	rec := newWebhookRecorder(t)
-	hookSrv := httptest.NewServer(rec.handler)
-	t.Cleanup(hookSrv.Close)
-
-	srv, _, _, _, bus, _ := buildAdmin(t)
-
-	// Configure the webhook via PUT /api/settings (rebuilds the notifier).
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-	resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
-		"webhookURL":    hookSrv.URL,
-		"webhookSecret": "whsec-123",
-	})
-	if body := bodyOf(t, resp); resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT settings status = %d: %s", resp.StatusCode, body)
-	}
-
-	// all.limited fires a webhook with the right payload + headers.
-	bus.Publish(proxy.Event{
-		Type:      proxy.EventAllLimited,
-		AccountID: "",
-		Message:   "all accounts limited: window exhausted",
-	})
-	rec.wait(t, 1)
-	p := rec.posts[0]
-	if p.body["event"] != "all.limited" {
-		t.Fatalf("event = %v, want all.limited", p.body["event"])
-	}
-	if p.body["message"] != "all accounts limited: window exhausted" {
-		t.Fatalf("message = %v", p.body["message"])
-	}
-	if p.headers.Get("X-Webhook-Secret") != "whsec-123" {
-		t.Fatalf("secret header = %q", p.headers.Get("X-Webhook-Secret"))
-	}
-	if p.headers.Get("User-Agent") != "goproxy/1.0" {
-		t.Fatalf("user-agent = %q", p.headers.Get("User-Agent"))
-	}
-
-	// /api/state ships webhookURL + webhookSecretSet (never the secret).
-	state := srv.buildState(false)
-	st := state["settings"].(map[string]any)
-	if st["webhookURL"] != hookSrv.URL {
-		t.Fatalf("state webhookURL = %v", st["webhookURL"])
-	}
-	if st["webhookSecretSet"] != true {
-		t.Fatalf("state webhookSecretSet = %v, want true", st["webhookSecretSet"])
-	}
-	if st["webhookEvents"] == nil {
-		t.Fatalf("state webhookEvents missing")
-	}
-	if _, leaks := st["webhookSecret"]; leaks {
-		t.Fatalf("state must never expose webhookSecret")
-	}
-	// GET /api/settings — secrets (proxyToken/webhookSecret) are redacted and
-	// must NOT round-trip; non-secret fields do.
-	respS := authReq(t, http.MethodGet, ts.URL+"/api/settings", testToken, nil)
-	defer respS.Body.Close()
-	var settingsOut config.Settings
-	if err := json.NewDecoder(respS.Body).Decode(&settingsOut); err != nil {
-		t.Fatalf("decode settings: %v", err)
-	}
-	if settingsOut.WebhookURL != hookSrv.URL {
-		t.Fatalf("settings round-trip webhookURL: %+v", settingsOut)
-	}
-	if settingsOut.WebhookSecret != "" {
-		t.Fatalf("GET /api/settings leaked webhookSecret: %+v", settingsOut)
-	}
-
-	// Settings change → notifier rebuilt → new URL used.
-	rec2 := newWebhookRecorder(t)
-	hookSrv2 := httptest.NewServer(rec2.handler)
-	t.Cleanup(hookSrv2.Close)
-	resp2 := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
-		"webhookURL":    hookSrv2.URL,
-		"webhookSecret": "whsec-456",
-	})
-	if body := bodyOf(t, resp2); resp2.StatusCode != http.StatusOK {
-		t.Fatalf("PUT settings #2 status = %d: %s", resp2.StatusCode, body)
-	}
-	bus.Publish(proxy.Event{Type: proxy.EventAllLimited, Message: "again"})
-	rec2.wait(t, 1)
-	if p := rec2.posts[0]; p.headers.Get("X-Webhook-Secret") != "whsec-456" {
-		t.Fatalf("new secret header = %q", p.headers.Get("X-Webhook-Secret"))
-	}
-	// The old URL must not receive the new event (notifier was rebuilt).
-	// Barrier: a later event that the live notifier must post. Events are
-	// handled in publish order, so once it arrives the stale notifier has had
-	// its chance to post to the old URL.
-	bus.Publish(proxy.Event{Type: proxy.EventAllLimited, AccountID: "barrier", Message: "after"})
-	rec2.wait(t, 2)
-	if rec.count() != 1 {
-		t.Fatalf("old webhook received %d posts, want 1 (stale notifier must not linger)", rec.count())
-	}
-}
-
-// TestWebhookNotFiredForIrrelevantEvents verifies filtering: events that are
-// not in the configured list never reach the webhook endpoint.
-func TestWebhookNotFiredForIrrelevantEvents(t *testing.T) {
-	rec := newWebhookRecorder(t)
-	hookSrv := httptest.NewServer(rec.handler)
-	t.Cleanup(hookSrv.Close)
-
-	srv, _, _, _, bus, _ := buildAdmin(t)
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-
-	// Configure: only all.limited + account.state.
-	resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
-		"webhookURL":    hookSrv.URL,
-		"webhookEvents": []string{"all.limited", "account.state"},
-	})
-	if body := bodyOf(t, resp); resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT settings status = %d: %s", resp.StatusCode, body)
-	}
-
-	// Irrelevant events: request.done, route.changed, models.refreshed and
-	// account.state with a benign state must NOT fire.
-	bus.Publish(proxy.Event{Type: proxy.EventRequestDone})
-	bus.Publish(proxy.Event{Type: proxy.EventRouteChanged})
-	bus.Publish(proxy.Event{Type: proxy.EventModelsRefreshed})
-	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "ok"})
-	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "near-limit"})
-
-	// A rate-limited transition DOES fire. It is the barrier for the irrelevant
-	// events above: they were published first, so if any had fired, it would
-	// be posted before this one and posts[0] would not be rate-limited.
-	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "rate-limited"})
-	rec.wait(t, 1)
-	if got := rec.count(); got != 1 {
-		t.Fatalf("webhooks fired = %d, want exactly 1 (only the rate-limited transition)", got)
-	}
-	if p := rec.posts[0]; p.body["state"] != "rate-limited" {
-		t.Fatalf("state = %v, want rate-limited", p.body["state"])
-	}
-}
-
-// TestWebhookStateShipsSecretSet verifies /api/state's webhook fields are
-// correct before any settings PUT (defaults) and after one.
-func TestWebhookStateShipsSecretSet(t *testing.T) {
-	srv, _, _, _, _, _ := buildAdmin(t)
-	state := srv.buildState(false)
-	st := state["settings"].(map[string]any)
-	// Defaults: no URL, no secret, empty events.
-	if st["webhookURL"] != "" {
-		t.Fatalf("default webhookURL = %v", st["webhookURL"])
-	}
-	if st["webhookSecretSet"] != false {
-		t.Fatalf("default webhookSecretSet = %v", st["webhookSecretSet"])
-	}
-	if _, leaks := st["webhookSecret"]; leaks {
-		t.Fatalf("default state must not expose webhookSecret")
-	}
-	events, _ := st["webhookEvents"].([]string)
-	if len(events) != 0 {
-		t.Fatalf("default webhookEvents = %v, want empty", events)
 	}
 }
 

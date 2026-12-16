@@ -153,3 +153,38 @@ func TestCaptureImpliesRedaction(t *testing.T) {
 		t.Fatalf("stored body missing replacement marker: %s", stored)
 	}
 }
+
+// TestRedactionIsAlwaysOn: the web UI has no switch for redaction, so an error
+// text and an inspected response are scrubbed with every setting off too.
+func TestRedactionIsAlwaysOn(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	const leak = "sk-abcdefghijklmnopqrstuvwxyz"
+	z.chatBy["sk-a"] = zenResult{status: 400, body: `{"error":{"type":"invalid_request_error","message":"invalid key ` + leak + `"}}`}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	set := config.DefaultSettings()
+	set.RedactEnabled, set.CaptureBodies, set.CaptureResponses = false, false, true
+	srv, _, st, _ := buildProxy(t, z, accts, nil, set)
+	ts := setupServer(t, srv)
+
+	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	recs, err := st.Log.Recent(0)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("log = %d records, %v, want 1", len(recs), err)
+	}
+	if strings.Contains(recs[0].Error, leak) || !strings.Contains(recs[0].Error, "[REDACTED]") {
+		t.Errorf("stored error is not scrubbed: %q", recs[0].Error)
+	}
+	srv.captureResponse("probe", 200, "application/json", []byte(`{"text":"key `+leak+`"}`), false)
+	got, ok := srv.Responses.Get("probe")
+	if !ok {
+		t.Fatal("response was not captured")
+	}
+	if strings.Contains(string(got.Body), leak) {
+		t.Errorf("inspected response is not scrubbed: %s", got.Body)
+	}
+}

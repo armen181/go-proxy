@@ -25,7 +25,6 @@ import (
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/mcp"
 	"github.com/goproxy/goproxy-core/internal/netguard"
-	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/quota"
@@ -101,13 +100,6 @@ type Options struct {
 	// DockerVPN is the Docker-isolated per-account VPN factory (T2). When set,
 	// it is the source of truth for per-account tunnels; VPN is the legacy NetNS fallback.
 	DockerVPN *vpn.DockerManager
-	// WebhookURL / WebhookSecret / WebhookEvents are the initial M5 webhook
-	// settings (read at startup). The notifier is rebuilt from the live
-	// config on every settings PUT.
-	WebhookURL      string
-	WebhookSecret   string
-	WebhookEvents   []string
-	WebhookNotifier *notify.WebhookNotifier
 	// Aging is the tool-result aging retention state (may be nil — aging then
 	// runs receipts-only or is disabled entirely; the purge action 400s).
 	Aging *aging.State
@@ -143,9 +135,6 @@ type Server struct {
 	sseOnce  sync.Once
 	sseSlots chan struct{}
 	sessions *sessionStore
-	// webhookMu serializes rebuildWebhook (settings PUT vs config import can
-	// run concurrently; both stop/replace opts.WebhookNotifier).
-	webhookMu sync.Mutex
 	// od tracks Open-Design "Sign in for usage" flows (od_login.go).
 	odOnce sync.Once
 	od     *odLogins
@@ -163,12 +152,6 @@ func New(opts Options) *Server {
 	}
 	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore()}
 	s.handler = netguard.Guard(s.routes(), netguard.AllowLocal(s.allowedHosts))
-	// Own the webhook notifier (M5): constructed from the initial settings.
-	// It is rebuilt from the live config inside handleSettings PUT.
-	if s.opts.WebhookNotifier == nil {
-		s.opts.WebhookNotifier = notify.New(
-			s.opts.Bus, opts.WebhookURL, opts.WebhookSecret, opts.WebhookEvents, s.log)
-	}
 	// A new opencode sign-in is announced on the event bus (SSE) so the admin
 	// UI can offer to approve it.
 	if s.opts.Devices != nil && s.opts.Bus != nil {

@@ -251,7 +251,7 @@ func TestLoadLegacyPlaintextConfig(t *testing.T) {
 
 // TestExportShapedConfigRoundTrip loads a config shaped like the current
 // export (provider groups, routing, users, device API tokens, peak hours,
-// cache guard, redaction, webhook, prices, admin auth), saves it encrypted
+// cache guard, redaction, prices, admin auth), saves it encrypted
 // and in plaintext, and checks that nothing is lost or re-identified.
 func TestExportShapedConfigRoundTrip(t *testing.T) {
 	src := filepath.Join("testdata", "config_export_shape.json")

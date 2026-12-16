@@ -1551,10 +1551,6 @@ input[type="range"].range::-moz-range-thumb {
   .log-view { font-size: 11px; max-height: 300px; }
 }
 
-/* webhook event chips */
-.events-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0 2px; }
-.events-row .chip { cursor: pointer; }
-
 /* kill switch (red) */
 .kill-switch { display: flex; align-items: center; gap: 10px; }
 .kill-switch .switch input:checked + .track { background: var(--red); }

@@ -12,9 +12,9 @@ import (
 // applySettingsPatch merges a PUT /api/settings body over the current settings.
 //
 //   - An omitted key keeps its current value.
-//   - JSON null resets the key to its default (for proxyToken and
-//     webhookSecret: clears the secret).
-//   - A blank proxyToken, webhookSecret or globalVpn.authPass keeps the current
+//   - JSON null resets the key to its default (for proxyToken: clears the
+//     secret).
+//   - A blank proxyToken or globalVpn.authPass keeps the current
 //     secret: the settings form round-trips redacted values.
 //   - Changing proxyBind or adminBind to a non-loopback address requires
 //     "confirmLanBind": true in the patch.
@@ -66,9 +66,6 @@ func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (
 	}
 	if present("proxyToken") && next.ProxyToken == "" {
 		next.ProxyToken = cur.ProxyToken
-	}
-	if present("webhookSecret") && next.WebhookSecret == "" {
-		next.WebhookSecret = cur.WebhookSecret
 	}
 	if present("globalVpn") && next.GlobalVPN != nil && cur.GlobalVPN != nil {
 		if next.GlobalVPN.AuthPass == "" {

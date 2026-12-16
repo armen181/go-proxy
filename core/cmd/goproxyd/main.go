@@ -573,14 +573,8 @@ func run() error {
 		DockerVPN:      dockerMgr,
 		Version:        Version,
 		Warnings:       bindWarnings,
-		// M5: initial webhook settings. The admin server owns the notifier
-		// and rebuilds it on every settings PUT (config changes take effect
-		// without a restart).
-		WebhookURL:    cfg.Settings.WebhookURL,
-		WebhookSecret: cfg.Settings.WebhookSecret,
-		WebhookEvents: cfg.Settings.WebhookEventsResolved(),
-		Aging:         agingState,
-		Vision:        visionBridge,
+		Aging:          agingState,
+		Vision:         visionBridge,
 		// Embedded static web UI (phase 2): served on the admin port, same
 		// origin as /api (no CORS). Gzip wraps the SPA handler so static
 		// assets and the index fallback are served compressed (cached per
@@ -842,10 +836,6 @@ func applySBCCacheCaps(cfg *config.Config) {
 		return
 	}
 	// Only cap when at default — an operator who set 128MB explicitly keeps it.
-	if cfg.Settings.ResponseCacheMaxMB == 0 || cfg.Settings.ResponseCacheMaxMB == config.DefaultResponseCacheMaxMB {
-		cfg.Settings.ResponseCacheMaxMB = 16
-		log.Printf("goproxyd: SBC cache cap — ResponseCacheMaxMB 64→16 MiB (low-RAM mode)")
-	}
 	if cfg.Settings.ReplayMaxBodiesMB == 0 || cfg.Settings.ReplayMaxBodiesMB == config.DefaultReplayMaxBodiesMB {
 		cfg.Settings.ReplayMaxBodiesMB = 16
 		log.Printf("goproxyd: SBC cache cap — ReplayMaxBodiesMB 64→16 MiB (low-RAM mode)")

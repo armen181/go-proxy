@@ -1348,9 +1348,7 @@
     if (r.estimatedCost) {
       bits.push('<span class="live-cost">' + escapeHtml(FMT.money(r.estimatedCost)) + '</span>');
     }
-    if (r.mirrored) bits.push('<span class="badge badge-deepPurple">mirror</span>');
     if (r.replayId) bits.push('<span class="badge badge-teal">replay</span>');
-    if (r.cacheHit) bits.push('<span class="badge badge-blueGrey">cache</span>');
     if (bits.length) line += '<span class="live-meta">' + bits.join(' ') + '</span>';
     if (r.error) line += '<div class="live-err">' + escapeHtml(r.error) + '</div>';
     return '<div class="live-row' + (i === 0 ? ' live-row-enter' : '') + '" data-key="' + escapeHtml(reqKey(r)) + '" data-i="' + i + '">' + line + '</div>';
@@ -1406,9 +1404,7 @@
       '<span class="dlg-model">' + escapeHtml(state.bareModel(r.model || '\u2014')) + '</span>' +
       ' \u2192 <span class="dlg-acct">' + escapeHtml(accountName(r)) + '</span>';
     var badges = '';
-    if (r.mirrored) badges += '<span class="badge badge-deepPurple">mirror</span>';
     if (r.replayId) badges += '<span class="badge badge-teal">replay</span>';
-    if (r.cacheHit) badges += '<span class="badge badge-blueGrey">cache</span>';
     if (badges) html += ' ' + badges;
     var meta = [];
     meta.push(String(r.status));
@@ -5829,54 +5825,13 @@
     // 4. Notifications
     html += settingsCard('Notifications', 'clock', settingsSwitchRow('set-notifications', 'Desktop notifications', 'Web UI shows in-app toasts; this controls the desktop app.', s.notifications));
 
-    // 5. Response cache
-    html += settingsCard('Response cache', 'tag', settingsSwitchRow('set-cache', 'Cache responses locally', 'Serve identical non-streaming requests from memory instead of re-billing upstream.', s.responseCache) +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Max cache size (MB)</div>' +
-      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-cache-mb" min="1" value="' + escapeHtml(String(s.responseCacheMaxMB || 64)) + '"></div></div>');
-
-    // 6. Request capture & mirroring
-    var mirrorOpts = '<option value="">None</option>';
-    accounts.forEach(function (a) {
-      mirrorOpts += '<option value="' + escapeHtml(a.id) + '"' + (s.mirrorAccountId === a.id ? ' selected' : '') + '>' +
-        escapeHtml(a.name + ' (' + (a.provider === 'commandcode' ? 'Command Code' : (a.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go')) + ')') + '</option>';
-    });
-    html += settingsCard('Request capture & mirroring', 'split', settingsSwitchRow('set-capture', 'Capture request bodies', 'Store request bodies locally so they can be replayed. Off keeps the request log content-free.', s.captureBodies) +
+    // 5. Request capture
+    html += settingsCard('Request capture', 'split', settingsSwitchRow('set-capture', 'Capture request bodies', 'Store request bodies locally so they can be replayed. Off keeps the request log content-free.', s.captureBodies) +
       '<div class="setting-row">' +
       '<div class="setting-label">Max bodies (MB)</div>' +
       '<div class="setting-control"><input type="number" class="field-input num-input" id="set-bodies-mb" min="1" value="' + escapeHtml(String(s.replayMaxBodiesMB || 64)) + '"></div></div>' +
       '<hr class="setting-divider">' +
-      settingsSwitchRow('set-capture-resp', 'Capture responses (Inspect)', 'Keep the last responses in memory so the request log can show full request + response content. Nothing is written to disk.', s.captureResponses) +
-      '<hr class="setting-divider">' +
-      settingsSwitchRow('set-mirror', 'Mirror requests', 'Forward a copy of every non-streaming request to another account (best-effort).', s.mirrorEnabled) +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Mirror account</div>' +
-      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-mirror-account">' + mirrorOpts + '</select></div></div></div>' +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Mirror model override</div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-mirror-model" placeholder="Empty = same model" value="' + escapeHtml(s.mirrorModelOverride || '') + '" autocomplete="off"></div></div>' +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Mirror endpoint</div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-mirror-endpoint" placeholder="Empty = mirror account upstream" value="' + escapeHtml(s.mirrorEndpoint || '') + '" autocomplete="off"></div></div>');
-
-    // 7. Webhook alerts
-    html += settingsCard('Webhook alerts', 'bolt', '<div class="setting-row">' +
-      '<div class="setting-label">Webhook URL<span class="setting-sub">Empty = webhook alerts disabled</span></div>' +
-      '<div class="setting-control"><input type="url" class="field-input" id="set-webhook-url" placeholder="https://hooks.example.com/goproxy" value="' + escapeHtml(s.webhookURL || '') + '" autocomplete="url" spellcheck="false"></div></div>' +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Secret<span class="setting-sub">' + (s.webhookSecretSet ? 'Leave blank to keep the current secret' : 'Optional shared secret (X-Webhook-Secret)') + '</span></div>' +
-      '<div class="setting-control"><input type="password" class="field-input" id="set-webhook-secret" autocomplete="new-password" placeholder="' + (s.webhookSecretSet ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (set)' : '') + '"></div></div>' +
-      '<div class="setting-note mt-4">Events</div>' +
-      '<div class="events-row" data-role="webhook-events">' + webhookEventChips(s) + '</div>');
-
-    // 8. Redaction
-    html += settingsCard('Redaction', 'eyeoff', settingsSwitchRow('set-redact', 'Redact captured data', 'Scrub API keys, emails, IPs and matching patterns from captured request bodies and error messages.', s.redactEnabled) +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Replacement</div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-redact-repl" value="' + escapeHtml(s.redactReplacement || '[REDACTED]') + '" autocomplete="off"></div></div>' +
-      '<div class="setting-stack">' +
-      '<div class="setting-label">Patterns (one regex per line)<span class="setting-sub">Extra RE2 patterns; built-ins (keys, emails, IPs) always apply</span></div>' +
-      '<textarea class="field-textarea" id="set-redact-patterns" rows="3">' + escapeHtml(((s.redactPatterns || []).join('\n'))) + '</textarea></div>');
+      settingsSwitchRow('set-capture-resp', 'Capture responses (Inspect)', 'Keep the last responses in memory so the request log can show full request + response content. Nothing is written to disk.', s.captureResponses));
 
     // 8.5 Vision bridge
     var vb = (s.visionBridge && typeof s.visionBridge === 'object') ? s.visionBridge : {};
@@ -6554,26 +6509,6 @@
     }).join('');
   }
 
-  // webhookEventChips renders the webhook event toggle chips.
-  var WEBHOOK_EVENT_NAMES = ['all.limited', 'account.state', 'quota.updated', 'config.changed', 'cache.blocked'];
-  var WEBHOOK_EVENT_LABELS = {
-    'cache.blocked': 'Session stopped by the cache guard',
-    'all.limited': 'All accounts limited',
-    'account.state': 'Account state (limited/invalid)',
-    'quota.updated': 'Quota updated (state change)',
-    'config.changed': 'Config changed'
-  };
-  var DEFAULT_WEBHOOK_EVENTS = ['all.limited', 'account.state'];
-
-  function webhookEventChips(s) {
-    var active = (s.webhookEvents && s.webhookEvents.length) ? s.webhookEvents : DEFAULT_WEBHOOK_EVENTS;
-    return WEBHOOK_EVENT_NAMES.map(function (name) {
-      var on = active.indexOf(name) >= 0;
-      return '<button type="button" class="chip' + (on ? ' active' : '') + '" data-event="' + name + '">' +
-        escapeHtml(WEBHOOK_EVENT_LABELS[name] || name) + '</button>';
-    }).join('');
-  }
-
   // backupBtn renders a backup action row.
   function backupBtn(id, title, sub, iconName) {
     return '<button type="button" class="backup-btn" id="' + id + '">' + icon(iconName || 'download', 16) +
@@ -6694,11 +6629,8 @@
     var switchIds = {
       'set-autostart': 'autostart',
       'set-notifications': 'notifications',
-      'set-cache': 'responseCache',
       'set-capture': 'captureBodies',
-      'set-capture-resp': 'captureResponses',
-      'set-mirror': 'mirrorEnabled',
-      'set-redact': 'redactEnabled'
+      'set-capture-resp': 'captureResponses'
     };
     Object.keys(switchIds).forEach(function (id) {
       var el = $('#' + id);
@@ -6758,8 +6690,8 @@
     }
     if (logRefresh) logRefresh.addEventListener('click', loadLog);
 
-    // --- numeric fields (cache MB / bodies MB) ---
-    ['set-cache-mb', 'set-bodies-mb'].forEach(function (id) {
+    // --- numeric fields (bodies MB) ---
+    ['set-bodies-mb'].forEach(function (id) {
       var el = $('#' + id);
       if (!el) return;
       el.addEventListener('change', function () {
@@ -6769,78 +6701,10 @@
           // Reset to the last good value (don't leave invalid input sitting
           // in the field).
           var s = (state.data && state.data.settings) || {};
-          el.value = (id === 'set-cache-mb' ? s.responseCacheMaxMB : s.replayMaxBodiesMB) || 64;
+          el.value = s.replayMaxBodiesMB || 64;
           return;
         }
-        saveSettings(id === 'set-cache-mb' ? { responseCacheMaxMB: v } : { replayMaxBodiesMB: v });
-      });
-    });
-
-    // --- mirror fields ---
-    var mirrorAcct = $('#set-mirror-account');
-    if (mirrorAcct) mirrorAcct.addEventListener('change', function () {
-      saveSettings({ mirrorAccountId: mirrorAcct.value });
-    });
-    var mirrorModel = $('#set-mirror-model');
-    if (mirrorModel) mirrorModel.addEventListener('change', function () {
-      saveSettings({ mirrorModelOverride: mirrorModel.value.trim() });
-    });
-    var mirrorEp = $('#set-mirror-endpoint');
-    if (mirrorEp) mirrorEp.addEventListener('change', function () {
-      saveSettings({ mirrorEndpoint: mirrorEp.value.trim() });
-    });
-
-    // --- webhook URL / secret ---
-    var webhookUrl = $('#set-webhook-url');
-    if (webhookUrl) {
-      // The rendered value is the server truth; a change event with the SAME
-      // value is autofill noise (browsers can stuff saved usernames into the
-      // first text field), so only save real edits. Empty = disable webhooks.
-      var initUrl = webhookUrl.value.trim();
-      webhookUrl.addEventListener('change', function () {
-        var v = webhookUrl.value.trim();
-        if (v === initUrl) return; // autofill/no-op: nothing to save
-        if (v && !/^https?:\/\//i.test(v)) {
-          toast('Webhook URL must start with http(s)://', 'error');
-          webhookUrl.value = initUrl;
-          return;
-        }
-        initUrl = v;
-        saveSettings({ webhookURL: v });
-      });
-    }
-    var webhookSecret = $('#set-webhook-secret');
-    if (webhookSecret) {
-      // Autofill armor: password managers can stuff this field without any
-      // user intent; only an actual keystroke (input event) marks it dirty,
-      // and only a dirty non-empty value is saved as the new secret.
-      var secretDirty = false;
-      webhookSecret.addEventListener('input', function () { secretDirty = true; });
-      webhookSecret.addEventListener('change', function () {
-        var v = webhookSecret.value.trim();
-        // Empty submit keeps the current secret (server-side preservation);
-        // only send a non-empty value that the user actually typed.
-        if (v && secretDirty) {
-          saveSettings({ webhookSecret: v }).then(function () {
-            webhookSecret.value = '';
-            secretDirty = false;
-          });
-        } else if (!v) {
-          secretDirty = false;
-        }
-      });
-    }
-
-    // --- webhook event chips ---
-    $$('.events-row[data-role="webhook-events"] .chip').forEach(function (chip) {
-      chip.addEventListener('click', function () {
-        var cur = (state.data && state.data.settings && state.data.settings.webhookEvents);
-        var base = (cur && cur.length) ? cur.slice() : DEFAULT_WEBHOOK_EVENTS.slice();
-        var name = chip.getAttribute('data-event');
-        var idx = base.indexOf(name);
-        if (idx >= 0) base.splice(idx, 1);
-        else base.push(name);
-        saveSettings({ webhookEvents: base });
+        saveSettings({ replayMaxBodiesMB: v });
       });
     });
 
@@ -6902,18 +6766,6 @@
         saveSettings({ globalVpn: gv });
       });
     })();
-
-    // --- redaction replacement + patterns ---
-    var redactRepl = $('#set-redact-repl');
-    if (redactRepl) redactRepl.addEventListener('change', function () {
-      saveSettings({ redactReplacement: redactRepl.value });
-    });
-    var redactPats = $('#set-redact-patterns');
-    if (redactPats) redactPats.addEventListener('change', function () {
-      var pats = redactPats.value.split('\n').map(function (l) { return l.trim(); })
-        .filter(function (l) { return l; });
-      saveSettings({ redactPatterns: pats });
-    });
 
     // --- vision bridge (nested block: merge, don't replace) ---
     function vbBase() {

@@ -17,7 +17,6 @@ import (
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
-	"github.com/goproxy/goproxy-core/internal/vision"
 )
 
 // headerCapture records the headers of every request an upstream receives.
@@ -232,127 +231,6 @@ func TestMidStreamResetRecordedAsError(t *testing.T) {
 	}
 	if recs[0].Error == "" {
 		t.Fatalf("mid-stream copy failure not recorded as an error: %+v", recs[0])
-	}
-}
-
-// TestCacheNotPoisonedByTruncatedBody: a response cut short by a copy error
-// must never be stored; the identical retry reaches the upstream again and
-// gets the complete body.
-func TestCacheNotPoisonedByTruncatedBody(t *testing.T) {
-	var mu sync.Mutex
-	calls := 0
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/chat/completions" {
-			return
-		}
-		mu.Lock()
-		calls++
-		n := calls
-		mu.Unlock()
-		if n == 1 {
-			abortAfterPartial(w)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(successBody))
-	})
-	_, _, _, ts := newCustomProxy(t, h, settingsWithCache())
-	reqBody := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"stream":false}`
-	for i := 0; i < 2; i++ {
-		resp := doChat(t, ts.URL, reqBody)
-		_, _ = io.ReadAll(resp.Body)
-		resp.Body.Close()
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if calls != 2 {
-		t.Fatalf("upstream calls = %d, want 2 (truncated response must not be cached)", calls)
-	}
-}
-
-// TestCacheToggleNoNilDeref: enabling the response cache after startup (or
-// disabling it again) must neither panic nor keep serving a stale cache.
-func TestCacheToggleNoNilDeref(t *testing.T) {
-	var mu sync.Mutex
-	calls := 0
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/chat/completions" {
-			return
-		}
-		mu.Lock()
-		calls++
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(successBody))
-	})
-	_, live, _, ts := newCustomProxy(t, h, config.DefaultSettings())
-	reqBody := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"stream":false}`
-	send := func() string {
-		resp := doChat(t, ts.URL, reqBody)
-		_, _ = io.ReadAll(resp.Body)
-		resp.Body.Close()
-		return resp.Header.Get("X-GoProxy-Cache")
-	}
-	setCache := func(on bool) {
-		if _, err := live.Update(func(c *config.Config) error {
-			c.Settings.ResponseCache = on
-			c.Settings.ResponseCacheMaxMB = 1
-			return nil
-		}); err != nil {
-			t.Fatalf("update: %v", err)
-		}
-	}
-	send() // cache off
-	setCache(true)
-	if got := send(); got == "hit" {
-		t.Fatalf("first request after enabling must not be a hit")
-	}
-	if got := send(); got != "hit" {
-		t.Fatalf("second identical request after enabling = %q, want hit", got)
-	}
-	setCache(false)
-	send()
-	mu.Lock()
-	defer mu.Unlock()
-	if calls != 3 {
-		t.Fatalf("upstream calls = %d, want 3 (cache disabled again)", calls)
-	}
-}
-
-// TestCacheHitAfterVisionBridge: the cache key is computed from the body that
-// is forwarded (after the vision bridge rewrote the image), so an identical
-// second request with the same image is served from the cache.
-func TestCacheHitAfterVisionBridge(t *testing.T) {
-	z := newZenMock(t)
-	z.usageBy["sk-a"] = usageOK
-	z.usageBy["sk-vision"] = usageOK
-	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody, extraHeaders: map[string]string{"Content-Type": "application/json"}}
-	z.chatBy["sk-vision"] = zenResult{status: 200, body: `{"choices":[{"message":{"content":"## Summary\nchart\n## Identification\nbar chart\n## Text\n(no text)\n## Layout\n- chart, center\n## Data\nA: 1\n## Uncertain\n(nothing)"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`}
-	accts := []config.Account{
-		{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true},
-		{ID: "acct-vision", Name: "gpt-5.6-luna", Key: "sk-vision", Enabled: true, Provider: config.ProviderOpenCode},
-	}
-	srv, _, _, _ := buildProxy(t, z, accts, nil, settingsWithCache())
-	srv.opts.Vision = &vision.Bridge{
-		Enabled:    true,
-		Capability: func(string) bool { return false },
-		Reader:     vision.NewReader(srv.opts.Client, nil, srv.opts.Accounts),
-		RankedVision: func() []vision.Engine {
-			return []vision.Engine{{AccountID: "acct-vision", Model: "gpt-5.6-luna"}}
-		},
-	}
-	ts := setupServer(t, srv)
-	var hits []string
-	for i := 0; i < 2; i++ {
-		resp := doChat(t, ts.URL, visionReadBody())
-		_, _ = io.ReadAll(resp.Body)
-		resp.Body.Close()
-		hits = append(hits, resp.Header.Get("X-GoProxy-Cache"))
-	}
-	if hits[0] == "hit" || hits[1] != "hit" {
-		t.Fatalf("cache headers = %v, want [miss hit]", hits)
-	}
-	if n := z.callsFor("/v1/chat/completions:sk-a"); n != 1 {
-		t.Fatalf("main upstream calls = %d, want 1", n)
 	}
 }
 

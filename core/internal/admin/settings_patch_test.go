@@ -37,13 +37,12 @@ func TestSettingsPatchKeepsOmitted(t *testing.T) {
 func TestSettingsPatchNullClearsProxyToken(t *testing.T) {
 	cur := config.DefaultSettings()
 	cur.ProxyToken = "tok-test-clear"
-	cur.WebhookSecret = "whsec-test"
-	next, _, err := applySettingsPatch(cur, parsePatch(t, `{"proxyToken":null,"webhookSecret":null}`))
+	next, _, err := applySettingsPatch(cur, parsePatch(t, `{"proxyToken":null}`))
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	if next.ProxyToken != "" || next.WebhookSecret != "" {
-		t.Fatalf("null did not clear secrets: proxyToken=%q webhookSecret=%q", next.ProxyToken, next.WebhookSecret)
+	if next.ProxyToken != "" {
+		t.Fatalf("null did not clear the proxy token: %q", next.ProxyToken)
 	}
 }
 

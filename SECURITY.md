@@ -212,10 +212,12 @@ Do not give a key to a model or tool you do not trust with the PC.
 
 - Request bodies (prompts) are **not** stored by default. Enable
   `settings.captureBodies` to store them in `request_bodies.log`.
-- Captured bodies are always redacted before they are written. Redaction covers
+- Captured bodies, inspected responses and stored error texts are always
+  redacted; it cannot be turned off (`redactEnabled` is ignored). Redaction covers
   JSON and header forms of `x-api-key` and `authorization`, `Bearer` and `Basic`
   credentials, and common key prefixes (`sk-…`, `sk-ant-…`, `sk-proj-…`,
-  `sk-amr-…`, `vela_ctrl_…`). Custom patterns can be added.
+  `sk-amr-…`, `vela_ctrl_…`). Custom patterns are set in the config file
+  (`redactPatterns`, `redactReplacement`); the web UI does not edit them.
 - Bodies are kept for `settings.bodiesRetentionHours` (default 24, maximum
   720). Old records are pruned on a schedule, not only when a new record arrives.
 - Turning `captureBodies` off empties the bodies log.
@@ -231,11 +233,6 @@ Do not give a key to a model or tool you do not trust with the PC.
 - **Admin-supplied OpenVPN configs** are checked. Directives that run commands or
   load code (`up`, `script-security`, `plugin`, and similar) are rejected, and
   the VPN auth files are written with mode 0600.
-- **Webhooks** resolve the target once and connect to the checked address.
-  Link-local addresses (including cloud metadata), unspecified addresses and the
-  CGNAT range are refused.
-- **Mirror endpoint** must be an `https` URL. It receives the mirror account's
-  key and the request, so point it only at a service you trust.
 
 ## Known limitations
 

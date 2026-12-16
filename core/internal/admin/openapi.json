@@ -4299,9 +4299,6 @@
                   "crossProviderFailover": {
                     "type": "boolean"
                   },
-                  "responseCache": {
-                    "type": "boolean"
-                  },
                   "captureBodies": {
                     "type": "boolean"
                   },
@@ -4325,13 +4322,6 @@
                       "null"
                     ],
                     "description": "Blank keeps the stored token; null clears it."
-                  },
-                  "webhookSecret": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "description": "Blank keeps the stored secret; null clears it."
                   }
                 },
                 "description": "Any Settings field. Omitted keys keep their current value (including peakHours, cacheGuard, crossProviderFailover); JSON null resets the key to its default."
