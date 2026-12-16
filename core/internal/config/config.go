@@ -512,6 +512,26 @@ func (c *Config) AdminAuthUsername() string {
 	return c.AdminAuth.Username
 }
 
+// Machine is a remote PC managed over SSH (Remote PCs menu). HostKey is the
+// pinned host key in authorized_keys form; it stays empty until confirmed.
+// The password of an install is never stored.
+type Machine struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	User    string `json:"user"`
+	HostKey string `json:"hostKey,omitempty"`
+	AddedAt string `json:"addedAt"`
+}
+
+// SSHIdentity is GoProxy's own SSH key, used to log in to remote PCs.
+// PublicKey is an authorized_keys line.
+type SSHIdentity struct {
+	PrivateKeyPEM string `json:"privateKeyPEM"`
+	PublicKey     string `json:"publicKey"`
+}
+
 // Config is the full on-disk configuration.
 type Config struct {
 	Version  int       `json:"version"`
@@ -552,6 +572,11 @@ type Config struct {
 	// OD_CONTROL_TOKEN env; never persisted (json:"-"). Per-account
 	// Account.ControlKey wins over this fallback.
 	OpenDesignControlKey string `json:"-"`
+	// Machines are the remote PCs (Remote PCs menu). Additive: absent in
+	// older configs.
+	Machines []Machine `json:"machines,omitempty"`
+	// SSHIdentity is GoProxy's SSH key for remote PCs, generated on first use.
+	SSHIdentity *SSHIdentity `json:"sshIdentity,omitempty"`
 }
 
 // New returns a Config with defaults applied.
@@ -1314,6 +1339,11 @@ func cloneConfig(c *Config) *Config {
 		cp.Routing[i].Chain = append([]string(nil), r.Chain...)
 	}
 	cp.APITokens = append([]APIToken(nil), c.APITokens...)
+	cp.Machines = append([]Machine(nil), c.Machines...)
+	if c.SSHIdentity != nil {
+		id := *c.SSHIdentity
+		cp.SSHIdentity = &id
+	}
 	cp.Groups = make([]ProviderGroup, len(c.Groups))
 	for i, g := range c.Groups {
 		cp.Groups[i] = g
