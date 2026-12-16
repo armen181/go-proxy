@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"sort"
 	"strings"
@@ -43,7 +44,7 @@ const (
 	signInServerPattern = `^https?://[A-Za-z0-9.:\[\]-]+(:[0-9]+)?/console$`
 	exitNotInstalled    = 3
 	notInstalledText    = "opencode is not installed; use Install first"
-	invalidServerText   = "GoProxy address for opencode is not valid; set it in Settings → opencode"
+	invalidServerText   = "this PC cannot reach GoProxy: make the proxy listen on the local network, or set the address in Settings → opencode"
 )
 
 // opencodeConfigNames are the opencode config files GoProxy reads, in order.
@@ -91,8 +92,8 @@ type Job struct {
 type OpencodeDeps struct {
 	Users     *users.Registry
 	Devices   *console.DeviceStore
-	Server    func() string // the ".../console" URL opencode on the LAN uses
-	Workspace func() string // settings.opencode workspace name
+	Server    func(pc net.IP) string // the ".../console" URL opencode on the PC at pc uses ("" when that PC cannot reach GoProxy)
+	Workspace func() string          // settings.opencode workspace name
 	// SeedModels sets settings.opencode.models while modelsSet is false.
 	SeedModels func(ids []string)
 }
@@ -385,7 +386,11 @@ func (s *Service) connectPC(ctx context.Context, m config.Machine, emit func(str
 	if d.Users == nil || d.Devices == nil || d.Server == nil || d.Workspace == nil || d.SeedModels == nil {
 		return errors.New("OpenCode sign-in is not set up")
 	}
-	server := d.Server()
+	pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	if err != nil {
+		return err
+	}
+	server := d.Server(pcIP)
 	if !serverRe.MatchString(server) {
 		return errors.New(invalidServerText)
 	}

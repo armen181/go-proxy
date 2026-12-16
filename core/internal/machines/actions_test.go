@@ -90,7 +90,7 @@ func newActFixture(t *testing.T) *actFixture {
 	f.svc.SetOpencodeDeps(OpencodeDeps{
 		Users:     af.users,
 		Devices:   af.devices,
-		Server:    func() string { return af.server },
+		Server:    func(net.IP) string { return af.server },
 		Workspace: func() string { return "GoProxy" },
 		SeedModels: func(ids []string) {
 			af.seeded = append(af.seeded, ids)
@@ -398,7 +398,7 @@ func TestConnectRejectsBadServerURL(t *testing.T) {
 	af := newActFixture(t)
 	af.server = "http://192.168.1.10:4880/console';rm -rf ~;'"
 	job := af.run(t, ActionConnect, WebUIParams{})
-	if job.OK || job.Error != "GoProxy address for opencode is not valid; set it in Settings → opencode" {
+	if job.OK || job.Error != invalidServerText {
 		t.Fatalf("job = %+v, want the invalid-address error", job)
 	}
 	if strings.Contains(af.calls(t), "auth login") {

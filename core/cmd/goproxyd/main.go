@@ -460,7 +460,7 @@ func run() error {
 	machineSvc.SetOpencodeDeps(machines.OpencodeDeps{
 		Users:     userReg,
 		Devices:   devices,
-		Server:    func() string { return machineOpencodeServer(live.Get().Settings) },
+		Server:    func(pc net.IP) string { return machineOpencodeServer(live.Get().Settings, pc) },
 		Workspace: func() string { return live.Get().Settings.Opencode.Resolved().WorkspaceName },
 		SeedModels: func(ids []string) {
 			changed := false
@@ -812,25 +812,59 @@ func consoleAdminURL(s config.Settings, r *http.Request) string {
 // settings.opencode.publicURL when set, else this host's LAN address with the
 // proxy port (the proxy bind when it is a concrete address and no LAN address
 // is found), plus /console. It is empty when no address is known.
-func machineOpencodeServer(s config.Settings) string {
-	base := s.Opencode.Resolved().PublicURL
-	if base == "" {
-		host := lanIPv4()
-		if host == "" {
-			if ip := net.ParseIP(s.ProxyBind); ip != nil && !ip.IsUnspecified() {
-				host = ip.String()
-			}
-		}
-		if host == "" {
+func machineOpencodeServer(s config.Settings, pc net.IP) string {
+	if base := s.Opencode.Resolved().PublicURL; base != "" {
+		return base + "/console"
+	}
+	port := s.ProxyPort
+	if port <= 0 {
+		port = config.DefaultProxyPort
+	}
+	bind := net.ParseIP(s.ProxyBind)
+	if s.ProxyBind == "" {
+		bind = net.ParseIP(config.DefaultProxyBind)
+	}
+	var host net.IP
+	switch {
+	case bind != nil && bind.IsLoopback():
+		// The proxy only listens on this computer: only the GoProxy host
+		// itself (added as a PC over loopback) can reach it.
+		if pc == nil || !pc.IsLoopback() {
 			return ""
 		}
-		port := s.ProxyPort
-		if port <= 0 {
-			port = config.DefaultProxyPort
+		host = bind
+	case bind != nil && !bind.IsUnspecified():
+		host = bind // listening on one address: the PC must use it
+	default:
+		host = localAddrToward(pc)
+		if host == nil {
+			if ip := net.ParseIP(lanIPv4()); ip != nil {
+				host = ip
+			}
 		}
-		base = "http://" + net.JoinHostPort(host, strconv.Itoa(port))
 	}
-	return base + "/console"
+	if host == nil {
+		return ""
+	}
+	return "http://" + net.JoinHostPort(host.String(), strconv.Itoa(port)) + "/console"
+}
+
+// localAddrToward returns this host's address on the route to ip: the one a
+// PC at ip reaches GoProxy on. A UDP "connect" picks the route without
+// sending anything.
+func localAddrToward(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	conn, err := net.Dial("udp", net.JoinHostPort(ip.String(), "9"))
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = conn.Close() }()
+	if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && !ua.IP.IsUnspecified() {
+		return ua.IP
+	}
+	return nil
 }
 
 // lanIPv4 returns the first non-loopback, non-link-local IPv4 address of this
