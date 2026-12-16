@@ -5,35 +5,6 @@ import (
 	"testing"
 )
 
-func TestValidateRejectsMirrorEndpointHTTPOrForeignHost(t *testing.T) {
-	bad := []string{
-		"http://opencode.ai/zen/go",
-		"https://evil.example/collect",
-		"https://u:p@opencode.ai/zen/go",
-		"ftp://opencode.ai/x",
-	}
-	for _, raw := range bad {
-		c := New()
-		c.Settings.MirrorEndpoint = raw
-		if err := c.Validate(); err == nil {
-			t.Errorf("mirrorEndpoint %q accepted, want rejection", raw)
-		}
-	}
-	good := []string{
-		"",
-		"https://opencode.ai/zen/go",
-		"https://api.commandcode.ai/alpha/generate",
-		"https://amr-link.open-design.ai/v1",
-	}
-	for _, raw := range good {
-		c := New()
-		c.Settings.MirrorEndpoint = raw
-		if err := c.Validate(); err != nil {
-			t.Errorf("mirrorEndpoint %q rejected: %v", raw, err)
-		}
-	}
-}
-
 func TestValidateRejectsOVPNScriptDirectives(t *testing.T) {
 	base := "client\nremote vpn.example 1194\n"
 	bad := []string{

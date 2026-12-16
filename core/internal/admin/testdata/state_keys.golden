@@ -89,10 +89,6 @@ settings.captureResponses
 settings.lowWrite
 settings.lowWrite.enabled
 settings.lowWrite.memoryMB
-settings.mirrorAccountId
-settings.mirrorEnabled
-settings.mirrorEndpoint
-settings.mirrorModelOverride
 settings.notifications
 settings.pollIntervalSec
 settings.proxyBind
@@ -102,12 +98,7 @@ settings.redactEnabled
 settings.redactPatterns
 settings.redactReplacement
 settings.replayMaxBodiesMB
-settings.responseCache
-settings.responseCacheMaxMB
 settings.switchThreshold
-settings.webhookEvents
-settings.webhookSecretSet
-settings.webhookURL
 time
 toolResultAging
 toolResultAging.aged

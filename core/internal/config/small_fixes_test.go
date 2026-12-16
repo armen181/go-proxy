@@ -15,9 +15,6 @@ func TestValidateRejectsOutOfRangeSizes(t *testing.T) {
 	}{
 		{"poll interval at cap", func(c *Config) { c.Settings.PollIntervalSec = 86400 }, ""},
 		{"poll interval above cap", func(c *Config) { c.Settings.PollIntervalSec = 86401 }, "pollIntervalSec"},
-		{"cache MB at max", func(c *Config) { c.Settings.ResponseCacheMaxMB = 4096 }, ""},
-		{"cache MB above max", func(c *Config) { c.Settings.ResponseCacheMaxMB = 4097 }, "responseCacheMaxMB"},
-		{"cache MB negative", func(c *Config) { c.Settings.ResponseCacheMaxMB = -1 }, "responseCacheMaxMB"},
 		{"replay bodies MB above max", func(c *Config) { c.Settings.ReplayMaxBodiesMB = 5000 }, "replayMaxBodiesMB"},
 		{"replay bodies MB negative", func(c *Config) { c.Settings.ReplayMaxBodiesMB = -3 }, "replayMaxBodiesMB"},
 	}

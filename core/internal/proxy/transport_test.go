@@ -136,40 +136,6 @@ func TestVPNProxyTransportReused(t *testing.T) {
 	}
 }
 
-// TestMirrorUsesAccountEgress: the mirror forward goes through the mirror
-// account's tunnel, never direct.
-func TestMirrorUsesAccountEgress(t *testing.T) {
-	var direct, viaProxy atomic.Int64
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		direct.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer up.Close()
-	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		viaProxy.Add(1)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "{}")
-	}))
-	defer proxySrv.Close()
-	pu, _ := url.Parse(proxySrv.URL)
-	s := New(Options{
-		Client:   upstream.New(up.URL),
-		VPNProxy: func(string) (*url.URL, bool) { return pu, true },
-	})
-	acct := egressAccount("acc-mirror", true)
-	status, _, err, _ := s.forwardToAccount(context.Background(), acct, []byte(`{"model":"x"}`),
-		"/v1/chat/completions", http.MethodPost, upstream.AuthBearer, up.URL, "x")
-	if err != nil || status != http.StatusOK {
-		t.Fatalf("mirror forward: status=%d err=%v", status, err)
-	}
-	if n := viaProxy.Load(); n < 1 {
-		t.Fatalf("mirror did not use the account tunnel (proxy hits = %d)", n)
-	}
-	if n := direct.Load(); n != 0 {
-		t.Fatalf("mirror went direct (%d hits)", n)
-	}
-}
-
 // TestEgressFailureSkipsTransportRetry: an unavailable tunnel is not a
 // transient transport error, so it must not be retried against the same account.
 func TestEgressFailureSkipsTransportRetry(t *testing.T) {

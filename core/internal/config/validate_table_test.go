@@ -43,8 +43,6 @@ func TestValidateRejectsEveryInvalidField(t *testing.T) {
 		{"admin bind is a hostname", func(c *Config) { c.Settings.AdminBind = "example.com" }, "adminBind"},
 		{"poll interval too small", func(c *Config) { c.Settings.PollIntervalSec = 4 }, "pollIntervalSec"},
 		{"poll interval too large", func(c *Config) { c.Settings.PollIntervalSec = MaxPollIntervalSec + 1 }, "pollIntervalSec"},
-		{"negative response cache size", func(c *Config) { c.Settings.ResponseCacheMaxMB = -1 }, "responseCacheMaxMB"},
-		{"response cache size above cap", func(c *Config) { c.Settings.ResponseCacheMaxMB = MaxSizeMB + 1 }, "responseCacheMaxMB"},
 		{"negative replay bodies size", func(c *Config) { c.Settings.ReplayMaxBodiesMB = -1 }, "replayMaxBodiesMB"},
 		{"replay bodies size above cap", func(c *Config) { c.Settings.ReplayMaxBodiesMB = MaxSizeMB + 1 }, "replayMaxBodiesMB"},
 		{"admin auth with blank username", func(c *Config) {
@@ -57,13 +55,6 @@ func TestValidateRejectsEveryInvalidField(t *testing.T) {
 			c.AdminAuth = &AdminAuth{Username: "admin", PasswordHash: make([]byte, argonKeyLen), Salt: make([]byte, 8)}
 		}, "salt"},
 		{"redact pattern does not compile", func(c *Config) { c.Settings.RedactPatterns = []string{"valid", "("} }, "redactPatterns[1]"},
-		{"webhook is not http(s)", func(c *Config) { c.Settings.WebhookURL = "ftp://hooks.example/x" }, "webhookURL"},
-		{"webhook has no host", func(c *Config) { c.Settings.WebhookURL = "http:///path" }, "webhookURL"},
-		{"webhook targets link-local metadata address", func(c *Config) { c.Settings.WebhookURL = "http://169.254.169.254/latest" }, "link-local"},
-		{"webhook targets unspecified address", func(c *Config) { c.Settings.WebhookURL = "http://0.0.0.0:9000/hook" }, "link-local or unspecified"},
-		{"mirror endpoint over http", func(c *Config) { c.Settings.MirrorEndpoint = "http://opencode.ai/zen/go" }, "mirrorEndpoint"},
-		{"mirror endpoint with credentials", func(c *Config) { c.Settings.MirrorEndpoint = "https://u:p@opencode.ai/zen/go" }, "mirrorEndpoint"},
-		{"mirror endpoint to a foreign host", func(c *Config) { c.Settings.MirrorEndpoint = "https://evil.example/collect" }, "mirrorEndpoint host"},
 		{"vision bridge engine is blank", func(c *Config) {
 			c.Settings.VisionBridge = &VisionBridgeSettings{Enabled: true, Engine: "   "}
 		}, "visionBridge engine"},
@@ -220,8 +211,8 @@ func TestValidateAcceptsBoundaryValues(t *testing.T) {
 		{"bodies retention at 30 days", func(c *Config) { c.Settings.BodiesRetentionHours = MaxBodiesRetentionHours }},
 		{"poll interval at the minimum", func(c *Config) { c.Settings.PollIntervalSec = 5 }},
 		{"poll interval at one day", func(c *Config) { c.Settings.PollIntervalSec = MaxPollIntervalSec }},
-		{"size caps at zero", func(c *Config) { c.Settings.ResponseCacheMaxMB = 0; c.Settings.ReplayMaxBodiesMB = 0 }},
-		{"size caps at the maximum", func(c *Config) { c.Settings.ResponseCacheMaxMB = MaxSizeMB; c.Settings.ReplayMaxBodiesMB = MaxSizeMB }},
+		{"size caps at zero", func(c *Config) { c.Settings.ReplayMaxBodiesMB = 0 }},
+		{"size caps at the maximum", func(c *Config) { c.Settings.ReplayMaxBodiesMB = MaxSizeMB }},
 		{"tool result aging retention at zero", func(c *Config) {
 			c.Settings.ToolResultAging = &ToolResultAgingSettings{Enabled: true, RetentionTTLDays: 0}
 		}},
@@ -231,8 +222,6 @@ func TestValidateAcceptsBoundaryValues(t *testing.T) {
 		{"vision bridge disabled is never validated", func(c *Config) {
 			c.Settings.VisionBridge = &VisionBridgeSettings{Enabled: false, Effort: "extreme", Provider: "bogus"}
 		}},
-		{"webhook on a public address", func(c *Config) { c.Settings.WebhookURL = "https://hooks.example/notify" }},
-		{"mirror endpoint on a known host", func(c *Config) { c.Settings.MirrorEndpoint = "https://api.commandcode.ai/alpha/generate" }},
 		{"three account vpns enabled", func(c *Config) {
 			ovpn := "client\nremote vpn.example 1194\n"
 			c.Accounts = []Account{validateVPNAccount("a1", ovpn), validateVPNAccount("a2", ovpn), validateVPNAccount("a3", ovpn)}

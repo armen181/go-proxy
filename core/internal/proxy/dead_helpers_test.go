@@ -8,20 +8,6 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 )
 
-// Len returns the number of cached entries (for tests/diagnostics).
-func (c *ResponseCache) Len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.entries)
-}
-
-// Size returns the total cached body bytes (for tests/diagnostics).
-func (c *ResponseCache) Size() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.used
-}
-
 // closeIdle closes idle connections on every cached client.
 func (c *transportCache) closeIdle() {
 	c.mu.Lock()

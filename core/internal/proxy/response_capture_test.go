@@ -60,9 +60,9 @@ func TestResponseCapturePutBoundsLongRuns(t *testing.T) {
 	}
 }
 
-// TestResponseCachePutReplacesSameID: a second Put with the same id wins, and
+// TestResponseCapturePutReplacesSameID: a second Put with the same id wins, and
 // the replaced slot no longer answers Get.
-func TestResponseCachePutReplacesSameID(t *testing.T) {
+func TestResponseCapturePutReplacesSameID(t *testing.T) {
 	rc := NewResponseCapture()
 	rc.Put(CapturedResponse{ID: "dup", Status: 500})
 	rc.Put(CapturedResponse{ID: "other", Status: 200})

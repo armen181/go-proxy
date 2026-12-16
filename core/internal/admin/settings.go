@@ -7,7 +7,6 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
-	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/vision"
 	"github.com/goproxy/goproxy-core/internal/vpn"
@@ -120,7 +119,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				s.opts.Vision.UpdateSettings(false, "", "", "", "", nil)
 			}
 		}
-		s.rebuildWebhook(cfg)
 		if s.opts.OnSettingsChanged != nil {
 			s.opts.OnSettingsChanged(cfg.Settings)
 		}
@@ -146,33 +144,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// rebuildWebhook stops the current webhook notifier and creates a new one
-// from the (already normalized) live settings. Config imports swap the whole
-// config — the same path keeps the notifier consistent with what was
-// persisted.
-func (s *Server) rebuildWebhook(cfg *config.Config) {
-	// Serialize concurrent rebuilds (settings PUT vs config import) so a
-	// Stop/new-notifier swap never races.
-	s.webhookMu.Lock()
-	defer s.webhookMu.Unlock()
-	if s.opts.WebhookNotifier != nil {
-		s.opts.WebhookNotifier.Stop()
-	}
-	s.opts.WebhookNotifier = notify.New(
-		s.opts.Bus,
-		cfg.Settings.WebhookURL,
-		cfg.Settings.WebhookSecret,
-		cfg.Settings.WebhookEventsResolved(),
-		s.log,
-	)
-}
-
 // redactSecretSettings returns a copy of the settings with shared secrets
-// blanked — the admin API never returns proxyToken/webhookSecret in
-// plaintext. PUTs with an empty value keep the stored secret.
+// blanked — the admin API never returns proxyToken or the global VPN password
+// in plaintext. PUTs with an empty value keep the stored secret.
 func redactSecretSettings(s config.Settings) config.Settings {
 	s.ProxyToken = ""
-	s.WebhookSecret = ""
 	if s.GlobalVPN != nil {
 		// Return a copy with AuthPass blanked; AuthUser stays for display.
 		cp := *s.GlobalVPN

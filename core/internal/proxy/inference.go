@@ -78,7 +78,7 @@ func (s *Server) routeInferencePinned(w http.ResponseWriter, r *http.Request, pa
 // serveInference runs the full request lifecycle over an explicit body +
 // method + path, filling in rec (the caller seeds Time and, for replays,
 // ReplayID). It is the shared path for live requests (routeInference),
-// admin-initiated replays (M2) and traffic mirroring (M2).
+// admin-initiated replays (M2).
 func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, method string, style upstream.AuthStyle, body []byte, rec *store.RequestRecord) {
 	// One settings snapshot per request: every live-setting read below uses
 	// it, so a mid-request settings change cannot split the request's view.
@@ -403,38 +403,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
-	// 3e. Response cache (M1), placed after every body rewrite (aging, vision
-	// bridge) so the key is computed once from the body that is actually
-	// forwarded: a later identical request then hits the entry this request
-	// stores. When enabled, a non-streaming request with an identical
-	// normalized identity is served from memory — no upstream call, no token
-	// usage, no re-billing. Cache hits are recorded with Status=200 and
-	// CacheHit=true; tokens stay zero (unknown). The cache stays nil for
-	// streaming requests (never cached, per the safety rule). Replays (M2)
-	// bypass the cache WRITE (they are real requests) but may still read.
-	var cache *ResponseCache
-	var cKey [32]byte
-	if !requestIsStreaming(body) {
-		cache = s.responseCache(snap)
-	}
-	if cache != nil {
-		cKey = cacheKey(method, path, routeModel, body)
-		if hit, ok := cache.Get(cKey); ok {
-			w.Header().Set("Content-Type", hit.ct)
-			w.Header().Set("X-GoProxy-Cache", "hit")
-			w.WriteHeader(hit.status)
-			_, _ = w.Write(hit.body)
-			if captureResponsesEnabled(snap) && rec.ID != "" {
-				s.captureResponse(rec.ID, hit.status, hit.ct, hit.body, false)
-			}
-			rec.Status = http.StatusOK
-			rec.CacheHit = true
-			rec.Error = ""
-			s.finish(*rec, start)
-			return
-		}
-	}
-
 	// 4. Pick the first candidate.
 	pick := s.opts.Router.Pick(routeModel)
 	if pick.AccountID == "" {
@@ -461,16 +429,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		return
 	}
 
-	// 4b. Traffic mirroring (M2): when enabled, a non-streaming request that
-	// is not itself a replay or a mirror is also forwarded to the mirror
-	// account. The mirrored copy is fire-and-forget: failures only land on
-	// the mirror's own record and never affect the primary response.
-	if mirrorEnabled(snap) && rec.ReplayID == "" && !rec.Mirrored && !requestIsStreaming(body) {
-		if s.startMirror(ctx, body, path, method, style, routeModel, model, rec) {
-			rec.Mirrored = true
-		}
-	}
-
 	// 5. Forward with transparent failover. The picked account must be first
 	// in the retry chain (rotate candidates so it leads; the rest of the
 	// chain order is preserved for failover).
@@ -482,15 +440,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 	rec.BestEffort = pick.BestEffort
-	// Wrap the writer so a cacheable (non-streaming, 200, JSON) response body
-	// is captured for the cache (M1) while streaming unchanged to the client.
-	// Replays (M2) bypass the cache write so a replay never poisons the
-	// shared cache with its own response.
-	var cw *cacheCaptureWriter
-	if cache != nil && rec.ReplayID == "" {
-		cw = &cacheCaptureWriter{ResponseWriter: w}
-		w = cw
-	}
 	// Wrap for response capture (Inspect) when enabled — captures the final
 	// bytes sent to the client (including cache hits and streamed responses).
 	var rtw *respTeeWriter
@@ -554,15 +503,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	if finalErr != nil {
 		rec.Error = finalErr.Error()
 	}
-	// Store the response in the cache for the next identical request (M1):
-	// only non-streaming 200 JSON responses are cached (the capture wrapper
-	// recorded the body during the pipeResponse copy). Tool-calling responses
-	// are excluded inside Put (replaying one without executing the tool is
-	// wrong).
-	// A response cut short by a copy error (finalErr) is never stored.
-	if cache != nil && cw != nil && cw.cacheable && finalErr == nil && len(cw.body) > 0 && json.Valid(cw.body) {
-		cache.Put(cKey, cw.status, cw.ct, cw.body)
-	}
 	if rtw != nil {
 		s.captureResponse(rec.ID, rtw.status, rtw.ct, rtw.body, rtw.truncated)
 	}
@@ -601,4 +541,16 @@ func pinnedProvider(routeModel string) config.ProviderKind {
 		}
 	}
 	return ""
+}
+
+// requestIsStreaming reports whether the request body asks for streaming
+// (stream: true). Non-JSON bodies are treated as non-streaming.
+func requestIsStreaming(body []byte) bool {
+	var doc struct {
+		Stream bool `json:"stream"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return false
+	}
+	return doc.Stream
 }

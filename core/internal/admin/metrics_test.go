@@ -89,7 +89,7 @@ func TestMetricsTextAggregates(t *testing.T) {
 			Status: 404, LatencyMS: 300, Tokens: store.Tokens{Input: 10, Output: 5}},
 		{Time: now, Model: "glm-5.2", Provider: "commandcode", UserID: "u1",
 			Status: 500, LatencyMS: 1200, Tokens: store.Tokens{Input: 7, Output: 3},
-			CacheHit: true, Mirrored: true, ReplayID: "req-1"},
+			ReplayID: "req-1"},
 		{Time: now, Model: "glm-5.2", Provider: "", UserID: "",
 			Status: 0, LatencyMS: 4}, // local failure: status_class=error
 		{Time: now, Model: "kimi-k3", Provider: "opencode",
@@ -152,15 +152,9 @@ func TestMetricsTextAggregates(t *testing.T) {
 		t.Errorf("total tokens = %v, want 177", m["goproxy_tokens_total"])
 	}
 
-	// Errors + cache/mirror/replay.
+	// Errors + replays.
 	if m["goproxy_errors_total"] != 3 { // 404, 500, local failure
 		t.Errorf("errors = %v, want 3", m["goproxy_errors_total"])
-	}
-	if m["goproxy_cache_hits_total"] != 1 {
-		t.Errorf("cache hits = %v, want 1", m["goproxy_cache_hits_total"])
-	}
-	if m["goproxy_mirrored_total"] != 1 {
-		t.Errorf("mirrored = %v, want 1", m["goproxy_mirrored_total"])
 	}
 	if m["goproxy_replays_total"] != 2 { // req-1 + req-2
 		t.Errorf("replays = %v, want 2", m["goproxy_replays_total"])
@@ -229,8 +223,7 @@ func TestMetricsTextEmptyLog(t *testing.T) {
 	for _, name := range []string{
 		"goproxy_tokens_input_total", "goproxy_tokens_output_total",
 		"goproxy_tokens_cached_total", "goproxy_tokens_total",
-		"goproxy_errors_total", "goproxy_cache_hits_total",
-		"goproxy_mirrored_total", "goproxy_replays_total",
+		"goproxy_errors_total", "goproxy_replays_total",
 		"goproxy_estimated_cost_usd_total", "goproxy_latency_ms_sum",
 		"goproxy_latency_ms_count", "goproxy_active_accounts",
 		"goproxy_poller_subscribers",

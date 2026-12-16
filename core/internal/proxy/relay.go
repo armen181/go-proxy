@@ -5,69 +5,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
-
-// parseStreamingUsage drains a non-streaming upstream response body and parses
-// token usage from it (mirrors: the mirror call does not stream to any
-// client, so the full body is available). Command Code gateway NDJSON finish
-// events carry the usage in totalUsage (OpenAI/Anthropic shapes are handled by
-// parseUsageTokens).
-func parseStreamingUsage(resp *http.Response) store.Tokens {
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	if err != nil {
-		return store.Tokens{}
-	}
-	// NDJSON: scan each line for a finish event with totalUsage.
-	var doc struct {
-		Type       string `json:"type"`
-		TotalUsage *struct {
-			InputTokens       int `json:"inputTokens"`
-			OutputTokens      int `json:"outputTokens"`
-			TotalTokens       int `json:"totalTokens"`
-			InputTokenDetails *struct {
-				CacheReadTokens *int `json:"cacheReadTokens"`
-			} `json:"inputTokenDetails"`
-		} `json:"totalUsage"`
-	}
-	lines := strings.Split(string(body), "\n")
-	for _, ln := range lines {
-		if strings.TrimSpace(ln) == "" {
-			continue
-		}
-		if json.Unmarshal([]byte(ln), &doc) == nil && doc.TotalUsage != nil {
-			t := doc.TotalUsage
-			// The gateway's inputTokens includes cache reads (OpenAI-style);
-			// keep them as the Cached subset and never re-add them to Total.
-			cached := 0
-			cachePresent := false
-			if t.InputTokenDetails != nil && t.InputTokenDetails.CacheReadTokens != nil {
-				cached = *t.InputTokenDetails.CacheReadTokens
-				cachePresent = true
-			}
-			provenance := store.CacheUnknown
-			if cachePresent {
-				if cached > 0 {
-					provenance = store.CacheObserved
-				} else {
-					provenance = store.CacheSynthesized
-				}
-			}
-			return store.Tokens{
-				Input:           t.InputTokens,
-				Output:          t.OutputTokens,
-				Cached:          cached,
-				Total:           t.InputTokens + t.OutputTokens,
-				Reported:        true,
-				CacheProvenance: provenance,
-			}
-		}
-	}
-	return parseUsageTokens(body)
-}
 
 // pipeResponse streams an upstream response to the client byte-for-byte,
 // flushing after every chunk. It returns parsed token usage if available.

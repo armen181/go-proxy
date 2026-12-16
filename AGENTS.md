@@ -29,7 +29,7 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/cmd/goproxyd/` | daemon entry: flags, secret resolution, listeners, wiring |
 | `core/cmd/goproxy-tray/` | standalone tray and push-to-talk (cgo). The daemon never starts it; `--url` points it at any GoProxy |
 | `core/internal/trayclient/` | the tray's event client: device token, `/api/events` ticket, reconnect (no cgo) |
-| `core/internal/proxy/` | hot path: inference routing, retries, translators, cache guard, mirror, replay |
+| `core/internal/proxy/` | hot path: inference routing, retries, translators, cache guard, replay |
 | `core/internal/router/`, `accounts/`, `quota/` | account selection, cooldowns and benches, usage windows, poller |
 | `core/internal/upstream/` | provider clients, catalogs (stale-on-error cache), Command Code conversion |
 | `core/internal/config/` | `Config`, `Settings`, validation, encrypted save/load, price and model facts |
@@ -45,7 +45,7 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/console/` | opencode sign-in server (`/console/*`): device codes, tokens, provider config, budgets |
 | `core/internal/usagepool/` | pool meters and per-model budgets from account quota windows (opencode usage) |
 | `core/internal/vpn/` | per-account Docker VPN egress (NetNS code is legacy) |
-| `core/internal/vision/`, `aging/`, `notify/` | image bridge, tool-result aging, webhooks |
+| `core/internal/vision/`, `aging/`, `notify/` | image bridge, tool-result aging, desktop notifications |
 | `core/internal/stt/` | dictation support for the tray |
 | `docs/` | `architecture.md`, `runbook.md`, `API.md` (phone API), `adr/`, `design/`, `archive/` |
 | `goproxy.sh` | build, run, start, stop, status, logs, autostart |

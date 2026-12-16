@@ -96,14 +96,6 @@ type Server struct {
 	opts    Options
 	handler http.Handler
 	started time.Time
-	// cacheState is the bounded local response cache (M1) for the current
-	// live settings: nil while ResponseCache is off, rebuilt when the size
-	// changes. cacheMu serializes rebuilds; readers never lock.
-	cacheState atomic.Pointer[responseCacheState]
-	// cacheLimit caps the response cache in bytes (low-write mode: its budget
-	// share). 0 means no cap beyond the settings.
-	cacheLimit atomic.Int64
-	cacheMu    sync.Mutex
 	// redactCache caches the M4 Redactor for the current live settings
 	// (redactMu guards concurrent rebuilds).
 	redactMu            sync.Mutex
@@ -115,10 +107,6 @@ type Server struct {
 	Responses *ResponseCapture
 	// egress caches the per-tunnel HTTP clients used by send.
 	egress transportCache
-	// mirrorSlots bounds in-flight traffic mirrors (mirrorOnce guards its
-	// lazy creation; see startMirror).
-	mirrorOnce  sync.Once
-	mirrorSlots chan struct{}
 	// console is the opencode sign-in and usage handler (nil: 404).
 	console atomic.Pointer[http.Handler]
 	// mcp is the MCP server for Remote PCs (nil: 404). See SetMCP.
@@ -209,51 +197,6 @@ func settingsEqualForRedaction(a, b config.Settings) bool {
 		}
 	}
 	return true
-}
-
-// responseCacheState pairs a cache with the byte cap it was built for.
-type responseCacheState struct {
-	cache    *ResponseCache
-	maxBytes int64
-}
-
-// SetResponseCacheLimit caps the response cache at maxBytes (0 removes the
-// cap). The daemon uses it in low-write mode; the cache is rebuilt on the next
-// request when the cap changes.
-func (s *Server) SetResponseCacheLimit(maxBytes int64) {
-	if maxBytes < 0 {
-		maxBytes = 0
-	}
-	s.cacheLimit.Store(maxBytes)
-}
-
-// responseCache returns the shared response cache for the settings snapshot
-// snap. It returns nil when ResponseCache is off; turning it off drops the
-// cached entries, and a size change rebuilds the cache.
-func (s *Server) responseCache(snap *config.Config) *ResponseCache {
-	if snap == nil || !snap.Settings.ResponseCache {
-		s.cacheState.Store(nil)
-		return nil
-	}
-	mb := snap.Settings.ResponseCacheMaxMB
-	if mb <= 0 {
-		mb = config.DefaultResponseCacheMaxMB
-	}
-	want := int64(mb) << 20
-	if lim := s.cacheLimit.Load(); lim > 0 && lim < want {
-		want = lim
-	}
-	if cur := s.cacheState.Load(); cur != nil && cur.maxBytes == want {
-		return cur.cache
-	}
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	if cur := s.cacheState.Load(); cur != nil && cur.maxBytes == want {
-		return cur.cache
-	}
-	next := &responseCacheState{cache: NewResponseCache(want), maxBytes: want}
-	s.cacheState.Store(next)
-	return next.cache
 }
 
 // liveCfg returns the current live config, or nil when none is wired. Request

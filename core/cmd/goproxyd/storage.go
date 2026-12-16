@@ -70,13 +70,6 @@ func (g *storage) apply(settings func() config.Settings) bool {
 	g.sessions.SetFlushInterval(every)
 	g.aging.SetMemoryMode(low, b.ToolResults)
 	upstream.SetCatalogLowWrite(low)
-	if g.proxy != nil {
-		var limit int64
-		if low {
-			limit = b.ResponseCache
-		}
-		g.proxy.SetResponseCacheLimit(limit)
-	}
 	g.log.SetMaxBytes(int(b.Log))
 	g.log.SetQuiet(low)
 	state := "off"

@@ -537,8 +537,7 @@ stored `memoryMB`.
 | request list, recorded bodies, retained tool results, daemon log | files | memory only, lost on restart |
 
 The memory total is shared: request list 15% (at most 8 MB), retained tool
-results 20%, response cache 15% (the smaller of this and its own setting),
-daemon log 5% (at most 2 MB), captured bodies the rest. The state snapshot
+results 20%, daemon log 5% (at most 2 MB), captured bodies the rest. The state snapshot
 (`GET /api/state`, `settings.lowWrite`) shows the resolved values.
 
 Turning the mode on loads what the files hold; turning it off writes the memory

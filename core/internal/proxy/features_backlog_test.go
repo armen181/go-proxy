@@ -1,16 +1,16 @@
 // Package proxy_test: end-to-end validation of the FEATURES.md backlog
-// (H1–H5, M3, M5) against a mock upstream via the real proxy + admin
+// (H1–H5, M3) against a mock upstream via the real proxy + admin
 // servers.
 //
 // PACKAGING NOTE: proxy_test.go (zenMock/buildProxy/doChat) is an internal
-// test file (package proxy); e2e_test.go (buildE2EMirrorStack) is external
+// test file (package proxy); e2e_test.go (buildE2EReplayStack) is external
 // (package proxy_test). The admin package imports the proxy package, so the
 // admin-API-backed features CANNOT live in package proxy (import cycle).
 // They live here in package proxy_test with a compact local zen-like mock
-// (featuresZen) that mirrors the internal zenMock's behavior. The M1 (cache)
-// + M4 (redaction) features reuse the internal fixtures directly and live in
-// features_m1_m4_test.go (package proxy); M2 (replay/mirror) reuses
-// buildE2EMirrorStack and lives in features_m2_test.go (package proxy_test).
+// (featuresZen) that mirrors the internal zenMock's behavior. The M4 (redaction)
+// feature reuses the internal fixtures directly and lives in
+// features_m4_test.go (package proxy); M2 (replay) reuses
+// buildE2EReplayStack and lives in features_m2_test.go (package proxy_test).
 package proxy_test
 
 import (
@@ -28,7 +28,6 @@ import (
 	"github.com/goproxy/goproxy-core/internal/admin"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/proxy"
-	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
@@ -126,8 +125,7 @@ func bearerOf(h string) string {
 
 // ---------------------------------------------------------------------------
 // Full-stack fixture: proxy + admin + users + store against the mock,
-// wired exactly like cmd/goproxyd (Options.Save persists accounts+users; the
-// admin owns the webhook notifier from settings).
+// wired exactly like cmd/goproxyd (Options.Save persists accounts+users).
 // ---------------------------------------------------------------------------
 
 // fullStack is the shared wiring for the H1/H2/H3/H4/H5/M3/M5 features.
@@ -142,7 +140,7 @@ type fullStack struct {
 	rtr     *router.Router
 	// saveCount counts successful Options.Save invocations (config writes).
 	saveCount int
-	// bus is the event bus shared by the router, admin and webhook notifier.
+	// bus is the event bus shared by the router and the admin.
 	bus *proxy.EventBus
 }
 
@@ -211,10 +209,6 @@ func buildFullStack(t *testing.T, settings config.Settings, accts []config.Accou
 		Token: "tok", Registry: reg, Router: rtr, Client: client,
 		Users: userReg, Store: st, Bus: bus, Live: live,
 		Proxy: proxySrv, Save: saveConfig, Version: "features",
-		// M5: the admin owns the webhook notifier (rebuilt on settings PUT).
-		WebhookURL:    settings.WebhookURL,
-		WebhookSecret: settings.WebhookSecret,
-		WebhookEvents: settings.WebhookEvents,
 	})
 	adminTS := httptest.NewServer(adminSrv.Handler())
 	t.Cleanup(adminTS.Close)
@@ -779,184 +773,5 @@ func TestFeaturesM3Metrics(t *testing.T) {
 	}
 	if strings.Contains(stateBody, "token=") {
 		t.Fatalf("state leaked a token= param: %.300s", stateBody)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// M5: webhook alerting (dedicated settings — webhook URL/secret)
-// ---------------------------------------------------------------------------
-
-// hookServer is a tiny webhook receiver that records POSTs.
-type hookServer struct {
-	mu    sync.Mutex
-	count int
-	last  []byte
-	hdr   http.Header
-}
-
-func (h *hookServer) handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		h.mu.Lock()
-		h.count++
-		h.last = b
-		h.hdr = r.Header.Clone()
-		h.mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	})
-}
-
-func (h *hookServer) snapshot() (int, []byte, http.Header) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.count, append([]byte(nil), h.last...), h.hdr.Clone()
-}
-
-// featuresWebhookSettings returns DefaultSettings with the M5 webhook
-// configured to the given URL/secret/events.
-func featuresWebhookSettings(url, secret string) config.Settings {
-	s := config.DefaultSettings()
-	s.WebhookURL = url
-	s.WebhookSecret = secret
-	s.WebhookEvents = []string{"all.limited"}
-	return s
-}
-
-// limitAccount hard-limits the account in the router by applying a
-// rate-limited monthly window (the same mechanism as
-// TestIntegrationAllLimitedPassesErrorThrough): the router then has no
-// eligible candidate and synthesizes all.limited — without touching routing
-// config (whose Validate rejects chains to unknown accounts).
-func limitAccount(reg *accounts.Registry, id string) {
-	limited := quota.Usage{
-		Monthly: quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: time.Now().Add(9 * 24 * time.Hour)},
-	}
-	reg.ApplyUsage(id, limited)
-}
-
-// unlimitAccount restores the account to an ok usage state.
-func unlimitAccount(reg *accounts.Registry, id string) {
-	ok := quota.Usage{
-		Monthly: quota.Window{Status: "ok", Percent: 0, ResetsAt: time.Now().Add(9 * 24 * time.Hour)},
-	}
-	reg.ApplyUsage(id, ok)
-}
-
-// waitForHook polls until the hook has at least want POSTs or the deadline
-// passes (bounded — no flaky sleeps).
-func waitForHook(t *testing.T, h *hookServer, want int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if n, _, _ := h.snapshot(); n >= want {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// TestFeaturesM5Webhook verifies the M5 webhook notifier end to end:
-//   - (a) a router-synthesized all.limited publishes a webhook POST with the
-//     secret header + goproxy/1.0 User-Agent within ~2s;
-//   - (b) a normal successful chat does not grow the hook count;
-//   - (c) PUT /api/settings pointing at a second URL takes effect immediately;
-//   - (d) /api/state ships webhookSecretSet without the secret value.
-func TestFeaturesM5Webhook(t *testing.T) {
-	hook1 := &hookServer{}
-	hook1Srv := httptest.NewServer(hook1.handler())
-	t.Cleanup(hook1Srv.Close)
-
-	fs := buildFullStack(t, featuresWebhookSettings(hook1Srv.URL, "mysecret"), []config.Account{
-		{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true},
-	})
-
-	// (a) Hard-limit the only account → router synthesizes all.limited →
-	// webhook within ~2s.
-	limitAccount(fs.reg, "acct-a")
-	chatResp := chatWithToken(t, fs.proxyTS.URL, "",
-		`{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"limited"}]}`)
-	body := chatBody(t, chatResp)
-	if chatResp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("bogus-pinned chat status = %d, want 429: %s", chatResp.StatusCode, body)
-	}
-	if !strings.Contains(body, "GoUsageLimitError") {
-		t.Fatalf("synthesized limit body missing GoUsageLimitError: %s", body)
-	}
-
-	waitForHook(t, hook1, 1)
-	n, lastBody, hdr := hook1.snapshot()
-	if n < 1 {
-		t.Fatalf("hook1 got %d POSTs, want >= 1 (all.limited)", n)
-	}
-	if !strings.Contains(string(lastBody), `"event":"all.limited"`) {
-		t.Fatalf("hook1 payload missing all.limited: %s", lastBody)
-	}
-	if got := hdr.Get("X-Webhook-Secret"); got != "mysecret" {
-		t.Fatalf("X-Webhook-Secret = %q, want mysecret", got)
-	}
-	if got := hdr.Get("User-Agent"); got != "goproxy/1.0" {
-		t.Fatalf("User-Agent = %q, want goproxy/1.0", got)
-	}
-
-	// (b) A normal successful chat (un-limit first) must not grow the hook
-	// count. A request.done event must never fire the notifier at all (the
-	// 10s debounce would also suppress a same-type retry).
-	unlimitAccount(fs.reg, "acct-a")
-	okResp := chatWithToken(t, fs.proxyTS.URL, "",
-		`{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"fine"}]}`)
-	if b := chatBody(t, okResp); okResp.StatusCode != 200 {
-		t.Fatalf("normal chat status = %d: %s", okResp.StatusCode, b)
-	}
-	// Barrier instead of a sleep: the bus delivers in order and the notifier
-	// judges events in order, so once a sentinel all.limited (which must fire)
-	// is posted, the normal chat's events have been judged and must not have
-	// added a post.
-	fs.bus.Publish(proxy.Event{Type: proxy.EventAllLimited, AccountID: "sentinel"})
-	waitForHook(t, hook1, n+1)
-	if n2, _, _ := hook1.snapshot(); n2 != n+1 {
-		t.Fatalf("hook count on a normal chat: %d → %d (want only the sentinel, %d)", n, n2, n+1)
-	}
-
-	// (c) Rebuild to hook2 via PUT /api/settings (full settings body). The
-	// admin rebuilds the notifier from the live config on settings PUT.
-	hook2 := &hookServer{}
-	hook2Srv := httptest.NewServer(hook2.handler())
-	t.Cleanup(hook2Srv.Close)
-
-	st := fs.live.Get().Settings
-	st.WebhookURL = hook2Srv.URL
-	st.WebhookSecret = "secret2"
-	st.WebhookEvents = []string{"all.limited"}
-	putResp := fs.authReq(t, http.MethodPut, "/api/settings", st)
-	if b := readBody(t, putResp); putResp.StatusCode != 200 {
-		t.Fatalf("PUT /api/settings: %d %s", putResp.StatusCode, b)
-	}
-
-	// Re-trigger all.limited → hook2 receives it (>= 1; the notifier was
-	// rebuilt so the debounce state is fresh).
-	limitAccount(fs.reg, "acct-a")
-	chatResp = chatWithToken(t, fs.proxyTS.URL, "",
-		`{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"limited again"}]}`)
-	_ = chatBody(t, chatResp)
-	waitForHook(t, hook2, 1)
-	n2, lastBody2, hdr2 := hook2.snapshot()
-	if n2 < 1 {
-		t.Fatalf("hook2 got %d POSTs, want >= 1", n2)
-	}
-	if !strings.Contains(string(lastBody2), `"event":"all.limited"`) {
-		t.Fatalf("hook2 payload missing all.limited: %s", lastBody2)
-	}
-	if got := hdr2.Get("X-Webhook-Secret"); got != "secret2" {
-		t.Fatalf("hook2 X-Webhook-Secret = %q, want secret2", got)
-	}
-
-	// (d) /api/state ships webhookSecretSet + URL but never the secret value.
-	stateResp := fs.authReq(t, http.MethodGet, "/api/state", nil)
-	stateBody := readBody(t, stateResp)
-	if !strings.Contains(stateBody, `"webhookSecretSet":true`) {
-		t.Fatalf("state missing webhookSecretSet:true: %.300s", stateBody)
-	}
-	if strings.Contains(stateBody, "mysecret") || strings.Contains(stateBody, "secret2") {
-		t.Fatalf("state leaked the webhook secret: %.300s", stateBody)
 	}
 }

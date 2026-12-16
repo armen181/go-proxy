@@ -127,7 +127,7 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 	userCounts := map[string]int{}
 	tokensIn, tokensOut, tokensCached, tokensCacheWrite, tokensTotal := 0, 0, 0, 0, 0
 	cacheObserved, cacheSynthesized, cacheUnknown, cacheObservedInput, cacheObservedRead := 0, 0, 0, 0, 0
-	errors, cacheHits, mirrored, replays := 0, 0, 0, 0
+	errors, replays := 0, 0
 	cost := 0.0
 	histCount := 0
 	histSum := int64(0)
@@ -156,12 +156,6 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 		}
 		if rec.Status < 200 || rec.Status >= 400 {
 			errors++
-		}
-		if rec.CacheHit {
-			cacheHits++
-		}
-		if rec.Mirrored {
-			mirrored++
 		}
 		if rec.ReplayID != "" {
 			replays++
@@ -255,14 +249,6 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 	errs := add("goproxy_errors_total",
 		"Non-2xx request outcomes across all logged requests.", "counter")
 	errs.samples = append(errs.samples, promLine("goproxy_errors_total", nil, strconv.Itoa(errors)))
-
-	cacheHitsF := add("goproxy_cache_hits_total",
-		"Requests served from the local response cache.", "counter")
-	cacheHitsF.samples = append(cacheHitsF.samples, promLine("goproxy_cache_hits_total", nil, strconv.Itoa(cacheHits)))
-
-	mirroredF := add("goproxy_mirrored_total",
-		"Requests that were traffic-mirrored to another account.", "counter")
-	mirroredF.samples = append(mirroredF.samples, promLine("goproxy_mirrored_total", nil, strconv.Itoa(mirrored)))
 
 	replaysF := add("goproxy_replays_total",
 		"Requests replayed from a captured body (M2).", "counter")

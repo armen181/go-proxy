@@ -54,7 +54,7 @@ func cacheGuardOn(snap *config.Config) bool {
 }
 
 // observeCacheGuard feeds a finished request to the watcher and announces a
-// new block (dashboard via SSE, webhooks, desktop notification).
+// new block (dashboard via SSE, desktop notification).
 func (s *Server) observeCacheGuard(g *cacheGuardTurn, forwardedBody []byte, accountID, model string, status int, tokens store.Tokens) {
 	out := s.opts.CacheWatch.Observe(cachewatch.Turn{
 		SessionID: g.session, ParentID: g.parent, AccountID: accountID, Model: model,
