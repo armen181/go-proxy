@@ -95,6 +95,73 @@ The key stored by opencode (`/connect`) is accepted when no proxy token is set.
 With `proxyToken` set, opencode must send that token as its API key (Bearer or
 `x-api-key`). Provider-scoped base URLs are listed in `AGENTS.md`.
 
+### Connect opencode to GoProxy
+
+GoProxy can act as opencode's OpenCode Console sign-in server. The owner
+signs in once per opencode installation; no key is copied by hand.
+
+1. Make sure the PC can reach the proxy listener on the LAN. A non-loopback
+   bind needs auth configured (see section 2, "Ports and binds").
+2. On the PC, run one command. `<GoProxy LAN address>` is the address of the
+   GoProxy host and `<proxy port>` is its proxy port (default 4880). Settings,
+   then opencode, shows the same command with the address filled in.
+
+   ```bash
+   opencode auth login opencode --method device --answer server=http://<GoProxy LAN address>:<proxy port>/console
+   ```
+
+   opencode prints `Enter code: XXXX-XXXX` and a verification link, then waits.
+3. Open the verification link from the command's output. It opens the approve
+   page of the web UI (admin listener). Sign in to the web UI if asked, check
+   the code and the requesting address, and choose Approve. Pick an existing
+   API user to reuse it, or let GoProxy create "opencode on <PC>". Codes expire
+   after 10 minutes. Deny rejects the sign-in. Approval needs a web login; a
+   phone or device token cannot approve.
+4. Once approved, opencode stores the sign-in and the command finishes. The
+   PC is an API user, so its usage appears in the per-user statistics.
+5. Remove the hand-made `goproxy` provider block from opencode's config. Keep
+   `"model": "goproxy/<model id>"`. The provider block that GoProxy sends to
+   opencode after sign-in replaces the hand-made one. The provider id comes from
+   Settings → opencode (default `goproxy`); change it there, not in opencode.
+6. Check: `/usage` in the opencode TUI shows the pool meters (5-hour, weekly,
+   monthly) and the per-model budgets. The web app shows the same under "View
+   usage".
+
+Notes:
+
+- Each opencode installation has one OpenCode Console sign-in. Running the
+  command again (for example after a reinstall) adds a new token pair to the
+  PC's user and keeps the newest 8 per user. Older tokens stay valid until the
+  user is revoked. A TUI and a background opencode on the same PC do not sign
+  each other out.
+- To revoke a PC, call `POST /api/users/{id}/console-revoke` with a web login
+  (see `docs/API.md`). All of that user's sign-in tokens stop working at once,
+  and opencode then shows "Reconnect OpenCode Console". Reconnecting runs the
+  command again and can reuse the same user, so its statistics and limits are
+  kept.
+- Sign-in starts are limited to 10 per minute per client address and 50
+  pending codes in total. A refused start creates no code.
+
+#### Manual check with an isolated opencode profile
+
+Use this to test the flow without touching the owner's opencode setup. The
+profile needs its own HOME and XDG directories, and its own background
+service port. Without its own port it collides with the default background
+server port (49374).
+
+```bash
+PROFILE=<profile-dir>
+mkdir -p "$PROFILE/home" "$PROFILE/config" "$PROFILE/data" "$PROFILE/state" "$PROFILE/cache"
+export HOME="$PROFILE/home" XDG_CONFIG_HOME="$PROFILE/config" \
+  XDG_DATA_HOME="$PROFILE/data" XDG_STATE_HOME="$PROFILE/state" XDG_CACHE_HOME="$PROFILE/cache"
+opencode service set port <port>          # a free port, not 49374
+opencode auth login opencode --method device --answer server=http://<GoProxy LAN address>:<proxy port>/console
+```
+
+Approve the code in the web UI, then check `/usage` in that profile's TUI. When
+done, revoke that test sign-in's user (`POST /api/users/{id}/console-revoke`) and
+delete the profile directory.
+
 ## 4. Admin API
 
 All routes are under the admin listener. Send `Authorization: Bearer <admin-token>`,
@@ -115,6 +182,8 @@ clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
 | `/api/sessions`, `/api/sessions/defaults`, `/api/sessions/{id}` | sessions, pause defaults, per-session pause |
 | `/api/requests`, `/api/requests/{id}` | request log |
 | `/api/users`, `/api/users/{id}` | API users (proxy keys) |
+| `/api/users/{id}/console-revoke` | revoke opencode sign-in tokens (web login only) |
+| `/api/opencode/signins`, `/api/opencode/signins/approve`, `/api/opencode/signins/deny`, `/api/opencode/connect` | opencode sign-in approval and connect command (web login only; device tokens get 403, see `docs/API.md`) |
 | `/api/tokens`, `/api/tokens/{id}` | device API tokens (phone app) |
 | `/api/stats`, `/api/stats/timeseries`, `/api/stats/series`, `/api/stats/failed`, `/api/stats/providers`, `/api/stats/providers/requests` | statistics |
 | `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/aging/purge` | actions |

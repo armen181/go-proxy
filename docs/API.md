@@ -106,6 +106,35 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/tokens"
 curl -s -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/api/tokens/<token-id>"
 ```
 
+### opencode sign-in and usage
+
+opencode signs in to GoProxy with its device flow (see `docs/runbook.md`,
+"Connect opencode to GoProxy"). The opencode-facing routes are on the proxy
+listener and are never forwarded upstream:
+
+| Route | Auth | Purpose |
+|---|---|---|
+| `POST /console/auth/device/code` | none; 10 starts per minute per IP, 50 pending in total | start a sign-in |
+| `POST /console/auth/device/token` | device code, or refresh token | poll for the result, or refresh |
+| `GET /console/api/user`, `GET /console/api/orgs` | Bearer | identity |
+| `GET /console/api/v2/config`, `GET /console/api/policies/current-budgets` | Bearer | provider config and per-model budgets |
+| `GET /zen/go/v1/usage` | Bearer | pool meters (5-hour, weekly, monthly) |
+
+A bad Bearer on `/console/api/*` gets 401 `{"_tag":"Unauthorized"}`, which makes
+opencode sign out. Other paths under `/console/` return 404.
+
+The admin routes below are on the admin listener. **They are web login only:
+a device (phone) token gets 403 `{"error":"web login required"}`**, so a phone
+cannot list, approve, deny or revoke sign-ins.
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/api/opencode/signins` | GET | pending sign-ins, and users with their sign-in counts |
+| `/api/opencode/signins/approve` | POST | approve a pending sign-in: `{"userCode", "userID"}` or `{"userCode", "newUserName"}` |
+| `/api/opencode/signins/deny` | POST | deny a pending sign-in: `{"userCode"}` |
+| `/api/opencode/connect` | GET | the server address and the one command for opencode |
+| `/api/users/{id}/console-revoke` | POST | revoke all opencode sign-in tokens of the user |
+
 ## 4. Live updates (SSE)
 
 `GET /api/events` is a Server-Sent Events stream. The first frame is

@@ -57,6 +57,27 @@ Out of scope: a compromised user account on the same machine (it can read
 - **Device API tokens** (phone app) have the same access as a session. They can be
   listed and revoked from the web UI or `/api/tokens`. Treat them like a password.
 
+### opencode sign-in
+
+- **Approval needs a web login.** A pending opencode sign-in is approved or denied
+  only from the web UI with a web session or the operator admin token. A device
+  (phone) token gets 403 on the sign-in admin routes. Someone who can reach the
+  proxy listener can start a sign-in, but cannot approve it.
+- **Start limits.** A sign-in start is refused after 10 starts per minute from one
+  client address, and when 50 codes are pending. Codes are valid for 10 minutes.
+- **Tokens are stored hashed.** The access and refresh tokens that opencode gets
+  are random values. GoProxy stores only their SHA-256 hex digests, on the API user
+  (`consoleTokens` in `config.json`). The plaintext is returned once, to opencode.
+  The same applies to the user's main token.
+- **Revoke.** `POST /api/users/{id}/console-revoke` clears all of the user's
+  sign-in tokens at once. Their access tokens return 401 and their refresh returns
+  `invalid_grant`. Revoke a PC's user when a machine is lost or no longer used.
+- **Scope.** `/console/*` and `/zen/go/v1/usage` are handled by GoProxy and never
+  forwarded upstream. opencode's own OpenCode Go provider is denied by the policy
+  that GoProxy sends, so the sign-in token does not go to opencode.ai.
+- **LAN exposure.** The proxy listener serves `/console/*` on the LAN only once
+  auth is configured (see "Network exposure" above).
+
 ## Secrets
 
 - Secrets reach the daemon through files with mode 0600 (`--admin-token-file`,

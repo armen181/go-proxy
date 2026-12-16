@@ -37,6 +37,8 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/netguard/` | Host and Origin guard for both listeners |
 | `core/internal/store/` | request log, bodies log (both rings), `state.json` |
 | `core/internal/pricing/`, `peak/`, `sessions/`, `cachewatch/`, `users/` | cost, peak windows, sessions, cache-miss detection, API users |
+| `core/internal/console/` | opencode sign-in server (`/console/*`): device codes, tokens, provider config, budgets |
+| `core/internal/usagepool/` | pool meters and per-model budgets from account quota windows (opencode usage) |
 | `core/internal/vpn/` | per-account Docker VPN egress (NetNS code is legacy) |
 | `core/internal/vision/`, `aging/`, `notify/` | image bridge, tool-result aging, webhooks |
 | `core/internal/stt/`, `tray/` | dictation and tray support |
@@ -67,6 +69,8 @@ Proxy listener (default `127.0.0.1:4880`):
 - Provider-scoped: `/opencode-go/v1/*`, `/commandcode/v1/*`, `/open-design/v1/*`.
   Each serves models and the three inference paths, pinned to that provider.
 - Discovery: `/healthz`, `/skills`, `/skill.md`, `/llms.txt`.
+- opencode sign-in and usage: `/console/*` (device sign-in, Console API) and
+  `/zen/go/v1/usage`. Never forwarded upstream. See `docs/API.md`.
 
 Model ids may carry a provider prefix (`opencode-go/`, `commandcode/`,
 `open-design/`). The prefix pins the provider and is stripped before the
@@ -76,7 +80,7 @@ Admin listener and web UI (default `127.0.0.1:4881`): `/` (the UI), `/api/*`.
 The route table is in `core/internal/admin/admin.go`. The groups are:
 `/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/routing`,
 `/api/groups*`, `/api/settings`, `/api/sessions*`, `/api/cache-guard*`,
-`/api/requests*`, `/api/users*`, `/api/tokens*`, `/api/stats*`,
+`/api/requests*`, `/api/users*`, `/api/opencode/*`, `/api/tokens*`, `/api/stats*`,
 `/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/vpn/status`,
 `/api/metrics`, `/api/openapi.json`. Full details: `docs/runbook.md` section 4.
 The phone API is `docs/API.md`.

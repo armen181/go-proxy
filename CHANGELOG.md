@@ -71,6 +71,20 @@ Commit subjects are the detailed record: `git log --oneline`.
 - Device API tokens and the OpenAPI description for a phone app
   (`docs/API.md`).
 
+### opencode sign-in through GoProxy
+
+- opencode can sign in to GoProxy with `opencode auth login opencode --method
+  device --answer server=http://<GoProxy LAN address>:<proxy port>/console`.
+  Approve the code in the web UI. No key is copied by hand.
+- Each signed-in PC is an API user, so its usage shows in the per-user
+  statistics. Revoke a PC's sign-in from the admin API.
+- opencode shows GoProxy's pool usage (`/usage` in the TUI, "View usage" in the
+  web app): 5-hour, weekly and monthly meters, and per-model budgets.
+- The model list opencode sees is the set marked "Show in opencode" in settings.
+- Settings → opencode: provider id (default `goproxy`), workspace name, and the
+  address opencode uses to reach GoProxy.
+- Sign-in tokens are stored as SHA-256 hashes only.
+
 ### Phase 4: structure and performance
 
 - Requests are parsed once (`core/internal/proxy/envelope.go`): an untouched body
