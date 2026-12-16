@@ -13,6 +13,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/pricing"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/usagepool"
 )
 
 // limitWindow is one provider limit window of an account: when it started
@@ -56,12 +57,6 @@ func timePtr(t time.Time) *time.Time {
 		return nil
 	}
 	return &t
-}
-
-// Default plan allowances (USD) when a provider reading carries none.
-var defaultAllowances = map[config.ProviderKind][3]float64{
-	config.ProviderOpenCode:    {12, 30, 60},
-	config.ProviderCommandCode: {14, 35, 70},
 }
 
 // pricer prices requests from the configured prices (over the built-in
@@ -156,9 +151,9 @@ func windowsFor(a accounts.Account, now time.Time) []limitWindow {
 		}
 		return out
 	}
-	allow := defaultAllowances[a.Provider]
+	allow := usagepool.DefaultAllowances[a.Provider]
 	if allow == [3]float64{} {
-		allow = defaultAllowances[config.ProviderOpenCode]
+		allow = usagepool.DefaultAllowances[config.ProviderOpenCode]
 	}
 	figure := func(w quota.Window, def float64) *providerFigure {
 		if w.Status == "" && w.Percent == 0 && w.ResetsAt.IsZero() {
