@@ -23,7 +23,13 @@ type machineJSON struct {
 	Confirmed   bool            `json:"confirmed"`
 	Fingerprint string          `json:"fingerprint,omitempty"`
 	PendingKey  *pendingKeyJSON `json:"pendingKey,omitempty"`
-	Status      statusJSON      `json:"status"`
+	// ConsoleUserID is the GoProxy user this PC's opencode signs in as;
+	// WebUILAN/WebUIPort are the web UI settings GoProxy last applied. The
+	// web UI password is never part of this view.
+	ConsoleUserID string     `json:"consoleUserID,omitempty"`
+	WebUILAN      bool       `json:"webUILAN"`
+	WebUIPort     int        `json:"webUIPort,omitempty"`
+	Status        statusJSON `json:"status"`
 }
 
 type pendingKeyJSON struct {
@@ -41,6 +47,11 @@ type statusJSON struct {
 	OpencodePath     string     `json:"opencodePath,omitempty"`
 	OpencodeVersion  string     `json:"opencodeVersion,omitempty"`
 	OpencodeUntested bool       `json:"opencodeUntested"`
+	Connected        bool       `json:"connected"`
+	LastUsed         *time.Time `json:"lastUsed,omitempty"`
+	WebUIHost        string     `json:"webUIHost,omitempty"`
+	WebUIPort        int        `json:"webUIPort,omitempty"`
+	WebUIOn          bool       `json:"webUIOn"`
 }
 
 type activityJSON struct {
@@ -54,6 +65,7 @@ func machineView(v machines.View) machineJSON {
 	m := machineJSON{
 		ID: v.ID, Name: v.Name, Host: v.Host, Port: v.Port, User: v.User,
 		AddedAt: v.AddedAt, Confirmed: v.Confirmed, Fingerprint: v.Fingerprint,
+		ConsoleUserID: v.ConsoleUserID, WebUILAN: v.WebUILAN, WebUIPort: v.WebUIPort,
 		Status: statusOf(v.Status),
 	}
 	if v.PendingKey != nil {
@@ -67,6 +79,11 @@ func statusOf(st machines.Status) statusJSON {
 		Online: st.Online, Error: st.Error, OS: st.OS, Arch: st.Arch,
 		OSVersion: st.OSVersion, OpencodePath: st.OpencodePath,
 		OpencodeVersion: st.OpencodeVersion, OpencodeUntested: st.OpencodeUntested,
+		Connected: st.Connected, WebUIHost: st.WebUIHost, WebUIPort: st.WebUIPort, WebUIOn: st.WebUIOn,
+	}
+	if !st.LastUsed.IsZero() {
+		u := st.LastUsed
+		out.LastUsed = &u
 	}
 	if !st.Checked.IsZero() {
 		c := st.Checked

@@ -2518,9 +2518,18 @@
   // machineUserName is the GoProxy user the connect action creates for a PC.
   function machineUserName(v) { return 'opencode on ' + v.name; }
 
+  // machineUserFor finds the PC's GoProxy user by the id Connect stored
+  // (consoleUserID); the name match is only a fallback for PCs connected
+  // before that id existed, since renaming the PC would break it.
   function machineUserFor(v) {
     var users = (state.data && state.data.users) || [];
-    for (var i = 0; i < users.length; i++) {
+    var i;
+    if (v.consoleUserID) {
+      for (i = 0; i < users.length; i++) {
+        if (users[i].id === v.consoleUserID) return users[i];
+      }
+    }
+    for (i = 0; i < users.length; i++) {
       if (users[i].name === machineUserName(v)) return users[i];
     }
     return null;
