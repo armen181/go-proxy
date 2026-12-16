@@ -2335,3 +2335,82 @@ input[type="range"].range::-moz-range-thumb {
   .oc-connect .btn, #set-oc-save { width: 100%; min-height: 44px; }
   .oc-col { white-space: normal; }
 }
+
+/* ---- Remote PCs (#machines, #machines/<id>) ---- */
+.mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.machine-head, .machine-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1.5fr) minmax(120px, 1fr) minmax(120px, 1fr) minmax(130px, 1.1fr) minmax(110px, .9fr) auto;
+  gap: 12px;
+  align-items: center;
+}
+.machine-head { padding: 0 14px; font-size: 11.5px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+.machine-table { display: flex; flex-direction: column; gap: 8px; }
+.machine-row {
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  cursor: pointer;
+  transition: transform 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+.machine-row:hover { transform: translateY(-1px); box-shadow: var(--shadow-lift); }
+.machine-row:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.machine-cell { min-width: 0; font-size: 13px; }
+.machine-title { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.machine-addr { display: block; font-size: 11.5px; color: var(--muted); font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.machine-err { font-size: 11.5px; color: var(--red); margin-top: 4px; overflow-wrap: anywhere; }
+.machine-actions { text-align: right; }
+.machine-actions .btn:disabled { opacity: .5; cursor: not-allowed; }
+.machine-row .machine-label { display: none; }
+.machine-label { display: block; color: var(--muted); font-size: 12.5px; font-weight: 500; margin-bottom: 2px; }
+.machine-back { margin-bottom: 8px; }
+.machine-section { margin-top: 16px; }
+.machine-facts { display: flex; flex-direction: column; }
+.machine-fact { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); font-size: 13.5px; }
+.machine-fact:first-child { border-top: none; }
+.machine-fact .machine-label { margin: 0; }
+.machine-fact > span:last-child { text-align: right; overflow-wrap: anywhere; }
+.machine-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  background: rgba(198, 40, 40, .08);
+  border: 1px solid rgba(198, 40, 40, .35);
+  border-radius: var(--radius);
+  font-size: 13.5px;
+}
+.machine-alert strong { color: var(--red); }
+.machine-alert-info { background: var(--primary-soft); border-color: var(--border); }
+.machine-alert-info strong { color: var(--text); }
+.machine-alert-actions { margin-top: 4px; }
+.machine-soon-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+.machine-soon h3 { font-size: 14px; margin-bottom: 4px; }
+.machine-soon p { font-size: 12.5px; margin: 0; }
+.machine-activity { list-style: none; margin: 0; padding: 0; }
+.machine-activity li { padding: 8px 0; border-top: 1px solid var(--border); font-size: 13px; overflow-wrap: anywhere; }
+.machine-activity li:first-child { border-top: none; }
+.machine-act-time { color: var(--muted); font-size: 12px; margin-right: 6px; }
+.machine-danger { border-color: rgba(198, 40, 40, .35); }
+.machine-check { display: flex; align-items: center; gap: 8px; margin: 12px 0; font-size: 13.5px; cursor: pointer; }
+.machine-choice { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
+.machine-choice .radio-card { cursor: pointer; }
+.machine-done { text-align: center; padding: 8px 0; }
+.machine-done-icon { color: var(--primary); margin-bottom: 8px; }
+.machine-done h3 { margin-bottom: 6px; }
+.machine-done p { color: var(--muted); }
+.machine-done .modal-footer { justify-content: center; }
+.machine-dlg-err { color: var(--red); font-size: 12.5px; margin: 8px 0 0; overflow-wrap: anywhere; }
+
+@media (max-width: 720px) {
+  .machine-head { display: none; }
+  .machine-row { grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+  .machine-row .machine-label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
+  .machine-name, .machine-actions { grid-column: 1 / -1; }
+  .machine-actions { text-align: left; }
+  .machine-actions .btn { width: 100%; min-height: 44px; }
+  .machine-soon-grid { grid-template-columns: 1fr 1fr; }
+}
