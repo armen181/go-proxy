@@ -62,8 +62,9 @@ var (
 
 // findOpencodeSh sets GP_OC to the opencode binary, or exits with
 // exitNotInstalled when there is none.
-const findOpencodeSh = `GP_OC=$(command -v opencode 2>/dev/null)
-if [ -z "$GP_OC" ] && [ -x "$HOME/.opencode/bin/opencode" ]; then GP_OC="$HOME/.opencode/bin/opencode"; fi
+const findOpencodeSh = `GP_OC=
+if [ -x "$HOME/.opencode/bin/opencode" ]; then GP_OC="$HOME/.opencode/bin/opencode"; fi
+if [ -z "$GP_OC" ]; then GP_OC=$(command -v opencode 2>/dev/null); fi
 if [ -z "$GP_OC" ]; then echo "opencode is not installed" >&2; exit 3; fi
 `
 

@@ -23,8 +23,9 @@ if [ "$os_name" = Darwin ]; then
 else
   echo "osversion=$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '"')"
 fi
-oc=$(command -v opencode 2>/dev/null)
-if [ -z "$oc" ] && [ -x "$HOME/.opencode/bin/opencode" ]; then oc="$HOME/.opencode/bin/opencode"; fi
+oc=
+if [ -x "$HOME/.opencode/bin/opencode" ]; then oc="$HOME/.opencode/bin/opencode"; fi
+if [ -z "$oc" ]; then oc=$(command -v opencode 2>/dev/null); fi
 if [ -n "$oc" ]; then
   echo "opencode=$oc"
   echo "opencode_version=$("$oc" --version 2>/dev/null | head -n 1 | sed 's/^opencode //; s/^v//')"

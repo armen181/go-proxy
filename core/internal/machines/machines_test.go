@@ -347,3 +347,25 @@ func TestMachinesSurviveConfigReload(t *testing.T) {
 		t.Fatalf("machine changed across reload: %+v", got[0])
 	}
 }
+
+// A PC with opencode both on the system PATH (an older package) and in the
+// user's ~/.opencode/bin (the official installer, which the owner's shell runs
+// first) must report the user install: that is the opencode the owner uses.
+func TestCheckPrefersUserOpencodeInstall(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, sshtest.Options{Password: testPassword}, nil)
+	writeOpencode(t, f.srv.Bin, "2.5.0")
+	userBin := filepath.Join(f.srv.Home, ".opencode", "bin")
+	if err := os.MkdirAll(userBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeOpencode(t, userBin, "2.5.1")
+	v := f.addAndConfirm(t)
+	if err := f.svc.InstallKey(ctx, v.ID, testPassword); err != nil {
+		t.Fatalf("InstallKey: %v", err)
+	}
+	st := f.svc.Check(ctx, v.ID)
+	if st.OpencodeVersion != "2.5.1" || st.OpencodePath != filepath.Join(userBin, "opencode") {
+		t.Fatalf("got %q at %q, want the user install 2.5.1 at %s", st.OpencodeVersion, st.OpencodePath, filepath.Join(userBin, "opencode"))
+	}
+}
