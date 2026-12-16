@@ -745,3 +745,36 @@ func TestWebUIRemotePCs(t *testing.T) {
 		t.Fatalf("app.js still shows the Coming in a later update placeholder")
 	}
 }
+
+// TestWebUITerminalInputChunked: the server reads at most 64 KiB per websocket
+// message and closes the terminal on more, so terminal input is sent in
+// frames of at most 16 KiB and never splits a UTF-8 sequence.
+func TestWebUITerminalInputChunked(t *testing.T) {
+	_, ts := buildWebUITestServer(t)
+	_, appJS := webUIReq(t, ts, http.MethodGet, "/app.js", nil, "")
+	for _, want := range []string{
+		"TERM_CHUNK_BYTES = 16 * 1024",
+		"new TextEncoder().encode(s)",
+		"(bytes[end] & 0xc0) === 0x80",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+}
+
+// TestWebUIApproveFirstUserNote: the first approval creates an enabled API
+// user, after which the proxy requires a key from every client. The approve
+// view says so while there are no API users and no proxy token.
+func TestWebUIApproveFirstUserNote(t *testing.T) {
+	_, ts := buildWebUITestServer(t)
+	_, appJS := webUIReq(t, ts, http.MethodGet, "/app.js", nil, "")
+	for _, want := range []string{
+		"Approving creates the first API user. From then on, every client must send a key; clients that send none will be refused.",
+		"oc-first-user-note",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+}

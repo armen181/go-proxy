@@ -352,8 +352,8 @@ func (s *Server) authStream(next http.HandlerFunc) http.HandlerFunc {
 	normal := s.auth(next)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if q := r.URL.Query(); q.Has("ticket") {
-			if s.sessions.redeemTicket(q.Get("ticket")) {
-				next(w, r)
+			if caller, ok := s.sessions.redeemTicket(q.Get("ticket")); ok {
+				next(w, withCaller(r, caller))
 				return
 			}
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
@@ -427,6 +427,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ch, cancel := s.opts.Bus.Subscribe()
 	defer cancel()
+	// Sign-in codes and IPs are for the web UI only; a device token never
+	// receives opencode.signin.pending.
+	device := callerOf(r) == callerDevice
 
 	// Initial full snapshot.
 	sendSSE(w, "state", s.buildState(false))
@@ -444,6 +447,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, ": keepalive\n\n")
 			flusher.Flush()
 		case e := <-ch:
+			if device && e.Type == proxy.EventOpencodeSigninPending {
+				continue
+			}
 			sendSSE(w, e.Type, e)
 			flusher.Flush()
 		}

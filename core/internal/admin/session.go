@@ -82,7 +82,7 @@ type sessionStore struct {
 	clock    func() time.Time // nil: time.Now (tests inject)
 	sessions map[string]sessionInfo
 	locks    map[string]*lockState
-	tickets  map[string]time.Time // ticket → expiry
+	tickets  map[string]sseTicket // ticket → expiry and who asked for it
 	// termTickets are the one-shot terminal tickets (terminal.go).
 	// terminals are the open terminals of each web session (trackTerminal).
 	terminals   map[string]map[int]context.CancelFunc
@@ -95,7 +95,7 @@ func newSessionStore() *sessionStore {
 	return &sessionStore{
 		sessions:    make(map[string]sessionInfo),
 		locks:       make(map[string]*lockState),
-		tickets:     make(map[string]time.Time),
+		tickets:     make(map[string]sseTicket),
 		termTickets: make(map[string]termTicket),
 		kdf:         make(chan struct{}, kdfSlots),
 	}
@@ -253,34 +253,44 @@ func (s *sessionStore) clearMustChange(token string) {
 
 // mintTicket issues a single-use token for opening /api/events (SSE cannot set
 // headers, so the browser uses a short ticket instead of the session).
-func (s *sessionStore) mintTicket() string {
+// sseTicket is a one-shot event-stream ticket. It remembers how its caller
+// logged in, so a phone's stream is still treated as a phone's.
+type sseTicket struct {
+	exp    time.Time
+	caller callerKind
+}
+
+func (s *sessionStore) mintTicket(caller callerKind) string {
 	tok := randomToken(32)
 	if tok == "" {
 		return ""
 	}
 	s.mu.Lock()
 	now := s.now()
-	for t, exp := range s.tickets {
-		if now.After(exp) {
+	for t, tk := range s.tickets {
+		if now.After(tk.exp) {
 			delete(s.tickets, t)
 		}
 	}
-	s.tickets[tok] = now.Add(ticketTTL)
+	s.tickets[tok] = sseTicket{exp: now.Add(ticketTTL), caller: caller}
 	s.mu.Unlock()
 	return tok
 }
 
 // redeemTicket consumes a ticket. It is single use whether or not it is still
 // valid, so a replayed ticket never works.
-func (s *sessionStore) redeemTicket(tok string) bool {
+func (s *sessionStore) redeemTicket(tok string) (caller callerKind, ok bool) {
 	if tok == "" {
-		return false
+		return callerUnknown, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	exp, ok := s.tickets[tok]
+	tk, found := s.tickets[tok]
 	delete(s.tickets, tok)
-	return ok && !s.now().After(exp)
+	if !found || s.now().After(tk.exp) {
+		return callerUnknown, false
+	}
+	return tk.caller, true
 }
 
 // checkLock reports whether key is currently locked and, if so, the seconds
@@ -543,7 +553,7 @@ func (s *Server) handleSSETicket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	tok := s.sessions.mintTicket()
+	tok := s.sessions.mintTicket(callerOf(r))
 	if tok == "" {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ticket allocation failed"})
 		return

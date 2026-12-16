@@ -90,7 +90,7 @@ func TestPoolMixedProviders(t *testing.T) {
 		Quota: quota.Usage{Rolling: quota.Window{Status: "ok", Percent: 50, Allowance: 12, ResetsAt: now.Add(time.Hour)}}}, now)
 	cc := FromAccount(accounts.Account{ID: "cc", Enabled: true, Provider: config.ProviderCommandCode,
 		Quota: quota.Usage{Rolling: quota.Window{Status: "ok", Percent: 0, Allowance: 14, ResetsAt: now.Add(2 * time.Hour)}}}, now)
-	m := Pool([]AccountWindows{go1, cc})
+	m := Pool([]AccountWindows{go1, cc}, now)
 	if !m.Rolling.Present || m.Rolling.Percent != 23.1 {
 		t.Fatalf("rolling = %+v, want present at 23.1%%", m.Rolling)
 	}
@@ -107,12 +107,12 @@ func TestPoolLimitedOnlyWhenAllOut(t *testing.T) {
 		Rolling: {AllowanceUSD: 12, UsedUSD: 12, Limited: true, ResetsAt: now.Add(3 * time.Hour)}}}
 	free := AccountWindows{ID: "y", Windows: map[Slot]Window{
 		Rolling: {AllowanceUSD: 12, UsedUSD: 0, ResetsAt: now.Add(time.Hour)}}}
-	if Pool([]AccountWindows{out, free}).Rolling.Limited {
+	if Pool([]AccountWindows{out, free}, now).Rolling.Limited {
 		t.Fatal("one free account must keep the pool open")
 	}
 	out2 := AccountWindows{ID: "z", Windows: map[Slot]Window{
 		Rolling: {AllowanceUSD: 12, UsedUSD: 12, Limited: true, ResetsAt: now.Add(2 * time.Hour)}}}
-	m := Pool([]AccountWindows{out, out2})
+	m := Pool([]AccountWindows{out, out2}, now)
 	if !m.Rolling.Limited {
 		t.Fatal("all accounts out must be limited")
 	}
@@ -123,7 +123,7 @@ func TestPoolLimitedOnlyWhenAllOut(t *testing.T) {
 
 func TestPoolSlotNobodyHasIsNotPresent(t *testing.T) {
 	a := AccountWindows{ID: "a", Windows: map[Slot]Window{Rolling: {AllowanceUSD: 12}}}
-	m := Pool([]AccountWindows{a})
+	m := Pool([]AccountWindows{a}, now)
 	if m.Monthly.Present || !m.Rolling.Present || !m.Any() {
 		t.Fatalf("meters = %+v", m)
 	}
@@ -137,7 +137,7 @@ func TestForAccountsPicksTightestSlot(t *testing.T) {
 		Rolling: {AllowanceUSD: 12, UsedUSD: 2, ResetsAt: now.Add(time.Hour)},
 		Weekly:  {AllowanceUSD: 30, UsedUSD: 29, ResetsAt: now.Add(48 * time.Hour)},
 	}}
-	b := ForAccounts([]AccountWindows{a})
+	b := ForAccounts([]AccountWindows{a}, now)
 	if !b.OK || b.Slot != Weekly {
 		t.Fatalf("budget = %+v, want weekly", b)
 	}
@@ -149,7 +149,7 @@ func TestForAccountsPicksTightestSlot(t *testing.T) {
 func TestForAccountsOnlyGivenAccounts(t *testing.T) {
 	a := AccountWindows{ID: "a", Windows: map[Slot]Window{Rolling: {AllowanceUSD: 12, UsedUSD: 1}}}
 	b := AccountWindows{ID: "b", Windows: map[Slot]Window{Rolling: {AllowanceUSD: 100, UsedUSD: 0}}}
-	got := ForAccounts([]AccountWindows{a})
+	got := ForAccounts([]AccountWindows{a}, now)
 	if !near(got.LimitUSD, 12) {
 		t.Fatalf("limit = %v, want 12 (account b must be ignored)", got.LimitUSD)
 	}
@@ -157,7 +157,28 @@ func TestForAccountsOnlyGivenAccounts(t *testing.T) {
 }
 
 func TestForAccountsNoWindows(t *testing.T) {
-	if ForAccounts(nil).OK {
+	if ForAccounts(nil, now).OK {
 		t.Fatal("no windows must give OK false")
+	}
+}
+
+// TestPoolIgnoresStaleResetTimes: a reading whose reset is already in the past
+// must not pull the pool's reset time back into the past.
+func TestPoolIgnoresStaleResetTimes(t *testing.T) {
+	stale := AccountWindows{ID: "stale", Windows: map[Slot]Window{
+		Rolling: {AllowanceUSD: 12, UsedUSD: 1, ResetsAt: now.Add(-time.Hour)}}}
+	fresh := AccountWindows{ID: "fresh", Windows: map[Slot]Window{
+		Rolling: {AllowanceUSD: 12, UsedUSD: 1, ResetsAt: now.Add(2 * time.Hour)}}}
+	m := Pool([]AccountWindows{stale, fresh}, now)
+	if !m.Rolling.ResetsAt.Equal(now.Add(2 * time.Hour)) {
+		t.Fatalf("Pool resetsAt = %v, want the future reset %v", m.Rolling.ResetsAt, now.Add(2*time.Hour))
+	}
+	b := ForAccounts([]AccountWindows{stale, fresh}, now)
+	if !b.ResetsAt.Equal(now.Add(2 * time.Hour)) {
+		t.Fatalf("ForAccounts resetsAt = %v, want the future reset", b.ResetsAt)
+	}
+	onlyStale := ForAccounts([]AccountWindows{stale}, now)
+	if !onlyStale.ResetsAt.IsZero() {
+		t.Fatalf("only stale resets: resetsAt = %v, want zero", onlyStale.ResetsAt)
 	}
 }

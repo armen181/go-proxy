@@ -64,6 +64,7 @@ type entry struct {
 	expires    time.Time
 	lastPoll   time.Time
 	status     PollStatus // PollPending, PollApproved or PollDenied
+	approving  bool       // an Approve is running its issue call
 	access     string
 	refresh    string
 }
@@ -184,19 +185,32 @@ func (d *DeviceStore) Poll(deviceCode string) PollResult {
 
 // Approve issues tokens for the user to the pending sign-in with this user
 // code. The next poll returns them. If issue fails, the sign-in stays pending.
+//
+// The issue function runs without d.mu held, so polls are not blocked while it
+// persists config. The entry is marked approving meanwhile: a second Approve
+// returns ErrNotFound. If the sign-in is denied or expires while issue runs,
+// the issued tokens are dropped and ErrNotFound is returned.
 func (d *DeviceStore) Approve(userCode, userID, label string) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	now := d.now()
-	d.prune(now)
-
+	d.prune(d.now())
 	e := d.findPending(userCode)
-	if e == nil {
+	if e == nil || e.approving {
+		d.mu.Unlock()
 		return ErrNotFound
 	}
+	e.approving = true
+	d.mu.Unlock()
+
 	access, refresh, err := d.issue(userID, label)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	e.approving = false
 	if err != nil {
 		return err
+	}
+	if d.entries[e.deviceCode] != e || !d.now().Before(e.expires) || e.status != PollPending {
+		return ErrNotFound
 	}
 	e.status = PollApproved
 	e.access = access

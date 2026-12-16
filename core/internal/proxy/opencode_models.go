@@ -73,31 +73,44 @@ func (s *Server) OpencodeModels(ctx context.Context) []console.Model {
 }
 
 // rebuildOpencodeModels builds the list under the build timeout and stores it.
-// It closes done when the store is updated.
+// The build runs on a context detached from the caller, so a cancelled request
+// cannot leave an empty list behind. It closes done when the store is updated.
+//
+// A build in which a catalog failed is not fresh: a previously built list is
+// kept but marked stale, so the next call starts a rebuild. If nothing was
+// built yet, the partial list is returned and the next call builds again.
 func (s *Server) rebuildOpencodeModels(parent context.Context, done chan struct{}) {
-	ctx, cancel := context.WithTimeout(parent, opencodeModelsBuildTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), opencodeModelsBuildTimeout)
 	defer cancel()
-	models := s.buildOpencodeModels(ctx)
+	models, complete := s.buildOpencodeModels(ctx)
 
 	c := &s.ocModels
 	c.mu.Lock()
-	c.models = models
-	c.built = true
-	c.at = time.Now()
+	switch {
+	case complete:
+		c.models = models
+		c.built = true
+		c.at = time.Now()
+	case !c.built:
+		c.models = models
+	default:
+		c.at = time.Time{}
+	}
 	c.inflight = nil
 	c.mu.Unlock()
 	close(done)
 }
 
 // buildOpencodeModels assembles the list. A catalog that fails is left out and
-// only its count is logged.
-func (s *Server) buildOpencodeModels(ctx context.Context) []console.Model {
+// only its count is logged; complete is false in that case.
+func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, complete bool) {
+	complete = true
 	prices := pricing.Table(livePrices(s.liveCfg()))
-	var out []console.Model
 
 	if s.opts.Client != nil {
 		models, err := s.opts.Client.Models(ctx)
 		if err != nil {
+			complete = false
 			log.Printf("opencode models: opencode catalog unavailable (0 models)")
 		} else {
 			for _, m := range models {
@@ -162,6 +175,7 @@ func (s *Server) buildOpencodeModels(ctx context.Context) []console.Model {
 	if s.opts.OpenDesign != nil {
 		models, err := s.openDesignModels(ctx)
 		if err != nil {
+			complete = false
 			log.Printf("opencode models: open-design catalog unavailable (0 models)")
 		} else {
 			byKey := make(map[string]config.PriceRow, len(prices))
@@ -191,5 +205,5 @@ func (s *Server) buildOpencodeModels(ctx context.Context) []console.Model {
 			}
 		}
 	}
-	return out
+	return out, complete
 }

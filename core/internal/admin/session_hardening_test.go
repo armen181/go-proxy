@@ -264,9 +264,9 @@ func TestSSETicketExpires(t *testing.T) {
 	st := newSessionStore()
 	clock := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	st.clock = func() time.Time { return clock }
-	tok := st.mintTicket()
+	tok := st.mintTicket(callerSession)
 	clock = clock.Add(ticketTTL + time.Second)
-	if st.redeemTicket(tok) {
+	if _, ok := st.redeemTicket(tok); ok {
 		t.Fatalf("expired ticket redeemed")
 	}
 }
