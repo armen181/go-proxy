@@ -18,11 +18,13 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/console"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
+	"github.com/goproxy/goproxy-core/internal/users"
 	"github.com/goproxy/goproxy-core/internal/web"
 )
 
@@ -74,6 +76,9 @@ func buildWebUITestServer(t *testing.T) (*Server, *httptest.Server) {
 	}
 
 	bus := proxy.NewEventBus()
+	userReg := users.NewRegistry()
+	userReg.ApplyConfig(cfg)
+	devices := console.NewDeviceStore(userReg.AddConsoleToken, time.Now)
 	srv := New(Options{
 		Token:    "tok",
 		Registry: reg,
@@ -82,6 +87,8 @@ func buildWebUITestServer(t *testing.T) (*Server, *httptest.Server) {
 		Store:    st,
 		Bus:      bus,
 		Live:     live,
+		Users:    userReg,
+		Devices:  devices,
 		Version:  "e2e",
 		WebUI:    web.Gzip(web.Handler()),
 	})
@@ -505,4 +512,117 @@ func TestWebUISSEFirstFrame(t *testing.T) {
 	if firstEvent != "event: state" {
 		t.Fatalf("first SSE event = %q, want \"event: state\"", firstEvent)
 	}
+}
+
+// TestWebUIOpencodeSignin covers the opencode pieces of the web UI: the static
+// markers of the approve view, the Settings card, the Models checkbox and the
+// Users revoke line, plus the API calls those views make (sign-in list,
+// approve, settings save with the Show-in-opencode list, console revoke).
+func TestWebUIOpencodeSignin(t *testing.T) {
+	srv, ts := buildWebUITestServer(t)
+	auth := map[string]string{"Authorization": "Bearer tok"}
+
+	t.Run("static markers", func(t *testing.T) {
+		_, appJS := webUIReq(t, ts, http.MethodGet, "/app.js", nil, "")
+		for _, want := range []string{
+			"opencode-approve", // approve view route
+			"Approved. opencode on that PC is now signed in to GoProxy.",
+			"New user: ",               // default new-user choice
+			"Connect opencode by hand", // Settings card
+			"Address opencode uses to reach GoProxy",
+			"Provider name in opencode",
+			"Workspace name",
+			"Show in opencode", // Models checkbox
+			"Revoke",           // Users revoke
+			"wants to sign in", // toast on the SSE event
+		} {
+			if !strings.Contains(appJS, want) {
+				t.Fatalf("app.js missing %q", want)
+			}
+		}
+		_, apiJS := webUIReq(t, ts, http.MethodGet, "/api.js", nil, "")
+		if !strings.Contains(apiJS, "opencode.signin.pending") {
+			t.Fatalf("api.js does not subscribe to opencode.signin.pending")
+		}
+	})
+
+	t.Run("pending sign-in is listed and approved", func(t *testing.T) {
+		_, userCode, err := srv.opts.Devices.Start("192.168.5.20", "opencode/2.5.1")
+		if err != nil {
+			t.Fatalf("start sign-in: %v", err)
+		}
+		resp, body := webUIReq(t, ts, http.MethodGet, "/api/opencode/signins", auth, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET signins = %d: %s", resp.StatusCode, body)
+		}
+		var list struct {
+			Pending []struct {
+				UserCode string `json:"userCode"`
+				IP       string `json:"ip"`
+			} `json:"pending"`
+			Users []struct {
+				ID             string `json:"id"`
+				ConsoleSignins int    `json:"consoleSignins"`
+			} `json:"users"`
+		}
+		if err := json.Unmarshal([]byte(body), &list); err != nil {
+			t.Fatalf("decode signins: %v", err)
+		}
+		if len(list.Pending) != 1 || list.Pending[0].UserCode != userCode || list.Pending[0].IP != "192.168.5.20" {
+			t.Fatalf("pending = %+v, want one sign-in %s from 192.168.5.20", list.Pending, userCode)
+		}
+
+		// The approve view's default choice: a new user named after the PC.
+		resp, body = webUIReq(t, ts, http.MethodPost, "/api/opencode/signins/approve", auth,
+			`{"userCode":"`+userCode+`","newUserName":"opencode on 192.168.5.20"}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("approve = %d: %s", resp.StatusCode, body)
+		}
+		var approved struct {
+			UserID string `json:"userID"`
+		}
+		if err := json.Unmarshal([]byte(body), &approved); err != nil || approved.UserID == "" {
+			t.Fatalf("approve reply %q: %v", body, err)
+		}
+		_, body = webUIReq(t, ts, http.MethodGet, "/api/opencode/signins", auth, "")
+		if !strings.Contains(body, `"pending":[]`) {
+			t.Fatalf("sign-in still pending after approve: %.300s", body)
+		}
+		if !strings.Contains(body, `"consoleSignins":1`) {
+			t.Fatalf("approved user has no console sign-in: %.300s", body)
+		}
+
+		// Users page: revoke clears the user's console sign-ins.
+		resp, body = webUIReq(t, ts, http.MethodPost, "/api/users/"+approved.UserID+"/console-revoke", auth, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("console-revoke = %d: %s", resp.StatusCode, body)
+		}
+		_, body = webUIReq(t, ts, http.MethodGet, "/api/opencode/signins", auth, "")
+		if !strings.Contains(body, `"consoleSignins":0`) {
+			t.Fatalf("revoke did not clear sign-ins: %.300s", body)
+		}
+	})
+
+	t.Run("settings and Show in opencode round-trip", func(t *testing.T) {
+		resp, body := webUIReq(t, ts, http.MethodPut, "/api/settings", auth,
+			`{"opencode":{"providerID":"my-goproxy","workspaceName":"Home","models":["deepseek-v4-flash"],"modelsSet":true}}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT opencode settings = %d: %s", resp.StatusCode, body)
+		}
+		// The UI reads the opencode card and the Models checkboxes from
+		// GET /api/settings (the state snapshot does not carry them).
+		resp, body = webUIReq(t, ts, http.MethodGet, "/api/settings", auth, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET settings = %d", resp.StatusCode)
+		}
+		for _, want := range []string{`"providerID":"my-goproxy"`, `"workspaceName":"Home"`, `"modelsSet":true`, `"models":["deepseek-v4-flash"]`} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("settings.opencode missing %s: %.400s", want, body)
+			}
+		}
+		resp, body = webUIReq(t, ts, http.MethodGet, "/api/opencode/connect", auth, "")
+		if resp.StatusCode != http.StatusOK || !strings.Contains(body, "opencode auth login opencode --method device --answer server=") {
+			t.Fatalf("connect = %d: %s", resp.StatusCode, body)
+		}
+	})
 }
