@@ -13,6 +13,10 @@ import (
 // DefaultMaxBytes is used when New gets a size of zero or less.
 const DefaultMaxBytes = 1 << 20
 
+// lineOverhead is what keeping a line costs beside its text (the string
+// header), so a flood of empty lines is bounded too.
+const lineOverhead = 16
+
 // Buffer is safe for concurrent use. Memory is bounded by maxBytes: the
 // oldest lines go first, and a single line longer than the cap is cut.
 type Buffer struct {
@@ -85,9 +89,9 @@ func (b *Buffer) emitLocked(line string) {
 		line = line[:b.maxBytes]
 	}
 	b.lines = append(b.lines, line)
-	b.used += len(line)
+	b.used += len(line) + lineOverhead
 	for b.used > b.maxBytes && len(b.lines) > 0 {
-		b.used -= len(b.lines[0])
+		b.used -= len(b.lines[0]) + lineOverhead
 		b.lines[0] = ""
 		b.lines = b.lines[1:]
 	}

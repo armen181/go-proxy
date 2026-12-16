@@ -100,3 +100,13 @@ func TestConcurrentWriters(t *testing.T) {
 		t.Fatalf("over cap: %d", b.Bytes())
 	}
 }
+
+func TestEmptyLinesAreBounded(t *testing.T) {
+	b := New(1600, nil)
+	for range 10_000 {
+		_, _ = b.Write([]byte("\n"))
+	}
+	if n := len(b.Lines(0)); n > 100 {
+		t.Errorf("%d empty lines kept, want at most 100", n)
+	}
+}
