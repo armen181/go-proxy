@@ -29,6 +29,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/terminal"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
 	"github.com/goproxy/goproxy-core/internal/vision"
@@ -68,6 +69,9 @@ type Options struct {
 	// Machines is the remote PC registry (Remote PCs menu). Nil: the
 	// /api/machines routes answer 503.
 	Machines *machines.Service
+	// Terminals limits and runs the browser terminals of Remote PCs (nil:
+	// the terminal routes answer 503). Production: terminal.NewManager(4, 30m).
+	Terminals *terminal.Manager
 	// Proxy is the proxy server, wired so admin replays (M2) can re-forward a
 	// captured body through the normal proxy path. May be nil (replay then
 	// returns 503).
@@ -220,6 +224,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/machines/{id}/hostkey", s.authWeb(s.handleMachineHostKey))
 	mux.HandleFunc("/api/machines/{id}/install-key", s.authWeb(s.handleMachineInstallKey))
 	mux.HandleFunc("/api/machines/{id}/check", s.authWeb(s.handleMachineCheck))
+	// Terminal: the ticket is issued after a password re-check (web login or
+	// operator token). The websocket takes only the one-time ticket.
+	mux.HandleFunc("/api/machines/{id}/terminal-ticket", s.authWeb(s.handleTerminalTicket))
+	mux.HandleFunc("/api/machines/{id}/terminal", s.handleTerminal)
 	mux.HandleFunc("/api/stats", s.auth(s.handleStats))
 	mux.HandleFunc("/api/stats/timeseries", s.auth(s.handleStatsTimeseries))
 	mux.HandleFunc("/api/stats/series", s.auth(s.handleStatsSeries))

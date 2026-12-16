@@ -7632,6 +7632,262 @@
           }
         }
       }
+    },
+    "/api/machines/{id}/terminal-ticket": {
+      "post": {
+        "summary": "Get a terminal ticket for a remote PC",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_terminal_ticket",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Issues a one-time ticket (60 s, bound to this PC and the terminal size) for GET /api/machines/{id}/terminal. A web session whose admin password was entered more than 10 minutes ago must send password in the body; a wrong password counts toward the login lockout. The operator token needs no password. Device tokens get 403. The password is never logged or echoed.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "description": "Admin password (web session re-check)"
+                  },
+                  "cols": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "default": 80
+                  },
+                  "rows": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 24
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ticket issued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ticket": {
+                      "type": "string"
+                    },
+                    "expiresIn": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Password required (error 'password required'), wrong password, or missing credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Web login required (device token) or password change required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Machine not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many failed attempts (lockout)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Remote PCs or terminals disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/terminal": {
+      "get": {
+        "summary": "Open a terminal to a remote PC (websocket)",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get_api_machines_id_terminal",
+        "description": "Upgrades to a websocket and bridges it to a login shell on the PC. The one-time ticket from terminal-ticket in ?ticket= is the only credential, and it is spent by this request. Binary frames carry raw terminal bytes both ways. Text frames carry JSON {\"type\":\"resize\",\"cols\":N,\"rows\":N} from the browser. The server closes with 1000 when the shell exits, 4001 after 30 minutes idle, 4002 when 4 terminals are already open, 4003 when the PC's host key changed, 4004 when SSH failed. Origin must be the admin listener's own host. The activity log gets Terminal opened and Terminal closed entries; keystrokes and output are never stored.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ticket",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching protocols (websocket)"
+          },
+          "401": {
+            "description": "Invalid, used or expired ticket, or a ticket for another PC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin or Host not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Machine not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Remote PCs or terminals disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "x-sse-events": {

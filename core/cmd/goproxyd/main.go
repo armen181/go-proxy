@@ -60,6 +60,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/terminal"
 	"github.com/goproxy/goproxy-core/internal/tray"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
@@ -459,6 +460,7 @@ func run() error {
 	adminSrv := admin.New(admin.Options{
 		ODControl:    openDesignControlClient,
 		Machines:     machineSvc,
+		Terminals:    terminal.NewManager(4, 30*time.Minute),
 		CacheWatch:   cacheWatch,
 		Sessions:     sessionReg,
 		PeakSchedule: peakSchedule,
