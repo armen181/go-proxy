@@ -47,10 +47,8 @@ arm/v7, `armv6l` means arm/v6.
    ```bash
    docker/goproxy-docker.sh export goproxy-arm64.tar --platform linux/arm64
    ```
-   For arm/v7 use `--platform linux/arm/v7` and a different file name. Building
-   for another CPU needs Docker's ARM emulation. If the build says `exec format
-   error`, install it once with the command from Docker's documentation
-   (`tonistiigi/binfmt`).
+   For arm/v7 use `--platform linux/arm/v7` and a different file name. The PC needs
+   no ARM emulation for this. (Only the VPN variant does.)
 2. Copy the tar file and the `docker` folder to the Pi, for example with `scp`
    (the `docker` folder holds `compose.yaml`, the script and `.env.example`; not
    `docker/data`).

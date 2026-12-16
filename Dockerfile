@@ -34,14 +34,23 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
       -o /out/goproxyd ./cmd/goproxyd
 
-# Shared runtime: no shell tools beyond alpine, a fixed non-root user, and
-# /data as the one place the daemon writes (the root file system is read-only).
-FROM ${RUNTIME_IMAGE} AS base
+# What the runtime needs besides the binary. Prepared on the build machine's own
+# platform, because certificates, time zones and an empty folder are the same on
+# every CPU: the Raspberry Pi images then build without ARM emulation.
+FROM --platform=$BUILDPLATFORM ${RUNTIME_IMAGE} AS rootfs
 RUN apk add --no-cache ca-certificates tzdata \
- && addgroup -g 1000 goproxy \
- && adduser -D -u 1000 -G goproxy -h /data -H goproxy \
- && mkdir -p /data \
- && chown 1000:1000 /data
+ && mkdir -p /out/etc/ssl /out/usr/share /out/data \
+ && cp -a /etc/ssl/certs /out/etc/ssl/ \
+ && cp -a /usr/share/zoneinfo /out/usr/share/ \
+ && { cat /etc/passwd; echo 'goproxy:x:1000:1000:goproxy:/data:/sbin/nologin'; } > /out/etc/passwd \
+ && { cat /etc/group; echo 'goproxy:x:1000:'; } > /out/etc/group
+
+# Shared runtime: plain alpine, a fixed non-root user, and /data as the one
+# place the daemon writes (the root file system is read-only). No RUN here.
+FROM ${RUNTIME_IMAGE} AS base
+COPY --from=rootfs /out/etc/ /etc/
+COPY --from=rootfs /out/usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=rootfs --chown=1000:1000 /out/data /data
 COPY --from=build /out/goproxyd /usr/local/bin/goproxyd
 ENV GOPROXY_CONTAINER=1 \
     HOME=/data \
