@@ -42,7 +42,8 @@ func BuildUserTimeSeries(recs []RequestRecord, since time.Time, userID, model st
 	if bucketSize < time.Second {
 		bucketSize = time.Second
 	}
-	ts := &UserTimeSeries{UserID: userID, BucketSize: bucketSize}
+	// Empty lists marshal as [] (never null) so the API answers arrays.
+	ts := &UserTimeSeries{UserID: userID, BucketSize: bucketSize, Models: []string{}, Buckets: []TimeSeriesBucket{}}
 	modelSeen := map[string]bool{}
 	buckets := map[int64]*TimeSeriesBucket{}
 	order := []int64{}

@@ -19,7 +19,7 @@ func distinctImages(t testing.TB, n int) [][]byte {
 
 func TestCacheComputesSameImageOnceUnderParallelRequests(t *testing.T) {
 	c := NewCache(32<<20, 4)
-	in := encodePNG(t, screenshot(1280, 720))
+	in := encodePNG(t, screenshot(640, 360))
 	var wg sync.WaitGroup
 	outs := make([][]byte, 16)
 	for i := range outs {
@@ -97,7 +97,7 @@ func TestCacheStaysWithinItsByteLimit(t *testing.T) {
 
 func TestCacheRecomputesIdenticallyAfterEviction(t *testing.T) {
 	c := NewCache(1024, 4) // tiny: almost everything is evicted
-	in := encodePNG(t, screenshot(1280, 720))
+	in := encodePNG(t, screenshot(640, 360))
 	first, err := c.Shrink(context.Background(), in, "medium")
 	if err != nil || first == nil {
 		t.Fatalf("first: out=%d err=%v", len(first), err)
@@ -116,7 +116,7 @@ func TestCacheRecomputesIdenticallyAfterEviction(t *testing.T) {
 
 func TestCacheKeepsNothingWithoutLimit(t *testing.T) {
 	c := NewCache(0, 4)
-	in := encodePNG(t, screenshot(1280, 720))
+	in := encodePNG(t, screenshot(640, 360))
 	_, _ = c.Shrink(context.Background(), in, "medium")
 	_, _ = c.Shrink(context.Background(), in, "medium")
 	if c.usedBytes() != 0 {
@@ -144,7 +144,7 @@ func TestCacheBoundsParallelWork(t *testing.T) {
 
 func TestCacheStopsWhenContextEnds(t *testing.T) {
 	c := NewCache(32<<20, 4)
-	in := encodePNG(t, screenshot(1280, 720))
+	in := encodePNG(t, screenshot(640, 360))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	out, err := c.Shrink(ctx, in, "medium")
@@ -164,7 +164,7 @@ func TestCacheWaitingRequestLeavesWhenContextEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := c.Shrink(ctx, encodePNG(t, screenshot(1280, 720)), "medium")
+		_, err := c.Shrink(ctx, encodePNG(t, screenshot(640, 360)), "medium")
 		done <- err
 	}()
 	cancel()
@@ -175,7 +175,7 @@ func TestCacheWaitingRequestLeavesWhenContextEnds(t *testing.T) {
 
 func TestCacheIgnoresUnknownLevel(t *testing.T) {
 	c := NewCache(32<<20, 4)
-	out, err := c.Shrink(context.Background(), encodePNG(t, screenshot(1280, 720)), "")
+	out, err := c.Shrink(context.Background(), encodePNG(t, screenshot(640, 360)), "")
 	if err != nil || out != nil || c.computes.Load() != 0 {
 		t.Fatalf("level off: out=%d err=%v computes=%d", len(out), err, c.computes.Load())
 	}

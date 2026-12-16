@@ -15,9 +15,17 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		rs := s.opts.Router.Snapshot()
+		rules := rs.Rules
+		if rules == nil {
+			rules = []config.RoutingRule{}
+		}
+		order := rs.Order
+		if order == nil {
+			order = []string{}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"rules":     rs.Rules,
-			"order":     rs.Order,
+			"rules":     rules,
+			"order":     order,
 			"preferred": rs.Preferred,
 			"paused":    rs.Paused,
 			"threshold": rs.Threshold,

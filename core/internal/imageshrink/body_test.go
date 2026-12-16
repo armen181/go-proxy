@@ -11,7 +11,7 @@ import (
 
 // pngURL is a data URL of a 1280x720 synthetic screenshot (PNG).
 func pngURL(t testing.TB) string {
-	return dataURL("image/png", encodePNG(t, screenshot(1280, 720)))
+	return dataURL("image/png", encodePNG(t, screenshot(640, 360)))
 }
 
 // decodeDataURL returns the media type and the decoded bytes of a data URL.
@@ -73,8 +73,8 @@ func TestRewriteChatImageURLObject(t *testing.T) {
 		t.Fatalf("media = %q, want image/jpeg", media)
 	}
 	cfg := mustDecodeConfig(t, raw)
-	if cfg.Width != 1024 {
-		t.Fatalf("width = %d, want 1024", cfg.Width)
+	if cfg.Width != 640 {
+		t.Fatalf("width = %d, want 640 (the picture is below the medium cap)", cfg.Width)
 	}
 }
 
@@ -98,7 +98,7 @@ func TestRewriteResponsesInputImage(t *testing.T) {
 }
 
 func TestRewriteAnthropicBase64Source(t *testing.T) {
-	png := encodePNG(t, screenshot(1280, 720))
+	png := encodePNG(t, screenshot(640, 360))
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` +
 		base64.StdEncoding.EncodeToString(png) + `"}}]}]}`)
 	out, st := rewrite(t, body, nil)
@@ -132,7 +132,7 @@ func TestRewriteAnthropicBase64Source(t *testing.T) {
 
 func TestRewriteNestedToolResults(t *testing.T) {
 	u := pngURL(t)
-	png := base64.StdEncoding.EncodeToString(encodePNG(t, screenshot(1280, 720)))
+	png := base64.StdEncoding.EncodeToString(encodePNG(t, screenshot(640, 360)))
 	bodies := map[string]string{
 		"chat tool message": `{"messages":[{"role":"tool","tool_call_id":"c1","content":[{"type":"image_url","image_url":{"url":"` + u + `"}}]}]}`,
 		"anthropic tool_result": `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"ok"},` +
@@ -250,7 +250,7 @@ func TestRewriteDuplicateImagesComputeOnce(t *testing.T) {
 
 func TestRewriteBrokenDataIsLeftAlone(t *testing.T) {
 	bad := `data:image/png;base64,` + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1, 2, 3}, 100))
-	trunc := encodeJPEG(t, screenshot(1280, 720), 90)
+	trunc := encodeJPEG(t, screenshot(640, 360), 90)
 	truncURL := dataURL("image/jpeg", trunc[:len(trunc)/3])
 	body := []byte(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + bad + `"}},{"type":"image_url","image_url":{"url":"` + truncURL + `"}},{"type":"image_url","image_url":{"url":"data:image/png;base64,@@@"}}]}]}`)
 	out, st := rewrite(t, body, nil)

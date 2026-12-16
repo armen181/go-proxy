@@ -41,7 +41,12 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			n = parsed
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"requests": s.recentRequests(n)})
+	recs := s.recentRequests(n)
+	if recs == nil {
+		// An empty log is an empty list, never null.
+		recs = []store.RequestRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"requests": recs})
 }
 
 // handleRequestItem implements the M2 replay endpoints on

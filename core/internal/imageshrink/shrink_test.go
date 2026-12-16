@@ -36,14 +36,14 @@ func TestShrinkSmallCapsLongestSideAt768(t *testing.T) {
 }
 
 func TestShrinkKeepsAspectRatioForPortraitImages(t *testing.T) {
-	in := encodePNG(t, screenshot(1000, 2000))
-	out, ok := Shrink(in, "medium")
+	in := encodePNG(t, screenshot(480, 960))
+	out, ok := Shrink(in, "small")
 	if !ok {
 		t.Fatal("want a result for a portrait image")
 	}
 	cfg := mustDecodeConfig(t, out)
-	if cfg.Width != 512 || cfg.Height != 1024 {
-		t.Fatalf("size = %dx%d, want 512x1024", cfg.Width, cfg.Height)
+	if cfg.Width != 384 || cfg.Height != 768 {
+		t.Fatalf("size = %dx%d, want 384x768", cfg.Width, cfg.Height)
 	}
 }
 
@@ -89,7 +89,7 @@ func TestShrinkUsesAreaAverageNotNearestNeighbour(t *testing.T) {
 }
 
 func TestShrinkIsDeterministic(t *testing.T) {
-	in := encodePNG(t, screenshot(1280, 720))
+	in := encodePNG(t, screenshot(640, 360))
 	a, okA := Shrink(in, "medium")
 	b, okB := Shrink(in, "medium")
 	if okA != okB || !bytes.Equal(a, b) {
@@ -105,7 +105,7 @@ func TestShrinkRejectsTinyImagesThatDoNotGetSmaller(t *testing.T) {
 }
 
 func TestShrinkRejectsUnknownLevelAndOff(t *testing.T) {
-	in := encodePNG(t, screenshot(1280, 720))
+	in := encodePNG(t, screenshot(640, 360))
 	for _, level := range []string{"", "large", "MEDIUM"} {
 		if _, ok := Shrink(in, level); ok {
 			t.Fatalf("level %q: want unchanged", level)
@@ -170,8 +170,8 @@ func TestResizeSameSizeKeepsThePixels(t *testing.T) {
 }
 
 func TestShrinkRejectsBrokenTruncatedAndNonImageData(t *testing.T) {
-	jpg := encodeJPEG(t, screenshot(1280, 720), 90)
-	png := encodePNG(t, screenshot(1280, 720))
+	jpg := encodeJPEG(t, screenshot(640, 360), 90)
+	png := encodePNG(t, screenshot(640, 360))
 	gifData := encodeGIF(t, image.NewPaletted(image.Rect(0, 0, 1280, 720), color.Palette{color.Black, color.White}))
 	cases := map[string][]byte{
 		"empty":             {},

@@ -143,26 +143,6 @@ func (e *reqEnvelope) Delete(key string) {
 	}
 }
 
-// Messages returns the elements of the "messages" array (or "input" for
-// responses-shaped bodies). A body without either returns nil. The result is
-// decoded once and cached until SetMessages.
-func (e *reqEnvelope) Messages() ([]json.RawMessage, error) {
-	if e.msgsReady {
-		return e.msgs, nil
-	}
-	v, ok := e.fields[e.msgKey]
-	if !ok {
-		e.msgsReady = true
-		return nil, nil
-	}
-	elems, err := splitJSONArray(v)
-	if err != nil {
-		return nil, err
-	}
-	e.msgs, e.msgsReady = elems, true
-	return elems, nil
-}
-
 // SetMessages replaces the message array (under the key Messages reads) and
 // marks the body dirty. The array is written once, by Bytes.
 func (e *reqEnvelope) SetMessages(m []json.RawMessage) {

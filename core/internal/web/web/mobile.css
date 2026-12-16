@@ -62,7 +62,7 @@
     transform: translate(-50%, -50%);
   }
   /* Text at least 12 px (these are the small labels of the audit). */
-  #app-shell :is(.badge, .tiny, .tracked-label, .st-pill, .today-label, .win-pct, .win-reset,
+  #app-shell :is(.badge, .tracked-label, .st-pill, .today-label, .win-pct, .win-reset,
   .machine-label, .machine-addr, .mm-sub, .bars-label, .kpi-sub, .st-sub, .num,
   .tier-chip, .pm-id, .pl-tok-k, .backup-sub, .oc-col, .log-view, .scrape-snippet) { font-size: 12px; }
 
