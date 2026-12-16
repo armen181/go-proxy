@@ -281,7 +281,10 @@ func (h *Handler) initialize(params json.RawMessage) map[string]any {
 	return map[string]any{
 		"protocolVersion": version,
 		"capabilities":    map[string]any{"tools": map[string]any{}},
-		"serverInfo":      map[string]any{"name": "goproxy", "version": h.d.Version},
+		"serverInfo": map[string]any{
+			"name": "goproxy", "version": h.d.Version, "title": "GoProxy Remote PCs",
+			"description": "Run commands on the owner's Remote PCs and get temporary SSH access to them.",
+		},
 		"instructions": "Tools for the owner's Remote PCs. list_pcs lists the PCs this key may use. " +
 			"run_command runs one shell command on a PC as that PC's user and returns the exit code and output. " +
 			"get_ssh_access adds a limited-time SSH login for a public key you give. " +

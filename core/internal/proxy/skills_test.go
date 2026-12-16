@@ -485,3 +485,33 @@ func TestSkillDocumentWithoutModels(t *testing.T) {
 	}
 	requireNoSecrets(t, "/skill.md without models", body)
 }
+
+// The setup of each MCP client, as checked against the real programs, is in
+// the Remote PCs skill with this instance's address, and the JSON is valid.
+func TestRemotePCSkillHasClientSetup(t *testing.T) {
+	_, ts := startSkillCase(t, skillCase{providers: 1, mcp: true})
+	_, _, body := fetch(t, http.MethodGet, ts.URL+"/.well-known/skills/goproxy-remote-pcs/SKILL.md", nil)
+	_, rest, _ := strings.Cut(body, "```json\n")
+	block, _, ok := strings.Cut(rest, "```")
+	var cfg struct {
+		MCP struct {
+			Servers map[string]struct {
+				URL     string
+				Headers map[string]string
+				Timeout struct{ Execution int }
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(block), &cfg); !ok || err != nil {
+		t.Fatalf("opencode block: %v\n%s", err, block)
+	}
+	srv := cfg.MCP.Servers["goproxy-pcs"]
+	if srv.URL != ts.URL+"/mcp" || srv.Headers["Authorization"] != "Bearer {env:GOPROXY_MCP_KEY}" || srv.Timeout.Execution < 600000 {
+		t.Errorf("opencode server = %+v", srv)
+	}
+	for _, want := range []string{"claude mcp add --transport http goproxy-pcs " + ts.URL + "/mcp", "bearer_token_env_var = \"GOPROXY_MCP_KEY\""} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+}
