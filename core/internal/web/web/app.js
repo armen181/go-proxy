@@ -6045,6 +6045,8 @@
   // wireSettingsView binds every settings control. Saves PUT only the changed
   // keys (the server applies PATCH semantics: omitted keys keep their value,
   // blank secrets keep the stored secret), then refresh + toast.
+  var settingsLogOpen = false;
+
   function wireSettingsView(d) {
     var s = (d && d.settings) || {};
 
@@ -6191,9 +6193,15 @@
         if (logRefresh) logRefresh.disabled = false;
       });
     }
-    if (logCard) logCard.addEventListener('toggle', function () {
-      if (logCard.open) loadLog();
-    });
+    // The page redraws when settings change; an open log stays open.
+    if (logCard) {
+      logCard.open = settingsLogOpen;
+      if (settingsLogOpen) loadLog();
+      logCard.addEventListener('toggle', function () {
+        if (logCard.open && !settingsLogOpen) loadLog();
+        settingsLogOpen = logCard.open;
+      });
+    }
     if (logRefresh) logRefresh.addEventListener('click', loadLog);
 
     // --- numeric fields (cache MB / bodies MB) ---

@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"sync"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/aging"
@@ -26,6 +27,7 @@ type storage struct {
 	proxy    *proxy.Server
 	log      *logbuf.Buffer
 
+	mu      sync.Mutex // settings can be saved from two tabs at once
 	applied storageApplied
 	done    bool
 }
@@ -34,20 +36,32 @@ type storage struct {
 type storageApplied struct {
 	lowWrite bool
 	budget   config.LowWriteBudget
+	bodies   int64
 }
 
 // apply sets the storage mode from the settings. It returns false and does
 // nothing when the mode and the budget did not change since the last call.
-func (g *storage) apply(s config.Settings) bool {
+// settings is read under the lock, so that of two saves at the same moment the
+// later one wins.
+func (g *storage) apply(settings func() config.Settings) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := settings()
 	next := storageApplied{lowWrite: s.LowWriteOn(), budget: s.LowWriteBudget()}
+	// The owner's own limit for recorded requests still counts when smaller.
+	next.bodies = next.budget.Bodies
+	if own := int64(s.ReplayMaxBodiesMB) << 20; own > 0 && own < next.bodies {
+		next.bodies = own
+	}
 	if g.done && g.applied == next {
 		return false
 	}
 	g.done, g.applied = true, next
 	low, b := next.lowWrite, next.budget
 
-	if err := g.store.SetMode(store.StorageMode{LowWrite: low, RequestsBytes: b.Requests, BodiesBytes: b.Bodies}); err != nil {
+	if err := g.store.SetMode(store.StorageMode{LowWrite: low, RequestsBytes: b.Requests, BodiesBytes: next.bodies}); err != nil {
 		log.Printf("goproxyd: low-write storage: %v", err)
+		g.done = false // try again on the next settings change
 	}
 	every := sessionsFlushNormal
 	if low {

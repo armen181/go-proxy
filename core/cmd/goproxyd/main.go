@@ -475,7 +475,8 @@ func run() error {
 	// Storage mode (low-write) before the poller, the listeners and the first
 	// request: the first writes and log lines already follow the settings.
 	stor := &storage{store: st, sessions: sessionReg, aging: agingState, proxy: proxySrv, log: daemonLog}
-	stor.apply(live.Get().Settings)
+	currentSettings := func() config.Settings { return live.Get().Settings }
+	stor.apply(currentSettings)
 	poller.Start()
 	defer poller.Stop()
 
@@ -566,7 +567,7 @@ func run() error {
 		// path); both live in core/internal/web.
 		WebUI: web.Gzip(web.Handler()),
 		// Low-write mode follows the settings at once (PUT and config import).
-		OnSettingsChanged: func(s config.Settings) { stor.apply(s) },
+		OnSettingsChanged: func(config.Settings) { stor.apply(currentSettings) },
 		// The owner's preferred account and kill switch live only in state.json.
 		PersistState: func() { saveState(st, reg, rtr) },
 		DaemonLog:    daemonLog,
