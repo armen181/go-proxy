@@ -89,6 +89,7 @@ settings.captureResponses
 settings.lowWrite
 settings.lowWrite.enabled
 settings.lowWrite.memoryMB
+settings.machineCheckSec
 settings.mirrorAccountId
 settings.mirrorEnabled
 settings.mirrorEndpoint

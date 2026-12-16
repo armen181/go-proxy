@@ -6,6 +6,23 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 ## Unreleased
 
+### Web UI: aligned account cards and Remote PC checks
+
+- Dashboard account cards keep the same six parts in the same order (head, key,
+  bench line, plan text, tracked usage, bars) and use subgrid, so the parts of
+  cards in one row start at the same height. A bench line takes its space only
+  where a card in that row has one. Without subgrid the bars sit at the bottom.
+- The plan text now shows only the plan and balance. The credits are shown once,
+  by the bars, and the text is in the normal font.
+- Remote PCs: an **Open web UI** button (primary blue) next to **Open terminal**
+  in the list and on the PC page. It opens the PC's web UI in a new tab, and it is
+  disabled with a reason when the PC is offline, not confirmed or not reachable
+  from the network. The old Open link in the Web UI section is gone.
+- Settings → **Check Remote PCs** (`settings.machineCheckSec`, default 60, 0 =
+  never, or 15 to 3600). The list and an open PC page re-check at that interval
+  while the tab is visible. Automatic checks are marked `auto` and add no activity
+  entry.
+
 ### AI access to Remote PCs (web UI)
 
 - Settings card "AI access to Remote PCs (MCP)": on/off switch, the MCP address with

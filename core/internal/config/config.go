@@ -43,6 +43,12 @@ const (
 	DefaultSwitchThreshold = 0.98
 	// DefaultPollIntervalSec is the quota poll period in seconds.
 	DefaultPollIntervalSec = 60
+	// DefaultMachineCheckSec is the Remote PC re-check period in seconds.
+	DefaultMachineCheckSec = 60
+	// MinMachineCheckSec and MaxMachineCheckSec bound a non-zero re-check
+	// period (15 s to one hour). 0 turns the periodic check off.
+	MinMachineCheckSec = 15
+	MaxMachineCheckSec = 3600
 
 	// MinSwitchThreshold / MaxSwitchThreshold bound the configurable switch
 	// threshold (50%–100%).
@@ -180,7 +186,12 @@ type Settings struct {
 	AdminBind       string  `json:"adminBind,omitempty"`
 	SwitchThreshold float64 `json:"switchThreshold"`
 	PollIntervalSec int     `json:"pollIntervalSec"`
-	Autostart       bool    `json:"autostart"`
+	// MachineCheckSec is how often the web UI re-checks Remote PCs while
+	// the page is open, in seconds. 0 means never (only Check now). Nil
+	// means the default (60); a pointer keeps 0 apart from "not set".
+	// Allowed values: 0, or MinMachineCheckSec..MaxMachineCheckSec.
+	MachineCheckSec *int `json:"machineCheckSec,omitempty"`
+	Autostart       bool `json:"autostart"`
 	// Notifications enables desktop notifications for account switch /
 	// all-accounts-limited events (ARCHITECTURE.md §14 Q4; default ON).
 	//
@@ -460,6 +471,19 @@ func (s Settings) WebhookEventsResolved() []string {
 	return append([]string(nil), s.WebhookEvents...)
 }
 
+// machineCheckPtr returns a pointer to v (for Settings.MachineCheckSec).
+func machineCheckPtr(v int) *int { return &v }
+
+// MachineCheckInterval returns the Remote PC re-check period in seconds:
+// the configured value, or DefaultMachineCheckSec when it is not set. 0
+// means the periodic check is off.
+func (s Settings) MachineCheckInterval() int {
+	if s.MachineCheckSec == nil {
+		return DefaultMachineCheckSec
+	}
+	return *s.MachineCheckSec
+}
+
 // MaxPollIntervalSec bounds the quota poll period (one day).
 const MaxPollIntervalSec = 86400
 
@@ -663,6 +687,7 @@ func DefaultSettings() Settings {
 		AdminBind:          DefaultAdminBind,
 		SwitchThreshold:    DefaultSwitchThreshold,
 		PollIntervalSec:    DefaultPollIntervalSec,
+		MachineCheckSec:    machineCheckPtr(DefaultMachineCheckSec),
 		Notifications:      &t,
 		ResponseCacheMaxMB: DefaultResponseCacheMaxMB,
 		ReplayMaxBodiesMB:  DefaultReplayMaxBodiesMB,
@@ -701,6 +726,9 @@ func (c *Config) Normalize() *Config {
 	}
 	if c.Settings.PollIntervalSec == 0 {
 		c.Settings.PollIntervalSec = DefaultPollIntervalSec
+	}
+	if c.Settings.MachineCheckSec == nil {
+		c.Settings.MachineCheckSec = machineCheckPtr(DefaultMachineCheckSec)
 	}
 	if c.Settings.Notifications == nil {
 		t := true
@@ -1030,6 +1058,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Settings.PollIntervalSec > MaxPollIntervalSec {
 		return fmt.Errorf("pollIntervalSec %d too large (max %d)", c.Settings.PollIntervalSec, MaxPollIntervalSec)
+	}
+	if mc := c.Settings.MachineCheckSec; mc != nil && *mc != 0 && (*mc < MinMachineCheckSec || *mc > MaxMachineCheckSec) {
+		return fmt.Errorf("machineCheckSec %d must be 0 (never) or %d to %d", *mc, MinMachineCheckSec, MaxMachineCheckSec)
 	}
 	// Every size cap in MB is bounded so a typo cannot ask for an unbounded
 	// in-memory or on-disk ring.
@@ -1422,6 +1453,10 @@ func cloneConfig(c *Config) *Config {
 	if c.Settings.MCP != nil {
 		m := *c.Settings.MCP
 		cp.Settings.MCP = &m
+	}
+	if c.Settings.MachineCheckSec != nil {
+		v := *c.Settings.MachineCheckSec
+		cp.Settings.MachineCheckSec = &v
 	}
 	cp.Groups = make([]ProviderGroup, len(c.Groups))
 	for i, g := range c.Groups {

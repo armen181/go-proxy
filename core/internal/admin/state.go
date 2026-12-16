@@ -194,6 +194,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 				"adminPort":            cfg.Settings.AdminPort,
 				"switchThreshold":      cfg.Settings.SwitchThreshold,
 				"pollIntervalSec":      cfg.Settings.PollIntervalSec,
+				"machineCheckSec":      cfg.Settings.MachineCheckInterval(),
 				"autostart":            cfg.Settings.Autostart,
 				"notifications":        cfg.Settings.NotificationsEnabled(),
 				"proxyTokenSet":        cfg.Settings.ProxyToken != "",

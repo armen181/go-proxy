@@ -262,6 +262,18 @@ Only Linux and macOS are supported for now; Windows will follow.
 4. The PC shows **Online** when its status check succeeds. A status check reads
    the OS, the architecture, the OS version and the installed opencode version.
    A version outside the tested 2.5.x line gets an "untested version" badge.
+5. **How often the PCs are checked.** Settings → **Check Remote PCs** sets the
+   automatic check for the Remote PCs list and for an open PC page: Off, every
+   30 seconds, every minute (default), 2, 5 or 15 minutes. The setting is
+   `settings.machineCheckSec` in the API: `0` means never (only **Check now**),
+   otherwise 15 to 3600 seconds. Checks run only while the tab is visible; when
+   it becomes visible again, a check runs only if the interval has passed. An
+   automatic check does not add an entry to the PC's activity list.
+6. **Open web UI.** The blue **Open web UI** button (in the list, next to
+   **Open terminal**, and in the PC page's Overview) opens the PC's web UI in a
+   new tab. It is disabled, with the reason as its tooltip, until the PC is
+   online and its host key is confirmed, and the Web UI section has "Reachable
+   from the local network" on.
 
 GoProxy's SSH key is created on first use and stored in `config.json` (see
 `SECURITY.md`). A second install does not add a duplicate line to
