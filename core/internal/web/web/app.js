@@ -6830,10 +6830,6 @@
   function wireSettingsView(d) {
     var s = (d && d.settings) || {};
 
-    function baseSettings() {
-      return JSON.parse(JSON.stringify((state.data && state.data.settings) || s));
-    }
-
     function saveSettings(patch) {
       var next = {};
       Object.keys(patch).forEach(function (k) { next[k] = patch[k]; });
