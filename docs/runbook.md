@@ -477,6 +477,33 @@ page or signing out closes it.
 - **Not recorded anywhere else.** The ticket is not logged. The activity log is in
   memory, like the rest of it.
 
+### MCP server (AI access to Remote PCs)
+
+Lets an AI client (for example Claude Code or Codex) run commands on a PC, or get a
+short SSH login for its own key. See SECURITY.md before you turn it on.
+
+1. Switch it on with `PUT /api/mcp` (`{"enabled": true, "password": "<admin password>"}`,
+   web login). `GET /api/mcp` shows the address to give the client: `…/mcp`. (A web UI
+   page for this is not in this build yet; use the API.)
+2. Create a key with the PCs it may use (`POST /api/mcp/keys`, web login). The key is
+   shown once; store it in the client's own secret store.
+3. Client setup: an HTTP MCP server at that address with the header
+   `Authorization: Bearer <key>`.
+
+What the PC needs for `get_ssh_access`: sshd, `awk`, `cmp`, `mv`, and GNU or BSD
+`date`. The expiry is written in the PC's local time. A PC without these answers with
+an error and its `authorized_keys` is not changed. GoProxy only removes expired lines
+when it next connects to that PC; sshd refuses an expired line by itself.
+
+Turning the server off, deleting a key, or taking a PC from a key ends the running
+calls and removes the SSH lines in the background; a line that could not be removed
+ends at its expiry. Temporary SSH access is kept in memory: after a restart the line
+still ends by expiry-time. Keys, the switch and the PC lists live in `config.json`;
+a restart keeps them.
+
+Checks: `POST /mcp` with a wrong key gives 401 (server on or off); a GET gives 405;
+after a key is deleted its requests give 401.
+
 ## 4b. Low-write mode and the daemon log
 
 Low-write mode keeps writes to the disk low, for an SD card (Raspberry Pi) or

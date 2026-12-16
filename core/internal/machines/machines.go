@@ -102,6 +102,9 @@ type Service struct {
 	webUIWait time.Duration
 	// liveWait is how long a restarted opencode gets to show the new models.
 	liveWait time.Duration
+
+	// grants is the temporary SSH access given to MCP keys.
+	grants *grantStore
 }
 
 // New returns a Service over the live config.
@@ -118,6 +121,7 @@ func New(o Options) *Service {
 		act:       newActions(),
 		webUIWait: 30 * time.Second,
 		liveWait:  30 * time.Second,
+		grants:    newGrantStore(),
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -339,7 +343,9 @@ func (s *Service) installKey(ctx context.Context, m config.Machine, password str
 	if err != nil {
 		return errors.New(failureText(ictx, err, "login failed"))
 	}
+	unlock := s.lockKeys(m.ID)
 	res, err := c.Run(ictx, sshx.InstallKeyScriptFor(line))
+	unlock()
 	_ = c.Close()
 	if err != nil {
 		return errors.New(failureText(ictx, err, "could not install key"))
@@ -382,7 +388,8 @@ func (s *Service) refreshPending(ctx context.Context, m config.Machine, ip net.I
 // connect opens a key-authenticated session to a confirmed PC.
 func (s *Service) connect(ctx context.Context, m config.Machine) (*sshx.Client, error) {
 	if m.HostKey == "" {
-		return nil, errors.New("host key not confirmed")
+		// The typed error maps to the same text as before ("host key not confirmed").
+		return nil, &sshx.HostKeyError{}
 	}
 	ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
 	if err != nil {
@@ -491,6 +498,7 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 			return err
 		}
 	}
+	s.RevokeAccess("", id)
 	if _, err := s.live.Update(func(c *config.Config) error {
 		kept := c.Machines[:0]
 		for _, x := range c.Machines {
@@ -499,6 +507,9 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 			}
 		}
 		c.Machines = kept
+		for i := range c.MCPKeys {
+			c.MCPKeys[i].Machines = withoutString(c.MCPKeys[i].Machines, id)
+		}
 		return nil
 	}); err != nil {
 		return err
@@ -526,6 +537,10 @@ func (s *Service) removeKey(ctx context.Context, m config.Machine) error {
 	defer func() { _ = c.Close() }()
 	rctx, cancel := context.WithTimeout(ctx, installTimeout)
 	defer cancel()
+	defer s.lockKeys(m.ID)()
+	if err := s.removeAllGrantLines(rctx, c, m.ID); err != nil {
+		return err
+	}
 	res, err := c.Run(rctx, removeKeyScriptFor(line))
 	if err != nil {
 		return errors.New(failureText(rctx, err, "could not remove key"))

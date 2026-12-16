@@ -29,6 +29,10 @@ type Options struct {
 	Password string
 	// AuthorizedKeys are written to Home/.ssh/authorized_keys at start.
 	AuthorizedKeys []ssh.PublicKey
+	// RealHangup makes a lost connection behave as with a real sshd: the
+	// command's stdin closes and nothing else happens to it. Without it the
+	// server kills the command, which hides commands that keep running.
+	RealHangup bool
 }
 
 // WindowSize is a "window-change" request received on a session.
@@ -52,6 +56,8 @@ type Server struct {
 
 	windows chan WindowSize
 	ended   chan struct{}
+
+	realHangup bool
 }
 
 // Start listens on 127.0.0.1 and stops the server when the test ends.
@@ -77,12 +83,13 @@ func Start(t *testing.T, o Options) *Server {
 	}
 
 	s := &Server{
-		Home:     home,
-		Bin:      bin,
-		password: o.Password,
-		conns:    map[net.Conn]struct{}{},
-		windows:  make(chan WindowSize, 64),
-		ended:    make(chan struct{}, 64),
+		Home:       home,
+		Bin:        bin,
+		password:   o.Password,
+		realHangup: o.RealHangup,
+		conns:      map[net.Conn]struct{}{},
+		windows:    make(chan WindowSize, 64),
+		ended:      make(chan struct{}, 64),
 	}
 	if err := s.rotate(); err != nil {
 		t.Fatal(err)
@@ -288,7 +295,20 @@ func (s *Server) session(ctx context.Context, ch ssh.Channel, reqs <-chan *ssh.R
 			s.commands = append(s.commands, p.Command)
 			s.mu.Unlock()
 			reply(req, true)
-			code := s.run(ctx, ch, ch, []string{"/bin/sh", "-c", p.Command})
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				sendExit(ch, 255)
+				return
+			}
+			go func() {
+				_, _ = io.Copy(pw, ch)
+				_ = pw.Close()
+			}()
+			if s.realHangup {
+				ctx = context.WithoutCancel(ctx)
+			}
+			code := s.run(ctx, pr, ch, []string{"/bin/sh", "-c", p.Command})
+			_ = pr.Close()
 			sendExit(ch, code)
 			return
 		case "shell":

@@ -35,7 +35,8 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/config/` | `Config`, `Settings`, validation, encrypted save/load, price and model facts |
 | `core/internal/admin/` | admin REST, SSE, web login, device tokens, OpenAPI |
 | `core/internal/sshx/` | Remote PCs: GoProxy's SSH identity, local-network address check, host-key pinning, `sh -s` runs |
-| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log |
+| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log, MCP command runs and temporary SSH grants (`mcp.go`) |
+| `core/internal/mcp/` | MCP server for Remote PCs on `/mcp`: stateless JSON-RPC, MCP keys, tools `list_pcs`, `run_command`, `get_ssh_access`; 4 commands at a time |
 | `core/internal/terminal/` | Remote PC terminal: websocket to SSH PTY bridge, limits (4 open, 30 min idle), no keystroke logging |
 | `core/internal/web/web/` | embedded web UI (vanilla JS, no build step) |
 | `core/internal/netguard/` | Host and Origin guard for both listeners |
@@ -76,6 +77,7 @@ Proxy listener (default `127.0.0.1:4880`):
   and `/.well-known/skills/<name>/SKILL.md` (GET and HEAD, public, no secrets). The
   Remote PCs skill (`goproxy-remote-pcs`) is served only while the MCP server is on.
   The text is in `core/internal/proxy/skills_doc.go`; the facts come from live state.
+- MCP: `/mcp` (POST only, Streamable HTTP, stateless). Its own MCP key, off by default (404). See SECURITY.md.
 - opencode sign-in and usage: `/console/*` (device sign-in, Console API) and
   `/zen/go/v1/usage`. Never forwarded upstream. See `docs/API.md`.
 
@@ -88,7 +90,7 @@ The route table is in `core/internal/admin/admin.go`. The groups are:
 `/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/routing`,
 `/api/groups*`, `/api/settings`, `/api/sessions*`, `/api/cache-guard*`,
 `/api/requests*`, `/api/users*`, `/api/opencode/*`, `/api/tokens*`, `/api/stats*`,
-`/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/machines*`, `/api/vpn/status`,
+`/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/machines*`, `/api/mcp*`, `/api/vpn/status`,
 `/api/metrics`, `/api/openapi.json`. Full details: `docs/runbook.md` section 4.
 The phone API is `docs/API.md`.
 
@@ -101,6 +103,7 @@ The phone API is `docs/API.md`.
   session from `POST /api/auth/login` (lockout after 5 failures in 15 minutes;
   a forced password change on first use), or a device API token. Credentials
   travel in headers only. SSE uses a one-time ticket.
+- **MCP:** keys are `gpm_` + 32 random bytes, stored as SHA-256, with an explicit list of PCs. They work only on `/mcp`; a key on `/v1/*` or `/api/*` gets 401.
 - **Binds:** `settings.proxyBind` and `settings.adminBind` may be non-loopback
   only when auth is configured. Otherwise the daemon uses loopback and reports
   a warning in `GET /api/state`.

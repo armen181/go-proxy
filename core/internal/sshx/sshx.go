@@ -213,7 +213,16 @@ func connect(ctx context.Context, ip net.IP, port int, cfg *ssh.ClientConfig) (*
 // ctx ends or the PC prints more than maxOutput.
 func (c *Client) Run(ctx context.Context, script string) (Result, error) {
 	var stdout, stderr bytes.Buffer
-	exit, err := c.run(ctx, script, &stdout, &stderr)
+	exit, err := c.run(ctx, script, false, &stdout, &stderr)
+	return Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes(), Exit: exit}, err
+}
+
+// RunAttached is Run, but the script's stdin stays open until the command ends
+// or the connection does. A script can watch it to notice that GoProxy is gone:
+// sshd itself does not stop a command when the connection closes.
+func (c *Client) RunAttached(ctx context.Context, script string) (Result, error) {
+	var stdout, stderr bytes.Buffer
+	exit, err := c.run(ctx, script, true, &stdout, &stderr)
 	return Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes(), Exit: exit}, err
 }
 
@@ -226,7 +235,7 @@ func (c *Client) RunStream(ctx context.Context, script string, onLine func(stder
 	var stdout, stderr bytes.Buffer
 	outW := &lineWriter{all: &stdout, stderr: false, onLine: onLine, mu: &mu}
 	errW := &lineWriter{all: &stderr, stderr: true, onLine: onLine, mu: &mu}
-	exit, err := c.run(ctx, script, outW, errW)
+	exit, err := c.run(ctx, script, false, outW, errW)
 	// run waits for the output copies to finish, so no writes race with flush.
 	outW.flush()
 	errW.flush()
@@ -288,7 +297,7 @@ func (w *lineWriter) emit(line string) {
 
 // run is the shared "sh -s" session. It returns the exit status, or the
 // context error when ctx ended the session.
-func (c *Client) run(ctx context.Context, script string, stdout, stderr io.Writer) (int, error) {
+func (c *Client) run(ctx context.Context, script string, attached bool, stdout, stderr io.Writer) (int, error) {
 	// When the time is up, or the PC floods us, close the whole connection:
 	// closing only the session waits for the PC to answer, and a PC that went
 	// to sleep never does. The client cannot be used after either.
@@ -323,7 +332,9 @@ func (c *Client) run(ctx context.Context, script string, stdout, stderr io.Write
 	}
 	go func() {
 		_, _ = io.WriteString(stdin, script)
-		_ = stdin.Close()
+		if !attached {
+			_ = stdin.Close()
+		}
 	}()
 
 	err = sess.Wait()

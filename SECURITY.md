@@ -172,6 +172,34 @@ Device tokens have the same access as a web session, except:
   limit passes even if the PC never answers, and a PC's command output is cut
   at 4 MiB (8 KiB per line).
 
+## AI access to Remote PCs (MCP keys)
+
+The MCP server (`POST /mcp`, off by default) lets an AI client act on Remote PCs.
+An MCP key is a credential like a password for each PC it lists:
+
+- `run_command` runs any shell command as that PC's user (no sudo password). Anyone
+  with the key can read and change that user's files while the key is active.
+- `get_ssh_access` adds a line to that user's `authorized_keys` for a public key the
+  client sends. The line is `restrict,pty` with an `expiry-time`, so sshd refuses it
+  after that time even when GoProxy is off. It lasts 1 to 480 minutes.
+- A key sees only its own PCs. A PC it may not use looks the same as an unknown PC.
+
+Controls: keys are random 32-byte secrets, stored as SHA-256 and shown once. Creating
+a key, adding a PC to it and switching the server on need a web login with the
+password entered in the last 10 minutes. Device (phone) tokens cannot manage keys or
+the switch, and an MCP key does not work on `/api/*` or `/v1/*`. Keys are never
+exported, and an import neither adds nor changes them.
+
+Logs: each command and grant is in the PC's activity list with the key's name, the
+exit code and the duration. The first 300 characters of a command are kept in memory
+only; they are never written to the log file, and device tokens do not see them.
+Command output is never logged.
+
+Limits: output is cut to 64 KB per stream; at most 4 commands run at a time; a command
+stops at its timeout (max 600 s), when the key is deleted, or when the server is
+switched off. `list_pcs` shows the result of the last check, not a live one.
+Do not give a key to a model or tool you do not trust with the PC.
+
 ## Captured prompts, redaction and retention
 
 - Request bodies (prompts) are **not** stored by default. Enable

@@ -23,6 +23,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/console"
 	"github.com/goproxy/goproxy-core/internal/logbuf"
 	"github.com/goproxy/goproxy-core/internal/machines"
+	"github.com/goproxy/goproxy-core/internal/mcp"
 	"github.com/goproxy/goproxy-core/internal/netguard"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
@@ -76,6 +77,9 @@ type Options struct {
 	// Terminals limits and runs the browser terminals of Remote PCs (nil:
 	// the terminal routes answer 503). Production: terminal.NewManager(4, 30m).
 	Terminals *terminal.Manager
+	// MCP is the MCP server for Remote PCs (/mcp on the proxy listener). Nil:
+	// the /api/mcp routes answer 503.
+	MCP *mcp.Handler
 	// Proxy is the proxy server, wired so admin replays (M2) can re-forward a
 	// captured body through the normal proxy path. May be nil (replay then
 	// returns 503).
@@ -232,6 +236,11 @@ func (s *Server) routes() http.Handler {
 	// Remote PCs: reads take device tokens too; every write needs a web login.
 	mux.HandleFunc("/api/machines", s.machinesRoute(s.handleMachinesList, s.handleMachineAdd))
 	mux.HandleFunc("/api/machines/ssh-key", s.auth(s.handleMachinesSSHKey))
+	// MCP server for Remote PCs: web login only (a device token cannot manage
+	// keys or switch the server on).
+	mux.HandleFunc("/api/mcp", s.authWeb(s.handleMCP))
+	mux.HandleFunc("/api/mcp/keys", s.authWeb(s.handleMCPKeys))
+	mux.HandleFunc("/api/mcp/keys/{id}", s.authWeb(s.handleMCPKeyItem))
 	mux.HandleFunc("/api/machines/{id}", s.machinesRoute(s.handleMachineGet, s.handleMachineWrite))
 	mux.HandleFunc("/api/machines/{id}/hostkey", s.authWeb(s.handleMachineHostKey))
 	mux.HandleFunc("/api/machines/{id}/install-key", s.authWeb(s.handleMachineInstallKey))

@@ -79,6 +79,9 @@ func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (
 		}
 	}
 
+	// The MCP switch changes only through PUT /api/mcp (see handleMCP).
+	next.MCP = cur.MCP
+
 	var restart []string
 	for _, k := range []string{"proxyBind", "adminBind"} {
 		was, now := effectiveBind(cur, k), effectiveBind(next, k)

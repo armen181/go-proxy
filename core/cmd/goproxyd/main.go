@@ -54,6 +54,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/console"
 	"github.com/goproxy/goproxy-core/internal/logbuf"
 	"github.com/goproxy/goproxy-core/internal/machines"
+	"github.com/goproxy/goproxy-core/internal/mcp"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/proxy"
@@ -428,6 +429,7 @@ func run() error {
 	}
 
 	proxySrv := proxy.New(proxy.Options{
+		MCPEnabled:     func() bool { m := live.Get().Settings.MCP; return m != nil && m.Enabled },
 		ProxyBind:      proxyBind,
 		CacheWatch:     cacheWatch,
 		Sessions:       sessionReg,
@@ -526,9 +528,27 @@ func run() error {
 			}
 		},
 	})
+	// MCP server for Remote PCs: /mcp on the proxy listener, off until the
+	// owner switches it on (PUT /api/mcp). Keys are checked against the live
+	// config on every request.
+	mcpHandler := mcp.NewHandler(mcp.Deps{
+		Enabled: func() bool {
+			m := live.Get().Settings.MCP
+			return m != nil && m.Enabled
+		},
+		Lookup: func(tok string) (mcp.Caller, bool) {
+			k, ok := live.MatchMCPKey(tok)
+			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines}, ok
+		},
+		Machines: machineSvc,
+		Version:  Version,
+		Log:      log.Printf,
+	})
+	proxySrv.SetMCP(mcpHandler)
 	adminSrv := admin.New(admin.Options{
 		ODControl:      openDesignControlClient,
 		Machines:       machineSvc,
+		MCP:            mcpHandler,
 		OpencodeModels: proxySrv.OpencodeModels,
 		Terminals:      terminal.NewManager(4, 30*time.Minute),
 		CacheWatch:     cacheWatch,
