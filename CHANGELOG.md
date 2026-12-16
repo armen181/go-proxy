@@ -16,6 +16,8 @@ First release, built with Go 1.27.5.
 - Sessions: pause in peak hours, cache-miss warnings. Remote PCs over SSH with one-button opencode setup and a browser terminal.
 - MCP server for Remote PCs with its own keys (off by default). opencode sign-in and usage meters.
 - Phone layout, device tokens, low-write mode for SD cards, container image, tray program `goproxy-tray`.
+- Release files for Linux (archive, `.deb`, container image). `goproxyd --version` and the web UI show the version.
+- Optional: smaller screenshots for slow connections.
 
 ### Changed
 - Redaction is always on. opencode waits 10 minutes for the first answer by default.

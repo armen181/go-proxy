@@ -84,15 +84,35 @@ Check a file before you use it:
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-For a `.deb`, run `sudo apt install ./goproxy_<version>_amd64.deb`. It puts
-`goproxyd` in `/usr/lib/goproxy` and links `goproxy` and `goproxy-tray` in
-`/usr/bin`.
+**Linux archive** (no installation):
 
-For a container on a PC, or on a Raspberry Pi, see [`docs/docker.md`](docs/docker.md).
-In short: copy `docker/.env.example` to `docker/.env`, set the first admin
-password, run `docker/goproxy-docker.sh build` to build the image, then
-`docker/goproxy-docker.sh up`. Release images are loaded as described in
-`docs/docker.md`.
+```bash
+tar -xzf goproxy_<version>_linux_amd64.tar.gz
+cd goproxy_<version>_linux_amd64
+./goproxy.sh start
+```
+
+**Debian and Ubuntu:**
+
+```bash
+sudo apt install ./goproxy_<version>_amd64.deb
+goproxy start             # also: stop, status, logs, restart
+goproxy autostart on      # start at login
+```
+
+The tray program `goproxy-tray` in the package also needs `libgtk-3-0` and
+`libayatana-appindicator3-1`. GoProxy itself does not.
+
+**Container** on a PC or a Raspberry Pi. The archive above has the `docker/`
+folder; run these in it:
+
+```bash
+docker load -i goproxy_<version>_docker_arm64.tar.gz   # or amd64, armv7
+cp docker/.env.example docker/.env                     # set GOPROXY_ADMIN_PASSWORD in it
+docker/goproxy-docker.sh up
+```
+
+More in [`docs/docker.md`](docs/docker.md), also how to build the image yourself.
 
 ## First sign-in
 

@@ -55,7 +55,8 @@ fi
 log "building core (goproxyd, web UI embedded)..."
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/_build"
-( cd "$CORE_DIR" && go build -trimpath -ldflags "-s -w -X main.Version=$BIN_VERSION" -o "$STAGE_DIR/_build/goproxyd" ./cmd/goproxyd )
+# CGO off: a static program, so it does not need the C library of this machine.
+( cd "$CORE_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Version=$BIN_VERSION" -o "$STAGE_DIR/_build/goproxyd" ./cmd/goproxyd )
 
 # The tray is a separate program (cgo). It is optional: without gtk+-3.0 and an
 # appindicator the package still installs the daemon.
@@ -81,13 +82,11 @@ if [[ "$HAVE_TRAY" == 1 ]]; then
   install -m 0755 "$STAGE_DIR/_build/goproxy-tray" "$STAGE_DIR/$PKG_ROOT/goproxy-tray"
   ln -s "../lib/goproxy/goproxy-tray" "$STAGE_DIR/usr/bin/goproxy-tray"
 fi
-# Convenience wrapper so `goproxy` resolves.
-ln -s "../lib/goproxy/goproxyd" "$STAGE_DIR/usr/bin/goproxy"
-# Management script (if present in repo root).
-if [[ -f "$REPO_ROOT/goproxy.sh" ]]; then
-  install -m 0755 "$REPO_ROOT/goproxy.sh" "$STAGE_DIR/$PKG_ROOT/goproxy.sh"
-  ln -s "../lib/goproxy/goproxy.sh" "$STAGE_DIR/usr/bin/goproxy.sh"
-fi
+# The commands: `goproxy start|stop|status|autostart on` (goproxy.sh), and the
+# bare daemon as `goproxyd`, which needs its options.
+install -m 0755 "$REPO_ROOT/goproxy.sh" "$STAGE_DIR/$PKG_ROOT/goproxy.sh"
+ln -s "../lib/goproxy/goproxy.sh" "$STAGE_DIR/usr/bin/goproxy"
+ln -s "../lib/goproxy/goproxyd" "$STAGE_DIR/usr/bin/goproxyd"
 rm -rf "$STAGE_DIR/_build"
 
 # .desktop entry + icon.
@@ -119,12 +118,13 @@ Section: utils
 Priority: optional
 Architecture: $ARCH
 Installed-Size: $SIZE
+Depends: curl, procps
+Suggests: libgtk-3-0t64 | libgtk-3-0, libayatana-appindicator3-1
 Maintainer: GoProxy <noreply@example.invalid>
-Description: OpenCode Go subscription proxy (web UI at http://127.0.0.1:4881)
- Go daemon (goproxyd) proxies opencode traffic to opencode.ai/zen/go with
- automatic account failover on quota exhaustion. The embedded web UI
- (http://127.0.0.1:4881/) shows live quotas and configuration — no desktop
- app is required.
+Description: proxy and account manager for AI coding tools
+ GoProxy keeps several accounts and providers behind one address and uses the
+ next one when a quota runs out. Start it with "goproxy start" and open
+ http://127.0.0.1:4881/ in a browser.
 EOF
 
 rm -rf "$OUT_DIR"
@@ -141,7 +141,8 @@ else
   scratch="$OUT_DIR/_scratch"
   mkdir -p "$scratch"
   printf '2.0\n' > "$scratch/debian-binary"
-  tar -czf "$scratch/control.tar.gz" --owner=0 --group=0 -C "$STAGE_DIR" DEBIAN/control
+  # dpkg wants ./control at the top of this archive, not DEBIAN/control.
+  tar -czf "$scratch/control.tar.gz" --owner=0 --group=0 -C "$STAGE_DIR/DEBIAN" ./control
   tar -czf "$scratch/data.tar.gz" --owner=0 --group=0 -C "$STAGE_DIR" --exclude=DEBIAN .
   ar rcs "$DEB" "$scratch/debian-binary" "$scratch/control.tar.gz" "$scratch/data.tar.gz"
   rm -rf "$scratch"

@@ -25,7 +25,9 @@
 set -euo pipefail
 
 # ----- paths / defaults ------------------------------------------------------
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The real folder of this script, also when it is called through a link such as
+# /usr/bin/goproxy from the .deb.
+ROOT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 CORE_DIR="$ROOT_DIR/core"
 BIN_PATH="$CORE_DIR/goproxyd"
 # A release archive or the .deb/AppImage has no source tree: goproxyd (and the
