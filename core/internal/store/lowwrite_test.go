@@ -147,8 +147,8 @@ func TestMemoryCapDropsOldestRecords(t *testing.T) {
 	}
 	for i := 1; i < len(recs); i++ {
 		var prev, cur int
-		fmt.Sscanf(recs[i-1].ID, "%d", &prev)
-		fmt.Sscanf(recs[i].ID, "%d", &cur)
+		_, _ = fmt.Sscanf(recs[i-1].ID, "%d", &prev)
+		_, _ = fmt.Sscanf(recs[i].ID, "%d", &cur)
 		if prev-cur != 1 {
 			t.Fatalf("records not contiguous at %d: %s then %s", i, recs[i-1].ID, recs[i].ID)
 		}
@@ -384,7 +384,9 @@ func TestSaveStateThrottledWritesOnlyWhenDue(t *testing.T) {
 	if err := s.SaveStateThrottled(StateSnapshot{Preferred: "a"}); err != nil {
 		t.Fatalf("same save: %v", err)
 	}
-	s.flushStateDue(time.Now().Add(2 * time.Hour))
+	if err := s.flushStateDue(time.Now().Add(2 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	if again, _ := os.ReadFile(statePath); string(again) != string(first) {
 		t.Fatalf("identical snapshot rewrote state.json")
 	}
@@ -394,7 +396,9 @@ func TestSaveStateThrottledWritesOnlyWhenDue(t *testing.T) {
 	if cur, _ := os.ReadFile(statePath); string(cur) != string(first) {
 		t.Fatalf("changed snapshot written before its interval")
 	}
-	s.flushStateDue(time.Now().Add(2 * time.Hour))
+	if err := s.flushStateDue(time.Now().Add(2 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	if cur, _ := os.ReadFile(statePath); !containsStr(string(cur), `"preferred": "b"`) {
 		t.Fatalf("due snapshot not written by the flusher: %s", cur)
 	}

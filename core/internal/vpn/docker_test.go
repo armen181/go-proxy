@@ -212,7 +212,7 @@ func TestDockerContainerModeCopiesInsteadOfBindMount(t *testing.T) {
 	if createAt < 0 || cpAt < 0 || startAt < 0 {
 		t.Fatalf("create/cp/start not all seen: create=%d cp=%d start=%d calls=%v", createAt, cpAt, startAt, calls)
 	}
-	if !(createAt < cpAt && cpAt < startAt) {
+	if createAt >= cpAt || cpAt >= startAt {
 		t.Fatalf("order must be create, cp, start: %d %d %d", createAt, cpAt, startAt)
 	}
 }
