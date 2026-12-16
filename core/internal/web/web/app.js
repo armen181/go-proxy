@@ -173,6 +173,7 @@
     var render = views[name];
     if (!render) name = 'dashboard';
     CURRENT_VIEW = name;
+    if (term && (name !== 'machines' || machineIdFromHash() !== term.machineId)) termDispose();
     // The statistics auto-refresh timer only runs while the view is active.
     if (name !== 'statistics') stopStatsRefresh();
     if (name !== 'sessions') stopSessionsRefresh();
@@ -2343,7 +2344,9 @@
   function renderMachinePage(id) {
     stopMachinesTimer();
     viewEl.innerHTML = '<div class="machine-back"><a href="#/machines" class="btn btn-ghost btn-sm">&larr; Remote PCs</a></div>' +
+      '<div id="mach-term"></div>' +
       '<div id="mach-page"><div class="setting-sub">Loading…</div></div>';
+    termAttach();
     loadMachinePage(id).then(paintMachinePage).catch(function (e) {
       var el = $('#mach-page', viewEl);
       if (el) el.innerHTML = '<div class="error-state"><p>' + escapeHtml(machineErrText(e, 'Could not load this PC.')) + '</p></div>';
@@ -2385,9 +2388,12 @@
       (!needs && !st.online && st.error ? '<p class="setting-note">' + escapeHtml(st.error) + '</p>' : '') +
       '</section>';
 
-    html += '<div class="machine-soon-grid">' + ['opencode', 'Web UI', 'Usage', 'Terminal'].map(function (t) {
+    html += '<div class="machine-soon-grid">' + ['opencode', 'Web UI', 'Usage'].map(function (t) {
       return '<section class="card machine-soon"><h3>' + escapeHtml(t) + '</h3><p class="muted">Coming in a later update</p></section>';
-    }).join('') + '</div>';
+    }).join('') +
+      '<section class="card machine-soon"><h3>Terminal</h3><p class="muted">A login shell on this PC, like ssh.</p>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-term-open"' + (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button></section>' +
+      '</div>';
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Activity</h3></div>';
     if (!acts.length) {
@@ -2413,6 +2419,8 @@
     $('#mach-remove', el).addEventListener('click', function () { openRemoveMachine(v); });
     var ck = $('#mach-confirm-key', el);
     if (ck) ck.addEventListener('click', function () { confirmMachineKey(v, ck); });
+    var to = $('#mach-term-open', el);
+    if (to) to.addEventListener('click', function () { termOpen(v); });
   }
 
   function confirmMachineKey(v, btn) {
@@ -2477,6 +2485,298 @@
         }
       ]
     });
+  }
+
+  // ---- PC terminal: xterm.js over the admin websocket ----
+  // The ticket route re-checks the admin password when the web login is older
+  // than 10 minutes. The socket then carries raw terminal bytes both ways; text
+  // frames from the browser are JSON control messages (resize only).
+  // Server: core/internal/admin/terminal.go.
+  var TERM_CLOSE_TEXT = {
+    1000: 'Shell exited',
+    4001: 'Closed after 30 minutes idle',
+    4002: 'Too many terminals open (4 max)',
+    4003: "This PC's identity changed",
+    4004: "Couldn't connect"
+  };
+  var TERM_KEYS = { esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B' };
+  // Cursor keys switch to SS3 sequences when the shell asks for application mode.
+  var TERM_KEYS_APP = { up: '\x1bOA', down: '\x1bOB' };
+  var term = null;         // the open terminal, or null
+  var termPending = false; // a ticket request (or its password dialog) is in flight
+
+  function termAddr(v) { return v.user + '@' + v.host; }
+
+  // termGuessSize is the first size asked for in the ticket; the panel's fit
+  // sends the real size as soon as it is on screen.
+  function termGuessSize() {
+    var cols = Math.floor((window.innerWidth - 40) / 8);
+    var rows = Math.floor((window.innerHeight - 260) / 17);
+    return { cols: Math.min(500, Math.max(20, cols)), rows: Math.min(200, Math.max(5, rows)) };
+  }
+
+  function termTicket(id, size, password) {
+    var body = { cols: size.cols, rows: size.rows };
+    if (password) body.password = password;
+    return api.post(machinePath(id, '/terminal-ticket'), body, { quiet: true });
+  }
+
+  // termErrText shows the API's own message when it sent one.
+  function termErrText(e, fallback) {
+    if (e && e.data && typeof e.data.error === 'string' && e.data.error) return e.data.error;
+    return machineErrText(e, fallback);
+  }
+
+  // termGetTicket gets a one-time ticket. When the server wants the admin
+  // password, the dialog asks for it first. Callbacks run only while the
+  // Remote PC page for id is still open.
+  function termGetTicket(id, addr, size, onTicket, onFail) {
+    if (termPending) return;
+    termPending = true;
+    function stillHere() { return CURRENT_VIEW === 'machines' && machineIdFromHash() === id; }
+    termTicket(id, size).then(function (res) {
+      termPending = false;
+      if (stillHere()) onTicket(res.ticket);
+    }).catch(function (e) {
+      termPending = false;
+      if (e && e.status === 401 && e.data && e.data.error === 'password required') {
+        if (stillHere()) termAskPassword(id, addr, size, onTicket);
+        return;
+      }
+      toast(termErrText(e, 'Could not open the terminal.'), 'error');
+      if (onFail) onFail();
+    });
+  }
+
+  function termAskPassword(id, addr, size, onTicket) {
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="term-pw-hint">Enter the admin password to open a terminal on ' + escapeHtml(addr) +
+      '. It is asked again after 10 minutes.</p>' +
+      machineField('term-pw', 'Admin password', 'password', '', '') +
+      '<div class="machine-dlg-err" id="term-pw-err" hidden></div>';
+    var dlg = openModal('Open terminal', body, {
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Continue',
+          variant: 'btn-primary',
+          onClick: function () {
+            var pw = $('#term-pw', body).value;
+            if (!pw) { errShow('term-pw-err', body, 'Enter the admin password.'); return false; }
+            termTicket(id, size, pw).then(function (res) {
+              dlg.close();
+              if (CURRENT_VIEW === 'machines' && machineIdFromHash() === id) onTicket(res.ticket);
+            }).catch(function (e) {
+              errShow('term-pw-err', body, termErrText(e, 'Could not check the password.'));
+            });
+            return false;
+          }
+        }
+      ]
+    });
+    var pwIn = $('#term-pw', body);
+    pwIn.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      dlg.overlay.querySelector('.modal-footer .btn-primary').click();
+    });
+    pwIn.focus();
+  }
+
+  // termOpen is the "Open terminal" button: ticket first (dialog if needed),
+  // then the panel.
+  function termOpen(v) {
+    if (term) { term.panel.scrollIntoView({ block: 'start' }); return; }
+    termGetTicket(v.id, termAddr(v), termGuessSize(), function (ticket) {
+      if (term) return;
+      var t = termMount(v.id, termAddr(v));
+      if (t) termConnect(t, ticket);
+    });
+  }
+
+  // termMount builds the panel and the xterm instance in the page's holder.
+  function termMount(id, addr) {
+    var holder = $('#mach-term', viewEl);
+    if (!holder) return null;
+    var panel = document.createElement('section');
+    panel.className = 'term-panel';
+    panel.setAttribute('aria-label', 'Terminal');
+    panel.innerHTML = '<div class="term-bar"><span class="term-status" id="term-status"></span>' +
+      '<div class="term-actions">' +
+      '<button class="btn btn-secondary btn-sm" id="term-reconnect" disabled>Reconnect</button>' +
+      '<button class="btn btn-secondary btn-sm" id="term-full">Full screen</button>' +
+      '<button class="btn btn-ghost btn-sm" id="term-close">Close</button></div></div>' +
+      '<div class="term-screen" id="term-screen"></div>' +
+      '<div class="term-keys" id="term-keys">' +
+      '<button class="btn btn-secondary btn-sm" data-key="esc">Esc</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="tab">Tab</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="ctrl" aria-pressed="false">Ctrl</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="up" aria-label="Up arrow">&uarr;</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="down" aria-label="Down arrow">&darr;</button></div>';
+    holder.innerHTML = '';
+    holder.appendChild(panel);
+
+    var t = { machineId: id, addr: addr, panel: panel, ws: null, ctrl: false, resizeTimer: null, disposed: false };
+    t.xt = new window.Terminal({
+      cursorBlink: true,
+      scrollback: 2000,
+      fontSize: 13,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+      theme: { background: '#0F172A' }
+    });
+    t.fit = new window.FitAddon.FitAddon();
+    t.xt.loadAddon(t.fit);
+    t.xt.open($('#term-screen', panel));
+    t.xt.onData(function (s) { termInput(t, s); });
+    t.onWinResize = function () { termFit(t); };
+    window.addEventListener('resize', t.onWinResize);
+
+    $('#term-reconnect', panel).addEventListener('click', function () { termReconnect(t); });
+    var full = $('#term-full', panel);
+    full.addEventListener('click', function () {
+      panel.classList.toggle('term-full');
+      full.textContent = panel.classList.contains('term-full') ? 'Exit full screen' : 'Full screen';
+      termFit(t);
+      t.xt.focus();
+    });
+    $('#term-close', panel).addEventListener('click', termDispose);
+    var keys = $('#term-keys', panel);
+    // Keep focus in the terminal so the phone keyboard stays up.
+    keys.addEventListener('mousedown', function (e) { e.preventDefault(); });
+    keys.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-key]') : null;
+      if (b) termKey(t, b);
+    });
+
+    term = t;
+    termStatus(t, 'Connecting to ' + addr + '…', false);
+    termFit(t);
+    return t;
+  }
+
+  // termAttach moves the open panel into a freshly rendered PC page.
+  function termAttach() {
+    var holder = $('#mach-term', viewEl);
+    if (term && holder) holder.appendChild(term.panel);
+  }
+
+  function termConnect(t, ticket) {
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var url = proto + '//' + location.host + machinePath(t.machineId, '/terminal') + '?ticket=' + encodeURIComponent(ticket);
+    var ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    t.ws = ws;
+    termBtns(t);
+    termStatus(t, 'Connecting to ' + t.addr + '…', false);
+    ws.onopen = function () {
+      if (t.ws !== ws) return;
+      termStatus(t, 'Connected to ' + t.addr, false);
+      termBtns(t);
+      termScheduleResize(t);
+      t.xt.focus();
+    };
+    ws.onmessage = function (e) {
+      if (t.ws !== ws || typeof e.data === 'string') return;
+      t.xt.write(new Uint8Array(e.data));
+    };
+    ws.onclose = function (e) {
+      if (t.ws !== ws) return;
+      t.ws = null;
+      termStatus(t, 'Closed: ' + termCloseText(e), true);
+      termBtns(t);
+    };
+  }
+
+  function termCloseText(e) {
+    if (TERM_CLOSE_TEXT[e.code]) return TERM_CLOSE_TEXT[e.code];
+    return 'Connection lost';
+  }
+
+  function termStatus(t, text, closed) {
+    var el = $('#term-status', t.panel);
+    el.textContent = text;
+    el.classList.toggle('term-status-closed', !!closed);
+  }
+
+  function termBtns(t) {
+    $('#term-reconnect', t.panel).disabled = !!t.ws;
+  }
+
+  function termReconnect(t) {
+    if (t.ws || termPending || term !== t) return;
+    termGetTicket(t.machineId, t.addr, { cols: t.xt.cols, rows: t.xt.rows }, function (ticket) {
+      if (term !== t) return;
+      termConnect(t, ticket);
+    }, function () { termBtns(t); });
+  }
+
+  // termInput sends keystrokes as binary frames. A sticky Ctrl turns the next
+  // single key into its control character.
+  function termInput(t, s) {
+    if (t.ctrl) {
+      termSetCtrl(t, false);
+      if (s.length === 1) {
+        var c = s.charCodeAt(0);
+        if (c >= 0x40 && c <= 0x7f) s = String.fromCharCode(c & 0x1f);
+      }
+    }
+    termSend(t, s);
+  }
+
+  function termKey(t, b) {
+    var k = b.getAttribute('data-key');
+    if (k === 'ctrl') {
+      termSetCtrl(t, !t.ctrl);
+    } else {
+      var app = !!(t.xt.modes && t.xt.modes.applicationCursorKeysMode);
+      var seq = (app && TERM_KEYS_APP[k]) || TERM_KEYS[k];
+      if (seq) termSend(t, seq);
+      termSetCtrl(t, false);
+    }
+    t.xt.focus();
+  }
+
+  function termSetCtrl(t, on) {
+    t.ctrl = on;
+    var b = $('[data-key="ctrl"]', t.panel);
+    if (b) b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+
+  function termSend(t, s) {
+    if (!t.ws || t.ws.readyState !== WebSocket.OPEN) return;
+    t.ws.send(new TextEncoder().encode(s));
+  }
+
+  function termFit(t) {
+    if (!t || t.disposed) return;
+    try { t.fit.fit(); } catch (e) { /* not laid out yet */ }
+    termScheduleResize(t);
+  }
+
+  // The resize message goes out 150 ms after the last fit.
+  function termScheduleResize(t) {
+    clearTimeout(t.resizeTimer);
+    t.resizeTimer = setTimeout(function () {
+      t.resizeTimer = null;
+      if (!t.ws || t.ws.readyState !== WebSocket.OPEN) return;
+      t.ws.send(JSON.stringify({ type: 'resize', cols: t.xt.cols, rows: t.xt.rows }));
+    }, 150);
+  }
+
+  // termDispose ends the terminal: the socket closes (the SSH session with
+  // it) and the xterm instance is released.
+  function termDispose() {
+    var t = term;
+    if (!t) return;
+    term = null;
+    t.disposed = true;
+    clearTimeout(t.resizeTimer);
+    window.removeEventListener('resize', t.onWinResize);
+    var ws = t.ws;
+    t.ws = null;
+    if (ws) { try { ws.close(1000); } catch (e) { /* already closing */ } }
+    try { t.xt.dispose(); } catch (e) { /* already disposed */ }
+    if (t.panel.parentNode) t.panel.parentNode.removeChild(t.panel);
   }
 
   // ---- add dialog: details, fingerprint, access, done ----
