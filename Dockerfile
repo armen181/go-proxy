@@ -18,11 +18,14 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 
 COPY core/ ./
+# The VERSION file is the fallback version. docker/goproxy-docker.sh passes
+# --build-arg VERSION=<scripts/version.sh output>, which wins when set.
+COPY VERSION /src/VERSION
 
 ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
-ARG VERSION=dev
+ARG VERSION=
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     set -eux; \
@@ -30,8 +33,9 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       v6) export GOARM=6 ;; \
       v7) export GOARM=7 ;; \
     esac; \
+    VER="${VERSION:-$(tr -d '[:space:]' < /src/VERSION)}"; \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
-      go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
+      go build -trimpath -ldflags="-s -w -X main.Version=${VER}" \
       -o /out/goproxyd ./cmd/goproxyd
 
 # What the runtime needs besides the binary. Prepared on the build machine's own

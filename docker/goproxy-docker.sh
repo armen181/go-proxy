@@ -69,6 +69,13 @@ info() {
   printf 'goproxy-docker: %s\n' "$*"
 }
 
+# The version stamped into the image: scripts/version.sh (VERSION file plus the
+# commit when HEAD is not the tag). A plain `docker build` without this
+# argument reads the VERSION file instead.
+version_string() {
+  "$ROOT_DIR/scripts/version.sh"
+}
+
 require_docker() {
   command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH"
   docker compose version >/dev/null 2>&1 || die "docker compose (v2.24 or newer) is required"
@@ -141,7 +148,7 @@ cmd_build() {
     shift
   fi
   parse_platform "" "$@"
-  local args=(build -t "$image" --target "$target")
+  local args=(build -t "$image" --target "$target" --build-arg "VERSION=$(version_string)")
   if [[ -n "$PLATFORM" ]]; then
     args+=(--platform "$PLATFORM")
   fi
@@ -159,6 +166,7 @@ cmd_export() {
   [[ ! -e "$out" ]] || die "$out already exists; choose another file name"
   info "building $IMAGE for $PLATFORM and writing $out"
   docker buildx build --platform "$PLATFORM" --target core -t "$IMAGE" \
+    --build-arg "VERSION=$(version_string)" \
     --output "type=docker,dest=$out" "$ROOT_DIR"
   chmod 600 -- "$out"
   info "done. On the Raspberry Pi: docker load -i $(basename -- "$out")"

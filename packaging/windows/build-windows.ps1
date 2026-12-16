@@ -33,6 +33,8 @@ $CoreDir = Join-Path $RepoRoot "core"
 $AppDir = Join-Path $RepoRoot "app"
 $OutDir = Join-Path $ScriptDir "out"
 $ReleaseDir = Join-Path $AppDir "build\windows\x64\runner\Release"
+# Package version: the VERSION file (the binary gets scripts/version.sh's string).
+$Version = (Get-Content (Join-Path $RepoRoot "VERSION")).Trim()
 
 function Log([string]$msg) { Write-Host "[goproxy:windows] $msg" }
 
@@ -40,7 +42,8 @@ function Log([string]$msg) { Write-Host "[goproxy:windows] $msg" }
 Log "building core (goproxyd.exe)..."
 Push-Location $CoreDir
 try {
-    go build -trimpath -ldflags "-s -w" -o (Join-Path $OutDir "goproxyd.exe") .\cmd\goproxyd
+    $BinVersion = (& bash (Join-Path $RepoRoot "scripts/version.sh")).Trim()
+    go build -trimpath -ldflags "-s -w -X main.Version=$BinVersion" -o (Join-Path $OutDir "goproxyd.exe") .\cmd\goproxyd
 } finally { Pop-Location }
 
 # --- 2. Flutter app --------------------------------------------------------
@@ -61,7 +64,7 @@ if ($MakeNsis) {
     Log "makensis found — building NSIS installer..."
     $NsisScript = Join-Path $ScriptDir "installer.nsi"
     if (Test-Path $NsisScript) {
-        & $MakeNsis.Source "/DRELEASEDIR=$ReleaseDir" $NsisScript
+        & $MakeNsis.Source "/DRELEASEDIR=$ReleaseDir" "/DAPP_VERSION=$Version" $NsisScript
     } else {
         Log "installer.nsi not found — skipping NSIS step."
     }

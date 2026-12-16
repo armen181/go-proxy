@@ -6,12 +6,16 @@
 
 !define APP_NAME "GoProxy"
 !define APP_EXE "goproxy_app.exe"
+; Passed by build-windows.ps1 from the VERSION file (/DAPP_VERSION=...).
+!ifndef APP_VERSION
+  !define APP_VERSION "1.0.0"
+!endif
 !ifndef RELEASEDIR
   !define RELEASEDIR "..\..\app\build\windows\x64\runner\Release"
 !endif
 
 Name "${APP_NAME}"
-OutFile "GoProxy-Setup.exe"
+OutFile "GoProxy-Setup-${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\GoProxy"
 RequestExecutionLevel user
 Unicode true

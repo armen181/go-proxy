@@ -218,7 +218,7 @@ func TestWebUIE2E(t *testing.T) {
 		if resp0.StatusCode != http.StatusOK {
 			t.Fatalf("versioned GET / = %d", resp0.StatusCode)
 		}
-		for _, want := range []string{`href="/styles.css?v=e2e"`, `src="/app.js?v=e2e"`, `src="/api.js?v=e2e"`, `src="/state.js?v=e2e"`, `src="/charts.js?v=e2e"`, `src="/icons.js?v=e2e"`} {
+		for _, want := range []string{`href="/styles.css?v=e2e.`, `src="/app.js?v=e2e.`, `src="/api.js?v=e2e.`, `src="/state.js?v=e2e.`, `src="/charts.js?v=e2e.`, `src="/icons.js?v=e2e.`} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("versioned index missing %q", want)
 			}

@@ -54,7 +54,8 @@ for tool in go flutter codesign hdiutil; do
 done
 
 log "building core (goproxyd)..."
-( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$OUT_DIR/goproxyd" ./cmd/goproxyd )
+BIN_VERSION="$("$REPO_ROOT/scripts/version.sh")"
+( cd "$CORE_DIR" && go build -trimpath -ldflags "-s -w -X main.Version=$BIN_VERSION" -o "$OUT_DIR/goproxyd" ./cmd/goproxyd )
 
 log "building Flutter app (macos release)..."
 ( cd "$APP_DIR" && flutter build macos --release )

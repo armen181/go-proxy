@@ -25,7 +25,10 @@ STAGE_DIR="$SCRIPT_DIR/stage"
 
 PKG_NAME="goproxy"
 ARCH="amd64"
-VERSION="${GOPROXY_VERSION:-0.1.0}"
+# Package version: the VERSION file. The binaries get the scripts/version.sh
+# string (1.0.0 on the tag, 1.0.0-dev+<commit> elsewhere).
+VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
+BIN_VERSION="$("$REPO_ROOT/scripts/version.sh")"
 # Install layout: /usr/lib/goproxy/goproxyd + /usr/bin/goproxy + .desktop/icon.
 PKG_ROOT="usr/lib/goproxy"
 
@@ -52,7 +55,7 @@ fi
 log "building core (goproxyd, web UI embedded)..."
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/_build"
-( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$STAGE_DIR/_build/goproxyd" ./cmd/goproxyd )
+( cd "$CORE_DIR" && go build -trimpath -ldflags "-s -w -X main.Version=$BIN_VERSION" -o "$STAGE_DIR/_build/goproxyd" ./cmd/goproxyd )
 
 # The tray is a separate program (cgo). It is optional: without gtk+-3.0 and an
 # appindicator the package still installs the daemon.
@@ -63,7 +66,7 @@ if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0; then
   if ! pkg-config --exists ayatana-appindicator3-0.1; then
     tray_env=(PKG_CONFIG_PATH="$TRAY_SHIM/pkgconfig" CGO_CFLAGS="-I$TRAY_SHIM/include")
   fi
-  if ( cd "$CORE_DIR" && env "${tray_env[@]}" go build -trimpath -ldflags '-s -w' -o "$STAGE_DIR/_build/goproxy-tray" ./cmd/goproxy-tray ); then
+  if ( cd "$CORE_DIR" && env "${tray_env[@]}" go build -trimpath -ldflags "-s -w -X main.Version=$BIN_VERSION" -o "$STAGE_DIR/_build/goproxy-tray" ./cmd/goproxy-tray ); then
     HAVE_TRAY=1
   else
     log "tray build skipped (no tray deps); the package has the daemon only"

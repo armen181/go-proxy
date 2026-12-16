@@ -283,10 +283,10 @@ func TestAssetVersionInjection(t *testing.T) {
 	}
 	body := rec.Body.String()
 	for _, want := range []string{
-		`href="/styles.css?v=abc123"`,
-		`src="/app.js?v=abc123"`,
-		`src="/api.js?v=abc123"`,
-		`src="/state.js?v=abc123"`,
+		`href="/styles.css?v=abc123.`,
+		`src="/app.js?v=abc123.`,
+		`src="/api.js?v=abc123.`,
+		`src="/state.js?v=abc123.`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("served index missing %q", want)

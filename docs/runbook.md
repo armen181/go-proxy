@@ -645,6 +645,34 @@ is exhausted; `warnings` is empty or lists only things you intend.
 `usage.json`, `golimit.json` and `golimit.headers.txt`, `go-docs.html`, and
 `requests_torn.log`.
 
+## 6a. Release
+
+The version is the one number in the root `VERSION` file. Every build stamps it
+into the binaries through `scripts/version.sh`: `1.0.0` when HEAD is the tag
+`v1.0.0`, `1.0.0-dev+<commit>` for any other commit, `1.0.0-dev` without git.
+`goproxyd --version` and `goproxy-tray --version` print it and exit.
+
+Steps, in order:
+
+1. Write the `## <version>` section in `CHANGELOG.md`, and update `README.md`.
+   Commit everything. `scripts/release.sh` refuses a dirty tree and a missing section.
+2. Run `make check` (includes `scripts/version_test.sh`).
+3. Tag the commit: `git tag -a v<version> -m "GoProxy <version>"`.
+4. Build the files: `scripts/release.sh` (add `--no-docker` to skip the images).
+   It writes `dist/` (gitignored): one `goproxy_<v>_linux_{amd64,arm64,armv7}.tar.gz`,
+   `goproxy_<v>_amd64.deb`, `goproxy_<v>_docker_{amd64,arm64,armv7}.tar.gz` (skipped
+   with a message when docker or buildx is missing) and `SHA256SUMS`.
+   Check: `(cd dist && sha256sum -c SHA256SUMS)`.
+5. Check the amd64 archive: unpack it elsewhere, run `./goproxyd --version`.
+6. Push the tag: `git push origin v<version>`. The CI `release` job checks the tag
+   against `VERSION` and uploads the Linux files as a workflow artifact.
+7. Publish: `gh release create v<version> dist/goproxy_<version>_* dist/SHA256SUMS --title "GoProxy <version>"`
+   (review with `--draft` first). Nothing is published automatically.
+
+`scripts/release.sh` prints these commands at its end; it never tags, pushes or uploads.
+A release archive has no source tree: its `goproxy.sh` runs `status`, `start`,
+`logs` and the rest, and refuses `build`.
+
 ## 7. Open items
 
 - Packaging still contains Flutter-era scripts (`packaging/macos/build-macos.sh`,

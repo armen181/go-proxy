@@ -10,7 +10,9 @@ package web
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"io/fs"
 	"net/http"
 	"path"
@@ -23,16 +25,49 @@ import (
 //go:embed all:web
 var webFS embed.FS
 
-// Version is a build stamp used to cache-bust the embedded assets. It is set
-// by the daemon (e.g. the commit hash) so a rebuilt binary invalidates the
-// browser's cached styles/scripts. When empty, no ?v= suffix is injected and
+// Version is the build version (scripts/version.sh), set by the daemon. It is
+// part of the cache-busting suffix (see assetVersion). When empty, no ?v= suffix is injected and
 // the server's max-age=0 (js) / 3600 (css) headers apply.
 var Version string
 
 // assetVersion returns the cache-busting suffix for asset URLs (without the
-// leading "?v=" — callers append it to the full query string).
+// leading "?v=" — callers append it to the full query string). It is the build
+// Version plus a hash of the embedded files: a rebuilt binary gets new asset
+// URLs whenever the UI files change, even when Version did not change (a
+// release build from a tag). Empty when Version is empty.
 func assetVersion() string {
-	return Version
+	if Version == "" {
+		return ""
+	}
+	return Version + "." + embeddedHash()
+}
+
+var (
+	embeddedHashOnce sync.Once
+	embeddedHashVal  string
+)
+
+// embeddedHash is a short SHA-256 over the embedded web files (names and bytes).
+func embeddedHash() string {
+	embeddedHashOnce.Do(func() {
+		h := sha256.New()
+		_ = fs.WalkDir(webFS, "web", func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			b, rerr := webFS.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			h.Write([]byte(p))
+			h.Write([]byte{0})
+			h.Write(b)
+			h.Write([]byte{0})
+			return nil
+		})
+		embeddedHashVal = hex.EncodeToString(h.Sum(nil))[:12]
+	})
+	return embeddedHashVal
 }
 
 // Handler returns the SPA handler for the embedded app.
