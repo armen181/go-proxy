@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/sshx"
 	"golang.org/x/crypto/ssh"
 )
@@ -26,10 +29,14 @@ if [ -n "$oc" ]; then
   echo "opencode=$oc"
   echo "opencode_version=$("$oc" --version 2>/dev/null | head -n 1 | sed 's/^opencode //; s/^v//')"
 fi
+GP_SJ="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/service.json"
+echo "webui_hostname=$(sed -n 's/.*"hostname"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$GP_SJ" 2>/dev/null | head -n 1)"
+echo "webui_port=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$GP_SJ" 2>/dev/null | head -n 1)"
 `
 
 // ParseStatus reads the output of StatusScript. Unknown keys are ignored.
-// OpencodeUntested is set when a version is present and is not 2.5.x.
+// OpencodeUntested is set when a version is present and is not 2.5.x. The
+// web UI port defaults to opencode's 49374 when the file has none.
 func ParseStatus(stdout []byte) Status {
 	var st Status
 	for _, line := range strings.Split(string(stdout), "\n") {
@@ -49,9 +56,50 @@ func ParseStatus(stdout []byte) Status {
 		case "opencode_version":
 			v := strings.TrimPrefix(value, "opencode ")
 			st.OpencodeVersion = strings.TrimPrefix(v, "v")
+		case "webui_hostname":
+			st.WebUIHost = value
+		case "webui_port":
+			if n, err := strconv.Atoi(value); err == nil {
+				st.WebUIPort = n
+			}
 		}
 	}
 	st.OpencodeUntested = st.OpencodeVersion != "" && !strings.HasPrefix(st.OpencodeVersion, "2.5.")
+	if st.WebUIPort <= 0 {
+		st.WebUIPort = defaultWebUIPort
+	}
+	return st
+}
+
+// webUIOn reports whether the PC's web UI port accepts a TCP connection from
+// GoProxy, dialled at the PC's checked IP with a 2 s timeout.
+func (s *Service) webUIOn(ctx context.Context, m config.Machine, port int) bool {
+	ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	if err != nil {
+		return false
+	}
+	dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var d net.Dialer
+	conn, err := d.DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// signInStatus fills the sign-in fields from the PC's GoProxy user. It makes
+// no call to opencode.
+func (s *Service) signInStatus(m config.Machine, st Status) Status {
+	d := s.opencodeDeps()
+	if d.Users == nil || m.ConsoleUserID == "" {
+		return st
+	}
+	st.Connected = d.Users.ConsoleTokenCount(m.ConsoleUserID) > 0
+	if u, ok := d.Users.Get(m.ConsoleUserID); ok {
+		st.LastUsed = u.LastSeen
+	}
 	return st
 }
 

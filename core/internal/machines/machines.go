@@ -41,6 +41,16 @@ type Status struct {
 	OpencodePath     string
 	OpencodeVersion  string
 	OpencodeUntested bool // installed and version not 2.5.x
+
+	// Connected is true while the PC's GoProxy user holds a sign-in; LastUsed
+	// is when that user last made a request. Both come from the users registry.
+	Connected bool
+	LastUsed  time.Time
+	// WebUIHost is the web UI hostname from service.json ("0.0.0.0" = LAN).
+	// WebUIOn is set when that port accepts a TCP connection from GoProxy.
+	WebUIHost string
+	WebUIPort int
+	WebUIOn   bool
 }
 
 // Activity is one line of a PC's log. Detail never includes secrets.
@@ -84,6 +94,9 @@ type Service struct {
 	status   map[string]Status
 	pending  map[string]*sshx.HostKeyError
 	activity map[string][]Activity
+
+	// act holds the running and recent actions (actions.go).
+	act *actions
 }
 
 // New returns a Service over the live config.
@@ -97,6 +110,7 @@ func New(o Options) *Service {
 		status:   map[string]Status{},
 		pending:  map[string]*sshx.HostKeyError{},
 		activity: map[string][]Activity{},
+		act:      newActions(),
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -177,6 +191,7 @@ func (s *Service) viewOf(m config.Machine) View {
 	}
 	s.mu.Unlock()
 
+	st = s.signInStatus(m, st)
 	v := View{Machine: m, Confirmed: m.HostKey != "", Status: st, PendingKey: pk}
 	switch {
 	case m.HostKey != "":
@@ -424,6 +439,9 @@ func (s *Service) statusOf(ctx context.Context, m config.Machine) Status {
 	}
 	st := ParseStatus(res.Stdout)
 	st.Online = true
+	if st.WebUIHost == "0.0.0.0" {
+		st.WebUIOn = s.webUIOn(ctx, m, st.WebUIPort)
+	}
 	return st
 }
 
