@@ -170,6 +170,8 @@
   function registerView(name, render) { views[name] = render; }
 
   var CURRENT_VIEW = null;
+  // The pages behind the phone tab bar's "More" tab (the rest of the drawer).
+  var MORE_VIEWS = ['accounts', 'routing', 'models', 'settings'];
 
   function currentRoute() {
     var h = location.hash.replace(/^#\/?/, '').split('?')[0];
@@ -201,6 +203,19 @@
         if (topTitle) topTitle.textContent = item.querySelector('.nav-label').textContent;
       }
     });
+    // Phone tab bar: the current tab is marked; "More" is marked when the
+    // current page is one of the drawer's own pages.
+    $$('#tabbar .tab-item[data-view]').forEach(function (tab) {
+      var on = tab.getAttribute('data-view') === name;
+      tab.classList.toggle('active', on);
+      if (on) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current');
+    });
+    var more = $('#tab-more');
+    if (more) {
+      var moreOn = MORE_VIEWS.indexOf(name) >= 0;
+      more.classList.toggle('active', moreOn);
+      if (moreOn) more.setAttribute('aria-current', 'page'); else more.removeAttribute('aria-current');
+    }
     // The fadeUp animation runs only on real navigation (hash change, boot).
     // Data re-renders (the 2s stats refresh, SSE ticks) must NOT re-trigger
     // it — that caused the UI to blink on every state update.
@@ -215,6 +230,16 @@
     } catch (e) {
       viewEl.innerHTML = '<div class="error-state"><p>View error: ' + escapeHtml(String(e && e.message || e)) + '</p></div>';
     }
+    markTitleDup();
+  }
+
+  // Phone: the top bar already shows the page title, so the view's own heading
+  // (and its sub line) is hidden when it says the same thing (mobile.css).
+  function markTitleDup() {
+    var h = $('#view .view-header h2');
+    var top = $('#topbar-title');
+    var same = !!(h && top && h.textContent.trim() === top.textContent.trim());
+    viewEl.classList.toggle('title-dup', same);
   }
 
   // ------------------------------------------------------------------
@@ -227,6 +252,8 @@
     shell.classList.toggle('nav-open', !!open);
     var btn = $('#nav-toggle');
     if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    var more = $('#tab-more');
+    if (more) more.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
   function updateTopbar() {
@@ -374,6 +401,34 @@
   }
 
   // ------------------------------------------------------------------
+  // Phone viewport: the visible height and the on-screen keyboard
+  // ------------------------------------------------------------------
+  // visualViewport gives the area above the keyboard. It goes to CSS custom
+  // properties on the root element (--vvh, --vvt, --kb): sheets and the
+  // terminal read them in mobile.css. A focused text field with the keyboard up
+  // sets kbd-open on the shell, which hides the tab bar.
+  function isTextField(el) {
+    if (!el || !el.tagName) return false;
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true;
+    if (el.tagName === 'INPUT') return !/^(checkbox|radio|range|button|submit|reset|file|color|hidden)$/.test(el.type);
+    return !!el.isContentEditable;
+  }
+
+  function syncVisualViewport() {
+    var vv = window.visualViewport;
+    if (vv && vv.scale > 1.05) return; // zoomed in with two fingers, no keyboard
+    var root = document.documentElement;
+    var h = vv ? vv.height : window.innerHeight;
+    var top = vv ? vv.offsetTop : 0;
+    var kb = Math.max(0, window.innerHeight - h - top);
+    root.style.setProperty('--vvh', Math.round(h) + 'px');
+    root.style.setProperty('--vvt', Math.round(top) + 'px');
+    root.style.setProperty('--kb', Math.round(kb) + 'px');
+    var shell = $('#app-shell');
+    if (shell) shell.classList.toggle('kbd-open', kb > 120 && isTextField(document.activeElement));
+  }
+
+  // ------------------------------------------------------------------
   // Boot
   // ------------------------------------------------------------------
   function boot() {
@@ -397,6 +452,18 @@
       setNavOpen(!$('#app-shell').classList.contains('nav-open'));
     });
     $('#nav-backdrop').addEventListener('click', function () { setNavOpen(false); });
+    // --- phone tab bar: "More" opens the same drawer ---
+    $('#tab-more').addEventListener('click', function () {
+      setNavOpen(!$('#app-shell').classList.contains('nav-open'));
+    });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', syncVisualViewport);
+      window.visualViewport.addEventListener('scroll', syncVisualViewport);
+    }
+    window.addEventListener('resize', syncVisualViewport);
+    document.addEventListener('focusin', syncVisualViewport);
+    document.addEventListener('focusout', function () { setTimeout(syncVisualViewport, 50); });
+    syncVisualViewport();
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape' && $('#app-shell').classList.contains('nav-open')) setNavOpen(false);
     });
@@ -3323,9 +3390,9 @@
     4003: "This PC's identity changed",
     4004: "Couldn't connect"
   };
-  var TERM_KEYS = { esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B' };
+  var TERM_KEYS = { esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D', ctrlc: '\x03' };
   // Cursor keys switch to SS3 sequences when the shell asks for application mode.
-  var TERM_KEYS_APP = { up: '\x1bOA', down: '\x1bOB' };
+  var TERM_KEYS_APP = { up: '\x1bOA', down: '\x1bOB', right: '\x1bOC', left: '\x1bOD' };
   // Every colour reads well on the dark background. The usual palette does not:
   // its grey, blue and purple all but vanish on it.
   var TERM_THEME = {
@@ -3483,8 +3550,12 @@
       '<button class="btn btn-secondary btn-sm" data-key="esc">Esc</button>' +
       '<button class="btn btn-secondary btn-sm" data-key="tab">Tab</button>' +
       '<button class="btn btn-secondary btn-sm" data-key="ctrl" aria-pressed="false">Ctrl</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="left" aria-label="Left arrow">&larr;</button>' +
       '<button class="btn btn-secondary btn-sm" data-key="up" aria-label="Up arrow">&uarr;</button>' +
-      '<button class="btn btn-secondary btn-sm" data-key="down" aria-label="Down arrow">&darr;</button></div>';
+      '<button class="btn btn-secondary btn-sm" data-key="down" aria-label="Down arrow">&darr;</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="right" aria-label="Right arrow">&rarr;</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="ctrlc">Ctrl+C</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="paste">Paste</button></div>';
     overlay.appendChild(panel);
     document.body.appendChild(overlay);
 
@@ -3608,6 +3679,8 @@
     var k = b.getAttribute('data-key');
     if (k === 'ctrl') {
       termSetCtrl(t, !t.ctrl);
+    } else if (k === 'paste') {
+      termPaste(t);
     } else {
       var app = !!(t.xt.modes && t.xt.modes.applicationCursorKeysMode);
       var seq = (app && TERM_KEYS_APP[k]) || TERM_KEYS[k];
@@ -3615,6 +3688,36 @@
       termSetCtrl(t, false);
     }
     t.xt.focus();
+  }
+
+  // termPaste pastes the clipboard text. Where the browser does not allow reading
+  // the clipboard (or refuses), a small dialog takes the text instead. xterm's
+  // paste marks the text as pasted, so a shell does not run its lines one by one.
+  function termPaste(t) {
+    if (!navigator.clipboard || !navigator.clipboard.readText) { termPasteDialog(t); return; }
+    navigator.clipboard.readText().then(function (text) {
+      if (term === t && text) t.xt.paste(text);
+    }).catch(function () { termPasteDialog(t); });
+  }
+
+  function termPasteDialog(t) {
+    var wrap = document.createElement('div');
+    wrap.innerHTML = '<p class="term-pw-hint">Paste the text here, then Send.</p>' +
+      '<textarea class="field-textarea" id="term-paste-in" rows="4" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Text to paste"></textarea>';
+    openModal('Paste into terminal', wrap, {
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Send',
+          variant: 'btn-primary',
+          onClick: function () {
+            var text = $('#term-paste-in', wrap).value;
+            if (text && term === t) { t.xt.paste(text); t.xt.focus(); }
+          }
+        }
+      ]
+    });
+    $('#term-paste-in', wrap).focus();
   }
 
   function termSetCtrl(t, on) {

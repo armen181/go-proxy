@@ -561,6 +561,15 @@ bottom of Settings (**Log**, loaded when you open it, with Refresh). In
 low-write mode only warnings and errors also go to stderr, so `journalctl` or
 `docker logs` show them and not the rest. The first lines of a start are kept.
 
+## 4c. Web UI on a phone
+
+Open the web UI in the phone browser at the daemon's address (LAN access needs auth
+configured, see `SECURITY.md`). The bottom bar switches pages; More opens the rest.
+
+To put GoProxy on the home screen: in Chrome on Android use the menu, "Add to Home
+screen"; in Safari on iPhone use the Share button, "Add to Home Screen". It then opens
+without browser bars, with the GoProxy icon.
+
 ## 5. Smoke test after a deploy
 
 Run these after `./goproxy.sh restart` (or after updating the unit). Use your own

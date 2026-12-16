@@ -40,6 +40,17 @@ Commit subjects are the detailed record: `git log --oneline`.
 - Removed metrics: `goproxy_cache_hits_total`, `goproxy_mirrored_total`.
   `GET /api/state` no longer has the removed keys.
 
+### Phone layout (web UI)
+
+- On phones (up to 720 px wide, or a short landscape screen with touch) the web UI has
+  a bottom tab bar (Dashboard, Sessions, Statistics, Remote PCs, More), dialogs open as
+  sheets above the on-screen keyboard, the terminal fits the space above the keyboard
+  and has Left, Right, Ctrl+C and Paste keys, and buttons, fields and small text reach
+  phone sizes. The desktop layout is unchanged.
+- "Add to Home Screen" works: a web app manifest and icons (GoProxy opens without
+  browser bars). The login hint now states the real lockout (5 failures in 15 minutes,
+  15-minute block).
+
 ### AI access to Remote PCs (web UI)
 
 - Settings card "AI access to Remote PCs (MCP)": on/off switch, the MCP address with

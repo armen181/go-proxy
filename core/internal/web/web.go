@@ -100,6 +100,10 @@ func Handler() http.Handler {
 		}
 		if info, err := fs.Stat(sub, name); err == nil && !info.IsDir() {
 			w.Header().Set("Cache-Control", cacheControl(name))
+			if path.Ext(name) == ".webmanifest" {
+				// The W3C manifest type; net/http's built-in table does not know it.
+				w.Header().Set("Content-Type", "application/manifest+json")
+			}
 			fileServer.ServeHTTP(w, r)
 			return
 		}
@@ -156,7 +160,7 @@ func injectAssetVersion(index []byte, ver string) []byte {
 // the old UI" failure this avoids.
 func cacheControl(name string) string {
 	switch path.Ext(name) {
-	case ".js", ".wasm", ".json", ".css", ".svg", ".png", ".jpg", ".jpeg", ".woff2", ".ttf":
+	case ".js", ".wasm", ".json", ".webmanifest", ".css", ".svg", ".png", ".jpg", ".jpeg", ".woff2", ".ttf":
 		return "max-age=0"
 	default:
 		return "no-cache"

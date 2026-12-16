@@ -2042,7 +2042,7 @@ input[type="range"].range::-moz-range-thumb {
    title, drawer backdrop) are hidden by default and shown only in this query. */
 .nav-toggle, .topbar-title, .nav-backdrop, #recheck-btn .btn-icon-recheck { display: none; }
 
-@media (max-width: 768px) {
+@media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
   /* --- navigation: rail becomes a slide-in drawer --- */
   #app-shell { position: relative; }
   #nav-rail,
@@ -2274,7 +2274,7 @@ input[type="range"].range::-moz-range-thumb {
 /* ---------- phone tweaks (≤ 768px) ----------
    Compact idle session rows: name on line 1 (full width, wraps to 2 lines),
    model / status / pause / Details on line 2. */
-@media (max-width: 768px) {
+@media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
   .sess-compact {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto auto;
