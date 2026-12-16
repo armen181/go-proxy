@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
@@ -171,4 +172,42 @@ func normalizeOpenDesignReasoningEffort(model string, body []byte) ([]byte, stri
 		return body, ""
 	}
 	return nb, action
+}
+
+// openDesignBackend is the Open-Design coding plan (OpenAI-compatible plane).
+type openDesignBackend struct{}
+
+func (openDesignBackend) Kind() config.ProviderKind { return config.ProviderOpenDesign }
+
+func (openDesignBackend) Classify(resp *http.Response, errBody []byte) *upstream.Error {
+	return upstream.ParseOpenDesignError(resp, errBody)
+}
+
+func (openDesignBackend) PlanGate(uerr *upstream.Error) planGate {
+	if uerr.Cause == "plan_gated" {
+		return gateOpenDesignModel
+	}
+	return gateNone
+}
+
+func (openDesignBackend) Repair(body, errBody []byte) ([]byte, string, bool) {
+	return repairOpenDesignReasoningEffort(body, errBody)
+}
+
+func (openDesignBackend) Normalize(model string, body []byte) ([]byte, string) {
+	return normalizeOpenDesignReasoningEffort(model, body)
+}
+
+func (openDesignBackend) WireBody(body []byte) []byte { return bareModelBody(body) }
+
+func (openDesignBackend) StyleFor(_ string, style upstream.AuthStyle) upstream.AuthStyle {
+	return style
+}
+
+func (openDesignBackend) Accepts(string, bool) bool { return true }
+
+func (openDesignBackend) GatewayReply() bool { return false }
+
+func (openDesignBackend) NewRequest(s *Server, ctx context.Context, acct *accounts.Account, body []byte, path, method string, _ upstream.AuthStyle) (*http.Request, error) {
+	return s.openDesignRequest(ctx, acct, body, path, method)
 }

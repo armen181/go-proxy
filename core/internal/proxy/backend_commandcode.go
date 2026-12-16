@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
@@ -465,4 +468,63 @@ func (r *commandToSSEReader) frameNext(p []byte) (int, error) {
 	n := copy(p, frame)
 	r.frames[0] = frame[n:]
 	return n, nil
+}
+
+// commandCodeBackend is the Command Code GOAT gateway.
+type commandCodeBackend struct{}
+
+func (commandCodeBackend) Kind() config.ProviderKind { return config.ProviderCommandCode }
+
+func (commandCodeBackend) Classify(resp *http.Response, errBody []byte) *upstream.Error {
+	return upstream.ParseCommandError(resp, errBody)
+}
+
+func (commandCodeBackend) PlanGate(uerr *upstream.Error) planGate {
+	if upstream.IsPlanGatedError(uerr) {
+		return gateCommandEntitlement
+	}
+	return gateNone
+}
+
+func (commandCodeBackend) Repair([]byte, []byte) ([]byte, string, bool) { return nil, "", false }
+
+func (commandCodeBackend) Normalize(_ string, body []byte) ([]byte, string) { return body, "" }
+
+// WireBody: the gateway maps bare ids to its own slugs (mapModelToCommandSlug),
+// so the id is sent as the client wrote it.
+func (commandCodeBackend) WireBody(body []byte) []byte { return body }
+
+func (commandCodeBackend) StyleFor(_ string, style upstream.AuthStyle) upstream.AuthStyle {
+	return style
+}
+
+// Accepts: the gateway converter speaks OpenAI chat only, so an Anthropic
+// /v1/messages request goes to it only when the client pinned Command Code.
+func (commandCodeBackend) Accepts(path string, pinned bool) bool {
+	return path != "/v1/messages" || pinned
+}
+
+func (commandCodeBackend) GatewayReply() bool { return true }
+
+func (commandCodeBackend) NewRequest(s *Server, ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle) (*http.Request, error) {
+	if s.opts.Command == nil {
+		return nil, fmt.Errorf("commandcode provider not configured")
+	}
+	// A responses-protocol model (gpt-5.6-luna, grok-4.5, muse …) can be
+	// routed to a Command Code account. The gateway envelope speaks the
+	// chat message list only, so translate per account; the NDJSON reply
+	// is converted back to responses in forwardWithRetryMethod.
+	ccInput, err := translateCCResponsesBody(path, body)
+	if err != nil {
+		return nil, err
+	}
+	// Map a bare opencode model id ("deepseek-v4-flash") to the Command
+	// Code gateway slug ("deepseek/deepseek-v4-flash") so the gateway
+	// recognizes the model. Models already scoped to commandcode keep
+	// their slug.
+	ccBody, err := mapModelToCommandSlug(s.opts.Command, ccInput)
+	if err != nil {
+		return nil, err
+	}
+	return s.opts.Command.NewGenerateRequest(ctx, ccBody, acct.Key)
 }

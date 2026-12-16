@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
@@ -84,4 +86,66 @@ func bareModelBody(body []byte) []byte {
 		return body
 	}
 	return nb
+}
+
+// planGate says which provider plan-gate answer an error is, if any. The two
+// gates are handled differently by the failover loop: an Open-Design
+// per-model gate fails over without benching the account; a Command Code
+// entitlement gate fails over and is remembered by the caller.
+type planGate int
+
+const (
+	gateNone planGate = iota
+	// gateOpenDesignModel: this account may not serve this model (Task 18).
+	gateOpenDesignModel
+	// gateCommandEntitlement: the gateway says the plan has no API access.
+	gateCommandEntitlement
+)
+
+// Backend is the per-provider behaviour the proxy dispatches to. Each
+// provider implements it once (backend_opencode.go, backend_commandcode.go,
+// backend_opendesign.go); the shared failover, relay and transport code asks
+// the Backend instead of switching on the provider. Every method preserves the
+// behaviour the provider switch had before the split.
+type Backend interface {
+	Kind() config.ProviderKind
+	// Classify parses a pre-stream error body with the provider's vocabulary.
+	Classify(resp *http.Response, errBody []byte) *upstream.Error
+	// PlanGate reports the provider's plan-gate answer for a parsed error.
+	PlanGate(uerr *upstream.Error) planGate
+	// Repair rewrites a request the upstream rejected for its effort values.
+	// Only Open-Design repairs (ok=false elsewhere).
+	Repair(body, errBody []byte) (fixed []byte, action string, ok bool)
+	// Normalize maps client reasoning-effort values to what the upstream
+	// accepts. action is "" when nothing changed.
+	Normalize(model string, body []byte) (fixed []byte, action string)
+	// WireBody prepares the body for this provider's wire model id.
+	WireBody(body []byte) []byte
+	// StyleFor returns the auth style this provider needs on a path.
+	StyleFor(path string, style upstream.AuthStyle) upstream.AuthStyle
+	// Accepts reports whether this provider can carry the path. pinned says
+	// the request was pinned to this provider by its route.
+	Accepts(path string, pinned bool) bool
+	// GatewayReply reports whether replies arrive in the gateway's NDJSON
+	// shape and must be converted before they reach the client.
+	GatewayReply() bool
+	// NewRequest builds the upstream request for one attempt (no send).
+	NewRequest(s *Server, ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle) (*http.Request, error)
+}
+
+// backends maps each provider to its Backend. Backends are stateless; the
+// Server is passed to NewRequest.
+var backends = map[config.ProviderKind]Backend{
+	config.ProviderOpenCode:    openCodeBackend{},
+	config.ProviderCommandCode: commandCodeBackend{},
+	config.ProviderOpenDesign:  openDesignBackend{},
+}
+
+// backendFor returns the Backend for a provider. Unknown kinds use the
+// OpenCode (generic) behaviour, as the switches did before.
+func backendFor(kind config.ProviderKind) Backend {
+	if b, ok := backends[kind]; ok {
+		return b
+	}
+	return backends[config.ProviderOpenCode]
 }
