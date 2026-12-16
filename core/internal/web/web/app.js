@@ -3510,7 +3510,8 @@
 
   function userRow(u) {
     var bits = [];
-    if (!u.lastSeen) bits.push('never used');
+    // Go's zero time ("0001-01-01T00:00:00Z") means "not seen since start".
+    if (!u.lastSeen || u.lastSeen.indexOf('0001-01-01') === 0) bits.push('never used');
     else bits.push('last seen ' + fmtDateTime(u.lastSeen));
     bits.push('created ' + fmtDateTime(u.createdAt));
     if (u.monthlyBudget > 0) bits.push('budget ' + FMT.money(u.monthlyBudget) + '/mo');
@@ -5729,7 +5730,9 @@
       html += '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
         '<h3>No sign-ins are waiting</h3>' +
         '<p>On the other PC, run the connect command from Settings &rarr; opencode. It then shows up here.</p></div>';
-      if (code) {
+      // Right after approving this code it is no longer pending; the success
+      // note above already says so, so don't also call it expired.
+      if (code && !(approvedNotice && approvedNotice.code === code)) {
         html += '<p class="setting-note">The code ' + escapeHtml(code) + ' is not waiting. It may have expired (10 minutes) or been used already.</p>';
       }
       list.innerHTML = html;
