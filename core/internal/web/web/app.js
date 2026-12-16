@@ -159,7 +159,7 @@
   var CURRENT_VIEW = null;
 
   function currentRoute() {
-    var h = location.hash.replace(/^#\/?/, '');
+    var h = location.hash.replace(/^#\/?/, '').split('?')[0];
     // hasOwnProperty guard: #/constructor etc. would otherwise resolve to a
     // prototype function.
     if (!Object.prototype.hasOwnProperty.call(views, h)) return 'dashboard';
@@ -458,6 +458,7 @@
       showForceChangeModal(localStorage.getItem('goproxy.user') || '', api.getSession(), '');
     };
     state.toast = toast;
+    state.onSignin = signinToast;
 
     // --- state subscription: rerender current view + topbar ---
     // Two update modes (no more full-page flicker on every SSE event):
@@ -2116,6 +2117,7 @@
   registerView('routing', renderRoutingView);
   registerView('settings', renderSettingsView);
   registerView('models', renderModelsView);
+  registerView('opencode-approve', renderApproveView);
 
   // ------------------------------------------------------------------
   // Accounts (Phase 5): Providers + Users panes.
@@ -3521,8 +3523,10 @@
       '<div class="ar-main">' +
       '<div class="ar-title">' + escapeHtml(u.name) + (u.enabled ? '' : ' <span class="chip chip-grey">disabled</span>') + '</div>' +
       '<div class="ar-sub dt-sub">' + escapeHtml(bits.join(' \u00b7 ')) + '</div>' +
+      '<div class="ar-sub dt-sub oc-signins">opencode sign-ins: ' + (u.consoleSignins || 0) + '</div>' +
       '</div>' +
       '<div class="ar-actions">' +
+      (u.consoleSignins > 0 ? '<button class="btn btn-secondary btn-sm console-revoke" data-id="' + escapeHtml(u.id) + '">Revoke</button>' : '') +
       '<div class="kebab-wrap">' +
       '<button class="icon-btn kebab-btn" data-action="kebab" data-id="' + escapeHtml(u.id) + '" aria-label="User menu">' + icon('dots', 16) + '</button>' +
       '<div class="kebab-menu" hidden>' +
@@ -3543,6 +3547,11 @@
     var list = $('[data-role="user-list"]');
     if (!list) return;
     list.addEventListener('click', function (e) {
+      var rv = e.target.closest('.console-revoke');
+      if (rv) {
+        revokeConsoleSignins(rv.getAttribute('data-id'));
+        return;
+      }
       var btn = e.target.closest('.kebab-btn');
       if (!btn) return;
       toggleKebab(btn);
@@ -3571,6 +3580,25 @@
     });
 
     // Close kebab menus on outside click (global, wired once at boot).
+  }
+
+  // revokeConsoleSignins stops every opencode sign-in of a user at once.
+  function revokeConsoleSignins(id) {
+    var u = state.userById(id);
+    var name = u ? u.name : 'this user';
+    confirmDialog('Every opencode PC signed in as ' + name + ' stops working at once. They can sign in again with a new approval.', {
+      title: 'Revoke opencode sign-ins',
+      confirmLabel: 'Revoke',
+      danger: true
+    }).then(function (ok) {
+      if (!ok) return;
+      return api.post('/api/users/' + encodeURIComponent(id) + '/console-revoke').then(function () {
+        toast('opencode sign-ins revoked', 'success');
+        return state.refresh();
+      }).catch(function () {
+        toast('Revoke failed', 'error');
+      });
+    });
   }
 
   // patchUser PATCHes only the changed fields, then refreshes + toasts.
@@ -4204,6 +4232,28 @@
       '<a class="btn btn-secondary btn-sm" href="/api/openapi.json" target="_blank" rel="noopener">API description (OpenAPI)</a>' +
       '</div>');
 
+    // 11c. opencode: sign-in address, provider name, workspace, and the
+    // by-hand connect command (values from GET /api/settings via state).
+    var oc = state.opencode || {};
+    var ocDerived = 'http://' + location.hostname + ':' + proxyPort;
+    html += settingsCard('opencode', 'network', '<div class="setting-note">' +
+      'Lets opencode on other PCs on this network use GoProxy, without copying API keys. Approve each PC once.</div>' +
+      '<div class="setting-row"><div class="setting-label">Address opencode uses to reach GoProxy' +
+      '<span class="setting-sub">Leave empty to use ' + escapeHtml(ocDerived) + '</span></div>' +
+      '<div class="setting-control"><input type="url" class="field-input" id="set-oc-url" placeholder="' + escapeHtml(ocDerived) + '" value="' + escapeHtml(oc.publicURL || '') + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Provider name in opencode' +
+      '<span class="setting-sub">Lowercase letters, digits and dashes</span></div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-oc-provider" placeholder="goproxy" value="' + escapeHtml(oc.providerID || '') + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Workspace name</div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-oc-workspace" placeholder="GoProxy" value="' + escapeHtml(oc.workspaceName || '') + '"></div></div>' +
+      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-oc-save">' + icon('check', 13) + ' Save opencode settings</button></div>' +
+      '<div class="oc-connect"><div class="setting-label">Connect opencode by hand' +
+      '<span class="setting-sub">Run this in a terminal on the other PC</span></div>' +
+      '<div class="oc-command mono-hint" id="set-oc-command">Loading\u2026</div>' +
+      '<button class="btn btn-secondary btn-sm" id="set-oc-copy" disabled>' + icon('copy', 13) + ' Copy command</button></div>' +
+      '<div class="setting-row"><div class="setting-label">Sign-ins waiting for approval</div>' +
+      '<a class="btn btn-secondary btn-sm" href="#opencode-approve" id="set-oc-pending">Review sign-ins</a></div>');
+
     // 12. Core
     html += settingsCard('Core', 'gear', '<div class="dl-row">' +
       '<span class="dl-label">Core daemon</span>' +
@@ -4401,6 +4451,8 @@
         toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
       });
     }
+
+    wireOpencodeCard(saveSettings);
 
     // --- proxy port ---
     var portField = $('#set-proxy-port');
@@ -5347,6 +5399,7 @@
       '<th class="num">Cache $/1M</th>' +
       '<th class="num">Monthly</th>' +
       '<th>Routing</th>' +
+      '<th class="oc-col">Show in opencode</th>' +
       '</tr></thead><tbody>';
     rows.forEach(function (row) {
       html += modelRowHtml(row, d);
@@ -5376,6 +5429,7 @@
       '<th class="num">Output $/1M</th>' +
       '<th class="num">Cache $/1M</th>' +
       '<th class="num">Credits</th>' +
+      '<th class="oc-col">Show in opencode</th>' +
       '</tr></thead><tbody>';
     rows.forEach(function (row) {
       var e = row.members.od.entry || {};
@@ -5400,6 +5454,7 @@
         '<td class="num">' + cell('output') + '</td>' +
         '<td class="num">' + cell('cacheRead') + '</td>' +
         '<td class="num">' + escapeHtml(mult) + pub + '</td>' +
+        ocCellHtml(row) +
         '</tr>';
     });
     html += '</tbody></table></div>';
@@ -5461,6 +5516,7 @@
 
     var hintText = hasPrice ? hint : hint + ' · no public pricing';
     html += '<td class="hint-cell">' + escapeHtml(hintText) + '</td>';
+    html += ocCellHtml(row);
     html += '</tr>';
     return html;
   }
@@ -5492,6 +5548,243 @@
     $$('.price-table tbody tr[data-model]').forEach(function (row) {
       row.addEventListener('click', function () {
         openModelDetail(row.getAttribute('data-model'), row.getAttribute('data-pane'));
+      });
+    });
+
+    // The Show-in-opencode cell never opens the model detail dialog.
+    $$('#view .oc-col').forEach(function (cell) {
+      cell.addEventListener('click', function (e) { e.stopPropagation(); });
+    });
+    $$('#view .oc-toggle').forEach(function (box) {
+      box.addEventListener('change', function () {
+        toggleOcModels(JSON.parse(box.getAttribute('data-ids') || '[]'), box.checked);
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // opencode: Show in opencode, approve view, sign-in toast
+  // ------------------------------------------------------------------
+  // ocRowIds: the ids opencode would see for a Models row: the OpenCode id, the
+  // Command Code id (commandcode/<slug>) and the Open-Design id (open-design/<id>).
+  function ocRowIds(row) {
+    var m = row.members;
+    var ids = [];
+    if (m.oc) ids.push(m.oc.id);
+    if (m.cc) ids.push('commandcode/' + m.cc.slug);
+    if (m.od) ids.push('open-design/' + m.od.id);
+    return ids;
+  }
+
+  // ocAllIds: every id opencode could be offered, in catalog order.
+  function ocAllIds() {
+    var d = state.data || {};
+    var ids = [];
+    (d.models || []).forEach(function (m) { if (String(m).indexOf('embed') < 0) ids.push(m); });
+    (d.commandCatalog || []).forEach(function (e) { if (e && e.slug) ids.push('commandcode/' + e.slug); });
+    (d.openDesignModels || []).forEach(function (e) { if (e && e.id) ids.push('open-design/' + e.id); });
+    return ids;
+  }
+
+  // ocShown: whether opencode is offered this id. Until the owner first chooses
+  // (modelsSet false) every model is offered.
+  function ocShown(id) {
+    var oc = state.opencode || {};
+    if (!oc.modelsSet) return true;
+    return (oc.models || []).indexOf(id) >= 0;
+  }
+
+  function ocCellHtml(row) {
+    var ids = ocRowIds(row);
+    var on = ids.length > 0 && ids.every(ocShown);
+    return '<td class="num oc-col"><label class="oc-check"><input type="checkbox" class="oc-toggle"' +
+      (on ? ' checked' : '') + ' data-ids="' + escapeHtml(JSON.stringify(ids)) +
+      '" aria-label="Show in opencode"></label></td>';
+  }
+
+  // toggleOcModels saves the Show-in-opencode list. The first change writes the
+  // full list of offered ids with modelsSet true.
+  function toggleOcModels(ids, on) {
+    var oc = state.opencode || {};
+    var current = ocAllIds().filter(ocShown);
+    var next;
+    if (on) {
+      next = current.concat(ids.filter(function (i) { return current.indexOf(i) < 0; }));
+    } else {
+      next = current.filter(function (i) { return ids.indexOf(i) < 0; });
+    }
+    api.put('/api/settings', {
+      opencode: {
+        publicURL: oc.publicURL || '',
+        providerID: oc.providerID || '',
+        workspaceName: oc.workspaceName || '',
+        models: next,
+        modelsSet: true
+      }
+    }).then(function () {
+      return state.refresh();
+    }).then(function () {
+      toast('Saved', 'success');
+    }).catch(function (err) {
+      toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+      state.refreshQuiet();
+    });
+  }
+
+  // wireOpencodeCard binds the Settings → opencode card: save, the by-hand
+  // command (with Copy) and the pending sign-in count.
+  function wireOpencodeCard(saveSettings) {
+    var save = $('#set-oc-save');
+    if (save) save.addEventListener('click', function () {
+      var cur = state.opencode || {};
+      saveSettings({
+        opencode: {
+          publicURL: $('#set-oc-url').value.trim(),
+          providerID: $('#set-oc-provider').value.trim(),
+          workspaceName: $('#set-oc-workspace').value.trim(),
+          models: cur.models || [],
+          modelsSet: !!cur.modelsSet
+        }
+      });
+    });
+
+    var cmd = $('#set-oc-command');
+    if (cmd) api.get('/api/opencode/connect', { quiet: true }).then(function (res) {
+      if (!$('#set-oc-command')) return;
+      cmd.textContent = (res && res.command) || 'Not available';
+      var copy = $('#set-oc-copy');
+      if (copy && res && res.command) copy.disabled = false;
+    }).catch(function () {
+      if ($('#set-oc-command')) $('#set-oc-command').textContent = 'Not available';
+    });
+    var copyBtn = $('#set-oc-copy');
+    if (copyBtn) copyBtn.addEventListener('click', function () {
+      copyText($('#set-oc-command').textContent).then(function () {
+        toast('Copied', 'success');
+      }).catch(function () {
+        toast('Copy failed', 'error');
+      });
+    });
+
+    var pendingLink = $('#set-oc-pending');
+    if (pendingLink) api.get('/api/opencode/signins', { quiet: true }).then(function (res) {
+      var n = ((res && res.pending) || []).length;
+      if ($('#set-oc-pending')) $('#set-oc-pending').textContent = n ? 'Review sign-ins (' + n + ' waiting)' : 'Review sign-ins (none waiting)';
+    }).catch(function () {});
+  }
+
+  // signinToast: a new opencode sign-in waits for approval (SSE event).
+  function signinToast(ev) {
+    var el = document.createElement('div');
+    el.className = 'toast toast-info';
+    var href = '#opencode-approve?code=' + encodeURIComponent(ev.userCode || '');
+    el.innerHTML = icon('bolt', 16) + '<span>opencode on ' + escapeHtml(ev.ip || 'another PC') +
+      ' wants to sign in</span> <a class="toast-link" href="' + escapeHtml(href) + '">Review</a>';
+    toastStack.appendChild(el);
+    setTimeout(function () {
+      el.classList.add('toast-out');
+      setTimeout(function () { el.remove(); }, 250);
+    }, 12000);
+    if (CURRENT_VIEW === 'opencode-approve') renderView(false);
+  }
+
+  // signinCodeFromHash reads ?code=XXXX-XXXX from #opencode-approve?code=...
+  function signinCodeFromHash() {
+    var q = location.hash.split('?')[1] || '';
+    var m = /(?:^|&)code=([^&]*)/.exec(q);
+    return m ? decodeURIComponent(m[1]).trim().toUpperCase() : '';
+  }
+
+  // Approval outcome kept across the re-renders that follow the approve call,
+  // so the success message stays on screen after the sign-in leaves the list.
+  var approvedNotice = null;
+
+  // renderApproveView: the approve view (#opencode-approve?code=XXXX-XXXX).
+  function renderApproveView() {
+    var code = signinCodeFromHash();
+    var titleEl = $('#topbar-title');
+    if (titleEl) titleEl.textContent = 'Approve opencode sign-in';
+    viewEl.innerHTML = '<div class="view-header"><div><h2>Approve opencode sign-in</h2>' +
+      '<p class="view-sub">Another PC running opencode asks to use GoProxy. Approve only a PC you set up yourself.</p>' +
+      '</div></div><div id="oc-approve-list"><div class="setting-sub">Loading\u2026</div></div>';
+    api.get('/api/opencode/signins').then(function (res) {
+      paintApprove(res || {}, code);
+    }).catch(function () {
+      var list = $('#oc-approve-list');
+      if (list) list.innerHTML = '<div class="error-state"><p>Could not load the sign-ins. Check the connection and try again.</p></div>';
+    });
+  }
+
+  function paintApprove(res, code) {
+    var list = $('#oc-approve-list');
+    if (!list) return;
+    var pending = res.pending || [];
+    var users = res.users || [];
+    var html = '';
+    if (approvedNotice && approvedNotice.code !== code) approvedNotice = null;
+    if (approvedNotice && !pending.some(function (p) { return p.userCode === approvedNotice.code; })) {
+      html += '<div class="setting-note oc-approved">' + escapeHtml(approvedNotice.text) + '</div>';
+    }
+    if (!pending.length) {
+      html += '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
+        '<h3>No sign-ins are waiting</h3>' +
+        '<p>On the other PC, run the connect command from Settings &rarr; opencode. It then shows up here.</p></div>';
+      if (code) {
+        html += '<p class="setting-note">The code ' + escapeHtml(code) + ' is not waiting. It may have expired (10 minutes) or been used already.</p>';
+      }
+      list.innerHTML = html;
+      return;
+    }
+    pending.forEach(function (p) {
+      var newName = 'opencode on ' + (p.ip || 'unknown address');
+      var exists = users.filter(function (u) { return u.name === newName; })[0];
+      var opts = users.map(function (u) {
+        return '<option value="' + escapeHtml(u.id) + '"' + (exists && exists.id === u.id ? ' selected' : '') + '>' + escapeHtml(u.name) + '</option>';
+      });
+      opts.push('<option value="__new__"' + (exists ? '' : ' selected') + '>New user: ' + escapeHtml(newName) + '</option>');
+      html += '<div class="settings-card oc-pending' + (p.userCode === code ? ' oc-pending-match' : '') +
+        '" data-code="' + escapeHtml(p.userCode) + '" data-ip="' + escapeHtml(p.ip || '') + '">' +
+        '<h3>Code <span class="oc-code">' + escapeHtml(p.userCode) + '</span></h3>' +
+        '<div class="dl-row"><span class="dl-label">Address</span><span class="dl-value mono">' + escapeHtml(p.ip || 'unknown') + '</span></div>' +
+        '<div class="dl-row"><span class="dl-label">Client</span><span class="dl-value">' + escapeHtml(p.userAgent || 'unknown') + '</span></div>' +
+        '<div class="dl-row"><span class="dl-label">Waiting</span><span class="dl-value">' + escapeHtml(timeAgo(p.created) || 'just now') + '</span></div>' +
+        '<div class="setting-row"><div class="setting-label">Use this for</div>' +
+        '<div class="setting-control"><div class="select-wrap"><select class="field-select oc-user" aria-label="Use this for">' +
+        opts.join('') + '</select></div></div></div>' +
+        '<div class="oc-actions"><button class="btn btn-primary btn-sm oc-approve">' + icon('check', 13) + ' Approve</button>' +
+        '<button class="btn btn-secondary btn-sm oc-deny">Deny</button></div>' +
+        '<div class="setting-note oc-result" hidden></div></div>';
+    });
+    list.innerHTML = html;
+
+    $$('.oc-pending', list).forEach(function (card) {
+      var userCode = card.getAttribute('data-code');
+      var ip = card.getAttribute('data-ip') || 'unknown address';
+      var result = $('.oc-result', card);
+      $('.oc-approve', card).addEventListener('click', function () {
+        var pick = $('.oc-user', card).value;
+        var body = { userCode: userCode };
+        if (pick === '__new__') body.newUserName = 'opencode on ' + ip;
+        else body.userID = pick;
+        var text = 'Approved. opencode on that PC is now signed in to GoProxy.';
+        api.post('/api/opencode/signins/approve', body).then(function () {
+          approvedNotice = { code: userCode, text: text };
+          toast(text, 'success');
+          state.refreshQuiet();
+          renderApproveView();
+        }).catch(function (err) {
+          result.textContent = (err && err.data && err.data.error) || 'Approve failed';
+          result.hidden = false;
+        });
+      });
+      $('.oc-deny', card).addEventListener('click', function () {
+        api.post('/api/opencode/signins/deny', { userCode: userCode }).then(function () {
+          toast('Sign-in denied', 'info');
+          renderApproveView();
+        }).catch(function (err) {
+          result.textContent = (err && err.data && err.data.error) || 'Deny failed';
+          result.hidden = false;
+        });
       });
     });
   }

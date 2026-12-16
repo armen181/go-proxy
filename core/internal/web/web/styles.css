@@ -2318,3 +2318,20 @@ input[type="range"].range::-moz-range-thumb {
 .warn-banner { border: 1px solid rgba(217, 119, 6, 0.45); background: rgba(217, 119, 6, 0.08); border-radius: 10px; padding: 12px 14px; margin: 0 0 16px; }
 .warn-banner .warn-title { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 6px; }
 .warn-banner .warn-line { margin: 4px 0; font-size: 13px; word-break: break-word; }
+
+/* opencode: Show in opencode column, Settings card, approve view */
+.oc-col { text-align: center; white-space: nowrap; }
+.oc-check { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; cursor: pointer; }
+.oc-check input { width: 18px; height: 18px; cursor: pointer; }
+.oc-connect { margin-top: 12px; }
+.oc-command { word-break: break-all; white-space: pre-wrap; margin: 6px 0 8px; }
+.oc-code { font-family: ui-monospace, monospace; letter-spacing: .08em; font-weight: 600; }
+.oc-pending-match { outline: 2px solid #1565C0; outline-offset: 2px; }
+.oc-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.oc-approved { color: var(--green); margin-bottom: 12px; }
+.toast-link { color: #93C5FD; text-decoration: underline; margin-left: 4px; }
+@media (max-width: 720px) {
+  .oc-actions .btn { flex: 1 1 auto; min-height: 44px; }
+  .oc-connect .btn, #set-oc-save { width: 100%; min-height: 44px; }
+  .oc-col { white-space: normal; }
+}

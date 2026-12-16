@@ -148,7 +148,7 @@
       var es = null;
       var timer = null;
       var names = ['state', 'request.done', 'quota.updated', 'account.state', 'route.changed',
-        'config.changed', 'models.refreshed', 'all.limited', 'cache.blocked'];
+        'config.changed', 'models.refreshed', 'all.limited', 'cache.blocked', 'opencode.signin.pending'];
 
       function schedule(ms) {
         if (closed) return;
