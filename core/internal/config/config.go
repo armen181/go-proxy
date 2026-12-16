@@ -133,6 +133,9 @@ type User struct {
 	// DeniedModels blocks these models regardless of AllowedModels
 	// (normalized match; denied wins over allowed).
 	DeniedModels []string `json:"deniedModels,omitempty"`
+	// ConsoleTokens are the opencode sign-in credentials issued to this user
+	// (hashes only, newest last).
+	ConsoleTokens []ConsoleToken `json:"consoleTokens,omitempty"`
 }
 
 // RoutingRule pins a model (or "*" for the wildcard rule) to an ordered
@@ -205,6 +208,9 @@ type Settings struct {
 	// PeakHours overrides the peak-hour schedule used by "Pause in peak
 	// hours" (nil = DeepSeek: Mon–Fri 01:00–04:00 and 06:00–10:00 UTC).
 	PeakHours *PeakHoursSettings `json:"peakHours,omitempty"`
+	// Opencode tunes how opencode sees GoProxy (sign-in address, provider
+	// name, workspace name, models shown in opencode).
+	Opencode OpencodeSettings `json:"opencode"`
 	// ResponseCache enables the local response cache: identical non-streaming
 	// requests are served from memory instead of being re-billed upstream
 	// (default OFF — opt-in).
@@ -1136,6 +1142,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("user %q has empty token hash", u.ID)
 		}
 	}
+	if err := c.Settings.Opencode.validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1346,7 +1355,9 @@ func cloneConfig(c *Config) *Config {
 	for i := range cp.Users {
 		cp.Users[i].AllowedModels = append([]string(nil), c.Users[i].AllowedModels...)
 		cp.Users[i].DeniedModels = append([]string(nil), c.Users[i].DeniedModels...)
+		cp.Users[i].ConsoleTokens = append([]ConsoleToken(nil), c.Users[i].ConsoleTokens...)
 	}
+	cp.Settings.Opencode.Models = append([]string(nil), c.Settings.Opencode.Models...)
 	cp.Settings.AllowedHosts = append([]string(nil), c.Settings.AllowedHosts...)
 	cp.Settings.RedactPatterns = append([]string(nil), c.Settings.RedactPatterns...)
 	cp.Settings.WebhookEvents = append([]string(nil), c.Settings.WebhookEvents...)
