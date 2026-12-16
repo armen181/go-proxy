@@ -2561,4 +2561,7 @@ label[for="mcp-client"] { margin-top: 14px; }
     row-gap: 0;
     margin-bottom: var(--acct-gap);
   }
+  /* The tracks align the bars; pushed to the bottom, a card with two bars would
+     start lower than its neighbour with three. */
+  .account-grid .account-bars, .grp-members-grid .account-bars { margin-top: 0; }
 }
