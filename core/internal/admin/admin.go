@@ -20,6 +20,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/netguard"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
@@ -64,6 +65,9 @@ type Options struct {
 	Sessions     *sessions.Registry
 	PeakSchedule func() peak.Schedule
 	Live         *config.LiveConfig
+	// Machines is the remote PC registry (Remote PCs menu). Nil: the
+	// /api/machines routes answer 503.
+	Machines *machines.Service
 	// Proxy is the proxy server, wired so admin replays (M2) can re-forward a
 	// captured body through the normal proxy path. May be nil (replay then
 	// returns 503).
@@ -209,6 +213,13 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/opencode/signins/deny", s.authWeb(s.handleOpencodeDeny))
 	mux.HandleFunc("/api/opencode/connect", s.authWeb(s.handleOpencodeConnect))
 	mux.HandleFunc("/api/users/{id}/console-revoke", s.authWeb(s.handleConsoleRevoke))
+	// Remote PCs: reads take device tokens too; every write needs a web login.
+	mux.HandleFunc("/api/machines", s.machinesRoute(s.handleMachinesList, s.handleMachineAdd))
+	mux.HandleFunc("/api/machines/ssh-key", s.auth(s.handleMachinesSSHKey))
+	mux.HandleFunc("/api/machines/{id}", s.machinesRoute(s.handleMachineGet, s.handleMachineWrite))
+	mux.HandleFunc("/api/machines/{id}/hostkey", s.authWeb(s.handleMachineHostKey))
+	mux.HandleFunc("/api/machines/{id}/install-key", s.authWeb(s.handleMachineInstallKey))
+	mux.HandleFunc("/api/machines/{id}/check", s.authWeb(s.handleMachineCheck))
 	mux.HandleFunc("/api/stats", s.auth(s.handleStats))
 	mux.HandleFunc("/api/stats/timeseries", s.auth(s.handleStatsTimeseries))
 	mux.HandleFunc("/api/stats/series", s.auth(s.handleStatsSeries))

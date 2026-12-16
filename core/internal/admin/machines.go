@@ -1,0 +1,339 @@
+package admin
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/machines"
+	"github.com/goproxy/goproxy-core/internal/proxy"
+)
+
+// machineJSON is a remote PC as the API shows it. The pinned host key line is
+// left out; the fingerprint is what the user compares.
+type machineJSON struct {
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	Host        string          `json:"host"`
+	Port        int             `json:"port"`
+	User        string          `json:"user"`
+	AddedAt     string          `json:"addedAt"`
+	Confirmed   bool            `json:"confirmed"`
+	Fingerprint string          `json:"fingerprint,omitempty"`
+	PendingKey  *pendingKeyJSON `json:"pendingKey,omitempty"`
+	Status      statusJSON      `json:"status"`
+}
+
+type pendingKeyJSON struct {
+	Fingerprint string `json:"fingerprint"`
+	Changed     bool   `json:"changed"`
+}
+
+type statusJSON struct {
+	Online           bool       `json:"online"`
+	Checked          *time.Time `json:"checked,omitempty"`
+	Error            string     `json:"error,omitempty"`
+	OS               string     `json:"os,omitempty"`
+	Arch             string     `json:"arch,omitempty"`
+	OSVersion        string     `json:"osVersion,omitempty"`
+	OpencodePath     string     `json:"opencodePath,omitempty"`
+	OpencodeVersion  string     `json:"opencodeVersion,omitempty"`
+	OpencodeUntested bool       `json:"opencodeUntested"`
+}
+
+type activityJSON struct {
+	Time   time.Time `json:"time"`
+	Action string    `json:"action"`
+	Result string    `json:"result"`
+	Detail string    `json:"detail,omitempty"`
+}
+
+func machineView(v machines.View) machineJSON {
+	m := machineJSON{
+		ID: v.ID, Name: v.Name, Host: v.Host, Port: v.Port, User: v.User,
+		AddedAt: v.AddedAt, Confirmed: v.Confirmed, Fingerprint: v.Fingerprint,
+		Status: statusOf(v.Status),
+	}
+	if v.PendingKey != nil {
+		m.PendingKey = &pendingKeyJSON{Fingerprint: v.PendingKey.Fingerprint, Changed: v.PendingKey.Changed}
+	}
+	return m
+}
+
+func statusOf(st machines.Status) statusJSON {
+	out := statusJSON{
+		Online: st.Online, Error: st.Error, OS: st.OS, Arch: st.Arch,
+		OSVersion: st.OSVersion, OpencodePath: st.OpencodePath,
+		OpencodeVersion: st.OpencodeVersion, OpencodeUntested: st.OpencodeUntested,
+	}
+	if !st.Checked.IsZero() {
+		c := st.Checked
+		out.Checked = &c
+	}
+	return out
+}
+
+// machinesDisabled answers the Remote PCs routes when no service is wired.
+func (s *Server) machinesDisabled(w http.ResponseWriter) bool {
+	if s.opts.Machines == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "remote PCs disabled"})
+		return true
+	}
+	return false
+}
+
+// machinesRoute sends reads through auth (device tokens allowed) and every
+// other method through authWeb (operator token or web session only).
+func (s *Server) machinesRoute(read, write http.HandlerFunc) http.HandlerFunc {
+	readAuth, writeAuth := s.auth(read), s.authWeb(write)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			readAuth(w, r)
+			return
+		}
+		writeAuth(w, r)
+	}
+}
+
+// machineErr answers a failed service call. The service texts are fixed and
+// safe to show; they never contain secrets.
+func machineErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, machines.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "machine not found"})
+		return
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+}
+
+// publishMachine tells SSE clients that this PC changed.
+func (s *Server) publishMachine(id string) {
+	if s.opts.Bus == nil {
+		return
+	}
+	s.opts.Bus.Publish(proxy.Event{Type: proxy.EventMachineUpdated, MachineID: id})
+}
+
+func methodNotAllowed(w http.ResponseWriter, allow string) {
+	w.Header().Set("Allow", allow)
+	writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+}
+
+// handleMachinesList implements GET: every PC and GoProxy's public key.
+func (s *Server) handleMachinesList(w http.ResponseWriter, r *http.Request) {
+	if s.machinesDisabled(w) {
+		return
+	}
+	key, err := s.opts.Machines.PublicKey()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not read GoProxy key"})
+		return
+	}
+	list := s.opts.Machines.List()
+	out := make([]machineJSON, 0, len(list))
+	for _, v := range list {
+		out = append(out, machineView(v))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"machines": out, "publicKey": key})
+}
+
+// handleMachineAdd implements POST {name, host, port, user}.
+func (s *Server) handleMachineAdd(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+		Host string `json:"host"`
+		Port int    `json:"port"`
+		User string `json:"user"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	v, err := s.opts.Machines.Add(r.Context(), body.Name, body.Host, body.Port, body.User)
+	if err != nil {
+		machineErr(w, err)
+		return
+	}
+	s.publishMachine(v.ID)
+	writeJSON(w, http.StatusCreated, map[string]any{"machine": machineView(v)})
+}
+
+// handleMachinesSSHKey implements GET: the authorized_keys line and a shell
+// command that installs it on a PC by hand.
+func (s *Server) handleMachinesSSHKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	key, err := s.opts.Machines.PublicKey()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not read GoProxy key"})
+		return
+	}
+	quoted := "'" + strings.ReplaceAll(key, "'", `'\''`) + "'"
+	command := "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo " + quoted +
+		" >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+	writeJSON(w, http.StatusOK, map[string]any{"publicKey": key, "command": command})
+}
+
+// handleMachineGet implements GET: one PC and its activity log, newest first.
+func (s *Server) handleMachineGet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	id := r.PathValue("id")
+	v, ok := s.opts.Machines.Get(id)
+	if !ok {
+		machineErr(w, machines.ErrNotFound)
+		return
+	}
+	acts := s.opts.Machines.Activity(id)
+	log := make([]activityJSON, 0, len(acts))
+	for _, a := range acts {
+		log = append(log, activityJSON{Time: a.Time, Action: a.Action, Result: a.Result, Detail: a.Detail})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"machine": machineView(v), "activity": log})
+}
+
+// handleMachineWrite dispatches PATCH (rename) and DELETE (forget) for one PC.
+func (s *Server) handleMachineWrite(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPatch:
+		s.handleMachineRename(w, r)
+	case http.MethodDelete:
+		s.handleMachineRemove(w, r)
+	default:
+		methodNotAllowed(w, "GET, PATCH, DELETE")
+	}
+}
+
+// handleMachineRename implements PATCH {name}.
+func (s *Server) handleMachineRename(w http.ResponseWriter, r *http.Request) {
+	if s.machinesDisabled(w) {
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.opts.Machines.Rename(id, body.Name); err != nil {
+		machineErr(w, err)
+		return
+	}
+	s.publishMachine(id)
+	v, _ := s.opts.Machines.Get(id)
+	writeJSON(w, http.StatusOK, map[string]any{"machine": machineView(v)})
+}
+
+// handleMachineRemove implements DELETE ?removeKey=1. With removeKey GoProxy's
+// line is taken out of the PC's authorized_keys first.
+func (s *Server) handleMachineRemove(w http.ResponseWriter, r *http.Request) {
+	if s.machinesDisabled(w) {
+		return
+	}
+	id := r.PathValue("id")
+	removeKey := r.URL.Query().Get("removeKey") == "1"
+	err := s.opts.Machines.Remove(r.Context(), id, removeKey)
+	s.publishMachine(id)
+	if err != nil {
+		machineErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleMachineHostKey implements POST {fingerprint}: pins the host key the PC
+// presented, after the user compared its fingerprint.
+func (s *Server) handleMachineHostKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	var body struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	id := r.PathValue("id")
+	err := s.opts.Machines.ConfirmHostKey(id, body.Fingerprint)
+	s.publishMachine(id)
+	if err != nil {
+		machineErr(w, err)
+		return
+	}
+	v, _ := s.opts.Machines.Get(id)
+	writeJSON(w, http.StatusOK, map[string]any{"machine": machineView(v)})
+}
+
+// handleMachineInstallKey implements POST {password}. The password is read
+// from this body once, used for one login and never stored, logged or echoed.
+// A malformed body gets a fixed message, so the decoder never echoes it.
+func (s *Server) handleMachineInstallKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	id := r.PathValue("id")
+	err := s.opts.Machines.InstallKey(r.Context(), id, body.Password)
+	body.Password = ""
+	s.publishMachine(id)
+	if err != nil {
+		machineErr(w, err)
+		return
+	}
+	v, _ := s.opts.Machines.Get(id)
+	writeJSON(w, http.StatusOK, map[string]any{"machine": machineView(v)})
+}
+
+// handleMachineCheck implements POST: connects with the key, runs the status
+// script and returns the result.
+func (s *Server) handleMachineCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	id := r.PathValue("id")
+	if _, ok := s.opts.Machines.Get(id); !ok {
+		machineErr(w, machines.ErrNotFound)
+		return
+	}
+	st := s.opts.Machines.Check(r.Context(), id)
+	s.publishMachine(id)
+	writeJSON(w, http.StatusOK, map[string]any{"status": statusOf(st)})
+}
