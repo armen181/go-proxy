@@ -1,0 +1,4 @@
+{"time":"2026-12-15T10:00:00Z","model":"m1","status":200,"latencyMs":10}
+{"time":"2026-12-15T10:00:01Z","model":"m2","status":200,"latencyMs":11}
+{"time":"2026-12-15T10:00:02Z","model":"m3","status":429,"latencyMs":12}
+{"time":"2026-12-15T10:00:03Z","model":"m4","stat

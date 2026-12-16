@@ -37,6 +37,9 @@ type Options struct {
 	// VisionCapable reports whether a normalized bare model id can see images.
 	// When nil, nothing is vision-capable (all text-only models bridged).
 	VisionCapable func(bareModel string) bool
+	// VisionCapableRoute, when set, takes precedence over VisionCapable and
+	// receives the full route model (provider-scoped answer).
+	VisionCapableRoute func(routeModel string) bool
 	// Cache is the persistent evidence record cache (may be nil — reads then
 	// always call the engine). Production wiring sets NewRecordCache() so an
 	// image+question is read (and billed) once, not every turn (R4.1).
@@ -58,6 +61,7 @@ func NewBridge(o Options) *Bridge {
 		b.Local = &LocalVision{BaseURL: o.Local.BaseURL, Model: o.Local.Model}
 	}
 	b.Capability = o.VisionCapable
+	b.CapabilityRoute = o.VisionCapableRoute
 	if o.Accounts != nil {
 		b.Reader = NewReader(o.Client, o.Command, o.Accounts)
 		b.RankedVision = rankedVisionWithProvider(o.Accounts, o.VisionCapable, o.Provider, o.VisionModel)
@@ -70,21 +74,6 @@ func NewBridge(o Options) *Bridge {
 		}
 	}
 	return b
-}
-
-// rankedVision returns the ranked chain of vision-capable enabled accounts
-// (cheapest first, up to 3). Ranking uses the cheap-tier hint regex on the
-// model id, mirroring codex-router's engineCostRank; ties keep the registry
-// order (stable sort).
-//
-// Provider-aware: every enabled account maps to the cheapest vision-capable
-// model (from knownVisionModels filtered by capable), not to a name guess.
-// A name-based override is kept only when the account name explicitly mentions
-// a known vision model that is also capable — otherwise the name is ignored
-// (live accounts are command.181 / akna / hovhannis, so name-guessing always
-// returned "" and the bridge stripped).
-func rankedVision(reg *accounts.Registry, capable func(bareModel string) bool) func() []Engine {
-	return rankedVisionWithProvider(reg, capable, "", "")
 }
 
 // rankedVisionWithProvider is provider-affine: when preferredProvider != ""

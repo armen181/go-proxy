@@ -22,9 +22,15 @@ import (
 // Retention is how long an idle session stays listed.
 const Retention = 25 * time.Hour
 
+// KeepFor is how long a session (and its name) is kept after its last
+// request, so statistics can name sessions over a 7-day window.
+const KeepFor = 14 * 24 * time.Hour
+
 const (
 	maxPromptName = 60
 	maxTitle      = 100
+	// maxPromptFull caps the full first prompt kept for the title dialog.
+	maxPromptFull = 2000
 )
 
 // Request is one proxied request of a session.
@@ -45,21 +51,23 @@ type Request struct {
 
 // View is a session as shown in the UI.
 type View struct {
-	ID           string    `json:"id"`
-	ParentID     string    `json:"parentId,omitempty"`
-	Name         string    `json:"name"`
-	Title        string    `json:"title,omitempty"`
-	FirstPrompt  string    `json:"firstPrompt,omitempty"`
-	Model        string    `json:"model,omitempty"`
-	Account      string    `json:"account,omitempty"`
-	FirstSeen    time.Time `json:"firstSeen"`
-	LastSeen     time.Time `json:"lastSeen"`
-	Requests     int       `json:"requests"`
-	InputTokens  int       `json:"inputTokens"`
-	CachedTokens int       `json:"cachedTokens"`
-	OutputTokens int       `json:"outputTokens"`
-	PausePeak    bool      `json:"pausePeak"`
-	ResumedUntil time.Time `json:"resumedUntil,omitempty"`
+	ID          string `json:"id"`
+	ParentID    string `json:"parentId,omitempty"`
+	Name        string `json:"name"`
+	Title       string `json:"title,omitempty"`
+	FirstPrompt string `json:"firstPrompt,omitempty"`
+	// FirstPromptFull is the first prompt up to 2000 runes (for the title dialog).
+	FirstPromptFull string    `json:"firstPromptFull,omitempty"`
+	Model           string    `json:"model,omitempty"`
+	Account         string    `json:"account,omitempty"`
+	FirstSeen       time.Time `json:"firstSeen"`
+	LastSeen        time.Time `json:"lastSeen"`
+	Requests        int       `json:"requests"`
+	InputTokens     int       `json:"inputTokens"`
+	CachedTokens    int       `json:"cachedTokens"`
+	OutputTokens    int       `json:"outputTokens"`
+	PausePeak       bool      `json:"pausePeak"`
+	ResumedUntil    time.Time `json:"resumedUntil,omitempty"`
 	// LastPaused is the last attempt held back for peak hours.
 	LastPaused time.Time `json:"lastPaused,omitempty"`
 	// PauseWindows are this session's own pause hours (UTC); empty = the
@@ -77,6 +85,43 @@ type Registry struct {
 	path     string
 	sessions map[string]*session
 	dirty    bool
+	// defaultPause, when set, decides whether a new root session starts with
+	// "Pause in peak hours" on.
+	defaultPause func() bool
+	// flushEvery is the interval set by SetFlushInterval; flushSet tells that
+	// it was set, so RunFlusher's own argument no longer overrides it.
+	flushEvery time.Duration
+	flushSet   bool
+	// flushWake tells a running RunFlusher that the interval changed.
+	flushWake chan struct{}
+}
+
+// SetFlushInterval sets how often a running (or the next) RunFlusher writes
+// the registry. 0 means only at stop; the final write at stop always happens.
+// It takes effect at once on a running flusher.
+func (r *Registry) SetFlushInterval(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.flushEvery = d
+	r.flushSet = true
+	if r.flushWake == nil {
+		r.flushWake = make(chan struct{}, 1)
+	}
+	select {
+	case r.flushWake <- struct{}{}:
+	default:
+	}
+}
+
+// SetDefaultPause sets the function that tells whether new root sessions
+// start paused. Existing sessions are never changed by it.
+func (r *Registry) SetDefaultPause(f func() bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.defaultPause = f
 }
 
 // New returns a registry persisted at path ("" = memory only), loading any
@@ -109,6 +154,9 @@ func (r *Registry) Observe(q Request) {
 	s := r.sessions[q.ID]
 	if s == nil {
 		s = &session{View: View{ID: q.ID, FirstSeen: q.Time}}
+		if q.ParentID == "" && r.defaultPause != nil && r.defaultPause() {
+			s.PausePeak = true
+		}
 		r.sessions[q.ID] = s
 	}
 	if q.ParentID != "" {
@@ -116,6 +164,7 @@ func (r *Registry) Observe(q Request) {
 	}
 	if s.FirstPrompt == "" && q.FirstPrompt != "" {
 		s.FirstPrompt = shortPrompt(q.FirstPrompt)
+		s.FirstPromptFull = fullPrompt(q.FirstPrompt)
 	}
 	if q.Model != "" {
 		s.Model = q.Model
@@ -297,13 +346,13 @@ func (r *Registry) List(now time.Time) []View {
 	return out
 }
 
-// Flush prunes sessions idle longer than Retention and writes the registry
+// Flush prunes sessions idle longer than KeepFor and writes the registry
 // (atomically) when it changed.
 func (r *Registry) Flush() error {
 	r.mu.Lock()
 	now := time.Now()
 	for id, s := range r.sessions {
-		if now.Sub(s.LastSeen) > Retention {
+		if now.Sub(s.LastSeen) > KeepFor {
 			delete(r.sessions, id)
 			r.dirty = true
 		}
@@ -327,32 +376,66 @@ func (r *Registry) Flush() error {
 		return err
 	}
 	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
+		_ = os.Remove(tmp.Name())
 		return err
 	}
 	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
-		os.Remove(tmp.Name())
+		_ = os.Remove(tmp.Name())
 		return err
 	}
 	return os.Rename(tmp.Name(), r.path)
 }
 
-// RunFlusher flushes every interval until stop is closed (and once at stop).
+// RunFlusher flushes every interval until stop is closed, and once more at
+// stop. every is the starting interval unless SetFlushInterval was called; a
+// later SetFlushInterval changes the running flusher.
 func (r *Registry) RunFlusher(stop <-chan struct{}, every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
+	r.mu.Lock()
+	if !r.flushSet {
+		r.flushEvery = every
+	}
+	if r.flushWake == nil {
+		r.flushWake = make(chan struct{}, 1)
+	}
+	wake := r.flushWake
+	interval := r.flushEvery
+	r.mu.Unlock()
+
+	var tick <-chan time.Time
+	var t *time.Ticker
+	reset := func(d time.Duration) {
+		if t != nil {
+			t.Stop()
+			t, tick = nil, nil
+		}
+		if d > 0 {
+			t = time.NewTicker(d)
+			tick = t.C
+		}
+	}
+	reset(interval)
+	defer func() {
+		if t != nil {
+			t.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-stop:
 			_ = r.Flush()
 			return
-		case <-t.C:
+		case <-tick:
 			_ = r.Flush()
+		case <-wake:
+			r.mu.Lock()
+			d := r.flushEvery
+			r.mu.Unlock()
+			reset(d)
 		}
 	}
 }
@@ -387,6 +470,15 @@ func shortPrompt(s string) string {
 		cut = cut[:i]
 	}
 	return strings.TrimSpace(cut) + "…"
+}
+
+// fullPrompt trims the first prompt and cuts it to maxPromptFull runes.
+func fullPrompt(s string) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) > maxPromptFull {
+		s = string([]rune(s)[:maxPromptFull])
+	}
+	return s
 }
 
 // cleanTitle keeps the first non-empty line, without surrounding quotes,

@@ -112,9 +112,11 @@ func TestVPNStatusMergesProviderAndAccount(t *testing.T) {
 
 	ovpn := "client\nremote 1.2.3.4 1194\n"
 	acctID := "acct-abc12345"
-	mgr.SyncAccounts([]vpn.VPNAccountRef{
+	if err := mgr.SyncAccounts([]vpn.VPNAccountRef{
 		{ID: acctID, Provider: config.ProviderCommandCode, VPN: &config.AccountVPNConfig{Enabled: true, OVPN: ovpn}, Enabled: true, State: "ok"},
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	resp := authReq(t, http.MethodGet, ts.URL+"/api/vpn/status", testToken, nil)
 	body := bodyOf(t, resp)

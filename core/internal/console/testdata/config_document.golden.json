@@ -1,0 +1,53 @@
+{
+  "providers": {
+    "goproxy": {
+      "name": "GoProxy",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {
+        "baseURL": "http://gp.test:4880/v1",
+        "headerTimeout": 600000
+      },
+      "models": {
+        "model-a": {
+          "name": "Model A",
+          "limit": {
+            "context": 200000,
+            "output": 8000
+          },
+          "cost": {
+            "input": 0.5,
+            "output": 2,
+            "cache": {
+              "read": 0.1,
+              "write": 0.625
+            }
+          },
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "variants": [
+            {"id": "low", "settings": {"reasoningEffort": "low"}},
+            {"id": "high", "settings": {"reasoningEffort": "high"}}
+          ]
+        },
+        "model-b": {
+          "name": "Model B",
+          "limit": {
+            "context": 128000
+          },
+          "capabilities": {
+            "tools": false,
+            "input": ["text", "image"],
+            "output": ["text"]
+          }
+        }
+      }
+    }
+  },
+  "policies": [
+    {"action": "provider.use", "resource": "opencode", "effect": "deny"},
+    {"action": "provider.use", "resource": "opencode-go", "effect": "deny"}
+  ]
+}

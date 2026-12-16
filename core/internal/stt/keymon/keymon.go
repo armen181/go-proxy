@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package keymon watches the system keyboards through /dev/input/event*
 // (evdev) and reports when the configured key combination is pressed and
 // released. This is the only way an ordinary Wayland application can observe
@@ -135,14 +137,6 @@ func (m *Monitor) Capture(fn func(Combo)) {
 	m.onCap = fn
 	m.pressed = make(map[uint16]bool)
 	m.active = false
-	m.mu.Unlock()
-}
-
-// CancelCapture leaves capture mode without a new combination.
-func (m *Monitor) CancelCapture() {
-	m.mu.Lock()
-	m.capture = false
-	m.onCap = nil
 	m.mu.Unlock()
 }
 
@@ -321,9 +315,6 @@ func (m *Monitor) readLoop(d *device) {
 		m.handleKeyFrom(d, code, value)
 	}
 }
-
-// handleKey is the device-less entry point used by tests.
-func (m *Monitor) handleKey(code uint16, value int32) { m.handleKeyFrom(nil, code, value) }
 
 func (m *Monitor) handleKeyFrom(d *device, code uint16, value int32) {
 	m.mu.Lock()

@@ -129,6 +129,15 @@ func CachedGoDocs() *GoDocs {
 	return nil
 }
 
+// PeekGoDocs returns the docs catalog held in the cache regardless of its age,
+// and whether it is fresh (inside docsCacheTTL). It never fetches. A nil result
+// means nothing has been fetched yet.
+func PeekGoDocs() (*GoDocs, bool) {
+	docsMu.RLock()
+	defer docsMu.RUnlock()
+	return docsData, docsData != nil && time.Since(docsAt) < docsCacheTTL
+}
+
 // fetchGoDocs fetches and parses the docs page. Fetches are rate-limited to
 // one in-flight request (a concurrent refresh waits on the in-flight one).
 func fetchGoDocs(ctx context.Context) (*GoDocs, error) {
@@ -141,7 +150,7 @@ func fetchGoDocs(ctx context.Context) (*GoDocs, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fetch docs: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fetch docs: status %d", resp.StatusCode)
 	}
@@ -157,55 +166,104 @@ func fetchGoDocs(ctx context.Context) (*GoDocs, error) {
 	return docs, nil
 }
 
-// singleFlight is a tiny single-flight lock so concurrent refreshes share one
-// fetch.
+// docsFlight is one in-progress docs fetch that concurrent callers join.
+type docsFlight struct {
+	done chan struct{}
+	docs *GoDocs
+	err  error
+}
+
 var (
-	sfMu   sync.Mutex
-	sfDone chan struct{}
-	sfDocs *GoDocs
-	sfErr  error
+	sfMu     sync.Mutex
+	sfFlight *docsFlight
 )
 
+// docsFailUntil / docsFails implement the negative cache: after a failed
+// refresh, no new fetch is attempted until the back-off passes. Guarded by
+// docsMu.
+var (
+	docsFailUntil time.Time
+	docsFails     int
+)
+
+// docsBackoff is min(60s * 2^fails, 15m).
+func docsBackoff(fails int) time.Duration {
+	d := time.Minute
+	for i := 0; i < fails && d < 15*time.Minute; i++ {
+		d *= 2
+	}
+	if d > 15*time.Minute {
+		d = 15 * time.Minute
+	}
+	return d
+}
+
+// staleGoDocs returns the cached catalog regardless of its age, or nil.
+func staleGoDocs() *GoDocs {
+	docsMu.RLock()
+	defer docsMu.RUnlock()
+	return docsData
+}
+
 // refreshGoDocs ensures the docs catalog is fresh (fetch if older than the
-// TTL), returning the current catalog. On failure the previous cached catalog
-// is kept and returned; only when there is nothing cached at all is the error
-// returned.
+// TTL), returning the current catalog. Concurrent refreshes share one fetch.
+// On failure the previous catalog is served (stale) and further fetches back
+// off; only when nothing is cached at all is the error returned.
 func refreshGoDocs(ctx context.Context) (*GoDocs, error) {
 	if c := CachedGoDocs(); c != nil {
 		return c, nil
 	}
+	docsMu.RLock()
+	inBackoff := time.Now().Before(docsFailUntil)
+	docsMu.RUnlock()
+	if inBackoff {
+		if c := staleGoDocs(); c != nil {
+			return c, nil
+		}
+	}
+
 	sfMu.Lock()
-	if sfDone != nil {
+	if f := sfFlight; f != nil {
 		sfMu.Unlock()
 		select {
-		case <-sfDone:
-			if sfErr == nil {
-				return sfDocs, nil
-			}
-			// Previous fetch failed and there is still nothing cached — try
-			// again below.
+		case <-f.done:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-	} else {
-		sfDone = make(chan struct{})
-		sfMu.Unlock()
-		docs, err := fetchGoDocs(ctx)
-		sfMu.Lock()
-		sfDocs, sfErr = docs, err
-		close(sfDone)
-		sfDone = nil
-		sfMu.Unlock()
-		if err == nil {
-			setGoDocsCache(docs)
-			return docs, nil
+		if f.err == nil {
+			return f.docs, nil
 		}
+		if c := staleGoDocs(); c != nil {
+			return c, nil
+		}
+		return nil, f.err
 	}
-	// Fetch failed; keep serving whatever we have cached.
-	if c := CachedGoDocs(); c != nil {
+	f := &docsFlight{done: make(chan struct{})}
+	sfFlight = f
+	sfMu.Unlock()
+
+	docs, err := fetchGoDocs(ctx)
+	if err == nil {
+		setGoDocsCache(docs)
+	} else {
+		docsMu.Lock()
+		docsFailUntil = time.Now().Add(docsBackoff(docsFails))
+		docsFails++
+		docsMu.Unlock()
+	}
+	f.docs, f.err = docs, err
+	sfMu.Lock()
+	sfFlight = nil
+	sfMu.Unlock()
+	close(f.done)
+
+	if err == nil {
+		return docs, nil
+	}
+	if c := staleGoDocs(); c != nil {
 		return c, nil
 	}
-	return nil, sfErr
+	return nil, err
 }
 
 func setGoDocsCache(docs *GoDocs) {
@@ -213,15 +271,8 @@ func setGoDocsCache(docs *GoDocs) {
 	defer docsMu.Unlock()
 	docsData = docs
 	docsAt = time.Now()
-}
-
-// ResetGoDocsCacheForTest clears the process-wide docs cache. Tests use it to
-// isolate catalog state between cases.
-func ResetGoDocsCacheForTest() {
-	docsMu.Lock()
-	defer docsMu.Unlock()
-	docsData = nil
-	docsAt = time.Time{}
+	docsFailUntil = time.Time{}
+	docsFails = 0
 }
 
 // parseGoDocs parses the docs HTML into a GoDocs catalog.
@@ -427,4 +478,15 @@ func (c *Client) ForceGoDocs(ctx context.Context) (*GoDocs, error) {
 	}
 	setGoDocsCache(docs)
 	return docs, nil
+}
+
+// ResetGoDocsCacheForTest clears the process-wide docs cache. Tests use it to
+// isolate catalog state between cases.
+func ResetGoDocsCacheForTest() {
+	docsMu.Lock()
+	defer docsMu.Unlock()
+	docsData = nil
+	docsAt = time.Time{}
+	docsFailUntil = time.Time{}
+	docsFails = 0
 }

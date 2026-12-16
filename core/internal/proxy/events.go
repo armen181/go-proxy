@@ -26,6 +26,16 @@ const (
 	// EventCacheBlocked fires when the cache guard blocks a session whose
 	// prompt cache keeps missing (Message names the session).
 	EventCacheBlocked = "cache.blocked"
+	// EventOpencodeSigninPending fires when opencode starts a device sign-in
+	// that waits for approval in the admin UI (UserCode and IP are set).
+	EventOpencodeSigninPending = "opencode.signin.pending"
+	// EventMachineUpdated fires after a remote PC action or status check
+	// (MachineID is set); the UI re-reads that PC.
+	EventMachineUpdated = "machine.updated"
+	// EventMachineJob fires for each output line of a remote PC job and once
+	// when it ends (MachineID and JobID are set; Done and OK on the end).
+	// The lines themselves are not sent; the UI fetches the job.
+	EventMachineJob = "machine.job"
 )
 
 // Event is one bus event. Payload is kept small and JSON-friendly.
@@ -37,6 +47,15 @@ type Event struct {
 	PrevState string               `json:"prevState,omitempty"`
 	Request   *store.RequestRecord `json:"request,omitempty"`
 	Message   string               `json:"message,omitempty"`
+	// UserCode and IP are set on opencode.signin.pending events.
+	UserCode string `json:"userCode,omitempty"`
+	IP       string `json:"ip,omitempty"`
+	// MachineID is set on machine.updated and machine.job events.
+	MachineID string `json:"machineId,omitempty"`
+	// JobID, Done and OK are set on machine.job events; OK only when Done.
+	JobID string `json:"jobId,omitempty"`
+	Done  bool   `json:"done,omitempty"`
+	OK    bool   `json:"ok,omitempty"`
 }
 
 // EventBus is a small fan-out broadcaster for SSE subscribers. Subscribers

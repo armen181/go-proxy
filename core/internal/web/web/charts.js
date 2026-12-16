@@ -249,8 +249,161 @@
     return root;
   }
 
+  // niceMax rounds v up to 1/2/2.5/5 × 10^k so axis labels read cleanly.
+  function niceMax(v) {
+    if (!(v > 0)) return 1;
+    var p = Math.pow(10, Math.floor(Math.log(v) / Math.LN10));
+    var steps = [1, 2, 2.5, 5, 10];
+    for (var i = 0; i < steps.length; i++) {
+      if (steps[i] * p >= v) return steps[i] * p;
+    }
+    return 10 * p;
+  }
+
+  // integerNiceMax is niceMax for whole-number metrics: an even integer of at
+  // least 2, so the 0 / middle / top axis labels are distinct integers.
+  function integerNiceMax(v) {
+    var t = Math.ceil(niceMax(v));
+    if (t < 2) t = 2;
+    if (t % 2) t += 1;
+    return t;
+  }
+
+  // --- StackedBars: one bar per time bucket, layers stacked bottom-up, with
+  // y gridlines, a few x labels and a hover tooltip (time range, each layer,
+  // total). Empty buckets draw nothing (no interpolation across gaps).
+  // buckets: [{ t: epochMs, <layer key>: number, ... }] ascending.
+  // opts: { width, height, layers: [{key, label, cls}], format(v),
+  //         timeFormat(Date), bucketMs, integer }  (integer: whole-number axis)
+  // Geometry uses SVG attributes and classes only (CSP: no inline style).
+  // The bar tooltip shown by a touch tap stays until the next tap elsewhere.
+  var tipHide = null, tipHit = null;
+  document.addEventListener('pointerdown', function (e) {
+    if (tipHide && e.target !== tipHit) { tipHide(); tipHide = null; tipHit = null; }
+  });
+
+  function StackedBars(buckets, opts) {
+    opts = opts || {};
+    var w = opts.width || 640, h = opts.height || 220;
+    var layers = opts.layers || [];
+    var fmt = opts.format || function (v) { return String(v); };
+    var tfmt = opts.timeFormat || function (d) { return d.toISOString().slice(11, 16); };
+    var bucketMs = opts.bucketMs || 0;
+    var padL = 52, padR = 10, padT = 10, padB = 24;
+    var innerW = Math.max(1, w - padL - padR), innerH = Math.max(1, h - padT - padB);
+    var n = (buckets || []).length;
+    var totals = (buckets || []).map(function (b) {
+      return layers.reduce(function (s, l) { return s + (Number(b[l.key]) || 0); }, 0);
+    });
+    var peak = Math.max.apply(null, [0].concat(totals));
+    var top = opts.integer ? integerNiceMax(peak) : niceMax(peak);
+    var root = svg({ width: w, height: h, viewBox: '0 0 ' + w + ' ' + h, 'class': 'bars-chart' });
+    var y = function (v) { return padT + innerH - (v / top) * innerH; };
+
+    // Gridlines + y labels at 0, 1/2 and 1 of the (nice) maximum.
+    [0, 0.5, 1].forEach(function (f) {
+      var gy = y(top * f);
+      root.appendChild(el('line', { x1: padL, x2: w - padR, y1: gy, y2: gy, 'class': f === 0 ? 'bars-axis' : 'bars-grid' }));
+      var lab = el('text', { x: padL - 6, y: gy + 4, 'text-anchor': 'end', 'class': 'bars-label' });
+      lab.textContent = fmt(top * f);
+      root.appendChild(lab);
+    });
+    if (!n) return root;
+
+    var slot = innerW / n;
+    var barW = Math.max(1, slot * 0.72);
+    var cols = el('g', { 'class': 'bars-cols' });
+    root.appendChild(cols);
+    buckets.forEach(function (b, i) {
+      var g = el('g', { 'class': 'bar-col' });
+      var x = padL + i * slot + (slot - barW) / 2;
+      var acc = 0;
+      layers.forEach(function (l) {
+        var v = Number(b[l.key]) || 0;
+        if (v <= 0) return;
+        var y1 = y(acc + v), y0 = y(acc);
+        g.appendChild(el('rect', { x: x.toFixed(2), y: y1.toFixed(2), width: barW.toFixed(2),
+          height: Math.max(0, y0 - y1).toFixed(2), 'class': 'bar ' + l.cls }));
+        acc += v;
+      });
+      cols.appendChild(g);
+    });
+
+    // X labels: about 5 evenly spaced bucket starts.
+    // labelWidth (phones) keeps neighbouring labels apart when they are wide.
+    var step = Math.max(1, Math.ceil(n / 5), opts.labelWidth ? Math.ceil(opts.labelWidth / slot) : 0);
+    for (var i = 0; i < n; i += step) {
+      var lxPos = padL + i * slot + slot / 2;
+      // On phones (labelWidth) a label at the right edge is anchored to its end, so it is not cut.
+      var anchor = opts.labelWidth && lxPos + opts.labelWidth / 2 > w ? 'end' : 'middle';
+      var lx = el('text', { x: lxPos.toFixed(2), y: h - 6, 'text-anchor': anchor, 'class': 'bars-label' });
+      lx.textContent = tfmt(new Date(buckets[i].t));
+      root.appendChild(lx);
+    }
+
+    // Hover: a highlight band + tooltip for the bucket under the pointer.
+    var band = el('rect', { x: 0, y: padT, width: slot.toFixed(2), height: innerH, 'class': 'bars-hover', opacity: 0 });
+    root.insertBefore ? root.insertBefore(band, cols) : root.appendChild(band);
+    var tip = el('g', { 'class': 'chart-tooltip', opacity: 0 });
+    var tipRect = el('rect', { rx: 6, ry: 6, 'class': 'chart-tip-bg' });
+    var tipText = el('text', { 'class': 'chart-tip-text' });
+    tip.appendChild(tipRect);
+    tip.appendChild(tipText);
+    root.appendChild(tip);
+    var hit = el('rect', { x: padL, y: padT, width: innerW, height: innerH, fill: 'transparent', 'class': 'bars-hit' });
+    root.appendChild(hit);
+
+    function show(i) {
+      var b = buckets[i];
+      var start = new Date(b.t);
+      var lines = [tfmt(start) + (bucketMs ? ' – ' + tfmt(new Date(b.t + bucketMs)) : '')];
+      for (var k = layers.length - 1; k >= 0; k--) {
+        lines.push(layers[k].label + ': ' + fmt(Number(b[layers[k].key]) || 0));
+      }
+      if (layers.length > 1) lines.push('Total: ' + fmt(totals[i]));
+      while (tipText.firstChild) tipText.removeChild(tipText.firstChild);
+      lines.forEach(function (line, j) {
+        var ts = el('tspan', { x: 10, dy: j === 0 ? 18 : 16, 'class': j === 0 ? 'chart-tip-title' : '' });
+        ts.textContent = line;
+        tipText.appendChild(ts);
+      });
+      var tw = 20 + 7 * Math.max.apply(null, lines.map(function (s) { return s.length; }));
+      var th = 12 + 16 * lines.length;
+      tipRect.setAttribute('width', tw);
+      tipRect.setAttribute('height', th);
+      var tx = padL + i * slot + slot + 8;
+      if (tx + tw > w) tx = padL + i * slot - tw - 8;
+      tip.setAttribute('transform', 'translate(' + Math.max(0, tx).toFixed(1) + ' ' + padT + ')');
+      tip.setAttribute('opacity', 1);
+      band.setAttribute('x', (padL + i * slot).toFixed(2));
+      band.setAttribute('opacity', 1);
+    }
+    function pick(e) {
+      var r = hit.getBoundingClientRect ? hit.getBoundingClientRect() : null;
+      if (!r || !r.width) return;
+      var i = Math.floor(((e.clientX - r.left) / r.width) * n);
+      if (i >= 0 && i < n) show(i);
+    }
+    function hide() {
+      tip.setAttribute('opacity', 0);
+      band.setAttribute('opacity', 0);
+    }
+    hit.addEventListener('mousemove', pick);
+    hit.addEventListener('mouseleave', hide);
+    // Touch: a tap on a bar shows its values; a tap elsewhere hides them.
+    hit.addEventListener('pointerdown', function (e) {
+      if (!e.pointerType || e.pointerType === 'mouse') return;
+      pick(e);
+      tipHide = hide;
+      tipHit = hit;
+    });
+    root._showBucket = show; // for tests
+    return root;
+  }
+
   window.Gauge = Gauge;
   window.setGauge = setGauge;
   window.Sparkline = Sparkline;
   window.AreaChart = AreaChart;
+  window.StackedBars = StackedBars;
 })();

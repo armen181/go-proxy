@@ -18,34 +18,29 @@ const (
 //
 // It ships as config data so it can be updated without a release. Unknown /
 // uncatalogued models default to "chat" (see ProtocolForModel).
-func DefaultModelProtocols() map[string]ModelProtocol {
-	return map[string]ModelProtocol{
-		// Responses API.
-		"grok-4.5":                   ProtocolResponses,
-		"gpt-5.6-luna":               ProtocolResponses,
-		"muse-spark-1.2-contributor": ProtocolResponses,
-		"muse-spark-1.3-contributor": ProtocolResponses,
-		// Anthropic Messages API.
-		"minimax-m3":   ProtocolMessages,
-		"minimax-m2.7": ProtocolMessages,
-		"minimax-m2.5": ProtocolMessages,
-		"qwen3.8-max":  ProtocolMessages,
-		"qwen3.7-max":  ProtocolMessages,
-		"qwen3.7-plus": ProtocolMessages,
-		"qwen3.6-plus": ProtocolMessages,
-		// qwen3.5-plus is in the live catalog and Messages (it is part of the
-		// Qwen Messages family).
-		"qwen3.5-plus": ProtocolMessages,
-		// Everything else in the price table is Chat (deepseek, glm, kimi,
-		// mimo, hy3, …).
-	}
+var builtinModelProtocols = map[string]ModelProtocol{
+	// Responses API.
+	"grok-4.5":                   ProtocolResponses,
+	"gpt-5.6-luna":               ProtocolResponses,
+	"muse-spark-1.2-contributor": ProtocolResponses,
+	"muse-spark-1.3-contributor": ProtocolResponses,
+	// Anthropic Messages API.
+	"minimax-m3":   ProtocolMessages,
+	"minimax-m2.7": ProtocolMessages,
+	"minimax-m2.5": ProtocolMessages,
+	"qwen3.8-max":  ProtocolMessages,
+	"qwen3.7-max":  ProtocolMessages,
+	"qwen3.7-plus": ProtocolMessages,
+	"qwen3.6-plus": ProtocolMessages,
+	// qwen3.5-plus is in the live catalog and Messages (it is part of the
+	// Qwen Messages family).
+	"qwen3.5-plus": ProtocolMessages,
+	// Everything else in the price table is Chat (deepseek, glm, kimi,
+	// mimo, hy3, …).
 }
 
-// ProtocolForModel returns the upstream protocol for a model ID, defaulting
-// to "chat" for unknown / uncatalogued models.
-func ProtocolForModel(m string) ModelProtocol {
-	if p, ok := DefaultModelProtocols()[m]; ok {
-		return p
-	}
-	return ProtocolChat
+// DefaultModelProtocols returns the built-in protocol map. It is package-level
+// and read-only: callers must not modify it.
+func DefaultModelProtocols() map[string]ModelProtocol {
+	return builtinModelProtocols
 }

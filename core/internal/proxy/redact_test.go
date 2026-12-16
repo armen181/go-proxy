@@ -1,11 +1,13 @@
 package proxy
 
 import (
+	"errors"
 	"io"
 	"strings"
 	"testing"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/store"
 )
 
 // redactSettings returns m2Settings (capture on) with redaction enabled and a
@@ -70,13 +72,13 @@ func TestIntegrationRedactCapture(t *testing.T) {
 		t.Fatalf("upstream body was redacted: %s", upstreamBody)
 	}
 
-	// Replaying the redacted body must work (status 200, no crash).
-	replayed, err := srv.ReplayRequest(got)
-	if err != nil {
-		t.Fatalf("ReplayRequest: %v", err)
+	// A redacted stored body is not what the client sent, so replaying it is
+	// refused rather than forwarding the scrubbed text upstream (P24).
+	if !got.Redacted {
+		t.Fatalf("stored body not flagged as redacted")
 	}
-	if replayed.Status != 200 {
-		t.Fatalf("replayed status = %d, want 200: %s", replayed.Status, replayed.Error)
+	if _, err := srv.ReplayRequest(got); !errors.Is(err, store.ErrBodyRedacted) {
+		t.Fatalf("ReplayRequest error = %v, want ErrBodyRedacted", err)
 	}
 }
 
@@ -120,19 +122,20 @@ func TestIntegrationRedactError(t *testing.T) {
 	}
 }
 
-// TestIntegrationRedactOffRawCapture verifies that with capture on and
-// redaction off (the default) the stored body stays raw.
-func TestIntegrationRedactOffRawCapture(t *testing.T) {
+// TestCaptureImpliesRedaction verifies that capturing bodies implies redaction
+// even when RedactEnabled is off: the stored body is scrubbed, while the
+// request forwarded upstream still carries the raw body.
+func TestCaptureImpliesRedaction(t *testing.T) {
 	z := newZenMock(t)
 	z.usageBy["sk-a"] = usageOK
 	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
 
 	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
-	// m2Settings() has capture on, redaction off.
+	// m2Settings() has capture on and RedactEnabled off.
 	srv, _, st, _ := buildProxy(t, z, accts, nil, m2Settings())
 	ts := setupServer(t, srv)
 
-	body := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"email alice@example.com key sk-abcdefghijklmnopqrstuvwxyz"}]}`
+	body := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"email alice@example.com key sk-test-AAAAAAAAAAAAAAAAAAAAAA"}]}`
 	resp := doChat(t, ts.URL, body)
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -143,7 +146,45 @@ func TestIntegrationRedactOffRawCapture(t *testing.T) {
 		t.Fatalf("body not captured")
 	}
 	stored := string(got.RequestJSON)
-	if !strings.Contains(stored, "alice@example.com") || !strings.Contains(stored, "sk-abcdefghijklmnopqrstuvwxyz") {
-		t.Fatalf("raw capture must stay raw when redaction is off: %s", stored)
+	if strings.Contains(stored, "alice@example.com") || strings.Contains(stored, "sk-test-AAAAAAAAAAAAAAAAAAAAAA") {
+		t.Fatalf("stored body must be redacted when capture is on: %s", stored)
+	}
+	if !strings.Contains(stored, "[REDACTED]") {
+		t.Fatalf("stored body missing replacement marker: %s", stored)
+	}
+}
+
+// TestRedactionIsAlwaysOn: the web UI has no switch for redaction, so an error
+// text and an inspected response are scrubbed with every setting off too.
+func TestRedactionIsAlwaysOn(t *testing.T) {
+	z := newZenMock(t)
+	z.usageBy["sk-a"] = usageOK
+	const leak = "sk-abcdefghijklmnopqrstuvwxyz"
+	z.chatBy["sk-a"] = zenResult{status: 400, body: `{"error":{"type":"invalid_request_error","message":"invalid key ` + leak + `"}}`}
+
+	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
+	set := config.DefaultSettings()
+	set.RedactEnabled, set.CaptureBodies, set.CaptureResponses = false, false, true
+	srv, _, st, _ := buildProxy(t, z, accts, nil, set)
+	ts := setupServer(t, srv)
+
+	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	recs, err := st.Log.Recent(0)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("log = %d records, %v, want 1", len(recs), err)
+	}
+	if strings.Contains(recs[0].Error, leak) || !strings.Contains(recs[0].Error, "[REDACTED]") {
+		t.Errorf("stored error is not scrubbed: %q", recs[0].Error)
+	}
+	srv.captureResponse("probe", 200, "application/json", []byte(`{"text":"key `+leak+`"}`), false)
+	got, ok := srv.Responses.Get("probe")
+	if !ok {
+		t.Fatal("response was not captured")
+	}
+	if strings.Contains(string(got.Body), leak) {
+		t.Errorf("inspected response is not scrubbed: %s", got.Body)
 	}
 }

@@ -11,6 +11,13 @@ import (
 	"github.com/goproxy/goproxy-core/internal/sessions"
 )
 
+// allDay covers every minute: 00:00–23:59 would leave out the last minute
+// before midnight, and a single window cannot span 24h.
+var allDay = []peak.WindowSpec{
+	{Days: []string{"*"}, From: "00:00", To: "12:00"},
+	{Days: []string{"*"}, From: "12:00", To: "00:00"},
+}
+
 func buildSessionsAdmin(t *testing.T, sched peak.Schedule) (*httptest.Server, *sessions.Registry) {
 	t.Helper()
 	srv, _, _, _, _, _ := buildAdmin(t)
@@ -54,7 +61,7 @@ func getSessions(t *testing.T, url string) sessionsResp {
 }
 
 func TestSessionsAPIListToggleResume(t *testing.T) {
-	always, _ := peak.Parse([]peak.WindowSpec{{Days: []string{"*"}, From: "00:00", To: "23:59"}}, nil)
+	always, _ := peak.Parse(allDay, nil)
 	ts, reg := buildSessionsAdmin(t, always)
 	now := time.Now()
 	reg.Observe(sessions.Request{ID: "ses_main", Time: now, FirstPrompt: "Fix the router", Input: 1000, Cached: 900})
@@ -128,7 +135,7 @@ func TestSessionsResumeOffPeakIsConflict(t *testing.T) {
 }
 
 func TestSessionsSummaryInState(t *testing.T) {
-	always, _ := peak.Parse([]peak.WindowSpec{{Days: []string{"*"}, From: "00:00", To: "23:59"}}, nil)
+	always, _ := peak.Parse(allDay, nil)
 	ts, reg := buildSessionsAdmin(t, always)
 	reg.Observe(sessions.Request{ID: "a", Time: time.Now()})
 	reg.Observe(sessions.Request{ID: "b", Time: time.Now()})
@@ -153,10 +160,10 @@ func TestSessionsAPICustomHours(t *testing.T) {
 		resp.Body.Close()
 		return resp.StatusCode
 	}
-	if code := put(map[string]any{"pauseWindows": []any{map[string]any{"days": []string{"*"}, "from": "00:00", "to": "23:59"}}}); code != 200 {
+	if code := put(map[string]any{"pauseWindows": []any{map[string]any{"days": []string{"*"}, "from": "00:00", "to": "12:00"}, map[string]any{"days": []string{"*"}, "from": "12:00", "to": "00:00"}}}); code != 200 {
 		t.Fatalf("set custom hours = %d", code)
 	}
-	if w := reg.PauseWindows("s1", ""); len(w) != 1 {
+	if w := reg.PauseWindows("s1", ""); len(w) != 2 {
 		t.Fatalf("stored windows = %v", w)
 	}
 	// The session's own schedule is reported (active now), unlike the global one.
@@ -187,10 +194,59 @@ func TestSessionsAPICustomHours(t *testing.T) {
 		t.Fatalf("clear custom hours = %d, windows %v", code, reg.PauseWindows("s1", ""))
 	}
 	// Resume now uses the session's own window.
-	put(map[string]any{"pausePeak": true, "pauseWindows": []any{map[string]any{"days": []string{"*"}, "from": "00:00", "to": "23:59"}}})
+	put(map[string]any{"pausePeak": true, "pauseWindows": []any{map[string]any{"days": []string{"*"}, "from": "00:00", "to": "12:00"}, map[string]any{"days": []string{"*"}, "from": "12:00", "to": "00:00"}}})
 	resp = authReq(t, http.MethodPost, ts.URL+"/api/sessions/s1/resume", testToken, nil)
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("resume during the session's own window = %d", resp.StatusCode)
+	}
+}
+
+func TestSessionsDefaultsEndpoint(t *testing.T) {
+	always, _ := peak.Parse(allDay, nil)
+	ts, _ := buildSessionsAdmin(t, always)
+
+	resp := authReq(t, http.MethodPut, ts.URL+"/api/sessions/defaults", testToken, map[string]any{"pauseNewSessions": true})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT defaults = %d", resp.StatusCode)
+	}
+
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/sessions/defaults", testToken, nil)
+	var got struct {
+		PauseNewSessions bool `json:"pauseNewSessions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !got.PauseNewSessions {
+		t.Fatal("GET defaults should show pauseNewSessions true")
+	}
+
+	var list struct {
+		Defaults struct {
+			PauseNewSessions bool `json:"pauseNewSessions"`
+		} `json:"defaults"`
+	}
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/sessions", testToken, nil)
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !list.Defaults.PauseNewSessions {
+		t.Fatal("GET /api/sessions should carry defaults.pauseNewSessions true")
+	}
+
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/sessions/defaults", testToken, map[string]any{"pauseNewSessions": "yes please"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad body = %d, want 400", resp.StatusCode)
+	}
+
+	resp = authReq(t, http.MethodPut, ts.URL+"/api/sessions/defaults", "", map[string]any{"pauseNewSessions": false})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no token = %d, want 401", resp.StatusCode)
 	}
 }

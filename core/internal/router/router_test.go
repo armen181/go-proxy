@@ -10,6 +10,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 )
 
 // errPoll stands in for an upstream poll failure.
@@ -18,7 +19,7 @@ var errPoll = errors.New("poll failed")
 // buildRegistry creates a registry with the given ids and per-account quotas.
 func buildRegistry(t *testing.T, ids []string, quotaByID map[string]quota.Usage) *accounts.Registry {
 	t.Helper()
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	cfg := config.New()
 	for _, id := range ids {
 		cfg.Accounts = append(cfg.Accounts, config.Account{ID: id, Name: id, Key: "sk-" + id, Enabled: true})
@@ -46,7 +47,7 @@ func limitedUsage() quota.Usage {
 // providers (buildRegistry leaves Provider empty).
 func buildProviderRegistry(t *testing.T, accts []config.Account, quotaByID map[string]quota.Usage) *accounts.Registry {
 	t.Helper()
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	cfg := config.New()
 	cfg.Accounts = accts
 	reg.ApplyConfig(cfg)
@@ -222,7 +223,9 @@ func TestStaleAccountIsLastResort(t *testing.T) {
 
 	// With only the stale account available it is still reachable — as a
 	// last-resort (best-effort) pick, never as a healthy one.
-	reg.Delete("a")
+	if err := reg.Delete("a"); err != nil {
+		t.Fatal(err)
+	}
 	r.Rebuild(reg, nil, 0.98)
 	pr := r.Pick("m")
 	if pr.AccountID != "b" || !pr.BestEffort {
@@ -434,7 +437,9 @@ func TestCandidatesPreferredFirst(t *testing.T) {
 	})
 	r := New()
 	r.Rebuild(reg, nil, 0.98)
-	r.SetPreferred("b")
+	if err := r.SetPreferred("b"); err != nil {
+		t.Fatal(err)
+	}
 	cands := r.Candidates("m")
 	if len(cands) != 2 || cands[0] != "b" {
 		t.Fatalf("candidates = %v, want [b a]", cands)
@@ -689,7 +694,9 @@ func TestGroupBackwardCompatNoGroups(t *testing.T) {
 	rules := []config.RoutingRule{{Model: "pinned", Chain: []string{"b"}}}
 	r := New()
 	r.RebuildFull(reg, rules, 0.98, nil)
-	r.SetPreferred("b")
+	if err := r.SetPreferred("b"); err != nil {
+		t.Fatal(err)
+	}
 	if pr := r.Pick("pinned"); pr.AccountID != "b" {
 		t.Fatalf("pinned: got %q, want b", pr.AccountID)
 	}

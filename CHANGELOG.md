@@ -1,0 +1,218 @@
+# Changelog
+
+The summary at the top of each version is for users. The sections below it
+list the changes in more detail. The commit log (`git log --oneline`) is the
+full record.
+
+## Unreleased
+
+## 1.0.0 (2026-12-16)
+
+First release, built with Go 1.27.5.
+
+### New
+- Failover between accounts and providers (OpenCode Go, Command Code GOAT, Open-Design).
+- Web UI pages for quota, sessions, statistics, accounts, routing, models, Remote PCs and settings.
+- Sessions: pause in peak hours, cache-miss warnings. Remote PCs over SSH with one-button opencode setup and a browser terminal.
+- MCP server for Remote PCs with its own keys (off by default). opencode sign-in and usage meters.
+- Phone layout, device tokens, low-write mode for SD cards, container image, tray program `goproxy-tray`.
+- Release files for Linux (archive, `.deb`, container image). `goproxyd --version` and the web UI show the version.
+- Optional: smaller screenshots for slow connections.
+
+### Changed
+- Redaction is always on. opencode waits 10 minutes for the first answer by default.
+
+### Fixed
+- A complete answer closed by the client is no longer logged as "context canceled".
+- Pictures inside tool results reach the model as pictures, not as text.
+- Empty lists in the admin API are `[]`, not `null`.
+- The account menu (Edit, VPN, Pause, Delete) works after a live usage update.
+
+### Removed
+- Traffic mirroring, response cache and webhook alerts (development builds only).
+
+### Security
+- 24 known vulnerabilities closed: 16 in the Go standard library, 8 in `golang.org/x/crypto/ssh`.
+- Secrets from files or environment, login lockout, one-time tickets, phone tokens cannot reach PCs.
+- Prompt capture off by default; stored text redacted.
+
+### Details
+
+#### Remote PCs
+
+- Add Linux and macOS computers on the local network over SSH. Confirm each PC's
+  host key fingerprint. Check its state (OS, opencode version). Windows is not
+  supported yet.
+- GoProxy installs its own SSH key with a password that is used once and never
+  stored. Or add the key by hand with a copied command. Removing a PC can also
+  remove the key from it.
+- **Setup OpenCode** on a PC's page runs as jobs with a live log: Install,
+  Update, Connect (signs the PC in and approves only its own sign-in code),
+  Disconnect (signs out and revokes GoProxy's tokens for it). Connect removes the
+  old hand-made `goproxy` provider block from the PC's `.json` files after a
+  backup. `.jsonc` files with comments are never edited; GoProxy names the lines
+  to remove.
+- The PC's opencode web UI can be turned on for the local network with a
+  password. The password is kept in `config.json` and shown only after a
+  password re-check.
+- **Models** section per PC: which models its opencode lists, and its default.
+  Saving restarts opencode there and checks that the running opencode has the
+  new list.
+- **Open web UI** and **Open terminal** buttons in the list and on the PC page.
+  The terminal is a window over the page. Full screen covers the window. After a
+  session ends, Enter starts a new one. Limits: 4 open terminals, 30 minutes
+  idle. Only "opened" and "closed" are logged, not keystrokes or output.
+- **Wait for the first answer** per PC, "Same as Settings" first. Saving it
+  restarts opencode on the PC and checks the running value. Offline PCs keep the
+  value until opencode next starts.
+- Admin API: `/api/machines*`, `/api/machines/{id}/actions/*`, `/webui`,
+  `/jobs/{jobId}`, `/webui/password`, `/terminal-ticket`, `/header-timeout`. A
+  `machine.updated` and a `machine.job` event are sent on each change.
+
+#### MCP server for Remote PCs
+
+- `POST /mcp` on the proxy listener (MCP Streamable HTTP, stateless). Off by
+  default. Switched on in Settings or with `PUT /api/mcp` (web login needed).
+- MCP keys (`gpm_`, stored as SHA-256, shown once). Each key lists the PCs it may
+  use. Tools: `list_pcs`, `run_command` (as the PC's user, through `sh -c`), and
+  `get_ssh_access` (a restricted, expiring SSH line for the client's own key).
+- Commands and grants appear in the PC's activity log with the key's name.
+- Settings card "AI access to Remote PCs (MCP)": the switch, the address with a
+  copy button, keys with their PCs and last use. A new key shows setup text for
+  opencode, Claude Code and Codex.
+
+#### opencode
+
+- opencode can sign in to GoProxy with `opencode auth login opencode --method
+  device --answer server=http://<GoProxy address>:<proxy port>/console`. Approve
+  the code in the web UI. No key is copied by hand.
+- Each signed-in PC is an API user, so its usage shows in the per-user statistics.
+  Its sign-in can be revoked. Sign-in tokens are stored as SHA-256 hashes only.
+- opencode shows GoProxy's pool usage (`/usage` in the TUI): 5-hour, weekly and
+  monthly meters, and per-model budgets.
+- Settings → opencode: provider id (default `goproxy`), workspace name, and the
+  address opencode uses. The address must be on the local network, and only a
+  web login can change it.
+- Open-Design models offer the thinking efforts of the same model in the list.
+- Saving a PC's models restarts opencode there (see Remote PCs).
+- Importing a config keeps this GoProxy's Remote PCs, SSH key and opencode
+  sign-ins. Exports leave them out.
+
+#### Web UI and phones
+
+- On phones (up to 720 px wide, or a short landscape screen with touch) there is
+  a bottom tab bar: Dashboard, Sessions, Statistics, Remote PCs and More. Dialogs
+  open as sheets above the on-screen keyboard. The terminal has Left, Right,
+  Ctrl+C and Paste keys. The desktop layout is the same as before.
+- Settings on a phone are a list of sections in five groups (Connection, Accounts
+  and quota, AI access and PCs, Storage, Advanced). Accounts have "Move up" and
+  "Move down" in their menu.
+- Statistics, model prices and sessions read as cards on phones. The most
+  important values are visible; the rest is behind "Show details".
+- Dashboard account cards keep their parts in the same place in one row.
+- "Add to Home Screen" works (web app manifest and icons).
+- Settings → **Check Remote PCs** sets the interval (`settings.machineCheckSec`,
+  default 60, 0 = never, 15 to 3600).
+- Accounts: Edit, VPN, Pause and Delete in an account's menu work after a live
+  update.
+
+#### Sessions, statistics and models
+
+- Sessions: pause in peak hours per session, with a default for new sessions.
+  Idle sessions show as compact cards.
+- Statistics: speed and first-token time, sessions, provider limits, failed
+  requests.
+- Every model shows up once in opencode. GoProxy picks the provider and moves on
+  when one runs out.
+- Model catalogs are typed and cached with stale-on-error for every provider.
+  Prices come from the catalog, including peak and context tiers.
+- Models are listed with context length, output limit and vision flags:
+  `GET /v1/models` and one list per provider.
+- The Command Code converter keeps more request fields. Unknown fields are logged
+  and dropped instead of failing the request.
+
+#### Screenshots
+
+- Setting `settings.shrinkImages` (`""` off, `"medium"` to 1024 px, `"small"` to
+  768 px) shrinks screenshots before the account is picked, so each retry sends
+  the smaller body. The captured body keeps the originals.
+- JPEG quality 60, never enlarged, used only when at least 10 % smaller.
+  Images above 20 million pixels and images that do not decode are left alone.
+- Results are cached in memory by SHA-256 (at most 32 MB). Requests record
+  `imagesShrunk` and `imageBytesSaved`.
+
+#### Agent skill documents
+
+- `/skill.md`, `/skills`, `/llms.txt` and `/.well-known/skills/` (GET and HEAD)
+  are built from the live instance: the address, whether a key is needed, the
+  providers with an enabled account, the model list, and the sign-in command. The
+  documents hold no key and no name of an account, a PC or a user.
+- When the MCP server is on, a second skill describes the Remote PCs tools.
+
+#### Low-write mode, logs and Docker
+
+- Low-write mode (Settings, off by default) saves usage totals and quota state
+  every 30 minutes. The request list, recorded bodies, retained tool results and
+  the daemon log stay in memory (lost on restart) within a total of 32 to 200 MB.
+- The daemon log is kept in memory and shown in Settings → Log (newest 500 lines,
+  `GET /api/logs`, web login or operator token only).
+- GoProxy runs as a container: `docker/goproxy-docker.sh up`. Images for amd64,
+  arm64 and 32-bit ARM. All state is in `docker/data`. See `docs/docker.md`.
+- `goproxy-tray` is a standalone program (`--url`, `--token-file`). goproxyd does
+  not start or stop it. Old `trayEnabled` values still load and do nothing.
+  `goproxy.sh tray start|stop|autostart` manages it.
+- The preferred account and the kill switch are saved at once in both modes.
+
+#### Proxy, routing and configuration
+
+- Failover uses only eligible accounts. A client disconnect never triggers a
+  failover. The 5xx and connection-reset budget (three failures) is per provider.
+  A provider that keeps failing is skipped.
+- Quota and rate-limit responses are told apart. Local window expiry and named
+  benches survive restarts.
+- Requests are parsed once. An untouched body is forwarded byte for byte, large
+  integers keep their digits and the key order is kept. On a 4.5 MB chat, memory
+  per request fell from about 7.9x to 2.8x the body size.
+- Streams report truncation and cap line sizes. Translated streams always send
+  `text/event-stream` and `no-cache`.
+- Config saves are serialized and atomic, with a backup. Old `config.json` and
+  `state.json` files still load.
+- Open-Design: control-plane fixes, per-model plan gates fail over without
+  flagging the account, credit calibration in `core/internal/pricing`.
+- Admin API: `/api/state` reads cached catalogs and refreshes them in the
+  background, so a hung upstream no longer stalls it.
+
+#### Security (details)
+
+- Secrets come from files (mode 0600), `LoadCredential` or environment variables.
+- Proxy auth runs before the request body is parsed. Non-loopback binds need
+  auth. A Host and Origin guard covers both listeners.
+- No default password in code. A generated first-run password must be changed.
+  Lockout is by client address and username. `?token=` is not accepted in URLs.
+- Config uses a versioned Argon2id envelope with authenticated header data. The
+  data directory permission is checked.
+- VPN egress fails closed. Admin-supplied OpenVPN configs with directives that run
+  commands are rejected.
+- Prompt capture is off by default. Captured bodies are redacted, pruned on a
+  schedule and purged when capture is turned off.
+- Upstream transports have timeouts.
+
+#### Build, tests and tooling
+
+- `make check`: gofmt, vet, golangci-lint, race tests and the docs check.
+- CI workflow: Linux `make check`, `go mod tidy -diff`, govulncheck, gitleaks and
+  a .deb; vet and build on Windows and macOS (the tray and the NetNS VPN are
+  Linux-only).
+- Tests are hermetic: `httptest` servers and fakes, no provider calls. Timing
+  tests use clocks and channels instead of sleeps.
+- Internal structure: requests route through a `Backend` per provider; `admin.go`
+  is split into area files; the failover verdict is a pure function with a table
+  test.
+- `goproxy.sh run` never builds. `./goproxy.sh install` copies the daemon. A
+  reference systemd unit is in `packaging/systemd/`.
+
+#### Documentation
+
+- `AGENTS.md`, `README.md`, `SECURITY.md`, `docs/runbook.md`, `docs/API.md` and
+  `docs/docker.md` describe the current code. Design notes are in `docs/design/`,
+  decisions in `docs/adr/`, and old reviews in `docs/archive/`.

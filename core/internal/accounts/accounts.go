@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -109,6 +110,41 @@ type Registry struct {
 	openDesign *upstream.OpenDesignClient
 	threshold  float64
 	onChange   func()
+	// version increments on every write-locked section, so a reader that
+	// took a consistent copy with ListWithVersion can tell a newer state
+	// from an older one (see router.RebuildFull).
+	version uint64
+}
+
+// lockW takes the write lock and bumps the version. Every mutation goes
+// through it, so a version read under RLock always matches the state it
+// was read with.
+func (r *Registry) lockW() {
+	r.mu.Lock()
+	r.version++
+}
+
+// clients returns the upstream clients under the read lock; SetClients and
+// SetOpenDesignClient may swap them at any time.
+func (r *Registry) clients() (*upstream.Client, *upstream.CommandClient, *upstream.OpenDesignClient) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.client, r.command, r.openDesign
+}
+
+// ListWithVersion returns the accounts and priority order together with the
+// registry version they were read at. The version increases on every
+// mutation.
+func (r *Registry) ListWithVersion() (accts []Account, order []string, version uint64) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	accts = make([]Account, 0, len(r.order))
+	for _, id := range r.order {
+		if a := r.accounts[id]; a != nil {
+			accts = append(accts, *cloneAccount(a))
+		}
+	}
+	return accts, append([]string(nil), r.order...), r.version
 }
 
 // NewRegistry builds an empty registry bound to the upstream clients (used
@@ -126,7 +162,7 @@ func NewRegistry(client *upstream.Client, commandClient *upstream.CommandClient)
 
 // SetClients swaps the upstream clients (used when per-provider VPN dialers rebuild).
 func (r *Registry) SetClients(client *upstream.Client, commandClient *upstream.CommandClient) {
-	r.mu.Lock()
+	r.lockW()
 	r.client = client
 	r.command = commandClient
 	r.mu.Unlock()
@@ -136,7 +172,7 @@ func (r *Registry) SetClients(client *upstream.Client, commandClient *upstream.C
 // probes). It is a separate setter so existing NewRegistry callers stay
 // source-compatible.
 func (r *Registry) SetOpenDesignClient(client *upstream.OpenDesignClient) {
-	r.mu.Lock()
+	r.lockW()
 	r.openDesign = client
 	r.mu.Unlock()
 }
@@ -144,7 +180,7 @@ func (r *Registry) SetOpenDesignClient(client *upstream.OpenDesignClient) {
 // SetOnChange registers a callback fired after any mutation (used by the
 // daemon to rebuild the router's immutable snapshot).
 func (r *Registry) SetOnChange(fn func()) {
-	r.mu.Lock()
+	r.lockW()
 	r.onChange = fn
 	r.mu.Unlock()
 }
@@ -160,7 +196,7 @@ func (r *Registry) notify() {
 
 // SetThreshold updates the state-classification threshold.
 func (r *Registry) SetThreshold(t float64) {
-	r.mu.Lock()
+	r.lockW()
 	r.threshold = t
 	for _, a := range r.accounts {
 		if a.Invalid || a.QuotaAdvisory || a.Quota.Advisory {
@@ -178,7 +214,7 @@ func (r *Registry) SetThreshold(t float64) {
 
 // ApplyConfig replaces registry contents from a config (used at startup).
 func (r *Registry) ApplyConfig(cfg *config.Config) {
-	r.mu.Lock()
+	r.lockW()
 	r.accounts = make(map[string]*Account, len(cfg.Accounts))
 	r.order = r.order[:0]
 	for _, ac := range cfg.Accounts {
@@ -258,6 +294,9 @@ func (r *Registry) AddWithControl(ctx context.Context, name, key, controlKey str
 	if err != nil {
 		return nil, fmt.Errorf("key validation failed: %w", err)
 	}
+	r.mu.RLock()
+	threshold := r.threshold
+	r.mu.RUnlock()
 	id := newID()
 	acct := &Account{
 		ID:          id,
@@ -266,7 +305,7 @@ func (r *Registry) AddWithControl(ctx context.Context, name, key, controlKey str
 		ControlKey:  strings.TrimSpace(controlKey),
 		Enabled:     enabled,
 		Provider:    provider,
-		State:       quota.Classify(probe.Usage, r.threshold),
+		State:       quota.Classify(probe.Usage, threshold),
 		Quota:       probe.Usage,
 		LastChecked: time.Now().UTC(),
 		UpdatedAt:   time.Now().UTC(),
@@ -274,7 +313,7 @@ func (r *Registry) AddWithControl(ctx context.Context, name, key, controlKey str
 	if provider == config.ProviderCommandCode {
 		r.probeEntitlement(ctx, acct)
 	}
-	r.mu.Lock()
+	r.lockW()
 	r.accounts[id] = acct
 	r.order = append(r.order, id)
 	r.mu.Unlock()
@@ -305,7 +344,7 @@ func (r *Registry) AddKnown(name, key string, enabled bool, provider config.Prov
 	}
 	id := newID()
 	acct := &Account{ID: id, Name: name, Key: key, Enabled: enabled, Provider: provider, State: quota.StateUnknown}
-	r.mu.Lock()
+	r.lockW()
 	r.accounts[id] = acct
 	r.order = append(r.order, id)
 	r.mu.Unlock()
@@ -328,7 +367,7 @@ type UpdatePatch struct {
 
 // Update applies a patch to the named account.
 func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
-	r.mu.Lock()
+	r.lockW()
 	a, ok := r.accounts[id]
 	if !ok {
 		r.mu.Unlock()
@@ -397,7 +436,7 @@ func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
 
 // Delete removes an account.
 func (r *Registry) Delete(id string) error {
-	r.mu.Lock()
+	r.lockW()
 	defer r.mu.Unlock()
 	if _, ok := r.accounts[id]; !ok {
 		return ErrNotFound
@@ -445,7 +484,7 @@ func (r *Registry) Order() []string {
 
 // SetOrder reorders the priority list (must contain exactly the same ids).
 func (r *Registry) SetOrder(ids []string) error {
-	r.mu.Lock()
+	r.lockW()
 	defer r.mu.Unlock()
 	if len(ids) != len(r.order) {
 		return errors.New("order must contain exactly the existing accounts")
@@ -464,14 +503,15 @@ func (r *Registry) SetOrder(ids []string) error {
 // Probe validates a key against the account's provider usage endpoint and
 // returns the usage snapshot.
 func (r *Registry) Probe(ctx context.Context, key string, provider config.ProviderKind) (ProbeResult, error) {
+	client, command, openDesign := r.clients()
 	if provider == "" {
 		provider = config.ProviderOpenCode
 	}
 	if provider == config.ProviderCommandCode {
-		if r.command == nil {
+		if command == nil {
 			return ProbeResult{}, errors.New("commandcode provider not configured (no command client)")
 		}
-		u, err := r.command.Usage(ctx, key)
+		u, err := command.Usage(ctx, key)
 		if err != nil {
 			var ue *upstream.Error
 			if errors.As(err, &ue) && ue.IsAuthError() {
@@ -482,12 +522,12 @@ func (r *Registry) Probe(ctx context.Context, key string, provider config.Provid
 		return ProbeResult{Usage: u}, nil
 	}
 	if provider == config.ProviderOpenDesign {
-		if r.openDesign == nil {
+		if openDesign == nil {
 			return ProbeResult{}, errors.New("open-design provider not configured (no open-design client)")
 		}
 		// The link API has no usage endpoint: validity is checked with a
 		// forced catalog fetch and the reported usage carries no windows.
-		if err := r.openDesign.Validate(ctx, key); err != nil {
+		if err := openDesign.Validate(ctx, key); err != nil {
 			var ue *upstream.Error
 			if errors.As(err, &ue) && ue.IsAuthError() {
 				return ProbeResult{}, fmt.Errorf("invalid key (open-design auth error): %s", ue.Message)
@@ -496,7 +536,7 @@ func (r *Registry) Probe(ctx context.Context, key string, provider config.Provid
 		}
 		return ProbeResult{Usage: quota.Usage{}}, nil
 	}
-	u, err := r.client.Usage(ctx, key)
+	u, err := client.Usage(ctx, key)
 	if err != nil {
 		var ue *upstream.Error
 		if errors.As(err, &ue) && ue.IsAuthError() {
@@ -508,31 +548,37 @@ func (r *Registry) Probe(ctx context.Context, key string, provider config.Provid
 }
 
 // Test runs a live probe for an existing account (usage + catalog fetch).
+// The account fields it needs are copied under the read lock, so the probe
+// never reads a struct that Update may be rewriting; the account is looked up
+// again under the write lock before any state is stored.
 func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
 	r.mu.RLock()
 	a, ok := r.accounts[id]
-	r.mu.RUnlock()
 	if !ok {
+		r.mu.RUnlock()
 		return ProbeResult{}, ErrNotFound
 	}
-	pr, err := r.Probe(ctx, a.Key, a.Provider)
+	key, provider, name, controlKey, enabled := a.Key, a.Provider, a.Name, a.ControlKey, a.Enabled
+	r.mu.RUnlock()
+	client, command, openDesign := r.clients()
+	pr, err := r.Probe(ctx, key, provider)
 	if err != nil {
 		return pr, err
 	}
 	// Catalog fetch verifies the network path to the provider.
-	switch a.Provider {
+	switch provider {
 	case config.ProviderCommandCode:
-		if r.command == nil {
+		if command == nil {
 			return pr, fmt.Errorf("commandcode provider not configured")
 		}
-		if _, err := r.command.Models(ctx, a.Key); err != nil {
+		if _, err := command.Models(ctx, key); err != nil {
 			return pr, fmt.Errorf("catalog probe failed: %w", err)
 		}
 		// Also refresh the entitlement (plan) memory so the account view
 		// reflects the current plan, and apply the decision to the account.
-		entitled, known := r.command.CheckEntitlement(ctx, a.Key)
+		entitled, known := command.CheckEntitlement(ctx, key)
 		if known {
-			r.mu.Lock()
+			r.lockW()
 			if acct, ok := r.accounts[id]; ok {
 				acct.NoApiAccess = !entitled
 				acct.UpdatedAt = time.Now().UTC()
@@ -540,26 +586,31 @@ func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
 			r.mu.Unlock()
 		}
 	case config.ProviderOpenDesign:
-		if r.openDesign == nil {
+		if openDesign == nil {
 			return pr, fmt.Errorf("open-design provider not configured")
 		}
-		if _, err := r.openDesign.ModelsForce(ctx, a.Key); err != nil {
+		if _, err := openDesign.ModelsForce(ctx, key); err != nil {
 			return pr, fmt.Errorf("catalog probe failed: %w", err)
 		}
 		// The Coding Plan allowance lives on the control plane; read it with
 		// the account's control key (advisory, display-only). Missing key →
 		// unsupported with no request.
-		u, uerr := r.openDesign.UsageFor(ctx, quota.AccountRef{ID: id, Name: a.Name, Key: a.Key, ControlKey: a.ControlKey, Enabled: a.Enabled, Provider: a.Provider})
+		u, uerr := openDesign.UsageFor(ctx, quota.AccountRef{ID: id, Name: name, Key: key, ControlKey: controlKey, Enabled: enabled, Provider: provider})
 		if uerr != nil {
 			return pr, fmt.Errorf("control-plane usage probe failed: %w", uerr)
 		}
 		pr.Usage = u
 	default:
-		if _, err := r.client.ModelsForce(ctx); err != nil {
+		if _, err := client.ModelsForce(ctx); err != nil {
 			return pr, fmt.Errorf("catalog fetch failed: %w", err)
 		}
 	}
-	r.mu.Lock()
+	r.lockW()
+	a, ok = r.accounts[id]
+	if !ok {
+		r.mu.Unlock()
+		return pr, ErrNotFound
+	}
 	a.LastChecked = time.Now().UTC()
 	a.UpdatedAt = time.Now().UTC()
 	changed := a.Quota != pr.Usage || a.QuotaAdvisory != (pr.Usage.Advisory || pr.Usage.Unsupported)
@@ -594,7 +645,7 @@ func (r *Registry) MarkCooldown(id string, until time.Time, limit quota.WindowNa
 // an authoritative healthy poll may lift it early (ApplyUsage); advisory
 // Open-Design readings never do.
 func (r *Registry) MarkBenched(id string, until time.Time, limit quota.WindowName, reason string) {
-	r.mu.Lock()
+	r.lockW()
 	a, ok := r.accounts[id]
 	if ok {
 		a.CooldownUntil = until
@@ -621,7 +672,7 @@ func (r *Registry) MarkBenched(id string, until time.Time, limit quota.WindowNam
 
 // MarkInvalid flags an account as auth-invalid (401 seen during routing).
 func (r *Registry) MarkInvalid(id, msg string) {
-	r.mu.Lock()
+	r.lockW()
 	a, ok := r.accounts[id]
 	if ok {
 		a.Invalid = true
@@ -637,7 +688,7 @@ func (r *Registry) MarkInvalid(id, msg string) {
 
 // ClearInvalid clears the invalid flag (after a successful probe/test).
 func (r *Registry) ClearInvalid(id string) {
-	r.mu.Lock()
+	r.lockW()
 	a, ok := r.accounts[id]
 	if ok && a.Invalid {
 		a.Invalid = false
@@ -658,7 +709,7 @@ func (r *Registry) ClearInvalid(id string) {
 // is genuine, just not entitled to the Provider API — so routing/state
 // machinery is untouched; the flag only informs the UI ("no API access").
 func (r *Registry) MarkNoApiAccess(id string) {
-	r.mu.Lock()
+	r.lockW()
 	a, ok := r.accounts[id]
 	if ok {
 		a.NoApiAccess = true
@@ -688,7 +739,7 @@ func (r *Registry) PollerAccounts() []quota.AccountRef {
 // ApplyUsage implements quota.PollerSource: stores usage, recomputes state,
 // returns (prev, next).
 func (r *Registry) ApplyUsage(id string, u quota.Usage) (quota.State, quota.State) {
-	r.mu.Lock()
+	r.lockW()
 	a, ok := r.accounts[id]
 	if !ok {
 		r.mu.Unlock()
@@ -750,7 +801,7 @@ const maxPollFailures = 3
 // an account whose usage endpoint was unreachable (VPN down, persistent 5xx)
 // kept its last-known percent forever and kept being routed on it.
 func (r *Registry) ApplyPollFailure(id string, _ error) {
-	r.mu.Lock()
+	r.lockW()
 	a, ok := r.accounts[id]
 	if !ok {
 		r.mu.Unlock()
@@ -839,6 +890,7 @@ func (r *Registry) SnapshotForState() []SnapshotAccount {
 				QuotaAdvisory:  a.QuotaAdvisory,
 				CooldownUntil:  a.CooldownUntil,
 				CooldownManual: a.CooldownManual,
+				CooldownLimit:  a.CooldownLimit,
 				CooldownReason: a.CooldownReason,
 				Invalid:        a.Invalid,
 				NoApiAccess:    a.NoApiAccess,
@@ -860,6 +912,7 @@ type SnapshotAccount struct {
 	QuotaAdvisory  bool                `json:"quotaAdvisory,omitempty"`
 	CooldownUntil  time.Time           `json:"cooldownUntil,omitempty"`
 	CooldownManual bool                `json:"cooldownManual,omitempty"`
+	CooldownLimit  quota.WindowName    `json:"cooldownLimit,omitempty"`
 	CooldownReason string              `json:"cooldownReason,omitempty"`
 	Invalid        bool                `json:"invalid,omitempty"`
 	NoApiAccess    bool                `json:"noApiAccess,omitempty"`
@@ -868,15 +921,18 @@ type SnapshotAccount struct {
 // RestoreState applies a persisted state snapshot to accounts whose quota is
 // still unknown (keeps tray correct before first poll).
 func (r *Registry) RestoreState(snaps []SnapshotAccount) {
-	r.mu.Lock()
+	r.lockW()
 	for _, s := range snaps {
 		if a, ok := r.accounts[s.ID]; ok && a.Quota.IsZero() {
-			a.Quota = s.Quota
-			a.QuotaAdvisory = s.QuotaAdvisory || s.Quota.Advisory
-			a.State = s.State
+			a.Quota = clampUsage(s.Quota)
+			// The advisory (control-plane) reading is only ever meaningful
+			// for open-design accounts.
+			a.QuotaAdvisory = a.Provider == config.ProviderOpenDesign && (s.QuotaAdvisory || s.Quota.Advisory)
+			a.State = knownState(s.State)
 			if !s.CooldownUntil.IsZero() && s.CooldownUntil.After(time.Now()) {
 				a.CooldownUntil = s.CooldownUntil
 				a.CooldownManual = s.CooldownManual
+				a.CooldownLimit = s.CooldownLimit
 				a.CooldownReason = s.CooldownReason
 				// Keep the saved state (set above): a bench that named no
 				// quota window (Open-Design, rate limit) never meant
@@ -887,6 +943,34 @@ func (r *Registry) RestoreState(snaps []SnapshotAccount) {
 	}
 	r.mu.Unlock()
 	r.notify()
+}
+
+// knownState keeps a restored state only when it is one of the known values.
+func knownState(st quota.State) quota.State {
+	for _, k := range quota.AllStates {
+		if st == k {
+			return st
+		}
+	}
+	return quota.StateUnknown
+}
+
+// clampUsage bounds every window percent to [0, 100] (NaN becomes 0).
+func clampUsage(u quota.Usage) quota.Usage {
+	u.Rolling.Percent = clampPct(u.Rolling.Percent)
+	u.Weekly.Percent = clampPct(u.Weekly.Percent)
+	u.Monthly.Percent = clampPct(u.Monthly.Percent)
+	return u
+}
+
+func clampPct(p float64) float64 {
+	switch {
+	case math.IsNaN(p) || p < 0:
+		return 0
+	case p > 100:
+		return 100
+	}
+	return p
 }
 
 var _ quota.PollerSource = (*Registry)(nil)

@@ -41,7 +41,10 @@ type Reader struct {
 	Timeout  time.Duration // per-read timeout (default 120s)
 	MaxRetry int           // transient retries (default 2)
 	HTTP     *http.Client  // local-engine client
-	maxBytes int64         // response cap (default 8 MB)
+	// RetryBackoff is the pause before each transient retry (nil: the
+	// retryDelay ladder). Tests shorten it instead of sleeping for real.
+	RetryBackoff []time.Duration
+	maxBytes     int64 // response cap (default 8 MB)
 }
 
 // Defaults for the vision reader (VISION_BRIDGE_REQUIREMENTS.md §4.5).
@@ -155,14 +158,18 @@ func (r *Reader) Read(ctx context.Context, e Engine, prompt, imageURL string, on
 			}
 			return "", lastErr
 		}
-		if i < attempts-1 && i < len(retryDelay) {
+		ladder := r.RetryBackoff
+		if ladder == nil {
+			ladder = retryDelay
+		}
+		if i < attempts-1 && i < len(ladder) {
 			select {
 			case <-ctx.Done():
 				if onRead != nil {
 					onRead(r.usageFor(e, start, http.StatusBadGateway, store.Tokens{}, ctx.Err().Error()))
 				}
 				return "", ctx.Err()
-			case <-time.After(retryDelay[i]):
+			case <-time.After(ladder[i]):
 			}
 		}
 	}
@@ -247,7 +254,7 @@ func (r *Reader) readOpenCode(ctx context.Context, e Engine, body []byte, key st
 	if err != nil {
 		return readResult{}, err // transport → retryable
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return r.extractOpenAIBody(resp)
 }
 
@@ -266,7 +273,7 @@ func (r *Reader) readLocal(ctx context.Context, e Engine, body []byte) (readResu
 	if err != nil {
 		return readResult{}, err // transport → retryable
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return r.extractOpenAIBody(resp)
 }
 
@@ -346,14 +353,12 @@ func (r *Reader) readCommand(ctx context.Context, e Engine, body []byte, key str
 	if err != nil {
 		return readResult{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		switch resp.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
-			return readResult{}, nonRetryable(fmt.Errorf("vision engine returned %d", resp.StatusCode))
-		default:
-			return readResult{}, fmt.Errorf("vision engine returned %d", resp.StatusCode) // retryable (429/5xx)
+		if retryableStatus(resp.StatusCode) {
+			return readResult{}, fmt.Errorf("vision engine returned %d", resp.StatusCode)
 		}
+		return readResult{}, nonRetryable(fmt.Errorf("vision engine returned %d", resp.StatusCode))
 	}
 	cap := r.maxBytes
 	if cap <= 0 {
@@ -416,6 +421,17 @@ func (e *nonRetryableErr) Error() string { return e.err.Error() }
 func (e *nonRetryableErr) Unwrap() error { return e.err }
 
 func nonRetryable(err error) error { return &nonRetryableErr{err: err} }
+
+// retryableStatus reports whether an engine HTTP status is transient: request
+// timeout, too early, rate limit, or any 5xx. Every other 4xx (including 400
+// for a malformed request, which repeats identically) is not retried.
+func retryableStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return true
+	}
+	return code >= 500
+}
 
 // contentString flattens an OpenAI content value (string or part list).
 func contentString(c any) string {

@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +21,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 	"github.com/goproxy/goproxy-core/internal/users"
 	"github.com/goproxy/goproxy-core/internal/vision"
 	"github.com/goproxy/goproxy-core/internal/web"
@@ -31,7 +31,7 @@ const testToken = "test-token-123"
 
 func buildAdmin(t *testing.T) (*Server, *accounts.Registry, *router.Router, *store.Store, *proxy.EventBus, *config.LiveConfig) {
 	t.Helper()
-	return buildAdminWithClient(t, upstream.New(upstream.DefaultBaseURL))
+	return buildAdminWithClient(t, upstream.New(upstreamtest.NewFakeOpenCode(t).URL))
 }
 
 // buildAdminWithClient assembles the admin server against a custom upstream
@@ -296,7 +296,7 @@ func TestAdminAccountsCRUD(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Create (key is fake; registry.Add probes → will fail against DefaultBaseURL).
+	// Create (key is fake; registry.Add probes against the hermetic fake upstream).
 	// Instead exercise the update/delete paths on the pre-seeded account.
 	resp := authReq(t, http.MethodPut, ts.URL+"/api/accounts", testToken, map[string]any{
 		"id": "a1", "name": "Renamed",
@@ -420,7 +420,7 @@ func buildAdminWithProxy(t *testing.T) (*Server, *store.Store) {
 	cfg := config.New()
 	cfg.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
 	live := config.NewLiveConfig(cfg)
-	client := upstream.New(upstream.DefaultBaseURL)
+	client := upstream.New(upstreamtest.NewFakeOpenCode(t).URL)
 	reg := accounts.NewRegistry(client, nil)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
@@ -493,7 +493,7 @@ func TestAdminRequestBodyAndReplay(t *testing.T) {
 	}
 
 	// POST replay → the replayed record summary. The proxy has no usable
-	// upstream (DefaultBaseURL), so the replay may fail upstream — but the
+	// upstream (the hermetic fake), so the replay may fail upstream — but the
 	// endpoint must return the record outcome, not a transport error.
 	resp2 := authReq(t, http.MethodPost, ts.URL+"/api/requests/"+id+"/replay", testToken, nil)
 	body2 := bodyOf(t, resp2)
@@ -586,7 +586,8 @@ func TestAdminSSEEvents(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/events?token="+testToken, nil)
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/events", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("events: %v", err)
@@ -776,6 +777,7 @@ func TestAdminAccountResponsesMaskKeys(t *testing.T) {
 func TestAdminStateModelProtocols(t *testing.T) {
 	zen := mockZen(t, testModelsJSON)
 	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	warmCatalogs(t, client)
 	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -849,6 +851,7 @@ func TestAdminStateModelCatalog(t *testing.T) {
 
 	zen := mockZen(t, testModelsJSON)
 	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	warmCatalogs(t, client)
 	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -924,6 +927,7 @@ func TestAdminStateModelCatalogOffline(t *testing.T) {
 
 	zen := mockZen(t, testModelsJSON)
 	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	warmCatalogs(t, client)
 	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -950,8 +954,9 @@ func TestAdminStateModelCatalogOffline(t *testing.T) {
 	if !ok || len(tiers) != 1 {
 		t.Fatalf("offline deepseek-v4-flash tiers = %v, want 1", flash["tiers"])
 	}
-	if tiers[0].(map[string]any)["in"] != 0.14 {
-		t.Fatalf("offline deepseek-v4-flash in = %v, want 0.14", tiers[0].(map[string]any)["in"])
+	// Corrected shipped row (Task 30): Command Code GOAT 0.15 / 0.60.
+	if tiers[0].(map[string]any)["in"] != 0.15 {
+		t.Fatalf("offline deepseek-v4-flash in = %v, want 0.15", tiers[0].(map[string]any)["in"])
 	}
 }
 
@@ -1036,6 +1041,7 @@ func TestAdminRefreshCatalogUpstreamFailure(t *testing.T) {
 func TestAdminStatePrices(t *testing.T) {
 	zen := mockZen(t, testModelsJSON)
 	client := upstream.NewWithClient(zen.URL, &http.Client{})
+	warmCatalogs(t, client)
 	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -1230,7 +1236,7 @@ func TestAdminCommandCodeAccountRoundTrip(t *testing.T) {
 	}))
 	t.Cleanup(cmdSrv.Close)
 
-	client := upstream.New(upstream.DefaultBaseURL)
+	client := upstream.New(upstreamtest.NewFakeOpenCode(t).URL)
 	command := upstream.NewCommandClientWithClient(cmdSrv.URL, &http.Client{})
 
 	cfg := config.New()
@@ -1314,7 +1320,7 @@ func TestAdminStateNoApiAccess(t *testing.T) {
 	}))
 	t.Cleanup(cmdSrv.Close)
 
-	client := upstream.New(upstream.DefaultBaseURL)
+	client := upstream.New(upstreamtest.NewFakeOpenCode(t).URL)
 	command := upstream.NewCommandClientWithClient(cmdSrv.URL, &http.Client{})
 
 	cfg := config.New()
@@ -1390,7 +1396,7 @@ func TestAdminStateCommandCatalog(t *testing.T) {
 	command := upstream.NewCommandClient("https://example.invalid")
 	cfg := config.New()
 	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), command)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -1404,7 +1410,7 @@ func TestAdminStateCommandCatalog(t *testing.T) {
 		Token:    testToken,
 		Registry: reg,
 		Router:   rtr,
-		Client:   upstream.New(upstream.DefaultBaseURL),
+		Client:   upstream.New(upstreamtest.NewFakeOpenCode(t).URL),
 		Command:  command,
 		Store:    st,
 		Bus:      bus,
@@ -1469,7 +1475,7 @@ func TestAdminStateVision(t *testing.T) {
 		Local: &config.LocalVision{BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen2.5vl:3b"},
 	}
 	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), command)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -1483,7 +1489,7 @@ func TestAdminStateVision(t *testing.T) {
 		Token:    testToken,
 		Registry: reg,
 		Router:   rtr,
-		Client:   upstream.New(upstream.DefaultBaseURL),
+		Client:   upstream.New(upstreamtest.NewFakeOpenCode(t).URL),
 		Command:  command,
 		Store:    st,
 		Bus:      bus,
@@ -1581,7 +1587,7 @@ func TestAdminStateVisionPinError(t *testing.T) {
 		Enabled: true, Engine: "acct-ghost", Effort: "low",
 	}
 	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), command)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), command)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -1604,7 +1610,7 @@ func TestAdminStateVisionPinError(t *testing.T) {
 		Token:    testToken,
 		Registry: reg,
 		Router:   rtr,
-		Client:   upstream.New(upstream.DefaultBaseURL),
+		Client:   upstream.New(upstreamtest.NewFakeOpenCode(t).URL),
 		Command:  command,
 		Store:    st,
 		Bus:      bus,
@@ -1663,7 +1669,7 @@ func buildAdminWithUsers(t *testing.T) (*Server, *users.Registry) {
 	t.Helper()
 	cfg := config.New()
 	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.ApplyConfig(cfg)
 	userReg := users.NewRegistry()
 	userReg.ApplyConfig(cfg)
@@ -1679,7 +1685,7 @@ func buildAdminWithUsers(t *testing.T) (*Server, *users.Registry) {
 		Token:    testToken,
 		Registry: reg,
 		Router:   rtr,
-		Client:   upstream.New(upstream.DefaultBaseURL),
+		Client:   upstream.New(upstreamtest.NewFakeOpenCode(t).URL),
 		Users:    userReg,
 		Store:    st,
 		Bus:      bus,
@@ -2488,8 +2494,7 @@ func TestAdminMetrics(t *testing.T) {
 	srv, _, _, _, _, _ := buildAdmin(t)
 	recs := []store.RequestRecord{
 		{Time: time.Now().Add(-time.Minute), Model: "kimi-k3", Provider: "opencode", UserID: "u1",
-			Status: 200, LatencyMS: 12, Tokens: store.Tokens{Input: 10, Output: 5}, EstimatedCost: 0.001,
-			CacheHit: true},
+			Status: 200, LatencyMS: 12, Tokens: store.Tokens{Input: 10, Output: 5}, EstimatedCost: 0.001},
 		{Time: time.Now().Add(-30 * time.Second), Model: "deepseek-v4-flash", Provider: "opencode", UserID: "u2",
 			Status: 429, LatencyMS: 300, Tokens: store.Tokens{Input: 7, Output: 3}, ReplayID: "req-1"},
 	}
@@ -2529,7 +2534,6 @@ func TestAdminMetrics(t *testing.T) {
 		"goproxy_tokens_input_total 17",
 		"goproxy_tokens_output_total 8",
 		"goproxy_errors_total 1",
-		"goproxy_cache_hits_total 1",
 		"goproxy_replays_total 1",
 		"goproxy_latency_ms_sum 312",
 		"goproxy_latency_ms_count 2",
@@ -2557,14 +2561,24 @@ func TestAdminMetrics(t *testing.T) {
 	}
 }
 
-// TestAdminMetricsScrapeAuth verifies the ?token= query form works for
-// scrapers (no Authorization header needed).
+// TestAdminMetricsScrapeAuth verifies scrapers authenticate with the
+// Authorization header; a ?token= query is not accepted.
 func TestAdminMetricsScrapeAuth(t *testing.T) {
 	srv, _, _, _, _, _ := buildAdmin(t)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
-	resp, err := http.Get(ts.URL + "/api/metrics?token=" + testToken)
+	if resp, err := http.Get(ts.URL + "/api/metrics?token=" + testToken); err != nil {
+		t.Fatalf("GET: %v", err)
+	} else if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("query-token scrape status = %d, want 401", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/metrics", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
@@ -2647,209 +2661,6 @@ func TestAdminSettingsRedaction(t *testing.T) {
 	}
 }
 
-// webhookRecorder captures webhook POSTs from the admin integration tests.
-type webhookRecorder struct {
-	mu      sync.Mutex
-	posts   []webhookPost
-	handler http.Handler
-}
-
-type webhookPost struct {
-	headers http.Header
-	body    map[string]any
-}
-
-func newWebhookRecorder(t *testing.T) *webhookRecorder {
-	t.Helper()
-	r := &webhookRecorder{}
-	r.handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		p := webhookPost{headers: req.Header.Clone()}
-		if err := json.NewDecoder(req.Body).Decode(&p.body); err != nil {
-			p.body = map[string]any{"_decode_error": err.Error()}
-		}
-		r.posts = append(r.posts, p)
-		w.WriteHeader(http.StatusOK)
-	})
-	return r
-}
-
-func (r *webhookRecorder) count() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.posts)
-}
-
-func (r *webhookRecorder) wait(t *testing.T, n int) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if r.count() >= n {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("webhook posts = %d, want >= %d", r.count(), n)
-}
-
-// TestWebhookFiresOnAllLimited verifies the full M5 integration path: a
-// configured webhook receives all.limited events with the correct headers,
-// and a settings PUT rebuilds the notifier so the new URL is used.
-func TestWebhookFiresOnAllLimited(t *testing.T) {
-	rec := newWebhookRecorder(t)
-	hookSrv := httptest.NewServer(rec.handler)
-	t.Cleanup(hookSrv.Close)
-
-	srv, _, _, _, bus, _ := buildAdmin(t)
-
-	// Configure the webhook via PUT /api/settings (rebuilds the notifier).
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-	resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
-		"webhookURL":    hookSrv.URL,
-		"webhookSecret": "whsec-123",
-	})
-	if body := bodyOf(t, resp); resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT settings status = %d: %s", resp.StatusCode, body)
-	}
-
-	// all.limited fires a webhook with the right payload + headers.
-	bus.Publish(proxy.Event{
-		Type:      proxy.EventAllLimited,
-		AccountID: "",
-		Message:   "all accounts limited: window exhausted",
-	})
-	rec.wait(t, 1)
-	p := rec.posts[0]
-	if p.body["event"] != "all.limited" {
-		t.Fatalf("event = %v, want all.limited", p.body["event"])
-	}
-	if p.body["message"] != "all accounts limited: window exhausted" {
-		t.Fatalf("message = %v", p.body["message"])
-	}
-	if p.headers.Get("X-Webhook-Secret") != "whsec-123" {
-		t.Fatalf("secret header = %q", p.headers.Get("X-Webhook-Secret"))
-	}
-	if p.headers.Get("User-Agent") != "goproxy/1.0" {
-		t.Fatalf("user-agent = %q", p.headers.Get("User-Agent"))
-	}
-
-	// /api/state ships webhookURL + webhookSecretSet (never the secret).
-	state := srv.buildState(false)
-	st := state["settings"].(map[string]any)
-	if st["webhookURL"] != hookSrv.URL {
-		t.Fatalf("state webhookURL = %v", st["webhookURL"])
-	}
-	if st["webhookSecretSet"] != true {
-		t.Fatalf("state webhookSecretSet = %v, want true", st["webhookSecretSet"])
-	}
-	if st["webhookEvents"] == nil {
-		t.Fatalf("state webhookEvents missing")
-	}
-	if _, leaks := st["webhookSecret"]; leaks {
-		t.Fatalf("state must never expose webhookSecret")
-	}
-	// GET /api/settings — secrets (proxyToken/webhookSecret) are redacted and
-	// must NOT round-trip; non-secret fields do.
-	respS := authReq(t, http.MethodGet, ts.URL+"/api/settings", testToken, nil)
-	defer respS.Body.Close()
-	var settingsOut config.Settings
-	if err := json.NewDecoder(respS.Body).Decode(&settingsOut); err != nil {
-		t.Fatalf("decode settings: %v", err)
-	}
-	if settingsOut.WebhookURL != hookSrv.URL {
-		t.Fatalf("settings round-trip webhookURL: %+v", settingsOut)
-	}
-	if settingsOut.WebhookSecret != "" {
-		t.Fatalf("GET /api/settings leaked webhookSecret: %+v", settingsOut)
-	}
-
-	// Settings change → notifier rebuilt → new URL used.
-	rec2 := newWebhookRecorder(t)
-	hookSrv2 := httptest.NewServer(rec2.handler)
-	t.Cleanup(hookSrv2.Close)
-	resp2 := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
-		"webhookURL":    hookSrv2.URL,
-		"webhookSecret": "whsec-456",
-	})
-	if body := bodyOf(t, resp2); resp2.StatusCode != http.StatusOK {
-		t.Fatalf("PUT settings #2 status = %d: %s", resp2.StatusCode, body)
-	}
-	bus.Publish(proxy.Event{Type: proxy.EventAllLimited, Message: "again"})
-	rec2.wait(t, 1)
-	if p := rec2.posts[0]; p.headers.Get("X-Webhook-Secret") != "whsec-456" {
-		t.Fatalf("new secret header = %q", p.headers.Get("X-Webhook-Secret"))
-	}
-	// The old URL must not receive the new event (notifier was rebuilt).
-	time.Sleep(150 * time.Millisecond)
-	if rec.count() != 1 {
-		t.Fatalf("old webhook received %d posts, want 1 (stale notifier must not linger)", rec.count())
-	}
-}
-
-// TestWebhookNotFiredForIrrelevantEvents verifies filtering: events that are
-// not in the configured list never reach the webhook endpoint.
-func TestWebhookNotFiredForIrrelevantEvents(t *testing.T) {
-	rec := newWebhookRecorder(t)
-	hookSrv := httptest.NewServer(rec.handler)
-	t.Cleanup(hookSrv.Close)
-
-	srv, _, _, _, bus, _ := buildAdmin(t)
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-
-	// Configure: only all.limited + account.state.
-	resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{
-		"webhookURL":    hookSrv.URL,
-		"webhookEvents": []string{"all.limited", "account.state"},
-	})
-	if body := bodyOf(t, resp); resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT settings status = %d: %s", resp.StatusCode, body)
-	}
-
-	// Irrelevant events: request.done, route.changed, models.refreshed and
-	// account.state with a benign state must NOT fire.
-	bus.Publish(proxy.Event{Type: proxy.EventRequestDone})
-	bus.Publish(proxy.Event{Type: proxy.EventRouteChanged})
-	bus.Publish(proxy.Event{Type: proxy.EventModelsRefreshed})
-	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "ok"})
-	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "near-limit"})
-	time.Sleep(250 * time.Millisecond)
-	if rec.count() != 0 {
-		t.Fatalf("irrelevant events fired %d webhooks, want 0", rec.count())
-	}
-
-	// A rate-limited transition DOES fire.
-	bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: "a1", State: "rate-limited"})
-	rec.wait(t, 1)
-	if p := rec.posts[0]; p.body["state"] != "rate-limited" {
-		t.Fatalf("state = %v, want rate-limited", p.body["state"])
-	}
-}
-
-// TestWebhookStateShipsSecretSet verifies /api/state's webhook fields are
-// correct before any settings PUT (defaults) and after one.
-func TestWebhookStateShipsSecretSet(t *testing.T) {
-	srv, _, _, _, _, _ := buildAdmin(t)
-	state := srv.buildState(false)
-	st := state["settings"].(map[string]any)
-	// Defaults: no URL, no secret, empty events.
-	if st["webhookURL"] != "" {
-		t.Fatalf("default webhookURL = %v", st["webhookURL"])
-	}
-	if st["webhookSecretSet"] != false {
-		t.Fatalf("default webhookSecretSet = %v", st["webhookSecretSet"])
-	}
-	if _, leaks := st["webhookSecret"]; leaks {
-		t.Fatalf("default state must not expose webhookSecret")
-	}
-	events, _ := st["webhookEvents"].([]string)
-	if len(events) != 0 {
-		t.Fatalf("default webhookEvents = %v, want empty", events)
-	}
-}
-
 // TestAdminToolResultAgingStateAndPurge covers the aging observability
 // surface: /api/state ships a toolResultAging block, the purge action is
 // report-first without ?yes=1 and deletes only .result files with it, and
@@ -2872,7 +2683,7 @@ func TestAdminToolResultAgingStateAndPurge(t *testing.T) {
 		Enabled: true, MinBytes: 32768, Frontier: 4, RetentionTTLDays: 7,
 	}
 	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+	reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
@@ -2884,7 +2695,7 @@ func TestAdminToolResultAgingStateAndPurge(t *testing.T) {
 
 	srv := New(Options{
 		Token: testToken, Registry: reg, Router: rtr,
-		Client: upstream.New(upstream.DefaultBaseURL), Store: store2,
+		Client: upstream.New(upstreamtest.NewFakeOpenCode(t).URL), Store: store2,
 		Live: live, Aging: st, Version: "test",
 	})
 	ts := httptest.NewServer(srv.Handler())
@@ -3068,7 +2879,7 @@ func TestAdminGroupsCRUD(t *testing.T) {
 
 	// GET /api/groups/{id}.
 	resp = authReq(t, http.MethodGet, ts.URL+"/api/groups/"+created.ID, testToken, nil)
-	body, _ = io.ReadAll(resp.Body)
+	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET group status = %d", resp.StatusCode)

@@ -33,11 +33,12 @@ package proxy
 // an upstream call that can only 400.
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"reflect"
+	"unicode/utf8"
 
 	"github.com/goproxy/goproxy-core/internal/config"
 )
@@ -67,60 +68,107 @@ const (
 	imageTokenCost = 1600
 )
 
-// modelContextLimit returns the upstream-enforced context window (tokens)
-// for a model, or 0 when unknown (no guard — forward unchanged and let the
-// upstream answer honestly). The table lives in config (shared with the model
-// facts the admin/UI expose); DeepSeek V4 keeps the enforced 1000000
-// (per the live 400; normalized to 1000000 in the tables).
-func modelContextLimit(model string) int {
-	return config.ContextWindowFor(model)
+// contextLimitOf is the guard budget source: the input limit when the catalog
+// publishes one (gpt-5.6-luna: 922k input inside a 1.05M window), else the
+// context window. 0 means unknown (no guard).
+func contextLimitOf(f config.Facts) int {
+	if f.InputLimit > 0 {
+		return f.InputLimit
+	}
+	return f.ContextWindow
 }
 
-// estimateJSONTokens approximates the token cost of one message/item as
-// JSON-bytes/4 plus framing overhead. Conservative by construction (JSON
-// syntax counts as content). Image parts count imageTokenCost each instead of
-// their base64 length.
-func estimateJSONTokens(v any) int {
-	b, err := json.Marshal(v)
+// clampMaxOutput lowers any explicit output-token field above the model's
+// catalog cap (maxOut > 0) to that cap. Absent fields stay absent (the
+// upstream default applies); the body is returned unchanged when nothing
+// needs clamping.
+func clampMaxOutput(body []byte, maxOut int) []byte {
+	if maxOut <= 0 {
+		return body
+	}
+	env, err := parseEnvelope(body)
 	if err != nil {
-		return 0
+		return body
 	}
-	n := len(b)
-	images := 0
-	if bytes.Contains(b, []byte(`image`)) {
-		var imageBytes int
-		images, imageBytes = imageParts(v)
-		n -= imageBytes
+	changed := false
+	for _, k := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		raw, ok := env.fields[k]
+		if !ok {
+			continue
+		}
+		var v any
+		if json.Unmarshal(raw, &v) != nil {
+			continue
+		}
+		if n := intAny(v); n > maxOut {
+			if env.Set(k, maxOut) == nil {
+				changed = true
+			}
+		}
 	}
-	return n/charsPerToken + images*imageTokenCost + perMessageOverhead
+	if !changed {
+		return body
+	}
+	return env.Bytes()
 }
 
-// imageParts counts image content parts in a decoded message/item (OpenAI
-// chat image_url, Responses input_image, Anthropic image) and the JSON bytes
-// they occupy.
-func imageParts(v any) (count, jsonBytes int) {
+// estimateTextTokens approximates the token cost of a text string. ASCII
+// bytes count at charsPerToken (4) per token; non-ASCII runes count at 1.5 per
+// token (Armenian, CJK and other non-Latin scripts tokenize far denser than
+// bytes/4 suggests). The result is never below bytes/4, so byte-heavy scripts
+// (CJK, 3 bytes per rune) stay conservative. Rounded up.
+func estimateTextTokens(s string) int {
+	ascii, runes := 0, 0
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			ascii++
+		} else {
+			runes++
+		}
+	}
+	byRunes := (ascii+charsPerToken-1)/charsPerToken + (runes*2+2)/3
+	if byBytes := len(s) / charsPerToken; byBytes > byRunes {
+		return byBytes
+	}
+	return byRunes
+}
+
+// estimateJSONTokens approximates the token cost of one message/item plus
+// framing overhead. It walks the decoded value: string content is estimated
+// with estimateTextTokens (rune-aware), JSON structure (keys, quotes, colons,
+// separators) costs a few tokens per entry, and image parts count
+// imageTokenCost each instead of their base64 length.
+func estimateJSONTokens(v any) int {
+	return jsonValueTokens(v) + perMessageOverhead
+}
+
+func jsonValueTokens(v any) int {
 	switch x := v.(type) {
+	case string:
+		return estimateTextTokens(x) + 2
 	case map[string]any:
 		switch strAny(x["type"]) {
 		case "image_url", "input_image", "image":
-			if b, err := json.Marshal(x); err == nil {
-				return 1, len(b)
-			}
-			return 1, 0
+			return imageTokenCost
 		}
-		for _, e := range x {
-			c, n := imageParts(e)
-			count += c
-			jsonBytes += n
+		n := 2
+		for k, e := range x {
+			n += estimateTextTokens(k) + 3 + jsonValueTokens(e)
 		}
+		return n
 	case []any:
+		n := 2
 		for _, e := range x {
-			c, n := imageParts(e)
-			count += c
-			jsonBytes += n
+			n += jsonValueTokens(e) + 1
 		}
+		return n
+	default:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return 0
+		}
+		return len(b)/charsPerToken + 1
 	}
-	return count, jsonBytes
 }
 
 // cacheStableKeepFrom widens a minimal cut (units[:minKeepFrom] dropped) so
@@ -249,6 +297,20 @@ type chatUnit struct {
 	tokens int
 }
 
+// isMediaCarrier reports whether m is the user message the sanitizer built
+// for a tool turn's pictures (its first part is the carrier header).
+func isMediaCarrier(m map[string]any) bool {
+	if strAny(m["role"]) != "user" {
+		return false
+	}
+	parts, ok := m["content"].([]any)
+	if !ok || len(parts) == 0 {
+		return false
+	}
+	first, ok := parts[0].(map[string]any)
+	return ok && strAny(first["type"]) == "text" && strAny(first["text"]) == mediaCarrierHeader
+}
+
 // groupChatUnits splits messages (already sanitized) into pinned system
 // prefix + atomic units. Tool outputs always join their assistant's unit;
 // stray tools with no open turn join the previous tool unit when adjacent,
@@ -291,6 +353,11 @@ func groupChatUnits(msgs []any) (pinned []any, units []chatUnit) {
 		case strAny(mm["role"]) == "tool" && cur != nil:
 			cur.msgs = append(cur.msgs, m)
 			cur.tokens += estimateJSONTokens(m)
+		case cur != nil && isMediaCarrier(mm):
+			// The pictures of the open tool turn (sanitizeChatMessages puts
+			// them right after its last tool message): one unit with it.
+			cur.msgs = append(cur.msgs, m)
+			cur.tokens += estimateJSONTokens(m)
 		case strAny(mm["role"]) == "tool" && len(units) > 0:
 			// Stray tool right after a tool unit (split shape the
 			// sanitizer would have merged): re-attach instead of
@@ -313,26 +380,48 @@ func groupChatUnits(msgs []any) (pinned []any, units []chatUnit) {
 	return pinned, units
 }
 
-// enforceChatContextLimit estimates a chat.completions body and truncates
-// oldest-first when over budget. Returns (body, nil, nil) when under budget
-// (body unchanged), (newBody, trunc, nil) when truncated, or
-// (nil, nil, over) when unsalvageable. Unknown models pass through.
-func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncation, *contextOverflow) {
-	limit := modelContextLimit(model)
+// enforceChatContextLimitFacts is enforceChatContextLimit with the model's
+// facts already resolved for the provider that will serve the request.
+func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]byte, *contextTruncation, *contextOverflow) {
+	limit := contextLimitOf(f)
 	if limit <= 0 {
 		return body, nil, nil
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(body, &doc); err != nil {
+	env, err := parseEnvelope(body)
+	if err != nil {
 		return body, nil, nil
 	}
-	raw, ok := doc["messages"].([]any)
-	if !ok || len(raw) == 0 {
+	rawMsgs, err := chatMessagesOf(env)
+	if err != nil || len(rawMsgs) == 0 {
 		return body, nil, nil
+	}
+	// Only the messages are decoded in full; the other top-level values the
+	// estimate reads (tools, output caps) are decoded alone and the rest of
+	// the body is forwarded as received.
+	raw := make([]any, len(rawMsgs))
+	for i, m := range rawMsgs {
+		if json.Unmarshal(m, &raw[i]) != nil {
+			return body, nil, nil
+		}
+	}
+	doc := map[string]any{}
+	for _, k := range []string{"tools", "max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		if v, ok := env.fields[k]; ok {
+			var dv any
+			if json.Unmarshal(v, &dv) == nil {
+				doc[k] = dv
+			}
+		}
 	}
 	// Sanitize first (idempotent — serveInference already ran it): grouping
 	// below assumes the tool-flow invariant holds.
-	msgs := sanitizeChatMessages(raw, model)
+	msgs, msgsChanged := sanitizeChatMessages(raw, model)
+	// idx maps each decoded message to its received bytes while the sanitizer
+	// has changed nothing, so kept messages are spliced in without re-encoding.
+	var idx map[uintptr]json.RawMessage
+	if !msgsChanged {
+		idx = chatRawIndex(msgs, rawMsgs)
+	}
 
 	toolsTokens := 0
 	if t, ok := doc["tools"].([]any); ok && len(t) > 0 {
@@ -352,6 +441,11 @@ func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncat
 	budget := contextBudget(limit, outputReserve(doc, limit))
 	if estTotal <= budget {
 		return body, nil, nil
+	}
+	if len(units) == 0 {
+		// Pinned system/developer messages (and tools) alone exceed the
+		// budget: there is no history to drop.
+		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
 	}
 
 	// Suffix-keep from the newest turn backwards; the newest turn is
@@ -406,9 +500,11 @@ func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncat
 	}
 	// Re-sanitize the stitched history (drops any orphan the cut exposed)
 	// and verify the result fits; shrink one more unit while over.
-	out = sanitizeChatMessages(out, model)
-	doc["messages"] = out
-	nb, err := json.Marshal(doc)
+	out, outChanged := sanitizeChatMessages(out, model)
+	if outChanged {
+		idx = nil
+	}
+	nb, err := encodeChatHistory(env, out, idx)
 	if err != nil {
 		return body, nil, nil
 	}
@@ -426,9 +522,11 @@ func enforceChatContextLimit(body []byte, model string) ([]byte, *contextTruncat
 		for _, u := range units[keepFrom:] {
 			out = append(out, u.msgs...)
 		}
-		out = sanitizeChatMessages(out, model)
-		doc["messages"] = out
-		if nb2, err := json.Marshal(doc); err == nil {
+		out, outChanged = sanitizeChatMessages(out, model)
+		if outChanged {
+			idx = nil
+		}
+		if nb2, err := encodeChatHistory(env, out, idx); err == nil {
 			nb = nb2
 		}
 		estAfter = toolsTokens + 8
@@ -597,10 +695,10 @@ func countRespItems(units []respUnit) int {
 	return n
 }
 
-// enforceResponsesContextLimit is the responses-shape counterpart of
-// enforceChatContextLimit (same contract).
-func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTruncation, *contextOverflow) {
-	limit := modelContextLimit(model)
+// enforceResponsesContextLimitFacts is enforceResponsesContextLimit with the
+// model's facts already resolved for the serving provider.
+func enforceResponsesContextLimitFacts(body []byte, model string, f config.Facts) ([]byte, *contextTruncation, *contextOverflow) {
+	limit := contextLimitOf(f)
 	if limit <= 0 {
 		return body, nil, nil
 	}
@@ -610,13 +708,13 @@ func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTr
 	}
 	instrTokens := 0
 	if s, ok := doc["instructions"].(string); ok {
-		instrTokens = len(s)/charsPerToken + perMessageOverhead
+		instrTokens = estimateTextTokens(s) + perMessageOverhead
 	}
 	inArr, _ := doc["input"].([]any)
 	if inArr == nil {
 		// String input or no input: estimate the whole body; single-turn
 		// requests either fit or are rejected as one oversized turn.
-		est := len(body)/charsPerToken + perMessageOverhead
+		est := estimateTextTokens(string(body)) + perMessageOverhead
 		budget := contextBudget(limit, outputReserve(doc, limit))
 		if est <= budget {
 			return body, nil, nil
@@ -642,6 +740,10 @@ func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTr
 	if estTotal <= budget {
 		return body, nil, nil
 	}
+	if len(units) == 0 {
+		// Instructions and pinned items alone exceed the budget.
+		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	}
 
 	keepFrom := len(units) - 1
 	keptTokens := 0
@@ -654,7 +756,7 @@ func enforceResponsesContextLimit(body []byte, model string) ([]byte, *contextTr
 		}
 		return estimateJSONTokens(map[string]any{"role": "system", "content": truncationNote(model, limit, dropped)})
 	}
-	if instrTokens+pinnedTokens+toolsTokens+8+keptTokens+noteCost(countRespItems(units[:len(units)-1])) > budget && len(units) > 0 {
+	if instrTokens+pinnedTokens+toolsTokens+8+keptTokens+noteCost(countRespItems(units[:len(units)-1])) > budget {
 		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
 	}
 	for keepFrom > 0 {
@@ -719,4 +821,52 @@ func writeContextOverflow(w http.ResponseWriter, path, model string, over *conte
 		},
 	})
 	log.Printf("proxy: context guard rejected model %s: est ~%d tokens > %d window (budget ~%d)", model, over.Estimated, over.Limit, over.Budget)
+}
+
+// chatMessagesOf returns the raw elements of the "messages" array. It fails
+// when the key is absent or is not an array. Unlike Messages it never falls
+// back to "input".
+func chatMessagesOf(env *reqEnvelope) ([]json.RawMessage, error) {
+	v, ok := env.fields["messages"]
+	if !ok {
+		return nil, errNotObject
+	}
+	return splitJSONArray(v)
+}
+
+// chatRawIndex maps the identity of each decoded message map to the bytes it
+// was decoded from. msgs and raw must be the same messages in the same order.
+func chatRawIndex(msgs []any, raw []json.RawMessage) map[uintptr]json.RawMessage {
+	if len(msgs) != len(raw) {
+		return nil
+	}
+	idx := make(map[uintptr]json.RawMessage, len(msgs))
+	for i, m := range msgs {
+		if mm, ok := m.(map[string]any); ok {
+			idx[reflect.ValueOf(mm).Pointer()] = raw[i]
+		}
+	}
+	return idx
+}
+
+// encodeChatHistory sets the envelope's messages to out and returns the body.
+// A message that is still the received map (see chatRawIndex) keeps its bytes;
+// anything new, merged or synthesized is encoded.
+func encodeChatHistory(env *reqEnvelope, out []any, idx map[uintptr]json.RawMessage) ([]byte, error) {
+	raws := make([]json.RawMessage, len(out))
+	for i, m := range out {
+		if mm, ok := m.(map[string]any); ok && idx != nil {
+			if b, ok := idx[reflect.ValueOf(mm).Pointer()]; ok {
+				raws[i] = b
+				continue
+			}
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		raws[i] = b
+	}
+	env.SetMessages(raws)
+	return env.Bytes(), nil
 }

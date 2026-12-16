@@ -4,18 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/imageshrink"
+	"github.com/goproxy/goproxy-core/internal/netguard"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/router"
@@ -54,8 +56,11 @@ type Options struct {
 	// Users is the API user registry used to attribute requests to users by
 	// their bearer token (may be nil — requests then have no user).
 	Users *users.Registry
-	Store *store.Store
-	Bus   *EventBus
+	// ProxyBind is the effective listen address (after config.EffectiveBind).
+	// Anything other than loopback requires auth for every request.
+	ProxyBind string
+	Store     *store.Store
+	Bus       *EventBus
 	// Live returns the current config (settings reads, e.g. proxy token).
 	Live func() *config.Config
 	// Poller is used to trigger immediate re-polls after GoUsageLimitError.
@@ -75,6 +80,16 @@ type Options struct {
 	// VPNProxy returns the Docker-isolated HTTP proxy URL for an account (T1-T3 factory).
 	// When non-nil and returning (URL, true), the request goes via that proxy (Transport.Proxy).
 	VPNProxy func(accountID string) (*url.URL, bool)
+	// GlobalVPNEnabled reports whether the global VPN is on. When it is, every
+	// account must egress through its tunnel (fail closed). May be nil.
+	GlobalVPNEnabled func() bool
+	// Console serves /console/* and /zen/go/v1/usage (the opencode sign-in
+	// and usage routes). May be nil: those paths then 404. SetConsole can
+	// install it later, once the handler's collaborators exist.
+	Console http.Handler
+	// MCPEnabled reports whether the MCP server (Remote PCs) is on. Nil
+	// means off: the Remote PCs skill is then not served or listed.
+	MCPEnabled func() bool
 }
 
 // Server is the loopback HTTP proxy.
@@ -82,11 +97,6 @@ type Server struct {
 	opts    Options
 	handler http.Handler
 	started time.Time
-	// cache is the bounded local response cache (M1). It is created lazily at
-	// most once (enabled when ResponseCache is on; size from
-	// ResponseCacheMaxMB). cacheOnce guards concurrent creation.
-	cache     *ResponseCache
-	cacheOnce sync.Once
 	// redactCache caches the M4 Redactor for the current live settings
 	// (redactMu guards concurrent rebuilds).
 	redactMu            sync.Mutex
@@ -96,26 +106,76 @@ type Server struct {
 	// (Inspect view). Populated only when CaptureResponses is on; entries are
 	// keyed by request record id.
 	Responses *ResponseCapture
+	// egress caches the per-tunnel HTTP clients used by send.
+	egress transportCache
+	// console is the opencode sign-in and usage handler (nil: 404).
+	console atomic.Pointer[http.Handler]
+	// mcp is the MCP server for Remote PCs (nil: 404). See SetMCP.
+	mcp atomic.Pointer[http.Handler]
+	// ocModels memoizes the opencode model list served to the console
+	// handler (see opencode_models.go).
+	ocModels opencodeModelCache
+	// shrink keeps the shrunk screenshots (settings.shrinkImages) in memory.
+	shrink *imageshrink.Cache
 }
+
+// shrinkCacheBytes is the memory limit of the screenshot shrink cache.
+const shrinkCacheBytes = 32 << 20
 
 // New builds the proxy server and its request handler.
 func New(opts Options) *Server {
-	s := &Server{opts: opts, started: time.Now(), Responses: NewResponseCapture()}
-	s.handler = s.routes()
+	s := &Server{opts: opts, started: time.Now(), Responses: NewResponseCapture(),
+		shrink: imageshrink.NewCache(shrinkCacheBytes, 0)}
+	if opts.Console != nil {
+		s.SetConsole(opts.Console)
+	}
+	s.handler = netguard.Guard(s.routes(), netguard.AllowLocal(s.allowedHosts))
 	return s
 }
 
+// SetConsole installs the opencode sign-in and usage handler. It may be called
+// after New; requests before the call see 404.
+func (s *Server) SetConsole(h http.Handler) {
+	s.console.Store(&h)
+}
+
+// SetMCP installs the MCP server handler on /mcp. It owns its own checks (method,
+// key, on/off); nil or unset means 404.
+func (s *Server) SetMCP(h http.Handler) {
+	s.mcp.Store(&h)
+}
+
+// handleMCP forwards /mcp to the installed MCP handler. MCP keys work only here.
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	h := s.mcp.Load()
+	if h == nil {
+		handleNotFound(w, r)
+		return
+	}
+	(*h).ServeHTTP(w, r)
+}
+
+// handleConsole forwards the console paths to the installed handler. They are
+// never proxied upstream.
+func (s *Server) handleConsole(w http.ResponseWriter, r *http.Request) {
+	h := s.console.Load()
+	if h == nil {
+		handleNotFound(w, r)
+		return
+	}
+	(*h).ServeHTTP(w, r)
+}
+
 // redactor returns the cached M4 Redactor for the current live settings,
-// rebuilding it when the redaction-relevant settings change. It returns nil
-// when redaction is disabled.
-func (s *Server) redactor() *config.Redactor {
-	if s.opts.Live == nil {
+// rebuilding it when the redaction-relevant settings change. Redaction has no
+// off switch: whatever settings.redactEnabled says, captured bodies, inspected
+// responses and stored error texts are scrubbed. Only a nil config gives nil.
+func (s *Server) redactor(snap *config.Config) *config.Redactor {
+	if snap == nil {
 		return nil
 	}
-	st := s.opts.Live().Settings
-	if !st.RedactEnabled {
-		return nil
-	}
+	st := snap.Settings
+	st.RedactEnabled = true
 	s.redactMu.Lock()
 	defer s.redactMu.Unlock()
 	if s.redactCache == nil || !settingsEqualForRedaction(s.redactCacheSettings, st) {
@@ -142,36 +202,14 @@ func settingsEqualForRedaction(a, b config.Settings) bool {
 	return true
 }
 
-// responseCache returns the shared response cache, creating it on first use
-// from the live settings (enabled + size). It stays disabled when the setting
-// is off.
-func (s *Server) responseCache() *ResponseCache {
-	s.cacheOnce.Do(func() {
-		if !s.cacheEnabled() {
-			return
-		}
-		s.cache = NewResponseCache(int64(s.cacheMaxMB()) << 20)
-	})
-	return s.cache
-}
-
-// cacheEnabled reads the live response-cache setting (nil Live → off).
-func (s *Server) cacheEnabled() bool {
+// liveCfg returns the current live config, or nil when none is wired. Request
+// paths take one snapshot and pass it down instead of re-reading (each read
+// deep-clones the config).
+func (s *Server) liveCfg() *config.Config {
 	if s.opts.Live == nil {
-		return false
+		return nil
 	}
-	return s.opts.Live().Settings.ResponseCache
-}
-
-// cacheMaxMB reads the live cache size setting, falling back to the default.
-func (s *Server) cacheMaxMB() int {
-	if s.opts.Live == nil {
-		return config.DefaultResponseCacheMaxMB
-	}
-	if mb := s.opts.Live().Settings.ResponseCacheMaxMB; mb > 0 {
-		return mb
-	}
-	return config.DefaultResponseCacheMaxMB
+	return s.opts.Live()
 }
 
 // Handler returns the http.Handler (used by httptest and the daemon).
@@ -187,6 +225,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/skills.json", s.handleSkillsIndex)
 	mux.HandleFunc("/skill.md", s.handleSkillMD)
 	mux.HandleFunc("/llms.txt", s.handleLLMsTxt)
+	mux.HandleFunc("/.well-known/skills/index.json", s.handleWellKnownIndex)
+	mux.HandleFunc("/.well-known/skills/", s.handleWellKnownSkill)
 	// Provider-scoped base URLs: each provider gets its own /v1 surface (model
 	// list + inference) so a client can configure one base URL per provider and
 	// routing is pinned by the path. The merged /v1 surface stays for clients
@@ -220,10 +260,19 @@ func (s *Server) routes() http.Handler {
 	// fetch <base>/models; serve the merged catalog instead of forwarding the
 	// unknown path upstream (which answered 404 HTML).
 	mux.HandleFunc("/models", s.handleModels)
+	mux.HandleFunc("/v1/usage", s.handleUsage)
+	// opencode sign-in (device flow) and its usage meters. Served locally by
+	// the console handler; the paths are never forwarded upstream.
+	mux.HandleFunc("/console/", s.handleConsole)
+	mux.HandleFunc("/zen/go/v1/usage", s.handleConsole)
+	// MCP server for Remote PCs (its own key, method and on/off checks).
+	mux.HandleFunc("/mcp", s.handleMCP)
 	mux.HandleFunc("/v1/responses", s.handleInference(upstream.AuthBearer, true))
 	mux.HandleFunc("/v1/chat/completions", s.handleInference(upstream.AuthBearer, true))
 	mux.HandleFunc("/v1/messages", s.handleInference(upstream.AuthXAPIKey, true))
-	mux.HandleFunc("/", s.handleInference(upstream.AuthBearer, false))
+	// Anything else is not a proxy route: answer locally and never forward it
+	// (a catch-all would relay arbitrary paths with the live account key).
+	mux.HandleFunc("/", handleNotFound)
 	return mux
 }
 
@@ -247,6 +296,10 @@ func (s *Server) handleProviderModels(kind config.ProviderKind) http.HandlerFunc
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", "GET")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if _, ok := s.authorize(r); !ok {
+			writeAuthError(w, "Invalid API key provided.")
 			return
 		}
 		var data []any
@@ -283,15 +336,59 @@ func (s *Server) handleProviderModels(kind config.ProviderKind) http.HandlerFunc
 // base URL: the provider prefix is stripped from the upstream path and the
 // request's model id is pinned to that provider so routing cannot fall through
 // to the other provider's accounts.
+//
+// The legacy base form without the /v1 segment (for example
+// /opencode-go/chat/completions) is normalized to /v1/<endpoint> so the
+// upstream always sees the versioned path.
 func (s *Server) handleProviderInference(kind config.ProviderKind, style upstream.AuthStyle) http.HandlerFunc {
 	prefix := providerPathPrefix(kind)
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !requirePOST(w, r) {
+			return
+		}
 		path := strings.TrimPrefix(r.URL.Path, prefix)
 		if !strings.HasPrefix(path, "/") {
 			path = r.URL.Path
 		}
+		if !strings.HasPrefix(path, "/v1/") {
+			path = "/v1" + path
+		}
 		s.routeInferencePinned(w, r, path, style, kind)
 	}
+}
+
+// requirePOST answers 405 (with Allow: POST) unless the request is a POST.
+func requirePOST(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodPost {
+		return true
+	}
+	w.Header().Set("Allow", http.MethodPost)
+	writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed; use POST")
+	return false
+}
+
+// handleNotFound answers any path that is not a proxy route. Nothing is
+// forwarded upstream.
+func handleNotFound(w http.ResponseWriter, _ *http.Request) {
+	writeJSONError(w, http.StatusNotFound, "not_found", "unknown path")
+}
+
+// writeJSONError writes the OpenAI-style error envelope used by the proxy.
+func writeJSONError(w http.ResponseWriter, status int, typ, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": typ, "message": msg}})
+}
+
+// handleUsage serves GET /v1/usage: the OpenCode quota endpoint, forwarded
+// upstream with the client's method (GET). Other methods get 405.
+func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed; use GET")
+		return
+	}
+	s.routeInference(w, r, "/v1/usage", upstream.AuthBearer)
 }
 
 // openDesignModels fetches the Open-Design catalog using an enabled
@@ -324,14 +421,12 @@ func (s *Server) openDesignKey() string {
 // (unless it already carries one) so the router resolves that provider's
 // accounts. The body keeps the bare id — each upstream maps it itself.
 func pinModel(body []byte, pin config.ProviderKind) []byte {
-	var doc struct {
-		Model string `json:"model"`
-	}
-	if json.Unmarshal(body, &doc) != nil || doc.Model == "" {
+	env, err := parseEnvelope(body)
+	if err != nil || env.Model == "" {
 		return body
 	}
 	for _, p := range []string{"commandcode/", "opencode-go/", "open-design/"} {
-		if strings.HasPrefix(doc.Model, p) {
+		if strings.HasPrefix(env.Model, p) {
 			return body
 		}
 	}
@@ -342,25 +437,23 @@ func pinModel(body []byte, pin config.ProviderKind) []byte {
 	case config.ProviderOpenDesign:
 		prefix = "open-design/"
 	}
-	var m map[string]any
-	if json.Unmarshal(body, &m) != nil {
+	if err := env.Set("model", prefix+env.Model); err != nil {
 		return body
 	}
-	m["model"] = prefix + doc.Model
-	nb, err := json.Marshal(m)
-	if err != nil {
-		return body
-	}
-	return nb
+	return env.Bytes()
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	var port int
+	if snap := s.liveCfg(); snap != nil {
+		port = snap.Settings.ProxyPort
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":         "ok",
 		"activeAccounts": s.opts.Router.HealthyCount(),
 		"proxyVersion":   Version,
-		"proxyPort":      s.opts.Live().Settings.ProxyPort,
+		"proxyPort":      port,
 		"uptime":         time.Since(s.started).Truncate(time.Second).String(),
 	})
 }
@@ -374,6 +467,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if _, ok := s.authorize(r); !ok {
+		writeAuthError(w, "Invalid API key provided.")
 		return
 	}
 	models, err := s.opts.Client.Models(r.Context())
@@ -408,10 +505,10 @@ func enrichOpenModelRows(models []upstream.Model) []map[string]any {
 		if m.OwnedBy != "" {
 			row["owned_by"] = m.OwnedBy
 		}
-		if m.Vision || config.ModelVision(m.ID) {
+		if m.Vision || config.VisionCapable(config.ProviderOpenCode, m.ID) {
 			row["vision"] = true
 		}
-		if ctx := config.ContextWindowFor(m.ID); ctx > 0 {
+		if ctx := config.FactsFor(config.ProviderOpenCode, m.ID).ContextWindow; ctx > 0 {
 			row["context_length"] = ctx
 		}
 		out = append(out, row)
@@ -485,6 +582,9 @@ func commandModelRowsWith(cmd *upstream.CommandClient, idOf func(string) string)
 // handleInference builds the handler for one inference path.
 func (s *Server) handleInference(style upstream.AuthStyle, _ bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !requirePOST(w, r) {
+			return
+		}
 		s.routeInference(w, r, r.URL.Path, style)
 	}
 }
@@ -494,21 +594,15 @@ func (s *Server) handleInference(style upstream.AuthStyle, _ bool) http.HandlerF
 // model id (provider-scoped, used for routing so opencode and commandcode
 // resolve to different accounts) and the normalized body for forwarding.
 func extractModel(body []byte) (original string, normalized string, out []byte) {
-	var doc struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
+	env, err := parseEnvelope(body)
+	if err != nil {
 		return "", "", body
 	}
-	original = doc.Model
-	normalized = normalizeModel(doc.Model)
+	original = env.Model
+	normalized = normalizeModel(original)
 	if normalized != original {
-		var m map[string]any
-		if json.Unmarshal(body, &m) == nil {
-			m["model"] = normalized
-			if b, err := json.Marshal(m); err == nil {
-				return original, normalized, b
-			}
+		if err := env.Set("model", normalized); err == nil {
+			return original, normalized, env.Bytes()
 		}
 	}
 	return original, normalized, body
@@ -520,26 +614,6 @@ func normalizeModel(m string) string {
 		m = strings.TrimPrefix(m, p)
 	}
 	return m
-}
-
-// writeSynthesizedLimit renders a router-synthesized GoUsageLimitError as an
-// HTTP response with retry-after preserved.
-func writeSynthesizedLimit(w http.ResponseWriter, err *upstream.Error) {
-	h := w.Header()
-	h.Set("Content-Type", "text/plain;charset=UTF-8")
-	if err.RetryAfterSecs > 0 {
-		h.Set("Retry-After", fmt.Sprintf("%d", err.RetryAfterSecs))
-	}
-	w.WriteHeader(err.StatusCode)
-	payload := map[string]any{
-		"type":  "error",
-		"error": map[string]any{"type": err.Type, "message": err.Message},
-		"metadata": map[string]any{
-			"workspace": err.Workspace,
-			"limitName": err.LimitName,
-		},
-	}
-	_ = json.NewEncoder(w).Encode(payload)
 }
 
 // bearerToken extracts the bearer token from the incoming Authorization
@@ -567,19 +641,3 @@ func copyInferenceHeaders(dst, src http.Header) {
 		}
 	}
 }
-
-// flushWriter flushes after every write so SSE chunks reach opencode promptly.
-type flushWriter struct {
-	w io.Writer
-	f http.Flusher
-}
-
-func (fw *flushWriter) Write(p []byte) (int, error) {
-	n, err := fw.w.Write(p)
-	if err == nil {
-		fw.f.Flush()
-	}
-	return n, err
-}
-
-var _ io.Writer = (*flushWriter)(nil)

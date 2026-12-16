@@ -1,0 +1,125 @@
+package console
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+)
+
+// Model is one catalog model as opencode sees it. Prices are USD per 1M
+// tokens. Efforts lists the reasoning efforts the model accepts (empty when it
+// has none).
+type Model struct {
+	ID, Name                                         string
+	Context, Output                                  int
+	InputUSD, OutputUSD, CacheReadUSD, CacheWriteUSD float64
+	Tools, Vision                                    bool
+	Efforts                                          []string
+	// Providers are the display names of the providers that serve it; Aliases
+	// are the ids of the entries merged into this one.
+	Providers, Aliases []string
+}
+
+// is reports whether id names this model, under its own id or a merged one.
+func (m Model) is(id string) bool { return m.ID == id || slices.Contains(m.Aliases, id) }
+
+// FilterModels returns the models the sign-in should show. Without a chosen
+// list (ModelsSet false) every model is shown; otherwise only the chosen ids,
+// in catalog order.
+func FilterModels(s config.OpencodeSettings, all []Model) []Model {
+	if !s.ModelsSet {
+		return all
+	}
+	var out []Model
+	for _, m := range all {
+		if slices.ContainsFunc(s.Models, m.is) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// ConfigDocument is the provider config opencode receives at /api/v2/config.
+// Its provider points at GoProxy's /v1 and removes opencode's own Zen
+// providers, so the sign-in token never goes to opencode.ai. headerTimeoutSec
+// is how long opencode waits for the first answer (settings.headerTimeout, ms).
+func ConfigDocument(s config.OpencodeSettings, baseURL string, models []Model, headerTimeoutSec int) map[string]any {
+	s = s.Resolved()
+	ms := make(map[string]any, len(models))
+	for _, m := range models {
+		ms[m.ID] = modelDocument(m)
+	}
+	return map[string]any{
+		"providers": map[string]any{
+			s.ProviderID: map[string]any{
+				"name":    s.WorkspaceName,
+				"package": "@ai-sdk/openai-compatible",
+				"settings": map[string]any{
+					"baseURL":       strings.TrimSuffix(baseURL, "/") + "/v1",
+					"headerTimeout": headerTimeoutSec * 1000,
+				},
+				"models": ms,
+			},
+		},
+		"policies": []map[string]string{
+			{"action": "provider.use", "resource": "opencode", "effect": "deny"},
+			{"action": "provider.use", "resource": "opencode-go", "effect": "deny"},
+		},
+	}
+}
+
+func modelDocument(m Model) map[string]any {
+	name := m.Name
+	if name == "" {
+		name = m.ID
+	}
+	// capabilities.input is always explicit: opencode defaults to text plus
+	// image when it is missing.
+	input := []string{"text"}
+	if m.Vision {
+		input = append(input, "image")
+	}
+	doc := map[string]any{
+		"name": name,
+		"capabilities": map[string]any{
+			"tools":  m.Tools,
+			"input":  input,
+			"output": []string{"text"},
+		},
+	}
+
+	limit := map[string]any{}
+	if m.Context > 0 {
+		limit["context"] = m.Context
+	}
+	if m.Output > 0 {
+		limit["output"] = m.Output
+	}
+	if len(limit) > 0 {
+		doc["limit"] = limit
+	}
+
+	if m.InputUSD != 0 || m.OutputUSD != 0 || m.CacheReadUSD != 0 || m.CacheWriteUSD != 0 {
+		doc["cost"] = map[string]any{
+			"input":  m.InputUSD,
+			"output": m.OutputUSD,
+			"cache": map[string]any{
+				"read":  m.CacheReadUSD,
+				"write": m.CacheWriteUSD,
+			},
+		}
+	}
+
+	if len(m.Efforts) > 0 {
+		variants := make([]map[string]any, 0, len(m.Efforts))
+		for _, e := range m.Efforts {
+			variants = append(variants, map[string]any{
+				"id":       e,
+				"settings": map[string]any{"reasoningEffort": e},
+			})
+		}
+		doc["variants"] = variants
+	}
+	return doc
+}

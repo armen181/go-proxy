@@ -12,11 +12,11 @@ import (
 // bytes with LRU eviction and a 1h TTL. A cache hit never replays one
 // account's spend for another — the key includes the engine account.
 const (
-	cacheMaxEntries    = 128
-	cacheMaxBytes      = 8 << 20 // 8 MB
-	cacheTTL           = time.Hour
-	cacheSBCEntries    = 32
-	cacheSBCBytes      = 2 << 20 // 2 MB in SBC/low-RAM mode
+	cacheMaxEntries = 128
+	cacheMaxBytes   = 8 << 20 // 8 MB
+	cacheTTL        = time.Hour
+	cacheSBCEntries = 32
+	cacheSBCBytes   = 2 << 20 // 2 MB in SBC/low-RAM mode
 )
 
 // reading is one cached evidence transcript for a question.
@@ -79,25 +79,24 @@ func (c *RecordCache) Get(engineModel, effort, accountID, imageURL, question str
 	}
 	cutoff := c.now().Add(-cacheTTL)
 	rd, ok := rec.readings[question]
-	if !ok || rd.at.Before(cutoff) {
-		// Expired or unknown question: drop the record if empty.
-		if !ok {
-			for q, r := range rec.readings {
-				if r.at.Before(cutoff) {
-					delete(rec.readings, q)
-					c.bytes -= len(r.evidence)
-				}
-			}
-			if len(rec.readings) == 0 {
-				delete(c.entries, key)
-				c.removeOrder(key)
-			}
-		}
-		return ""
+	if ok && !rd.at.Before(cutoff) {
+		rec.lastUse = c.now()
+		c.touch(key)
+		return rd.evidence
 	}
-	rec.lastUse = c.now()
-	c.touch(key)
-	return rd.evidence
+	// Expired or unknown question: drop every expired reading (their bytes
+	// are released) and drop the record once it holds nothing.
+	for q, r := range rec.readings {
+		if r.at.Before(cutoff) {
+			delete(rec.readings, q)
+			c.bytes -= len(r.evidence)
+		}
+	}
+	if len(rec.readings) == 0 {
+		delete(c.entries, key)
+		c.removeOrder(key)
+	}
+	return ""
 }
 
 // Put stores evidence for a key (replacing the same question's reading).
@@ -122,16 +121,6 @@ func (c *RecordCache) Put(engineModel, effort, accountID, imageURL, question, ev
 	c.bytes += len(evidence)
 	c.touch(key)
 	c.evictLocked()
-}
-
-// Stats returns (entries, bytes) for the admin snapshot.
-func (c *RecordCache) Stats() (entries, bytes int) {
-	if c == nil {
-		return 0, 0
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.entries), c.bytes
 }
 
 // touch moves key to the back of the LRU order.
@@ -196,52 +185,4 @@ func (c *RecordCache) evictLocked() {
 		delete(c.entries, key)
 		c.order = c.order[1:]
 	}
-}
-
-// ReadOrWait returns (ent, isLeader): the leader performs the read and signals
-// completion; waiters block on the entry then read its result. Returns
-// (nil, false) when a read is already in flight for the key.
-func (c *RecordCache) ReadOrWait(engineModel, effort, accountID, imageURL, question string) (*inflightEntry, bool) {
-	if c == nil {
-		return nil, false
-	}
-	key := keyFor(engineModel, effort, accountID, imageURL, question)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if ent, ok := c.inflight[key]; ok {
-		return ent, false
-	}
-	ent := &inflightEntry{done: make(chan struct{})}
-	c.inflight[key] = ent
-	return ent, true
-}
-
-// WaitResult blocks until the in-flight read completes and returns its result.
-// The waiter keeps the entry pointer (result is set before done closes), so it
-// works even after Finish removes the entry from the map.
-func (c *RecordCache) WaitResult(ent *inflightEntry) string {
-	if ent == nil {
-		return ""
-	}
-	<-ent.done
-	return ent.result
-}
-
-// Finish resolves an in-flight read: the leader records the result (or empty
-// on failure), signals waiters, and removes the entry.
-func (c *RecordCache) Finish(engineModel, effort, accountID, imageURL, question, evidence string) {
-	if c == nil {
-		return
-	}
-	key := keyFor(engineModel, effort, accountID, imageURL, question)
-	c.mu.Lock()
-	ent, ok := c.inflight[key]
-	if ok {
-		delete(c.inflight, key)
-	}
-	if ok {
-		ent.result = evidence
-		close(ent.done)
-	}
-	c.mu.Unlock()
 }

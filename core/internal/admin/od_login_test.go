@@ -66,7 +66,7 @@ func buildODLoginAdmin(t *testing.T, ctrl *httptest.Server) (*httptest.Server, *
 
 	cfg := config.New()
 	cfg.Accounts = []config.Account{
-		{ID: "od1", Name: "1-tari", Key: "sk-amr-test", Enabled: true, Provider: config.ProviderOpenDesign},
+		{ID: "od1", Name: "od-account", Key: "sk-amr-test", Enabled: true, Provider: config.ProviderOpenDesign},
 		{ID: "oc1", Name: "OC", Key: "sk-oc-test", Enabled: true},
 	}
 	seedTestAdminAuth(t, cfg)

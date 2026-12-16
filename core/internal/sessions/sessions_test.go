@@ -1,17 +1,21 @@
 package sessions
 
 import (
-	"github.com/goproxy/goproxy-core/internal/peak"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/goproxy/goproxy-core/internal/peak"
 )
 
 var t0 = time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
 
 func TestNamePrefersTitleThenFirstPrompt(t *testing.T) {
 	r := New("")
-	r.Observe(Request{ID: "ses_aaaaaaaaaaaa111111", Model: "deepseek-v4.1-flash", Account: "akna", Time: t0,
+	r.Observe(Request{ID: "ses_aaaaaaaaaaaa111111", Model: "deepseek-v4.1-flash", Account: "acct-a", Time: t0,
 		FirstPrompt: "  Please   refactor the router\nso that failover respects groups and also add tests for every branch  "})
 	v := r.Get("ses_aaaaaaaaaaaa111111")
 	if v.Name != "Please refactor the router so that failover respects groups…" {
@@ -138,5 +142,108 @@ func TestCustomPauseWindowsPerSessionInheritedBySubagents(t *testing.T) {
 	}
 	if r.SetPauseWindows("nope", win) {
 		t.Fatal("unknown session must return false")
+	}
+}
+
+// Statistics name sessions from the registry for up to two weeks, while the
+// Sessions page still lists only the last 25 hours.
+func TestFlushKeepsNamesForTwoWeeks(t *testing.T) {
+	r := New("")
+	now := time.Now()
+	r.Observe(Request{ID: "old", FirstPrompt: "fix the router", Time: now.Add(-3 * 24 * time.Hour)})
+	r.Observe(Request{ID: "ancient", FirstPrompt: "old work", Time: now.Add(-15 * 24 * time.Hour)})
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if l := r.List(now); len(l) != 0 {
+		t.Fatalf("listed sessions older than 25h: %+v", l)
+	}
+	if v := r.Get("old"); v.Name == "" {
+		t.Fatalf("3-day-old session name lost: %+v", v)
+	}
+	if v := r.Get("ancient"); v.ID != "" {
+		t.Fatalf("15-day-old session kept: %+v", v)
+	}
+}
+
+func TestDefaultPauseAppliesToNewRootSessions(t *testing.T) {
+	r := New("")
+	on := true
+	r.SetDefaultPause(func() bool { return on })
+	r.Observe(Request{ID: "root", Time: t0})
+	if !r.Get("root").PausePeak {
+		t.Fatal("new root session should start with pause on")
+	}
+	r.Observe(Request{ID: "child", ParentID: "root", Time: t0})
+	if r.Get("child").PausePeak {
+		t.Fatal("subagent must not be flagged by the default")
+	}
+	if !r.PausePeak("child", "root") {
+		t.Fatal("subagent should inherit the parent's pause")
+	}
+	on = false
+	r.Observe(Request{ID: "root", Time: t0.Add(time.Minute)})
+	if !r.Get("root").PausePeak {
+		t.Fatal("flipping the default must not change an existing session")
+	}
+	r.Observe(Request{ID: "fresh", Time: t0.Add(time.Minute)})
+	if r.Get("fresh").PausePeak {
+		t.Fatal("default off: new root must not be paused")
+	}
+}
+
+func TestFirstPromptFullKeptUpTo2000(t *testing.T) {
+	r := New("")
+	long := strings.Repeat("é", 5000) // 5000 runes, no spaces
+	r.Observe(Request{ID: "s", Time: t0, FirstPrompt: long})
+	v := r.Get("s")
+	if got := utf8.RuneCountInString(v.FirstPromptFull); got != 2000 {
+		t.Fatalf("FirstPromptFull runes = %d, want 2000", got)
+	}
+	if !strings.HasPrefix(long, v.FirstPromptFull) {
+		t.Fatal("FirstPromptFull must be the prefix of the original prompt")
+	}
+	r.Observe(Request{ID: "s", Time: t0.Add(time.Minute), FirstPrompt: "later"})
+	if got := r.Get("s").FirstPromptFull; got != v.FirstPromptFull {
+		t.Fatal("later prompts must not replace the first one")
+	}
+	r.Observe(Request{ID: "short", Time: t0, FirstPrompt: "  hello\n  there "})
+	if got := r.Get("short").FirstPromptFull; got != "hello\n  there" {
+		t.Fatalf("short full prompt = %q", got)
+	}
+}
+
+// SetFlushInterval changes a running flusher; 0 flushes only at stop.
+func TestSetFlushIntervalOnRunningFlusher(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	r := New(path)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	r.SetFlushInterval(time.Hour)
+	go func() { r.RunFlusher(stop, time.Hour); close(done) }()
+
+	r.Observe(Request{ID: "ses_first", Time: t0})
+	r.SetFlushInterval(20 * time.Millisecond)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if b, err := os.ReadFile(path); err == nil && strings.Contains(string(b), "ses_first") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("running flusher ignored the new interval")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	r.SetFlushInterval(0)
+	r.Observe(Request{ID: "ses_second", Time: t0})
+	time.Sleep(150 * time.Millisecond)
+	if b, _ := os.ReadFile(path); strings.Contains(string(b), "ses_second") {
+		t.Fatal("interval 0 must not flush periodically")
+	}
+	close(stop)
+	<-done
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "ses_second") {
+		t.Fatal("final flush at stop did not happen")
 	}
 }

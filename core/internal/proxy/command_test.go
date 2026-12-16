@@ -15,6 +15,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 )
 
 // commandMock is a fake Command Code gateway: /alpha/billing/credits (usage),
@@ -135,7 +136,7 @@ func buildCommandProxy(t *testing.T, cm *commandMock, accts []config.Account) (*
 	t.Helper()
 	cmdSrv := httptest.NewServer(cm.handler())
 	t.Cleanup(cmdSrv.Close)
-	client := upstream.New(upstream.DefaultBaseURL)
+	client := upstream.New(upstreamtest.NewFakeOpenCode(t).URL)
 	command := upstream.NewCommandClientWithClient(cmdSrv.URL, &http.Client{})
 
 	cfg := config.New()

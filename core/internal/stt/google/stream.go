@@ -95,7 +95,7 @@ func (c *Client) StartStream(ctx context.Context) (*Stream, error) {
 		}
 		if r.resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(r.resp.Body, 4096))
-			r.resp.Body.Close()
+			_ = r.resp.Body.Close()
 			cancel()
 			return nil, &HTTPError{StatusCode: r.resp.StatusCode, Body: string(body)}
 		}
@@ -144,7 +144,7 @@ func (s *Stream) startUpload() {
 			return
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			s.setFailed(&HTTPError{StatusCode: resp.StatusCode})
 		}
@@ -153,7 +153,7 @@ func (s *Stream) startUpload() {
 }
 
 func (s *Stream) uploadLoop(pw *io.PipeWriter) {
-	defer pw.Close()
+	defer func() { _ = pw.Close() }()
 	for chunk := range s.queue {
 		if _, err := pw.Write(chunk); err != nil {
 			s.setFailed(err)
@@ -267,7 +267,7 @@ func (s *Stream) closeQueue() {
 }
 
 func (s *Stream) readDown(body io.ReadCloser) {
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 	r := bufio.NewReaderSize(body, 32<<10)
 	var hdr [4]byte
 	for {
@@ -338,13 +338,6 @@ func (s *Stream) setFailed(err error) {
 }
 
 func (s *Stream) signalDone() { s.doneOnce.Do(func() { close(s.done) }) }
-
-// DroppedBytes reports FLAC bytes dropped due to upload backpressure.
-func (s *Stream) DroppedBytes() int {
-	s.qmu.Lock()
-	defer s.qmu.Unlock()
-	return s.dropped
-}
 
 func randomPair() string {
 	var b [16]byte

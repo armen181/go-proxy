@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=GoProxy
-GenericName=OpenCode Go proxy
-Comment=OpenCode Go subscription proxy (web UI at http://127.0.0.1:4881/)
-Exec=/usr/lib/goproxy/goproxyd
+GenericName=Proxy for AI coding tools
+Comment=Start GoProxy and open its web UI
+Exec=sh -c "goproxy start; xdg-open http://127.0.0.1:4881/"
 Icon=goproxy
 Terminal=false
 Categories=Network;Utility;

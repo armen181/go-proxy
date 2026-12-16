@@ -10,10 +10,13 @@ package web
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"io/fs"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,16 +25,49 @@ import (
 //go:embed all:web
 var webFS embed.FS
 
-// Version is a build stamp used to cache-bust the embedded assets. It is set
-// by the daemon (e.g. the commit hash) so a rebuilt binary invalidates the
-// browser's cached styles/scripts. When empty, no ?v= suffix is injected and
+// Version is the build version (scripts/version.sh), set by the daemon. It is
+// part of the cache-busting suffix (see assetVersion). When empty, no ?v= suffix is injected and
 // the server's max-age=0 (js) / 3600 (css) headers apply.
 var Version string
 
 // assetVersion returns the cache-busting suffix for asset URLs (without the
-// leading "?v=" — callers append it to the full query string).
+// leading "?v=" — callers append it to the full query string). It is the build
+// Version plus a hash of the embedded files: a rebuilt binary gets new asset
+// URLs whenever the UI files change, even when Version did not change (a
+// release build from a tag). Empty when Version is empty.
 func assetVersion() string {
-	return Version
+	if Version == "" {
+		return ""
+	}
+	return Version + "." + embeddedHash()
+}
+
+var (
+	embeddedHashOnce sync.Once
+	embeddedHashVal  string
+)
+
+// embeddedHash is a short SHA-256 over the embedded web files (names and bytes).
+func embeddedHash() string {
+	embeddedHashOnce.Do(func() {
+		h := sha256.New()
+		_ = fs.WalkDir(webFS, "web", func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			b, rerr := webFS.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			h.Write([]byte(p))
+			h.Write([]byte{0})
+			h.Write(b)
+			h.Write([]byte{0})
+			return nil
+		})
+		embeddedHashVal = hex.EncodeToString(h.Sum(nil))[:12]
+	})
+	return embeddedHashVal
 }
 
 // Handler returns the SPA handler for the embedded app.
@@ -99,6 +135,10 @@ func Handler() http.Handler {
 		}
 		if info, err := fs.Stat(sub, name); err == nil && !info.IsDir() {
 			w.Header().Set("Cache-Control", cacheControl(name))
+			if path.Ext(name) == ".webmanifest" {
+				// The W3C manifest type; net/http's built-in table does not know it.
+				w.Header().Set("Content-Type", "application/manifest+json")
+			}
 			fileServer.ServeHTTP(w, r)
 			return
 		}
@@ -155,7 +195,7 @@ func injectAssetVersion(index []byte, ver string) []byte {
 // the old UI" failure this avoids.
 func cacheControl(name string) string {
 	switch path.Ext(name) {
-	case ".js", ".wasm", ".json", ".css", ".svg", ".png", ".jpg", ".jpeg", ".woff2", ".ttf":
+	case ".js", ".wasm", ".json", ".webmanifest", ".css", ".svg", ".png", ".jpg", ".jpeg", ".woff2", ".ttf":
 		return "max-age=0"
 	default:
 		return "no-cache"
@@ -178,9 +218,8 @@ var gzipContentTypes = []string{
 // must accompany it. Because the embed is static, entries are never
 // invalidated.
 type cachedResponse struct {
-	body         []byte
-	contentType  string
-	cacheControl string
+	body   []byte
+	header http.Header // all of them: the security headers must be on every load
 }
 
 // gzipCache holds pre-compressed responses keyed by the request path. The
@@ -194,14 +233,6 @@ var gzipCache sync.Map // map[string]cachedResponse
 var gzipCacheCount atomic.Int64
 
 const maxGzipCacheEntries = 1024
-
-// ResetGzipCacheForTest clears the per-path compression cache (tests that
-// rebuild the handler with a different web.Version must not serve stale
-// cached bytes).
-func ResetGzipCacheForTest() {
-	gzipCache = sync.Map{}
-	gzipCacheCount.Store(0)
-}
 
 // Gzip compresses compressible responses when the client accepts gzip. The
 // compressed bytes are cached per path so repeated requests are served from
@@ -218,10 +249,9 @@ func Gzip(next http.Handler) http.Handler {
 		if v, ok := gzipCache.Load(key); ok {
 			c := v.(cachedResponse)
 			h := w.Header()
-			h.Set("Content-Encoding", "gzip")
-			h.Add("Vary", "Accept-Encoding")
-			h.Set("Content-Type", c.contentType)
-			h.Set("Cache-Control", c.cacheControl)
+			for name, values := range c.header {
+				h[name] = slices.Clone(values)
+			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(c.body)
 			return
@@ -231,7 +261,7 @@ func Gzip(next http.Handler) http.Handler {
 			key:           key,
 			pathGzippable: gzipExtensions[strings.ToLower(path.Ext(r.URL.Path))],
 		}
-		defer gw.Close() // finalize the gzip stream once the handler returns
+		defer func() { _ = gw.Close() }() // finalize the gzip stream once the handler returns
 		next.ServeHTTP(gw, r)
 	})
 }
@@ -277,10 +307,9 @@ func (g *gzipResponseWriter) WriteHeader(status int) {
 		h.Add("Vary", "Accept-Encoding")
 		h.Del("Content-Length")
 		g.w = &gzipWriter{
-			w:            g.w,
-			key:          g.key,
-			contentType:  h.Get("Content-Type"),
-			cacheControl: h.Get("Cache-Control"),
+			w:      g.w,
+			key:    g.key,
+			header: h.Clone(),
 		}
 	}
 	g.w.WriteHeader(status)
@@ -326,10 +355,9 @@ func gzipContentType(ct string) bool {
 // under the path key, and flushes the buffer to the underlying writer when
 // the response completes.
 type gzipWriter struct {
-	w            http.ResponseWriter
-	key          string
-	contentType  string
-	cacheControl string
+	w      http.ResponseWriter
+	key    string
+	header http.Header // as sent with the first response
 
 	buf  bytes.Buffer
 	gz   *gzip.Writer
@@ -363,9 +391,8 @@ func (g *gzipWriter) cache() {
 	out := make([]byte, g.buf.Len())
 	copy(out, g.buf.Bytes())
 	gzipCache.Store(g.key, cachedResponse{
-		body:         out,
-		contentType:  g.contentType,
-		cacheControl: g.cacheControl,
+		body:   out,
+		header: g.header,
 	})
 	gzipCacheCount.Add(1)
 }
@@ -394,4 +421,12 @@ func (g *gzipWriter) Flush() {
 	if f, ok := g.w.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// ResetGzipCacheForTest clears the per-path compression cache (tests that
+// rebuild the handler with a different web.Version must not serve stale
+// cached bytes).
+func ResetGzipCacheForTest() {
+	gzipCache = sync.Map{}
+	gzipCacheCount.Store(0)
 }

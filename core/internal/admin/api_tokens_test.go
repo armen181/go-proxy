@@ -1,0 +1,203 @@
+package admin
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+)
+
+// tokenFromCreate decodes a POST /api/tokens response and returns its fields.
+func createAPIToken(t *testing.T, base, name string) (id, token string) {
+	t.Helper()
+	resp := authReq(t, http.MethodPost, base+"/api/tokens", testToken, map[string]any{"name": name})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("create status = %d body=%s", resp.StatusCode, b)
+	}
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	id, _ = out["id"].(string)
+	token, _ = out["token"].(string)
+	if id == "" || token == "" || out["name"] != name || out["createdAt"] == nil {
+		t.Fatalf("create response missing fields: %v", out)
+	}
+	if !strings.HasPrefix(token, "gpx_") || len(token) < 4+43 {
+		t.Fatalf("token %q does not look like gpx_ + 32 random bytes", token)
+	}
+	return id, token
+}
+
+func TestAPITokenCreateUseRevoke(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	id, token := createAPIToken(t, ts.URL, "My phone")
+
+	// The new token authenticates exactly like the admin token.
+	ok := authReq(t, http.MethodGet, ts.URL+"/api/state", token, nil)
+	ok.Body.Close()
+	if ok.StatusCode != http.StatusOK {
+		t.Fatalf("device token GET /api/state = %d, want 200", ok.StatusCode)
+	}
+
+	// List: metadata only, never the token or its hash.
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/tokens", testToken, nil)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list status = %d", resp.StatusCode)
+	}
+	if strings.Contains(string(raw), token) || strings.Contains(string(raw), config.HashAPIToken(token)) {
+		t.Fatalf("list leaks token or hash: %s", raw)
+	}
+	var list []map[string]any
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("list length = %d, want 1", len(list))
+	}
+	item := list[0]
+	for _, k := range []string{"token", "hash", "Hash"} {
+		if _, has := item[k]; has {
+			t.Fatalf("list item exposes %q: %v", k, item)
+		}
+	}
+	if item["id"] != id || item["name"] != "My phone" || item["prefix"] != token[:8] || item["createdAt"] == nil {
+		t.Fatalf("list item = %v", item)
+	}
+	if item["lastUsedAt"] == nil {
+		t.Fatalf("lastUsedAt should be set after a use: %v", item)
+	}
+
+	// Revoke → 204, and the token stops working immediately.
+	del := authReq(t, http.MethodDelete, ts.URL+"/api/tokens/"+id, testToken, nil)
+	del.Body.Close()
+	if del.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke status = %d, want 204", del.StatusCode)
+	}
+	again := authReq(t, http.MethodGet, ts.URL+"/api/state", token, nil)
+	again.Body.Close()
+	if again.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked token status = %d, want 401", again.StatusCode)
+	}
+}
+
+func TestAPITokenWrongTokenAndAuthRequired(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	createAPIToken(t, ts.URL, "phone")
+
+	wrong := authReq(t, http.MethodGet, ts.URL+"/api/state", "gpx_not-a-real-token", nil)
+	wrong.Body.Close()
+	if wrong.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong device token = %d, want 401", wrong.StatusCode)
+	}
+
+	// Token management requires some valid credential.
+	for _, m := range []struct{ method, path string }{
+		{http.MethodGet, "/api/tokens"},
+		{http.MethodPost, "/api/tokens"},
+		{http.MethodDelete, "/api/tokens/x"},
+	} {
+		resp := authReq(t, m.method, ts.URL+m.path, "", map[string]any{"name": "x"})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s %s without auth = %d, want 401", m.method, m.path, resp.StatusCode)
+		}
+	}
+
+	bad := authReq(t, http.MethodPost, ts.URL+"/api/tokens", testToken, map[string]any{"name": "   "})
+	bad.Body.Close()
+	if bad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty name = %d, want 400", bad.StatusCode)
+	}
+}
+
+func TestAPITokenHashStoredNotPlaintext(t *testing.T) {
+	srv, _, _, _, _, live := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, token := createAPIToken(t, ts.URL, "phone")
+
+	stored := live.Get().APITokens
+	if len(stored) != 1 {
+		t.Fatalf("stored tokens = %d, want 1", len(stored))
+	}
+	if stored[0].Hash == token || strings.Contains(stored[0].Hash, token) {
+		t.Fatalf("plaintext token stored")
+	}
+	if stored[0].Hash != config.HashAPIToken(token) {
+		t.Fatalf("stored hash does not match SHA-256 of token")
+	}
+}
+
+func TestAPITokenSurvivesConfigReload(t *testing.T) {
+	cfg := config.New()
+	cfg.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-abc12345", Enabled: true}}
+	seedTestAdminAuth(t, cfg)
+	live := config.NewLiveConfig(cfg)
+	path := filepath.Join(t.TempDir(), "config.json")
+	save := func() error { return live.Get().Save(path, "pw") }
+
+	srv := New(Options{Token: testToken, Live: live, Save: save, Version: "test"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, token := createAPIToken(t, ts.URL, "phone")
+	ts.Close()
+
+	// Restart: load the persisted config into a fresh server.
+	reloaded, err := config.Load(path, "pw")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	srv2 := New(Options{Token: testToken, Live: config.NewLiveConfig(reloaded), Version: "test"})
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+	resp := authReq(t, http.MethodGet, ts2.URL+"/api/settings", token, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("token after reload = %d, want 200", resp.StatusCode)
+	}
+}
+
+// Importing a config document (which never carries device tokens: export
+// leaves them out) must not revoke the phone's token.
+func TestAPITokenSurvivesConfigImport(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, token := createAPIToken(t, ts.URL, "My phone")
+
+	exp := authReq(t, http.MethodGet, ts.URL+"/api/export/config?keys=1", testToken, nil)
+	doc, _ := io.ReadAll(exp.Body)
+	exp.Body.Close()
+	if exp.StatusCode != http.StatusOK || strings.Contains(string(doc), "apiTokens") {
+		t.Fatalf("export = %d; must not contain device tokens: %s", exp.StatusCode, doc)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(doc, &body); err != nil {
+		t.Fatal(err)
+	}
+	imp := authReq(t, http.MethodPost, ts.URL+"/api/import/config", testToken, body)
+	imp.Body.Close()
+	if imp.StatusCode != http.StatusOK {
+		t.Fatalf("import = %d", imp.StatusCode)
+	}
+	ok := authReq(t, http.MethodGet, ts.URL+"/api/state", token, nil)
+	ok.Body.Close()
+	if ok.StatusCode != http.StatusOK {
+		t.Fatalf("device token after import = %d, want 200 (import revoked it)", ok.StatusCode)
+	}
+}

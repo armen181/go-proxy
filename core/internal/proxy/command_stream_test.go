@@ -14,43 +14,6 @@ import (
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
-// chunkedCommandMock is a fake Command Code gateway that writes its NDJSON
-// stream in two writes separated by a controlled delay, so an incremental
-// reader must deliver the first frame before EOF.
-type chunkedCommandMock struct {
-	mu     sync.Mutex
-	events []string // NDJSON lines (joined with \n on the wire)
-	delay  time.Duration
-}
-
-func (m *chunkedCommandMock) handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var gb struct {
-			Params struct {
-				Model string `json:"model"`
-			} `json:"params"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&gb)
-		m.mu.Lock()
-		events := m.events
-		delay := m.delay
-		m.mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		// First write: everything but the final line.
-		first := strings.Join(events[:len(events)-1], "\n") + "\n"
-		_, _ = w.Write([]byte(first))
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		time.Sleep(delay)
-		// Second write: the finish line.
-		_, _ = w.Write([]byte(events[len(events)-1] + "\n"))
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-	})
-}
-
 // TestCommandToSSEReaderIncremental: the reader must deliver the first SSE
 // frame before the upstream EOF. A slow reader source that blocks between the
 // first line and the finish line is consumed; the first Read that returns the
@@ -59,27 +22,36 @@ func TestCommandToSSEReaderIncremental(t *testing.T) {
 	pr, pw := io.Pipe()
 	reader := &commandToSSEReader{src: pr, conv: &upstream.CommandStreamConverter{}}
 
-	// Writer: first line, flush, wait, then finish + close.
+	// Writer: first line, then block until the reader has delivered the
+	// first-token frame (proceed), then finish + close. Blocking on a channel
+	// instead of sleeping makes the ordering exact: the frame must come out
+	// while the upstream is still mid-stream. The watchdog releases the writer
+	// if the reader buffers until EOF, so that case fails instead of hanging.
+	proceed := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(proceed) }) }
+	watchdog := time.AfterFunc(10*time.Second, release)
+	defer watchdog.Stop()
+	defer release()
 	go func() {
 		_, _ = pw.Write([]byte(`{"type":"start"}` + "\n"))
 		_, _ = pw.Write([]byte(`{"type":"text-delta","text":"first-token"}` + "\n"))
-		time.Sleep(300 * time.Millisecond)
+		<-proceed
 		_, _ = pw.Write([]byte(`{"type":"finish","finishReason":"end_turn","totalUsage":{"inputTokens":9,"outputTokens":3,"inputTokenDetails":{"cacheReadTokens":4}}}` + "\n"))
 		_ = pw.Close()
 	}()
 
-	// Read until the first-token frame arrives. It must be delivered while
-	// the upstream is still mid-stream (i.e. well before the 300ms EOF).
+	// Read until the first-token frame arrives.
 	buf := make([]byte, 4096)
-	start := time.Now()
-	var firstAt time.Duration
+	var firstAt bool
 	var got []byte
 	for {
 		n, err := reader.Read(buf)
 		if n > 0 {
 			got = append(got, buf[:n]...)
-			if bytes.Contains(got, []byte("first-token")) && firstAt == 0 {
-				firstAt = time.Since(start)
+			if bytes.Contains(got, []byte("first-token")) && !firstAt {
+				firstAt = true
+				release()
 			}
 		}
 		if err == io.EOF {
@@ -95,8 +67,8 @@ func TestCommandToSSEReaderIncremental(t *testing.T) {
 	if !bytes.Contains(got, []byte("data: [DONE]")) {
 		t.Fatalf("[DONE] missing: %q", got)
 	}
-	if firstAt == 0 || firstAt >= 250*time.Millisecond {
-		t.Fatalf("first frame delivered at %v — the reader buffered until EOF (B1 regression)", firstAt)
+	if !firstAt {
+		t.Fatalf("first frame not delivered before the upstream finished — the reader buffered until EOF (B1 regression)")
 	}
 }
 
@@ -108,7 +80,6 @@ func TestCommandToSSEReaderPartialLineAcrossChunks(t *testing.T) {
 	go func() {
 		// Split the text-delta line across two writes.
 		_, _ = pw.Write([]byte(`{"type":"text-delta","text":"hel`))
-		time.Sleep(50 * time.Millisecond)
 		_, _ = pw.Write([]byte(`lo"}` + "\n"))
 		_, _ = pw.Write([]byte(`{"type":"finish","finishReason":"end_turn"}` + "\n"))
 		_ = pw.Close()

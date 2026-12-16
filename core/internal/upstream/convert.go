@@ -5,14 +5,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
+	"log"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 // This file ports the Command Code gateway wire conversion from
-// /home/armen/commandcode-proxy/convert_reverse.py (see
+// a Python converter outside this repo (see
 // COMMANDCODE_INTERNAL_API.md for the protocol).
 //
 // The gateway speaks a proprietary envelope on POST /alpha/generate:
@@ -97,6 +98,10 @@ type gatewayParams struct {
 	MaxTokens       int              `json:"max_tokens,omitempty"`
 	Temperature     *float64         `json:"temperature,omitempty"`
 	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
+	ToolChoice      json.RawMessage  `json:"tool_choice,omitempty"`
+	TopP            *float64         `json:"top_p,omitempty"`
+	Stop            json.RawMessage  `json:"stop,omitempty"`
+	ResponseFormat  json.RawMessage  `json:"response_format,omitempty"`
 	Stream          bool             `json:"stream"`
 }
 
@@ -107,6 +112,9 @@ type openAIMessage struct {
 	ToolCallID string `json:"tool_call_id"`
 	// Name is the tool name some callers carry on a tool (result) message.
 	Name string `json:"name"`
+	// ID is the upstream message id an assistant turn carries when the client
+	// replays one (used to salt the stable thread id per conversation).
+	ID string `json:"id"`
 	// ReasoningContent is the thinking-mode replay field; the gateway wants it
 	// as a reasoning part so DeepSeek-style histories survive the conversion.
 	ReasoningContent string `json:"reasoning_content"`
@@ -134,13 +142,25 @@ func StableThreadID(body []byte) (string, error) {
 	}
 	var seed []string
 	seed = append(seed, doc.Model)
+	users := 0
 	for _, m := range doc.Messages {
+		if m.Role == "assistant" && m.ID != "" {
+			// The first assistant message id identifies the conversation
+			// exactly; it is the salt when the client replays it.
+			seed = append(seed, "assistant-id:"+m.ID)
+			break
+		}
 		if m.Role != "system" && m.Role != "user" {
 			continue
 		}
 		seed = append(seed, contentText(m.Content))
 		if m.Role == "user" {
-			break // seed = system prompt + first user turn only
+			// Without an assistant id, the first two user turns salt the id:
+			// two conversations that open with the same prompt still diverge.
+			users++
+			if users == 2 {
+				break
+			}
 		}
 	}
 	digest := sha256.Sum256([]byte(strings.Join(seed, "\x00")))
@@ -181,29 +201,29 @@ func contentText(c any) string {
 	}
 }
 
-// ConvertOpenAIRequest converts a chat.completions request body into the
-// gateway envelope (marshaled JSON). It returns the gateway body bytes and
-// the stable thread id (for the x-session-id header).
-func ConvertOpenAIRequest(body []byte) ([]byte, string, error) {
-	out, threadID, _, err := ConvertOpenAIRequestMapped(body)
-	return out, threadID, err
-}
-
 // ConvertOpenAIRequestMapped is ConvertOpenAIRequest plus the wire-name
 // restore map (wire tool name → client tool name) needed when one or more
 // tool names were bounded to the gateway's 64-char function-name limit.
 func ConvertOpenAIRequestMapped(body []byte) ([]byte, string, map[string]string, error) {
 	var doc struct {
-		Model           string          `json:"model"`
-		Messages        []openAIMessage `json:"messages"`
-		Tools           []any           `json:"tools"`
-		MaxTokens       int             `json:"max_tokens"`
-		Temperature     *float64        `json:"temperature"`
-		ReasoningEffort string          `json:"reasoning_effort"`
-		Stream          bool            `json:"stream"`
+		Model               string          `json:"model"`
+		Messages            []openAIMessage `json:"messages"`
+		Tools               []any           `json:"tools"`
+		MaxTokens           int             `json:"max_tokens"`
+		MaxCompletionTokens int             `json:"max_completion_tokens"`
+		Temperature         *float64        `json:"temperature"`
+		TopP                *float64        `json:"top_p"`
+		ToolChoice          json.RawMessage `json:"tool_choice"`
+		Stop                json.RawMessage `json:"stop"`
+		ResponseFormat      json.RawMessage `json:"response_format"`
+		ReasoningEffort     string          `json:"reasoning_effort"`
+		Stream              bool            `json:"stream"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, "", nil, fmt.Errorf("%w: %v", ErrMalformedBody, err)
+	}
+	if err := checkConvertFields(body); err != nil {
+		return nil, "", nil, err
 	}
 
 	threadID, err := StableThreadID(body)
@@ -242,8 +262,11 @@ func ConvertOpenAIRequestMapped(body []byte) ([]byte, string, map[string]string,
 	if !hasSystem {
 		gb.Params.System = neutralSystemPrompt
 	}
-	if doc.MaxTokens > 0 {
+	if doc.MaxTokens > 0 || doc.MaxCompletionTokens > 0 {
 		gb.Params.MaxTokens = doc.MaxTokens
+		if gb.Params.MaxTokens == 0 {
+			gb.Params.MaxTokens = doc.MaxCompletionTokens
+		}
 	} else {
 		// The gateway has no max_tokens default of its own; send the CLI's
 		// 64k ceiling so the caller's turn is not capped by whatever the
@@ -256,8 +279,22 @@ func ConvertOpenAIRequestMapped(body []byte) ([]byte, string, map[string]string,
 	if doc.ReasoningEffort != "" {
 		gb.Params.ReasoningEffort = doc.ReasoningEffort
 	}
-	if tools := convertTools(doc.Tools, nameMap); len(tools) > 0 {
-		gb.Params.Tools = tools
+	// tool_choice "none" means no tool may be called: the tools are dropped
+	// rather than sent with a choice the gateway may not honour.
+	if string(doc.ToolChoice) != `"none"` {
+		if tools := convertTools(doc.Tools, nameMap); len(tools) > 0 {
+			gb.Params.Tools = tools
+		}
+		if len(doc.ToolChoice) > 0 && string(doc.ToolChoice) != "null" {
+			gb.Params.ToolChoice = doc.ToolChoice
+		}
+	}
+	gb.Params.TopP = doc.TopP
+	if len(doc.Stop) > 0 && string(doc.Stop) != "null" {
+		gb.Params.Stop = doc.Stop
+	}
+	if len(doc.ResponseFormat) > 0 && string(doc.ResponseFormat) != "null" {
+		gb.Params.ResponseFormat = doc.ResponseFormat
 	}
 
 	out, err := json.Marshal(gb)
@@ -265,6 +302,52 @@ func ConvertOpenAIRequestMapped(body []byte) ([]byte, string, map[string]string,
 		return nil, "", nil, err
 	}
 	return out, threadID, toolNameRestore(nameMap), nil
+}
+
+// convertIgnoredFields are chat.completions request fields with no effect on
+// the gateway that clients send routinely (bookkeeping, telemetry, service
+// hints). They are accepted and dropped. Any other top-level field the
+// converter does not map is rejected with a 400 that names it.
+var convertIgnoredFields = map[string]bool{
+	"user": true, "metadata": true, "store": true, "stream_options": true,
+	"parallel_tool_calls": true, "service_tier": true, "prompt_cache_key": true,
+	"safety_identifier": true,
+}
+
+// convertMappedFields are the top-level fields the converter maps.
+var convertMappedFields = map[string]bool{
+	"model": true, "messages": true, "tools": true, "tool_choice": true,
+	"max_tokens": true, "max_completion_tokens": true, "temperature": true,
+	"top_p": true, "stop": true, "response_format": true,
+	"reasoning_effort": true, "stream": true,
+}
+
+// loggedUnknownFields remembers which unsupported fields were already logged.
+var loggedUnknownFields sync.Map
+
+// checkConvertFields rejects only a malformed body. A top-level field that is
+// neither mapped nor a known ignorable one is not forwarded (the gateway
+// envelope is built from mapped fields only) and is logged once per field
+// name: an extra client field must never take a Command Code account out of
+// service.
+func checkConvertFields(body []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		return fmt.Errorf("%w: %v", ErrMalformedBody, err)
+	}
+	var unknown []string
+	for k := range top {
+		if !convertMappedFields[k] && !convertIgnoredFields[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	sort.Strings(unknown)
+	for _, k := range unknown {
+		if _, seen := loggedUnknownFields.LoadOrStore(k, true); !seen {
+			log.Printf("upstream: command code: dropping unsupported request field %q", k)
+		}
+	}
+	return nil
 }
 
 // convertMessages maps OpenAI messages to gateway wire messages. System
@@ -697,6 +780,9 @@ type CommandStreamConverter struct {
 	// toolNames maps a bounded wire tool name back to the client's original
 	// name so aliased (>64 char) tools surface under the name the client knows.
 	toolNames map[string]string
+	// nextToolIndex hands out chat tool_calls[].index values in first-sight
+	// order, so parallel calls in one turn stay distinct for AI-SDK clients.
+	nextToolIndex int
 }
 
 // RestoreToolNames installs the wire→client name map produced by
@@ -762,6 +848,11 @@ func (c *CommandStreamConverter) Finish() []map[string]any {
 // FeedLine processes one NDJSON line (used by the model probe and the
 // proxy's stream converter).
 func (c *CommandStreamConverter) FeedLine(line string) []map[string]any {
+	if c.finished {
+		// The turn has terminated (finish or error): nothing after it may
+		// reach the client.
+		return nil
+	}
 	payload := line
 	if strings.HasPrefix(payload, "data:") {
 		payload = strings.TrimSpace(payload[len("data:"):])
@@ -808,11 +899,13 @@ func (c *CommandStreamConverter) emitEvent(ev map[string]any) []map[string]any {
 		if id == "" {
 			id = fmt.Sprintf("call_%d", time.Now().UnixNano())
 		}
+		index := c.nextToolIndex
+		c.nextToolIndex++
 		events = append(events, map[string]any{
 			"choices": []any{map[string]any{
 				"delta": map[string]any{
 					"tool_calls": []any{map[string]any{
-						"index": 0,
+						"index": index,
 						"id":    id,
 						"type":  "function",
 						"function": map[string]any{
@@ -914,36 +1007,4 @@ func intAny(v any) int {
 	default:
 		return 0
 	}
-}
-
-// ConvertGatewayStream reads the gateway NDJSON stream from r and writes
-// OpenAI SSE frames to w (data: {...}\n\n, ending with data: [DONE]).
-func ConvertGatewayStream(r io.Reader, w io.Writer) error {
-	conv := &CommandStreamConverter{}
-	sc := &commandLineScanner{r: r}
-	sc.scan(func(line string) bool {
-		for _, ev := range conv.FeedLine(line) {
-			if err := writeSSE(w, ev); err != nil {
-				return true // abort
-			}
-		}
-		return false
-	})
-	for _, ev := range conv.Finish() {
-		if err := writeSSE(w, ev); err != nil {
-			return err
-		}
-	}
-	_, err := io.WriteString(w, "data: [DONE]\n\n")
-	return err
-}
-
-// writeSSE writes one data: frame.
-func writeSSE(w io.Writer, chunk map[string]any) error {
-	b, err := json.Marshal(chunk)
-	if err != nil {
-		return err
-	}
-	_, err = io.WriteString(w, "data: "+string(b)+"\n\n")
-	return err
 }

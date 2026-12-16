@@ -1,0 +1,18 @@
+# VPN variant: adds the Docker socket so GoProxy can start per-account VPN
+# containers on the host. The socket is root on the host. Use only if you
+# need the VPN feature; read docs/docker.md ("VPN variant") first.
+#
+# Start: docker/goproxy-docker.sh up --vpn
+# The image goproxy-vpn (core/internal/vpn/Dockerfile) must exist on the host.
+#
+# group_add is the owner group of /var/run/docker.sock on the host:
+#   stat -c %g /var/run/docker.sock
+services:
+  goproxy:
+    build:
+      target: vpn
+    image: goproxy:vpn
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "${DOCKER_SOCK_GID:-999}"

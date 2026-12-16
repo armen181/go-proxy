@@ -298,7 +298,7 @@ func (m *Manager) ensureAccountLocked(acct VPNAccountRef) error {
 	go func(p string, c *exec.Cmd, lf *os.File) {
 		_ = c.Wait()
 		if lf != nil {
-			lf.Close()
+			_ = lf.Close()
 		}
 		m.mu.Lock()
 		delete(m.procs, p)
@@ -364,17 +364,6 @@ func (m *Manager) GetStatus() map[string]Status {
 		out[k] = *v
 	}
 	return out
-}
-
-// GetStatusForAccount returns status for one accountID.
-func (m *Manager) GetStatusForAccount(accountID string) (Status, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	st, ok := m.status[accountID]
-	if !ok {
-		return Status{AccountID: accountID}, false
-	}
-	return *st, true
 }
 
 // Close shuts down all openvpn processes. Called on daemon shutdown.

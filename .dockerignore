@@ -1,0 +1,44 @@
+# Keep the build context small and keep state and secrets out of image layers.
+.git
+.github
+.claude
+.gitignore
+**/.git
+**/.claude
+
+# Docs and packaging are not needed to build the daemon.
+docs
+packaging
+scripts
+*.md
+docs/archive/COPY_CODEX_ROUTER.md
+docs/archive/VPN_DOCKER_FACTORY_HANDOVER.md
+
+# Built binaries, test output and backups.
+core/goproxyd
+core/goproxyd.exe
+core/goproxy-tray
+core/goproxyd-tray
+**/*.test
+**/*.out
+**/*.pid
+**/goproxyd.bak-*
+goproxyd.bak-*
+
+# Runtime data, configs, credentials and tokens.
+data
+docker/data
+**/data
+.env
+**/.env
+docker/.env
+**/config.json
+**/config.json.*
+**/admin-credentials.json
+**/admin-token
+**/auth.txt
+**/*.ovpn
+**/*.secret
+**/*.key
+**/*.pem
+**/*.log

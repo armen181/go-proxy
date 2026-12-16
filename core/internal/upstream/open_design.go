@@ -2,20 +2,34 @@ package upstream
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 )
 
 // openDesignModelsCacheTTL is how long the Open-Design catalog is cached.
 const openDesignModelsCacheTTL = 4 * time.Hour
+
+// openDesignKeyValidTTL is how long a successful per-key validation is trusted
+// before the account's own key is checked again.
+const openDesignKeyValidTTL = 15 * time.Minute
+
+// openDesignKeyFingerprint identifies a key in the validation cache without
+// keeping the key itself: the first 8 bytes of its SHA-256, hex-encoded.
+func openDesignKeyFingerprint(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
+}
 
 // OpenDesignClient talks to the Open-Design AMR link API
 // (https://amr-link.open-design.ai/v1), which is OpenAI-compatible:
@@ -38,9 +52,17 @@ type OpenDesignClient struct {
 	control   *OpenDesignControlClient
 	transport *http.Transport
 	http      *http.Client
-	modelsMu  sync.RWMutex
-	models    []Model
-	modelsAt  time.Time
+	catalog   *CatalogStore
+	// validMu guards valid: key fingerprint -> time the key last passed a
+	// live check. Per key, so one account's catalog never vouches for another.
+	validMu sync.Mutex
+	valid   map[string]time.Time
+}
+
+// newOpenDesignCatalog builds the Open-Design model store (no persistence until
+// SetCatalogDir).
+func newOpenDesignCatalog() *CatalogStore {
+	return NewCatalogStore(config.ProviderOpenDesign, openDesignModelsCacheTTL, "", nil)
 }
 
 // NewOpenDesignClient builds a client with default settings (TLS, no overall
@@ -56,11 +78,7 @@ func NewOpenDesignClientWithDialContext(baseURL, defaultKey string, dialFn func(
 		baseURL = "https://amr-link.open-design.ai/v1"
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		ResponseHeaderTimeout: 600 * time.Second,
-		ForceAttemptHTTP2:     true,
-	}
+	tr := NewTransport()
 	if dialFn != nil {
 		tr.DialContext = dialFn
 	}
@@ -71,21 +89,8 @@ func NewOpenDesignClientWithDialContext(baseURL, defaultKey string, dialFn func(
 		http: &http.Client{
 			Transport: tr,
 		},
+		catalog: newOpenDesignCatalog(),
 	}
-}
-
-// NewOpenDesignClientWithClient builds a client with a custom *http.Client
-// (used by tests).
-func NewOpenDesignClientWithClient(baseURL, defaultKey string, hc *http.Client) *OpenDesignClient {
-	if baseURL == "" {
-		baseURL = "https://amr-link.open-design.ai/v1"
-	}
-	baseURL = strings.TrimRight(baseURL, "/")
-	var tr *http.Transport
-	if ht, ok := hc.Transport.(*http.Transport); ok {
-		tr = ht
-	}
-	return &OpenDesignClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc}
 }
 
 // Transport returns the underlying http.Transport (for VPN per-provider cloning).
@@ -126,45 +131,56 @@ func (c *OpenDesignClient) keyFor(key string) string {
 	return c.defaultKey
 }
 
-// Models returns the cached model catalog (refreshing it when older than 4h).
-// key may be empty — the client's default token is used then.
-func (c *OpenDesignClient) Models(ctx context.Context, key string) ([]Model, error) {
-	c.modelsMu.RLock()
-	cached, fresh := c.models, time.Since(c.modelsAt) < openDesignModelsCacheTTL && c.modelsAt.After(time.Time{})
-	c.modelsMu.RUnlock()
-	if fresh {
-		return cached, nil
-	}
-	return c.ModelsForce(ctx, key)
+// SetCatalogDir persists the catalog under dir/catalog/open-design.json and
+// loads the boot copy from there. Call once at startup, before first use.
+func (c *OpenDesignClient) SetCatalogDir(dir string) {
+	c.catalog = NewCatalogStore(config.ProviderOpenDesign, openDesignModelsCacheTTL, filepath.Join(dir, "catalog", string(config.ProviderOpenDesign)+".json"), setLiveFactsSink(config.ProviderOpenDesign))
 }
 
-// ModelsForce fetches the catalog unconditionally and replaces the cache.
+// Models returns the cached model catalog (a projection of CatalogStore.Get),
+// refreshing it when expired. key may be empty — the client's default token is
+// used then.
+func (c *OpenDesignClient) Models(ctx context.Context, key string) ([]Model, error) {
+	cat, err := c.catalog.Get(ctx, c.fetchModels(key))
+	if err != nil {
+		return nil, err
+	}
+	return modelsFromCatalog(cat), nil
+}
+
+// ModelsForce fetches the catalog unconditionally. An empty upstream list never
+// replaces a non-empty cache.
 func (c *OpenDesignClient) ModelsForce(ctx context.Context, key string) ([]Model, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiURL("/v1/models"), nil)
+	cat, err := c.catalog.Refresh(ctx, c.fetchModels(key))
+	if errors.Is(err, errEmptyCatalog) && cat != nil {
+		return modelsFromCatalog(cat), nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.keyFor(key))
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
+	return modelsFromCatalog(cat), nil
+}
+
+// fetchModels returns the fetch function for the raw /v1/models body with the
+// Bearer token for key (or the default token).
+func (c *OpenDesignClient) fetchModels(key string) func(context.Context) ([]byte, error) {
+	return func(ctx context.Context) ([]byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiURL("/v1/models"), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.keyFor(key))
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			return nil, ParseError(resp, body)
+		}
+		return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return nil, ParseError(resp, body)
-	}
-	var list struct {
-		Data []Model `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&list); err != nil {
-		return nil, fmt.Errorf("decode open-design models: %w", err)
-	}
-	c.modelsMu.Lock()
-	c.models = list.Data
-	c.modelsAt = time.Now()
-	c.modelsMu.Unlock()
-	return list.Data, nil
 }
 
 // Validate performs a live key check (a forced catalog fetch, bypassing the
@@ -206,7 +222,7 @@ func (c *OpenDesignClient) Control() *OpenDesignControlClient { return c.control
 // control-plane failure — the runtime account must not be demoted by a plane
 // the requests never touch.
 func (c *OpenDesignClient) UsageFor(ctx context.Context, acct quota.AccountRef) (quota.Usage, error) {
-	if _, err := c.Models(ctx, acct.Key); err != nil {
+	if err := c.validateKey(ctx, acct.Key); err != nil {
 		// A rejected runtime key is a real account failure.
 		return quota.Usage{}, err
 	}
@@ -214,6 +230,42 @@ func (c *OpenDesignClient) UsageFor(ctx context.Context, acct quota.AccountRef) 
 		return quota.Usage{Advisory: true, Unsupported: true}, nil
 	}
 	return c.control.UsageFor(ctx, acct)
+}
+
+// validateKey checks one account's own key against GET /v1/models, cached per
+// key for openDesignKeyValidTTL. It never reads the shared catalog cache: a
+// revoked key must not pass because another key warmed that cache.
+func (c *OpenDesignClient) validateKey(ctx context.Context, key string) error {
+	token := c.keyFor(key)
+	fp := openDesignKeyFingerprint(token)
+	c.validMu.Lock()
+	at, ok := c.valid[fp]
+	c.validMu.Unlock()
+	if ok && time.Since(at) < openDesignKeyValidTTL {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiURL("/v1/models"), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return ParseError(resp, body)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<20))
+	c.validMu.Lock()
+	if c.valid == nil {
+		c.valid = map[string]time.Time{}
+	}
+	c.valid[fp] = time.Now()
+	c.validMu.Unlock()
+	return nil
 }
 
 // NewInferenceRequest builds an outbound OpenAI-compatible request for the
@@ -230,4 +282,18 @@ func (c *OpenDesignClient) NewInferenceRequest(ctx context.Context, method, path
 // Do executes a prepared request (used by the proxy's inference path).
 func (c *OpenDesignClient) Do(req *http.Request) (*http.Response, error) {
 	return c.http.Do(req)
+}
+
+// NewOpenDesignClientWithClient builds a client with a custom *http.Client
+// (used by tests).
+func NewOpenDesignClientWithClient(baseURL, defaultKey string, hc *http.Client) *OpenDesignClient {
+	if baseURL == "" {
+		baseURL = "https://amr-link.open-design.ai/v1"
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	var tr *http.Transport
+	if ht, ok := hc.Transport.(*http.Transport); ok {
+		tr = ht
+	}
+	return &OpenDesignClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc, catalog: newOpenDesignCatalog()}
 }

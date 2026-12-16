@@ -61,15 +61,6 @@ type account struct {
 	stale bool
 }
 
-// group mirrors config.ProviderGroup inside the immutable snapshot.
-type group struct {
-	enabled  bool
-	paused   bool
-	accounts []string        // ordered member account ids
-	allowed  map[string]bool // allow-list (normalized model names); nil = unrestricted
-	order    []string        // allow-list order preserved (display + stable fallback)
-}
-
 type snapshot struct {
 	threshold float64
 	order     []string             // global priority order
@@ -81,6 +72,9 @@ type snapshot struct {
 	preferred string            // manual override for un-pinned models
 	paused    bool
 	builtAt   time.Time
+	// version is the registry version this snapshot was built from. A
+	// rebuild that read an older registry must not replace a newer snapshot.
+	version uint64
 }
 
 // Router holds the current routing snapshot.
@@ -103,21 +97,16 @@ func New() *Router {
 	return r
 }
 
-// Rebuild replaces the routing snapshot from the registry and config. Call it
-// whenever accounts, rules, groups, threshold, cooldowns, or the preferred
-// account change (the daemon wires it to registry.SetOnChange).
-func (r *Router) Rebuild(reg *accounts.Registry, rules []config.RoutingRule, threshold float64) {
-	r.RebuildFull(reg, rules, threshold, nil)
-}
-
 // RebuildFull replaces the routing snapshot including the provider-group
 // layer. groups may be nil (flat routing, unchanged behavior).
 func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule, threshold float64, groups []config.ProviderGroup) {
-	list := reg.List()
+	// One consistent read: accounts, order and the version they belong to.
+	list, order, version := reg.ListWithVersion()
 	s := &snapshot{
 		threshold: threshold,
-		order:     reg.Order(),
-		rules:     append([]config.RoutingRule(nil), rules...),
+		order:     order,
+		version:   version,
+		rules:     copyRules(rules),
 		groups:    append([]config.ProviderGroup(nil), groups...),
 		accounts:  make(map[string]account, len(list)),
 		groupOf:   make(map[string]string, len(list)),
@@ -159,9 +148,15 @@ func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule,
 	// Preserve the preferred override across rebuilds unless it vanished. The
 	// whole load→mutate→Store runs under r.mu so a concurrent SetPreferred/
 	// SetPaused cannot race the rebuild (a lost store could silently revert
-	// the kill-switch, a preferred account, or a cooldown mark).
+	// the kill-switch, a preferred account, or a cooldown mark). A snapshot
+	// built from an older registry version than the current one is dropped:
+	// the newer rebuild that followed the mutation already carries it.
 	r.mu.Lock()
 	prev := r.cur.Load()
+	if version < prev.version {
+		r.mu.Unlock()
+		return
+	}
 	if prev.preferred != "" {
 		if _, ok := s.accounts[prev.preferred]; ok {
 			s.preferred = prev.preferred
@@ -191,9 +186,6 @@ func (r *Router) SetPreferred(id string) error {
 	return nil
 }
 
-// Preferred returns the manual override account id ("" if none).
-func (r *Router) Preferred() string { return r.cur.Load().preferred }
-
 // SetPaused enables/disables the kill-switch: when paused, Pick always fails.
 func (r *Router) SetPaused(paused bool) {
 	r.mu.Lock()
@@ -203,9 +195,6 @@ func (r *Router) SetPaused(paused bool) {
 	s2.paused = paused
 	r.cur.Store(&s2)
 }
-
-// Paused reports the kill-switch state.
-func (r *Router) Paused() bool { return r.cur.Load().paused }
 
 // Candidates returns the ordered candidate account ids for a model:
 // exact pin chain → wildcard "*" chain → global order (with the preferred
@@ -583,11 +572,6 @@ func (r *Router) Snapshot() Snapshot {
 	}
 }
 
-// GroupCount returns the number of configured provider groups.
-func (r *Router) GroupCount() int {
-	return len(r.cur.Load().groups)
-}
-
 // GroupOf returns the provider group id that owns an account ("" when the
 // account is not in any group).
 func (r *Router) GroupOf(accountID string) string {
@@ -609,3 +593,29 @@ type Snapshot struct {
 	Accounts  int                    `json:"accountCount"`
 	BuiltAt   time.Time              `json:"builtAt"`
 }
+
+// copyRules deep-copies routing rules so a snapshot never shares chain slices
+// with the caller's config (a later in-place edit must not reach routing).
+func copyRules(rules []config.RoutingRule) []config.RoutingRule {
+	out := make([]config.RoutingRule, len(rules))
+	for i, r := range rules {
+		out[i] = r
+		out[i].Chain = append([]string(nil), r.Chain...)
+	}
+	return out
+}
+
+// Rebuild replaces the routing snapshot from the registry and config. Call it
+// whenever accounts, rules, groups, threshold, cooldowns, or the preferred
+// account change (the daemon wires it to registry.SetOnChange).
+func (r *Router) Rebuild(reg *accounts.Registry, rules []config.RoutingRule, threshold float64) {
+	r.RebuildFull(reg, rules, threshold, nil)
+}
+
+// GroupCount returns the number of configured provider groups.
+func (r *Router) GroupCount() int {
+	return len(r.cur.Load().groups)
+}
+
+// Paused reports the kill-switch state.
+func (r *Router) Paused() bool { return r.cur.Load().paused }

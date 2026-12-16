@@ -13,6 +13,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/upstream/upstreamtest"
 )
 
 // openDesignEffortErrBody is the verbatim 400 body an Open-Design backend
@@ -211,7 +212,7 @@ func TestOpenDesignReasoningEffortEndToEnd(t *testing.T) {
 			odSrv := httptest.NewServer(od.handler())
 			defer odSrv.Close()
 
-			reg := accounts.NewRegistry(upstream.New(upstream.DefaultBaseURL), nil)
+			reg := accounts.NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 			reg.AddKnown("od1", "sk-amr-account", true, config.ProviderOpenDesign)
 			rtr := router.New()
 			rtr.Rebuild(reg, nil, config.DefaultSwitchThreshold)

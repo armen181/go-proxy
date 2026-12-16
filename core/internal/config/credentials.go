@@ -1,9 +1,11 @@
 package config
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,13 +41,15 @@ func WriteAdminCredentials(dataDir, username, password string) error {
 // <dataDir>/admin-credentials.json ({"username": "...", "password": "..."},
 // mode 0600). The file is the single source of truth: it is re-hashed into
 // AdminAuth on every start, so editing the file + restart changes the login.
-// When the file does not exist it is created with username "admin" and
-// password "admin" — the web UI forces a change on first login. Only the hash
-// is persisted in the config; the plaintext lives exclusively in the
-// credentials file.
+// When the file does not exist, a random 24-character password is generated
+// and written to it (the plaintext exists only there; the config stores the
+// hash). MustChange is set for a freshly generated password and for a file
+// whose password is still the default "admin"; a user-chosen password leaves
+// it unset.
 func (c *Config) EnsureAdminAuth(dataDir string) error {
 	path := filepath.Join(dataDir, AdminCredentialsFile)
 	var creds adminCredentialsFile
+	created := false
 	data, err := os.ReadFile(path)
 	switch {
 	case err == nil:
@@ -53,8 +57,11 @@ func (c *Config) EnsureAdminAuth(dataDir string) error {
 			return fmt.Errorf("admin credentials file %s: invalid JSON (%w) — fix or delete the file", path, jerr)
 		}
 	case errors.Is(err, os.ErrNotExist):
-		creds.Username = "admin"
-		creds.Password = "admin"
+		pw, perr := randomPassword(firstRunPasswordLen)
+		if perr != nil {
+			return perr
+		}
+		creds = adminCredentialsFile{Username: "admin", Password: pw}
 		payload, err := json.MarshalIndent(creds, "", "  ")
 		if err != nil {
 			return err
@@ -65,6 +72,8 @@ func (c *Config) EnsureAdminAuth(dataDir string) error {
 		if err := os.WriteFile(path, payload, 0o600); err != nil {
 			return fmt.Errorf("write admin credentials file: %w", err)
 		}
+		created = true
+		log.Printf("admin credentials written to %s", path)
 	default:
 		return fmt.Errorf("admin credentials file: %w", err)
 	}
@@ -80,6 +89,40 @@ func (c *Config) EnsureAdminAuth(dataDir string) error {
 		Username:     strings.TrimSpace(creds.Username),
 		PasswordHash: hash,
 		Salt:         salt,
+		MustChange:   created || creds.Password == defaultAdminPassword,
 	}
 	return nil
+}
+
+// firstRunPasswordLen is the length of the generated first-run password.
+const firstRunPasswordLen = 24
+
+// defaultAdminPassword is the old compiled-in password. A file still holding
+// it is forced into a change on login.
+const defaultAdminPassword = "admin"
+
+// passwordAlphabet is the character set of generated passwords.
+const passwordAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+// randomPassword returns n characters drawn uniformly from passwordAlphabet
+// using crypto/rand (rejection sampling avoids modulo bias).
+func randomPassword(n int) (string, error) {
+	const limit = 256 - (256 % len(passwordAlphabet)) // 248
+	out := make([]byte, 0, n)
+	buf := make([]byte, 64)
+	for len(out) < n {
+		if _, err := rand.Read(buf); err != nil {
+			return "", err
+		}
+		for _, b := range buf {
+			if int(b) >= limit {
+				continue
+			}
+			out = append(out, passwordAlphabet[int(b)%len(passwordAlphabet)])
+			if len(out) == n {
+				break
+			}
+		}
+	}
+	return string(out), nil
 }

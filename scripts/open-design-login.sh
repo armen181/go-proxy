@@ -11,9 +11,8 @@
 #
 # Usage:
 #   scripts/open-design-login.sh                  # apply to the only open-design account
-#   scripts/open-design-login.sh --account 1-tari # apply to a named account
+#   scripts/open-design-login.sh --account NAME   # apply to a named account
 #   scripts/open-design-login.sh --no-apply       # just store the key
-#   scripts/open-design-login.sh --print          # also print the full key
 #   scripts/open-design-login.sh --resume FILE    # poll an existing start response
 #
 # Env:
@@ -30,7 +29,6 @@ TOKEN_FILE="${GOPROXY_ADMIN_TOKEN_FILE:-$HOME/.config/goproxy/admin-token}"
 KEY_FILE="${OPEN_DESIGN_CONTROL_KEY_FILE:-$HOME/.config/goproxy/open-design-control-key}"
 
 APPLY=1
-PRINT=0
 ACCOUNT=""
 RESUME=""
 
@@ -45,7 +43,6 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --account) ACCOUNT="${2:-}"; [[ -n "$ACCOUNT" ]] || die "--account needs a value"; shift 2 ;;
     --no-apply) APPLY=0; shift ;;
-    --print) PRINT=1; shift ;;
     --resume) RESUME="${2:-}"; [[ -n "$RESUME" ]] || die "--resume needs a file"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1 (try --help)" ;;
@@ -77,20 +74,28 @@ else:
 ' "$@"
 }
 
-# json_body key=value … — build a JSON object without shell-quoting pitfalls.
+# json_body — build a JSON object from key=value lines on stdin. Values are
+# never placed in argv (visible to every local user via /proc/*/cmdline).
 json_body() {
   python3 -c '
 import json, sys
 out = {}
-for pair in sys.argv[1:]:
-    k, _, v = pair.partition("=")
-    out[k] = v
+for line in sys.stdin.read().splitlines():
+    k, _, v = line.partition("=")
+    if k:
+        out[k] = v
 print(json.dumps(out))
-' "$@"
+'
+}
+
+# auth_header — curl header file carrying the admin bearer token. Use as
+# -H @<(auth_header "$TOKEN") so the token never appears in curl's argv.
+auth_header() {
+  printf 'Authorization: Bearer %s\n' "$1"
 }
 
 HOST_NAME="$(hostname)"
-START_BODY="$(json_body "cliVersion=$CLI_VERSION" "host=$HOST_NAME" "profile=prod")"
+START_BODY="$(printf 'cliVersion=%s\nhost=%s\nprofile=prod\n' "$CLI_VERSION" "$HOST_NAME" | json_body)"
 
 if [[ -n "$RESUME" ]]; then
   [[ -r "$RESUME" ]] || die "cannot read --resume file: $RESUME"
@@ -98,8 +103,8 @@ if [[ -n "$RESUME" ]]; then
   echo "[open-design] resuming device authorization from $RESUME"
 else
   echo "[open-design] requesting a device authorization from $CONTROL ..."
-  START_JSON="$(curl -fsS -X POST "$CONTROL/api/v1/cli/device-authorizations" \
-    -H 'content-type: application/json' -d "$START_BODY")" || die "device-authorization request failed"
+  START_JSON="$(printf '%s' "$START_BODY" | curl -fsS -X POST "$CONTROL/api/v1/cli/device-authorizations" \
+    -H 'content-type: application/json' --data-binary @-)" || die "device-authorization request failed"
 fi
 
 DEVICE_ID="$(printf '%s' "$START_JSON" | json_get deviceId)" || die "response has no deviceId"
@@ -132,9 +137,9 @@ CONTROL_KEY=""
 RUNTIME_KEY=""
 while (( SECONDS < DEADLINE )); do
   sleep "$INTERVAL"
-  TOKEN_BODY="$(json_body "deviceSecret=$DEVICE_SECRET")"
-  TOKEN_JSON="$(curl -sS -X POST "$CONTROL/api/v1/cli/device-authorizations/$DEVICE_ID/token" \
-    -H 'content-type: application/json' -d "$TOKEN_BODY" 2>/dev/null || true)"
+  TOKEN_JSON="$(printf 'deviceSecret=%s\n' "$DEVICE_SECRET" | json_body | \
+    curl -sS -X POST "$CONTROL/api/v1/cli/device-authorizations/$DEVICE_ID/token" \
+    -H 'content-type: application/json' --data-binary @- 2>/dev/null || true)"
   [[ -n "$TOKEN_JSON" ]] || continue
 
   CONTROL_KEY="$(printf '%s' "$TOKEN_JSON" | json_get controlKey 2>/dev/null || true)"
@@ -174,7 +179,7 @@ if (( APPLY )); then
     warn "no admin token at $TOKEN_FILE; not applying (use --no-apply or set GOPROXY_ADMIN_TOKEN_FILE)"
   else
     TOKEN="$(tr -d ' \t\r\n' < "$TOKEN_FILE")"
-    STATE_JSON="$(curl -fsS -H "Authorization: Bearer $TOKEN" "$ADMIN/api/state" 2>/dev/null || true)"
+    STATE_JSON="$(curl -fsS -H @<(auth_header "$TOKEN") "$ADMIN/api/state" 2>/dev/null || true)"
     if [[ -z "$STATE_JSON" ]]; then
       warn "could not read $ADMIN/api/state; not applying"
     else
@@ -199,11 +204,12 @@ print(rows[0].get("id", ""))
       else
         PAYLOAD_FILE="$(mktemp)"
         trap 'rm -f "$PAYLOAD_FILE"' EXIT
-        python3 -c '
+        # The control key travels on stdin, not argv.
+        printf '%s' "$CONTROL_KEY" | python3 -c '
 import json, sys
-print(json.dumps({"id": sys.argv[1], "controlKey": sys.argv[2]}))
-' "$ACCOUNT_ID" "$CONTROL_KEY" > "$PAYLOAD_FILE"
-        if curl -fsS -X PUT -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+print(json.dumps({"id": sys.argv[1], "controlKey": sys.stdin.read()}))
+' "$ACCOUNT_ID" > "$PAYLOAD_FILE"
+        if curl -fsS -X PUT -H @<(auth_header "$TOKEN") -H 'content-type: application/json' \
              --data-binary @"$PAYLOAD_FILE" "$ADMIN/api/accounts" >/dev/null 2>&1; then
           APPLIED="$ACCOUNT_ID"
           echo "[open-design] applied to GoProxy account $ACCOUNT_ID"
@@ -215,10 +221,7 @@ print(json.dumps({"id": sys.argv[1], "controlKey": sys.argv[2]}))
   fi
 fi
 
-if (( PRINT )); then
-  echo
-  echo "$CONTROL_KEY"
-elif [[ -z "$APPLIED" ]]; then
+if [[ -z "$APPLIED" ]]; then
   echo "[open-design] paste it in the GoProxy UI: Open-Design account → Edit → Control key"
   echo "              (or: cat $KEY_FILE)"
 fi

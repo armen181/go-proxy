@@ -6,13 +6,17 @@
 # its lifecycle in the background.
 #
 # Commands:
-#   ./goproxy.sh build           build goproxyd
-#   ./goproxy.sh run             run in foreground (systemd ExecStart)
+#   ./goproxy.sh build           build goproxyd (the only command that compiles)
+#   ./goproxy.sh run             run in foreground (systemd ExecStart); never rebuilds
+#   ./goproxy.sh install         copy the built goproxyd to ~/.local/bin (for the unit)
 #   ./goproxy.sh start           start (or restart if already running)
 #   ./goproxy.sh stop            stop gracefully (SIGTERM → SIGKILL)
 #   ./goproxy.sh restart         stop then start
 #   ./goproxy.sh status          running/stopped + PID + uptime
 #   ./goproxy.sh logs [N|follow] tail N log lines (default 100), `follow` for -f
+#   ./goproxy.sh tray start      start the tray program (standalone, not the daemon)
+#   ./goproxy.sh tray stop       stop the tray program
+#   ./goproxy.sh tray autostart on|off|status   start the tray at login
 #   ./goproxy.sh help            this help
 #
 # Respects: GOPROXY_CONFIG, GOPROXY_DATA_DIR, GOPROXY_SKIP_VET, GOPROXY_ADMIN_TOKEN.
@@ -21,11 +25,21 @@
 set -euo pipefail
 
 # ----- paths / defaults ------------------------------------------------------
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The real folder of this script, also when it is called through a link such as
+# /usr/bin/goproxy from the .deb.
+ROOT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 CORE_DIR="$ROOT_DIR/core"
 BIN_PATH="$CORE_DIR/goproxyd"
-GO_BIN_DEFAULT="/home/armen/.local/opt/go/bin"
-if [[ ":$PATH:" != *":$GO_BIN_DEFAULT:"* ]]; then
+# A release archive or the .deb/AppImage has no source tree: goproxyd (and the
+# tray) sit next to this script. Then `build` is refused, and the binaries
+# found here are used.
+ARCHIVE_MODE=0
+if [[ ! -d "$CORE_DIR" && -f "$ROOT_DIR/goproxyd" ]]; then
+  ARCHIVE_MODE=1
+  BIN_PATH="$ROOT_DIR/goproxyd"
+fi
+GO_BIN_DEFAULT="$HOME/.local/opt/go/bin" # a Go that is not on PATH
+if [[ -d "$GO_BIN_DEFAULT" && ":$PATH:" != *":$GO_BIN_DEFAULT:"* ]]; then
   export PATH="$GO_BIN_DEFAULT:$PATH"
 fi
 
@@ -36,6 +50,15 @@ LOG_FILE="$DEF_DATA_DIR/goproxyd.log"
 TOKEN_FILE="$DEF_DATA_DIR/admin-token"
 # Optional Open Design control-plane key written by scripts/open-design-login.sh.
 OD_CONTROL_KEY_FILE="$DEF_DATA_DIR/open-design-control-key"
+# The tray is its own program. It talks to any GoProxy over HTTP and reads a
+# device token (mode 0600) for desktop notifications, if the file exists.
+TRAY_BIN="$CORE_DIR/goproxy-tray"
+if [[ "$ARCHIVE_MODE" == 1 ]]; then TRAY_BIN="$ROOT_DIR/goproxy-tray"; fi
+TRAY_PID_FILE="$DEF_DATA_DIR/goproxy-tray.pid"
+TRAY_LOG_FILE="$DEF_DATA_DIR/goproxy-tray.log"
+TRAY_URL="${GOPROXY_TRAY_URL:-http://localhost:4881}"
+TRAY_TOKEN_FILE="${GOPROXY_TRAY_TOKEN_FILE:-$DEF_DATA_DIR/tray-token}"
+TRAY_AUTOSTART_FILE="$HOME/.config/autostart/goproxy-tray.desktop"
 
 WEB_URL="http://127.0.0.1:4881/"
 HEALTH_URL="http://127.0.0.1:4881/healthz"
@@ -44,13 +67,15 @@ HEALTH_URL="http://127.0.0.1:4881/healthz"
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
 # The systray C code includes <libayatana-appindicator/...>, but this host
-# ships classic libappindicator only; internal/tray/pkgconfig points at
-# /tmp/ayatana-compat with a forwarding header. /tmp is wiped on reboot, so
-# recreate the shim before every tray build.
+# ships classic libappindicator only. The forwarding header is tracked in
+# core/cmd/goproxy-tray/shim/include (pointed at by cmd/goproxy-tray/shim/pkgconfig and
+# CGO_CFLAGS), so nothing lives in /tmp. Recreate it only if it is missing.
+TRAY_INCLUDE_DIR="$CORE_DIR/cmd/goproxy-tray/shim/include"
+TRAY_CGO_CFLAGS="-I$TRAY_INCLUDE_DIR"
+TRAY_PKG_CONFIG_PATH="$CORE_DIR/cmd/goproxy-tray/shim/pkgconfig"
 ensure_ayatana_shim() {
-  local shim="/tmp/ayatana-compat/libayatana-appindicator/app-indicator.h"
-  local classic="/usr/include/libappindicator3-0.1/libappindicator/app-indicator.h"
-  if [[ -f "$shim" || ! -f "$classic" ]]; then
+  local shim="$TRAY_INCLUDE_DIR/libayatana-appindicator/app-indicator.h"
+  if [[ -f "$shim" ]]; then
     return 0
   fi
   mkdir -p "$(dirname "$shim")"
@@ -96,20 +121,9 @@ _is_goproxyd() {
   [[ "$pg" == "$pid" ]]
 }
 
-get_token() {
-  if [[ -n "${GOPROXY_ADMIN_TOKEN:-}" ]]; then
-    printf '%s' "$GOPROXY_ADMIN_TOKEN"
-    return 0
-  fi
-  if [[ -f "$TOKEN_FILE" ]]; then
-    local t
-    t="$(tr -d ' \t\r\n' < "$TOKEN_FILE" 2>/dev/null || true)"
-    if [[ -n "$t" ]]; then
-      printf '%s' "$t"
-      return 0
-    fi
-  fi
-  # Generate a stable token and persist it (chmod 600).
+# random_secret prints a fresh 32-byte base64 secret. It fails instead of
+# falling back to a weak source (the old /dev/zero branch was predictable).
+random_secret() {
   local t=""
   if command -v openssl >/dev/null 2>&1; then
     t="$(openssl rand -base64 32 2>/dev/null || true)"
@@ -117,29 +131,56 @@ get_token() {
   if [[ -z "$t" ]] && [[ -r /dev/urandom ]]; then
     t="$(head -c 32 /dev/urandom 2>/dev/null | base64 2>/dev/null || true)"
   fi
-  if [[ -z "$t" ]]; then
-    t="$(head -c 32 /dev/zero 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
-    t="$(printf '%s' "$t" | head -c 44)"
-  fi
   t="$(printf '%s' "$t" | tr -d ' \t\r\n')"
-  [[ -n "$t" ]] || die "failed to generate admin token"
-  mkdir -p "$(dirname "$TOKEN_FILE")"
-  printf '%s' "$t" > "$TOKEN_FILE"
-  chmod 600 "$TOKEN_FILE"
+  [[ -n "$t" ]] || die "failed to generate a secret (need openssl or /dev/urandom)"
   printf '%s' "$t"
 }
 
-# get_od_control_key returns the Open-Design control key from OD_CONTROL_TOKEN
-# or the file written by scripts/open-design-login.sh ("" when neither exists).
-# It is passed as a runtime flag (never persisted) and the per-account key in
-# the UI always wins over it.
-get_od_control_key() {
-  if [[ -n "${OD_CONTROL_TOKEN:-}" ]]; then
-    printf '%s' "$OD_CONTROL_TOKEN"
+# tighten_secret_file makes a secret file owner-only. The daemon refuses to
+# read a secret file that group or others can access, so a loose file is fixed
+# here instead of crash-looping the service.
+tighten_secret_file() {
+  local f="$1"
+  if [[ -n "$(find "$f" -perm /077 -print -quit 2>/dev/null)" ]]; then
+    chmod 600 "$f"
+  fi
+}
+
+# ensure_admin_token_file makes sure the admin token exists in TOKEN_FILE
+# (created 0600 under umask 077). GOPROXY_ADMIN_TOKEN, when set, wins and the
+# daemon reads it from its environment, so no file is needed.
+ensure_admin_token_file() {
+  if [[ -n "${GOPROXY_ADMIN_TOKEN:-}" ]]; then
     return 0
   fi
-  if [[ -f "$OD_CONTROL_KEY_FILE" ]]; then
-    tr -d ' \t\r\n' < "$OD_CONTROL_KEY_FILE" 2>/dev/null || true
+  if [[ -f "$TOKEN_FILE" ]]; then
+    local t
+    t="$(tr -d ' \t\r\n' < "$TOKEN_FILE" 2>/dev/null || true)"
+    if [[ -n "$t" ]]; then
+      tighten_secret_file "$TOKEN_FILE"
+      return 0
+    fi
+  fi
+  local t
+  t="$(random_secret)"
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  local tmp="$TOKEN_FILE.tmp.$$"
+  ( umask 077; printf '%s\n' "$t" > "$tmp" )
+  mv -f "$tmp" "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+}
+
+# daemon_secret_args fills the global array SECRET_ARGS with the secret-related
+# goproxyd arguments. Secret values never appear on the command line: the
+# daemon reads them from files, or from its environment (inherited unchanged).
+daemon_secret_args() {
+  SECRET_ARGS=()
+  if [[ -z "${GOPROXY_ADMIN_TOKEN:-}" ]]; then
+    SECRET_ARGS+=(--admin-token-file "$TOKEN_FILE")
+  fi
+  if [[ -z "${OD_CONTROL_TOKEN:-}" && -f "$OD_CONTROL_KEY_FILE" ]]; then
+    tighten_secret_file "$OD_CONTROL_KEY_FILE"
+    SECRET_ARGS+=(--open-design-control-api-key-file "$OD_CONTROL_KEY_FILE")
   fi
 }
 
@@ -177,44 +218,54 @@ needs_rebuild() {
 }
 
 cmd_build() {
-  ensure_ayatana_shim
-  echo "[goproxy] building goproxyd..."
-  if [[ "${GOPROXY_SKIP_VET:-0}" != "1" ]]; then
-    ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$CORE_DIR/internal/tray/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-      CGO_CFLAGS="-I/tmp/ayatana-compat" go vet ./... )
+  if [[ "$ARCHIVE_MODE" == 1 ]]; then
+    die "[goproxy] this is a release archive (no source tree at $CORE_DIR): build needs the source. Clone the repository and run ./goproxy.sh build there."
   fi
-  ( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$BIN_PATH" ./cmd/goproxyd )
-  echo "[goproxy] built $BIN_PATH"
-  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0 2>&1 | head -1; then
-    echo "[goproxy] building tray (goproxyd-tray)..."
-    if ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$CORE_DIR/internal/tray/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-         CGO_CFLAGS="-I/tmp/ayatana-compat" go build -trimpath -ldflags '-s -w' -o "$CORE_DIR/goproxyd-tray" ./cmd/goproxy-tray ) 2>&1; then
-      cp "$CORE_DIR/goproxyd-tray" "$CORE_DIR/goproxy-tray" 2>&1 | head -5 || true
-      echo "[goproxy] built $CORE_DIR/goproxyd-tray"
+  ensure_ayatana_shim
+  # The version comes from the VERSION file (scripts/version.sh), the same for
+  # every build path.
+  local ver ldflags
+  ver="$("$ROOT_DIR/scripts/version.sh")"
+  ldflags="-s -w -X main.Version=$ver"
+  echo "[goproxy] building goproxyd $ver..."
+  if [[ "${GOPROXY_SKIP_VET:-0}" != "1" ]]; then
+    ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$TRAY_PKG_CONFIG_PATH${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+      CGO_CFLAGS="$TRAY_CGO_CFLAGS" go vet ./... )
+  fi
+  ( cd "$CORE_DIR" && go build -trimpath -ldflags "$ldflags" -o "$CORE_DIR/goproxyd" ./cmd/goproxyd )
+  echo "[goproxy] built $CORE_DIR/goproxyd"
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0; then
+    echo "[goproxy] building tray program (goproxy-tray)..."
+    if ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$TRAY_PKG_CONFIG_PATH${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+         CGO_CFLAGS="$TRAY_CGO_CFLAGS" go build -trimpath -ldflags "$ldflags" -o "$TRAY_BIN" ./cmd/goproxy-tray ) 2>&1; then
+      echo "[goproxy] built $TRAY_BIN"
     else
-      echo "[goproxy] tray build skipped (no tray deps — run goproxy-tray manually with PKG_CONFIG_PATH/CGO_CFLAGS)"
+      echo "[goproxy] tray build skipped (no tray deps; the daemon does not need it)"
     fi
   fi
 }
 
+# cmd_run never compiles: systemd restarts it on failure, and a rebuild from a
+# dirty tree there turns a compile error into a crash loop. Build explicitly.
 cmd_run() {
-  if needs_rebuild; then
-    cmd_build
-  fi
   [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
-  local tok od_key
-  tok="$(get_token)"
-  od_key="$(get_od_control_key)"
   mkdir -p "$DEF_DATA_DIR"
-  local od_args=()
-  if [[ -n "$od_key" ]]; then
-    od_args=(--open-design-control-api-key "$od_key")
-  fi
+  ensure_admin_token_file
+  daemon_secret_args
   exec "$BIN_PATH" \
     --config "$DEF_CONFIG" \
     --data-dir "$DEF_DATA_DIR" \
-    --admin-token "$tok" \
-    "${od_args[@]}"
+    "${SECRET_ARGS[@]}"
+}
+
+# install copies the built binary to ~/.local/bin/goproxyd (the path the
+# reference unit in packaging/systemd/goproxy.service ExecStart uses).
+cmd_install() {
+  [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
+  local dest="$HOME/.local/bin/goproxyd"
+  mkdir -p "$(dirname "$dest")"
+  install -m 0755 "$BIN_PATH" "$dest"
+  echo "[goproxy] installed $dest"
 }
 
 cmd_start() {
@@ -244,28 +295,21 @@ cmd_start() {
     echo "[goproxy] up (PID ${sys_pid:-?}, systemd) → $WEB_URL"
     return 0
   fi
-  local tok od_key
-  tok="$(get_token)"
-  od_key="$(get_od_control_key)"
   mkdir -p "$DEF_DATA_DIR"
-  local od_args=()
-  if [[ -n "$od_key" ]]; then
-    od_args=(--open-design-control-api-key "$od_key")
-  fi
+  ensure_admin_token_file
+  daemon_secret_args
   echo "[goproxy] starting goproxyd..."
   echo "[goproxy]   web UI:     $WEB_URL"
   echo "[goproxy]   token file: $TOKEN_FILE"
   echo "[goproxy]   data dir:   $DEF_DATA_DIR"
   echo "[goproxy]   log:        $LOG_FILE"
-  if [[ -n "$od_key" ]]; then
+  if [[ " ${SECRET_ARGS[*]} " == *" --open-design-control-api-key-file "* ]]; then
     echo "[goproxy]   open-design control key: $OD_CONTROL_KEY_FILE"
   fi
-  # shellcheck disable=SC2086
   nohup "$BIN_PATH" \
     --config "$DEF_CONFIG" \
     --data-dir "$DEF_DATA_DIR" \
-    --admin-token "$tok" \
-    "${od_args[@]}" \
+    "${SECRET_ARGS[@]}" \
     >>"$LOG_FILE" 2>&1 &
   local pid="$!"
   printf '%s' "$pid" > "$PID_FILE"
@@ -531,13 +575,100 @@ X-GNOME-Autostart-enabled=true
 DESKEOF
 }
 
+# The tray is a separate program: the daemon never starts it. `tray start`
+# launches it detached and returns, so the autostart entry can call it too.
+_tray_pid() {
+  local pid=""
+  [[ -f "$TRAY_PID_FILE" ]] || return 1
+  pid="$(tr -d ' \t\r\n' < "$TRAY_PID_FILE" 2>/dev/null || true)"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+  # Guard against a reused pid: only a goproxy-tray process counts.
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "goproxy-tray" || return 1
+  printf '%s' "$pid"
+}
+
+cmd_tray() {
+  local action="${1:-}"
+  case "$action" in
+    start)
+      local existing
+      if existing="$(_tray_pid)"; then
+        echo "[goproxy] tray already running (PID $existing)"
+        return 0
+      fi
+      [[ -x "$TRAY_BIN" ]] || die "[goproxy] tray not built at $TRAY_BIN (needs gtk+-3.0 and an appindicator; run ./goproxy.sh build)"
+      mkdir -p "$DEF_DATA_DIR"
+      local args=(--url "$TRAY_URL")
+      if [[ -f "$TRAY_TOKEN_FILE" ]]; then
+        args+=(--token-file "$TRAY_TOKEN_FILE")
+      else
+        echo "[goproxy] no token file at $TRAY_TOKEN_FILE: the tray runs without desktop notifications"
+      fi
+      nohup "$TRAY_BIN" "${args[@]}" >>"$TRAY_LOG_FILE" 2>&1 &
+      printf '%s' "$!" > "$TRAY_PID_FILE"
+      echo "[goproxy] tray started (PID $!) → $TRAY_URL"
+      ;;
+    stop)
+      local pid
+      if ! pid="$(_tray_pid)"; then
+        rm -f "$TRAY_PID_FILE"
+        echo "[goproxy] tray is not running"
+        return 0
+      fi
+      kill "$pid" 2>/dev/null || true
+      local i
+      for i in 1 2 3 4 5 6; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+      done
+      kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+      rm -f "$TRAY_PID_FILE"
+      echo "[goproxy] tray stopped"
+      ;;
+    autostart)
+      local sub="${2:-status}"
+      case "$sub" in
+        on|enable)
+          mkdir -p "$(dirname "$TRAY_AUTOSTART_FILE")"
+          cat > "$TRAY_AUTOSTART_FILE" <<DESKEOF
+[Desktop Entry]
+Type=Application
+Name=GoProxy tray
+Comment=Tray icon and desktop notifications for GoProxy (standalone; not the daemon)
+Exec="$ROOT_DIR/goproxy.sh" tray start
+Terminal=false
+X-GNOME-Autostart-enabled=true
+DESKEOF
+          echo "[goproxy] tray autostart is ON ($TRAY_AUTOSTART_FILE)"
+          ;;
+        off|disable)
+          rm -f "$TRAY_AUTOSTART_FILE"
+          echo "[goproxy] tray autostart is OFF"
+          ;;
+        status)
+          if [[ -f "$TRAY_AUTOSTART_FILE" ]]; then
+            echo "[goproxy] tray autostart: ON ($TRAY_AUTOSTART_FILE)"
+          else
+            echo "[goproxy] tray autostart: OFF"
+          fi
+          ;;
+        *) die "usage: goproxy.sh tray autostart [on|off|status]  (default: status)" ;;
+      esac
+      ;;
+    *)
+      die "usage: goproxy.sh tray [start|stop|autostart [on|off|status]]"
+      ;;
+  esac
+}
+
 usage() {
   cat <<'EOF'
 Usage: goproxy.sh <command> [args]
 
 Commands:
   build             Build goproxyd (go vet + go build)
-  run               Run in foreground (for systemd ExecStart; builds if needed)
+  run               Run in foreground (for systemd ExecStart); never builds, run `build` first
+  install           Copy the built goproxyd to ~/.local/bin/goproxyd
   start             Start the daemon (restarts if already running); waits for /healthz
   stop              Stop the daemon (SIGTERM → SIGKILL fallback)
   restart           Stop then start
@@ -545,6 +676,9 @@ Commands:
   logs [N|follow]   Tail the daemon log (default 100 lines; `follow` for -f)
   autostart on|off  Enable/disable auto-start (systemd user service; Restart=always)
   autostart status  Show whether autostart is enabled (default)
+  tray start        Start the tray program (separate from the daemon; --url GOPROXY_TRAY_URL)
+  tray stop         Stop the tray program
+  tray autostart on|off|status  Start the tray at login (its own XDG autostart entry)
   help              Show this help
 
 Env:
@@ -553,18 +687,22 @@ Env:
   GOPROXY_ADMIN_TOKEN  Admin token  (default: ~/.config/goproxy/admin-token, auto-created)
   OD_CONTROL_TOKEN     Open-Design control key (vela_ctrl_…) passed to the daemon
   GOPROXY_SKIP_VET=1   Skip `go vet` during build
+  GOPROXY_TRAY_URL     GoProxy URL the tray connects to (default: http://localhost:4881)
+  GOPROXY_TRAY_TOKEN_FILE  Device token file for tray notifications (default: ~/.config/goproxy/tray-token)
 EOF
 }
 
 case "${1:-help}" in
   build)    cmd_build ;;
   run)      cmd_run ;;
+  install)  cmd_install ;;
   start)    cmd_start ;;
   stop)     cmd_stop ;;
   restart)  cmd_restart ;;
   status)   cmd_status ;;
   logs)     shift; cmd_logs "$@" ;;
   autostart) shift; cmd_autostart "$@" ;;
+  tray)     shift; cmd_tray "$@" ;;
   help|--help|-h) usage ;;
   *) die "unknown command: $1 (try ./goproxy.sh help)" ;;
 esac

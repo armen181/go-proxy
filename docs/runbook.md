@@ -1,0 +1,677 @@
+# GoProxy runbook
+
+How to build, run, configure and smoke-test the daemon. The design is in
+`docs/architecture.md`; the contributor guide is `AGENTS.md`; the threat model
+and secret handling are in `SECURITY.md`.
+
+Placeholders in angle brackets (`<token>`, `<key>`) are yours to fill in. Never
+paste real keys into shell history, tickets or commits.
+
+## 1. Build and test
+
+Requirements: Go 1.26 or newer (`core/go.mod`). On Linux the tray needs the ayatana
+appindicator shim, which `goproxy.sh` creates for you.
+
+```bash
+./goproxy.sh build            # go vet + go build; builds the tray too when gtk+-3.0 is present
+make check                    # gofmt check, go vet, golangci-lint, race tests, docs check
+```
+
+`make check` sets `PKG_CONFIG_PATH` and `CGO_CFLAGS` for the tray package
+(`TRAY_ENV` in the Makefile). Running `go test ./...` by hand without those
+variables fails on `cmd/goproxy-tray` with `ayatana-appindicator3-0.1 not found`.
+
+### Tray program (standalone)
+
+`goproxy-tray` is not part of the daemon: goproxyd never starts it. Run it on
+the desktop and point it at a GoProxy with `--url` (default
+`http://localhost:4881`). A GoProxy in a container on another machine works too.
+With `--token-file` (a device token from Settings, file mode 0600) it shows
+desktop notifications from `/api/events`; `--admin-port` is kept as an alias for
+`--url http://localhost:PORT`. Without a token it only shows the menu.
+
+```bash
+./goproxy.sh tray start          # detached; URL from GOPROXY_TRAY_URL, token from ~/.config/goproxy/tray-token if present
+./goproxy.sh tray stop
+./goproxy.sh tray autostart on   # XDG autostart entry for the tray only
+```
+
+On the same PC as the daemon both can show a desktop notification. Turn off
+**Desktop notifications** in Settings if you use the tray's.
+
+A 401 (token removed or changed) is logged once and retried once a minute.
+Other stream errors reconnect with backoff from 1 s up to 60 s.
+
+Tests use `httptest` fakes and recorded fixtures in `core/testdata/`. They do not
+call provider APIs.
+
+## 2. Run
+
+Recommended, through the helper script (it reads secrets from files, never argv):
+
+```bash
+./goproxy.sh start            # build if needed, start in background, wait for /healthz
+./goproxy.sh status
+./goproxy.sh logs [N|follow]
+./goproxy.sh restart
+./goproxy.sh stop
+./goproxy.sh autostart on|off # systemd user unit goproxy.service
+```
+
+`goproxy.sh run` is the foreground entry point used by the systemd unit. It
+never builds: run `./goproxy.sh build` after a code change, then restart the
+service. `./goproxy.sh install` copies the built daemon to `~/.local/bin/goproxyd`.
+A reference unit is in `packaging/systemd/goproxy.service`.
+
+Open the web UI at `http://127.0.0.1:4881/` (default admin listener).
+
+### Direct invocation
+
+```bash
+cd core && go build -trimpath -ldflags '-s -w' -o goproxyd ./cmd/goproxyd
+./goproxyd --config ~/.config/goproxy/config.json \
+           --data-dir ~/.config/goproxy \
+           --admin-token-file ~/.config/goproxy/admin-token
+```
+
+### Flags
+
+| Flag | Meaning |
+|---|---|
+| `--config` | config file (default `~/.config/goproxy/config.json`) |
+| `--data-dir` | `state.json`, `requests.log`, `request_bodies.log` directory |
+| `--password-file` | file with the config password (mode 0600). Env `GOPROXY_PASSWORD` also works. `--password` is deprecated (visible in argv) |
+| `--admin-token-file` | file with the admin token (mode 0600). Env `GOPROXY_ADMIN_TOKEN` also works. `--admin-token` is deprecated; without it the first stdin line is read |
+| `--upstream` | OpenCode Go base URL (default `https://opencode.ai/zen/go`) |
+| `--commandcode-upstream` | Command Code gateway base URL (default `https://api.commandcode.ai`) |
+| `--open-design-upstream` | Open-Design AMR link API base URL |
+| `--open-design-api-key-file` | Open-Design model-plane key file. Env `OD_API_TOKEN` also works |
+| `--open-design-control-upstream` | Open-Design control-plane base URL (limits and billing, advisory only) |
+| `--open-design-control-api-key-file` | Open-Design control key (`vela_ctrl_…`) file. Env `OD_CONTROL_TOKEN` also works |
+| `--mem-limit` | soft heap limit, for example `128MiB` |
+
+Keys passed as `--*-api-key` / `--admin-token` flags on the command line are
+deprecated because `/proc/<pid>/cmdline` exposes them to other local users.
+
+### Ports and binds
+
+- Proxy listener: `settings.proxyBind` : `settings.proxyPort` (default `127.0.0.1:4880`).
+- Admin listener and web UI: `settings.adminBind` : `settings.adminPort` (default `127.0.0.1:4881`).
+- A non-loopback bind is honoured only when auth is configured. Otherwise the
+  daemon falls back to `127.0.0.1` and reports a warning in `GET /api/state`
+  (`warnings`). Details are in `SECURITY.md`.
+
+## 3. Configure opencode (one time)
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "opencode-go": { "options": { "baseURL": "http://127.0.0.1:4880" } }
+  }
+}
+```
+
+The key stored by opencode (`/connect`) is accepted when no proxy token is set.
+With `proxyToken` set, opencode must send that token as its API key (Bearer or
+`x-api-key`). Provider-scoped base URLs are listed in `AGENTS.md`.
+
+A coding agent can set itself up from `GET /skill.md` on the proxy listener. The
+document is built from this instance: its base URL, whether a key is needed, the
+providers with an enabled account, the current models, and the sign-in command.
+When the MCP server is on, `/.well-known/skills/goproxy-remote-pcs/SKILL.md` covers
+the Remote PCs tools. Both documents are public and hold no key.
+
+### Connect opencode to GoProxy
+
+GoProxy can act as opencode's OpenCode Console sign-in server. The owner
+signs in once per opencode installation; no key is copied by hand.
+
+1. Make sure the PC can reach the proxy listener on the LAN. A non-loopback
+   bind needs auth configured (see section 2, "Ports and binds").
+2. On the PC, run one command. `<GoProxy LAN address>` is the address of the
+   GoProxy host and `<proxy port>` is its proxy port (default 4880). Settings,
+   then opencode, shows the same command with the address filled in.
+
+   ```bash
+   opencode auth login opencode --method device --answer server=http://<GoProxy LAN address>:<proxy port>/console
+   ```
+
+   opencode prints `Enter code: XXXX-XXXX` and a verification link, then waits.
+3. Open the verification link from the command's output. It opens the approve
+   page of the web UI (admin listener). Sign in to the web UI if asked, check
+   the code and the requesting address, and choose Approve. Pick an existing
+   API user to reuse it, or let GoProxy create "opencode on <PC>". Codes expire
+   after 10 minutes. Deny rejects the sign-in. Approval needs a web login; a
+   phone or device token cannot approve.
+4. Once approved, opencode stores the sign-in and the command finishes. The
+   PC is an API user, so its usage appears in the per-user statistics.
+5. Remove the hand-made `goproxy` provider block from opencode's config. Keep
+   `"model": "goproxy/<model id>"`. The provider block that GoProxy sends to
+   opencode after sign-in replaces the hand-made one. The provider id comes from
+   Settings → opencode (default `goproxy`); change it there, not in opencode.
+6. Check: `/usage` in the opencode TUI shows the pool meters (5-hour, weekly,
+   monthly) and the per-model budgets. The web app shows the same under "View
+   usage".
+
+Notes:
+
+- Each opencode installation has one OpenCode Console sign-in. Running the
+  command again (for example after a reinstall) adds a new token pair to the
+  PC's user and keeps the newest 8 per user. Older tokens stay valid until the
+  user is revoked. A TUI and a background opencode on the same PC do not sign
+  each other out.
+- To revoke a PC, call `POST /api/users/{id}/console-revoke` with a web login
+  (see `docs/API.md`). All of that user's sign-in tokens stop working at once,
+  and opencode then shows "Reconnect OpenCode Console". Reconnecting runs the
+  command again and can reuse the same user, so its statistics and limits are
+  kept.
+- Sign-in starts are limited to 10 per minute per client address and 50
+  pending codes in total. A refused start creates no code.
+
+#### Manual check with an isolated opencode profile
+
+Use this to test the flow without touching the owner's opencode setup. The
+profile needs its own HOME and XDG directories, and its own background
+service port. Without its own port it collides with the default background
+server port (49374).
+
+```bash
+PROFILE=<profile-dir>
+mkdir -p "$PROFILE/home" "$PROFILE/config" "$PROFILE/data" "$PROFILE/state" "$PROFILE/cache"
+export HOME="$PROFILE/home" XDG_CONFIG_HOME="$PROFILE/config" \
+  XDG_DATA_HOME="$PROFILE/data" XDG_STATE_HOME="$PROFILE/state" XDG_CACHE_HOME="$PROFILE/cache"
+opencode service set port <port>          # a free port, not 49374
+opencode auth login opencode --method device --answer server=http://<GoProxy LAN address>:<proxy port>/console
+```
+
+Approve the code in the web UI, then check `/usage` in that profile's TUI. When
+done, revoke that test sign-in's user (`POST /api/users/{id}/console-revoke`) and
+delete the profile directory.
+
+## 4. Admin API
+
+All routes are under the admin listener. Send `Authorization: Bearer <admin-token>`,
+a web session token (from `POST /api/auth/login`), or a device API token. SSE
+clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
+`?ticket=`. Tokens in the URL are not accepted.
+
+| Path | Purpose |
+|---|---|
+| `/api/auth/login`, `/api/auth/logout`, `/api/auth/session`, `/api/auth/change-password`, `/api/auth/sse-ticket` | web login (lockout after 5 failures within 15 min), session, must-change, SSE ticket |
+| `/api/state` | snapshot: settings, routing, accounts with quota and cooldowns, `warnings` |
+| `/api/events` | SSE stream (ticket or Authorization header) |
+| `/api/accounts`, `/api/accounts/{id}`, `/api/accounts/{id}/…`, `/api/accounts/order` | account CRUD, probes, ordering |
+| `/api/routing` | pins, preferred account |
+| `/api/groups`, `/api/groups/{id}` | provider groups |
+| `/api/settings` | settings (patch semantics; `lowWrite` is section 4b) |
+| `/api/cache-guard`, `/api/cache-guard/{id}` | cache guard |
+| `/api/sessions`, `/api/sessions/defaults`, `/api/sessions/{id}` | sessions, pause defaults, per-session pause |
+| `/api/requests`, `/api/requests/{id}` | request log |
+| `/api/users`, `/api/users/{id}` | API users (proxy keys) |
+| `/api/users/{id}/console-revoke` | revoke opencode sign-in tokens (web login only) |
+| `/api/opencode/signins`, `/api/opencode/signins/approve`, `/api/opencode/signins/deny`, `/api/opencode/connect` | opencode sign-in approval and connect command (web login only; device tokens get 403, see `docs/API.md`) |
+| `/api/tokens`, `/api/tokens/{id}` | device API tokens (phone app) |
+| `/api/machines`, `/api/machines/{id}`, `/api/machines/ssh-key` | Remote PCs: list and read (device tokens allowed); add, rename, remove (web login only) |
+| `/api/machines/{id}/hostkey`, `/api/machines/{id}/install-key`, `/api/machines/{id}/check` | Remote PCs: confirm host key, install GoProxy's key, check status (web login only) |
+| `/api/machines/{id}/terminal-ticket`, `/api/machines/{id}/terminal` | Remote PCs: terminal ticket (web login only) and the terminal websocket (ticket only) |
+| `/api/machines/{id}/actions/{action}`, `/api/machines/{id}/webui`, `/api/machines/{id}/webui/password`, `/api/machines/{id}/jobs/{jobId}` | Remote PCs: opencode install, update, connect, disconnect; web UI settings and password; job status (web login only) |
+| `/api/stats`, `/api/stats/timeseries`, `/api/stats/series`, `/api/stats/failed`, `/api/stats/providers`, `/api/stats/providers/requests` | statistics |
+| `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/aging/purge` | actions |
+| `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import. Import needs a web login (device tokens get 403). Exports leave out remote PCs, GoProxy's SSH key and opencode sign-ins; an import keeps the ones this GoProxy already has. |
+| `/api/vpn/status`, `/api/metrics` | VPN status, metrics |
+| `/api/logs?n=500` | newest daemon log lines (1 to 5000). Web login or operator token; device tokens get 403 |
+| `/api/openapi.json` | OpenAPI description (no auth) |
+
+The authoritative list is the route table in `core/internal/admin/admin.go`
+(`routes`). The phone API walkthrough is in `docs/API.md`.
+
+## 4a. Remote PCs
+
+The **Remote PCs** menu in the web UI adds Linux and macOS computers on your
+local network over SSH, so GoProxy can check them and, later, configure them.
+Only Linux and macOS are supported for now; Windows will follow.
+
+### Requirements on the PC
+
+- The SSH server (`sshd`) is running and reachable from GoProxy's machine.
+- The PC has a loopback, private (LAN) or link-local address. Public addresses
+  are refused. A hostname must resolve only to such addresses.
+- `sh` is present. The remote login shell may be anything (for example fish);
+  GoProxy runs its scripts with `sh -s`.
+- A user account you can log in to, with a home directory where `~/.ssh` can be
+  created.
+
+### Add a PC
+
+1. Remote PCs → **Add PC**. Enter a name, the host (LAN address or hostname),
+   the port (default `22`) and the user.
+2. GoProxy connects only far enough to read the PC's host key and shows its
+   fingerprint, `SHA256:…`. Compare it with the fingerprint the PC shows (for
+   example, `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on Linux, or the
+   same command on macOS) and press **Confirm** only if they match. Nothing else
+   runs on the PC until the key is confirmed.
+3. Choose how GoProxy gets its key onto the PC:
+   - **Use my SSH password once.** Type the password and press **Install**. GoProxy
+     logs in once with that password, appends its public key to
+     `~/.ssh/authorized_keys` and checks that key login works. The password is
+     used for that request only. It is not stored, logged or shown again.
+   - **I'll add GoProxy's key myself.** The dialog shows the command from
+     `GET /api/machines/ssh-key`. Run it on the PC (copy it with the Copy button),
+     then press **Check now**.
+4. The PC shows **Online** when its status check succeeds. A status check reads
+   the OS, the architecture, the OS version and the installed opencode version.
+   A version outside the tested 2.5.x line gets an "untested version" badge.
+5. **How often the PCs are checked.** Settings → **Check Remote PCs** sets the
+   automatic check for the Remote PCs list and for an open PC page: Off, every
+   30 seconds, every minute (default), 2, 5 or 15 minutes. The setting is
+   `settings.machineCheckSec` in the API: `0` means never (only **Check now**),
+   otherwise 15 to 3600 seconds. Checks run only while the tab is visible; when
+   it becomes visible again, a check runs only if the interval has passed. An
+   automatic check does not add an entry to the PC's activity list.
+6. **Open web UI.** The blue **Open web UI** button (in the list, next to
+   **Open terminal**, and in the PC page's Overview) opens the PC's web UI in a
+   new tab. It is disabled, with the reason as its tooltip, until the PC is
+   online and its host key is confirmed, and the Web UI section has "Reachable
+   from the local network" on.
+
+GoProxy's SSH key is created on first use and stored in `config.json` (see
+`SECURITY.md`). A second install does not add a duplicate line to
+`authorized_keys`.
+
+### Changed host key
+
+If a PC is reinstalled, its host key changes. GoProxy then refuses every action
+on that PC and shows a red banner: "This PC's identity changed. Confirm only if
+you reinstalled it." Compare the new fingerprint, then press **Confirm**. Do not
+confirm a key you did not expect.
+
+### Remove a PC
+
+Open the PC, choose **Remove**. Tick **Also remove GoProxy's key from the PC** to
+delete GoProxy's line from the PC's `authorized_keys` first. If that cannot be
+done, the PC is kept in the list, so nothing is forgotten silently. Without the
+tick, GoProxy only forgets the PC; the key stays on the PC until you remove it.
+
+### Activity and limits
+
+Each PC has an activity log (newest first) with the action, the result and a
+short detail. It never contains passwords, keys or script output. The log is in
+memory and is lost on restart.
+
+The opencode, Web UI and Usage sections of a PC are described in the next
+subsection. The terminal is described after it.
+
+### Set up opencode on a PC from GoProxy
+
+A PC's page has actions for opencode. Each one runs as a job: the page shows a
+live log of the job's lines and the result. Only Linux and macOS are supported.
+Only a web login can start an action; phone (device) tokens get 403. One action
+runs at a time per PC. A second one is refused with "another action is running
+on this PC" until the first ends. Actions on different PCs run in parallel.
+
+**Setup OpenCode** is the one button for a PC in any state. It asks for a web UI
+password of your choice (8 to 128 plain characters; the user name is
+`opencode`) and a default model, then does four steps and skips the ones already
+done:
+
+1. installs OpenCode 2, or updates an older opencode to it;
+2. connects opencode to GoProxy;
+3. makes the chosen model opencode's default (`deepseek-v4.1-flash` unless you
+   pick another), after backing up the config file it changes;
+4. turns on opencode's web UI on the local network and checks from GoProxy that
+   it opens with that login and that opencode has the chosen models.
+
+It ends with the address to open. If GoProxy cannot reach the web UI, the PC
+probably has a firewall: allow the port there, for example
+`sudo ufw allow 49374/tcp` in the PC's terminal. Installing needs about 1 GB of
+free disk space; with less, it says how much is free and changes nothing.
+Pressing it again later is safe; leave the field empty to keep the current
+password. The single steps below are under **Single steps**.
+
+**Models.** The **Models** section of a PC turns models on and off for opencode on
+that PC and sets its default. Every model is listed once, whichever providers
+serve it: GoProxy picks the provider and moves to the next one when it runs
+out. A new setup turns on only the default model. A PC without its own choice
+follows **Show in opencode** on the Models page.
+
+**Save** applies the choice at once: GoProxy writes the default, restarts
+opencode's background service on the PC, then asks the running opencode for its
+models and default until both match (up to 30 seconds). The line under the button
+says what is live, or what is not and why. Open opencode windows stay open, but a
+prompt that is running stops; tell that session to continue. Save again to repeat
+the check. An opencode started with `--standalone` does not use the background
+service and has to be restarted by hand.
+
+**Install.** Downloads and runs the OpenCode 2 installer,
+`https://opencode.ai/v2/install`, on the PC (it needs `curl` there). The plain
+`opencode.ai/install` only installs OpenCode 1, which cannot work with GoProxy.
+
+**Update.** On OpenCode 2 it runs `opencode upgrade` (time limit 5 minutes). On
+OpenCode 1 it asks first, then installs OpenCode 2 and keeps the old program as
+`~/.opencode/bin/opencode-<version>.bak`. Connect, Disconnect and Web UI need
+OpenCode 2 and say so on an older one.
+
+**Connect.** Signs opencode on the PC in to GoProxy, so the PC uses GoProxy
+without a copied key (time limit 2 minutes). GoProxy:
+
+1. finds the opencode binary: `~/.opencode/bin/opencode` first, then `opencode`
+   on the PC's `PATH`;
+2. runs `opencode auth login opencode --method device` on the PC, with the
+   GoProxy address as its server (`<GoProxy address>/console`);
+3. reads the one-time code that command prints and approves that code for the
+   PC's GoProxy user. It approves no other pending sign-in, so a sign-in you
+   started elsewhere stays pending;
+4. removes the old hand-made `goproxy` provider block from the PC's opencode
+   config (details below).
+
+The PC's GoProxy user is named `opencode on <PC name>`. It is created the first
+time and reused after that. If the sign-in fails after the approval, the user's
+sign-in tokens are revoked, so a retry starts clean.
+
+**Disconnect.** Runs `opencode auth logout` on the PC for the sign-in labelled
+with your workspace name, then revokes the PC's GoProxy sign-in tokens (time
+limit 30 seconds). Use it to stop a PC from using GoProxy. It does not remove
+opencode.
+
+**What Connect changes on the PC:**
+
+- It runs the opencode sign-in command above. This writes opencode's own sign-in
+  credential on the PC. Disconnect removes it.
+- In `${XDG_CONFIG_HOME:-~/.config}/opencode/`, it looks at `opencode.json`,
+  `opencode.jsonc` and `config.json`. For each file that has a
+  `provider.goproxy` block, it:
+  - writes a backup next to it, named `<file>.bak-goproxy-<YYYYMMDD-HHMMSS>`
+    (mode 600), before any change;
+  - removes only the `goproxy` member and keeps every other byte of the file, such
+    as other providers and key order;
+  - writes the file through a temporary file and a rename, so it is never half
+    written.
+- The model ids of the old `goproxy` block are copied into GoProxy's
+  **Show in opencode** list, but only while that list has never been set. Later
+  changes to the list in GoProxy are not overwritten.
+- A `.jsonc` file without comments is edited like a `.json` file. One with
+  comments is left alone, because removing a block would mean rewriting them;
+  the job then tells you which block to remove by hand.
+
+**Web UI.** opencode can serve its web UI from a background service on the PC.
+The **Web UI** section of a PC turns it on or off:
+
+- **Reachable from the local network** writes `hostname` `0.0.0.0` (on) or
+  `127.0.0.1` (off) into the service settings file
+  `${XDG_CONFIG_HOME:-~/.config}/opencode/service.json`. The **port** is kept
+  unless you change it; the default is `49374`. The **password** is kept unless you
+  rotate it. Other keys in `service.json` are kept.
+- GoProxy writes the file itself, with mode 600. The password is never put on a
+  command line, so it does not show in the PC's process list or shell history.
+- Then GoProxy restarts the service (`opencode service restart`).
+- **Show password** asks for the admin password again if the last entry is more
+  than 10 minutes old, the same as the terminal. **New password** creates a
+  new random password of 20 letters and digits.
+- GoProxy never shows the password in the PC list or in job logs.
+
+> **Risk.** Anyone with the web UI password can run commands on that PC as the
+> user that runs opencode. Turn the web UI on the local network only when you
+> need it, use a password you generated, and turn it off again when you are done.
+
+The **Usage** section shows the PC's GoProxy user, its requests and tokens for
+today and its cost for the week, from the existing per-user statistics. It also
+has **Revoke sign-in** (the same as `/api/users/{id}/console-revoke`) and
+**Reconnect** (runs Connect again).
+
+**Requirement for Connect: the PC must reach GoProxy.** The address GoProxy gives
+the PC is, in order:
+
+1. the opencode address in **Settings → opencode** if you set one;
+2. the proxy's bind address, if the proxy listens on one specific address;
+3. this computer's address on the network route to that PC.
+
+The proxy listens on `127.0.0.1` by default. A PC on the local network cannot
+reach that address. Either make the proxy listen on the LAN (`proxyBind`, which
+needs an admin password or token, see section 2) or set the address in **Settings
+→ opencode**. Otherwise Connect stops with "this PC cannot reach GoProxy" and
+changes nothing.
+
+**Troubleshooting**
+
+- **"this PC cannot reach GoProxy".** See the requirement above. Check that the
+  PC can open `http://<GoProxy address>:4880/healthz` (the default proxy port).
+- **"opencode is not installed; use Install first".** Run Install, or install
+  opencode on the PC yourself and check again.
+- **Two opencode installs.** If the PC has opencode both in `~/.opencode/bin` and
+  elsewhere on its `PATH`, GoProxy uses `~/.opencode/bin/opencode`. Remove the other
+  install, or make sure the one you want is in `~/.opencode/bin`.
+- **"the sign-in code is not pending" or "could not approve the sign-in".** The
+  sign-in took too long or was already used. Press Connect again.
+- **"sign-in did not print a code".** opencode did not start a sign-in. Run
+  `opencode auth login opencode --method device` on the PC yourself and read its
+  output.
+- **"opencode 1.x on this PC is too old".** Press **Update to OpenCode 2** on the
+  PC's page first.
+- **A `.jsonc` file still has the goproxy block.** The file has comments, so
+  GoProxy left it alone. Remove the block by hand.
+- **Job log lines are missing.** GoProxy hides any line that looks like it
+  contains a password, token or secret. Only the last 100 lines are kept.
+- **The job is still running.** Install and Update can take up to 5 minutes. The
+  page shows the job until it ends, then keeps its log until you press
+  **Close**. A second action on the same PC is refused
+  with 409 until then.
+
+### Wait for the first answer
+
+opencode gives up on a request whose reply has not started after a set time.
+Large requests (many screenshots: each step resends the earlier ones) can need
+longer. The wait is 600 s (10 minutes) by default.
+
+- **General:** Settings → opencode → Wait for the first answer (5, 10, 15, 20 or
+  30 minutes; a stored value of another length is listed too). It is saved with
+  the other opencode settings. It also covers computers that sign in to GoProxy
+  but are not Remote PCs.
+- **Per PC:** the PC's page → opencode → Wait for the first answer. "Same as
+  Settings" uses the general value. Save stores the value and runs a job that
+  restarts opencode on the PC (a prompt that is running there stops) and checks
+  that the running opencode has the value. Its last line says what is live, for
+  example "opencode on pc-b now waits up to 10 minutes for the first answer."
+- An offline PC, or one without opencode or without a sign-in, keeps the value;
+  it applies at the next start of opencode.
+- opencode reads the value when it starts. Changing the general value does not
+  restart anything.
+- Limits: 60 to 3600 seconds (config `headerTimeoutSec`, API `headerTimeoutSec`).
+
+### Terminal
+
+**Open terminal** (the dark button next to **Check now**, in the list and on a PC's
+page) opens a login shell on that PC in a window over the page, the same as `ssh`
+would. It needs an online PC with a confirmed host key. When the session ends,
+the window says why; press Enter or **Reconnect** to start a new one. Leaving the
+page or signing out closes it.
+
+- **Password re-check.** A web login must have entered the admin password in the
+  last 10 minutes. If it has not, the dialog asks for the password once, then the
+  terminal opens. A wrong password is refused and counts toward the same login
+  lockout as a failed sign-in. The operator admin token never asks.
+- **Phone tokens cannot open a terminal.** A device (phone) token gets 403.
+- **One use, one PC.** Each terminal gets a ticket that is valid for 60 seconds,
+  works once, and only for the PC it was issued for. A reused, expired or
+  other-PC ticket is refused.
+- **Origin.** The browser must load the admin page from the same origin. Other
+  origins are refused at the websocket upgrade.
+- **Limits.** At most 4 terminals can be open at once across GoProxy. A fifth
+  closes at once with "Too many terminals open (4 max)". A terminal with no
+  traffic in either direction for 30 minutes closes with "Closed after 30 minutes
+  idle". The shell's `exit` closes the terminal cleanly. Closing the browser tab
+  ends the SSH session too.
+- **Errors.** If the PC's host key has changed, the terminal closes with "This
+  PC's identity changed" and nothing is run. If GoProxy cannot connect, it closes
+  with "Couldn't connect".
+- **Recorded.** The PC's activity log gets "Terminal opened" and "Terminal closed"
+  with the session length. Keystrokes, command text and output are never logged or
+  stored. The terminal runs as the SSH user set for the PC, not as root.
+- **Not recorded anywhere else.** The ticket is not logged. The activity log is in
+  memory, like the rest of it.
+
+### MCP server (AI access to Remote PCs)
+
+Lets an AI client (for example Claude Code or Codex) run commands on a PC, or get a
+short SSH login for its own key. See SECURITY.md before you turn it on.
+
+1. Open Settings and find "AI access to Remote PCs (MCP)". Turn the switch on (the
+   admin password is asked if the web login is older than 10 minutes). The card shows
+   the address to give the client, with a copy button. API: `PUT /api/mcp` with
+   `{"enabled": true, "password": "<admin password>"}`.
+2. Create a key with "New key": give it a name and tick the PCs it may use (none is
+   ticked by default). The key is shown once, with a copy button and setup text for
+   opencode, Claude Code and Codex. Store it in the client's own secret store. The
+   setup text reads it from the environment variable `GOPROXY_MCP_KEY`; set it with
+   `export GOPROXY_MCP_KEY=<key>` in the shell (or the service) that starts the client.
+   API: `POST /api/mcp/keys`.
+3. Connect a client:
+   - opencode (`opencode.json`): `{"mcp":{"servers":{"goproxy-pcs":{"type":"remote","url":"<address>","headers":{"Authorization":"Bearer {env:GOPROXY_MCP_KEY}"},"timeout":{"execution":620000}}}}}`.
+     Restart opencode afterwards (`opencode service restart`); the variable must be set where its service starts.
+   - Claude Code: `claude mcp add --transport http goproxy-pcs <address> --header "Authorization: Bearer $GOPROXY_MCP_KEY"`.
+   - Codex (`~/.codex/config.toml`): `[mcp_servers.goproxy-pcs]`, `url = "<address>"`,
+     `bearer_token_env_var = "GOPROXY_MCP_KEY"`, `tool_timeout_sec = 620`.
+4. Change a key with "Edit" (name, PCs; adding a PC may ask for the admin password).
+   The key itself cannot be shown again: make a new key if it is lost.
+
+To take access away: "Delete" the key (its running commands end and its temporary
+logins are taken back), remove a PC from a key, or switch the whole server off. The
+PC page lists the commands and SSH grants with the key's name under Activity.
+
+What the PC needs for `get_ssh_access`: sshd, `awk`, `cmp`, `mv`, and GNU or BSD
+`date`. The expiry is written in the PC's local time. A PC without these answers with
+an error and its `authorized_keys` is not changed. GoProxy only removes expired lines
+when it next connects to that PC; sshd refuses an expired line by itself.
+
+Turning the server off, deleting a key, or taking a PC from a key ends the running
+calls and removes the SSH lines in the background; a line that could not be removed
+ends at its expiry. Temporary SSH access is kept in memory: after a restart the line
+still ends by expiry-time. Keys, the switch and the PC lists live in `config.json`;
+a restart keeps them.
+
+Checks: `POST /mcp` with a wrong key gives 401 (server on or off); a GET gives 405;
+after a key is deleted its requests give 401.
+
+## 4b. Low-write mode and the daemon log
+
+Low-write mode keeps writes to the disk low, for an SD card or
+any disk you do not want to wear. It is off by default. Turn it on in
+**Settings → Low-write mode (SD card)**, or with
+`PUT /api/settings {"lowWrite":{"enabled":true}}`. It applies at once, with no
+restart. `memoryMB` (32 to 200, default 200) is the total kept in memory while
+the mode is on; a value outside that range is a 400. A partial body keeps the
+stored `memoryMB`.
+
+| Data | Normal mode | Low-write mode |
+|---|---|---|
+| settings, accounts, Remote PCs, users | at once | at once |
+| usage totals (ledger) and quota state (`state.json`) | every minute at most | every 30 minutes, and at a clean stop |
+| sessions (`sessions.json`) | every 30 s when changed | only at a clean stop |
+| request list, recorded bodies, retained tool results, daemon log | files | memory only, lost on restart |
+
+The memory total is shared: request list 15% (at most 8 MB), retained tool
+results 20%, daemon log 5% (at most 2 MB), captured bodies the rest. The state snapshot
+(`GET /api/state`, `settings.lowWrite`) shows the resolved values.
+
+Turning the mode on loads what the files hold; turning it off writes the memory
+content back. A power cut in low-write mode loses at most 30 minutes of totals
+and state; the configuration is always on disk.
+
+**Daemon log.** The log is kept in memory in both modes and is shown at the
+bottom of Settings (**Log**, loaded when you open it, with Refresh). In
+low-write mode only warnings and errors also go to stderr, so `journalctl` or
+`docker logs` show them and not the rest. The first lines of a start are kept.
+
+## 4c. Web UI on a phone
+
+Open the web UI in the phone browser at the daemon's address (LAN access needs auth
+configured, see `SECURITY.md`). The bottom bar switches pages; More opens the rest.
+
+To put GoProxy on the home screen: in Chrome on Android use the menu, "Add to Home
+screen"; in Safari on iPhone use the Share button, "Add to Home Screen". It then opens
+without browser bars, with the GoProxy icon.
+
+## 4d. Screenshots: shrink before sending
+
+opencode sends every earlier screenshot again with each step, so a long session
+uploads 15 to 18 MB per step. **Settings → Screenshots → Shrink screenshots before
+sending** makes them smaller before GoProxy sends them: "To 1024 px" (longest side,
+about 40 % of the size) or "To 768 px" (about 25 %). Off is the default. The same
+API: `PUT /api/settings {"shrinkImages":"medium"}` ("small", or `""`/`null` for off).
+
+- Applies at once, to every retry and failover of a request. The captured request
+  body (Inspect, Replay) keeps the original screenshots.
+- Only base64 images in chat, Responses and Anthropic shapes are changed. A result
+  is used only when it is at least 10 % smaller. Remote image URLs are never fetched.
+- Results are kept in memory (at most 32 MB, least recently used first), so the same
+  screenshot costs nothing on the next step, and the bytes stay the same for the
+  provider's prompt cache.
+- The request list shows `Screenshots: N shrunk, X MB saved` for a changed request.
+  The daemon log gets one line per changed request: count, image bytes before and
+  after, time, model. No image content or file names are logged.
+- The model sees less fine detail; keep it off when small text in screenshots matters.
+
+## 5. Smoke test after a deploy
+
+Run these after `./goproxy.sh restart` (or after updating the unit). Use your own
+key and never print it.
+
+```bash
+# 1. Health
+curl -s http://127.0.0.1:4880/healthz
+
+# 2. Catalogs: expect 200 for each
+curl -s -o /dev/null -w "v1/models %{http_code}\n" http://127.0.0.1:4880/v1/models
+curl -s -o /dev/null -w "opencode-go %{http_code}\n" http://127.0.0.1:4880/opencode-go/v1/models
+
+# 3. One tiny chat per provider (a real request, counts against quota)
+curl -s -w "\nHTTP %{http_code}\n" http://127.0.0.1:4880/opencode-go/v1/chat/completions \
+  -H "Authorization: Bearer <proxy-token-or-any>" -H "Content-Type: application/json" \
+  -d '{"model":"<opencode-model-id>","messages":[{"role":"user","content":"ping"}],"max_tokens":8}'
+# repeat with /commandcode/v1/chat/completions and /open-design/v1/chat/completions
+
+# 4. Admin state: warnings must be empty
+curl -s http://127.0.0.1:4881/api/state -H "Authorization: Bearer <admin-token>" | jq '.warnings'
+```
+
+Expected: `healthz` returns 200; both catalogs return `200`; each chat returns
+`200`, or a documented limit error (`429` with `retry-after`) when that account
+is exhausted; `warnings` is empty or lists only things you intend.
+
+## 6. Test fixtures
+
+`core/testdata/` holds recorded upstream responses used by the tests:
+`models.json`, `models_v2.json`, `models_v2_bad.json`, `opendesign_models.json`,
+`usage.json`, `golimit.json` and `golimit.headers.txt`, `go-docs.html`, and
+`requests_torn.log`.
+
+## 6a. Release
+
+The version is the one number in the root `VERSION` file. Every build stamps it
+into the binaries through `scripts/version.sh`: `1.0.0` when HEAD is the tag
+`v1.0.0`, `1.0.0-dev+<commit>` for any other commit, `1.0.0-dev` without git.
+`goproxyd --version` and `goproxy-tray --version` print it and exit.
+
+Steps, in order:
+
+1. Write the `## <version>` section in `CHANGELOG.md` and the release text
+   `docs/releases/<version>.md`, and update `README.md`.
+   Commit everything. `scripts/release.sh` refuses a dirty tree and a missing section.
+2. Run `make check` (includes `scripts/version_test.sh`).
+3. Tag the commit: `git tag -a v<version> -m "GoProxy <version>"`.
+4. Build the files: `scripts/release.sh` (add `--no-docker` to skip the images).
+   It writes `dist/` (gitignored): one `goproxy_<v>_linux_{amd64,arm64,armv7}.tar.gz`,
+   `goproxy_<v>_amd64.deb`, `goproxy_<v>_docker_{amd64,arm64,armv7}.tar.gz` (skipped
+   with a message when docker or buildx is missing) and `SHA256SUMS`.
+   Check: `(cd dist && sha256sum -c SHA256SUMS)`.
+5. Check the amd64 archive: unpack it elsewhere, run `./goproxyd --version`.
+6. Push the tag: `git push origin v<version>`. This starts `.github/workflows/release.yml`,
+   the only place where GitHub builds files: it checks the tag against `VERSION`, runs
+   the tests, builds the same files and keeps them as an artifact of that run. A push
+   to `main` builds nothing; a pull request runs the checks only (`ci.yml`).
+7. Publish: `gh release create v<version> dist/goproxy_<version>_* dist/SHA256SUMS --title "GoProxy <version>" --notes-file docs/releases/<version>.md`
+   (review with `--draft` first). Nothing is published automatically.
+
+`scripts/release.sh` prints these commands at its end; it never tags, pushes or uploads.
+A release archive has no source tree: its `goproxy.sh` runs `status`, `start`,
+`logs` and the rest, and refuses `build`.

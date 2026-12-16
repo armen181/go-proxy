@@ -3,24 +3,29 @@ core/goproxyd
 core/goproxyd.exe
 core/*.test
 core/*.out
+core/*.pid
 
-# --- Flutter (app) ---
-app/build/
-app/.dart_tool/
-app/.idea/
-app/*.iml
-app/.flutter-plugins-dependencies
-app/.packages
-app/android/
-app/ios/
-app/web/
+# --- release files (scripts/release.sh) ---
+dist/
 
 # --- packaging ---
 packaging/linux/out/
 packaging/linux/stage/
 packaging/linux/.cache/
-packaging/macos/out/
-packaging/windows/out/
+
+# --- secrets and runtime state (never commit) ---
+.commandcode/
+config.json*
+admin-token
+admin-credentials.json
+*.ovpn
+auth.txt
+request_bodies.log
+
+
+# --- container runtime (docker/): state volume and per-machine env ---
+docker/data/
+docker/.env
 
 # --- misc ---
 *.log
@@ -31,3 +36,6 @@ node_modules/
 .opencode/
 core/goproxy-tray
 core/goproxyd-tray
+
+# --- Claude Code agent worktrees (temporary checkouts) ---
+.claude/worktrees/

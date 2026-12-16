@@ -9,15 +9,17 @@
 package config
 
 import (
-	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +43,12 @@ const (
 	DefaultSwitchThreshold = 0.98
 	// DefaultPollIntervalSec is the quota poll period in seconds.
 	DefaultPollIntervalSec = 60
+	// DefaultMachineCheckSec is the Remote PC re-check period in seconds.
+	DefaultMachineCheckSec = 60
+	// MinMachineCheckSec and MaxMachineCheckSec bound a non-zero re-check
+	// period (15 s to one hour). 0 turns the periodic check off.
+	MinMachineCheckSec = 15
+	MaxMachineCheckSec = 3600
 
 	// MinSwitchThreshold / MaxSwitchThreshold bound the configurable switch
 	// threshold (50%–100%).
@@ -131,6 +139,9 @@ type User struct {
 	// DeniedModels blocks these models regardless of AllowedModels
 	// (normalized match; denied wins over allowed).
 	DeniedModels []string `json:"deniedModels,omitempty"`
+	// ConsoleTokens are the opencode sign-in credentials issued to this user
+	// (hashes only, newest last).
+	ConsoleTokens []ConsoleToken `json:"consoleTokens,omitempty"`
 }
 
 // RoutingRule pins a model (or "*" for the wildcard rule) to an ordered
@@ -175,7 +186,12 @@ type Settings struct {
 	AdminBind       string  `json:"adminBind,omitempty"`
 	SwitchThreshold float64 `json:"switchThreshold"`
 	PollIntervalSec int     `json:"pollIntervalSec"`
-	Autostart       bool    `json:"autostart"`
+	// MachineCheckSec is how often the web UI re-checks Remote PCs while
+	// the page is open, in seconds. 0 means never (only Check now). Nil
+	// means the default (60); a pointer keeps 0 apart from "not set".
+	// Allowed values: 0, or MinMachineCheckSec..MaxMachineCheckSec.
+	MachineCheckSec *int `json:"machineCheckSec,omitempty"`
+	Autostart       bool `json:"autostart"`
 	// Notifications enables desktop notifications for account switch /
 	// all-accounts-limited events (ARCHITECTURE.md §14 Q4; default ON).
 	//
@@ -183,9 +199,15 @@ type Settings struct {
 	// and clients that don't send the field keep the default instead of
 	// silently flipping to false.
 	Notifications *bool `json:"notifications"`
-	// ProxyToken, when set, is the only API key the proxy accepts from
-	// opencode (optional; empty means accept anything on loopback).
+	// ProxyToken, when set, is an API key the proxy accepts from opencode
+	// (optional). Auth is required (no anonymous access) when it is set, when
+	// at least one API user is enabled, or when the proxy binds non-loopback.
 	ProxyToken string `json:"proxyToken,omitempty"`
+	// AllowedHosts lists extra Host/Origin names (DNS names or IP literals)
+	// that the web UI, admin API and proxy accept besides loopback, this
+	// machine's own addresses and hostname. Rejected names are logged once per
+	// hour so you can add them here.
+	AllowedHosts []string `json:"allowedHosts,omitempty"`
 	// CrossProviderFailover lets a provider-pinned request (/open-design/v1,
 	// /opencode-go/v1, /commandcode/v1) fall back to the SAME model on the
 	// other providers' accounts when every account of the pinned provider is
@@ -197,13 +219,9 @@ type Settings struct {
 	// PeakHours overrides the peak-hour schedule used by "Pause in peak
 	// hours" (nil = DeepSeek: Mon–Fri 01:00–04:00 and 06:00–10:00 UTC).
 	PeakHours *PeakHoursSettings `json:"peakHours,omitempty"`
-	// ResponseCache enables the local response cache: identical non-streaming
-	// requests are served from memory instead of being re-billed upstream
-	// (default OFF — opt-in).
-	ResponseCache bool `json:"responseCache,omitempty"`
-	// ResponseCacheMaxMB caps the total in-memory size of the response cache
-	// (default 64 MB; 0 → default).
-	ResponseCacheMaxMB int `json:"responseCacheMaxMB,omitempty"`
+	// Opencode tunes how opencode sees GoProxy (sign-in address, provider
+	// name, workspace name, models shown in opencode).
+	Opencode OpencodeSettings `json:"opencode"`
 	// CaptureBodies enables capturing proxied request bodies to the bodies
 	// log (request_bodies.log) so they can be replayed (M2). Default OFF —
 	// off keeps today's privacy behavior (requests.log stays content-free).
@@ -213,27 +231,19 @@ type Settings struct {
 	// Default OFF — opt-in like CaptureBodies. Bodies are capped per response
 	// and the ring holds only the most recent entries; nothing touches disk.
 	CaptureResponses bool `json:"captureResponses,omitempty"`
-	// MirrorEnabled enables traffic mirroring (M2): every non-streaming,
-	// non-replay request is also forwarded to MirrorAccountID. Mirror
-	// failures never affect the primary response.
-	MirrorEnabled bool `json:"mirrorEnabled,omitempty"`
-	// MirrorAccountID is the account mirrored traffic is forwarded to (via
-	// its provider/auth). Empty disables mirroring even when MirrorEnabled.
-	MirrorAccountID string `json:"mirrorAccountId,omitempty"`
-	// MirrorModelOverride optionally rewrites the model of mirrored requests
-	// (empty = same model as the primary).
-	MirrorModelOverride string `json:"mirrorModelOverride,omitempty"`
-	// MirrorEndpoint optionally overrides the full upstream URL for mirrored
-	// requests (empty = the mirror account's default upstream).
-	MirrorEndpoint string `json:"mirrorEndpoint,omitempty"`
 	// ReplayMaxBodiesMB caps the bodies log ring in MB (default 64; 0 →
 	// default).
 	ReplayMaxBodiesMB int `json:"replayMaxBodiesMB,omitempty"`
+	// BodiesRetentionHours is how long captured request bodies are kept (the
+	// bodies ring only; requests.log keeps its 30-day window). Default 24, max
+	// 720. Zero means default.
+	BodiesRetentionHours int `json:"bodiesRetentionHours,omitempty"`
 	// RedactEnabled is the master toggle for the PII redaction layer (M4).
 	// When on, captured request bodies and stored error strings are scrubbed
 	// with the built-in + user-supplied RedactPatterns before persistence.
-	// Default OFF — off keeps today's raw-capture behavior. Redaction never
-	// touches what is sent upstream.
+	// The proxy ignores this field and always redacts (proxy.redactor); it
+	// stays so that older config files and API clients keep working.
+	// Redaction never touches what is sent upstream.
 	RedactEnabled bool `json:"redactEnabled,omitempty"`
 	// RedactPatterns are extra RE2 patterns (one per entry) applied on top of
 	// the built-in defaults when RedactEnabled. Empty = built-ins only.
@@ -241,20 +251,6 @@ type Settings struct {
 	// RedactReplacement is the substitution text for redaction matches
 	// (default "[REDACTED]").
 	RedactReplacement string `json:"redactReplacement,omitempty"`
-	// WebhookURL is the optional external alerting endpoint (M5). When set,
-	// relevant bus events (all.limited, account.state rate-limited/invalid,
-	// quota.updated state changes, config.changed) are POSTed to it as JSON.
-	WebhookURL string `json:"webhookURL,omitempty"`
-	// WebhookSecret is an optional shared secret sent as the X-Webhook-Secret
-	// header. It is never exposed via the admin API — /api/state only ships
-	// webhookSecretSet.
-	WebhookSecret string `json:"webhookSecret,omitempty"`
-	// WebhookEvents selects which event types trigger a webhook. Empty (with a
-	// URL set) means the default list: all.limited + account.state. Supported
-	// names: all.limited, account.state, quota.updated, config.changed.
-	// account.state events only fire for rate-limited/invalid transitions
-	// unless the generic name is explicitly listed.
-	WebhookEvents []string `json:"webhookEvents,omitempty"`
 	// VisionBridge enables reading images for text-only models (default OFF —
 	// opt-in, VISION_BRIDGE_REQUIREMENTS.md). It is a *VisionBridgeSettings so
 	// a nil (absent from JSON) means "never configured" (three-case semantics:
@@ -267,17 +263,77 @@ type Settings struct {
 	// TOOL_RESULT_AGING_REQUIREMENTS.md). Pointer + omitempty (three-case:
 	// never configured / off / on).
 	ToolResultAging *ToolResultAgingSettings `json:"toolResultAging,omitempty"`
-	// TrayEnabled enables the daemon tray icon (clock icon, click opens the
-	// web UI at http://127.0.0.1:<adminPort>/). A *bool so nil (absent from
-	// JSON) means "default" (ON): old configs and clients that don't send the
-	// field keep the default. When disabled no tray goroutine/GTK state is
-	// created — zero extra RAM beyond the 16 MB daemon.
+	// ShrinkImages shrinks the screenshots (base64 images) in forwarded
+	// requests before they are sent: "" (off, the default), "medium" (longest
+	// side 1024 px) or "small" (768 px). Every retry sends the same smaller
+	// body; the captured body keeps the original. See internal/imageshrink.
+	ShrinkImages string `json:"shrinkImages,omitempty"`
+	// TrayEnabled is no longer used: the tray is a separate program
+	// (goproxy-tray) that the daemon never starts. The key is still read and
+	// written so old configs load and save unchanged; nothing reads it.
 	TrayEnabled *bool `json:"trayEnabled,omitempty"`
 
 	// GlobalVPN is the master VPN toggle (one Nord service credential pair
 	// applied to all enabled accounts with distinct egress). Nil/absent =
 	// never configured → OFF. Enabled requires AuthUser/AuthPass.
 	GlobalVPN *GlobalVPNConfig `json:"globalVpn,omitempty"`
+	// LowWrite is the low-write mode for SD cards: writes to
+	// disk are batched and most data is kept in memory. Nil (absent) = off
+	// with the default memory size. See LowWriteSettings.
+	LowWrite *LowWriteSettings `json:"lowWrite,omitempty"`
+	// MCP is the MCP server switch for Remote PCs (/mcp). Nil (absent) = off.
+	MCP *MCPSettings `json:"mcp,omitempty"`
+}
+
+// LowWriteSettings configures low-write mode. MemoryMB is the total of
+// everything kept in memory while the mode is on (32 to 200 MB; 0 means the
+// default, 200).
+type LowWriteSettings struct {
+	Enabled  bool `json:"enabled"`
+	MemoryMB int  `json:"memoryMB,omitempty"`
+}
+
+const (
+	// DefaultLowWriteMemoryMB is the memory total when none is set.
+	DefaultLowWriteMemoryMB = 200
+	// MinLowWriteMemoryMB and MaxLowWriteMemoryMB bound lowWrite.memoryMB.
+	MinLowWriteMemoryMB = 32
+	MaxLowWriteMemoryMB = 200
+)
+
+// LowWriteOn reports whether low-write mode is switched on.
+func (s Settings) LowWriteOn() bool {
+	return s.LowWrite != nil && s.LowWrite.Enabled
+}
+
+// LowWriteMemoryMB resolves the memory total (the default when unset).
+func (s Settings) LowWriteMemoryMB() int {
+	if s.LowWrite == nil || s.LowWrite.MemoryMB == 0 {
+		return DefaultLowWriteMemoryMB
+	}
+	return s.LowWrite.MemoryMB
+}
+
+// LowWriteBudget is how the memory total is shared between the parts that
+// keep data in memory, in bytes.
+type LowWriteBudget struct {
+	Requests    int64 // request list (at most 8 MB: every state read scans it)
+	ToolResults int64 // retained tool results (aging)
+	Log         int64 // daemon log (at most 2 MB)
+	Bodies      int64 // captured request bodies: the rest
+}
+
+// LowWriteBudget splits LowWriteMemoryMB: requests 15% (at most 8 MB), tool
+// results 20%, log 5% (at most 2 MB), captured bodies the rest.
+func (s Settings) LowWriteBudget() LowWriteBudget {
+	total := int64(s.LowWriteMemoryMB()) << 20
+	b := LowWriteBudget{
+		Requests:    min(total*15/100, 8<<20),
+		ToolResults: total * 20 / 100,
+		Log:         min(total*5/100, 2<<20),
+	}
+	b.Bodies = total - b.Requests - b.ToolResults - b.Log
+	return b
 }
 
 // ToolResultAgingSettings configures tool-result aging. Enabled=false (with
@@ -357,44 +413,36 @@ var ValidVisionEfforts = map[string]bool{
 	"high":   true,
 }
 
-// Supported webhook event names (M5).
-const (
-	WebhookEventAllLimited    = "all.limited"
-	WebhookEventAccountState  = "account.state"
-	WebhookEventQuotaUpdated  = "quota.updated"
-	WebhookEventConfigChanged = "config.changed"
-	// WebhookEventCacheBlocked: the cache guard stopped a session whose
-	// prompt cache kept missing.
-	WebhookEventCacheBlocked = "cache.blocked"
-)
+// machineCheckPtr returns a pointer to v (for Settings.MachineCheckSec).
+func machineCheckPtr(v int) *int { return &v }
 
-// DefaultWebhookEvents is the event list applied when a webhook URL is set but
-// no explicit list was configured: limit alerts + account state transitions.
-var DefaultWebhookEvents = []string{WebhookEventAllLimited, WebhookEventAccountState}
-
-// WebhookEventsResolved returns the effective webhook event list: the
-// configured list when non-empty, else the defaults when a URL is set, else
-// nil (webhook disabled).
-func (s Settings) WebhookEventsResolved() []string {
-	if s.WebhookURL == "" {
-		return nil
+// MachineCheckInterval returns the Remote PC re-check period in seconds:
+// the configured value, or DefaultMachineCheckSec when it is not set. 0
+// means the periodic check is off.
+func (s Settings) MachineCheckInterval() int {
+	if s.MachineCheckSec == nil {
+		return DefaultMachineCheckSec
 	}
-	if len(s.WebhookEvents) == 0 {
-		return append([]string(nil), DefaultWebhookEvents...)
-	}
-	return append([]string(nil), s.WebhookEvents...)
+	return *s.MachineCheckSec
 }
 
-// DefaultResponseCacheMaxMB is the default response cache size cap in MB.
-const DefaultResponseCacheMaxMB = 64
+// MaxPollIntervalSec bounds the quota poll period (one day).
+const MaxPollIntervalSec = 86400
+
+// MaxSizeMB bounds every *MB setting (0 keeps the default).
+const MaxSizeMB = 4096
 
 // DefaultReplayMaxBodiesMB is the default bodies log ring cap in MB.
 const DefaultReplayMaxBodiesMB = 64
 
+// DefaultBodiesRetentionHours is how long captured request bodies are kept.
+const DefaultBodiesRetentionHours = 24
+
+// MaxBodiesRetentionHours is the upper bound for bodiesRetentionHours (30 days).
+const MaxBodiesRetentionHours = 720
+
 // DefaultRedactReplacement is the substitution text for redaction matches.
 const DefaultRedactReplacement = "[REDACTED]"
-
-const DefaultTrayEnabled = true
 
 // Tool-result aging clamp bounds (TOOL_RESULT_AGING_REQUIREMENTS.md §3.5):
 // MinBytes below 1 KiB is rejected/clamped up; RetentionTTLDays lives in
@@ -411,38 +459,9 @@ const (
 	MaxToolResultAgingTTLDays = 365
 )
 
-// TrayEnabledResolved reports whether the tray icon is enabled. Nil (absent
-// from JSON) means default ON so existing installs aren't silently flipped.
-func (s Settings) TrayEnabledResolved() bool {
-	if s.TrayEnabled == nil {
-		return DefaultTrayEnabled
-	}
-	return *s.TrayEnabled
-}
-
 // NotificationsEnabled resolves the notifications toggle with the default.
 func (s Settings) NotificationsEnabled() bool {
 	return s.Notifications == nil || *s.Notifications
-}
-
-// normalizeWebhookEvents deduplicates and drops unsupported event names
-// (preserving order). It never returns nil for a non-empty input.
-func normalizeWebhookEvents(events []string) []string {
-	seen := map[string]bool{}
-	out := make([]string, 0, len(events))
-	for _, e := range events {
-		switch e {
-		case WebhookEventAllLimited, WebhookEventAccountState, WebhookEventQuotaUpdated, WebhookEventConfigChanged, WebhookEventCacheBlocked:
-		default:
-			continue
-		}
-		if seen[e] {
-			continue
-		}
-		seen[e] = true
-		out = append(out, e)
-	}
-	return out
 }
 
 // PriceRow is the per-1M-token USD price entry for one model (Section 12 of
@@ -467,6 +486,10 @@ type AdminAuth struct {
 	Username     string `json:"username"`
 	PasswordHash []byte `json:"passwordHash"` // Argon2id
 	Salt         []byte `json:"salt"`
+	// MustChange is set on every start while the web UI password is still
+	// the first-run or default one (see EnsureAdminAuth). It is recomputed
+	// from the credentials file each start, so it never goes stale.
+	MustChange bool `json:"mustChange,omitempty"`
 }
 
 // AdminAuthUsername returns the web UI login username ("" when no admin auth
@@ -478,18 +501,64 @@ func (c *Config) AdminAuthUsername() string {
 	return c.AdminAuth.Username
 }
 
+// Machine is a remote PC managed over SSH (Remote PCs menu). HostKey is the
+// pinned host key in authorized_keys form; it stays empty until confirmed.
+// The password of an install is never stored.
+type Machine struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	User    string `json:"user"`
+	HostKey string `json:"hostKey,omitempty"`
+	AddedAt string `json:"addedAt"`
+	// ConsoleUserID is the GoProxy user that opencode on this PC signs in as.
+	ConsoleUserID string `json:"consoleUserID,omitempty"`
+	// WebUIPassword is the opencode web UI password last set by GoProxy. It
+	// is never sent to the UI.
+	WebUIPassword string `json:"webUIPassword,omitempty"`
+	// WebUILAN is true when GoProxy set the web UI to listen on the LAN.
+	WebUILAN bool `json:"webUILAN,omitempty"`
+	// WebUIPort is the port GoProxy last set for the web UI (0 = opencode's
+	// default).
+	WebUIPort int `json:"webUIPort,omitempty"`
+	// Models are the models opencode on this PC lists while ModelsSet is true
+	// (otherwise the general "Show in opencode" list applies). DefaultModel is
+	// the one it starts with.
+	Models       []string `json:"models,omitempty"`
+	ModelsSet    bool     `json:"modelsSet,omitempty"`
+	DefaultModel string   `json:"defaultModel,omitempty"`
+	// HeaderTimeoutSec is how long opencode on this PC waits for the first
+	// answer; 0 follows the general setting (see PCHeaderTimeoutSec).
+	HeaderTimeoutSec int `json:"headerTimeoutSec,omitempty"`
+}
+
+// SSHIdentity is GoProxy's own SSH key, used to log in to remote PCs.
+// PublicKey is an authorized_keys line.
+type SSHIdentity struct {
+	PrivateKeyPEM string `json:"privateKeyPEM"`
+	PublicKey     string `json:"publicKey"`
+}
+
 // Config is the full on-disk configuration.
 type Config struct {
-	Version  int           `json:"version"`
-	Accounts []Account     `json:"accounts"`
-	Users    []User        `json:"users,omitempty"`
-	Routing  []RoutingRule `json:"routing"`
+	Version  int       `json:"version"`
+	Accounts []Account `json:"accounts"`
+	Users    []User    `json:"users,omitempty"`
+	// APITokens are the per-device admin API credentials (phone app). Stored
+	// as SHA-256 hashes only; kept on Config (not Settings) so the settings
+	// PUT round-trip can never wipe them.
+	APITokens []APIToken    `json:"apiTokens,omitempty"`
+	Routing   []RoutingRule `json:"routing"`
 	// Groups clusters accounts into named provider pools (additive: an empty
 	// list keeps today's flat account routing). Each group acts as a single
 	// provider with internal failover; see ProviderGroup.
 	Groups   []ProviderGroup `json:"groups,omitempty"`
 	Settings Settings        `json:"settings"`
 	Prices   PriceTable      `json:"prices"`
+	// PricesVersion is the shipped-price revision the stored Prices were
+	// normalized to (see CurrentPricesVersion). Additive: 0 on older configs.
+	PricesVersion int `json:"pricesVersion,omitempty"`
 	// AdminAuth is the web UI login (username + Argon2id-hashed password).
 	// It is seeded with the default login on first run / legacy configs.
 	AdminAuth *AdminAuth `json:"adminAuth,omitempty"`
@@ -511,6 +580,14 @@ type Config struct {
 	// OD_CONTROL_TOKEN env; never persisted (json:"-"). Per-account
 	// Account.ControlKey wins over this fallback.
 	OpenDesignControlKey string `json:"-"`
+	// Machines are the remote PCs (Remote PCs menu). Additive: absent in
+	// older configs.
+	Machines []Machine `json:"machines,omitempty"`
+	// SSHIdentity is GoProxy's SSH key for remote PCs, generated on first use.
+	SSHIdentity *SSHIdentity `json:"sshIdentity,omitempty"`
+	// MCPKeys are the credentials of the MCP server. Kept on Config (not
+	// Settings) so a settings PUT cannot change them; never exported.
+	MCPKeys []MCPKey `json:"mcpKeys,omitempty"`
 }
 
 // New returns a Config with defaults applied.
@@ -526,17 +603,16 @@ func New() *Config {
 func DefaultSettings() Settings {
 	t := true
 	return Settings{
-		ProxyPort:          DefaultProxyPort,
-		AdminPort:          DefaultAdminPort,
-		ProxyBind:          DefaultProxyBind,
-		AdminBind:          DefaultAdminBind,
-		SwitchThreshold:    DefaultSwitchThreshold,
-		PollIntervalSec:    DefaultPollIntervalSec,
-		Notifications:      &t,
-		TrayEnabled:        &t,
-		ResponseCacheMaxMB: DefaultResponseCacheMaxMB,
-		ReplayMaxBodiesMB:  DefaultReplayMaxBodiesMB,
-		RedactReplacement:  DefaultRedactReplacement,
+		ProxyPort:         DefaultProxyPort,
+		AdminPort:         DefaultAdminPort,
+		ProxyBind:         DefaultProxyBind,
+		AdminBind:         DefaultAdminBind,
+		SwitchThreshold:   DefaultSwitchThreshold,
+		PollIntervalSec:   DefaultPollIntervalSec,
+		MachineCheckSec:   machineCheckPtr(DefaultMachineCheckSec),
+		Notifications:     &t,
+		ReplayMaxBodiesMB: DefaultReplayMaxBodiesMB,
+		RedactReplacement: DefaultRedactReplacement,
 	}
 }
 
@@ -544,6 +620,7 @@ func DefaultSettings() Settings {
 // threshold into [MinSwitchThreshold, MaxSwitchThreshold]. It returns the
 // receiver for chaining.
 func (c *Config) Normalize() *Config {
+	c.dropUnknownMCPMachines()
 	if c.Version == 0 {
 		c.Version = ConfigVersion
 	}
@@ -571,32 +648,22 @@ func (c *Config) Normalize() *Config {
 	if c.Settings.PollIntervalSec == 0 {
 		c.Settings.PollIntervalSec = DefaultPollIntervalSec
 	}
+	if c.Settings.MachineCheckSec == nil {
+		c.Settings.MachineCheckSec = machineCheckPtr(DefaultMachineCheckSec)
+	}
 	if c.Settings.Notifications == nil {
 		t := true
 		c.Settings.Notifications = &t
 	}
-	if c.Settings.TrayEnabled == nil {
-		t := true
-		c.Settings.TrayEnabled = &t
-	}
-	if c.Settings.ResponseCacheMaxMB == 0 {
-		c.Settings.ResponseCacheMaxMB = DefaultResponseCacheMaxMB
-	}
 	if c.Settings.ReplayMaxBodiesMB == 0 {
 		c.Settings.ReplayMaxBodiesMB = DefaultReplayMaxBodiesMB
+	}
+	if c.Settings.BodiesRetentionHours == 0 {
+		c.Settings.BodiesRetentionHours = DefaultBodiesRetentionHours
 	}
 	if c.Settings.RedactReplacement == "" {
 		c.Settings.RedactReplacement = DefaultRedactReplacement
 	}
-	// M5: empty WebhookEvents + URL set → default list. Unknown event names
-	// are dropped (a typo must not break the whole settings PUT).
-	if c.Settings.WebhookURL != "" {
-		c.Settings.WebhookEvents = c.Settings.WebhookEventsResolved()
-	} else {
-		c.Settings.WebhookEvents = nil
-		c.Settings.WebhookSecret = ""
-	}
-	c.Settings.WebhookEvents = normalizeWebhookEvents(c.Settings.WebhookEvents)
 	// Vision bridge: three-case semantics — a nil block stays nil (never
 	// configured), an explicit block is the operator's answer taken verbatim.
 	// No default engine and no default effort are injected (opt-in).
@@ -641,28 +708,40 @@ func (c *Config) Normalize() *Config {
 	if c.Prices == nil {
 		c.Prices = DefaultPriceTable()
 	}
-	// Deduplicate account IDs and fill missing IDs.
+	if c.PricesVersion < CurrentPricesVersion {
+		dropShippedPriceRows(c.Prices)
+		c.PricesVersion = CurrentPricesVersion
+	}
+	// Account ids. An empty or invalid id is replaced by an id derived from
+	// the account itself (stable across loads, so it survives a restart) and
+	// references to the old id (routing chains, group members) are remapped.
+	// Only a true duplicate id drops the account.
+	idRemap := map[string]string{}
 	seen := map[string]bool{}
-	kept := c.Accounts[:0]
+	keptAccounts := make([]Account, 0, len(c.Accounts))
 	for _, a := range c.Accounts {
-		if a.ID == "" || seen[a.ID] {
+		a.ControlKey = strings.TrimSpace(a.ControlKey)
+		// Default the provider to opencode (backward-compatible).
+		if a.Provider == "" {
+			a.Provider = ProviderOpenCode
+		}
+		oldID := a.ID
+		if oldID == "" || !accountIDPattern.MatchString(oldID) {
+			a.ID = derivedAccountID(a, oldID)
+		}
+		if oldID != "" && oldID != a.ID {
+			if _, ok := idRemap[oldID]; !ok {
+				idRemap[oldID] = a.ID
+			}
+		}
+		if seen[a.ID] {
+			log.Printf("config: dropped duplicate account id %s", a.ID)
 			continue
 		}
 		seen[a.ID] = true
-		a.ControlKey = strings.TrimSpace(a.ControlKey)
-		kept = append(kept, a)
+		keptAccounts = append(keptAccounts, a)
 	}
-	c.Accounts = kept
-	// Fill missing account IDs (stable-ish generated ids).
-	for i := range c.Accounts {
-		if c.Accounts[i].ID == "" {
-			c.Accounts[i].ID = newID()
-		}
-		// Default the provider to opencode (backward-compatible).
-		if c.Accounts[i].Provider == "" {
-			c.Accounts[i].Provider = ProviderOpenCode
-		}
-	}
+	c.Accounts = keptAccounts
 	// Per-account VPN: truncate OVPN >64KB.
 	for i := range c.Accounts {
 		if c.Accounts[i].VPN != nil && len(c.Accounts[i].VPN.OVPN) > 64*1024 {
@@ -673,69 +752,73 @@ func (c *Config) Normalize() *Config {
 	if c.Settings.GlobalVPN != nil {
 		c.Settings.GlobalVPN.AuthUser = strings.TrimSpace(c.Settings.GlobalVPN.AuthUser)
 		c.Settings.GlobalVPN.AuthPass = strings.TrimSpace(c.Settings.GlobalVPN.AuthPass)
-		if !c.Settings.GlobalVPN.Enabled {
-			// keep creds but disabled — no validation
-		}
+		// Credentials are kept even when the global VPN is disabled; no validation.
 	}
-	// Fill missing user IDs and drop users without a token hash.
+	// Users: an id-less user gets a stable id derived from its token hash.
+	// Only a true duplicate id drops the user; users without a token hash
+	// cannot authenticate and are dropped (sanitized exports).
 	seenUsers := map[string]bool{}
-	keptUsers := c.Users[:0]
+	keptUsers := make([]User, 0, len(c.Users))
 	for _, u := range c.Users {
 		if u.TokenHash == "" {
 			continue
 		}
-		if u.ID == "" || seenUsers[u.ID] {
+		if u.ID == "" {
+			u.ID = "user-" + hashID("user-id|"+u.TokenHash)
+		}
+		if seenUsers[u.ID] {
+			log.Printf("config: dropped duplicate user id %s", u.ID)
 			continue
 		}
 		seenUsers[u.ID] = true
 		keptUsers = append(keptUsers, u)
 	}
 	c.Users = keptUsers
-	for i := range c.Users {
-		if c.Users[i].ID == "" {
-			c.Users[i].ID = "user-" + randHexID()
-		}
-	}
-	// Provider groups: fill missing ids first (dedupe needs a stable key),
-	// then dedupe ids, trim names and drop empty/non-existent member accounts.
-	for i := range c.Groups {
-		if c.Groups[i].ID == "" {
-			c.Groups[i].ID = "grp-" + randHexID()
-		}
-	}
+	// Provider groups: an id-less group gets a stable id derived from its name;
+	// member ids follow the account id remap; unknown members are dropped.
 	seenGroups := map[string]bool{}
-	keptGroups := c.Groups[:0]
+	keptGroups := make([]ProviderGroup, 0, len(c.Groups))
 	for _, g := range c.Groups {
+		g.Name = strings.TrimSpace(g.Name)
+		if g.ID == "" {
+			g.ID = "grp-" + hashID("group-id|"+g.Name)
+		}
 		if seenGroups[g.ID] {
+			log.Printf("config: dropped duplicate group id %s", g.ID)
 			continue
 		}
-		g.Name = strings.TrimSpace(g.Name)
-		kept := g.Accounts[:0]
+		members := make([]string, 0, len(g.Accounts))
 		for _, id := range g.Accounts {
-			if seen[id] && !containsString(kept, id) {
-				kept = append(kept, id)
+			if mapped, ok := idRemap[id]; ok {
+				id = mapped
+			}
+			if seen[id] && !containsString(members, id) {
+				members = append(members, id)
 			}
 		}
-		g.Accounts = kept
+		g.Accounts = members
 		keptGroups = append(keptGroups, g)
 		seenGroups[g.ID] = true
 	}
 	c.Groups = keptGroups
-	// Routing: drop unknown account ids from chains; drop empty chains.
-	// This prevents a deleted account from permanently blocking every
+	// Routing: remap account ids, drop unknown ids from chains and drop empty
+	// chains. This prevents a deleted account from permanently blocking every
 	// Live.Update (Validate would reject the ghost).
-	keptRules := c.Routing[:0]
+	keptRules := make([]RoutingRule, 0, len(c.Routing))
 	for _, r := range c.Routing {
-		kept := r.Chain[:0]
+		chain := make([]string, 0, len(r.Chain))
 		for _, id := range r.Chain {
-			if seen[id] && !containsString(kept, id) {
-				kept = append(kept, id)
+			if mapped, ok := idRemap[id]; ok {
+				id = mapped
+			}
+			if seen[id] && !containsString(chain, id) {
+				chain = append(chain, id)
 			}
 		}
-		if len(kept) == 0 {
+		if len(chain) == 0 {
 			continue
 		}
-		r.Chain = kept
+		r.Chain = chain
 		keptRules = append(keptRules, r)
 	}
 	c.Routing = keptRules
@@ -759,6 +842,9 @@ type CacheGuardSettings struct {
 type PeakHoursSettings struct {
 	Windows []PeakWindow `json:"windows,omitempty"`
 	Models  []string     `json:"models,omitempty"`
+	// PauseNewSessions starts every new root opencode session with "Pause in
+	// peak hours" on (existing sessions are unchanged).
+	PauseNewSessions bool `json:"pauseNewSessions,omitempty"`
 }
 
 // PeakWindow is one weekly window: days (mon…sun or "*"), "HH:MM"–"HH:MM" UTC.
@@ -779,9 +865,57 @@ func (s Settings) CrossProviderFailoverOn() bool {
 	return s.CrossProviderFailover == nil || *s.CrossProviderFailover
 }
 
+// accountIDPattern is the charset for account ids. Ids end up in filesystem
+// paths (VPN directories), so they must never contain separators or dots.
+var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// ovpnBlockedDirectives are OpenVPN directives that run commands or load code
+// in the VPN container (root in a NET_ADMIN container). They are never
+// accepted from an admin-supplied config.
+var ovpnBlockedDirectives = map[string]bool{
+	"up": true, "down": true, "route-up": true, "route-pre-down": true,
+	"ipchange": true, "tls-verify": true, "auth-user-pass-verify": true,
+	"learn-address": true, "client-connect": true, "client-disconnect": true,
+	"plugin": true,
+}
+
+// ValidateOVPN rejects script/plugin directives. script-security is allowed
+// only at level 1 (no external scripts).
+func ValidateOVPN(cfg string) error {
+	for _, line := range strings.Split(cfg, "\n") {
+		fields := strings.Fields(strings.ToLower(line))
+		if len(fields) == 0 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[0], "--")
+		if ovpnBlockedDirectives[name] {
+			return fmt.Errorf("ovpn directive %q is not allowed", name)
+		}
+		if name == "script-security" {
+			if len(fields) < 2 {
+				continue
+			}
+			level, err := strconv.Atoi(fields[1])
+			if err != nil || level > 1 {
+				return fmt.Errorf("ovpn directive script-security %q is not allowed (max 1)", fields[1])
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Config) Validate() error {
+	if lw := c.Settings.LowWrite; lw != nil && lw.MemoryMB != 0 && (lw.MemoryMB < MinLowWriteMemoryMB || lw.MemoryMB > MaxLowWriteMemoryMB) {
+		return fmt.Errorf("lowWrite.memoryMB %d out of range [%d, %d]", lw.MemoryMB, MinLowWriteMemoryMB, MaxLowWriteMemoryMB)
+	}
 	if c.Settings.SwitchThreshold < MinSwitchThreshold || c.Settings.SwitchThreshold > MaxSwitchThreshold {
 		return fmt.Errorf("switchThreshold %v out of range [%v, %v]", c.Settings.SwitchThreshold, MinSwitchThreshold, MaxSwitchThreshold)
+	}
+	if c.Settings.BodiesRetentionHours < 0 || c.Settings.BodiesRetentionHours > MaxBodiesRetentionHours {
+		return fmt.Errorf("bodiesRetentionHours %d out of range [0, %d]", c.Settings.BodiesRetentionHours, MaxBodiesRetentionHours)
+	}
+	if err := c.validateMCPKeys(); err != nil {
+		return err
 	}
 	if c.Settings.ProxyPort < 1 || c.Settings.ProxyPort > 65535 {
 		return fmt.Errorf("proxyPort %d out of range", c.Settings.ProxyPort)
@@ -802,6 +936,24 @@ func (c *Config) Validate() error {
 	if c.Settings.PollIntervalSec < 5 {
 		return fmt.Errorf("pollIntervalSec %d too small (min 5)", c.Settings.PollIntervalSec)
 	}
+	if c.Settings.PollIntervalSec > MaxPollIntervalSec {
+		return fmt.Errorf("pollIntervalSec %d too large (max %d)", c.Settings.PollIntervalSec, MaxPollIntervalSec)
+	}
+	if mc := c.Settings.MachineCheckSec; mc != nil && *mc != 0 && (*mc < MinMachineCheckSec || *mc > MaxMachineCheckSec) {
+		return fmt.Errorf("machineCheckSec %d must be 0 (never) or %d to %d", *mc, MinMachineCheckSec, MaxMachineCheckSec)
+	}
+	// Every size cap in MB is bounded so a typo cannot ask for an unbounded
+	// in-memory or on-disk ring.
+	for _, mb := range []struct {
+		name  string
+		value int
+	}{
+		{"replayMaxBodiesMB", c.Settings.ReplayMaxBodiesMB},
+	} {
+		if mb.value < 0 || mb.value > MaxSizeMB {
+			return fmt.Errorf("%s %d out of range [0, %d]", mb.name, mb.value, MaxSizeMB)
+		}
+	}
 	// Web UI login: when configured, the username must be non-empty and the
 	// Argon2id hash+salt must have the expected lengths.
 	if c.AdminAuth != nil {
@@ -819,19 +971,6 @@ func (c *Config) Validate() error {
 	for i, p := range c.Settings.RedactPatterns {
 		if _, err := regexp.Compile(p); err != nil {
 			return fmt.Errorf("redactPatterns[%d] %q: %v", i, p, err)
-		}
-	}
-	// M5: a configured webhook URL must be http(s) with a host. IP-literal
-	// hosts must not be link-local (SSRF: cloud metadata 169.254.x.x) or
-	// unspecified; hostname targets are re-checked at dial time by the
-	// notifier.
-	if c.Settings.WebhookURL != "" {
-		u, err := url.Parse(c.Settings.WebhookURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("webhookURL %q must be a valid http(s) URL", c.Settings.WebhookURL)
-		}
-		if ip := net.ParseIP(u.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsUnspecified()) {
-			return fmt.Errorf("webhookURL %q must not target a link-local or unspecified address", c.Settings.WebhookURL)
 		}
 	}
 	// Vision bridge validation: only enforced when the block is present AND
@@ -878,6 +1017,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("toolResultAging.retentionTTLDays %d out of range [%d, %d]", tr.RetentionTTLDays, 0, MaxToolResultAgingTTLDays)
 		}
 	}
+	switch c.Settings.ShrinkImages {
+	case "", "medium", "small":
+	default:
+		return fmt.Errorf("shrinkImages %q not in {\"\", medium, small}", c.Settings.ShrinkImages)
+	}
 	// Global VPN: when enabled, service credentials required
 	if gv := c.Settings.GlobalVPN; gv != nil && gv.Enabled {
 		if strings.TrimSpace(gv.AuthUser) == "" {
@@ -894,6 +1038,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate account id %q", a.ID)
 		}
 		ids[a.ID] = true
+		if !accountIDPattern.MatchString(a.ID) {
+			return fmt.Errorf("account id %q must match %s", a.ID, accountIDPattern.String())
+		}
 		if strings.TrimSpace(a.Name) == "" {
 			return fmt.Errorf("account %q has empty name", a.ID)
 		}
@@ -916,6 +1063,9 @@ func (c *Config) Validate() error {
 			lower := strings.ToLower(a.VPN.OVPN)
 			if !strings.Contains(lower, "remote ") && !strings.Contains(lower, "remote\t") {
 				return fmt.Errorf("account %q vpn ovpn missing 'remote' directive", a.ID)
+			}
+			if err := ValidateOVPN(a.VPN.OVPN); err != nil {
+				return fmt.Errorf("account %q vpn: %v", a.ID, err)
 			}
 			enabledAccountVPNs++
 		}
@@ -979,6 +1129,14 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("user %q has empty token hash", u.ID)
 		}
 	}
+	if err := c.Settings.Opencode.validate(); err != nil {
+		return err
+	}
+	for _, m := range c.Machines {
+		if err := validHeaderTimeout(m.HeaderTimeoutSec); err != nil {
+			return fmt.Errorf("machine %q: %w", m.ID, err)
+		}
+	}
 	return nil
 }
 
@@ -1016,36 +1174,59 @@ func containsString(xs []string, s string) bool {
 // encrypted with AES-256-GCM (key = Argon2id(password, random salt));
 // otherwise it is stored as plain JSON.
 func (c *Config) Save(path, password string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	// Saves are serialized process-wide: concurrent callers (admin API, poller,
+	// daemon startup) must never interleave their temp files or renames.
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := Marshal(c, password)
 	if err != nil {
 		return err
 	}
-	// Atomic write: temp file + fsync + rename. A crash/power loss mid-write
-	// must never leave a torn config.json (the only copy of the account keys).
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	// Atomic write: unique temp file (0600) + fsync + rename, then fsync the
+	// directory. A crash or power loss mid-write must never leave a torn
+	// config.json (the only copy of the account keys).
+	f, err := os.CreateTemp(dir, ".config-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(tmp)
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	// Best-effort backup of the previous file (the last good copy).
+	if prev, err := os.ReadFile(path); err == nil {
+		if err := os.WriteFile(path+".bak", prev, 0o600); err == nil {
+			_ = os.Chmod(path+".bak", 0o600)
+		}
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
+
+// saveMu serializes Config.Save for the whole process.
+var saveMu sync.Mutex
 
 // Load reads the config at path. See Save for the plaintext/encrypted modes.
 func Load(path, password string) (*Config, error) {
@@ -1081,6 +1262,9 @@ func LoadOrCreate(path, password string) (*Config, bool, error) {
 type LiveConfig struct {
 	mu  sync.RWMutex
 	cfg *Config
+	// tokenPersisted is the last persist time per device API token
+	// (in-memory only; see TouchAPIToken).
+	tokenPersisted map[string]time.Time
 }
 
 // NewLiveConfig wraps an initial config.
@@ -1109,14 +1293,40 @@ func (l *LiveConfig) Update(fn func(*Config) error) (*Config, error) {
 		return nil, err
 	}
 	l.cfg = cp
-	return cp, nil
+	return cloneConfig(cp), nil
 }
 
 func cloneConfig(c *Config) *Config {
 	cp := *c
 	cp.Accounts = append([]Account(nil), c.Accounts...)
 	cp.Users = append([]User(nil), c.Users...)
-	cp.Routing = append([]RoutingRule(nil), c.Routing...)
+	cp.Routing = make([]RoutingRule, len(c.Routing))
+	for i, r := range c.Routing {
+		cp.Routing[i] = r
+		cp.Routing[i].Chain = append([]string(nil), r.Chain...)
+	}
+	cp.APITokens = append([]APIToken(nil), c.APITokens...)
+	cp.Machines = append([]Machine(nil), c.Machines...)
+	for i := range cp.Machines {
+		cp.Machines[i].Models = append([]string(nil), c.Machines[i].Models...)
+	}
+	if c.SSHIdentity != nil {
+		id := *c.SSHIdentity
+		cp.SSHIdentity = &id
+	}
+	cp.MCPKeys = make([]MCPKey, len(c.MCPKeys))
+	for i, k := range c.MCPKeys {
+		cp.MCPKeys[i] = k
+		cp.MCPKeys[i].Machines = append([]string(nil), k.Machines...)
+	}
+	if c.Settings.MCP != nil {
+		m := *c.Settings.MCP
+		cp.Settings.MCP = &m
+	}
+	if c.Settings.MachineCheckSec != nil {
+		v := *c.Settings.MachineCheckSec
+		cp.Settings.MachineCheckSec = &v
+	}
 	cp.Groups = make([]ProviderGroup, len(c.Groups))
 	for i, g := range c.Groups {
 		cp.Groups[i] = g
@@ -1155,6 +1365,40 @@ func cloneConfig(c *Config) *Config {
 			cp.Accounts[i].VPN = &nv
 		}
 	}
+	for i := range cp.Users {
+		cp.Users[i].AllowedModels = append([]string(nil), c.Users[i].AllowedModels...)
+		cp.Users[i].DeniedModels = append([]string(nil), c.Users[i].DeniedModels...)
+		cp.Users[i].ConsoleTokens = append([]ConsoleToken(nil), c.Users[i].ConsoleTokens...)
+	}
+	cp.Settings.Opencode.Models = append([]string(nil), c.Settings.Opencode.Models...)
+	cp.Settings.AllowedHosts = append([]string(nil), c.Settings.AllowedHosts...)
+	cp.Settings.RedactPatterns = append([]string(nil), c.Settings.RedactPatterns...)
+	if c.Settings.Notifications != nil {
+		v := *c.Settings.Notifications
+		cp.Settings.Notifications = &v
+	}
+	if c.Settings.CrossProviderFailover != nil {
+		v := *c.Settings.CrossProviderFailover
+		cp.Settings.CrossProviderFailover = &v
+	}
+	if c.Settings.CacheGuard != nil {
+		cg := *c.Settings.CacheGuard
+		if cg.Enabled != nil {
+			v := *cg.Enabled
+			cg.Enabled = &v
+		}
+		cp.Settings.CacheGuard = &cg
+	}
+	if c.Settings.PeakHours != nil {
+		ph := *c.Settings.PeakHours
+		ph.Models = append([]string(nil), c.Settings.PeakHours.Models...)
+		ph.Windows = make([]PeakWindow, len(c.Settings.PeakHours.Windows))
+		for i, w := range c.Settings.PeakHours.Windows {
+			w.Days = append([]string(nil), w.Days...)
+			ph.Windows[i] = w
+		}
+		cp.Settings.PeakHours = &ph
+	}
 	prices := make(PriceTable, len(c.Prices))
 	for k, v := range c.Prices {
 		prices[k] = v
@@ -1163,20 +1407,19 @@ func cloneConfig(c *Config) *Config {
 	return &cp
 }
 
-// newID returns a collision-resistant account id. The old time-modulo scheme
-// wrapped every 0.1 ms — two accounts created in the same slice collided and
-// one silently overwrote the other (its key lost on the next save).
-func newID() string {
-	return "acct-" + randHexID()
+// hashID returns 16 hex chars derived from seed. Used for ids that must be
+// the same on every load of the same content (unlike randHexID).
+func hashID(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	return hex.EncodeToString(sum[:8])
 }
 
-// randHexID returns 16 hex chars from crypto/rand.
-func randHexID() string {
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		// crypto/rand failure is effectively impossible; fall back to time
-		// (still better than modulo collisions for a single process).
-		return fmt.Sprintf("%016x", time.Now().UnixNano())
+// derivedAccountID is the stable replacement for an empty or invalid account
+// id: empty ids derive from the account's identity (provider, name, key),
+// invalid ids from the old id itself.
+func derivedAccountID(a Account, oldID string) string {
+	if oldID != "" {
+		return "acct-" + hashID("account-id|"+oldID)
 	}
-	return hex.EncodeToString(b)
+	return "acct-" + hashID("account|"+string(a.Provider)+"|"+a.Name+"|"+a.Key)
 }

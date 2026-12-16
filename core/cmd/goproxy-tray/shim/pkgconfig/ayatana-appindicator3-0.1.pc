@@ -1,0 +1,10 @@
+prefix=/usr
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${pcfiledir}/../include
+Cflags: -I${includedir}/libayatana-appindicator -I/usr/include/libappindicator3-0.1 -I/usr/include/libappindicator
+Requires: dbusmenu-glib-0.4 gtk+-3.0
+Libs: -L${libdir} -lappindicator3
+Name: ayatana-appindicator3-0.1
+Description: compat shim for systray on classic libappindicator (host: CachyOS, only appindicator3-0.1 present)
+Version: 12.10.0-compat

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -36,7 +37,10 @@ func parseUsageTokens(prefix []byte) store.Tokens {
 		}
 	}
 
-	// SSE: scan for the last complete "data:" line containing a usage object.
+	// SSE: fold every "data:" line's usage object into the result in stream
+	// order. Anthropic puts input counts in message_start (message.usage) and
+	// the output count in message_delta (usage), so the fields are merged, not
+	// replaced: a later non-zero counter wins, an absent one keeps the earlier.
 	lines := strings.Split(string(prefix), "\n")
 	for _, ln := range lines {
 		if !strings.HasPrefix(ln, "data:") {
@@ -51,19 +55,69 @@ func parseUsageTokens(prefix []byte) store.Tokens {
 			Response *struct {
 				Usage *tokenUsage `json:"usage"`
 			} `json:"response"`
+			Message *struct {
+				Usage *tokenUsage `json:"usage"`
+			} `json:"message"`
 		}
-		if json.Unmarshal([]byte(payload), &d) == nil {
-			if d.Usage != nil {
-				tokens = d.Usage.toRecord()
-			} else if d.Response != nil && d.Response.Usage != nil {
-				tokens = d.Response.Usage.toRecord()
-			}
+		if json.Unmarshal([]byte(payload), &d) != nil {
+			continue
 		}
-		// Responses API also nests usage inside response completions that are
-		// wrapped as data: {"type":"response.completed","response":{"usage":{...}}}
-		// already handled above via Response.Usage.
+		switch {
+		case d.Usage != nil:
+			tokens = mergeUsage(tokens, d.Usage.toRecord())
+		case d.Response != nil && d.Response.Usage != nil:
+			tokens = mergeUsage(tokens, d.Response.Usage.toRecord())
+		case d.Message != nil && d.Message.Usage != nil:
+			tokens = mergeUsage(tokens, d.Message.Usage.toRecord())
+		}
 	}
 	return tokens
+}
+
+// parseTailUsage decodes the usage object that follows the last "usage": key
+// in tail (the final bytes of a reply too large to parse whole). The final
+// usage of a chat or Responses reply, or of an SSE stream's last usage event,
+// sits there. It reports false when no complete usage object is found.
+func parseTailUsage(tail []byte) (store.Tokens, bool) {
+	const key = `"usage":`
+	idx := bytes.LastIndex(tail, []byte(key))
+	if idx < 0 {
+		return store.Tokens{}, false
+	}
+	rest := bytes.TrimLeft(tail[idx+len(key):], " \t\r\n")
+	var tu tokenUsage
+	if err := json.NewDecoder(bytes.NewReader(rest)).Decode(&tu); err != nil || !tu.reported() {
+		return store.Tokens{}, false
+	}
+	return tu.toRecord(), true
+}
+
+// mergeUsage folds a later usage record into an earlier one. Non-zero counters
+// in b win; zero counters keep a's value, so a placeholder or absent field
+// (Anthropic's message_start output_tokens) does not erase a real count.
+func mergeUsage(a, b store.Tokens) store.Tokens {
+	if !b.Reported && b.Input == 0 && b.Output == 0 && b.Cached == 0 && b.CacheWrite == 0 {
+		return a
+	}
+	out := a
+	if b.Input > 0 {
+		out.Input = b.Input
+	}
+	if b.Output > 0 {
+		out.Output = b.Output
+	}
+	if b.Cached > 0 {
+		out.Cached = b.Cached
+	}
+	if b.CacheWrite > 0 {
+		out.CacheWrite = b.CacheWrite
+	}
+	out.Total = out.Input + out.Output
+	out.Reported = a.Reported || b.Reported
+	if b.CacheProvenance == store.CacheObserved || (b.CacheProvenance == store.CacheSynthesized && a.CacheProvenance != store.CacheObserved) {
+		out.CacheProvenance = b.CacheProvenance
+	}
+	return out
 }
 
 // tokenUsage mirrors the OpenAI/Anthropic usage shapes. Pointer fields are used

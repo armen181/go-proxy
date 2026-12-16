@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/store"
 )
 
@@ -48,16 +49,12 @@ func newCacheGuardTurn(r *http.Request, body []byte) *cacheGuardTurn {
 	return g
 }
 
-func (s *Server) cacheGuardOn() bool {
-	if s.opts.Live == nil {
-		return true
-	}
-	cfg := s.opts.Live()
-	return cfg == nil || cfg.Settings.CacheGuardOn()
+func cacheGuardOn(snap *config.Config) bool {
+	return snap == nil || snap.Settings.CacheGuardOn()
 }
 
 // observeCacheGuard feeds a finished request to the watcher and announces a
-// new block (dashboard via SSE, webhooks, desktop notification).
+// new block (dashboard via SSE, desktop notification).
 func (s *Server) observeCacheGuard(g *cacheGuardTurn, forwardedBody []byte, accountID, model string, status int, tokens store.Tokens) {
 	out := s.opts.CacheWatch.Observe(cachewatch.Turn{
 		SessionID: g.session, ParentID: g.parent, AccountID: accountID, Model: model,

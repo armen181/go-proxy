@@ -11,15 +11,17 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 )
 
@@ -40,6 +42,7 @@ const (
 // Model is one entry of the OpenAI-style model catalog.
 type Model struct {
 	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"` // display name, "" when the catalog has none
 	Object  string `json:"object"`
 	Created int64  `json:"created,omitempty"`
 	OwnedBy string `json:"owned_by,omitempty"`
@@ -47,24 +50,38 @@ type Model struct {
 	// /v1/models when present (the upstream may expose inputModalities or a
 	// dedicated vision flag); the docs/catalog path does not populate it.
 	Vision bool `json:"vision,omitempty"`
+	// ContextLength and MaxOutput come from limit.context/limit.output
+	// (OpenCode) or the flat context_length/max_output_tokens (Open-Design).
+	ContextLength int `json:"context_length,omitempty"`
+	MaxOutput     int `json:"max_output_tokens,omitempty"`
 }
 
-// UnmarshalJSON supports multiple upstream shapes for the vision flag:
-// - {"vision": true}
-// - {"input_modalities": ["text","image"]} / {"inputModalities": [...]}
-// - {"modalities": ["image"]} as a fallback.
-// When none are present Vision stays false; the caller (admin
-// providerVisionModels) applies a per-provider fallback list.
+// UnmarshalJSON supports the upstream shapes for the vision flag:
+//   - {"vision": true}
+//   - {"input_modalities": ["text","image"]} / {"inputModalities": [...]}
+//   - {"modalities": ["image"]} (legacy list form)
+//   - {"modalities": {"input": ["text","image/png"]}} (current OpenCode form)
+//
+// A modalities value in any other shape yields Vision=false and no error, so
+// one odd entry cannot fail the whole catalog. When none are present Vision
+// stays false; the caller (admin providerVisionModels) applies a per-provider
+// fallback list.
 func (m *Model) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		ID               string   `json:"id"`
-		Object           string   `json:"object"`
-		Created          int64    `json:"created"`
-		OwnedBy          string   `json:"owned_by"`
-		VisionRaw        *bool    `json:"vision"`
-		InputModalities  []string `json:"input_modalities"`
-		InputModalities2 []string `json:"inputModalities"`
-		Modalities       []string `json:"modalities"`
+		ID               string          `json:"id"`
+		Object           string          `json:"object"`
+		Created          int64           `json:"created"`
+		OwnedBy          string          `json:"owned_by"`
+		VisionRaw        *bool           `json:"vision"`
+		InputModalities  []string        `json:"input_modalities"`
+		InputModalities2 []string        `json:"inputModalities"`
+		Modalities       json.RawMessage `json:"modalities"`
+		ContextFlat      int             `json:"context_length"`
+		MaxOutputFlat    int             `json:"max_output_tokens"`
+		Limit            *struct {
+			Context int `json:"context"`
+			Output  int `json:"output"`
+		} `json:"limit"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -73,14 +90,26 @@ func (m *Model) UnmarshalJSON(data []byte) error {
 	m.Object = raw.Object
 	m.Created = raw.Created
 	m.OwnedBy = raw.OwnedBy
+	m.ContextLength = raw.ContextFlat
+	m.MaxOutput = raw.MaxOutputFlat
+	if raw.Limit != nil {
+		if raw.Limit.Context > 0 {
+			m.ContextLength = raw.Limit.Context
+		}
+		if raw.Limit.Output > 0 {
+			m.MaxOutput = raw.Limit.Output
+		}
+	}
 	if raw.VisionRaw != nil {
 		m.Vision = *raw.VisionRaw
 	}
 	if m.Vision {
 		return nil
 	}
-	for _, v := range append(append(raw.InputModalities, raw.InputModalities2...), raw.Modalities...) {
-		if strings.EqualFold(v, "image") || strings.EqualFold(v, "vision") {
+	inputs := append(append([]string{}, raw.InputModalities...), raw.InputModalities2...)
+	inputs = append(inputs, modalityList(raw.Modalities)...)
+	for _, v := range inputs {
+		if isImageModality(v) {
 			m.Vision = true
 			break
 		}
@@ -88,17 +117,40 @@ func (m *Model) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// modelsCacheTTL is how long the public catalog is cached (Section 5.1: 24h).
-const modelsCacheTTL = 24 * time.Hour
+// modalityList extracts input modalities from either the object form
+// {"input": [...]} or the legacy list form [...]. Any other shape yields nil.
+func modalityList(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var obj struct {
+		Input []string `json:"input"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		return obj.Input
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		return list
+	}
+	return nil
+}
+
+// isImageModality reports whether a modality name denotes image input.
+func isImageModality(v string) bool {
+	v = strings.ToLower(strings.TrimSpace(v))
+	return v == "image" || v == "vision" || strings.HasPrefix(v, "image/")
+}
+
+// modelsCacheTTL is how long the public OpenCode catalog is cached (6h).
+const modelsCacheTTL = 6 * time.Hour
 
 // Client talks to one Zen base URL.
 type Client struct {
 	baseURL   string
 	transport *http.Transport
 	http      *http.Client
-	modelsMu  sync.RWMutex
-	models    []Model
-	modelsAt  time.Time
+	catalog   *CatalogStore
 }
 
 // Transport returns the underlying http.Transport (for VPN per-provider cloning).
@@ -128,11 +180,7 @@ func NewWithDialContext(baseURL string, dialFn func(ctx context.Context, network
 		baseURL = DefaultBaseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		ResponseHeaderTimeout: 600 * time.Second,
-		ForceAttemptHTTP2:     true,
-	}
+	tr := NewTransport()
 	if dialFn != nil {
 		tr.DialContext = dialFn
 	}
@@ -142,39 +190,63 @@ func NewWithDialContext(baseURL string, dialFn func(ctx context.Context, network
 		http: &http.Client{
 			Transport: tr,
 		},
+		catalog: NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, "", nil),
 	}
-}
-
-// NewWithClient builds a client with a custom *http.Client (used by tests).
-func NewWithClient(baseURL string, hc *http.Client) *Client {
-	if baseURL == "" {
-		baseURL = DefaultBaseURL
-	}
-	baseURL = strings.TrimRight(baseURL, "/")
-	var tr *http.Transport
-	if ht, ok := hc.Transport.(*http.Transport); ok {
-		tr = ht
-	}
-	return &Client{baseURL: baseURL, transport: tr, http: hc}
 }
 
 // BaseURL returns the configured base URL.
 func (c *Client) BaseURL() string { return c.baseURL }
 
-// Models returns the cached model catalog, refreshing it from the public
-// endpoint when the cache is older than 24h (or on demand via ModelsForce).
-func (c *Client) Models(ctx context.Context) ([]Model, error) {
-	c.modelsMu.RLock()
-	cached, fresh := c.models, time.Since(c.modelsAt) < modelsCacheTTL && c.modelsAt.After(time.Time{})
-	c.modelsMu.RUnlock()
-	if fresh {
-		return cached, nil
-	}
-	return c.ModelsForce(ctx)
+// SetCatalogDir persists the catalog under dir/catalog/opencode.json and loads
+// the boot copy from there. Call once at startup, before first use.
+func (c *Client) SetCatalogDir(dir string) {
+	c.catalog = NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, filepath.Join(dir, "catalog", string(config.ProviderOpenCode)+".json"), setLiveFactsSink(config.ProviderOpenCode))
 }
 
-// ModelsForce fetches the catalog unconditionally and replaces the cache.
+// Models returns the model catalog (a projection of CatalogStore.Get), refreshing
+// it from the public endpoint when it is expired or failed recently.
+func (c *Client) Models(ctx context.Context) ([]Model, error) {
+	cat, err := c.catalog.Get(ctx, c.fetchModels)
+	if err != nil {
+		return nil, err
+	}
+	return modelsFromCatalog(cat), nil
+}
+
+// CachedModels returns the model list held in the catalog without touching the
+// network, and whether that list is fresh. A nil list means no catalog is held
+// yet. Callers that need a refresh start one in the background (see Models).
+func (c *Client) CachedModels() ([]Model, bool) {
+	cat, fresh := c.catalog.Peek()
+	if cat == nil {
+		return nil, false
+	}
+	return modelsFromCatalog(cat), fresh
+}
+
+// ModelsForce fetches the catalog unconditionally. An empty upstream list
+// never replaces a non-empty cache.
 func (c *Client) ModelsForce(ctx context.Context) ([]Model, error) {
+	cat, err := c.RefreshCatalog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return modelsFromCatalog(cat), nil
+}
+
+// RefreshCatalog re-fetches the catalog now and returns it. On a failed fetch
+// it returns the previous catalog (Stale=true) when one exists, together with
+// the error; with no previous catalog it returns a nil catalog.
+func (c *Client) RefreshCatalog(ctx context.Context) (*Catalog, error) {
+	cat, err := c.catalog.Refresh(ctx, c.fetchModels)
+	if errors.Is(err, errEmptyCatalog) && cat != nil {
+		return cat, nil
+	}
+	return cat, err
+}
+
+// fetchModels GETs the raw /v1/models body.
+func (c *Client) fetchModels(ctx context.Context) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/models", nil)
 	if err != nil {
 		return nil, err
@@ -183,22 +255,31 @@ func (c *Client) ModelsForce(ctx context.Context) ([]Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, &Error{StatusCode: resp.StatusCode, Type: "HTTPError", Message: string(body)}
 	}
-	var list struct {
-		Data []Model `json:"data"`
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
+// modelsFromCatalog projects a catalog onto the wire Model shape used by
+// /v1/models.
+func modelsFromCatalog(cat *Catalog) []Model {
+	out := make([]Model, 0, len(cat.Models))
+	for _, m := range cat.Models {
+		out = append(out, Model{
+			ID:            m.ID,
+			Name:          m.Name,
+			Object:        "model",
+			Created:       m.Created,
+			OwnedBy:       m.OwnedBy,
+			Vision:        m.Vision,
+			ContextLength: m.Limit.Context,
+			MaxOutput:     m.Limit.Output,
+		})
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&list); err != nil {
-		return nil, fmt.Errorf("decode models: %w", err)
-	}
-	c.modelsMu.Lock()
-	c.models = list.Data
-	c.modelsAt = time.Now()
-	c.modelsMu.Unlock()
-	return list.Data, nil
+	return out
 }
 
 // AuthHeaders returns the header set for the given auth style. It is used by
@@ -229,7 +310,7 @@ func (c *Client) Usage(ctx context.Context, key string) (quota.Usage, error) {
 	if err != nil {
 		return quota.Usage{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return quota.Usage{}, ParseError(resp, body)
@@ -277,4 +358,22 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 // URL joins a path onto the base URL (for pass-through routing).
 func (c *Client) URL(path string) (*url.URL, error) {
 	return url.Parse(c.baseURL + path)
+}
+
+// NewWithClient builds a client with a custom *http.Client (used by tests).
+func NewWithClient(baseURL string, hc *http.Client) *Client {
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	var tr *http.Transport
+	if ht, ok := hc.Transport.(*http.Transport); ok {
+		tr = ht
+	}
+	return &Client{
+		baseURL:   baseURL,
+		transport: tr,
+		http:      hc,
+		catalog:   NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, "", nil),
+	}
 }

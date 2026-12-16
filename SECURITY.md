@@ -1,0 +1,261 @@
+# Security
+
+This file describes what GoProxy protects, how it is meant to be exposed, and
+how to report a problem. For operating steps see `docs/runbook.md`.
+
+## Threat model
+
+GoProxy holds provider subscription keys (OpenCode Go, Command Code, Open-Design)
+and forwards prompts to those providers. The main risks are:
+
+1. **Someone else spends your subscriptions.** A stranger on the LAN, a
+   container, or a web page in your browser sends requests to the proxy.
+2. **Someone reads or changes the admin API.** It can reveal keys and change
+   routing, settings and users.
+3. **Secrets leak** through logs, process arguments, backups, captured prompts
+   or the browser.
+4. **Local users on the same machine** read secrets from `/proc` or from files
+   with loose permissions.
+
+Out of scope: a compromised user account on the same machine (it can read
+`~/.config/goproxy` directly), and a compromised provider.
+
+## Network exposure
+
+- Defaults: the proxy listens on `127.0.0.1:4880` and the admin API and web UI on
+  `127.0.0.1:4881`.
+- **LAN access is opt-in.** Set `settings.proxyBind` and/or `settings.adminBind`
+  to a non-loopback address. The daemon honours the request only when auth is
+  configured. Otherwise it stays on `127.0.0.1` and reports a warning in
+  `GET /api/state` (`core/internal/config/bind.go`):
+  - proxy: a `proxyToken` or at least one enabled API user;
+  - admin: admin credentials that are not in must-change state, the admin token,
+    or a device API token.
+- **Host and Origin guard** (`core/internal/netguard`) runs on both listeners.
+  - Requests whose `Host` is not an address this machine answers on are refused
+    with 421. Loopback names, every IP currently assigned to this machine, and
+    the names in `settings.allowedHosts` are allowed. This blocks DNS rebinding.
+  - Requests with an `Origin` that is not allowed, or with `Sec-Fetch-Site`
+    set to cross-site, are refused with 403. Requests without `Origin` (curl,
+    native clients, opencode) pass this rule.
+- Do not put the admin listener behind a port forward or a public tunnel.
+
+## Authentication
+
+- **Proxy:** a request is accepted with the `proxyToken` or the token of an
+  enabled API user. Tokens are read from `Authorization: Bearer` or `x-api-key`.
+  API user tokens are stored as SHA-256 hashes; the plaintext is shown once.
+- **Admin:** an admin token (file or environment variable), a web session
+  (`POST /api/auth/login`), or a device API token. Tokens are read only from the
+  `Authorization` header. A token in the URL is not accepted.
+  - Web login: after 5 failed attempts within 15 minutes, the client address
+    (and the username) is locked for 15 minutes. Passwords are hashed with
+    Argon2id. A generated first-run password, or a password still set to the old
+    default, must be changed at the next login.
+  - Sessions expire after 24 hours, or after 2 hours without use.
+  - Live updates (SSE) use a one-time ticket that expires after 60 seconds.
+- **Device API tokens** (phone app) have the same access as a session. They can be
+  listed and revoked from the web UI or `/api/tokens`. Treat them like a password.
+
+### What phone (device) tokens cannot do
+
+Device tokens have the same access as a web session, except:
+
+- importing a config (a document could carry an SSH key, PCs or an admin login);
+- changing the address opencode uses (`settings.opencode.publicURL`), because
+  every connected opencode sends its key and prompts there; that address must
+  be on the local network;
+- everything that reaches a PC: adding, confirming and removing PCs, installing
+  GoProxy's key, the setup actions, the web UI password and the terminal;
+- approving, denying or revoking opencode sign-ins. They also do not receive
+  the sign-in codes in the event stream.
+
+### opencode sign-in
+
+- **Approval needs a web login.** A pending opencode sign-in is approved or denied
+  only from the web UI with a web session or the operator admin token. A device
+  (phone) token gets 403 on the sign-in admin routes. Someone who can reach the
+  proxy listener can start a sign-in, but cannot approve it.
+- **Start limits.** A sign-in start is refused after 10 starts per minute from one
+  client address, and when 50 codes are pending. Codes are valid for 10 minutes.
+- **Tokens are stored hashed.** The access and refresh tokens that opencode gets
+  are random values. GoProxy stores only their SHA-256 hex digests, on the API user
+  (`consoleTokens` in `config.json`). The plaintext is returned once, to opencode.
+  The same applies to the user's main token.
+- **Revoke.** `POST /api/users/{id}/console-revoke` clears all of the user's
+  sign-in tokens at once. Their access tokens return 401 and their refresh returns
+  `invalid_grant`. Revoke a PC's user when a machine is lost or no longer used.
+- **Scope.** `/console/*` and `/zen/go/v1/usage` are handled by GoProxy and never
+  forwarded upstream. opencode's own OpenCode Go provider is denied by the policy
+  that GoProxy sends, so the sign-in token does not go to opencode.ai.
+- **LAN exposure.** The proxy listener serves `/console/*` on the LAN only once
+  auth is configured (see "Network exposure" above).
+
+## Secrets
+
+- Secrets reach the daemon through files with mode 0600 (`--admin-token-file`,
+  `--password-file`, `--open-design-*-key-file`), through systemd
+  `LoadCredential` (`$CREDENTIALS_DIRECTORY`), or through environment variables
+  (`GOPROXY_ADMIN_TOKEN`, `GOPROXY_PASSWORD`, `OD_API_TOKEN`, `OD_CONTROL_TOKEN`).
+  Secret-bearing flags are deprecated because `/proc/<pid>/cmdline` exposes them.
+  Group- or world-readable secret files are refused (`core/cmd/goproxyd/secrets.go`).
+- **Config at rest:** with a password, `config.json` uses an envelope
+  (Argon2id key derivation, AES-256-GCM, authenticated header data). Without a
+  password it is plaintext (development mode) and the daemon warns about it.
+  The daemon sets the data directory to mode 0700 at start. It warns about files
+  in that directory that other users can read, and it does not change those files.
+- Provider keys are never returned in full by the API. Masked forms such as
+  `sk-…abcd` are shown unless `showKeys=1` is requested from an authenticated
+  session.
+- Keys, tokens, passwords, prompts and responses are not written to logs.
+- Do not commit keys. Do not paste them into issues, chat or shell history.
+  Use placeholders in docs.
+
+## Remote PCs (SSH)
+
+- **GoProxy's SSH key.** GoProxy creates one ed25519 key on first use. The
+  private key is stored in `config.json` under `sshIdentity`, the same place and
+  the same protection as account keys: encrypted when GoProxy has a config
+  password, plaintext only in development mode. Its public line goes into the
+  `authorized_keys` of each PC that GoProxy manages. Keep the data directory at
+  mode 0700.
+- **Host-key pinning.** A PC's host key is shown as a SHA256 fingerprint and must
+  be confirmed by a person before GoProxy runs anything on it. GoProxy then
+  refuses any other key for that PC. A changed key fails every action until the
+  new fingerprint is confirmed again.
+- **Password used once.** When GoProxy installs its key with a password, the
+  password is used for that single login, is not stored, logged or returned, and
+  is cleared from the request as soon as it is read. The fallback is to copy the
+  public line onto the PC by hand.
+- **Local network only.** Addresses must be loopback, private or link-local.
+  A hostname that resolves to any other address is refused, and nothing is dialled.
+  Remote scripts run with `sh -s` and never contain user input in the command line.
+- **Device tokens are read-only here.** A phone (device) token can list PCs and
+  read their status and activity. Adding, confirming, installing a key, checking,
+  renaming and removing a PC need a web login.
+- **Terminal access.** A PC's terminal is a full login shell, so it is the
+  most sensitive action here. Only the operator admin token or a web login can
+  open one. A web login must have entered the admin password in the last 10
+  minutes, or send it again; a wrong password counts toward the login lockout.
+  Phone (device) tokens get 403.
+- **Terminal tickets.** A ticket is random, single use, valid for 60 seconds and
+  bound to one PC and one size. It is the only credential on the websocket, since
+  browsers cannot set headers there. The websocket upgrade accepts only the
+  admin page's own origin.
+- **No keystroke logging.** Keystrokes, command text and terminal output are not
+  logged or stored. The activity log records only "Terminal opened" and "Terminal
+  closed" with the session length.
+- **Terminal limits.** At most 4 terminals open at once; a terminal closes after
+  30 minutes with no traffic in either direction.
+- **PC actions need a web login.** Install, update, connect, disconnect, the web
+  UI settings, the job log and the web UI password are web login only. Phone
+  (device) tokens get 403. Actions run only the fixed scripts GoProxy has, over
+  `sh -s`.
+- **Web UI password.** opencode's web UI on a PC is protected by a password that
+  GoProxy generates or you set. The password travels only as the content of
+  `service.json` (written through a quoted heredoc, mode 600), never on a command
+  line. It is stored in `config.json` next to the account keys, so it is
+  encrypted when a config password is set and plaintext only in development mode.
+  It is never returned by the PC list or by a single PC's read, never logged, and
+  never appears in job output. The only route that returns it is
+  `POST /api/machines/{id}/webui/password`, after the admin password re-check.
+- **Web UI on the local network.** Turning it on lets anyone on the LAN who has
+  the password run commands on that PC as the user that runs opencode. Keep it off
+  unless needed, and rotate the password when it is no longer needed.
+- **Connect edits the PC's opencode files.** It approves only the sign-in code
+  its own command printed, removes only the `goproxy` provider block from its
+  config files after a backup, and never edits a file that has comments.
+- To revoke GoProxy's access to a PC, remove its line from `authorized_keys`
+  (or use **Remove** with the key option in the web UI).
+- **When a login ends:** logging out, or changing the admin password, closes
+  that login's open terminals and cancels its unused terminal tickets.
+- **Unresponsive or hostile PCs:** a command or terminal ends when its time
+  limit passes even if the PC never answers, and a PC's command output is cut
+  at 4 MiB (8 KiB per line).
+
+## AI access to Remote PCs (MCP keys)
+
+The MCP server (`POST /mcp`, off by default) lets an AI client act on Remote PCs.
+An MCP key is a credential like a password for each PC it lists:
+
+- `run_command` runs any shell command as that PC's user (no sudo password). Anyone
+  with the key can read and change that user's files while the key is active.
+- `get_ssh_access` adds a line to that user's `authorized_keys` for a public key the
+  client sends. The line is `restrict,pty` with an `expiry-time`, so sshd refuses it
+  after that time even when GoProxy is off. It lasts 1 to 480 minutes.
+- A key sees only its own PCs. A PC it may not use looks the same as an unknown PC.
+
+Controls: keys are random 32-byte secrets, stored as SHA-256 and shown once. Creating
+a key, adding a PC to it and switching the server on need a web login with the
+password entered in the last 10 minutes. Device (phone) tokens cannot manage keys or
+the switch, and an MCP key does not work on `/api/*` or `/v1/*`. Keys are never
+exported, and an import neither adds nor changes them.
+
+Logs: each command and grant is in the PC's activity list with the key's name, the
+exit code and the duration. The first 300 characters of a command are kept in memory
+only; they are never written to the log file, and device tokens do not see them.
+Command output is never logged.
+
+What taking access away cannot undo: while it had access, the client could change
+anything that user can change, also its `~/.ssh/authorized_keys`, and so leave
+itself a lasting way in. If you stop trusting a client, look at that file on each PC
+its key listed. An SSH session that is already open is not cut either.
+Do not add the computer GoProxy itself runs on as a PC for an MCP key: its user can
+read GoProxy's config, with every account key and GoProxy's SSH key.
+
+Limits: a stream keeps its first and last 32 KiB of output, and a command that prints
+more than 4 MB is stopped; at most 4 commands run at a time; a command
+and everything it started is ended at its timeout (max 600 s), when the key is
+deleted, or when the server is switched off. At most
+10 temporary logins per PC.
+Do not give a key to a model or tool you do not trust with the PC.
+
+## Captured prompts, redaction and retention
+
+- Request bodies (prompts) are **not** stored by default. Enable
+  `settings.captureBodies` to store them in `request_bodies.log`.
+- Captured bodies, inspected responses and stored error texts are always
+  redacted; it cannot be turned off (`redactEnabled` is ignored). Redaction covers
+  JSON and header forms of `x-api-key` and `authorization`, `Bearer` and `Basic`
+  credentials, and common key prefixes (`sk-…`, `sk-ant-…`, `sk-proj-…`,
+  `sk-amr-…`, `vela_ctrl_…`), e-mail addresses and IPv4 addresses. Custom patterns
+  are set in the config file
+  (`redactPatterns`, `redactReplacement`); the web UI does not edit them.
+- Bodies are kept for `settings.bodiesRetentionHours` (default 24, maximum
+  720). Old records are pruned on a schedule, not only when a new record arrives.
+- Turning `captureBodies` off empties the bodies log.
+- The request log keeps metadata only (model, account, status, latency, token
+  counts).
+- Export endpoints (`/api/export/*`) require admin authentication.
+
+## Other controls
+
+- **Upstream transports** have dial, TLS and idle timeouts. VPN egress fails
+  closed: an account whose tunnel is down is skipped instead of going out
+  directly. See `docs/adr/0002-vpn-docker-vs-netns.md`.
+- **Admin-supplied OpenVPN configs** are checked. Directives that run commands or
+  load code (`up`, `script-security`, `plugin`, and similar) are rejected, and
+  the VPN auth files are written with mode 0600.
+
+## Known limitations
+
+- Git history contains credentials that were committed before this cleanup.
+  The current tree does not contain them, but history still does. Rotating those
+  credentials and rewriting history are operator steps (see
+  `docs/runbook.md`, "Open items").
+- The web UI is a single-user admin console. There are no per-user admin roles.
+- Plaintext development mode stores keys in the clear. Use a password file on any
+  machine that is not single-user.
+
+## Reporting a vulnerability
+
+Please do not open a public issue or post keys, tokens or prompts anywhere.
+Send a report privately to the repository owner, with:
+
+- the version or commit (`git rev-parse HEAD`);
+- the steps to reproduce, using fake keys (for example `sk-test-…`);
+- the expected and the actual behaviour.
+
+You will get an acknowledgement, and a fix or a mitigation will follow in the
+next release notes (`CHANGELOG.md`). Please give time for a fix before you
+disclose publicly.

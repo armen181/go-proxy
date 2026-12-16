@@ -1,5 +1,5 @@
 // Entitlement (plan) memory for Command Code credentials, mirroring
-// codex-router's commandcode-plan.mjs (COPY_CODEX_ROUTER.md §4).
+// codex-router's commandcode-plan.mjs (docs/archive/COPY_CODEX_ROUTER.md §4).
 //
 // The gateway has two routes:
 //
@@ -24,6 +24,7 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +33,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
 )
 
 // planRecheck is how long a remembered entitlement decision is trusted before
@@ -54,6 +57,8 @@ type planEntry struct {
 type planCache struct {
 	mu   sync.Mutex
 	ents map[string]planEntry
+	// cats holds the plan's decoded /provider/v1/models list per fingerprint.
+	cats map[string]*Catalog
 }
 
 func newPlanCache() *planCache { return &planCache{ents: map[string]planEntry{}} }
@@ -88,6 +93,28 @@ func (pc *planCache) remember(key string, entitled bool) {
 	pc.mu.Unlock()
 }
 
+// rememberCatalog stores the plan's decoded model list for a key (never the
+// key itself). Empty catalogs are not stored.
+func (pc *planCache) rememberCatalog(key string, cat *Catalog) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if pc.cats == nil {
+		pc.cats = map[string]*Catalog{}
+	}
+	pc.cats[keyFingerprint(key)] = cat
+}
+
+// ProviderCatalog returns the model list the gateway reported on the last
+// successful /provider/v1/models check for key, or nil when none is known.
+func (c *CommandClient) ProviderCatalog(key string) *Catalog {
+	if c == nil || c.plan == nil {
+		return nil
+	}
+	c.plan.mu.Lock()
+	defer c.plan.mu.Unlock()
+	return c.plan.cats[keyFingerprint(key)]
+}
+
 // CheckEntitlement probes one Command Code credential against the plan-gated
 // /provider/v1/models endpoint and remembers the result:
 //
@@ -110,15 +137,21 @@ func (c *CommandClient) CheckEntitlement(ctx context.Context, key string) (entit
 	if err != nil {
 		return false, false // transient network error: don't remember
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	switch {
-	case resp.StatusCode == http.StatusOK:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	switch resp.StatusCode {
+	case http.StatusOK:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		// The 200 body is the plan's own model list: keep it (typed, tolerant)
+		// so the account's real catalog is visible per key. A body that does
+		// not decode is ignored; entitlement is still recorded.
+		if cat, err := DecodeCatalog(bytes.NewReader(body), config.ProviderCommandCode, nil); err == nil && len(cat.Models) > 0 {
+			c.plan.rememberCatalog(key, cat)
+		}
 		c.plan.remember(key, true)
 		return true, true
 
-	case resp.StatusCode == http.StatusForbidden:
+	case http.StatusForbidden:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		ue := ParseCommandError(resp, body)
 		if !IsPlanGatedError(ue) {
@@ -169,28 +202,4 @@ func (c *CommandClient) RememberNotEntitled(key string) {
 		return
 	}
 	c.plan.remember(key, false)
-}
-
-// planResetForTest shrinks the re-check window so tests can exercise the
-// window lapse without sleeping for hours.
-func (c *CommandClient) planResetForTest() {
-	if c.plan == nil {
-		return
-	}
-	c.plan.mu.Lock()
-	defer c.plan.mu.Unlock()
-	for k, e := range c.plan.ents {
-		e.checkedAt = time.Time{}
-		c.plan.ents[k] = e
-	}
-}
-
-// planLenForTest reports how many decisions are remembered (tests).
-func (c *CommandClient) planLenForTest() int {
-	if c == nil || c.plan == nil {
-		return 0
-	}
-	c.plan.mu.Lock()
-	defer c.plan.mu.Unlock()
-	return len(c.plan.ents)
 }

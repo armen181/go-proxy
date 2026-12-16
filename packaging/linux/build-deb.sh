@@ -25,7 +25,10 @@ STAGE_DIR="$SCRIPT_DIR/stage"
 
 PKG_NAME="goproxy"
 ARCH="amd64"
-VERSION="${GOPROXY_VERSION:-0.1.0}"
+# Package version: the VERSION file. The binaries get the scripts/version.sh
+# string (1.0.0 on the tag, 1.0.0-dev+<commit> elsewhere).
+VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
+BIN_VERSION="$("$REPO_ROOT/scripts/version.sh")"
 # Install layout: /usr/lib/goproxy/goproxyd + /usr/bin/goproxy + .desktop/icon.
 PKG_ROOT="usr/lib/goproxy"
 
@@ -52,20 +55,38 @@ fi
 log "building core (goproxyd, web UI embedded)..."
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/_build"
-( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$STAGE_DIR/_build/goproxyd" ./cmd/goproxyd )
+# CGO off: a static program, so it does not need the C library of this machine.
+( cd "$CORE_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Version=$BIN_VERSION" -o "$STAGE_DIR/_build/goproxyd" ./cmd/goproxyd )
+
+# The tray is a separate program (cgo). It is optional: without gtk+-3.0 and an
+# appindicator the package still installs the daemon.
+HAVE_TRAY=0
+TRAY_SHIM="$CORE_DIR/cmd/goproxy-tray/shim"
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0; then
+  tray_env=()
+  if ! pkg-config --exists ayatana-appindicator3-0.1; then
+    tray_env=(PKG_CONFIG_PATH="$TRAY_SHIM/pkgconfig" CGO_CFLAGS="-I$TRAY_SHIM/include")
+  fi
+  if ( cd "$CORE_DIR" && env "${tray_env[@]}" go build -trimpath -ldflags "-s -w -X main.Version=$BIN_VERSION" -o "$STAGE_DIR/_build/goproxy-tray" ./cmd/goproxy-tray ); then
+    HAVE_TRAY=1
+  else
+    log "tray build skipped (no tray deps); the package has the daemon only"
+  fi
+fi
 
 # --- 2. stage the daemon + script -----------------------------------------
 log "staging daemon..."
-mkdir -p "$STAGE_DIR/$PKG_ROOT"
+mkdir -p "$STAGE_DIR/$PKG_ROOT" "$STAGE_DIR/usr/bin"
 install -m 0755 "$STAGE_DIR/_build/goproxyd" "$STAGE_DIR/$PKG_ROOT/goproxyd"
-# Convenience wrapper so `goproxy` resolves.
-mkdir -p "$STAGE_DIR/usr/bin"
-ln -s "../lib/goproxy/goproxyd" "$STAGE_DIR/usr/bin/goproxy"
-# Management script (if present in repo root).
-if [[ -f "$REPO_ROOT/goproxy.sh" ]]; then
-  install -m 0755 "$REPO_ROOT/goproxy.sh" "$STAGE_DIR/$PKG_ROOT/goproxy.sh"
-  ln -s "../lib/goproxy/goproxy.sh" "$STAGE_DIR/usr/bin/goproxy.sh"
+if [[ "$HAVE_TRAY" == 1 ]]; then
+  install -m 0755 "$STAGE_DIR/_build/goproxy-tray" "$STAGE_DIR/$PKG_ROOT/goproxy-tray"
+  ln -s "../lib/goproxy/goproxy-tray" "$STAGE_DIR/usr/bin/goproxy-tray"
 fi
+# The commands: `goproxy start|stop|status|autostart on` (goproxy.sh), and the
+# bare daemon as `goproxyd`, which needs its options.
+install -m 0755 "$REPO_ROOT/goproxy.sh" "$STAGE_DIR/$PKG_ROOT/goproxy.sh"
+ln -s "../lib/goproxy/goproxy.sh" "$STAGE_DIR/usr/bin/goproxy"
+ln -s "../lib/goproxy/goproxyd" "$STAGE_DIR/usr/bin/goproxyd"
 rm -rf "$STAGE_DIR/_build"
 
 # .desktop entry + icon.
@@ -75,6 +96,15 @@ install -m 0644 "$SCRIPT_DIR/goproxy.desktop" \
 if [[ -f "$SCRIPT_DIR/icon.png" ]]; then
   install -m 0644 "$SCRIPT_DIR/icon.png" \
     "$STAGE_DIR/usr/share/icons/hicolor/256x256/apps/goproxy.png"
+fi
+if [[ "$HAVE_TRAY" == 1 ]]; then
+  # Tray menu entry, and the same entry as XDG autostart for the tray alone.
+  install -m 0644 "$SCRIPT_DIR/goproxy-tray.desktop" \
+    "$STAGE_DIR/usr/share/applications/goproxy-tray.desktop"
+  mkdir -p "$STAGE_DIR/etc/xdg/autostart"
+  sed 's/^X-GNOME-Autostart-enabled=false/X-GNOME-Autostart-enabled=true/' "$SCRIPT_DIR/goproxy-tray.desktop" \
+    > "$STAGE_DIR/etc/xdg/autostart/goproxy-tray.desktop"
+  chmod 0644 "$STAGE_DIR/etc/xdg/autostart/goproxy-tray.desktop"
 fi
 
 # --- 3. dpkg-deb ----------------------------------------------------------
@@ -88,12 +118,13 @@ Section: utils
 Priority: optional
 Architecture: $ARCH
 Installed-Size: $SIZE
+Depends: curl, procps
+Suggests: libgtk-3-0t64 | libgtk-3-0, libayatana-appindicator3-1
 Maintainer: GoProxy <noreply@example.invalid>
-Description: OpenCode Go subscription proxy (web UI at http://127.0.0.1:4881)
- Go daemon (goproxyd) proxies opencode traffic to opencode.ai/zen/go with
- automatic account failover on quota exhaustion. The embedded web UI
- (http://127.0.0.1:4881/) shows live quotas and configuration — no desktop
- app is required.
+Description: proxy and account manager for AI coding tools
+ GoProxy keeps several accounts and providers behind one address and uses the
+ next one when a quota runs out. Start it with "goproxy start" and open
+ http://127.0.0.1:4881/ in a browser.
 EOF
 
 rm -rf "$OUT_DIR"
@@ -110,7 +141,8 @@ else
   scratch="$OUT_DIR/_scratch"
   mkdir -p "$scratch"
   printf '2.0\n' > "$scratch/debian-binary"
-  tar -czf "$scratch/control.tar.gz" --owner=0 --group=0 -C "$STAGE_DIR" DEBIAN/control
+  # dpkg wants ./control at the top of this archive, not DEBIAN/control.
+  tar -czf "$scratch/control.tar.gz" --owner=0 --group=0 -C "$STAGE_DIR/DEBIAN" ./control
   tar -czf "$scratch/data.tar.gz" --owner=0 --group=0 -C "$STAGE_DIR" --exclude=DEBIAN .
   ar rcs "$DEB" "$scratch/debian-binary" "$scratch/control.tar.gz" "$scratch/data.tar.gz"
   rm -rf "$scratch"
@@ -120,4 +152,7 @@ fi
 log "done → $DEB"
 log "install with: sudo dpkg -i $OUT_DIR/goproxy_${VERSION}_${ARCH}.deb"
 log "install paths: /usr/lib/goproxy/goproxyd, /usr/bin/goproxy, /usr/share/applications/goproxy.desktop"
+if [[ "$HAVE_TRAY" == 1 ]]; then
+  log "tray: /usr/bin/goproxy-tray (autostart: /etc/xdg/autostart/goproxy-tray.desktop)"
+fi
 log "web UI: http://127.0.0.1:4881/ (after starting goproxyd; see goproxy.sh)"

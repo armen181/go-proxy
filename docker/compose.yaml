@@ -1,0 +1,40 @@
+# GoProxy in a container. Start: docker/goproxy-docker.sh up
+#
+# Network: host networking, so Remote PCs see GoProxy's real LAN address and
+# VPN containers publish on the host's loopback. For a bridge network instead,
+# see docs/docker.md ("Bridge network variant").
+#
+# Health check: none on purpose. Each check runs a command inside the container
+# and writes to the SD card or disk on a schedule, which wears
+# an SD card. Check the daemon with: docker/goproxy-docker.sh logs
+name: goproxy
+
+services:
+  goproxy:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: core
+    image: goproxy:local
+    restart: unless-stopped
+    network_mode: host
+    # Only /data (./data next to this file) is writable. /tmp is a tmpfs.
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ./data:/data
+    # First start reads GOPROXY_ADMIN_PASSWORD from .env. Later starts ignore it.
+    env_file:
+      - path: .env
+        required: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Docker's own log is capped: 2 files of 1 MB each.
+    logging:
+      driver: local
+      options:
+        max-size: "1m"
+        max-file: "2"

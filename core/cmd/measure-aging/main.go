@@ -82,7 +82,7 @@ func measureLog(path string, opts aging.Options) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var agg aging.Stats
 	agedRecords := 0

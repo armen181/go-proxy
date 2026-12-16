@@ -1,0 +1,64 @@
+# GoProxy release files. Runs only when a version tag (v1.0.0) is pushed, never
+# for a push to a branch such as main.
+#
+# Checks that the tag is v<VERSION>, runs the tests, builds every release file
+# with scripts/release.sh (Linux archives, .deb, Docker images, SHA256SUMS) and
+# keeps them as an artifact of this run. It publishes nothing: a person creates
+# the GitHub release (docs/runbook.md, "Release").
+
+name: release files
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout (full history, for the tag)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check that the tag is v<VERSION>
+        shell: bash
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "tag $GITHUB_REF_NAME does not match VERSION $version (expected v$version)" >&2
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Install tray build dependencies (the .deb contains the tray)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev
+
+      - name: Tests
+        working-directory: core
+        run: go test -count=1 ./...
+
+      - name: Set up Docker buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the release files
+        run: bash scripts/release.sh
+
+      - name: Keep the release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: goproxy-release-${{ github.ref_name }}
+          path: dist/*
+          if-no-files-found: error

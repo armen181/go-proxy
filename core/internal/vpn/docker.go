@@ -9,6 +9,8 @@ package vpn
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net"
@@ -17,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +47,10 @@ type DockerManager struct {
 	status    map[string]*Status
 	logger    *log.Logger
 	globalVPN *config.GlobalVPNConfig
+	// container is set when the daemon runs in the GoProxy image
+	// (GOPROXY_CONTAINER=1). The host's /data is then not visible to the
+	// docker daemon, so the account files are copied in with docker cp.
+	container bool
 	// execFn allows tests to stub docker invocations (nil = real exec).
 	execFn func(ctx context.Context, args ...string) ([]byte, error)
 }
@@ -58,10 +65,45 @@ func NewDockerManager(dir string, logger *log.Logger) *DockerManager {
 		logger = log.New(os.Stderr, "vpn-docker: ", log.LstdFlags)
 	}
 	return &DockerManager{
-		dir:    dir,
-		status: make(map[string]*Status),
-		logger: logger,
+		dir:       dir,
+		status:    make(map[string]*Status),
+		logger:    logger,
+		container: os.Getenv("GOPROXY_CONTAINER") == "1",
 	}
+}
+
+// startContainerLocked creates and starts the VPN container and returns the
+// docker output (the container id). Outside the GoProxy image the account dir
+// is bind-mounted read-only at /ovpn. Inside it the files are copied with
+// docker cp before start, straight from the account dir (no temp file).
+func (m *DockerManager) startContainerLocked(ctx context.Context, name, vpnDir string) ([]byte, error) {
+	if !m.container {
+		return m.dockerExec(ctx, "run", "-d",
+			"--name", name,
+			"--cap-add=NET_ADMIN",
+			"--device", "/dev/net/tun",
+			"-p", "127.0.0.1:0:1080",
+			"-v", vpnDir+":/ovpn:ro",
+			dockerImage)
+	}
+	out, err := m.dockerExec(ctx, "create",
+		"--name", name,
+		"--cap-add=NET_ADMIN",
+		"--device", "/dev/net/tun",
+		"-p", "127.0.0.1:0:1080",
+		dockerImage)
+	if err != nil {
+		return out, err
+	}
+	if cpOut, err := m.dockerExec(ctx, "cp", vpnDir+"/.", name+":/ovpn"); err != nil {
+		_, _ = m.dockerExec(ctx, "rm", "-f", name)
+		return cpOut, fmt.Errorf("copy vpn files into %s: %w", name, err)
+	}
+	if startOut, err := m.dockerExec(ctx, "start", name); err != nil {
+		_, _ = m.dockerExec(ctx, "rm", "-f", name)
+		return startOut, fmt.Errorf("start %s: %w", name, err)
+	}
+	return out, nil
 }
 
 // SetGlobalVPN updates the global VPN config (copy). Thread-safe.
@@ -81,13 +123,6 @@ func (m *DockerManager) GlobalVPNEnabled() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.globalVPN != nil && m.globalVPN.Enabled
-}
-
-// SetExecFn overrides docker command execution (for tests).
-func (m *DockerManager) SetExecFn(fn func(ctx context.Context, args ...string) ([]byte, error)) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.execFn = fn
 }
 
 func (m *DockerManager) dockerExec(ctx context.Context, args ...string) ([]byte, error) {
@@ -115,6 +150,7 @@ func dockerIsInactiveState(state string) bool {
 //   - Global VPN enabled: Active = Enabled && State not rate-limited/invalid (ignores per-account VPN flag),
 //     capped at 3 sorted by ID, each gets a distinct Nord hostname via GetRecommendedHostnames.
 //   - Legacy per-account: Active = Enabled && VPN.Enabled && State not rate-limited/invalid.
+//
 // At most 3 active; overflow disabled with Error="max 3 tunnels - disabled", sorted by ID.
 //
 // Global mode fetches Nord hosts + ovpns OUTSIDE the manager lock so the
@@ -335,11 +371,31 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 	return errMax
 }
 
+// vpnIDPattern bounds account ids used as directory names.
+var vpnIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// dirFor returns base/id for a per-account VPN directory and refuses any id
+// that could escape base (separators, dots, empty).
+func dirFor(base, id string) (string, error) {
+	if !vpnIDPattern.MatchString(id) {
+		return "", fmt.Errorf("vpn: invalid account id %q", id)
+	}
+	joined := filepath.Join(base, id)
+	rel, err := filepath.Rel(base, joined)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("vpn: account dir %q escapes %q", id, base)
+	}
+	return joined, nil
+}
+
 func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPNAccountRef) error {
 	if ref.VPN == nil {
 		return fmt.Errorf("vpn config nil for account %s", ref.ID)
 	}
-	vpnDir := filepath.Join(m.dir, ref.ID)
+	vpnDir, err := dirFor(m.dir, ref.ID)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(vpnDir, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", vpnDir, err)
 	}
@@ -357,8 +413,17 @@ func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPN
 		_ = os.Remove(authPath)
 	}
 
+	// The secret is written into vpnDir, which is mounted at /ovpn, so the
+	// container's entrypoint can enable tinyproxy Basic auth from it.
+	_, hadSecret, err := ensureProxySecret(vpnDir)
+	if err != nil {
+		return err
+	}
+
 	name := containerNameFor(ref.ID)
-	if m.containerRunningLocked(ctx, name) {
+	// A running container is reused only if it was created with authentication.
+	// One created before the secret existed runs an open proxy and is replaced.
+	if hadSecret && m.containerRunningLocked(ctx, name) {
 		st := m.getOrCreateLocked(ref.ID)
 		st.AccountID = ref.ID
 		st.Provider = string(ref.Provider)
@@ -377,15 +442,7 @@ func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPN
 	}
 	_ = m.removeContainerLocked(ctx, ref.ID)
 
-	args := []string{"run", "-d",
-		"--name", name,
-		"--cap-add=NET_ADMIN",
-		"--device", "/dev/net/tun",
-		"-p", "127.0.0.1:0:1080",
-		"-v", vpnDir + ":/ovpn:ro",
-		dockerImage,
-	}
-	out, err := m.dockerExec(ctx, args...)
+	out, err := m.startContainerLocked(ctx, name, vpnDir)
 	if err != nil {
 		return fmt.Errorf("docker run %s: %s: %w", name, strings.TrimSpace(string(out)), err)
 	}
@@ -433,7 +490,7 @@ func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPN
 				m.logger.Printf("vpn-docker: %s AUTH_FAILED detected (%s), retrying once after 3.5s", name, tmp.Error)
 				_ = m.removeContainerLocked(ctx, ref.ID)
 				time.Sleep(3500 * time.Millisecond)
-				retryOut, retryErr := m.dockerExec(ctx, "run", "-d", "--name", name, "--cap-add=NET_ADMIN", "--device", "/dev/net/tun", "-p", "127.0.0.1:0:1080", "-v", vpnDir+":/ovpn:ro", dockerImage)
+				retryOut, retryErr := m.startContainerLocked(ctx, name, vpnDir)
 				if retryErr == nil {
 					cid2 := strings.TrimSpace(string(retryOut))
 					if cid2 == "" {
@@ -649,7 +706,51 @@ func (m *DockerManager) getOrCreateLocked(id string) *Status {
 	return st
 }
 
-// ProxyURLForAccount returns the HTTP proxy URL for an account's VPN container, if active.
+// proxyUser is the Basic-auth user the container's tinyproxy requires.
+const proxyUser = "goproxy"
+
+// proxySecretFile is the per-container tinyproxy secret inside the account's
+// VPN dir (mode 0600, mounted read-only into the container at /ovpn).
+const proxySecretFile = "proxy.secret"
+
+// ensureProxySecret loads the container's proxy secret from vpnDir, creating a
+// random one (0600) when absent. It reports whether the secret already existed.
+// A container created before authentication existed has no secret, so the
+// caller recreates it.
+func ensureProxySecret(vpnDir string) (string, bool, error) {
+	p := filepath.Join(vpnDir, proxySecretFile)
+	if b, err := os.ReadFile(p); err == nil {
+		if v := strings.TrimSpace(string(b)); v != "" {
+			return v, true, nil
+		}
+	}
+	raw := make([]byte, 24)
+	if _, err := rand.Read(raw); err != nil {
+		return "", false, fmt.Errorf("vpn proxy secret: %w", err)
+	}
+	secret := hex.EncodeToString(raw)
+	if err := os.WriteFile(p, []byte(secret+"\n"), 0o600); err != nil {
+		return "", false, fmt.Errorf("write proxy secret %s: %w", p, err)
+	}
+	return secret, false, nil
+}
+
+// RedactURL returns u for logs with any credentials replaced by xxxxx.
+func RedactURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	c := *u
+	if c.User != nil {
+		c.User = url.UserPassword(c.User.Username(), "xxxxx")
+	}
+	return c.String()
+}
+
+// ProxyURLForAccount returns the authenticated HTTP proxy URL for an account's
+// VPN container, if the cached status says it is up. It never calls docker, so
+// the per-request path has no subprocess cost. A tunnel with no secret is
+// reported unavailable rather than handed out unauthenticated.
 func (m *DockerManager) ProxyURLForAccount(accountID string) (*url.URL, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -657,14 +758,19 @@ func (m *DockerManager) ProxyURLForAccount(accountID string) (*url.URL, bool) {
 	if !ok || !st.Enabled || !st.Connected || st.ProxyURL == "" {
 		return nil, false
 	}
-	m.refreshOneLocked(context.Background(), accountID, st)
-	if !st.Connected || st.ProxyURL == "" {
-		return nil, false
-	}
 	u, err := url.Parse(st.ProxyURL)
 	if err != nil || u.Host == "" {
 		return nil, false
 	}
+	b, err := os.ReadFile(filepath.Join(m.dir, accountID, proxySecretFile))
+	if err != nil {
+		return nil, false
+	}
+	secret := strings.TrimSpace(string(b))
+	if secret == "" {
+		return nil, false
+	}
+	u.User = url.UserPassword(proxyUser, secret)
 	return u, true
 }
 
@@ -762,7 +868,7 @@ func fetchIPViaProxy(ctx context.Context, proxyURL *url.URL) string {
 	if err != nil {
 		return ""
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	buf := make([]byte, 64)
 	n, _ := resp.Body.Read(buf)
 	ip := strings.TrimSpace(string(buf[:n]))
@@ -786,18 +892,6 @@ func (m *DockerManager) List() map[string]Status {
 
 // GetStatus returns a snapshot of statuses (compat with Manager.GetStatus).
 func (m *DockerManager) GetStatus() map[string]Status { return m.List() }
-
-// StatusFor returns status for one account with liveness check.
-func (m *DockerManager) StatusFor(accountID string) (Status, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	st, ok := m.status[accountID]
-	if !ok {
-		return Status{AccountID: accountID}, false
-	}
-	m.refreshOneLocked(context.Background(), accountID, st)
-	return *st, true
-}
 
 // waitForHealthyLocked waits up to timeout for the container to become healthy
 // (Running && tun0 up). Called between container starts inside SyncAccounts while
@@ -823,30 +917,6 @@ func (m *DockerManager) waitForHealthyLocked(ctx context.Context, accountID stri
 		time.Sleep(500 * time.Millisecond)
 	}
 	m.logger.Printf("vpn-docker: %s waitForHealthy timed out after %s, proceeding to next", name, timeout)
-}
-
-// Health reports container health (running + tun0).
-func (m *DockerManager) Health(ctx context.Context, accountID string) error {
-	m.mu.Lock()
-	st, ok := m.status[accountID]
-	if ok && !st.Connected {
-		m.mu.Unlock()
-		return fmt.Errorf("container not running: %s", st.Error)
-	}
-	m.mu.Unlock()
-	name := containerNameFor(accountID)
-	out, err := m.dockerExec(ctx, "inspect", "--format", "{{.State.Running}}", name)
-	if err != nil {
-		return fmt.Errorf("inspect %s: %w", name, err)
-	}
-	if strings.TrimSpace(string(out)) != "true" {
-		return fmt.Errorf("container %s not running", name)
-	}
-	out2, err := m.dockerExec(ctx, "exec", name, "ip", "link", "show", "tun0")
-	if err != nil {
-		return fmt.Errorf("tun0 not found in %s: %s: %w", name, strings.TrimSpace(string(out2)), err)
-	}
-	return nil
 }
 
 // Close kills all VPN containers.

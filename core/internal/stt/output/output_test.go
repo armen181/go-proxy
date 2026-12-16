@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writeFake creates an executable shell script in dir and returns its path.
@@ -126,5 +127,24 @@ func TestDeliverTypeAndClipboard(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(clipOut); strings.TrimSpace(string(b)) != "hello" {
 		t.Fatalf("clipboard = %q", b)
+	}
+}
+
+// TestOutputCommandTimeout: a hung ydotool must not hang the tray; Paste gives
+// up well before the 10 s the fake binary would take.
+func TestOutputCommandTimeout(t *testing.T) {
+	dir := t.TempDir()
+	writeFake(t, dir, "ydotool", "sleep 10")
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("XDG_RUNTIME_DIR", "")
+
+	start := time.Now()
+	err := Paste(PasteCtrlV)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("Paste with a hung ydotool returned nil")
+	}
+	if elapsed > 6*time.Second {
+		t.Fatalf("Paste took %v, want a timeout within 6s", elapsed)
 	}
 }

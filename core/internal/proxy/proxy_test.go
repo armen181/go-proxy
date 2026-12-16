@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +28,9 @@ import (
 type zenMock struct {
 	t       *testing.T
 	usageBy map[string]string // key → usage JSON
+	// modelsFixture names a file under core/testdata served at /v1/models.
+	// Empty means models.json.
+	modelsFixture string
 	// chatBy maps key → chat endpoint behavior: status + body.
 	chatBy map[string]zenResult
 	mu     sync.Mutex
@@ -38,6 +40,9 @@ type zenMock struct {
 	// bodies records the last request body per endpoint (for upstream
 	// verification, e.g. M4 redaction must not touch the forwarded body).
 	bodies map[string][]byte
+	// allBodies records every inference request body in arrival order
+	// (all attempts, not only the last one).
+	allBodies []string
 }
 
 type zenResult struct {
@@ -45,6 +50,10 @@ type zenResult struct {
 	body   string
 	// headers added to error responses
 	extraHeaders map[string]string
+	// delay holds the reply back (cancelled with the request).
+	delay time.Duration
+	// gate holds the reply back until it is closed (cancelled with the request).
+	gate chan struct{}
 }
 
 const successBody = `{"id":"chatcmpl-test","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hello from zen"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`
@@ -70,7 +79,11 @@ func newZenMock(t *testing.T) *zenMock {
 func (z *zenMock) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
-		data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "models.json"))
+		name := z.modelsFixture
+		if name == "" {
+			name = "models.json"
+		}
+		data, err := os.ReadFile(filepath.Join("..", "..", "testdata", name))
 		if err != nil {
 			z.t.Fatalf("read models fixture: %v", err)
 		}
@@ -99,6 +112,20 @@ func (z *zenMock) handler() http.Handler {
 		z.capturedAuth[r.URL.Path] = append(z.capturedAuth[r.URL.Path], key)
 		z.mu.Unlock()
 		res, ok := z.chatBy[key]
+		if ok && res.delay > 0 {
+			select {
+			case <-time.After(res.delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if ok && res.gate != nil {
+			select {
+			case <-res.gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":{"type":"AuthError","message":"Missing API key."}}`))
@@ -112,6 +139,7 @@ func (z *zenMock) handler() http.Handler {
 			b, _ := io.ReadAll(r.Body)
 			z.mu.Lock()
 			z.bodies[r.URL.Path] = b
+			z.allBodies = append(z.allBodies, r.URL.Path+" "+string(b))
 			z.mu.Unlock()
 		}
 		w.WriteHeader(res.status)
@@ -196,7 +224,7 @@ func setupServer(t *testing.T, srv *Server) *httptest.Server {
 	return ts
 }
 
-func doChat(t *testing.T, url, body string) *http.Response {
+func doChat(t testing.TB, url, body string) *http.Response {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, url+"/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -369,13 +397,16 @@ func TestIntegrationBudgetExceeded(t *testing.T) {
 	}}})
 	srv.opts.Users = userReg
 
-	// Seed the request log with spend for u1 in the current month (at the cap).
-	if err := st.Log.Append(store.RequestRecord{
+	// Seed spend for u1 in the current month (at the cap). The budget reads
+	// the durable usage ledger, which every finished request feeds.
+	seed := store.RequestRecord{
 		Time: time.Now().Add(-time.Hour), Model: "deepseek-v4-flash", UserID: "u1",
 		UserName: "Budgeted", Status: 200, EstimatedCost: 10.0,
-	}); err != nil {
+	}
+	if err := st.Log.Append(seed); err != nil {
 		t.Fatalf("seed log: %v", err)
 	}
+	st.Ledger.Add(seed)
 
 	ts := setupServer(t, srv)
 
@@ -928,6 +959,8 @@ func TestIntegrationModelAccessAllowed(t *testing.T) {
 // TestIntegrationModelAccessUnknownUser verifies requests without a matching
 // (enabled) user token route normally — model access control only applies to
 // attributed users.
+// With an enabled API user the proxy requires auth (S1/S6): a request with no
+// user key is refused before routing and never reaches the upstream.
 func TestIntegrationModelAccessUnknownUser(t *testing.T) {
 	z := newZenMock(t)
 	z.usageBy["sk-a"] = usageOK
@@ -948,182 +981,11 @@ func TestIntegrationModelAccessUnknownUser(t *testing.T) {
 	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("unattributed request status = %d, want 200 (normal routing)", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unattributed request status = %d, want 401 (auth required)", resp.StatusCode)
 	}
-	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
-		t.Fatalf("upstream not called for unattributed request")
-	}
-}
-
-// settingsWithCache returns DefaultSettings with the response cache enabled
-// and a small size cap (test isolation between cache-enabled cases).
-func settingsWithCache() config.Settings {
-	s := config.DefaultSettings()
-	s.ResponseCache = true
-	s.ResponseCacheMaxMB = 1
-	return s
-}
-
-// TestIntegrationCacheNonStreamingHit verifies M1 end to end: a non-streaming
-// request is served upstream the first time (1 call), the response is cached,
-// and the identical second request is served from the cache (0 extra calls,
-// status 200, CacheHit=true in the request log, zero tokens).
-func TestIntegrationCacheNonStreamingHit(t *testing.T) {
-	z := newZenMock(t)
-	z.usageBy["sk-a"] = usageOK
-	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody, extraHeaders: map[string]string{"Content-Type": "application/json"}}
-
-	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
-	srv, _, st, _ := buildProxy(t, z, accts, nil, settingsWithCache())
-	ts := setupServer(t, srv)
-
-	reqBody := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"stream":false}`
-
-	// First request: upstream.
-	resp := doChat(t, ts.URL, reqBody)
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("first status = %d: %s", resp.StatusCode, body)
-	}
-	if !strings.Contains(string(body), "hello from zen") {
-		t.Fatalf("first response missing upstream body: %s", body)
-	}
-	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
-		t.Fatalf("first request upstream calls = %d, want 1", z.callsFor("/v1/chat/completions:sk-a"))
-	}
-
-	// Second (identical) request: served from cache, no upstream call.
-	resp2 := doChat(t, ts.URL, reqBody)
-	body2, _ := io.ReadAll(resp2.Body)
-	resp2.Body.Close()
-	if resp2.StatusCode != 200 {
-		t.Fatalf("second status = %d: %s", resp2.StatusCode, body2)
-	}
-	if string(body2) != string(body) {
-		t.Fatalf("cached response differs from upstream: %q vs %q", body2, body)
-	}
-	if h := resp2.Header.Get("X-GoProxy-Cache"); h != "hit" {
-		t.Fatalf("X-GoProxy-Cache = %q, want hit", h)
-	}
-	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
-		t.Fatalf("cache hit still called upstream: %d calls", z.callsFor("/v1/chat/completions:sk-a"))
-	}
-
-	// Request log: first = upstream (tokens), second = cache hit (no tokens).
-	recs, err := st.Log.Recent(0)
-	if err != nil {
-		t.Fatalf("request log: %v", err)
-	}
-	if len(recs) != 2 {
-		t.Fatalf("request log len = %d, want 2", len(recs))
-	}
-	hit := recs[0]
-	if !hit.CacheHit {
-		t.Fatalf("second record not marked CacheHit: %+v", hit)
-	}
-	if hit.Status != 200 || hit.Error != "" {
-		t.Fatalf("cache hit record wrong: %+v", hit)
-	}
-	if hit.Tokens != (store.Tokens{}) {
-		t.Fatalf("cache hit must have zero tokens: %+v", hit.Tokens)
-	}
-	miss := recs[1]
-	if miss.CacheHit {
-		t.Fatalf("first record marked CacheHit: %+v", miss)
-	}
-	if miss.Status != 200 {
-		t.Fatalf("first record status = %d, want 200", miss.Status)
-	}
-}
-
-// TestIntegrationCacheStreamingNeverCached verifies streaming requests always
-// hit upstream — the streaming path is untouched (M1 safety rule).
-func TestIntegrationCacheStreamingNeverCached(t *testing.T) {
-	z := newZenMock(t)
-	z.usageBy["sk-a"] = usageOK
-	sse := "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\ndata: [DONE]\n\n"
-	z.chatBy["sk-a"] = zenResult{status: 200, body: sse, extraHeaders: map[string]string{"Content-Type": "text/event-stream"}}
-
-	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
-	srv, _, _, _ := buildProxy(t, z, accts, nil, settingsWithCache())
-	ts := setupServer(t, srv)
-
-	reqBody := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"stream":true}`
-	resp := doChat(t, ts.URL, reqBody)
-	_, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("first stream status = %d", resp.StatusCode)
-	}
-	resp = doChat(t, ts.URL, reqBody)
-	_, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("second stream status = %d", resp.StatusCode)
-	}
-	if z.callsFor("/v1/chat/completions:sk-a") != 2 {
-		t.Fatalf("streaming requests must never be cached: %d upstream calls, want 2", z.callsFor("/v1/chat/completions:sk-a"))
-	}
-}
-
-// TestIntegrationCacheToolCallsNeverCached verifies a non-streaming 200 JSON
-// response carrying tool_calls is excluded from the M1 cache: the second
-// identical request must hit upstream again instead of being replayed.
-func TestIntegrationCacheToolCallsNeverCached(t *testing.T) {
-	z := newZenMock(t)
-	z.usageBy["sk-a"] = usageOK
-	toolBody := `{"id":"chatcmpl-tool","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Berlin\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
-	z.chatBy["sk-a"] = zenResult{status: 200, body: toolBody, extraHeaders: map[string]string{"Content-Type": "application/json"}}
-
-	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
-	srv, _, _, _ := buildProxy(t, z, accts, nil, settingsWithCache())
-	ts := setupServer(t, srv)
-
-	reqBody := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"weather in Berlin"}],"stream":false}`
-
-	// Both identical requests must reach upstream — the tool-call response
-	// must never be cached.
-	for i := 0; i < 2; i++ {
-		resp := doChat(t, ts.URL, reqBody)
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != 200 {
-			t.Fatalf("request %d status = %d: %s", i+1, resp.StatusCode, body)
-		}
-		if h := resp.Header.Get("X-GoProxy-Cache"); h == "hit" {
-			t.Fatalf("request %d served from cache, want upstream", i+1)
-		}
-	}
-	if z.callsFor("/v1/chat/completions:sk-a") != 2 {
-		t.Fatalf("tool-call response must never be cached: %d upstream calls, want 2", z.callsFor("/v1/chat/completions:sk-a"))
-	}
-}
-
-// TestIntegrationCacheDisabledNeverCached verifies the cache is off by default:
-// identical non-streaming requests both hit upstream.
-func TestIntegrationCacheDisabledNeverCached(t *testing.T) {
-	z := newZenMock(t)
-	z.usageBy["sk-a"] = usageOK
-	z.chatBy["sk-a"] = zenResult{status: 200, body: successBody}
-
-	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
-	srv, _, _, _ := buildProxy(t, z, accts, nil, config.DefaultSettings())
-	ts := setupServer(t, srv)
-
-	reqBody := `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`
-	resp := doChat(t, ts.URL, reqBody)
-	_, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	resp = doChat(t, ts.URL, reqBody)
-	_, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if z.callsFor("/v1/chat/completions:sk-a") != 2 {
-		t.Fatalf("cache disabled must forward every request: %d upstream calls, want 2", z.callsFor("/v1/chat/completions:sk-a"))
-	}
-	if resp.Header.Get("X-GoProxy-Cache") == "hit" {
-		t.Fatalf("cache disabled served a cached response")
+	if z.callsFor("/v1/chat/completions:sk-a") != 0 {
+		t.Fatalf("upstream called for an unauthenticated request")
 	}
 }
 
@@ -1482,107 +1344,6 @@ func TestIntegrationToolResultAgingDisabledSetting(t *testing.T) {
 	}
 	if got := z.lastBody("/v1/chat/completions"); got != reqBody {
 		t.Fatalf("explicit-off: upstream body changed:\n got %s\nwant %s", got, reqBody)
-	}
-}
-
-// flakyUpstream closes the connection before headers for the first `fails`
-// requests, then serves a normal chat completion — simulating transient
-// transport resets.
-type flakyUpstream struct {
-	fails    int32
-	attempts atomic.Int32
-}
-
-func (f *flakyUpstream) handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := f.attempts.Add(1)
-		if n <= f.fails {
-			hj, ok := w.(http.Hijacker)
-			if !ok {
-				panic("no hijacker")
-			}
-			conn, _, err := hj.Hijack()
-			if err == nil {
-				conn.Close()
-			}
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(successBody))
-	})
-}
-
-// TestTransportRetrySameAccount: transient connection resets before response
-// headers are retried on the SAME account (up to twice) instead of burning an
-// account switch — the turn succeeds and exactly fails+1 upstream attempts
-// were made.
-func TestTransportRetrySameAccount(t *testing.T) {
-	flaky := &flakyUpstream{fails: 2}
-	upSrv := httptest.NewServer(flaky.handler())
-	t.Cleanup(upSrv.Close)
-
-	client := upstream.NewWithClient(upSrv.URL, &http.Client{})
-	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
-	cfg := config.New()
-	cfg.Accounts = accts
-	cfg.Settings = config.DefaultSettings()
-	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(client, nil)
-	reg.ApplyConfig(cfg)
-	rtr := router.New()
-	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
-	st, err := store.New(t.TempDir())
-	if err != nil {
-		t.Fatalf("store: %v", err)
-	}
-	t.Cleanup(func() { st.Close() })
-	srv := New(Options{Accounts: reg, Router: rtr, Client: client, Store: st, Bus: NewEventBus(), Live: live.Get})
-	ts := setupServer(t, srv)
-
-	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("status = %d, want 200 after transport retries: %s", resp.StatusCode, body)
-	}
-	if got := flaky.attempts.Load(); got != 3 {
-		t.Fatalf("upstream attempts = %d, want 3 (2 resets + 1 success)", got)
-	}
-}
-
-// TestTransportRetryExhausted: when every attempt resets, the client gets a
-// 502 after the bounded retries (3 attempts total, then failure).
-func TestTransportRetryExhausted(t *testing.T) {
-	flaky := &flakyUpstream{fails: 100}
-	upSrv := httptest.NewServer(flaky.handler())
-	t.Cleanup(upSrv.Close)
-
-	client := upstream.NewWithClient(upSrv.URL, &http.Client{})
-	accts := []config.Account{{ID: "acct-a", Name: "A", Key: "sk-a", Enabled: true}}
-	cfg := config.New()
-	cfg.Accounts = accts
-	cfg.Settings = config.DefaultSettings()
-	live := config.NewLiveConfig(cfg)
-	reg := accounts.NewRegistry(client, nil)
-	reg.ApplyConfig(cfg)
-	rtr := router.New()
-	rtr.Rebuild(reg, cfg.Routing, cfg.Settings.SwitchThreshold)
-	st, err := store.New(t.TempDir())
-	if err != nil {
-		t.Fatalf("store: %v", err)
-	}
-	t.Cleanup(func() { st.Close() })
-	srv := New(Options{Accounts: reg, Router: rtr, Client: client, Store: st, Bus: NewEventBus(), Live: live.Get})
-	ts := setupServer(t, srv)
-
-	resp := doChat(t, ts.URL, `{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}`)
-	_, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502 after exhausted transport retries", resp.StatusCode)
-	}
-	if got := flaky.attempts.Load(); got != 3 {
-		t.Fatalf("upstream attempts = %d, want 3 (initial + 2 retries)", got)
 	}
 }
 

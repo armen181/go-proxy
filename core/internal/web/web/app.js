@@ -9,6 +9,20 @@
 
   var loginScreen, appShell, viewEl, navItems, toastStack, modalRoot;
 
+  // One-line summary of a POST /api/actions/refresh-models reply: the model
+  // count per provider, with any provider's own error appended.
+  function catalogRefreshSummary(res) {
+    var parts = [];
+    var names = [['opencode', 'OpenCode'], ['open-design', 'Open-Design'], ['commandcode', 'Command Code']];
+    names.forEach(function (n) {
+      var p = (res && res[n[0]]) || {};
+      var part = n[1] + ' ' + (p.models || 0);
+      if (p.error) part += ' (' + p.error + ')';
+      parts.push(part);
+    });
+    return 'Catalog refreshed: ' + parts.join(', ');
+  }
+
   // ------------------------------------------------------------------
   // Toasts
   // ------------------------------------------------------------------
@@ -28,12 +42,39 @@
   // ------------------------------------------------------------------
   // Modal + confirm helpers
   // ------------------------------------------------------------------
+  // openModals is the stack of open dialogs; Escape closes the top-most one.
+  var openModals = [];
+  // Keyboard activation for role="button" elements (KPI cards, sortable
+  // headers, clickable rows): Enter and Space behave like a click.
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    var t = e.target;
+    if (!t || !t.getAttribute || t.getAttribute('role') !== 'button') return;
+    if (t.tagName === 'BUTTON' || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return;
+    e.preventDefault();
+    t.click();
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' || !openModals.length) return;
+    e.preventDefault();
+    var top = openModals[openModals.length - 1];
+    if (top.canDismiss && !top.canDismiss()) return;
+    top.close();
+  });
+
   function openModal(title, bodyEl, opts) {
     opts = opts || {};
+    var opener = document.activeElement;
+    // dismissible: false only keeps a click beside the dialog from closing it.
+    // locked (setDismissible(false)) keeps it open until its own button closes it.
+    var locked = false;
     var overlay = document.createElement('div');
     overlay.className = 'modal-backdrop';
     var box = document.createElement('div');
     box.className = 'modal';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
     if (opts.width) box.style.width = opts.width;
     var header = document.createElement('div');
     header.className = 'modal-header';
@@ -69,14 +110,33 @@
     overlay.appendChild(box);
     modalRoot.appendChild(overlay);
 
-    function closeModal() { overlay.remove(); }
-    closeBtn.addEventListener('click', closeModal);
-    if (opts.dismissible !== false) {
-      overlay.addEventListener('click', function (e) {
-        if (e.target === overlay) closeModal();
-      });
+    var entry = null;
+    function closeModal() {
+      if (entry === null) return;
+      entry = null;
+      openModals = openModals.filter(function (m) { return m.close !== closeModal; });
+      overlay.remove();
+      if (opts.onClose) opts.onClose();
+      // Return focus to whatever opened the dialog, if it is still on the page.
+      if (opener && opener.focus && document.body.contains(opener)) opener.focus();
     }
-    return { close: closeModal, overlay: overlay, body: bodyWrap };
+    entry = { close: closeModal };
+    entry.canDismiss = function () { return !locked; };
+    openModals.push(entry);
+    closeBtn.addEventListener('click', function () { if (!locked) closeModal(); });
+    overlay.addEventListener('click', function (e) {
+      if (e.target === overlay && opts.dismissible !== false && !locked) closeModal();
+    });
+    closeBtn.focus();
+    // setDismissible(false) keeps the dialog open until its own button closes it
+    // (Escape, the close button and a click beside it are then ignored).
+    return {
+      close: closeModal, overlay: overlay, body: bodyWrap,
+      setDismissible: function (v) {
+        locked = !v;
+        closeBtn.hidden = locked;
+      }
+    };
   }
 
   function confirmDialog(msg, opts) {
@@ -110,9 +170,13 @@
   function registerView(name, render) { views[name] = render; }
 
   var CURRENT_VIEW = null;
+  // The pages behind the phone tab bar's "More" tab (the rest of the drawer).
+  var MORE_VIEWS = ['accounts', 'routing', 'models', 'settings'];
 
   function currentRoute() {
-    var h = location.hash.replace(/^#\/?/, '');
+    var h = location.hash.replace(/^#\/?/, '').split('?')[0];
+    // #machines/<id> is the Remote PC page of the machines view.
+    if (h.indexOf('machines/') === 0) h = 'machines';
     // hasOwnProperty guard: #/constructor etc. would otherwise resolve to a
     // prototype function.
     if (!Object.prototype.hasOwnProperty.call(views, h)) return 'dashboard';
@@ -124,14 +188,34 @@
     var render = views[name];
     if (!render) name = 'dashboard';
     CURRENT_VIEW = name;
+    if (term && location.hash !== term.hash) termDispose();
     // The statistics auto-refresh timer only runs while the view is active.
     if (name !== 'statistics') stopStatsRefresh();
     if (name !== 'sessions') stopSessionsRefresh();
+    if (name !== 'dashboard') stopDashTimer();
+    if (name !== 'machines') stopMachinesTimer();
     navItems.forEach(function (item) {
       var active = item.getAttribute('data-view') === name;
       item.classList.toggle('active', active);
       item.setAttribute('aria-current', active ? 'page' : 'false');
+      if (active) {
+        var topTitle = $('#topbar-title');
+        if (topTitle) topTitle.textContent = item.querySelector('.nav-label').textContent;
+      }
     });
+    // Phone tab bar: the current tab is marked; "More" is marked when the
+    // current page is one of the drawer's own pages.
+    $$('#tabbar .tab-item[data-view]').forEach(function (tab) {
+      var on = tab.getAttribute('data-view') === name;
+      tab.classList.toggle('active', on);
+      if (on) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current');
+    });
+    var more = $('#tab-more');
+    if (more) {
+      var moreOn = MORE_VIEWS.indexOf(name) >= 0;
+      more.classList.toggle('active', moreOn);
+      if (moreOn) more.setAttribute('aria-current', 'page'); else more.removeAttribute('aria-current');
+    }
     // The fadeUp animation runs only on real navigation (hash change, boot).
     // Data re-renders (the 2s stats refresh, SSE ticks) must NOT re-trigger
     // it — that caused the UI to blink on every state update.
@@ -146,11 +230,32 @@
     } catch (e) {
       viewEl.innerHTML = '<div class="error-state"><p>View error: ' + escapeHtml(String(e && e.message || e)) + '</p></div>';
     }
+    markTitleDup();
+  }
+
+  // Phone: the top bar already shows the page title, so the view's own heading
+  // (and its sub line) is hidden when it says the same thing (mobile.css).
+  function markTitleDup() {
+    var h = $('#view .view-header h2');
+    var top = $('#topbar-title');
+    var same = !!(h && top && h.textContent.trim() === top.textContent.trim());
+    viewEl.classList.toggle('title-dup', same);
   }
 
   // ------------------------------------------------------------------
   // Topbar + nav state
   // ------------------------------------------------------------------
+  // Mobile nav drawer open state lives on #app-shell as a class (CSP-safe).
+  function setNavOpen(open) {
+    var shell = $('#app-shell');
+    if (!shell) return;
+    shell.classList.toggle('nav-open', !!open);
+    var btn = $('#nav-toggle');
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    var more = $('#tab-more');
+    if (more) more.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
   function updateTopbar() {
     var d = state.data;
     var dot = $('#topbar .status-dot');
@@ -178,21 +283,30 @@
       versionEl.textContent = '';
     }
 
-    // Helper endpoints next to the status line: agent skills + model catalog.
+    // Helper links next to the status line: agent skills, and the Models page
+    // of this web UI. The proxy speaks http, so the links use http unless the
+    // owner set a public URL; the host is the one this page was opened with.
     if (linksEl) {
       if (state.live && d) {
         var port = (d.settings && d.settings.proxyPort) || 4880;
-        var base = 'http://127.0.0.1:' + port;
+        var pubUrl = state.opencode && state.opencode.publicURL;
+        var host = location.hostname;
+        if (host.indexOf(':') >= 0) host = '[' + host + ']';
+        var base = pubUrl ? String(pubUrl).replace(/\/+$/, '') : 'http://' + host + ':' + port;
         var items = [
           ['/skills', 'Agent skills index (JSON)'],
           ['/skill.md', 'Agent skill: how to configure a coding agent'],
-          ['/llms.txt', 'llms.txt pointer'],
-          ['/v1/models', 'Merged model catalog (OpenAI-compatible)']
+          ['/llms.txt', 'llms.txt index'],
+          ['#/models', 'Models in this web UI']
         ];
         linksEl.innerHTML = items.map(function (it) {
+          if (it[0].charAt(0) === '#') {
+            return '<a class="status-link" href="' + escapeHtml(it[0]) + '" title="' + escapeHtml(it[1]) + '">' +
+              escapeHtml(it[0]) + '</a>';
+          }
           var url = base + it[0];
           return '<a class="status-link" href="' + escapeHtml(url) + '" target="_blank" rel="noopener" title="' +
-            escapeHtml(it[1] + ' \u2014 ' + url) + '">:' + port + it[0] + '</a>';
+            escapeHtml(it[1] + ' \u2014 ' + url) + '">' + escapeHtml(it[0]) + '</a>';
         }).join(' ');
       } else {
         linksEl.innerHTML = '';
@@ -229,6 +343,7 @@
   // Login / logout flow
   // ------------------------------------------------------------------
   function showLogin() {
+    termDispose();
     appShell.hidden = true;
     loginScreen.hidden = false;
     // Brand glyphs: the login clock and the rail logo are plain <span>s that
@@ -286,6 +401,34 @@
   }
 
   // ------------------------------------------------------------------
+  // Phone viewport: the visible height and the on-screen keyboard
+  // ------------------------------------------------------------------
+  // visualViewport gives the area above the keyboard. It goes to CSS custom
+  // properties on the root element (--vvh, --vvt, --kb): sheets and the
+  // terminal read them in mobile.css. A focused text field with the keyboard up
+  // sets kbd-open on the shell, which hides the tab bar.
+  function isTextField(el) {
+    if (!el || !el.tagName) return false;
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true;
+    if (el.tagName === 'INPUT') return !/^(checkbox|radio|range|button|submit|reset|file|color|hidden)$/.test(el.type);
+    return !!el.isContentEditable;
+  }
+
+  function syncVisualViewport() {
+    var vv = window.visualViewport;
+    if (vv && vv.scale > 1.05) return; // zoomed in with two fingers, no keyboard
+    var root = document.documentElement;
+    var h = vv ? vv.height : window.innerHeight;
+    var top = vv ? vv.offsetTop : 0;
+    var kb = Math.max(0, window.innerHeight - h - top);
+    root.style.setProperty('--vvh', Math.round(h) + 'px');
+    root.style.setProperty('--vvt', Math.round(top) + 'px');
+    root.style.setProperty('--kb', Math.round(kb) + 'px');
+    var shell = $('#app-shell');
+    if (shell) shell.classList.toggle('kbd-open', kb > 120 && isTextField(document.activeElement));
+  }
+
+  // ------------------------------------------------------------------
   // Boot
   // ------------------------------------------------------------------
   function boot() {
@@ -299,8 +442,30 @@
     // --- nav: click → hash ---
     navItems.forEach(function (item) {
       item.addEventListener('click', function () {
+        setNavOpen(false);
         location.hash = '#/' + item.getAttribute('data-view');
       });
+    });
+
+    // --- mobile drawer (≤768px): hamburger, backdrop, Escape ---
+    $('#nav-toggle').addEventListener('click', function () {
+      setNavOpen(!$('#app-shell').classList.contains('nav-open'));
+    });
+    $('#nav-backdrop').addEventListener('click', function () { setNavOpen(false); });
+    // --- phone tab bar: "More" opens the same drawer ---
+    $('#tab-more').addEventListener('click', function () {
+      setNavOpen(!$('#app-shell').classList.contains('nav-open'));
+    });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', syncVisualViewport);
+      window.visualViewport.addEventListener('scroll', syncVisualViewport);
+    }
+    window.addEventListener('resize', syncVisualViewport);
+    document.addEventListener('focusin', syncVisualViewport);
+    document.addEventListener('focusout', function () { setTimeout(syncVisualViewport, 50); });
+    syncVisualViewport();
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && $('#app-shell').classList.contains('nav-open')) setNavOpen(false);
     });
 
     // --- collapse toggle (localStorage) ---
@@ -336,7 +501,7 @@
         if (res && res.session) {
           if (res.mustChangePassword) {
             api.setSession(res.session);
-            return showForceChangeModal(username, res.session);
+            return showForceChangeModal(username, res.session, password);
           }
           api.setSession(res.session);
           // Remember the username so the next login screen prefills it.
@@ -383,7 +548,11 @@
     // --- api hooks ---
     api.onUnauthorized = onUnauthorized;
     api.onUnreachable = onUnreachable;
+    api.onPasswordChangeRequired = function () {
+      showForceChangeModal(localStorage.getItem('goproxy.user') || '', api.getSession(), '');
+    };
     state.toast = toast;
+    state.onSignin = signinToast;
 
     // --- state subscription: rerender current view + topbar ---
     // Two update modes (no more full-page flicker on every SSE event):
@@ -424,7 +593,7 @@
     }
 
     // --- hash router ---
-    window.addEventListener('hashchange', function () { renderView(true); });
+    window.addEventListener('hashchange', function () { setNavOpen(false); renderView(true); });
 
     // --- boot: session check ---
     if (api.getSession()) {
@@ -451,25 +620,36 @@
     }
   }
 
-  function showForceChangeModal(username, session) {
+  // forceChangeOpen guards against stacking the modal when several calls get
+  // the 403 at once.
+  var forceChangeOpen = false;
+
+  // showForceChangeModal asks for a new password before anything else works.
+  // currentPassword is prefilled when the user just typed it at login.
+  function showForceChangeModal(username, session, currentPassword) {
+    if (forceChangeOpen) return Promise.resolve(false);
+    forceChangeOpen = true;
     var holder = document.createElement('div');
     holder.innerHTML =
-      '<p class="confirm-text" style="margin-bottom:12px">Default password detected. You must change it before continuing.</p>' +
-      '<div class="field"><input type="password" id="force-current" class="field-input" value="admin" hidden></div>' +
-      '<div class="field"><label class="field-label">New password</label><input type="password" id="force-new" class="field-input" placeholder="At least 8 characters, not \'admin\'" autocomplete="new-password"></div>' +
+      '<p class="confirm-text mb-12">Your password must be changed before you can continue.</p>' +
+      '<div class="field"><label class="field-label">Current password</label><input type="password" id="force-current" class="field-input" value="' + escapeHtml(currentPassword || '') + '" autocomplete="current-password"></div>' +
+      '<div class="field"><label class="field-label">New password</label><input type="password" id="force-new" class="field-input" placeholder="At least 12 characters, not \'admin\'" autocomplete="new-password"></div>' +
       '<div class="field"><label class="field-label">Confirm new password</label><input type="password" id="force-confirm" class="field-input" placeholder="Repeat new password" autocomplete="new-password"></div>' +
       '<div class="field-error" id="force-error" hidden></div>';
-    var m = openModal('Change default password', holder, { dismissible: false, width: '420px' });
+    var m = openModal('Change password', holder, { dismissible: false, width: '420px' });
     var errEl = $('#force-error', holder);
     function submitForceChange() {
       var np = $('#force-new', holder).value;
       var cp = $('#force-confirm', holder).value;
+      var curPw = $('#force-current', holder).value;
       errEl.hidden = true;
-      if (!np || np.length < 8) { errEl.textContent = 'New password must be at least 8 characters.'; errEl.hidden = false; return Promise.resolve(false); }
+      if (!curPw) { errEl.textContent = 'Enter your current password.'; errEl.hidden = false; return Promise.resolve(false); }
+      if (!np || np.length < 12) { errEl.textContent = 'New password must be at least 12 characters.'; errEl.hidden = false; return Promise.resolve(false); }
       if (np === 'admin') { errEl.textContent = 'New password must not be \'admin\'.'; errEl.hidden = false; return Promise.resolve(false); }
       if (np !== cp) { errEl.textContent = 'Passwords do not match.'; errEl.hidden = false; return Promise.resolve(false); }
-      return api.post('/api/auth/change-password', { currentPassword: 'admin', newPassword: np }).then(function () {
+      return api.post('/api/auth/change-password', { currentPassword: curPw, newPassword: np }).then(function () {
         m.close();
+        forceChangeOpen = false;
         localStorage.setItem('goproxy.user', username);
         $('#login-password').value = '';
         return state.refresh().then(function () { state.connect(); showApp(); toast('Password changed', 'success'); });
@@ -575,7 +755,7 @@
   // ------------------------------------------------------------------
   // Sessions: opencode sessions of the last 25 hours + "Pause in peak hours"
   // ------------------------------------------------------------------
-  var sessState = { data: null, timer: null, inflight: null, lastFetch: 0, open: {}, edit: null };
+  var sessState = { data: null, timer: null, inflight: null, lastFetch: 0, open: {}, edit: null, expanded: {} };
 
   function fetchSessions() {
     if (sessState.inflight) return sessState.inflight;
@@ -710,12 +890,41 @@
     return bits.join(' · ');
   }
 
+  function infoButtonHTML(s) {
+    return '<button class="sess-info" data-action="sess-info" data-sid="' + escapeHtml(s.id) +
+      '" title="Show full title" aria-label="Show full title">\u24D8</button>';
+  }
+
+  // sessionCompactHTML is one row for an idle session (details on demand).
+  function sessionCompactHTML(s, st, applies) {
+    return '<div class="card sess-card is-compact">' +
+      '<div class="sess-compact">' +
+      '<div class="sess-name" title="' + escapeHtml(s.id) + '">' + escapeHtml(s.name) + '</div>' + infoButtonHTML(s) +
+      '<span class="sess-compact-meta muted">' + escapeHtml((s.model ? s.model + ' \u00b7 ' : '') + 'last active ' + timeAgo(s.lastSeen)) + '</span>' +
+      '<span class="badge ' + st.cls + '">' + escapeHtml(st.text) + '</span>' +
+      '<label class="sess-switch sess-switch-only" title="Pause in peak hours"><span class="switch"><input type="checkbox" data-sess-pause="' + escapeHtml(s.id) + '"' +
+      (s.pausePeak ? ' checked' : '') + (applies ? '' : ' disabled') + ' aria-label="Pause in peak hours"><span class="track"></span></span></label>' +
+      '<button class="btn btn-ghost btn-sm sess-details" data-action="sess-toggle" data-sid="' + escapeHtml(s.id) + '">' +
+      icon('chevron-down', 14) + ' Details</button>' +
+      '</div></div>';
+  }
+
+  // defaultsRowHTML is the switch for new sessions (under the peak strip).
+  function defaultsRowHTML(d) {
+    var on = !!(d && d.pauseNewSessions);
+    return '<div class="card sess-defaults"><label class="sess-switch"><span class="switch"><input type="checkbox" data-sess-default' +
+      (on ? ' checked' : '') + '><span class="track"></span></span>' +
+      '<span><strong>Pause new sessions in peak hours</strong><br><span class="muted">New opencode sessions start with Pause in peak hours on. ' +
+      'You can still change each session.</span></span></label></div>';
+  }
+
   function sessionsBodyHTML(d) {
     d = d || {};
     var list = d.sessions || [];
     var p = d.peak || {};
     var html = peakStripHTML(p);
     if (d.enabled === false) return html + '<div class="empty-state"><h3>Session tracking is off</h3></div>';
+    html += defaultsRowHTML(d.defaults);
     var byId = {};
     list.forEach(function (s) { byId[s.id] = s; });
     var kids = {};
@@ -740,8 +949,13 @@
       else if (s.waiting) hint = 'Waiting now; opencode continues by itself at ' + localHM(new Date(hrs.windowEnd)) + '.';
       else if (s.pausePeak && hrs.active) hint = 'Pause hours now \u2014 the next request will wait until ' + localHM(new Date(hrs.windowEnd)) + '.';
       else hint = 'During its pause hours opencode waits and continues by itself afterwards \u2014 no need to type \u201ccontinue\u201d.';
+      var idleCard = st.text === 'Idle';
+      if (idleCard && !sessState.expanded[s.id] && !(sessState.edit && sessState.edit.id === s.id)) {
+        html += sessionCompactHTML(s, st, applies);
+        return;
+      }
       html += '<div class="card sess-card' + (s.waiting ? ' is-waiting' : '') + (s.blocked ? ' is-blocked' : '') + '">' +
-        '<div class="sess-head"><div class="sess-name" title="' + escapeHtml(s.id) + '">' + escapeHtml(s.name) + '</div>' +
+        '<div class="sess-head"><div class="sess-name" title="' + escapeHtml(s.id) + '">' + escapeHtml(s.name) + '</div>' + infoButtonHTML(s) +
         '<span class="badge ' + st.cls + '">' + escapeHtml(st.text) + '</span></div>' +
         '<div class="sess-meta muted">' + escapeHtml(sessionStats(s)) + '</div>' +
         '<div class="sess-controls">' +
@@ -751,6 +965,7 @@
         '<div class="sess-actions">' +
         (s.waiting ? '<button class="btn btn-secondary btn-sm" data-action="sess-resume" data-sid="' + escapeHtml(s.id) + '">Resume now</button>' : '') +
         (s.blocked ? '<button class="btn btn-secondary btn-sm" data-action="cg-unblock" data-sid="' + escapeHtml(s.id) + '">Unblock</button>' : '') +
+        (idleCard ? '<button class="btn btn-ghost btn-sm" data-action="sess-toggle" data-sid="' + escapeHtml(s.id) + '">Collapse</button>' : '') +
         '</div></div>' + pauseHoursLine(s, hrs);
       if (subs.length) {
         var open = !!sessState.open[s.id];
@@ -785,6 +1000,60 @@
       cb.disabled = false;
       toast('Could not change the setting', 'error');
     });
+  });
+
+  document.addEventListener('change', function (e) {
+    var cb = e.target;
+    if (!cb || !cb.hasAttribute || !cb.hasAttribute('data-sess-default')) return;
+    var on = cb.checked;
+    cb.disabled = true;
+    api.put('/api/sessions/defaults', { pauseNewSessions: on }).then(function () {
+      toast(on ? 'New sessions will start paused in peak hours' : 'New sessions will not start paused', 'success');
+      return fetchSessions().then(function () { paintSessions(true); });
+    }).catch(function () {
+      cb.checked = !on;
+      cb.disabled = false;
+      toast('Could not change the setting', 'error');
+    });
+  });
+
+  // showSessionInfo opens the full title, first prompt and facts of a session.
+  function showSessionInfo(sid) {
+    var s = ((sessState.data && sessState.data.sessions) || []).filter(function (x) { return x.id === sid; })[0];
+    if (!s) return;
+    var holder = document.createElement('div');
+    holder.className = 'sess-info-body';
+    var rows = [];
+    if (s.title) rows.push(['Title', s.title, false]);
+    rows.push(['First prompt', s.firstPromptFull || s.firstPrompt || '\u2014', true]);
+    rows.push(['Model', s.model || '\u2014', false]);
+    rows.push(['Session ID', s.id, false]);
+    rows.push(['First seen', s.firstSeen ? new Date(s.firstSeen).toLocaleString() : '\u2014', false]);
+    rows.forEach(function (r) {
+      var row = document.createElement('div');
+      row.className = 'sess-info-row';
+      var k = document.createElement('div');
+      k.className = 'sess-info-key muted';
+      k.textContent = r[0];
+      var v = document.createElement('div');
+      v.className = 'sess-info-val' + (r[2] ? ' sess-info-prompt' : '');
+      v.textContent = r[1];
+      row.appendChild(k);
+      row.appendChild(v);
+      holder.appendChild(row);
+    });
+    openModal(s.name || 'Session', holder, { width: '640px' });
+  }
+
+  document.addEventListener('click', function (e) {
+    var el = e.target.closest && e.target.closest('[data-action="sess-info"],[data-action="sess-toggle"]');
+    if (!el) return;
+    e.preventDefault();
+    var sid = el.getAttribute('data-sid');
+    if (el.getAttribute('data-action') === 'sess-info') { showSessionInfo(sid); return; }
+    sessState.expanded[sid] = !sessState.expanded[sid];
+    readHoursEditor();
+    paintSessions(true);
   });
 
   document.addEventListener('click', function (e) {
@@ -887,6 +1156,7 @@
   }
 
   function openHoursEditor(sid) {
+    sessState.expanded[sid] = true;
     var s = ((sessState.data && sessState.data.sessions) || []).filter(function (x) { return x.id === sid; })[0];
     var hrs = (s && s.pauseHours) || {};
     var e = { id: sid, mode: hrs.custom ? 'custom' : 'default', from: '10:00', to: '14:00', days: ['mon', 'tue', 'wed', 'thu', 'fri'] };
@@ -967,6 +1237,17 @@
       (peakTxt ? ' <span class="muted">· ' + escapeHtml(peakTxt) + '</span>' : '') + '</span><span class="sess-summary-go">Open →</span></a>';
   }
 
+  // warningsBannerInner renders the daemon's startup warnings (for example a
+  // bind that fell back to loopback because no auth is configured). An empty
+  // list renders nothing.
+  function warningsBannerInner(d) {
+    var list = (d && d.warnings) || [];
+    if (!list.length) return '';
+    return '<div class="warn-banner" role="alert"><div class="warn-title">' + icon('alert', 16) +
+      '<span>Attention needed</span></div>' +
+      list.map(function (m) { return '<p class="warn-line">' + escapeHtml(m) + '</p>'; }).join('') + '</div>';
+  }
+
   function renderDashboard(d) {
     var accounts0 = (d && d.accounts) || [];
     var preferred = (d && d.routing && d.routing.preferred) || '';
@@ -979,10 +1260,11 @@
     var html = '<div class="view-header">' +
       '<div><h2>Dashboard</h2>' +
       '<p class="view-sub">Live quota overview for your provider accounts</p></div>' +
-      '<div class="view-actions" style="gap:8px">' +
-      '<select class="field-select" id="dash-preferred" title="Preferred account for un-pinned models" style="min-width:180px">' + prefOptions + '</select>' +
-      '<button class="btn btn-secondary" id="dash-recheck"><span>' + icon('refresh', 15) + '</span> Re-check</button>' +
-      '</div></div>';
+      '<div class="view-actions dash-actions">' +
+      '<select class="field-select dash-pref" id="dash-preferred" title="Preferred account for un-pinned models">' + prefOptions + '</select>' +
+      '<button class="btn btn-secondary dash-recheck" id="dash-recheck"><span>' + icon('refresh', 15) + '</span> Re-check</button>' +
+      '</div></div>' +
+      '<div id="dash-warnings">' + warningsBannerInner(d) + '</div>';
 
     if (!state.live) {
       return html + '<div class="error-state"><div class="error-icon">' + icon('alert', 26) + '</div>' +
@@ -992,6 +1274,7 @@
 
     html += '<div id="cg-banner">' + cacheGuardBannerInner(d) + '</div>';
     html += '<div id="sess-summary">' + sessionsSummaryHTML(d) + '</div>';
+    html += '<div class="today-strip" id="dash-today">' + todayStripInner(dashToday.data) + '</div>';
 
     var accounts = (d && d.accounts) || [];
     if (!accounts.length && !((d && d.groups) || []).length) {
@@ -1026,8 +1309,7 @@
       });
       html += '</div>';
     }
-    html += '<div class="card routing-summary"><span class="muted">' +
-      icon('split', 16) + ' ' + escapeHtml(state.routingSummary(d)) + '</span></div>';
+    html += '<div class="card routing-summary" id="dash-routing">' + dashRoutingHTML(d) + '</div>';
 
     // Live line (Phase 4): the last ~6 proxied requests, animated.
     html += '<div class="card live-card"><div class="card-header">' +
@@ -1051,39 +1333,112 @@
     return html;
   }
 
+  // dashRoutingHTML is the routing line: the existing routing wording, the
+  // account that will serve the next un-pinned request (estimated from the
+  // state snapshot) and a link to the Routing view.
+  function dashRoutingHTML(d) {
+    var next = nextAccountFor(d);
+    var nextHTML = '';
+    if (next && next.name) {
+      nextHTML = ' <span class="routing-next">Next request \u2192 <strong>' + escapeHtml(next.name) + '</strong>' +
+        (next.provider ? ' <span class="muted">(' + escapeHtml(next.provider) + ')</span>' : '') +
+        (next.note ? ' <span class="muted">' + escapeHtml(next.note) + '</span>' : '') + '</span>';
+    } else if (next) {
+      nextHTML = ' <span class="routing-next muted">' + escapeHtml(next.note) + '</span>';
+    }
+    return icon('split', 16) + ' <span class="routing-text">' + escapeHtml(state.routingSummary(d)) + '.</span>' +
+      nextHTML + ' <a class="routing-link" href="#/routing">Open Routing \u2192</a>';
+  }
+
+  // nextAccountFor estimates which account serves the next un-pinned request,
+  // mirroring the router's flat order: the preferred account first, then the
+  // global order. Strict pass = healthy and under the switch threshold; the
+  // fallback pass accepts an over-threshold account that is not hard-limited.
+  // Returns null when it cannot be known from the state.
+  function nextAccountFor(d) {
+    var r = d && d.routing;
+    if (!r) return null;
+    if (r.paused) return { name: '', note: 'routing is paused, requests are refused' };
+    var groups = (d.groups || []).filter(function (g) { return g.enabled && !g.paused; });
+    if (groups.length) return { name: '', note: 'depends on the model (provider groups decide)' };
+    var accs = d.accounts || [];
+    var byId = {};
+    accs.forEach(function (a) { byId[a.id] = a; });
+    var chain = [];
+    var seen = {};
+    var push = function (id) { if (byId[id] && !seen[id]) { seen[id] = true; chain.push(byId[id]); } };
+    if (r.preferred) push(r.preferred);
+    (r.order || []).forEach(push);
+    accs.forEach(function (a) { push(a.id); });
+    var hardOff = function (a) {
+      if (!a.enabled || a.invalid || a.noApiAccess) return true;
+      if (a.cooldownUntil && Date.parse(a.cooldownUntil) > Date.now()) return true;
+      return false;
+    };
+    var pick = null, soft = false;
+    for (var i = 0; i < chain.length && !pick; i++) {
+      var a = chain[i];
+      if (hardOff(a) || a.state === 'rate-limited') continue;
+      if (a.quotaAdvisory || a.state === 'ok' || a.state === 'unknown' || !a.state) pick = a;
+    }
+    if (!pick) {
+      for (var j = 0; j < chain.length && !pick; j++) {
+        if (!hardOff(chain[j]) && chain[j].state !== 'rate-limited') { pick = chain[j]; soft = true; }
+      }
+    }
+    if (!pick) return { name: '', note: 'no account can serve right now (all out of quota or benched)' };
+    var prov = pick.provider === 'commandcode' ? 'Command Code' : (pick.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go');
+    return { name: pick.name, provider: prov, note: soft ? '(over the switch threshold)' : '' };
+  }
+
   // liveRow renders one request line. The first row is the newest — it gets
   // the slide+fade enter animation when the request count changes.
   function liveRow(r, i) {
-    var ok = r.status >= 200 && r.status < 400;
-    var account = accountName(r);
-    var line = '<span class="live-lat">' + escapeHtml(FMT.latency(r.latencyMs)) + '</span> ' +
-      '<span class="live-model">' + escapeHtml(state.bareModel(r.model || '\u2014')) + '</span>' +
-      ' \u2192 <span class="live-acct">' + escapeHtml(account) + '</span> ' +
-      '<span class="live-mark ' + (ok ? 'ok' : 'err') + '">' + (ok ? '\u2713' : '\u2717') + '</span>' +
-      ' <span class="live-status">(' + escapeHtml(String(r.status)) + ')</span>';
+    var code = Number(r.status) || 0;
+    var ok = code >= 200 && code < 400;
+    var cancelled = code === 499;
+    var pillCls = ok ? 'st-ok' : (cancelled ? 'st-cancel' : 'st-err');
+    var pillTxt = String(r.status || '—') + (cancelled ? ' cancelled' : '');
+    var iso = r.time ? String(r.time) : '';
+    var line = '<span class="live-ago" data-ago="' + escapeHtml(iso) + '">' + escapeHtml(agoText(iso)) + '</span>' +
+      '<span class="st-pill ' + pillCls + '">' + escapeHtml(pillTxt) + '</span>' +
+      '<span class="live-model">' + escapeHtml(state.bareModel(r.model || '—')) + '</span>' +
+      ' → <span class="live-acct">' + escapeHtml(accountName(r)) + '</span>' +
+      ' <span class="live-lat">' + escapeHtml(FMT.latency(r.latencyMs)) + '</span>';
     var bits = [];
     if (r.tokens && (r.tokens.input || r.tokens.output)) {
-      var tokTxt = FMT.compact(r.tokens.input || 0) + ' in / ' + FMT.compact(r.tokens.output || 0) + ' out';
-      if (r.tokens.cached) tokTxt += ' \u00b7 ' + FMT.compact(r.tokens.cached) + ' cached';
-      bits.push('<span class="live-tokens">' + escapeHtml(tokTxt) + '</span>');
+      var tok = 'in ' + FMT.compact(r.tokens.input || 0);
+      if (r.tokens.cached) tok += ' · cached ' + FMT.compact(r.tokens.cached);
+      tok += ' · out ' + FMT.compact(r.tokens.output || 0);
+      bits.push('<span class="live-tokens">' + escapeHtml(tok) + '</span>');
     }
     if (r.estimatedCost) {
-      bits.push('<span class="live-cost">\u00b7 ' + escapeHtml(FMT.money(r.estimatedCost)) + '</span>');
+      bits.push('<span class="live-cost">' + escapeHtml(FMT.money(r.estimatedCost)) + '</span>');
     }
-    line += bits.join(' ');
-    var badges = '';
-    if (r.mirrored) badges += '<span class="badge badge-deepPurple">mirror</span>';
-    if (r.replayId) badges += '<span class="badge badge-teal">replay</span>';
-    if (r.cacheHit) badges += '<span class="badge badge-blueGrey">cache</span>';
-    if (badges) line += ' ' + badges;
-    if (r.error) line += '<span class="live-err">' + escapeHtml(r.error) + '</span>';
+    if (r.replayId) bits.push('<span class="badge badge-teal">replay</span>');
+    if (bits.length) line += '<span class="live-meta">' + bits.join(' ') + '</span>';
+    if (r.error) line += '<div class="live-err">' + escapeHtml(r.error) + '</div>';
     return '<div class="live-row' + (i === 0 ? ' live-row-enter' : '') + '" data-key="' + escapeHtml(reqKey(r)) + '" data-i="' + i + '">' + line + '</div>';
+  }
+
+  // agoText renders an ISO timestamp as a relative age: "12 s ago", "3 min
+  // ago", "2 h ago", then the local date. Refreshed by dashTick.
+  function agoText(iso) {
+    var t = Date.parse(iso || '');
+    if (!isFinite(t)) return '—';
+    var s = Math.floor((Date.now() - t) / 1000);
+    if (s < 0) s = 0;
+    if (s < 5) return 'just now';
+    if (s < 60) return s + ' s ago';
+    if (s < 3600) return Math.floor(s / 60) + ' min ago';
+    if (s < 86400) return Math.floor(s / 3600) + ' h ago';
+    return new Date(t).toLocaleString();
   }
 
   // accountName resolves a request's accountId to the display name (fallback
   // to the raw id, then "unknown").
   function accountName(r) {
-    if (!r.accountId) return 'unknown';
+    if (!r.accountId) return '\u2014';
     var a = state.accountById(r.accountId);
     return (a && a.name) ? a.name : r.accountId;
   }
@@ -1116,9 +1471,7 @@
       '<span class="dlg-model">' + escapeHtml(state.bareModel(r.model || '\u2014')) + '</span>' +
       ' \u2192 <span class="dlg-acct">' + escapeHtml(accountName(r)) + '</span>';
     var badges = '';
-    if (r.mirrored) badges += '<span class="badge badge-deepPurple">mirror</span>';
     if (r.replayId) badges += '<span class="badge badge-teal">replay</span>';
-    if (r.cacheHit) badges += '<span class="badge badge-blueGrey">cache</span>';
     if (badges) html += ' ' + badges;
     var meta = [];
     meta.push(String(r.status));
@@ -1129,6 +1482,9 @@
       meta.push(tokTxt);
     }
     if (r.estimatedCost) meta.push(FMT.money(r.estimatedCost));
+    if (r.imagesShrunk) {
+      meta.push('Screenshots: ' + r.imagesShrunk + ' shrunk, ' + ((r.imageBytesSaved || 0) / 1e6).toFixed(1) + ' MB saved');
+    }
     html += ' <span class="dlg-meta">\u00b7 ' + meta.map(escapeHtml).join(' \u00b7 ') + '</span>';
     if (r.error) html += '<div class="dlg-err">' + escapeHtml(r.error) + '</div>';
     row.innerHTML = html;
@@ -1249,6 +1605,15 @@
     return '';
   }
 
+  // accountSlot wraps one part of an account card. Every card has the same
+  // six parts in the same order (head, key, bench, plan, tracked, bars), so
+  // the cards of a row share their track heights through subgrid. An empty
+  // part stays in place with no text and is hidden from screen readers.
+  function accountSlot(cls, inner) {
+    return '<div class="account-slot ' + cls + '"' + (inner ? '' : ' aria-hidden="true"') + '>' +
+      (inner || '') + '</div>';
+  }
+
   function accountCard(a, d) {
     var cls = 'account-card';
     var stateName = accountStatus(a);
@@ -1268,33 +1633,105 @@
     html += ' <span class="badge ' + providerCls + '">' + escapeHtml(providerLabel) + '</span>' + (vpnBadge ? ' ' + vpnBadge : '') + '</div>';
     html += '<span class="badge ' + statusBadgeCls(stateName) + '">' + escapeHtml(stateName) + '</span></div>';
     html += '<div class="account-key">' + escapeHtml(a.keyMasked || '') + '</div>';
-    html += benchLine(a);
-    html += controlPlanLine(a);
-    html += localUsageLine(a);
+    html += accountSlot('account-bench', benchLine(a));
+    html += accountSlot('account-plan', controlPlanLine(a));
+    html += accountSlot('account-tracked', localUsageLine(a));
 
-    // Three gauges (5-hour / Weekly / Monthly) for the subscription providers;
-    // Open-Design's control plane reports only the 5-hour and 7-day windows, so
-    // it gets two (the monthly ring would otherwise read as a fake 0%). With no
-    // control key the reading is unsupported: no rings, just the note.
+    // Usage bars per window (5-hour / Weekly / Monthly; Open-Design reports only
+    // the 5-hour and 7-day windows). Open-Design shows its control-plane credits;
+    // the other providers show percent of the $ allowance. With no control key
+    // the reading is unsupported: no bars, just the note.
     var gaugesUnsupported = a.provider === 'open-design' && a.quota && a.quota.unsupported;
-    if (!gaugesUnsupported) {
-      html += '<div class="gauge-row">';
-      var gaugeWindows = (a.provider === 'open-design') ? ['rolling', 'weekly'] : ['rolling', 'weekly', 'monthly'];
-      gaugeWindows.forEach(function (name) {
-        var win = state.quotaWindow(a, name);
-        var level = FMT.quotaLevel(win.percent, win.status);
-        var est = FMT.dollarEstimate(win, name);
-        html += '<div class="gauge-cell">';
-        html += '<div class="gauge-wrap" data-gauge="' + name + '" data-percent="' + escapeHtml(String(win.percent || 0)) + '"></div>';
-        html += '<div class="gauge-label">' + FMT.windowLabel(name) + '</div>';
-        html += '<div class="gauge-est">' + (est ? escapeHtml(est) : '<span class="muted">\u2014</span>') + '</div>';
-        html += '<div class="gauge-count">' + escapeHtml(FMT.countdown(win.resetsAt)) + '</div>';
-        html += '</div>';
-      });
-      html += '</div>';
-    }
+    html += accountSlot('account-bars', gaugesUnsupported ? '' : accountWindowsHTML(a));
     html += '</div>';
     return html;
+  }
+
+  // accountWindows lists an account's usage windows for the account card.
+  // Each entry: label, percent, used/limit in the provider's unit (credits for
+  // Open-Design control windows, else $ of the allowance), resetsAt, and
+  // known=false when the account has no reading yet.
+  function accountWindows(a) {
+    var names = (a.provider === 'open-design') ? ['rolling', 'weekly'] : ['rolling', 'weekly', 'monthly'];
+    var ctl = (a.quota && a.quota.control && a.quota.control.windows) || [];
+    return names.map(function (name) {
+      var win = state.quotaWindow(a, name);
+      var w = { name: name, label: FMT.windowLabel(name), unit: 'usd', percent: 0, used: 0, limit: 0, resetsAt: '', known: false, status: win.status };
+      var cw = null;
+      if (a.provider === 'open-design') {
+        var want = name === 'rolling' ? 18000 : 604800;
+        ctl.forEach(function (c) { if (c && c.durationSeconds === want) cw = c; });
+      }
+      if (cw && cw.limitCredits > 0) {
+        w.unit = 'credits';
+        w.used = Number(cw.usedCredits) || 0;
+        w.limit = Number(cw.limitCredits) || 0;
+        w.percent = Number(cw.percent) || 0;
+        w.resetsAt = cw.resetsAt || '';
+        w.known = true;
+      } else {
+        w.percent = Number(win.percent) || 0;
+        w.resetsAt = win.resetsAt || '';
+        if (a.provider === 'open-design') {
+          // Control windows missing: percent only (no credit total to show).
+          w.unit = 'percent';
+          w.known = !!cw || hasResetAt(w.resetsAt) || w.percent > 0;
+        } else {
+          var allow = FMT.effectiveAllowance(win, name);
+          w.limit = allow;
+          w.used = allow * w.percent / 100;
+          w.known = hasResetAt(w.resetsAt) || w.percent > 0;
+        }
+      }
+      return w;
+    });
+  }
+
+  // hasResetAt: a real reset timestamp (the zero time means "never polled").
+  function hasResetAt(iso) {
+    var t = Date.parse(iso || '');
+    return isFinite(t) && t > 0;
+  }
+
+  // accountWindowsHTML renders the usage bars: "used / limit" in the provider's
+  // unit, the bar, and "resets in …" (exact local time in the tooltip).
+  function accountWindowsHTML(a) {
+    var rows = accountWindows(a).map(function (w) {
+      if (!w.known) {
+        return '<div class="win-row win-unknown"><div class="win-head"><span class="win-label">' +
+          escapeHtml(w.label) + '</span><span class="win-val">no reading yet</span></div></div>';
+      }
+      var pct = Math.max(0, Math.min(100, w.percent));
+      var val;
+      if (w.unit === 'credits') val = FMT.compact(w.used) + ' / ' + FMT.compact(w.limit) + ' credits';
+      else if (w.unit === 'percent') val = Math.round(pct) + '%';
+      else val = usd(w.used) + ' / ' + usd(w.limit);
+      var lvl = FMT.quotaLevel(pct, w.status);
+      var reset = '';
+      if (hasResetAt(w.resetsAt)) {
+        reset = '<span class="win-reset" data-reset-at="' + escapeHtml(w.resetsAt) + '" title="' +
+          escapeHtml(new Date(w.resetsAt).toLocaleString()) + '">' + escapeHtml(FMT.countdown(w.resetsAt)) + '</span>';
+      }
+      return '<div class="win-row"><div class="win-head"><span class="win-label">' + escapeHtml(w.label) +
+        '</span><span class="win-val">' + escapeHtml(val) + '</span></div>' +
+        '<div class="win-bar"><div class="win-fill win-' + lvl + '" data-percent="' + escapeHtml(String(pct)) + '"></div></div>' +
+        '<div class="win-foot">' + reset + '<span class="win-pct">' + Math.round(pct) + '%</span></div></div>';
+    });
+    return '<div class="win-list">' + rows.join('') + '</div>';
+  }
+
+  // usd formats a dollar amount for a usage bar (no em-dash for zero).
+  function usd(x) {
+    var v = Number(x) || 0;
+    return '$' + (v % 1 === 0 ? v.toFixed(0) : v.toFixed(2));
+  }
+
+  // mountBars sets each .win-fill width from its data-percent. Width is set
+  // through the CSSOM (not a style attribute), which the CSP allows.
+  function mountBars(root) {
+    $$('.win-fill', root).forEach(function (el) {
+      el.style.width = (Number(el.getAttribute('data-percent')) || 0) + '%';
+    });
   }
 
   // benchLine shows an account the proxy took out of rotation after it
@@ -1364,7 +1801,7 @@
     // Aggregate windows: summed spend per window (total across members) plus
     // the max percent (most-loaded member — the switch-threshold view).
     var windows = ['rolling', 'weekly', 'monthly'];
-    var html = '<div class="' + cls + '" data-gid="' + escapeHtml(g.id) + '" data-action="grp-open" title="Show group members" style="cursor:pointer">';
+    var html = '<div class="' + cls + '" data-gid="' + escapeHtml(g.id) + '" data-action="grp-open" title="Show group members">';
     html += '<div class="account-head">' +
       '<div class="account-name-wrap"><span class="account-name">' + escapeHtml(g.name) + '</span> ' + chips + '</div>' +
       '<div class="account-head-right">' +
@@ -1467,8 +1904,9 @@
         if (grp) openGroupMembersPopup(grp);
       });
     });
-    // Mount gauges.
+    // Mount gauges and usage bars.
     $$('#view .gauge-wrap').forEach(mountGauge);
+    mountBars($('#view'));
   }
 
   // mountGauge renders one gauge SVG into a .gauge-wrap from its data-percent.
@@ -1528,6 +1966,11 @@
     if (cgb) {
       var cgh = cacheGuardBannerInner(d);
       if (cgb._fp !== cgh) { cgb._fp = cgh; cgb.innerHTML = cgh; }
+    }
+    var wb = $('#dash-warnings', viewEl);
+    if (wb) {
+      var wh = warningsBannerInner(d);
+      if (wb._fp !== wh) { wb._fp = wh; wb.innerHTML = wh; }
     }
     var grid = $('.account-grid', viewEl);
     var accs = (d && d.accounts) || [];
@@ -1599,17 +2042,19 @@
       fresh._fp = html;
       el.replaceWith(fresh);
       $$('.gauge-wrap', fresh).forEach(mountGauge);
+      mountBars(fresh);
     });
     patchLiveRows(d);
-    // Routing summary line (icon + text).
-    var rs = $('.routing-summary .muted', viewEl);
+    // Routing summary line (wording + next account).
+    var rs = $('#dash-routing', viewEl);
     if (rs) {
-      var sum = icon('split', 16) + ' ' + escapeHtml(state.routingSummary(d));
+      var sum = dashRoutingHTML(d);
       if (rs._fp !== sum) {
         rs._fp = sum;
         rs.innerHTML = sum;
       }
     }
+    patchTodayStrip();
     return true;
   }
 
@@ -1673,6 +2118,80 @@
     lastLiveCount = reqs.length;
   }
 
+  // ------------------------------------------------------------------
+  // Dashboard "Today" strip + timers. The strip reads GET /api/stats?hours=24
+  // at most every 15 s while the dashboard is visible; a 5 s tick keeps the
+  // relative times ("12 s ago", "resets in 2h 10m") current in place.
+  // ------------------------------------------------------------------
+  var dashToday = { data: null, at: 0, inflight: null, fp: '' };
+  var dashTimer = null;
+  var DASH_STATS_EVERY = 15000;
+
+  // todayStripInner renders the five 24 h tiles; each links to Statistics.
+  function todayStripInner(s) {
+    var v = s || null;
+    var tile = function (label, value, cls) {
+      return '<a class="today-tile' + (cls ? ' ' + cls : '') + '" href="#/statistics" title="Open Statistics">' +
+        '<span class="today-label">' + escapeHtml(label) + '</span>' +
+        '<span class="today-val">' + escapeHtml(value) + '</span></a>';
+    };
+    if (!v) {
+      return tile('Requests', '…') + tile('Tokens', '…') + tile('Failed', '…') +
+        tile('Speed', '…') + tile('Est. cost', '…');
+    }
+    var speed = (v.speedSamples > 0 && v.speedTps > 0) ? Math.round(v.speedTps) + ' tok/s' : '—';
+    return tile('Requests (24 h)', FMT.compact(v.totalRequests || 0)) +
+      tile('Tokens', FMT.compact(v.totalTokens || 0)) +
+      tile('Failed', FMT.compact(v.errorRequests || 0), (v.errorRequests || 0) > 0 ? 'today-bad' : '') +
+      tile('Speed', speed) +
+      tile('Est. cost', FMT.money(v.estimatedCost || 0));
+  }
+
+  // patchTodayStrip rewrites the strip only when its markup changed.
+  function patchTodayStrip() {
+    var el = $('#dash-today', viewEl);
+    if (!el) return;
+    var h = todayStripInner(dashToday.data);
+    if (el._fp !== h) { el._fp = h; el.innerHTML = h; }
+  }
+
+  // fetchToday loads the 24 h aggregate (shared while in flight).
+  function fetchToday() {
+    if (dashToday.inflight) return dashToday.inflight;
+    dashToday.at = Date.now();
+    var p = api.get('/api/stats', { query: { hours: 24 }, quiet: true }).then(function (r) {
+      dashToday.data = (r && r.stats) || dashToday.data;
+      if (CURRENT_VIEW === 'dashboard') patchTodayStrip();
+    }).catch(function () { /* keep the last values */ }).then(function () {
+      dashToday.inflight = null;
+    });
+    dashToday.inflight = p;
+    return p;
+  }
+
+  // dashTick refreshes relative times in place and fetches the 24 h stats at
+  // most every 15 s.
+  function dashTick() {
+    if (document.hidden || CURRENT_VIEW !== 'dashboard') return;
+    $$('.live-ago', viewEl).forEach(function (el) {
+      el.textContent = agoText(el.getAttribute('data-ago'));
+    });
+    $$('.win-reset', viewEl).forEach(function (el) {
+      el.textContent = FMT.countdown(el.getAttribute('data-reset-at'));
+    });
+    if (Date.now() - dashToday.at >= DASH_STATS_EVERY) fetchToday();
+  }
+
+  function startDashTimer() {
+    stopDashTimer();
+    dashTimer = setInterval(dashTick, 5000);
+    if (Date.now() - dashToday.at >= DASH_STATS_EVERY) fetchToday();
+  }
+
+  function stopDashTimer() {
+    if (dashTimer) { clearInterval(dashTimer); dashTimer = null; }
+  }
+
   // The live-row enter animation fires only when a NEW request arrives (the
   // request count grew); a plain re-render must not replay it.
   var lastLiveCount = 0;
@@ -1691,7 +2210,1871 @@
     }
     wireDashboard();
     stampDashboardCards(d); // fingerprints for the live patcher
+    startDashTimer();
   });
+
+  // ------------------------------------------------------------------
+  // Remote PCs (#machines and #machines/<id>): Linux and macOS computers
+  // GoProxy reaches over SSH. The API is core/internal/admin/machines.go.
+  // ------------------------------------------------------------------
+  // mach.lastCheck is the time of the last status check of any kind; the
+  // periodic check (settings.machineCheckSec) counts from it.
+  var mach = { list: null, publicKey: '', timer: null, inflight: false, pageBusy: false, lastCheck: 0,
+    page: null, job: null, jobTimer: null, revealed: null, usage: null, models: null };
+
+  function machineIdFromHash() {
+    var m = /^#\/?machines\/([^?\/]+)/.exec(location.hash);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  function machinePath(id, rest) {
+    return '/api/machines/' + encodeURIComponent(id) + (rest || '');
+  }
+
+  function machineAddress(v) { return v.user + '@' + v.host + ':' + v.port; }
+
+  // A PC needs attention while its host key is unconfirmed or has changed.
+  function machineNeedsKey(v) {
+    return !v.confirmed || !!(v.pendingKey && v.pendingKey.changed);
+  }
+
+  function machineFingerprint(v) {
+    if (v.pendingKey && v.pendingKey.fingerprint) return v.pendingKey.fingerprint;
+    return v.fingerprint || '';
+  }
+
+  function machineBadgeHTML(v) {
+    if (machineNeedsKey(v)) return '<span class="badge badge-amber">Not confirmed</span>';
+    var st = v.status || {};
+    if (!st.checked) return '<span class="badge badge-grey">Not checked yet</span>';
+    return st.online ? '<span class="badge badge-green">Online</span>' : '<span class="badge badge-red">Offline</span>';
+  }
+
+  function machineOSText(st) {
+    if (!st.os) return '—';
+    return [st.os, st.arch, st.osVersion].filter(Boolean).join(' ');
+  }
+
+  function machineOpencodeHTML(st) {
+    if (!st.online) return '<span class="muted">—</span>';
+    if (!st.opencodeVersion) return '<span class="muted">not installed</span>';
+    var h = '<span class="mono">' + escapeHtml(st.opencodeVersion) + '</span>';
+    if (st.opencodeTooOld) h += ' <span class="badge badge-amber">too old</span>';
+    else if (st.opencodeUntested) h += ' <span class="badge badge-amber">untested version</span>';
+    return h;
+  }
+
+  function machineCheckedText(st) {
+    return st.checked ? agoText(st.checked) : 'never';
+  }
+
+  // machineErrText turns a failed call into the text the owner reads. A device
+  // token gets 403 "web login required" on writes; that text is shown as is.
+  function machineErrText(e, fallback) {
+    if (e && e.status === 403) return "web login required: sign in with the web login to change Remote PCs.";
+    return (e && e.data && e.data.error) || fallback || 'Something went wrong. Try again.';
+  }
+
+  function machineField(id, label, type, value, placeholder) {
+    return '<div class="field"><label class="field-label" for="' + id + '">' + escapeHtml(label) + '</label>' +
+      '<input class="field-input" id="' + id + '" type="' + type + '" value="' + escapeHtml(value) + '"' +
+      (placeholder ? ' placeholder="' + escapeHtml(placeholder) + '"' : '') + '></div>';
+  }
+
+  function machineFact(label, valueHTML) {
+    return '<div class="machine-fact"><span class="machine-label">' + escapeHtml(label) + '</span><span>' + valueHTML + '</span></div>';
+  }
+
+  function errShow(id, root, msg) {
+    var el = $('#' + id, root);
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = !msg;
+  }
+
+  // ---- list ----
+
+  var MACHINE_HEAD = '<div class="machine-head" aria-hidden="true"><span>PC</span><span>Status</span>' +
+    '<span>System</span><span>opencode</span><span>Last checked</span><span></span></div>';
+
+  // machineChecksHTML shows the two setup facts under the status badge, once
+  // the PC has been checked.
+  function machineChecksHTML(st) {
+    if (!st.online) return '';
+    return '<div class="machine-checks">' +
+      machineCheck(!!st.connected, 'Connected to GoProxy', 'Not connected to GoProxy') +
+      machineCheck(!!st.webUIOn, 'Web UI on', 'Web UI off') + '</div>';
+  }
+
+  function machineCheck(on, yes, no) {
+    return '<span class="machine-check-item ' + (on ? 'is-on' : 'is-off') + '">' +
+      icon(on ? 'check' : 'x', 12) + ' ' + escapeHtml(on ? yes : no) + '</span>';
+  }
+
+  // machWebReason says why the web UI cannot be opened from the network right
+  // now, or returns '' when it can.
+  function machWebReason(v) {
+    var st = v.status || {};
+    if (machineNeedsKey(v)) return 'Confirm this PC first';
+    if (!st.checked) return 'Not checked yet: use Check now first';
+    if (!st.online) return 'The PC is offline';
+    if (st.webUIHost !== '0.0.0.0') return "Turn the web UI on in this PC's settings";
+    if (!st.webUIOn) return 'The web UI is not reachable from the network';
+    return '';
+  }
+
+  // machOpenWebHTML is the "Open web UI" button: a link to the PC's web UI
+  // (new tab), or a disabled button that says why it is off.
+  function machOpenWebHTML(v, cls) {
+    var st = v.status || {};
+    var why = machWebReason(v);
+    if (why) {
+      return '<span class="' + cls + ' machine-webui is-disabled" aria-disabled="true" title="' +
+        escapeHtml(why) + '">Open web UI</span>';
+    }
+    var port = st.webUIPort || MACHINE_WEBUI_PORT;
+    return '<a class="' + cls + ' machine-webui" href="http://' + escapeHtml(machineHostPart(v)) + ':' + port +
+      '" target="_blank" rel="noopener" title="Open this PC\'s web UI in a new tab">Open web UI</a>';
+  }
+
+  function machineRowHTML(v) {
+    var st = v.status || {};
+    var needs = machineNeedsKey(v);
+    var err = !needs && !st.online && st.error ?
+      '<div class="machine-err">' + escapeHtml(st.error) + '</div>' : '';
+    return '<div class="machine-row" role="button" tabindex="0" data-machine="' + escapeHtml(v.id) + '">' +
+      '<div class="machine-cell machine-name"><span class="machine-title">' + escapeHtml(v.name) + '</span>' +
+        '<span class="machine-addr">' + escapeHtml(machineAddress(v)) + '</span></div>' +
+      '<div class="machine-cell machine-status">' + machineBadgeHTML(v) + machineChecksHTML(st) + err + '</div>' +
+      '<div class="machine-cell machine-os"><span class="machine-label">System</span>' + escapeHtml(machineOSText(st)) + '</div>' +
+      '<div class="machine-cell machine-oc"><span class="machine-label">opencode</span>' + machineOpencodeHTML(st) + '</div>' +
+      '<div class="machine-cell machine-checked"><span class="machine-label">Last checked</span>' + escapeHtml(machineCheckedText(st)) + '</div>' +
+      '<div class="machine-cell machine-actions"><button class="btn btn-term btn-sm" data-term="' + escapeHtml(v.id) + '"' +
+        (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+        machOpenWebHTML(v, 'btn btn-primary btn-sm') +
+        '<button class="btn btn-secondary btn-sm" data-check="' + escapeHtml(v.id) + '"' +
+        (needs ? ' disabled title="Confirm this PC first"' : '') + '>Check now</button></div>' +
+      '</div>';
+  }
+
+  function machinesListHTML(list) {
+    if (!list.length) {
+      return '<div class="empty-state"><div class="empty-icon">' + icon('network', 28) + '</div>' +
+        '<h3>No Remote PCs yet</h3>' +
+        '<p>Add a Linux or macOS PC on your local network. GoProxy connects to it over SSH and can set up opencode there.</p></div>';
+    }
+    return '<div class="machine-table">' + MACHINE_HEAD + list.map(machineRowHTML).join('') + '</div>';
+  }
+
+  function wireMachinesList() {
+    $$('.machine-row[data-machine]', viewEl).forEach(function (row) {
+      row.addEventListener('click', function () {
+        location.hash = '#/machines/' + encodeURIComponent(row.getAttribute('data-machine'));
+      });
+    });
+    $$('[data-term]', viewEl).forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var v = (mach.list || []).filter(function (x) { return x.id === btn.getAttribute('data-term'); })[0];
+        if (v) termOpen(v);
+      });
+    });
+    $$('[data-check]', viewEl).forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        checkNow(btn.getAttribute('data-check'), btn);
+      });
+    });
+    // The web UI button never opens the PC page (the row click does that).
+    $$('.machine-webui', viewEl).forEach(function (a) {
+      a.addEventListener('click', function (e) { e.stopPropagation(); });
+    });
+  }
+
+  function paintMachinesList() {
+    var el = $('#mach-body', viewEl);
+    if (!el || CURRENT_VIEW !== 'machines' || machineIdFromHash()) return;
+    el.innerHTML = machinesListHTML(mach.list || []);
+    wireMachinesList();
+  }
+
+  function loadMachines() {
+    return api.get('/api/machines').then(function (res) {
+      mach.list = (res && res.machines) || [];
+      mach.publicKey = (res && res.publicKey) || '';
+      return mach.list;
+    });
+  }
+
+  function loadMachinePage(id) {
+    return api.get(machinePath(id)).then(function (res) {
+      mach.page = { id: id, machine: res.machine, activity: res.activity || [] };
+      return mach.page;
+    });
+  }
+
+  // reloadMachineView re-reads whatever Remote PCs page is open.
+  function reloadMachineView() {
+    if (CURRENT_VIEW !== 'machines') return Promise.resolve();
+    var id = machineIdFromHash();
+    if (id) return loadMachinePage(id).then(paintMachinePage).catch(function () {});
+    return loadMachines().then(paintMachinesList).catch(function () {});
+  }
+
+  // checkMachine runs one status check. auto marks the periodic re-check,
+  // which the API stores without an activity entry; a manual check does add one.
+  function checkMachine(id, auto) {
+    mach.lastCheck = Date.now();
+    return api.post(machinePath(id, '/check'), auto ? { auto: true } : {}).then(function (res) {
+      return (res && res.status) || {};
+    });
+  }
+
+  function checkNow(id, btn) {
+    if (btn) btn.disabled = true;
+    return checkMachine(id).then(function (st) {
+      toast(st.online ? 'Checked: online' : 'Checked: offline' + (st.error ? ' — ' + st.error : ''),
+        st.online ? 'success' : 'error');
+      return reloadMachineView();
+    }).catch(function (e) {
+      toast(machineErrText(e, 'Check failed'), 'error');
+    }).then(function () {
+      if (btn && btn.isConnected) btn.disabled = false;
+    });
+  }
+
+  // checkAllMachines re-checks every confirmed PC in turn (one at a time).
+  function checkAllMachines() {
+    if (mach.inflight || !mach.list) return;
+    var ids = mach.list.filter(function (v) { return !machineNeedsKey(v); }).map(function (v) { return v.id; });
+    if (!ids.length) return;
+    mach.inflight = true;
+    ids.reduce(function (p, id) {
+      return p.then(function () { return checkMachine(id, true).catch(function () {}); });
+    }, Promise.resolve()).then(function () {
+      mach.inflight = false;
+      return reloadMachineView();
+    });
+  }
+
+  // machineCheckSec is the Settings value in seconds: 0 means never (only
+  // Check now). A missing value means the default, 60.
+  function machineCheckSec() {
+    var st = state.data && state.data.settings;
+    var v = st && st.machineCheckSec;
+    return (typeof v === 'number' && isFinite(v) && v >= 0) ? v : 60;
+  }
+
+  // autoCheckPage re-checks the open PC and updates only its status parts
+  // (paintMachineStatus); the typed text, job log, Models and terminal stay.
+  function autoCheckPage(id) {
+    if (mach.pageBusy) return;
+    mach.pageBusy = true;
+    checkMachine(id, true).then(function (st) {
+      mach.pageBusy = false;
+      if (!mach.page || mach.page.id !== id || CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id) return;
+      mach.page.machine.status = st;
+      paintMachineStatus();
+    }).catch(function () { mach.pageBusy = false; });
+  }
+
+  function stopMachinesTimer() {
+    if (mach.timer) { clearInterval(mach.timer); mach.timer = null; }
+  }
+
+  // One 1 s ticker runs while a Remote PCs view is open (the list or a PC
+  // page). It checks when the settings interval has passed since the last
+  // check, and never while the tab is hidden, so a changed interval applies
+  // without a reload. Leaving the view stops it (renderView).
+  function startMachinesTimer() {
+    if (mach.timer) return;
+    mach.timer = setInterval(machineAutoTick, 1000);
+  }
+
+  function machineAutoTick() {
+    if (CURRENT_VIEW !== 'machines' || document.hidden) return;
+    var sec = machineCheckSec();
+    if (sec <= 0) return;
+    if (Date.now() - mach.lastCheck < sec * 1000) return;
+    var id = machineIdFromHash();
+    if (id) autoCheckPage(id);
+    else checkAllMachines();
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden || CURRENT_VIEW !== 'machines') return;
+    machineAutoTick(); // only when the interval has passed since the last check
+  });
+
+  function renderMachinesView() {
+    var id = machineIdFromHash();
+    if (id) { renderMachinePage(id); return; }
+    viewEl.innerHTML = '<div class="view-header"><div><h2>Remote PCs</h2>' +
+      '<p class="view-sub">Linux and macOS computers on your local network. GoProxy reaches them over SSH.</p></div>' +
+      '<div class="view-actions"><button class="btn btn-primary" id="mach-add">' + icon('plus', 16) + ' Add PC</button></div></div>' +
+      '<div id="mach-body">' + (mach.list ? machinesListHTML(mach.list) : '<div class="setting-sub">Loading…</div>') + '</div>';
+    wireMachinesList();
+    $('#mach-add', viewEl).addEventListener('click', openAddMachine);
+    var firstLoad = !mach.timer;
+    startMachinesTimer();
+    loadMachines().then(function () {
+      paintMachinesList();
+      if (firstLoad && machineCheckSec() > 0) checkAllMachines();
+    }).catch(function () {
+      var el = $('#mach-body', viewEl);
+      if (el && !mach.list) el.innerHTML = '<div class="error-state"><p>Could not load Remote PCs. Check the connection and try again.</p></div>';
+    });
+  }
+
+  // ---- PC page ----
+
+  function renderMachinePage(id) {
+    startMachinesTimer();
+    mach.revealed = null;
+    mach.usage = null;
+    viewEl.innerHTML = '<div class="machine-back"><a href="#/machines" class="btn btn-ghost btn-sm">&larr; Remote PCs</a></div>' +
+      '<div id="mach-page"><div class="setting-sub">Loading…</div></div>';
+    loadMachinePage(id).then(paintMachinePage).catch(function (e) {
+      var el = $('#mach-page', viewEl);
+      if (el) el.innerHTML = '<div class="error-state"><p>' + escapeHtml(machineErrText(e, 'Could not load this PC.')) + '</p></div>';
+    });
+    if (mach.job && !mach.job.done) { startJobPoll(); followJob(); }
+  }
+
+  function paintMachinePage() {
+    var el = $('#mach-page', viewEl);
+    if (!el || CURRENT_VIEW !== 'machines' || !mach.page || mach.page.id !== machineIdFromHash()) return;
+    var v = mach.page.machine;
+    var st = v.status || {};
+    var needs = machineNeedsKey(v);
+    var acts = mach.page.activity.slice().sort(function (a, b) {
+      return Date.parse(b.time) - Date.parse(a.time);
+    });
+    var html = '<div class="view-header"><div><h2>' + escapeHtml(v.name) + '</h2>' +
+      '<p class="view-sub">' + escapeHtml(machineAddress(v)) + '</p></div></div>';
+
+    if (v.pendingKey && v.pendingKey.changed) {
+      html += '<div class="machine-alert"><strong>' + "This PC's identity changed. Confirm only if you reinstalled it." + '</strong>' +
+        '<div>New fingerprint: <span class="mono">' + escapeHtml(v.pendingKey.fingerprint) + '</span></div>' +
+        '<div class="machine-alert-actions"><button class="btn btn-danger btn-sm" id="mach-confirm-key">Confirm new key</button></div></div>';
+    } else if (!v.confirmed) {
+      html += '<div class="machine-alert machine-alert-info"><strong>' + "Confirm this is the PC's key" + '</strong>' +
+        '<div>Fingerprint: <span class="mono">' + escapeHtml(machineFingerprint(v)) + '</span></div>' +
+        '<div class="machine-alert-actions"><button class="btn btn-primary btn-sm" id="mach-confirm-key">Confirm key</button></div></div>';
+    }
+
+    html += '<section class="card machine-section"><div class="card-header"><h3>Overview</h3>' +
+      '<div class="view-actions"><button class="btn btn-term btn-sm" id="mach-term-open"' + (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+      '<span id="mach-webui-slot">' + machOpenWebHTML(v, 'btn btn-primary btn-sm') + '</span>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-check"' + (needs ? ' disabled' : '') + '>Check now</button>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-rename">Rename</button></div></div>' +
+      '<div class="machine-facts" id="mach-facts">' + machFactsHTML(v) + '</div>' +
+      '<div id="mach-status-note">' + machStatusNoteHTML(v) + '</div>' +
+      '</section>';
+
+    html += '<div id="mach-job-holder">' + machJobHTML() + '</div>';
+    html += machOCSectionHTML(v);
+    html += '<div id="mach-models-slot"></div>';
+    html += machWebSectionHTML(v);
+    html += machUsageSectionHTML(v);
+
+    html += '<section class="card machine-section"><div class="card-header"><h3>Activity</h3></div>' +
+      '<div id="mach-mcp-access"></div>';
+    if (!acts.length) {
+      html += '<p class="muted">Nothing yet.</p>';
+    } else {
+      html += '<ol class="machine-activity">' + acts.map(function (a) {
+        // MCP calls: the command or the SSH grant, in a block that opens on click.
+        var mcpCall = /^(Command by |SSH access by )/.test(a.action || '');
+        var detail = !a.detail ? '' : mcpCall
+          ? '<pre class="mcp-detail" role="button" tabindex="0" aria-expanded="false">' + escapeHtml(a.detail) + '</pre>'
+          : '<div class="muted">' + escapeHtml(a.detail) + '</div>';
+        return '<li><span class="machine-act-time">' + escapeHtml(new Date(a.time).toLocaleString()) + '</span> ' +
+          '<strong>' + escapeHtml(a.action) + '</strong> ' +
+          '<span class="badge ' + (a.result === 'ok' || /^exit 0 /.test(a.result || '') ? 'badge-green' : 'badge-red') + '">' + escapeHtml(a.result) + '</span>' +
+          detail + '</li>';
+      }).join('') + '</ol>';
+    }
+    html += '</section>';
+
+    html += '<section class="card machine-section machine-danger"><div class="card-header"><h3>Remove</h3></div>' +
+      '<p class="muted">Forgets this PC in GoProxy. You can also remove GoProxy\'s key from the PC.</p>' +
+      '<button class="btn btn-danger btn-sm" id="mach-remove">Remove PC</button></section>';
+
+    // Replacing the page takes the focus away; remember it for the Models
+    // section, whose node is put back below.
+    var focused = mach.models && mach.models.node.contains(document.activeElement) ? document.activeElement :
+      (mach.wait && mach.wait.node.contains(document.activeElement) ? document.activeElement : null);
+    el.innerHTML = html;
+    var actList = $('.machine-activity', el);
+    if (actList) actList.addEventListener('click', function (e) {
+      var pre = e.target.closest && e.target.closest('.mcp-detail');
+      if (!pre) return;
+      var open = pre.classList.toggle('open');
+      pre.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    loadMachineMcpAccess(v.id);
+    attachMachModels(v, focused);
+    attachMachWait(v, focused);
+    // One handler on the holder: the panel inside is redrawn while a job runs.
+    $('#mach-job-holder', el).addEventListener('click', function (e) {
+      if (e.target.closest('[data-job-close]')) closeJobPanel();
+    });
+    var c = $('#mach-check', el);
+    if (c) c.addEventListener('click', function () { checkNow(v.id, c); });
+    $('#mach-rename', el).addEventListener('click', function () { openRenameMachine(v); });
+    $('#mach-remove', el).addEventListener('click', function () { openRemoveMachine(v); });
+    var ck = $('#mach-confirm-key', el);
+    if (ck) ck.addEventListener('click', function () { confirmMachineKey(v, ck); });
+    var to = $('#mach-term-open', el);
+    if (to) to.addEventListener('click', function () { termOpen(v); });
+    discloseSections(el, 'pc', {});
+    wireMachineSections(v, el);
+    if (!mach.usage || mach.usage.machineId !== v.id) loadMachineUsage(v);
+  }
+
+  // machFactsHTML and machStatusNoteHTML are the status parts of the Overview
+  // (repainted by paintMachineStatus).
+  function machFactsHTML(v) {
+    var st = v.status || {};
+    return machineFact('Status', machineBadgeHTML(v)) +
+      machineFact('System', escapeHtml(machineOSText(st))) +
+      machineFact('opencode', machineOpencodeHTML(st)) +
+      machineFact('Last checked', escapeHtml(machineCheckedText(st))) +
+      machineFact('Host key', '<span class="mono">' + escapeHtml(machineFingerprint(v)) + '</span>');
+  }
+
+  function machStatusNoteHTML(v) {
+    var st = v.status || {};
+    return (!machineNeedsKey(v) && !st.online && st.error) ? '<p class="setting-note">' + escapeHtml(st.error) + '</p>' : '';
+  }
+
+  // paintMachineStatus repaints only the status parts of the open PC page
+  // after an automatic check: the facts, the note, the web UI link and state,
+  // and the Web UI controls' enabled state. Typed text, the job log, Models
+  // and the terminal are not touched.
+  function paintMachineStatus() {
+    var el = $('#mach-page', viewEl);
+    if (!el || !mach.page || mach.page.id !== machineIdFromHash()) return;
+    var v = mach.page.machine;
+    var st = v.status || {};
+    var facts = $('#mach-facts', el);
+    if (facts) facts.innerHTML = machFactsHTML(v);
+    var note = $('#mach-status-note', el);
+    if (note) note.innerHTML = machStatusNoteHTML(v);
+    var slot = $('#mach-webui-slot', el);
+    if (slot) slot.innerHTML = machOpenWebHTML(v, 'btn btn-primary btn-sm');
+    var line = $('#mach-web .machine-state', el);
+    if (line) line.textContent = machWebState(v);
+    var off = !(!!st.online && !machineNeedsKey(v) && !machineBusy(v)) || !!st.opencodeTooOld;
+    ['#mach-web-lan', '#mach-web-apply', '#mach-web-new'].forEach(function (sel) {
+      var c = $(sel, el);
+      if (c) c.disabled = off;
+    });
+  }
+
+  function confirmMachineKey(v, btn) {
+    if (btn) btn.disabled = true;
+    return api.post(machinePath(v.id, '/hostkey'), { fingerprint: machineFingerprint(v) }).then(function () {
+      toast('Key confirmed', 'success');
+      return reloadMachineView();
+    }).catch(function (e) {
+      toast(machineErrText(e, 'Could not confirm the key'), 'error');
+      if (btn) btn.disabled = false;
+    });
+  }
+
+  function openRenameMachine(v) {
+    var body = document.createElement('div');
+    body.innerHTML = machineField('mach-rename-name', 'Name', 'text', v.name, '') +
+      '<div class="machine-dlg-err" id="mach-rename-err" hidden></div>';
+    var dlg = openModal('Rename PC', body, {
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Save',
+          variant: 'btn-primary',
+          onClick: function () {
+            var name = $('#mach-rename-name', body).value.trim();
+            if (!name) { errShow('mach-rename-err', body, 'Give the PC a name.'); return false; }
+            api.patch(machinePath(v.id), { name: name }).then(function () {
+              dlg.close();
+              toast('Renamed', 'success');
+              return reloadMachineView();
+            }).catch(function (e) { errShow('mach-rename-err', body, machineErrText(e, 'Rename failed.')); });
+            return false;
+          }
+        }
+      ]
+    });
+  }
+
+  function openRemoveMachine(v) {
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="confirm-text">' + escapeHtml('Remove ' + v.name + ' from GoProxy?') + '</p>' +
+      '<label class="machine-check"><input type="checkbox" id="mach-rm-key"> <span>' + "Also remove GoProxy's key from the PC" + '</span></label>' +
+      '<p class="setting-note">If the key cannot be removed, the PC stays in GoProxy so you can try again.</p>' +
+      '<div class="machine-dlg-err" id="mach-rm-err" hidden></div>';
+    var dlg = openModal('Remove PC', body, {
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Remove PC',
+          variant: 'btn-danger',
+          onClick: function () {
+            var tick = $('#mach-rm-key', body).checked;
+            api.del(machinePath(v.id), { query: tick ? { removeKey: '1' } : undefined }).then(function () {
+              dlg.close();
+              mach.page = null;
+              mach.list = (mach.list || []).filter(function (x) { return x.id !== v.id; });
+              toast('PC removed', 'success');
+              location.hash = '#/machines';
+            }).catch(function (e) { errShow('mach-rm-err', body, machineErrText(e, 'Remove failed.')); });
+            return false;
+          }
+        }
+      ]
+    });
+  }
+
+  // ---- PC setup: opencode, Web UI and Usage (Task 4) ----
+  // Actions run as jobs on the API (core/internal/admin/machines.go). mach.job
+  // is the job the page follows; its lines come from GET .../jobs/<id>, and the
+  // machine.job event says when to fetch again. mach.revealed holds a web UI
+  // password the owner asked to see on this page only.
+  var MACHINE_WEBUI_PORT = 49374;
+  var JOB_POLL_MS = 3000;
+
+  // machineUserName is the GoProxy user the connect action creates for a PC.
+  function machineUserName(v) { return 'opencode on ' + v.name; }
+
+  // machineUserFor finds the PC's GoProxy user by the id Connect stored
+  // (consoleUserID); the name match is only a fallback for PCs connected
+  // before that id existed, since renaming the PC would break it.
+  function machineUserFor(v) {
+    var users = (state.data && state.data.users) || [];
+    var i;
+    if (v.consoleUserID) {
+      for (i = 0; i < users.length; i++) {
+        if (users[i].id === v.consoleUserID) return users[i];
+      }
+    }
+    for (i = 0; i < users.length; i++) {
+      if (users[i].name === machineUserName(v)) return users[i];
+    }
+    return null;
+  }
+
+  // machineBusy is true while a job on this PC has not ended.
+  function machineBusy(v) {
+    return !!(mach.job && mach.job.machineId === v.id && !mach.job.done);
+  }
+
+  // machineHostPart is the PC's address as a URL host (IPv6 in brackets).
+  function machineHostPart(v) {
+    return v.host.indexOf(':') >= 0 ? '[' + v.host + ']' : v.host;
+  }
+
+  // ---- jobs ----
+
+  // startMachineJob asks the API to run one action and follows the job it
+  // answers with. A second action on the same PC is refused (409).
+  function startMachineJob(v, path, body, label) {
+    if (machineBusy(v)) { toast('Another action is running on this PC.', 'error'); return Promise.resolve(); }
+    return api.post(machinePath(v.id, path), body || {}).then(function (res) {
+      mach.job = { machineId: v.id, jobId: res.jobId, label: label, lines: [], done: false, ok: false, error: '' };
+      paintMachinePage();
+      startJobPoll();
+      followJob();
+    }).catch(function (e) {
+      if (e && e.status === 409) toast('Another action is running on this PC.', 'error');
+      else toast(machineErrText(e, 'Could not start this action.'), 'error');
+    });
+  }
+
+  // followJob reads the current job. Its lines only change the log panel; the
+  // end of the job runs jobFinished once.
+  function followJob() {
+    var j = mach.job;
+    if (!j || j.done) return;
+    api.get(machinePath(j.machineId, '/jobs/' + encodeURIComponent(j.jobId)), { quiet: true }).then(function (res) {
+      if (mach.job !== j || !res || !res.job) return;
+      var wasDone = j.done;
+      j.lines = res.job.lines || [];
+      j.done = !!res.job.done;
+      j.ok = !!res.job.ok;
+      j.error = res.job.error || '';
+      if (j.done && !wasDone) { jobFinished(j); return; }
+      paintJobPanel();
+    }).catch(function () {});
+  }
+
+  // jobFinished tells the owner the result, then re-reads the PC: the action
+  // changed its status (installed, connected, web UI on or off).
+  function jobFinished(j) {
+    stopJobPoll();
+    toast(j.ok ? j.label + ' finished.' : j.label + ' failed' + (j.error ? ': ' + j.error : '.'), j.ok ? 'success' : 'error');
+    mach.usage = null;
+    if (j.label === MODELS_JOB) {
+      // The last line says what is live; it belongs beside the Save button.
+      if (mach.models && mach.models.machineId === j.machineId) {
+        mach.models.result = { ok: j.ok, text: j.ok ? (j.lines[j.lines.length - 1] || 'Saved.') : 'Saved in GoProxy, but not live: ' + (j.error || 'unknown error') };
+      }
+    } else if (j.label === WAIT_JOB) {
+      if (mach.wait && mach.wait.machineId === j.machineId) {
+        mach.wait.result = { ok: j.ok, text: j.ok ? (j.lines[j.lines.length - 1] || 'Saved.') : 'Saved in GoProxy, but not live: ' + (j.error || 'unknown error') };
+      }
+    } else if (mach.models && !mach.models.dirty) {
+      mach.models = null; // a setup can change the list
+    }
+    paintMachinePage();
+    var refreshed = (state.refresh ? state.refresh('live') : Promise.resolve());
+    Promise.resolve(refreshed).catch(function () {}).then(function () {
+      return checkMachine(j.machineId).catch(function () {});
+    }).then(function () {
+      return reloadMachineView();
+    });
+  }
+
+  // The poll is a safety net for a missed machine.job event; it runs only
+  // while the owner has that PC open.
+  function stopJobPoll() {
+    if (mach.jobTimer) { clearInterval(mach.jobTimer); mach.jobTimer = null; }
+  }
+
+  function startJobPoll() {
+    stopJobPoll();
+    mach.jobTimer = setInterval(function () {
+      if (!mach.job || mach.job.done) { stopJobPoll(); return; }
+      if (CURRENT_VIEW !== 'machines' || machineIdFromHash() !== mach.job.machineId) return;
+      followJob();
+    }, JOB_POLL_MS);
+  }
+
+  function machJobHTML() {
+    var j = mach.job;
+    if (!j || !mach.page || j.machineId !== mach.page.id) return '';
+    var status = j.done ?
+      (j.ok ? '<span class="badge badge-green">Done</span>' : '<span class="badge badge-red">Failed</span>') :
+      '<span class="machine-spin" aria-hidden="true"></span><span class="muted">Running…</span>';
+    var text = j.lines.join('\n') || (j.done ? '' : 'Waiting for output…');
+    var err = j.done && !j.ok && j.error ? '<p class="machine-dlg-err">' + escapeHtml(j.error) + '</p>' : '';
+    return '<section class="card machine-section" id="mach-job" aria-live="polite">' +
+      '<div class="card-header machine-job-head"><h3>' + escapeHtml(j.label) + '</h3><span class="machine-job-state">' + status +
+      (j.done ? '<button class="btn btn-secondary btn-sm" data-job-close>Close</button>' : '') + '</span></div>' +
+      '<pre class="machine-job-log" aria-label="Job output">' + escapeHtml(text) + '</pre>' + err + '</section>';
+  }
+
+  // The log of a finished job stays until the owner closes it.
+  function closeJobPanel() {
+    if (!mach.job || !mach.job.done) return;
+    mach.job = null;
+    paintJobPanel();
+  }
+
+  // paintJobPanel redraws only the log panel, so typing in the page survives.
+  function paintJobPanel() {
+    var h = $('#mach-job-holder', viewEl);
+    if (!h) return;
+    h.innerHTML = machJobHTML();
+    if (mach.models) updateMachModelsBar(mach.models);
+    if (mach.wait) updateWaitBar(mach.wait);
+    var log = $('.machine-job-log', h);
+    if (log) log.scrollTop = log.scrollHeight;
+  }
+
+  // ---- opencode ----
+
+  function machOpencodeLine(v) {
+    var st = v.status || {};
+    if (!st.online) return st.checked ? 'The PC is offline, so its opencode state is unknown.' : 'Not checked yet.';
+    if (!st.opencodePath) return 'Not installed';
+    if (st.opencodeTooOld) return 'Installed ' + st.opencodeVersion + '. That is OpenCode 1, which cannot work with GoProxy; Setup OpenCode updates it.';
+    if (st.connected) return 'Connected to GoProxy · ' + (st.lastUsed ? 'last used ' + agoText(st.lastUsed) : 'not used yet');
+    return st.opencodeVersion ? 'Installed ' + st.opencodeVersion : 'Installed';
+  }
+
+  function machOCSectionHTML(v) {
+    var st = v.status || {};
+    var installed = !!st.opencodePath;
+    var conn = !!st.connected;
+    var up = !!st.online && !machineNeedsKey(v) && !machineBusy(v);
+    var why = machineNeedsKey(v) ? 'Confirm this PC first' : (machineBusy(v) ? 'Wait for the running job' : '');
+    function btn(id, label, on, variant) {
+      return '<button class="btn ' + (variant || 'btn-secondary') + ' btn-sm" id="' + id + '"' +
+        (on ? '' : ' disabled' + (why ? ' title="' + escapeHtml(why) + '"' : '')) + '>' + escapeHtml(label) + '</button>';
+    }
+    var btns = btn('mach-oc-install', 'Install', up && !installed) +
+      btn('mach-oc-update', st.opencodeTooOld ? 'Update to OpenCode 2' : 'Update', up && installed) +
+      btn('mach-oc-connect', 'Connect to GoProxy', up && installed && !conn && !st.opencodeTooOld) +
+      btn('mach-oc-disconnect', 'Disconnect', up && conn);
+    // Everything in one go; the single steps stay available below.
+    var ready = conn && st.webUIOn && !st.opencodeTooOld;
+    var setup = btn('mach-oc-setup', 'Setup OpenCode', up, ready ? '' : 'btn-primary');
+    return '<section class="card machine-section" id="mach-oc"><div class="card-header"><h3>opencode</h3></div>' +
+      '<p class="machine-state">' + escapeHtml(machOpencodeLine(v)) +
+      (st.opencodeUntested && !st.opencodeTooOld ? ' <span class="badge badge-amber">untested version</span>' : '') + '</p>' +
+      '<p class="setting-note">Setup OpenCode installs or updates opencode, connects it to GoProxy, sets its default model and turns on its web UI with your password.</p>' +
+      '<div class="machine-btns">' + setup + '</div>' +
+      '<details class="machine-more"' + (mach.moreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' + btns + '</div></details>' +
+      '<div id="mach-wait-slot"></div></section>';
+  }
+
+  // confirmConnect asks first: connecting changes which account opencode uses
+  // on that PC and edits its config file.
+  function confirmConnect(v) {
+    confirmDialog('This signs opencode on ' + v.name + ' in to GoProxy. If that opencode is signed in to an OpenCode account, GoProxy becomes the active one. The goproxy block in its config file is removed after a backup.', {
+      title: 'Connect to GoProxy',
+      confirmLabel: 'Connect'
+    }).then(function (ok) {
+      if (ok) startMachineJob(v, '/actions/connect', {}, 'Connect to GoProxy');
+    });
+  }
+
+  // confirmUpdate asks before the step from OpenCode 1 to 2; a normal update
+  // runs at once.
+  function confirmUpdate(v) {
+    var st = v.status || {};
+    if (!st.opencodeTooOld) {
+      startMachineJob(v, '/actions/update', {}, 'Update opencode');
+      return;
+    }
+    confirmDialog('This replaces opencode ' + st.opencodeVersion + ' on ' + v.name + ' with OpenCode 2, a new major version. Close opencode on that PC first. The old program is kept as opencode-' + st.opencodeVersion + '.bak in ~/.opencode/bin; OpenCode 2 reads your existing settings and imports your session history the first time it starts.', {
+      title: 'Update to OpenCode 2',
+      confirmLabel: 'Update'
+    }).then(function (ok) {
+      if (ok) startMachineJob(v, '/actions/update', {}, 'Update to OpenCode 2');
+    });
+  }
+
+  function confirmDisconnect(v) {
+    confirmDialog('This signs opencode on ' + v.name + ' out of GoProxy. Its GoProxy sign-in stops working at once.', {
+      title: 'Disconnect from GoProxy',
+      confirmLabel: 'Disconnect',
+      danger: true
+    }).then(function (ok) {
+      if (ok) startMachineJob(v, '/actions/disconnect', {}, 'Disconnect from GoProxy');
+    });
+  }
+
+  // ---- Models ----
+
+  // attachMachModels puts the Models section back after a repaint. It is its
+  // own node, so a live update never throws away unsaved choices or the
+  // search text.
+  var MODELS_JOB = 'Save models';
+
+  function attachMachModels(v, focused) {
+    var slot = $('#mach-models-slot', viewEl);
+    if (!slot) return;
+    var mm = mach.models;
+    if (!mm || mm.machineId !== v.id) {
+      mm = mach.models = { machineId: v.id, v: v, node: document.createElement('section'), rows: null, on: {}, def: '', q: '', dirty: false };
+      mm.node.className = 'card machine-section';
+      mm.node.id = 'mach-models';
+      mm.node.innerHTML = '<div class="card-header"><h3>Models</h3></div><p class="machine-state">Loading…</p>';
+      loadMachModels(mm);
+    }
+    mm.v = v;
+    slot.appendChild(mm.node);
+    if (focused && mm.node.contains(focused)) focused.focus({ preventScroll: true });
+    updateMachModelsBar(mm);
+  }
+
+  function loadMachModels(mm) {
+    return api.get(machinePath(mm.machineId, '/models'), { quiet: true }).then(function (res) {
+      mm.rows = (res.models || []).slice();
+      mm.set = !!res.set;
+      mm.suggested = res.suggested || '';
+      mm.on = {};
+      mm.rows.forEach(function (r) { if (r.on) mm.on[r.id] = true; });
+      mm.def = res['default'] || (mm.rows.some(function (r) { return r.id === res.suggested; }) ? res.suggested : '');
+      mm.dirty = false;
+      // What is on comes first; the order then stays put while choosing.
+      mm.rows.sort(function (a, b) { return (b.on ? 1 : 0) - (a.on ? 1 : 0) || a.name.localeCompare(b.name); });
+      paintMachModels(mm);
+    }).catch(function (e) {
+      mm.node.innerHTML = '<div class="card-header"><h3>Models</h3></div><p class="machine-state">' + escapeHtml(machineErrText(e, 'Could not load the models.')) + '</p>';
+      discloseSections(mm.node, 'pc', {});
+    });
+  }
+
+  function paintMachModels(mm) {
+    mm.node.innerHTML = '<div class="card-header"><h3>Models</h3></div>' +
+      '<p class="setting-note">Only these models show up in opencode on this PC. Each is listed once: GoProxy picks the provider and changes it when one runs out. The default is the model opencode starts with. Saving restarts opencode on this PC, so the change is live right away; a prompt that is running there stops.</p>' +
+      '<input class="field-input" id="mm-q" type="search" placeholder="Search models" aria-label="Search models" value="' + escapeHtml(mm.q) + '">' +
+      '<div class="mm-list" id="mm-list"></div>' +
+      '<div class="machine-dlg-err" id="mm-err" hidden></div>' +
+      '<div class="machine-btns"><button class="btn btn-primary btn-sm" id="mm-save">Save</button>' +
+      '<button class="btn btn-secondary btn-sm" id="mm-none">Turn all off</button><span class="mm-count" id="mm-count"></span></div>' +
+      '<div class="mm-result" id="mm-result" role="status" hidden></div>';
+    $('#mm-q', mm.node).addEventListener('input', function () { mm.q = this.value; paintMachModelRows(mm); });
+    $('#mm-save', mm.node).addEventListener('click', function () { saveMachModels(mm); });
+    $('#mm-none', mm.node).addEventListener('click', function () {
+      mm.on = {};
+      if (mm.def) mm.on[mm.def] = true; // the default always stays on
+      mm.dirty = true;
+      paintMachModelRows(mm);
+    });
+    var list = $('#mm-list', mm.node);
+    list.addEventListener('change', function (e) {
+      var t = e.target, id = t.getAttribute('data-id');
+      errShow('mm-err', mm.node, '');
+      if (t.type === 'radio') {
+        mm.def = id;
+        mm.on[id] = true;
+      } else if (t.checked) {
+        mm.on[id] = true;
+      } else if (id === mm.def) {
+        errShow('mm-err', mm.node, 'This is the default model. Choose another default first, then turn it off.');
+      } else {
+        delete mm.on[id];
+      }
+      mm.dirty = true;
+      paintMachModelRows(mm);
+      // The rows were redrawn: keep the keyboard where it was.
+      var again = [].filter.call(list.querySelectorAll('input[type=' + t.type + ']'), function (x) { return x.getAttribute('data-id') === id; })[0];
+      if (again) again.focus();
+    });
+    paintMachModelRows(mm);
+    discloseSections(mm.node, 'pc', {});
+  }
+
+  function paintMachModelRows(mm) {
+    var list = $('#mm-list', mm.node);
+    if (!list) return;
+    var top = list.scrollTop;
+    var q = mm.q.trim().toLowerCase();
+    var rows = mm.rows.filter(function (r) { return !q || (r.name + ' ' + r.id).toLowerCase().indexOf(q) >= 0; });
+    list.innerHTML = rows.map(function (r) {
+      var id = escapeHtml(r.id);
+      var sub = [r.id !== r.name ? r.id : '', (r.providers || []).join(', '), (r.efforts || []).length ? 'thinking: ' + r.efforts.join(', ') : '']
+        .filter(Boolean).join(' · ');
+      return '<div class="mm-row' + (mm.on[r.id] ? ' mm-on' : '') + '">' +
+        '<label class="mm-main"><input type="checkbox" data-id="' + id + '"' + (mm.on[r.id] ? ' checked' : '') + '>' +
+        '<span><span class="mm-name">' + escapeHtml(r.name) + '</span><span class="mm-sub">' + escapeHtml(sub) + '</span></span></label>' +
+        '<label class="mm-def"><input type="radio" name="mm-def" data-id="' + id + '"' + (mm.def === r.id ? ' checked' : '') + '> Default</label></div>';
+    }).join('') || '<p class="setting-note">No model matches.</p>';
+    list.scrollTop = top;
+    updateMachModelsBar(mm);
+  }
+
+  function updateMachModelsBar(mm) {
+    var save = $('#mm-save', mm.node), count = $('#mm-count', mm.node);
+    if (!save || !mm.rows) return;
+    var v = mm.v, n = Object.keys(mm.on).length;
+    var up = !!(v.status || {}).online && !machineNeedsKey(v) && !machineBusy(v);
+    save.disabled = !mm.def || !up; // saving again applies and checks again
+    var box = $('#mm-result', mm.node), j = mach.job;
+    var running = !!(j && !j.done && j.label === MODELS_JOB && j.machineId === v.id);
+    var res = mm.dirty ? null : mm.result;
+    box.hidden = !running && !res;
+    box.className = 'mm-result' + (running || !res ? '' : res.ok ? ' mm-ok' : ' mm-bad');
+    box.innerHTML = running ? '<span class="machine-spin" aria-hidden="true"></span> ' + escapeHtml(j.lines[j.lines.length - 1] || 'Saving') + '…' :
+      res ? escapeHtml(res.text) : '';
+    count.textContent = n + ' of ' + mm.rows.length + ' on' + (mm.dirty ? (!mm.def ? ' · choose a default' : up ? ' · not saved yet' : ' · not saved yet; the PC must be online and free') : '');
+  }
+
+  function saveMachModels(mm) {
+    var ids = mm.rows.filter(function (r) { return mm.on[r.id]; }).map(function (r) { return r.id; });
+    api.put(machinePath(mm.machineId, '/models'), { models: ids, 'default': mm.def }).then(function (res) {
+      mm.dirty = false;
+      mm.set = true;
+      mm.result = null;
+      mach.job = { machineId: mm.machineId, jobId: res.jobId, label: MODELS_JOB, lines: [], done: false, ok: false, error: '' };
+      paintMachinePage();
+      startJobPoll();
+      followJob();
+    }).catch(function (e) { errShow('mm-err', mm.node, machineErrText(e, 'Could not save the models.')); });
+  }
+
+  // ---- Wait for the first answer ----
+
+  // The wait opencode gives the first answer, per PC: the same choices as the
+  // Settings card, with "Same as Settings" first. It is its own node, so a
+  // live repaint keeps a value the owner picked but has not saved.
+  var WAIT_JOB = 'Save wait for the first answer';
+  var WAIT_DEFAULT_SEC = 600;
+  var WAIT_CHOICES_SEC = [300, 600, 900, 1200, 1800];
+
+  // waitLabel says a wait in words: "10 minutes", "1 minute", "90 seconds".
+  function waitLabel(sec) {
+    if (sec % 60 === 0) return (sec / 60) + (sec === 60 ? ' minute' : ' minutes');
+    return sec + ' seconds';
+  }
+
+  // waitOptionsHTML lists the choices; a stored value that is not one of them
+  // is listed too. withSame adds "Same as Settings" first, as value 0.
+  function waitOptionsHTML(current, withSame, general) {
+    var secs = WAIT_CHOICES_SEC.slice();
+    if (current && secs.indexOf(current) < 0) secs.push(current);
+    secs.sort(function (a, b) { return a - b; });
+    var out = [];
+    if (withSame) out.push('<option value="0"' + (!current ? ' selected' : '') + '>Same as Settings (' + waitLabel(general) + ')</option>');
+    secs.forEach(function (sec) {
+      var label = waitLabel(sec) + (sec === WAIT_DEFAULT_SEC && !withSame ? ' (default)' : '');
+      out.push('<option value="' + sec + '"' + (current === sec ? ' selected' : '') + '>' + escapeHtml(label) + '</option>');
+    });
+    return out.join('');
+  }
+
+  function waitBlockHTML(mw) {
+    return '<div class="mach-wait" id="mach-wait">' +
+      '<div class="setting-label">Wait for the first answer<span class="setting-sub">How long opencode on this PC waits for a reply to start. opencode reads it when it starts.</span></div>' +
+      '<div class="machine-dlg-err" id="mw-err" hidden></div>' +
+      '<select class="field-select wait-select" id="mw-sel" aria-label="Wait for the first answer">' +
+      waitOptionsHTML(mw.picked, true, mw.general) + '</select>' +
+      '<div class="machine-btns"><button class="btn btn-primary btn-sm" id="mw-save" disabled>Save</button>' +
+      '<span class="mw-note">Saving restarts opencode on this PC; a prompt that is running there stops.</span></div>' +
+      '<div class="mm-result" id="mw-result" role="status" hidden></div></div>';
+  }
+
+  // attachWaitNode puts the wait control into the opencode section after a
+  // repaint, and fills in the stored value unless the owner has changed it.
+  function attachMachWait(v, focused) {
+    var slot = $('#mach-wait-slot', viewEl);
+    if (!slot) return;
+    var general = waitGeneralSec();
+    var mw = mach.wait;
+    if (!mw || mw.machineId !== v.id) {
+      mw = mach.wait = { machineId: v.id, v: v, general: general, stored: 0, picked: 0, dirty: false, result: null, node: document.createElement('div') };
+      mw.node.className = 'mach-wait-node';
+      mw.node.innerHTML = waitBlockHTML(mw);
+      wireWaitNode(mw);
+    }
+    mw.v = v;
+    mw.general = general;
+    mw.stored = v.headerTimeoutSec || 0;
+    if (!mw.dirty) mw.picked = mw.stored;
+    mw.dirty = mw.picked !== mw.stored;
+    // The node stays (its focus too); only its choices are redrawn when they change.
+    var sel = $('#mw-sel', mw.node), key = mw.general + '|' + mw.picked;
+    if (mw.optKey !== key) { sel.innerHTML = waitOptionsHTML(mw.picked, true, mw.general); mw.optKey = key; }
+    sel.value = String(mw.picked);
+    slot.appendChild(mw.node);
+    if (focused && mw.node.contains(focused)) focused.focus({ preventScroll: true });
+    updateWaitBar(mw);
+  }
+
+  // waitGeneralSec is the general wait from Settings (the default when unset).
+  function waitGeneralSec() {
+    return (state.opencode && state.opencode.headerTimeoutSec) || WAIT_DEFAULT_SEC;
+  }
+
+  function wireWaitNode(mw) {
+    var sel = $('#mw-sel', mw.node);
+    sel.addEventListener('change', function () {
+      mw.picked = parseInt(this.value, 10);
+      mw.dirty = mw.picked !== mw.stored;
+      errShow('mw-err', mw.node, '');
+      updateWaitBar(mw);
+    });
+    $('#mw-save', mw.node).addEventListener('click', function () { saveMachWait(mw); });
+  }
+
+  function updateWaitBar(mw) {
+    var node = mw.node;
+    var save = $('#mw-save', node), box = $('#mw-result', node);
+    if (!save || !box) return;
+    var j = mach.job;
+    var running = !!(j && !j.done && j.label === WAIT_JOB && j.machineId === mw.machineId);
+    save.disabled = !mw.dirty || machineBusy(mw.v);
+    var res = mw.dirty ? null : mw.result;
+    box.hidden = !running && !res;
+    box.className = 'mm-result' + (running || !res ? '' : res.ok ? ' mm-ok' : ' mm-bad');
+    box.innerHTML = running ? '<span class="machine-spin" aria-hidden="true"></span> ' + escapeHtml(j.lines[j.lines.length - 1] || 'Saving') + '…' :
+      res ? escapeHtml(res.text) : '';
+  }
+
+  function saveMachWait(mw) {
+    api.put(machinePath(mw.machineId, '/header-timeout'), { headerTimeoutSec: mw.picked }).then(function (res) {
+      mw.stored = mw.picked;
+      mw.dirty = false;
+      mw.result = null;
+      mach.job = { machineId: mw.machineId, jobId: res.jobId, label: WAIT_JOB, lines: [], done: false, ok: false, error: '' };
+      paintMachinePage();
+      startJobPoll();
+      followJob();
+    }).catch(function (e) { errShow('mw-err', mw.node, machineErrText(e, 'Could not save the wait.')); });
+  }
+
+  // ---- Web UI ----
+
+  // machWebState is the web UI line: Off, On at the URL, or configured but not
+  // reachable from GoProxy.
+  function machWebState(v) {
+    var st = v.status || {};
+    var port = st.webUIPort || MACHINE_WEBUI_PORT;
+    if (st.webUIHost !== '0.0.0.0') return 'Off';
+    if (st.webUIOn) return 'On at http://' + machineHostPart(v) + ':' + port;
+    return 'Configured but not reachable';
+  }
+
+  function machWebSectionHTML(v) {
+    var st = v.status || {};
+    var lan = st.webUIHost === '0.0.0.0';
+    var port = st.webUIPort || MACHINE_WEBUI_PORT;
+    var up = !!st.online && !machineNeedsKey(v) && !machineBusy(v);
+    var dis = up && !(v.status || {}).opencodeTooOld ? '' : ' disabled'; // OpenCode 1 has no such web UI service
+    return '<section class="card machine-section" id="mach-web"><div class="card-header"><h3>Web UI</h3></div>' +
+      '<p class="machine-state">' + escapeHtml(machWebState(v)) + '</p>' +
+      '<label class="sess-switch machine-switch"><span class="switch"><input type="checkbox" id="mach-web-lan"' +
+      (lan ? ' checked' : '') + dis + ' aria-label="Reachable from the local network"><span class="track"></span></span>' +
+      '<span>Reachable from the local network</span></label>' +
+      machineField('mach-web-port', 'Port', 'number', String(port), '') +
+      '<div class="machine-dlg-err" id="mach-web-err" hidden></div>' +
+      '<div class="machine-btns">' +
+      '<button class="btn btn-primary btn-sm" id="mach-web-apply"' + dis + '>Apply</button>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-web-show">Show password</button>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-web-new"' + dis + '>New password</button></div>' +
+      '<div id="mach-pw-box">' + machRevealedHTML(v) + '</div>' +
+      '<p class="setting-note">Anyone with this password can run commands on ' + escapeHtml(v.name) + '.</p></section>';
+  }
+
+  function machRevealedHTML(v) {
+    if (!mach.revealed || mach.revealed.machineId !== v.id) return '';
+    return '<div class="machine-pw"><span class="machine-label">Password</span>' +
+      '<code class="machine-pw-text">' + escapeHtml(mach.revealed.password) + '</code>' +
+      '<button class="btn btn-ghost btn-sm" id="mach-pw-hide">Hide</button></div>';
+  }
+
+  function paintRevealed() {
+    var v = mach.page && mach.page.machine;
+    var box = $('#mach-pw-box', viewEl);
+    if (!v || !box) return;
+    box.innerHTML = machRevealedHTML(v);
+    var hide = $('#mach-pw-hide', box);
+    if (hide) hide.addEventListener('click', function () { mach.revealed = null; paintRevealed(); });
+  }
+
+  // applyWebUI starts the web UI job from the form's values and keeps the
+  // password.
+  function applyWebUI(v) {
+    var port = parseInt($('#mach-web-port', viewEl).value, 10);
+    if (!(port >= 1 && port <= 65535)) {
+      errShow('mach-web-err', viewEl, 'Port must be between 1 and 65535.');
+      return;
+    }
+    errShow('mach-web-err', viewEl, '');
+    var lan = !!$('#mach-web-lan', viewEl).checked;
+    startMachineJob(v, '/webui', { lan: lan, port: port }, 'Apply web UI settings');
+  }
+
+  var WEBUI_PW_MIN = 8;
+
+  // webPasswordFields is the password input of the setup and password dialogs.
+  function webPasswordFields(keep) {
+    return machineField('wp-pw', 'Web UI password', 'password', '', keep ? 'Leave empty to keep the current one' : 'At least ' + WEBUI_PW_MIN + ' characters') +
+      '<label class="wp-show"><input type="checkbox" id="wp-show"> Show it while typing</label>' +
+      '<p class="setting-note">In the web UI you sign in as <strong>opencode</strong> with this password. Anyone who has it can run commands on that PC.</p>';
+  }
+
+  // readWebPassword checks the typed password the way GoProxy does and
+  // returns null (with a message shown) when it cannot be used.
+  function readWebPassword(wrap, keep) {
+    var pw = $('#wp-pw', wrap).value;
+    if (!pw && keep) return '';
+    if (pw.length < WEBUI_PW_MIN || pw.length > 128) {
+      errShow('wp-err', wrap, 'Use 8 to 128 characters.');
+      return null;
+    }
+    if (!/^[ -~]+$/.test(pw)) {
+      errShow('wp-err', wrap, 'Use plain letters, digits, spaces and common symbols only.');
+      return null;
+    }
+    return pw;
+  }
+
+  function webPasswordDialog(title, introHTML, keep, okLabel, extraHTML, onOK) {
+    var wrap = document.createElement('div');
+    var dlg = openModal(title, wrap, {});
+    wrap.innerHTML = '<form id="wp-form" autocomplete="off">' + introHTML + webPasswordFields(keep) + (extraHTML || '') +
+      '<div class="machine-dlg-err" id="wp-err" hidden></div>' +
+      '<div class="modal-footer"><button type="button" class="btn" id="wp-cancel">Cancel</button>' +
+      '<button type="submit" class="btn btn-primary" id="wp-ok">' + escapeHtml(okLabel) + '</button></div></form>';
+    $('#wp-cancel', wrap).addEventListener('click', dlg.close);
+    $('#wp-show', wrap).addEventListener('change', function () { $('#wp-pw', wrap).type = this.checked ? 'text' : 'password'; });
+    $('#wp-form', wrap).addEventListener('submit', function (e) {
+      e.preventDefault();
+      var pw = readWebPassword(wrap, keep);
+      if (pw === null || onOK(pw, wrap) === false) return;
+      $('#wp-pw', wrap).value = '';
+      dlg.close();
+    });
+    $('#wp-pw', wrap).focus();
+  }
+
+  // setupOpencode is the one-button path: it says what will happen on this PC,
+  // asks for the web UI password, and starts the whole job.
+  function setupOpencode(v) {
+    var st = v.status || {};
+    var keep = !!v.webUIPort || !!v.webUILAN; // GoProxy already set a password on this PC
+    var first = !st.opencodePath ? 'Install OpenCode 2' :
+      st.opencodeTooOld ? 'Update opencode ' + st.opencodeVersion + ' to OpenCode 2. Close opencode on that PC first; the old program is kept' :
+        'opencode ' + (st.opencodeVersion || '') + ' is already installed';
+    var intro = '<ol class="setup-steps"><li>' + escapeHtml(first) + '</li>' +
+      '<li>' + (st.connected ? 'Already connected to GoProxy' : 'Connect it to GoProxy; it becomes the active account of that opencode') + '</li>' +
+      '<li>Set its default model</li>' +
+      '<li>Turn on its web UI on your network and check that it opens</li></ol>';
+    var extra = '<div class="field"><label class="field-label" for="wp-model">Default model</label><div class="select-wrap"><select class="field-select" id="wp-model" disabled><option>Loading…</option></select></div>' +
+      '<p class="setting-note" id="wp-model-note"></p></div>' +
+      machineField('wp-port', 'Web UI port', 'number', String(v.webUIPort || st.webUIPort || MACHINE_WEBUI_PORT), '');
+    webPasswordDialog('Setup OpenCode on ' + v.name, intro, keep, 'Set up', extra, function (pw, wrap) {
+      var n = parseInt($('#wp-port', wrap).value, 10);
+      if (!(n >= 1 && n <= 65535)) { errShow('wp-err', wrap, 'Port must be between 1 and 65535.'); return false; }
+      var sel = $('#wp-model', wrap);
+      startMachineJob(v, '/actions/setup', { password: pw, port: n, defaultModel: sel.disabled ? '' : sel.value }, 'Setup OpenCode');
+    });
+    api.get(machinePath(v.id, '/models'), { quiet: true }).then(function (res) {
+      var sel = $('#wp-model');
+      if (!sel) return;
+      var rows = (res.models || []).slice().sort(function (a, b) { return a.name.localeCompare(b.name); });
+      var has = function (id) { return rows.some(function (r) { return r.id === id; }); };
+      var pick = has(res['default']) ? res['default'] : (has(res.suggested) ? res.suggested : (rows[0] || {}).id);
+      sel.innerHTML = rows.map(function (r) {
+        return '<option value="' + escapeHtml(r.id) + '"' + (r.id === pick ? ' selected' : '') + '>' + escapeHtml(r.name) + '</option>';
+      }).join('');
+      sel.disabled = !rows.length;
+      $('#wp-model-note').textContent = res.set ? 'The models you chose for this PC stay on.' :
+        'Only this model is on at first. Turn on more in the Models section of this page.';
+    }).catch(function () {});
+  }
+
+  function confirmNewPassword(v) {
+    var port = parseInt($('#mach-web-port', viewEl).value, 10) || MACHINE_WEBUI_PORT;
+    var lan = !!$('#mach-web-lan', viewEl).checked;
+    webPasswordDialog('New web UI password', '<p>The web UI restarts and the old password stops working.</p>', false, 'Set new password', '', function (pw) {
+      startMachineJob(v, '/webui', { lan: lan, port: port, password: pw }, 'New web UI password');
+    });
+  }
+
+  // machineRecheck posts to path. When the server wants the admin password
+  // (a web login older than 10 minutes), the same dialog as the terminal asks
+  // for it, then the call is repeated with it.
+  function machineRecheck(v, path, title, onOK) {
+    return api.post(machinePath(v.id, path), {}, { quiet: true }).then(onOK, function (e) {
+      if (e && e.status === 401 && e.data && e.data.error === 'password required') {
+        machineAskAdminPassword(v, title, function (pw) {
+          return api.post(machinePath(v.id, path), { password: pw }, { quiet: true }).then(onOK);
+        });
+        return;
+      }
+      toast(termErrText(e, 'Could not do that.'), 'error');
+    });
+  }
+
+  function machineAskAdminPassword(v, title, submit) {
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="term-pw-hint">Enter the admin password to continue on ' + escapeHtml(v.name) +
+      '. It is asked again after 10 minutes.</p>' +
+      machineField('mach-pw-in', 'Admin password', 'password', '', '') +
+      '<div class="machine-dlg-err" id="mach-pw-err" hidden></div>';
+    var dlg = openModal(title, body, {
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Continue',
+          variant: 'btn-primary',
+          onClick: function () {
+            var pw = $('#mach-pw-in', body).value;
+            if (!pw) { errShow('mach-pw-err', body, 'Enter the admin password.'); return false; }
+            submit(pw).then(function () {
+              dlg.close();
+            }).catch(function (e) {
+              errShow('mach-pw-err', body, termErrText(e, 'Could not check the password.'));
+            });
+            return false;
+          }
+        }
+      ]
+    });
+    var pwIn = $('#mach-pw-in', body);
+    pwIn.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      dlg.overlay.querySelector('.modal-footer .btn-primary').click();
+    });
+    pwIn.focus();
+  }
+
+  // ---- Usage ----
+
+  // loadMachineUsage reads the PC's GoProxy user: today's requests and tokens,
+  // and the last 7 days' cost. It uses the existing per-user statistics.
+  function loadMachineUsage(v) {
+    var id = v.id;
+    var u = machineUserFor(v);
+    if (!u) { mach.usage = { machineId: id, user: null }; return; }
+    mach.usage = { machineId: id, user: u, loading: true };
+    var now = new Date();
+    var midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var todayHours = Math.max(1, Math.ceil((now - midnight) / 3600000));
+    Promise.all([
+      api.get('/api/stats', { query: { hours: todayHours, userId: u.id }, quiet: true }),
+      api.get('/api/stats', { query: { hours: 168, userId: u.id }, quiet: true })
+    ]).then(function (r) {
+      if (!mach.usage || mach.usage.machineId !== id) return;
+      mach.usage = { machineId: id, user: u, today: (r[0] && r[0].stats) || {}, week: (r[1] && r[1].stats) || {} };
+      paintMachinePage();
+    }).catch(function () {
+      if (!mach.usage || mach.usage.machineId !== id) return;
+      mach.usage = { machineId: id, user: u, error: true };
+      paintMachinePage();
+    });
+  }
+
+  function machUsageSectionHTML(v) {
+    var st = v.status || {};
+    var u = machineUserFor(v);
+    var use = mach.usage && mach.usage.machineId === v.id ? mach.usage : null;
+    var body;
+    if (!u) {
+      body = '<p class="muted">No GoProxy user yet. Connect this PC to GoProxy to create one.</p>';
+    } else {
+      var today = use && use.today, week = use && use.week;
+      var todayText = !use || use.loading ? 'Loading…' : use.error ? 'Could not load' :
+        (today.totalRequests || 0).toLocaleString() + ' requests · ' + (today.totalTokens || 0).toLocaleString() + ' tokens';
+      var weekText = !use || use.loading ? 'Loading…' : use.error ? 'Could not load' :
+        usd(week.estimatedCost || 0);
+      body = '<div class="machine-facts">' +
+        machineFact('GoProxy user', escapeHtml(u.name)) +
+        machineFact('opencode sign-ins', String(u.consoleSignins || 0)) +
+        machineFact('Today', escapeHtml(todayText)) +
+        machineFact('Last 7 days', escapeHtml(weekText)) + '</div>';
+    }
+    var up = !!st.online && !machineNeedsKey(v) && !machineBusy(v) && !!st.opencodePath;
+    var revoke = '<button class="btn btn-danger btn-sm" id="mach-usage-revoke"' +
+      (u && u.consoleSignins > 0 ? '' : ' disabled') + '>Revoke sign-in</button>';
+    var reconnect = '<button class="btn btn-secondary btn-sm" id="mach-usage-reconnect"' +
+      (up ? '' : ' disabled') + '>Reconnect</button>';
+    return '<section class="card machine-section" id="mach-usage"><div class="card-header"><h3>Usage</h3></div>' +
+      body + '<div class="machine-btns">' + revoke + reconnect + '</div></section>';
+  }
+
+  function revokeMachineSignin(v) {
+    var u = machineUserFor(v);
+    if (!u) return;
+    confirmDialog('Every opencode PC signed in as ' + u.name + ' stops working at once. They can sign in again with a new approval.', {
+      title: 'Revoke sign-in',
+      confirmLabel: 'Revoke',
+      danger: true
+    }).then(function (ok) {
+      if (!ok) return;
+      return api.post('/api/users/' + encodeURIComponent(u.id) + '/console-revoke').then(function () {
+        toast('opencode sign-ins revoked', 'success');
+        mach.usage = null;
+        return Promise.resolve(state.refresh ? state.refresh('live') : null).catch(function () {})
+          .then(function () { return checkMachine(v.id).catch(function () {}); })
+          .then(function () { return reloadMachineView(); });
+      }).catch(function () {
+        toast('Revoke failed', 'error');
+      });
+    });
+  }
+
+  // wireMachineSections attaches the handlers of the opencode, Web UI and
+  // Usage buttons after the page has been painted.
+  function wireMachineSections(v, el) {
+    function on(id, fn) {
+      var b = $('#' + id, el);
+      if (b) b.addEventListener('click', fn);
+    }
+    on('mach-oc-setup', function () { setupOpencode(v); });
+    var more = $('#mach-oc .machine-more', viewEl);
+    if (more) more.addEventListener('toggle', function () { mach.moreOpen = more.open; });
+    on('mach-oc-install', function () { startMachineJob(v, '/actions/install', {}, 'Install opencode'); });
+    on('mach-oc-update', function () { confirmUpdate(v); });
+    on('mach-oc-connect', function () { confirmConnect(v); });
+    on('mach-oc-disconnect', function () { confirmDisconnect(v); });
+    on('mach-web-apply', function () { applyWebUI(v); });
+    on('mach-web-new', function () { confirmNewPassword(v); });
+    on('mach-web-show', function () {
+      machineRecheck(v, '/webui/password', 'Show the web UI password', function (res) {
+        if (!res || !res.password) return;
+        mach.revealed = { machineId: v.id, password: res.password };
+        paintRevealed();
+      });
+    });
+    on('mach-usage-revoke', function () { revokeMachineSignin(v); });
+    on('mach-usage-reconnect', function () { confirmConnect(v); });
+    var hide = $('#mach-pw-hide', el);
+    if (hide) hide.addEventListener('click', function () { mach.revealed = null; paintRevealed(); });
+  }
+
+
+  // ---- PC terminal: xterm.js over the admin websocket ----
+  // The ticket route re-checks the admin password when the web login is older
+  // than 10 minutes. The socket then carries raw terminal bytes both ways; text
+  // frames from the browser are JSON control messages (resize only).
+  // Server: core/internal/admin/terminal.go.
+  var TERM_CLOSE_TEXT = {
+    1000: 'Shell exited',
+    4001: 'Closed after 30 minutes idle',
+    4002: 'Too many terminals open (4 max)',
+    4003: "This PC's identity changed",
+    4004: "Couldn't connect"
+  };
+  var TERM_KEYS = { esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D', ctrlc: '\x03' };
+  // Cursor keys switch to SS3 sequences when the shell asks for application mode.
+  var TERM_KEYS_APP = { up: '\x1bOA', down: '\x1bOB', right: '\x1bOC', left: '\x1bOD' };
+  // Every colour reads well on the dark background. The usual palette does not:
+  // its grey, blue and purple all but vanish on it.
+  var TERM_THEME = {
+    background: '#0F172A', foreground: '#F1F5F9', cursor: '#F1F5F9', cursorAccent: '#0F172A', selectionBackground: '#475569',
+    black: '#1E293B', red: '#F87171', green: '#4ADE80', yellow: '#FACC15', blue: '#60A5FA', magenta: '#E879F9', cyan: '#22D3EE', white: '#E2E8F0',
+    brightBlack: '#A3B1C6', brightRed: '#FCA5A5', brightGreen: '#86EFAC', brightYellow: '#FDE047', brightBlue: '#93C5FD', brightMagenta: '#F0ABFC', brightCyan: '#67E8F9', brightWhite: '#FFFFFF'
+  };
+  var term = null;         // the open terminal, or null
+  var termPending = false; // a ticket request (or its password dialog) is in flight
+
+  function termAddr(v) { return v.user + '@' + v.host; }
+
+  // termGuessSize is the first size asked for in the ticket; the panel's fit
+  // sends the real size as soon as it is on screen.
+  function termGuessSize() {
+    var cols = Math.floor((window.innerWidth - 40) / 8);
+    var rows = Math.floor((window.innerHeight - 260) / 17);
+    return { cols: Math.min(500, Math.max(20, cols)), rows: Math.min(200, Math.max(5, rows)) };
+  }
+
+  function termTicket(id, size, password) {
+    var body = { cols: size.cols, rows: size.rows };
+    if (password) body.password = password;
+    return api.post(machinePath(id, '/terminal-ticket'), body, { quiet: true });
+  }
+
+  // termErrText shows the API's own message when it sent one.
+  function termErrText(e, fallback) {
+    if (e && e.data && typeof e.data.error === 'string' && e.data.error) return e.data.error;
+    return machineErrText(e, fallback);
+  }
+
+  // termGetTicket gets a one-time ticket. When the server wants the admin
+  // password, the dialog asks for it first. Callbacks run only while the
+  // page it was asked on is still open.
+  function termGetTicket(id, addr, size, onTicket, onFail) {
+    if (termPending) return;
+    termPending = true;
+    var hash = location.hash;
+    function stillHere() { return location.hash === hash; }
+    termTicket(id, size).then(function (res) {
+      termPending = false;
+      if (stillHere()) onTicket(res.ticket);
+    }).catch(function (e) {
+      termPending = false;
+      if (e && e.status === 401 && e.data && e.data.error === 'password required') {
+        if (stillHere()) termAskPassword(id, addr, size, onTicket);
+        return;
+      }
+      toast(termErrText(e, 'Could not open the terminal.'), 'error');
+      if (onFail) onFail();
+    });
+  }
+
+  function termAskPassword(id, addr, size, onTicket) {
+    var hash = location.hash;
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="term-pw-hint">Enter the admin password to open a terminal on ' + escapeHtml(addr) +
+      '. It is asked again after 10 minutes.</p>' +
+      machineField('term-pw', 'Admin password', 'password', '', '') +
+      '<div class="machine-dlg-err" id="term-pw-err" hidden></div>';
+    var dlg = openModal('Open terminal', body, {
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Continue',
+          variant: 'btn-primary',
+          onClick: function () {
+            var pw = $('#term-pw', body).value;
+            if (!pw) { errShow('term-pw-err', body, 'Enter the admin password.'); return false; }
+            termTicket(id, size, pw).then(function (res) {
+              dlg.close();
+              if (location.hash === hash) onTicket(res.ticket);
+            }).catch(function (e) {
+              errShow('term-pw-err', body, termErrText(e, 'Could not check the password.'));
+            });
+            return false;
+          }
+        }
+      ]
+    });
+    var pwIn = $('#term-pw', body);
+    pwIn.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      dlg.overlay.querySelector('.modal-footer .btn-primary').click();
+    });
+    pwIn.focus();
+  }
+
+  // termOpen is the "Open terminal" button: ticket first (dialog if needed),
+  // then the panel.
+  function termOpen(v) {
+    if (term && term.ws && term.machineId === v.id) { term.xt.focus(); return; }
+    termDispose(); // an ended terminal, or one for another PC
+    termGetTicket(v.id, termAddr(v), termGuessSize(), function (ticket) {
+      if (term) return;
+      var t = termMount(v.id, termAddr(v));
+      if (t) termConnect(t, ticket);
+    });
+  }
+
+  // termDocument is the document xterm creates its elements with. The page's
+  // security policy (style-src 'self') blocks <style> text and style attributes
+  // written by scripts, and xterm uses both for its font, colours and cursor:
+  // without this the text is unreadable. Style sheet objects and element.style
+  // are allowed, so the same rules go in through those.
+  function termDocument(sheets) {
+    function createElement(name) {
+      var isStyle = String(name).toLowerCase() === 'style';
+      // A placeholder for <style>: even an empty one counts as blocked.
+      var el = document.createElement(isStyle ? 'template' : name);
+      if (isStyle) {
+        var sheet = new CSSStyleSheet();
+        sheets.push(sheet);
+        document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+        Object.defineProperty(el, 'textContent', {
+          get: function () { return ''; },
+          set: function (css) { sheet.replaceSync(css); }
+        });
+        return el;
+      }
+      el.setAttribute = function (attr, value) {
+        if (attr === 'style') el.style.cssText = value;
+        else Element.prototype.setAttribute.call(el, attr, value);
+      };
+      return el;
+    }
+    return new Proxy(document, {
+      get: function (doc, key) {
+        if (key === 'createElement') return createElement;
+        var v = doc[key];
+        return typeof v === 'function' ? v.bind(doc) : v;
+      }
+    });
+  }
+
+  // termMount builds the terminal window. It lies over the page, outside the
+  // view, so redraws, scrolling and the view's animation never touch it.
+  function termMount(id, addr) {
+    var overlay = document.createElement('div');
+    overlay.className = 'term-overlay';
+    var panel = document.createElement('section');
+    panel.className = 'term-panel';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    panel.setAttribute('aria-label', 'Terminal on ' + addr);
+    panel.innerHTML = '<div class="term-bar"><span class="term-status" id="term-status"></span>' +
+      '<div class="term-actions">' +
+      '<button class="btn btn-secondary btn-sm" id="term-reconnect" disabled>Reconnect</button>' +
+      '<button class="btn btn-secondary btn-sm" id="term-full">Full screen</button>' +
+      '<button class="btn btn-ghost btn-sm" id="term-close">Close</button></div></div>' +
+      '<div class="term-screen" id="term-screen"></div>' +
+      '<div class="term-keys" id="term-keys">' +
+      '<button class="btn btn-secondary btn-sm" data-key="esc">Esc</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="tab">Tab</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="ctrl" aria-pressed="false">Ctrl</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="left" aria-label="Left arrow">&larr;</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="up" aria-label="Up arrow">&uarr;</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="down" aria-label="Down arrow">&darr;</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="right" aria-label="Right arrow">&rarr;</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="ctrlc">Ctrl+C</button>' +
+      '<button class="btn btn-secondary btn-sm" data-key="paste">Paste</button></div>';
+    overlay.appendChild(panel);
+    document.body.appendChild(overlay);
+
+    var t = { machineId: id, addr: addr, hash: location.hash, overlay: overlay, panel: panel, ws: null, ctrl: false, resizeTimer: null, disposed: false };
+    t.sheets = [];
+    t.xt = new window.Terminal({
+      documentOverride: termDocument(t.sheets),
+      cursorBlink: true,
+      scrollback: 2000,
+      fontSize: 13,
+      lineHeight: 1.25,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+      theme: TERM_THEME,
+      // Programs also pick their own colours; nothing may come out unreadable.
+      minimumContrastRatio: 4.5
+    });
+    t.fit = new window.FitAddon.FitAddon();
+    t.xt.loadAddon(t.fit);
+    t.xt.open($('#term-screen', panel));
+    t.xt.onData(function (s) { termInput(t, s); });
+    t.sizeWatch = new ResizeObserver(function () { termFit(t); });
+    t.sizeWatch.observe($('#term-screen', panel));
+    // A click beside the text (the bar, the dimmed page) keeps the keyboard here.
+    overlay.addEventListener('click', function (e) {
+      if (!e.target.closest('button')) t.xt.focus();
+    });
+
+    $('#term-reconnect', panel).addEventListener('click', function () { termReconnect(t); });
+    var full = $('#term-full', panel);
+    full.addEventListener('click', function () {
+      panel.classList.toggle('term-full');
+      full.textContent = panel.classList.contains('term-full') ? 'Exit full screen' : 'Full screen';
+      termFit(t);
+      t.xt.focus();
+    });
+    $('#term-close', panel).addEventListener('click', termDispose);
+    var keys = $('#term-keys', panel);
+    // Keep focus in the terminal so the phone keyboard stays up.
+    keys.addEventListener('mousedown', function (e) { e.preventDefault(); });
+    keys.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-key]') : null;
+      if (b) termKey(t, b);
+    });
+
+    term = t;
+    termStatus(t, 'Connecting to ' + addr + '…', false);
+    termFit(t);
+    return t;
+  }
+
+  function termConnect(t, ticket) {
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var url = proto + '//' + location.host + machinePath(t.machineId, '/terminal') + '?ticket=' + encodeURIComponent(ticket);
+    var ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    t.ws = ws;
+    termBtns(t);
+    termStatus(t, 'Connecting to ' + t.addr + '…', false);
+    ws.onopen = function () {
+      if (t.ws !== ws) return;
+      termStatus(t, 'Connected to ' + t.addr, false);
+      termBtns(t);
+      termScheduleResize(t);
+      t.xt.focus();
+    };
+    ws.onmessage = function (e) {
+      if (t.ws !== ws || typeof e.data === 'string') return;
+      t.xt.write(new Uint8Array(e.data));
+    };
+    ws.onclose = function (e) {
+      if (t.ws !== ws) return;
+      t.ws = null;
+      termStatus(t, 'Closed: ' + termCloseText(e), true);
+      t.xt.write('\r\n\x1b[0m\x1b[31m' + termCloseText(e) + '.\x1b[0m Press Enter to connect again.\r\n');
+      termBtns(t);
+    };
+  }
+
+  function termCloseText(e) {
+    if (TERM_CLOSE_TEXT[e.code]) return TERM_CLOSE_TEXT[e.code];
+    return 'Connection lost';
+  }
+
+  function termStatus(t, text, closed) {
+    var el = $('#term-status', t.panel);
+    el.textContent = text;
+    el.classList.toggle('term-status-closed', !!closed);
+  }
+
+  function termBtns(t) {
+    $('#term-reconnect', t.panel).disabled = !!t.ws;
+  }
+
+  function termReconnect(t) {
+    if (t.ws || termPending || term !== t) return;
+    termGetTicket(t.machineId, t.addr, { cols: t.xt.cols, rows: t.xt.rows }, function (ticket) {
+      if (term !== t) return;
+      t.xt.reset(); // the old session may have left colours or a full-screen program behind
+      termConnect(t, ticket);
+    }, function () { termBtns(t); });
+  }
+
+  // termInput sends keystrokes as binary frames. A sticky Ctrl turns the next
+  // single key into its control character.
+  function termInput(t, s) {
+    if (!t.ws) {
+      if (s === '\r') termReconnect(t);
+      return;
+    }
+    if (t.ctrl) {
+      termSetCtrl(t, false);
+      if (s.length === 1) {
+        var c = s.charCodeAt(0);
+        if (c >= 0x40 && c <= 0x7f) s = String.fromCharCode(c & 0x1f);
+      }
+    }
+    termSend(t, s);
+  }
+
+  function termKey(t, b) {
+    var k = b.getAttribute('data-key');
+    if (k === 'ctrl') {
+      termSetCtrl(t, !t.ctrl);
+    } else if (k === 'paste') {
+      termPaste(t);
+    } else {
+      var app = !!(t.xt.modes && t.xt.modes.applicationCursorKeysMode);
+      var seq = (app && TERM_KEYS_APP[k]) || TERM_KEYS[k];
+      if (seq) termSend(t, seq);
+      termSetCtrl(t, false);
+    }
+    t.xt.focus();
+  }
+
+  // termPaste pastes the clipboard text. Where the browser does not allow reading
+  // the clipboard (or refuses), a small dialog takes the text instead. xterm's
+  // paste marks the text as pasted, so a shell does not run its lines one by one.
+  function termPaste(t) {
+    if (!navigator.clipboard || !navigator.clipboard.readText) { termPasteDialog(t); return; }
+    navigator.clipboard.readText().then(function (text) {
+      if (term === t && text) t.xt.paste(text);
+    }).catch(function () { termPasteDialog(t); });
+  }
+
+  function termPasteDialog(t) {
+    var wrap = document.createElement('div');
+    wrap.innerHTML = '<p class="term-pw-hint">Paste the text here, then Send.</p>' +
+      '<textarea class="field-textarea" id="term-paste-in" rows="4" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Text to paste"></textarea>';
+    openModal('Paste into terminal', wrap, {
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Send',
+          variant: 'btn-primary',
+          onClick: function () {
+            var text = $('#term-paste-in', wrap).value;
+            if (text && term === t) { t.xt.paste(text); t.xt.focus(); }
+          }
+        }
+      ]
+    });
+    $('#term-paste-in', wrap).focus();
+  }
+
+  function termSetCtrl(t, on) {
+    t.ctrl = on;
+    var b = $('[data-key="ctrl"]', t.panel);
+    if (b) b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+
+  // The server reads at most 64 KiB per websocket message and closes the
+  // terminal on more, so input goes out in frames of at most 16 KiB. A cut
+  // never lands inside a UTF-8 sequence: continuation bytes (10xxxxxx) are
+  // skipped back to their lead byte.
+  var TERM_CHUNK_BYTES = 16 * 1024;
+
+  function termSend(t, s) {
+    if (!t.ws || t.ws.readyState !== WebSocket.OPEN) return;
+    var bytes = new TextEncoder().encode(s);
+    var start = 0;
+    while (start < bytes.length) {
+      var end = Math.min(start + TERM_CHUNK_BYTES, bytes.length);
+      if (end < bytes.length) {
+        while (end > start + 1 && (bytes[end] & 0xc0) === 0x80) end--;
+      }
+      t.ws.send(bytes.slice(start, end));
+      start = end;
+    }
+  }
+
+  function termFit(t) {
+    if (!t || t.disposed) return;
+    try { t.fit.fit(); } catch (e) { /* not laid out yet */ }
+    termScheduleResize(t);
+  }
+
+  // The resize message goes out 150 ms after the last fit.
+  function termScheduleResize(t) {
+    clearTimeout(t.resizeTimer);
+    t.resizeTimer = setTimeout(function () {
+      t.resizeTimer = null;
+      if (!t.ws || t.ws.readyState !== WebSocket.OPEN) return;
+      t.ws.send(JSON.stringify({ type: 'resize', cols: t.xt.cols, rows: t.xt.rows }));
+    }, 150);
+  }
+
+  // termDispose ends the terminal: the socket closes (the SSH session with
+  // it) and the xterm instance is released.
+  function termDispose() {
+    var t = term;
+    if (!t) return;
+    term = null;
+    t.disposed = true;
+    clearTimeout(t.resizeTimer);
+    t.sizeWatch.disconnect();
+    var ws = t.ws;
+    t.ws = null;
+    if (ws) { try { ws.close(1000); } catch (e) { /* already closing */ } }
+    try { t.xt.dispose(); } catch (e) { /* already disposed */ }
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter(function (x) { return t.sheets.indexOf(x) < 0; });
+    t.overlay.remove();
+  }
+
+  // ---- add dialog: details, fingerprint, access, done ----
+
+  function openAddMachine() {
+    var wrap = document.createElement('div');
+    var dlg = openModal('Add PC', wrap, {});
+    var draft = { id: '', fp: '' };
+
+    function stepDetails() {
+      wrap.innerHTML = '<form id="ap-form" autocomplete="off">' +
+        '<p class="setting-note">Use a Linux or macOS PC on your local network. Windows is not supported yet.</p>' +
+        machineField('ap-name', 'Name', 'text', '', 'Office Mac') +
+        machineField('ap-host', 'Address', 'text', '', '192.168.1.20') +
+        machineField('ap-port', 'SSH port', 'number', '22', '') +
+        machineField('ap-user', 'User', 'text', '', 'login name on the PC') +
+        '<div class="machine-dlg-err" id="ap-err" hidden></div>' +
+        '<div class="modal-footer"><button type="button" class="btn" id="ap-cancel">Cancel</button>' +
+        '<button type="submit" class="btn btn-primary" id="ap-next">Next</button></div></form>';
+      $('#ap-cancel', wrap).addEventListener('click', dlg.close);
+      $('#ap-form', wrap).addEventListener('submit', function (e) {
+        e.preventDefault();
+        var name = $('#ap-name', wrap).value.trim();
+        var host = $('#ap-host', wrap).value.trim();
+        var user = $('#ap-user', wrap).value.trim();
+        var port = parseInt($('#ap-port', wrap).value, 10) || 22;
+        if (!name) return errShow('ap-err', wrap, 'Give the PC a name.');
+        if (!host) return errShow('ap-err', wrap, 'Enter its address.');
+        if (!user) return errShow('ap-err', wrap, 'Enter the user to log in as.');
+        if (port < 1 || port > 65535) return errShow('ap-err', wrap, 'Port must be 1 to 65535.');
+        var next = $('#ap-next', wrap);
+        next.disabled = true;
+        api.post('/api/machines', { name: name, host: host, port: port, user: user }).then(function (res) {
+          draft.id = res.machine.id;
+          draft.fp = machineFingerprint(res.machine);
+          reloadMachineView();
+          stepFingerprint();
+        }).catch(function (err) {
+          next.disabled = false;
+          errShow('ap-err', wrap, machineErrText(err, 'Could not add this PC.'));
+        });
+      });
+    }
+
+    function stepFingerprint() {
+      wrap.innerHTML = '<p>' + "Confirm this is the PC's key: " + '<span class="mono">' + escapeHtml(draft.fp) + '</span></p>' +
+        '<p class="setting-note">Compare it with the fingerprint on the PC, for example with ' +
+        '<code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>. Cancel keeps the PC saved as Not confirmed.</p>' +
+        '<div class="machine-dlg-err" id="ap-err" hidden></div>' +
+        '<div class="modal-footer"><button type="button" class="btn" id="ap-cancel">Cancel</button>' +
+        '<button type="button" class="btn btn-primary" id="ap-confirm">Confirm</button></div>';
+      $('#ap-cancel', wrap).addEventListener('click', function () {
+        toast('Saved as Not confirmed. Confirm it from the PC page.', 'info');
+        reloadMachineView();
+        dlg.close();
+      });
+      $('#ap-confirm', wrap).addEventListener('click', function () {
+        var b = this;
+        b.disabled = true;
+        api.post(machinePath(draft.id, '/hostkey'), { fingerprint: draft.fp }).then(stepAccess).catch(function (err) {
+          b.disabled = false;
+          errShow('ap-err', wrap, machineErrText(err, 'Could not confirm the key.'));
+        });
+      });
+    }
+
+    function stepAccess() {
+      wrap.innerHTML = '<p>How should GoProxy get its key onto the PC?</p>' +
+        '<div class="machine-choice">' +
+        '<div class="radio-card selected" data-how="password"><strong>' + "Use my SSH password once" + '</strong>' +
+        '<div class="muted">GoProxy logs in one time to add its key. The password is not stored.</div></div>' +
+        '<div class="radio-card" data-how="manual"><strong>' + "I'll add GoProxy's key myself" + '</strong>' +
+        '<div class="muted">Run one command on the PC.</div></div></div>' +
+        '<div id="ap-how-body"></div>' +
+        '<div class="machine-dlg-err" id="ap-err" hidden></div>' +
+        '<div class="modal-footer"><button type="button" class="btn" id="ap-cancel">Cancel</button></div>';
+      $('#ap-cancel', wrap).addEventListener('click', function () {
+        toast('Saved as Not confirmed. Add the key later from the PC page.', 'info');
+        reloadMachineView();
+        dlg.close();
+      });
+      $$('.radio-card[data-how]', wrap).forEach(function (card) {
+        card.addEventListener('click', function () {
+          $$('.radio-card[data-how]', wrap).forEach(function (c) { c.classList.toggle('selected', c === card); });
+          showHow(card.getAttribute('data-how'));
+        });
+      });
+      showHow('password');
+    }
+
+    function showHow(how) {
+      errShow('ap-err', wrap, '');
+      var body = $('#ap-how-body', wrap);
+      if (how === 'manual') { showManual(body); return; }
+      body.innerHTML = '<form id="ap-pw-form" autocomplete="off">' +
+        machineField('ap-pw', 'SSH password', 'password', '', '') +
+        '<p class="setting-note">Used once for this install. The field is cleared as soon as it is sent.</p>' +
+        '<div class="modal-footer"><button type="submit" class="btn btn-primary" id="ap-install">Install</button></div></form>';
+      $('#ap-pw-form', wrap).addEventListener('submit', function (e) {
+        e.preventDefault();
+        var pwEl = $('#ap-pw', wrap);
+        var pw = pwEl.value;
+        pwEl.value = '';
+        if (!pw) return errShow('ap-err', wrap, 'Enter the SSH password.');
+        var btn = $('#ap-install', wrap);
+        btn.disabled = true;
+        api.post(machinePath(draft.id, '/install-key'), { password: pw }).then(function () {
+          pw = '';
+          return checkMachine(draft.id).catch(function () { return null; });
+        }).then(stepDone, function (err) {
+          pw = '';
+          btn.disabled = false;
+          errShow('ap-err', wrap, machineErrText(err, 'Install failed.'));
+        });
+      });
+    }
+
+    function showManual(body) {
+      body.innerHTML = '<p class="setting-note">Run this on the PC, in a terminal, as the user you entered:</p>' +
+        '<div class="code-block-wrap"><pre class="code-block" id="ap-cmd">Loading…</pre>' +
+        '<button class="btn btn-secondary btn-sm dl-copy-btn" id="ap-copy">Copy</button></div>' +
+        '<div class="modal-footer"><button type="button" class="btn btn-primary" id="ap-check">Check now</button></div>';
+      api.get('/api/machines/ssh-key').then(function (res) {
+        var cmd = (res && res.command) || '';
+        var pre = $('#ap-cmd', wrap);
+        if (pre) pre.textContent = cmd;
+        var copy = $('#ap-copy', wrap);
+        if (copy) copy.addEventListener('click', function () {
+          copyText(cmd).then(function () { toast('Copied', 'success'); }).catch(function () { toast('Copy failed', 'error'); });
+        });
+      }).catch(function (err) {
+        var pre = $('#ap-cmd', wrap);
+        if (pre) pre.textContent = machineErrText(err, 'Could not load the command.');
+      });
+      $('#ap-check', wrap).addEventListener('click', function () {
+        var b = this;
+        b.disabled = true;
+        checkMachine(draft.id).then(function (st) {
+          if (st.online) return stepDone(st);
+          b.disabled = false;
+          errShow('ap-err', wrap, 'Not reachable yet' + (st.error ? ': ' + st.error : '') + '. Run the command on the PC, then check again.');
+        }).catch(function (err) {
+          b.disabled = false;
+          errShow('ap-err', wrap, machineErrText(err, 'Check failed.'));
+        });
+      });
+    }
+
+    function stepDone(st) {
+      st = st || {};
+      var ok = !!st.online;
+      wrap.innerHTML = '<div class="machine-done"><div class="machine-done-icon">' + icon(ok ? 'check' : 'alert', 28) + '</div>' +
+        '<h3>' + (ok ? 'Connected' : 'Saved, not connected yet') + '</h3>' +
+        '<p>' + (ok ? 'GoProxy reached this PC. Set up opencode on it from its page.' :
+          escapeHtml(st.error || 'GoProxy could not reach this PC yet. Check it later from its page.')) + '</p>' +
+        '<div class="modal-footer"><button type="button" class="btn" id="ap-open">Open PC</button>' +
+        '<button type="button" class="btn btn-primary" id="ap-done">Done</button></div></div>';
+      $('#ap-open', wrap).addEventListener('click', function () {
+        dlg.close();
+        location.hash = '#/machines/' + encodeURIComponent(draft.id);
+      });
+      $('#ap-done', wrap).addEventListener('click', dlg.close);
+      reloadMachineView();
+    }
+
+    stepDetails();
+  }
+
+  state.onMachine = function () { reloadMachineView(); };
+  state.onMachineJob = function (ev) {
+    if (ev && mach.job && ev.jobId === mach.job.jobId) followJob();
+  };
+
+  registerView('machines', renderMachinesView);
 
   registerView('statistics', renderStatisticsView);
   registerView('sessions', renderSessionsView);
@@ -1699,6 +4082,7 @@
   registerView('routing', renderRoutingView);
   registerView('settings', renderSettingsView);
   registerView('models', renderModelsView);
+  registerView('opencode-approve', renderApproveView);
 
   // ------------------------------------------------------------------
   // Accounts (Phase 5): Providers + Users panes.
@@ -1758,6 +4142,7 @@
       var html = accountRow(a, i, preferred);
       var el = rows[i];
       if (el._fp === html) return; // unchanged → keep the node as-is
+      if (el.querySelector('.kebab-menu:not([hidden])')) return; // its menu is open: next time
       el._fp = html;
       var tpl = document.createElement('template');
       tpl.innerHTML = html.trim();
@@ -1767,6 +4152,7 @@
       el.replaceWith(fresh);
       bindRowDrag(fresh, list);
     });
+    syncMoveButtons(list);
     return true;
   }
 
@@ -1850,7 +4236,7 @@
       '<span class="groups-title-icon">' + icon('layers', 18) + '</span>' +
       '<div>' +
       '<h3>Provider groups</h3>' +
-      '<p class="groups-sub">Group accounts into one provider \u2014 when one account nears its limit, the next serves automatically. A group serves only its allowed models.</p>' +
+      '<p class="groups-sub">Group accounts into one provider \u2014 when one account nears its limit, the next serves automatically.<span class="groups-more"> A group serves only its allowed models.</span></p>' +
       '</div>' +
       '</div>' +
       '<button class="btn btn-secondary" id="grp-add"><span>' + icon('plus', 15) + '</span> New group</button>' +
@@ -2150,7 +4536,9 @@
       if (c.tier) bits.push('plan ' + c.tier);
       if (c.hasBalance) bits.push('balance ' + FMT.money(c.balanceUsd || 0));
     }
-    (c.windows || []).forEach(function (w) {
+    // The usage bars already show each window's credits. The numbers are
+    // repeated here only when no bars are drawn (usage unsupported).
+    if (a.quota.unsupported) (c.windows || []).forEach(function (w) {
       if (!w) return;
       var label = w.name || (w.durationSeconds === 18000 ? '5h' : (w.durationSeconds === 604800 ? '7d' : 'window'));
       bits.push(label + ' ' + FMT.compact(w.usedCredits || 0) + '/' + FMT.compact(w.limitCredits || 0) + ' credits');
@@ -2306,30 +4694,30 @@
   function accountRow(a, i, preferredId) {
     var chips = '';
     if (a.provider === 'commandcode') {
-      chips += '<span class="chip chip-indigo">command</span>';
+      chips += '<span class="chip chip-indigo chip-badge">command</span>';
     } else if (a.provider === 'open-design') {
-      chips += '<span class="chip chip-grey">open-design</span>';
+      chips += '<span class="chip chip-grey chip-badge">open-design</span>';
       if (a.quotaAdvisory && a.quota && !a.quota.unsupported) {
-        chips += '<span class="chip chip-amber" title="Quota read on the control plane with the control key \u2014 display-only, never used for routing">control quota</span>';
+        chips += '<span class="chip chip-amber chip-badge" title="Quota read on the control plane with the control key \u2014 display-only, never used for routing">control quota</span>';
       }
     }
     if (preferredId && preferredId === a.id) {
-      chips += '<span class="chip chip-green">preferred</span>';
+      chips += '<span class="chip chip-green chip-state">preferred</span>';
     }
     var st = accountStatus(a);
-    if (st === 'rate-limited') chips += '<span class="chip chip-red">rate-limited</span>';
-    else if (st === 'no api access') chips += '<span class="chip chip-amber">no api access</span>';
+    if (st === 'rate-limited') chips += '<span class="chip chip-red chip-state">rate-limited</span>';
+    else if (st === 'no api access') chips += '<span class="chip chip-amber chip-state">no api access</span>';
     // VPN chip: global mode → all accounts show VPN status; legacy per-account mode → only a.vpn.enabled.
     var gvOn = !!(state.data && state.data.settings && state.data.settings.globalVpn && state.data.settings.globalVpn.enabled);
     if (gvOn || (a.vpn && a.vpn.enabled)) {
       var vs = (state.vpnFor ? state.vpnFor(a.id) : null) || (state.data && state.data.vpn ? state.data.vpn[a.id] : null);
       var egress = vs ? (vs.egressIp || vs.egressIP || '') : '';
       var errMsg = vs ? (vs.error || '') : '';
-      if (errMsg) chips += '<span class="chip chip-red" title="' + escapeHtml(errMsg) + '">VPN: error</span>';
-      else if (egress) chips += '<span class="chip chip-teal" title="' + escapeHtml(egress) + '">VPN: ' + escapeHtml(egress) + '</span>';
-      else if (vs && vs.connected) chips += '<span class="chip chip-green">VPN: connected</span>';
-      else if (vs && vs.enabled) chips += '<span class="chip chip-amber">VPN: connecting\u2026</span>';
-      else chips += '<span class="chip chip-teal">VPN</span>';
+      if (errMsg) chips += '<span class="chip chip-red chip-badge" title="' + escapeHtml(errMsg) + '">VPN: error</span>';
+      else if (egress) chips += '<span class="chip chip-teal chip-badge" title="' + escapeHtml(egress) + '">VPN: ' + escapeHtml(egress) + '</span>';
+      else if (vs && vs.connected) chips += '<span class="chip chip-green chip-badge">VPN: connected</span>';
+      else if (vs && vs.enabled) chips += '<span class="chip chip-amber chip-badge">VPN: connecting\u2026</span>';
+      else chips += '<span class="chip chip-teal chip-badge">VPN</span>';
     }
 
     var labels = '';
@@ -2343,7 +4731,7 @@
     return '<div class="account-row" draggable="true" data-id="' + escapeHtml(a.id) + '" data-i="' + i + '">' +
       '<span class="drag-handle">' + icon('drag', 18) + '</span>' +
       '<div class="ar-main">' +
-      '<div class="ar-title">' + escapeHtml(a.name) + ' ' + chips + '</div>' +
+      '<div class="ar-title"><span class="ar-name">' + escapeHtml(a.name) + '</span> ' + chips + '<span class="ar-break" aria-hidden="true"></span></div>' +
       '<div class="ar-sub"><span class="mono">' + escapeHtml(a.keyMasked || '') + '</span> ' + labels + '</div>' +
       controlPlanLine(a) + localUsageLine(a) + probeLine(a) +
       '</div>' +
@@ -2353,6 +4741,8 @@
       '<div class="kebab-wrap">' +
       '<button class="icon-btn kebab-btn" data-action="kebab" data-id="' + escapeHtml(a.id) + '" aria-label="Account menu">' + icon('dots', 16) + '</button>' +
       '<div class="kebab-menu" hidden>' +
+      '<button class="kebab-item" data-action="move-up" data-id="' + escapeHtml(a.id) + '" title="Move up (higher priority)">' + icon('chevron-up', 14) + ' Move up</button>' +
+      '<button class="kebab-item" data-action="move-down" data-id="' + escapeHtml(a.id) + '" title="Move down (lower priority)">' + icon('chevron-down', 14) + ' Move down</button>' +
       '<button class="kebab-item" data-action="vpn">' + icon('shield', 14) + ' VPN</button>' +
       '<button class="kebab-item" data-action="edit">' + icon('edit', 14) + ' Edit</button>' +
       (a.provider === 'open-design' ? '<button class="kebab-item" data-action="probe">' + icon('bolt', 14) + ' Probe limits</button>' : '') +
@@ -2403,18 +4793,56 @@
       var visible = rows.map(function (r) { return r.getAttribute('data-id'); });
       visible.splice(to, 1);
       visible.splice(from, 0, providerDragId);
-      var inVisible = {};
-      visible.forEach(function (id) { inVisible[id] = true; });
-      var vi = 0;
-      var order = ((state.data && state.data.accounts) || []).map(function (a) {
-        return inVisible[a.id] ? visible[vi++] : a.id;
-      });
-      api.put('/api/accounts/order', { order: order }).then(function () {
-        state.refreshQuiet();
-        toast('Priority order saved', 'success');
-      }).catch(function (e) {
-        toast('Reorder failed: ' + ((e && e.data && e.data.error) || 'error'), 'error');
-      });
+      saveVisibleOrder(visible, 'Priority order saved');
+    });
+  }
+
+  // saveVisibleOrder saves the priority order. visible lists the ungrouped
+  // accounts in their new order; grouped accounts keep their positions.
+  // SetOrder requires every account id exactly once. The list keeps its
+  // scroll position across the redraw.
+  function saveVisibleOrder(visible, okText) {
+    var inVisible = {};
+    visible.forEach(function (id) { inVisible[id] = true; });
+    var vi = 0;
+    var order = ((state.data && state.data.accounts) || []).map(function (a) {
+      return inVisible[a.id] ? visible[vi++] : a.id;
+    });
+    var keep = viewEl.scrollTop;
+    return api.put('/api/accounts/order', { order: order }).then(function () {
+      toast(okText, 'success');
+      return state.refreshQuiet();
+    }, function (e) {
+      toast('Reorder failed: ' + ((e && e.data && e.data.error) || 'error'), 'error');
+    }).then(function () {
+      if (CURRENT_VIEW === 'accounts') viewEl.scrollTop = keep;
+    });
+  }
+
+  // moveAccountRow moves one ungrouped account up (dir -1) or down (dir 1)
+  // by one place. It is the touch way to reorder, next to the drag handle,
+  // and uses the same save as a drop.
+  function moveAccountRow(id, dir) {
+    var list = $('[data-role="account-list"]', viewEl);
+    closeKebabs();
+    if (!list) return;
+    var visible = $$('.account-row', list).map(function (r) { return r.getAttribute('data-id'); });
+    var from = visible.indexOf(id), to = from + dir;
+    if (from < 0 || to < 0 || to >= visible.length) return;
+    visible.splice(from, 1);
+    visible.splice(to, 0, id);
+    saveVisibleOrder(visible, 'Moved to place ' + (to + 1) + ' of ' + visible.length);
+  }
+
+  // syncMoveButtons disables "Move up" on the first row and "Move down" on
+  // the last one. Run after every render or row swap of the providers list.
+  function syncMoveButtons(list) {
+    var rows = $$('.account-row', list);
+    rows.forEach(function (r, i) {
+      var up = r.querySelector('[data-action="move-up"]');
+      var down = r.querySelector('[data-action="move-down"]');
+      if (up) up.disabled = i === 0;
+      if (down) down.disabled = i === rows.length - 1;
     });
   }
 
@@ -2425,6 +4853,7 @@
     var list = $('[data-role="account-list"]');
     if (list) {
       $$('.account-row', list).forEach(function (row) { bindRowDrag(row, list); });
+      syncMoveButtons(list);
     }
 
     // Group row actions (delegated on the groups section — explicit buttons).
@@ -2466,19 +4895,24 @@
 
     if (!list) return;
 
-    // Row-level icon buttons (delegated — rows re-render on reorder).
+    // Row buttons and menu items, delegated: a live update replaces single
+    // rows (patchAccounts), and listeners on the items would go with them.
     list.addEventListener('click', function (e) {
       var btn = e.target.closest('[data-action]');
-      if (!btn) return;
-      var id = btn.getAttribute('data-id');
-      if (id === null) return; // kebab menu items carry no data-id; handled below
+      var row = btn && btn.closest('.account-row');
+      if (!row) return;
       var action = btn.getAttribute('data-action');
-      var acct = state.accountById(id);
+      var acct = state.accountById(row.getAttribute('data-id'));
       if (!acct) return;
+      if (btn.classList.contains('kebab-item')) closeKebabs();
       if (action === 'vpn') openAccountVPNConfig(acct);
       else if (action === 'reveal') revealKey(acct);
       else if (action === 'kebab') toggleKebab(btn);
+      else if (action === 'move-up') moveAccountRow(acct.id, -1);
+      else if (action === 'move-down') moveAccountRow(acct.id, 1);
       else if (action === 'edit') openAccountWizard(acct);
+      else if (action === 'probe') runAMRProbe(acct);
+      else if (action === 'od-login') signInForUsage(acct);
       else if (action === 'pause') {
         api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
           state.refreshQuiet();
@@ -2501,44 +4935,6 @@
       }
     });
 
-    // Kebab menu items are wired separately (they are re-rendered with the row).
-    $$('.kebab-item', list).forEach(function (item) {
-      item.addEventListener('click', function (e) {
-        e.stopPropagation();
-        var menu = item.closest('.kebab-menu');
-        var btn = menu && menu.previousElementSibling;
-        var id = btn && btn.getAttribute('data-id');
-        var acct = id && state.accountById(id);
-        if (!acct) return;
-        menu.hidden = true;
-        var action = item.getAttribute('data-action');
-        if (action === 'vpn') openAccountVPNConfig(acct);
-        else if (action === 'edit') openAccountWizard(acct);
-        else if (action === 'probe') runAMRProbe(acct);
-        else if (action === 'od-login') signInForUsage(acct);
-        else if (action === 'pause') {
-          api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
-            state.refreshQuiet();
-            toast(acct.enabled ? 'Account paused' : 'Account resumed', 'success');
-          }).catch(function (err) {
-            toast('Update failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-          });
-        } else if (action === 'delete') {
-          confirmDialog('Remove "' + acct.name + '"? This cannot be undone.', {
-            title: 'Delete account?', confirmLabel: 'Delete', danger: true
-          }).then(function (ok) {
-            if (!ok) return;
-            api.del('/api/accounts/' + encodeURIComponent(acct.id)).then(function () {
-              state.refreshQuiet();
-              toast('Account deleted', 'success');
-            }).catch(function (err) {
-              toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-            });
-          });
-        }
-      });
-    });
-
     // Close kebab menus on outside click (global, wired once at boot).
   }
 
@@ -2551,7 +4947,17 @@
     var menu = btn.nextElementSibling;
     var open = menu && !menu.hidden;
     closeKebabs();
-    if (menu) menu.hidden = open;
+    if (!menu) return;
+    menu.hidden = open;
+    menu.classList.remove('kebab-up');
+    if (open) return;
+    // Near the end of the page it opens upwards, so it is not cut off.
+    var bar = $('#tabbar'), barTop = bar ? bar.getBoundingClientRect().top : 0; // 0: not shown
+    var end = Math.min(viewEl.getBoundingClientRect().bottom, barTop || Infinity);
+    var r = menu.getBoundingClientRect();
+    if (r.bottom <= end) return;
+    if (btn.getBoundingClientRect().top - r.height > viewEl.getBoundingClientRect().top) menu.classList.add('kebab-up');
+    else menu.scrollIntoView({ block: 'nearest' }); // no room above either (small phones)
   }
 
   // ------------------------------------------------------------------
@@ -2564,7 +4970,7 @@
     if (gv && gv.enabled) {
       var note = document.createElement('div');
       note.innerHTML = '<p class="confirm-text">VPN is managed globally. Disable Global VPN in Settings to configure per-account VPN.</p>' +
-        '<div class="setting-note muted" style="margin-top:8px">Global: ' + escapeHtml(gv.authUser || '') + ' \u00b7 ' + (gv.hasAuth ? 'credentials saved' : 'no credentials') + '</div>' +
+        '<div class="setting-note muted mt-8">Global: ' + escapeHtml(gv.authUser || '') + ' \u00b7 ' + (gv.hasAuth ? 'credentials saved' : 'no credentials') + '</div>' +
         (function () {
           var vs2 = (state.vpnFor ? state.vpnFor(acct.id) : null) || (state.data && state.data.vpn ? state.data.vpn[acct.id] : null);
           if (!vs2) return '';
@@ -2595,10 +5001,10 @@
     holder.innerHTML =
       '<div class="field"><label class="field-label">VPN for ' + escapeHtml(acct.name) + ' — status: ' + statusHtml + '</label></div>' +
       '<div class="field"><label class="field-label">Enabled</label>' +
-      '<label class="switch" style="display:inline-flex;align-items:center;gap:8px"><input type="checkbox" id="vpn-enabled"' + (vpn.enabled ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<label class="switch switch-inline"><input type="checkbox" id="vpn-enabled"' + (vpn.enabled ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<div class="field"><label class="field-label">OVPN file (.ovpn)</label>' +
       '<div class="setting-note muted" id="vpn-ovpn-label">' + escapeHtml(ovpnLabel) + '</div>' +
-      '<input type="file" id="vpn-ovpn-file" accept=".ovpn" style="margin-top:6px;max-width:100%">' +
+      '<input type="file" id="vpn-ovpn-file" accept=".ovpn" class="file-input-vpn">' +
       '<div class="setting-note muted" id="vpn-ovpn-picked" hidden></div></div>' +
       '<div class="field"><label class="field-label">Auth user</label>' +
       '<input type="text" class="field-input" id="vpn-auth-user" placeholder="Nord service username" autocomplete="off"></div>' +
@@ -2819,13 +5225,13 @@
               (isEdit ? 'Leave blank to keep the current key' : (state2.provider === 'commandcode' ? 'Command Code API key' : (state2.provider === 'open-design' ? 'Open-Design API token (sk-amr-\u2026)' : 'sk-\u2026 (OpenCode Go subscription key)'))) +
               '" value="' + escapeHtml(state2.key) + '">' +
               (state2.provider === 'open-design'
-                ? '<label class="field-label" style="margin-top:14px">Control key <span class="muted">(optional \u2014 Coding Plan usage)</span></label>' +
+                ? '<label class="field-label mt-14">Control key <span class="muted">(optional \u2014 Coding Plan usage)</span></label>' +
                   '<input type="password" class="field-input" id="wiz-control-key" autocomplete="new-password" placeholder="' +
                   (isEdit && acct.controlKeySet ? 'Leave blank to keep the current control key' : 'vela_ctrl_\u2026 from the CLI sign-in') +
                   '" value="' + escapeHtml(state2.controlKey) + '">' +
                   '<p class="wiz-hint">Reads the 5-hour / 7-day allowance from amr-api.open-design.ai. It is never sent to the model endpoint; without it, quota is shown as unsupported.</p>' +
                   (isEdit && acct.controlKeySet
-                    ? '<label class="wiz-hint" style="display:flex;gap:8px;align-items:center;margin-top:8px">' +
+                    ? '<label class="wiz-hint wiz-hint-row">' +
                       '<input type="checkbox" id="wiz-clear-control-key"' + (state2.clearControlKey ? ' checked' : '') + '> Remove the stored control key</label>'
                     : '')
                 : '') +
@@ -3091,7 +5497,8 @@
 
   function userRow(u) {
     var bits = [];
-    if (!u.lastSeen) bits.push('never used');
+    // Go's zero time ("0001-01-01T00:00:00Z") means "not seen since start".
+    if (!u.lastSeen || u.lastSeen.indexOf('0001-01-01') === 0) bits.push('never used');
     else bits.push('last seen ' + fmtDateTime(u.lastSeen));
     bits.push('created ' + fmtDateTime(u.createdAt));
     if (u.monthlyBudget > 0) bits.push('budget ' + FMT.money(u.monthlyBudget) + '/mo');
@@ -3104,8 +5511,10 @@
       '<div class="ar-main">' +
       '<div class="ar-title">' + escapeHtml(u.name) + (u.enabled ? '' : ' <span class="chip chip-grey">disabled</span>') + '</div>' +
       '<div class="ar-sub dt-sub">' + escapeHtml(bits.join(' \u00b7 ')) + '</div>' +
+      '<div class="ar-sub dt-sub oc-signins">opencode sign-ins: ' + (u.consoleSignins || 0) + '</div>' +
       '</div>' +
       '<div class="ar-actions">' +
+      (u.consoleSignins > 0 ? '<button class="btn btn-secondary btn-sm console-revoke" data-id="' + escapeHtml(u.id) + '">Revoke</button>' : '') +
       '<div class="kebab-wrap">' +
       '<button class="icon-btn kebab-btn" data-action="kebab" data-id="' + escapeHtml(u.id) + '" aria-label="User menu">' + icon('dots', 16) + '</button>' +
       '<div class="kebab-menu" hidden>' +
@@ -3126,6 +5535,11 @@
     var list = $('[data-role="user-list"]');
     if (!list) return;
     list.addEventListener('click', function (e) {
+      var rv = e.target.closest('.console-revoke');
+      if (rv) {
+        revokeConsoleSignins(rv.getAttribute('data-id'));
+        return;
+      }
       var btn = e.target.closest('.kebab-btn');
       if (!btn) return;
       toggleKebab(btn);
@@ -3154,6 +5568,25 @@
     });
 
     // Close kebab menus on outside click (global, wired once at boot).
+  }
+
+  // revokeConsoleSignins stops every opencode sign-in of a user at once.
+  function revokeConsoleSignins(id) {
+    var u = state.userById(id);
+    var name = u ? u.name : 'this user';
+    confirmDialog('Every opencode PC signed in as ' + name + ' stops working at once. They can sign in again with a new approval.', {
+      title: 'Revoke opencode sign-ins',
+      confirmLabel: 'Revoke',
+      danger: true
+    }).then(function (ok) {
+      if (!ok) return;
+      return api.post('/api/users/' + encodeURIComponent(id) + '/console-revoke').then(function () {
+        toast('opencode sign-ins revoked', 'success');
+        return state.refresh();
+      }).catch(function () {
+        toast('Revoke failed', 'error');
+      });
+    });
   }
 
   // patchUser PATCHes only the changed fields, then refreshes + toasts.
@@ -3423,7 +5856,7 @@
       refresh.disabled = true;
       api.post('/api/actions/refresh-models').then(function (res) {
         state.refreshQuiet();
-        toast('Catalog refreshed: ' + (res && res.count || 0) + ' models', 'success');
+        toast(catalogRefreshSummary(res), 'success');
       }).catch(function (err) {
         toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
       }).finally(function () {
@@ -3596,6 +6029,7 @@
       '<p class="view-sub">Core daemon configuration \u2014 changes apply immediately (except the proxy port)</p></div></div>';
     html += '<div class="settings-grid">';
 
+    html += '<h3 class=\"set-group\" data-grp="conn">Connection</h3>';
     // 1. Proxy
     html += settingsCard('Proxy', 'network', '<div class="setting-row">' +
       '<div class="setting-label">Proxy port' +
@@ -3605,6 +6039,16 @@
       '<div class="mono-hint" id="set-baseurl-hint">&quot;baseURL&quot;: &quot;http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '&quot;' +
       '<button class="icon-btn mono-copy" data-copy="http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '" title="Copy base URL" aria-label="Copy base URL">' + icon('copy', 14) + '</button></div>');
 
+    // Screenshots (Connection group on phones): shrink images before they are
+    // sent. settings.shrinkImages: "" off, "medium" 1024 px, "small" 768 px.
+    var shrinkMode = (s.shrinkImages === 'medium' || s.shrinkImages === 'small') ? s.shrinkImages : '';
+    html += settingsCard('Screenshots', 'eye', '<div class="setting-row">' +
+      '<div class="setting-label">Shrink screenshots before sending' +
+      '<span class="setting-sub">opencode sends all earlier screenshots again with every step. Smaller ones upload faster; the model sees less fine detail.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-shrink-images">' +
+      shrinkOptions(shrinkMode) + '</select></div></div></div>');
+
+    html += '<h3 class=\"set-group\" data-grp="accounts">Accounts and quota</h3>';
     // 1.5 Global VPN
     var gv = (s.globalVpn && typeof s.globalVpn === 'object') ? s.globalVpn : {};
     var gvHasAuth = !!gv.hasAuth;
@@ -3633,63 +6077,21 @@
       '<button class="btn btn-secondary btn-sm" id="set-recheck"><span>' + icon('bolt', 14) + '</span> Re-check quotas</button>' +
       '</div>');
 
+    html += '<h3 class=\"set-group\" data-grp="advanced">Advanced</h3>';
     // 3. Startup
     html += settingsCard('Startup', 'power', settingsSwitchRow('set-autostart', 'Launch at login', 'Linux autostart .desktop entry; on the web this still controls the daemon setting.', s.autostart));
-
-    // 3.5 Tray
-    html += settingsCard('Tray', 'clock', settingsSwitchRow('set-tray', 'Tray icon', 'Clock icon in the system tray; click opens the web dashboard. Disable to save ~10 MB RAM (daemon-only). Takes effect immediately.', s.trayEnabled !== false));
 
     // 4. Notifications
     html += settingsCard('Notifications', 'clock', settingsSwitchRow('set-notifications', 'Desktop notifications', 'Web UI shows in-app toasts; this controls the desktop app.', s.notifications));
 
-    // 5. Response cache
-    html += settingsCard('Response cache', 'tag', settingsSwitchRow('set-cache', 'Cache responses locally', 'Serve identical non-streaming requests from memory instead of re-billing upstream.', s.responseCache) +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Max cache size (MB)</div>' +
-      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-cache-mb" min="1" value="' + escapeHtml(String(s.responseCacheMaxMB || 64)) + '"></div></div>');
-
-    // 6. Request capture & mirroring
-    var mirrorOpts = '<option value="">None</option>';
-    accounts.forEach(function (a) {
-      mirrorOpts += '<option value="' + escapeHtml(a.id) + '"' + (s.mirrorAccountId === a.id ? ' selected' : '') + '>' +
-        escapeHtml(a.name + ' (' + (a.provider === 'commandcode' ? 'Command Code' : (a.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go')) + ')') + '</option>';
-    });
-    html += settingsCard('Request capture & mirroring', 'split', settingsSwitchRow('set-capture', 'Capture request bodies', 'Store request bodies locally so they can be replayed. Off keeps the request log content-free.', s.captureBodies) +
+    html += '<h3 class=\"set-group\" data-grp="storage">Storage</h3>';
+    // 5. Request capture
+    html += settingsCard('Request capture', 'split', settingsSwitchRow('set-capture', 'Capture request bodies', 'Store request bodies locally so they can be replayed. Off keeps the request log content-free.', s.captureBodies) +
       '<div class="setting-row">' +
       '<div class="setting-label">Max bodies (MB)</div>' +
       '<div class="setting-control"><input type="number" class="field-input num-input" id="set-bodies-mb" min="1" value="' + escapeHtml(String(s.replayMaxBodiesMB || 64)) + '"></div></div>' +
       '<hr class="setting-divider">' +
-      settingsSwitchRow('set-capture-resp', 'Capture responses (Inspect)', 'Keep the last responses in memory so the request log can show full request + response content. Nothing is written to disk.', s.captureResponses) +
-      '<hr class="setting-divider">' +
-      settingsSwitchRow('set-mirror', 'Mirror requests', 'Forward a copy of every non-streaming request to another account (best-effort).', s.mirrorEnabled) +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Mirror account</div>' +
-      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-mirror-account">' + mirrorOpts + '</select></div></div></div>' +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Mirror model override</div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-mirror-model" placeholder="Empty = same model" value="' + escapeHtml(s.mirrorModelOverride || '') + '" autocomplete="off"></div></div>' +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Mirror endpoint</div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-mirror-endpoint" placeholder="Empty = mirror account upstream" value="' + escapeHtml(s.mirrorEndpoint || '') + '" autocomplete="off"></div></div>');
-
-    // 7. Webhook alerts
-    html += settingsCard('Webhook alerts', 'bolt', '<div class="setting-row">' +
-      '<div class="setting-label">Webhook URL<span class="setting-sub">Empty = webhook alerts disabled</span></div>' +
-      '<div class="setting-control"><input type="url" class="field-input" id="set-webhook-url" placeholder="https://hooks.example.com/goproxy" value="' + escapeHtml(s.webhookURL || '') + '" autocomplete="url" spellcheck="false"></div></div>' +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Secret<span class="setting-sub">' + (s.webhookSecretSet ? 'Leave blank to keep the current secret' : 'Optional shared secret (X-Webhook-Secret)') + '</span></div>' +
-      '<div class="setting-control"><input type="password" class="field-input" id="set-webhook-secret" autocomplete="new-password" placeholder="' + (s.webhookSecretSet ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (set)' : '') + '"></div></div>' +
-      '<div class="setting-note mt-4">Events</div>' +
-      '<div class="events-row" data-role="webhook-events">' + webhookEventChips(s) + '</div>');
-
-    // 8. Redaction
-    html += settingsCard('Redaction', 'eyeoff', settingsSwitchRow('set-redact', 'Redact captured data', 'Scrub API keys, emails, IPs and matching patterns from captured request bodies and error messages.', s.redactEnabled) +
-      '<div class="setting-row">' +
-      '<div class="setting-label">Replacement</div>' +
-      '<div class="setting-control"><input type="text" class="field-input" id="set-redact-repl" value="' + escapeHtml(s.redactReplacement || '[REDACTED]') + '" autocomplete="off"></div></div>' +
-      '<div class="setting-stack">' +
-      '<div class="setting-label">Patterns (one regex per line)<span class="setting-sub">Extra RE2 patterns; built-ins (keys, emails, IPs) always apply</span></div>' +
-      '<textarea class="field-textarea" id="set-redact-patterns" rows="3">' + escapeHtml(((s.redactPatterns || []).join('\n'))) + '</textarea></div>');
+      settingsSwitchRow('set-capture-resp', 'Capture responses (Inspect)', 'Keep the last responses in memory so the request log can show full request + response content. Nothing is written to disk.', s.captureResponses));
 
     // 8.5 Vision bridge
     var vb = (s.visionBridge && typeof s.visionBridge === 'object') ? s.visionBridge : {};
@@ -3751,6 +6153,19 @@
       '<span class="kill-switch-label">' + (paused ? 'Routing paused \u2014 proxy rejects all requests' : 'Pause routing (emergency stop)') + '</span>' +
       '<span class="switch"><input type="checkbox" id="set-killswitch"' + (paused ? ' checked' : '') + '><span class="track"></span></span></div>');
 
+    // 9b. Low-write mode (SD card): the switch, the memory total, and what is
+    // saved when. The server resolves lowWrite (absent = off, 200 MB).
+    var lw = (s.lowWrite && typeof s.lowWrite === 'object') ? s.lowWrite : {};
+    html += settingsCard('Low-write mode (SD card)', 'shield',
+      settingsSwitchRow('set-lowwrite', 'Low-write mode', 'Fewer writes to the SD card or disk. Applies at once.', !!lw.enabled) +
+      '<div class="setting-row"><div class="setting-label">Memory for data kept in RAM (MB)<span class="setting-sub">32 to 200. Only used while low-write mode is on.</span></div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-lowwrite-mb" min="32" max="200" value="' + escapeHtml(String(lw.memoryMB || 200)) + '"></div></div>' +
+      '<div class="lowwrite-list">' +
+      '<p><strong>Saved at once:</strong> your settings, accounts and Remote PCs.</p>' +
+      '<p><strong>Saved every 30 minutes:</strong> usage totals and quota state, and always at a clean stop.</p>' +
+      '<p><strong>Kept only in memory, lost on restart:</strong> the request list, recorded requests and bodies, the daemon log and retained tool results. Sessions are written only at a clean stop.</p>' +
+      '</div>');
+
     // 10. Backup
     html += settingsCard('Backup', 'download', '<div class="backup-list">' +
       backupBtn('set-export-config', 'Export config', 'Accounts, routing, settings, prices (no keys)', 'download') +
@@ -3767,14 +6182,66 @@
     // The full URL (with the live session token) is only used for copy-to-
     // clipboard; the DISPLAYED url masks the token so it can't be shoulder-
     // surfed off the settings screen.
-    var metricsUrlCopy = 'http://127.0.0.1:' + adminPort + ((d && d.metricsPath) || '/api/metrics') + '?token=' + (api.getSession() || '<session>');
-    var metricsUrlShown = 'http://127.0.0.1:' + adminPort + ((d && d.metricsPath) || '/api/metrics') + '?token=\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022';
+    // Credentials are never put in the URL: scrapers send the admin token in
+    // an Authorization header (see the snippet below).
+    var metricsUrlCopy = 'http://127.0.0.1:' + adminPort + ((d && d.metricsPath) || '/api/metrics');
+    var metricsUrlShown = metricsUrlCopy;
     html += settingsCard('Observability', 'chart', '<div class="setting-row">' +
       '<div class="setting-label">Metrics endpoint<span class="setting-sub">Read-only \u2014 copy to scrape</span></div>' +
       '<button class="btn btn-secondary btn-sm" data-copy="' + escapeHtml(metricsUrlCopy) + '" title="Copy metrics URL">' + icon('copy', 13) + ' Copy</button></div>' +
       '<div class="mono-hint mt-4" id="set-metrics-url">' + escapeHtml(metricsUrlShown) + '</div>' +
       '<div class="setting-note">Prometheus scrape config:</div>' +
-      '<div class="scrape-snippet">scrape_configs:\n  - job_name: goproxy\n    metrics_path: ' + metricsPath + '\n    scheme: http\n    static_configs:\n      - targets: ["127.0.0.1:' + metricsAdminPort + '"]\n    params:\n      token: ["&lt;admin-token&gt;"]</div>');
+      '<div class="scrape-snippet">scrape_configs:\n  - job_name: goproxy\n    metrics_path: ' + metricsPath + '\n    scheme: http\n    static_configs:\n      - targets: ["127.0.0.1:' + metricsAdminPort + '"]\n    authorization:\n      type: Bearer\n      credentials: "&lt;admin-token&gt;"</div>');
+
+    // 11b. API tokens (phone app) — list/create/revoke via /api/tokens.
+    html += settingsCard('API tokens (phone app)', 'network', '<div class="setting-note">' +
+      'A token gives full access to this API, the same as the admin token. Keep it secret; revoke a lost phone.</div>' +
+      '<div id="set-api-tokens" class="api-token-list"><div class="setting-sub">Loading…</div></div>' +
+      '<div class="api-token-actions">' +
+      '<button class="btn btn-primary btn-sm" id="set-api-token-create">' + icon('plus', 13) + ' Create token</button>' +
+      '<a class="btn btn-secondary btn-sm" href="/api/openapi.json" target="_blank" rel="noopener">API description (OpenAPI)</a>' +
+      '</div>');
+
+    // 11c. opencode: sign-in address, provider name, workspace, and the
+    // by-hand connect command (values from GET /api/settings via state).
+    var oc = state.opencode || {};
+    var ocDerived = 'http://' + location.hostname + ':' + proxyPort;
+    html += settingsCard('opencode', 'network', '<div class="setting-note">' +
+      'Lets opencode on other PCs on this network use GoProxy, without copying API keys. Approve each PC once.</div>' +
+      '<div class="setting-row"><div class="setting-label">Address opencode uses to reach GoProxy' +
+      '<span class="setting-sub">Leave empty to use ' + escapeHtml(ocDerived) + '</span></div>' +
+      '<div class="setting-control"><input type="url" class="field-input" id="set-oc-url" placeholder="' + escapeHtml(ocDerived) + '" value="' + escapeHtml(oc.publicURL || '') + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Provider name in opencode' +
+      '<span class="setting-sub">Lowercase letters, digits and dashes</span></div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-oc-provider" placeholder="goproxy" value="' + escapeHtml(oc.providerID || '') + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Workspace name</div>' +
+      '<div class="setting-control"><input type="text" class="field-input" id="set-oc-workspace" placeholder="GoProxy" value="' + escapeHtml(oc.workspaceName || '') + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Wait for the first answer' +
+      '<span class="setting-sub">How long opencode waits for a reply to start before it gives up. Raise it when requests are large, for example with many screenshots. opencode reads it when it starts.</span></div>' +
+      '<div class="setting-control"><select class="field-select wait-select" id="set-oc-wait" aria-label="Wait for the first answer">' +
+      waitOptionsHTML(oc.headerTimeoutSec || WAIT_DEFAULT_SEC, false, 0) + '</select></div></div>' +
+      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-oc-save">' + icon('check', 13) + ' Save opencode settings</button></div>' +
+      '<div class="oc-connect"><div class="setting-label">Connect opencode by hand' +
+      '<span class="setting-sub">Run this in a terminal on the other PC</span></div>' +
+      '<div class="oc-command mono-hint" id="set-oc-command">Loading\u2026</div>' +
+      '<button class="btn btn-secondary btn-sm" id="set-oc-copy" disabled>' + icon('copy', 13) + ' Copy command</button></div>' +
+      '<div class="setting-row"><div class="setting-label">Sign-ins waiting for approval</div>' +
+      '<a class="btn btn-secondary btn-sm" href="#opencode-approve" id="set-oc-pending">Review sign-ins</a></div>');
+
+    // 11d. AI access to Remote PCs (MCP): switch, address, keys. wireMcpCard loads
+    // GET /api/mcp and GET /api/machines and fills #set-mcp.
+    var mcSec = (typeof s.machineCheckSec === 'number') ? s.machineCheckSec : 60;
+    html += '<h3 class=\"set-group\" data-grp="ai">AI access and PCs</h3>';
+    html += settingsCard('Remote PCs', 'network', '<div class="setting-row">' +
+      '<div class="setting-label">Check Remote PCs' +
+      '<span class="setting-sub">How often the open Remote PC pages refresh their status. Checks run only while the tab is visible.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-machine-check">' +
+      machineCheckOptions(mcSec) + '</select></div></div></div>');
+    html += settingsCard('AI access to Remote PCs (MCP)', 'network',
+      '<p class="setting-note">AI tools with a key can run commands on the PCs you choose.</p>' +
+      '<p class="setting-note mcp-warn">Whoever has a key can do what the PC\'s user can do, and text that a model reads can trick it. ' +
+      'Start with a PC you can afford to lose.</p>' +
+      '<div id="set-mcp" class="mcp-card"><div class="setting-sub">Loading\u2026</div></div>');
 
     // 12. Core
     html += settingsCard('Core', 'gear', '<div class="dl-row">' +
@@ -3785,9 +6252,511 @@
       '<span class="dl-value mono break-all" id="set-data-dir">' + escapeHtml(dataDirLabel()) + '</span>' +
       '<button class="icon-btn" data-copy="' + escapeHtml(dataDirLabel()) + '" title="Copy data directory" aria-label="Copy data directory">' + icon('copy', 14) + '</button></div>');
 
+    // 13. Daemon log: loaded only when the card is opened.
+    html += settingsCard('Log', 'menu', '<details class="log-card" id="set-log">' +
+      '<summary>Show the daemon log (newest 500 lines)</summary>' +
+      '<div class="log-tools"><button class="btn btn-secondary btn-sm" id="set-log-refresh">' + icon('refresh', 13) + ' Refresh</button>' +
+      '<span class="setting-sub" id="set-log-status"></span></div>' +
+      '<pre class="log-view" id="set-log-view" tabindex="0">Opening loads the log.</pre></details>');
+
     html += '</div>';
     viewEl.innerHTML = html;
+    discloseSections(viewEl, 'set', {
+      'set:proxy': String(proxyPort),
+      'set:global-vpn': onOff(gv.enabled),
+      'set:switching': pct + '%',
+      'set:startup': onOff(s.autostart),
+      'set:notifications': onOff(s.notifications),
+      'set:request-capture': onOff(s.captureBodies),
+      'set:vision-bridge': onOff(vb.enabled),
+      'set:tool-result-aging': onOff(ta.enabled),
+      'set:low-write-mode-sd-card': onOff(lw.enabled),
+      'set:screenshots': shrinkLabel(shrinkMode),
+      'set:remote-pcs': machineCheckChoices(mcSec).filter(function (o) { return o.v === mcSec; })[0].label
+    });
     wireSettingsView(d);
+    wireApiTokens();
+    wireMcpCard();
+  }
+
+  // wireApiTokens loads the device-token list and wires create/revoke for the
+  // "API tokens (phone app)" settings card. Server strings are escaped.
+  function wireApiTokens() {
+    var listEl = $('#set-api-tokens');
+    var createBtn = $('#set-api-token-create');
+    if (!listEl || !createBtn) return;
+
+    function load() {
+      api.get('/api/tokens').then(function (tokens) {
+        renderApiTokenList(listEl, Array.isArray(tokens) ? tokens : []);
+      }).catch(function () {
+        listEl.innerHTML = '<div class="setting-sub">Could not load tokens.</div>';
+      });
+    }
+
+    listEl.addEventListener('click', function (e) {
+      var btn = e.target.closest && e.target.closest('[data-revoke-token]');
+      if (!btn) return;
+      var id = btn.getAttribute('data-revoke-token');
+      var name = btn.getAttribute('data-token-name') || id;
+      confirmDialog('Revoke "' + name + '"? The phone using it loses access immediately.', {
+        title: 'Revoke token', confirmLabel: 'Revoke', danger: true
+      }).then(function (ok) {
+        if (!ok) return;
+        api.del('/api/tokens/' + encodeURIComponent(id)).then(function () {
+          toast('Token revoked', 'success');
+          load();
+        }).catch(function () {
+          toast('Revoke failed', 'error');
+        });
+      });
+    });
+
+    createBtn.addEventListener('click', function () {
+      var holder = document.createElement('div');
+      holder.innerHTML = '<div class="field"><label class="field-label">Device name</label>' +
+        '<input type="text" class="field-input" id="api-token-name" maxlength="64" placeholder="e.g. My phone"></div>';
+      var dlg = openModal('Create API token', holder, {
+        width: '420px',
+        actions: [
+          { label: 'Cancel' },
+          { label: 'Create', variant: 'btn-primary', onClick: function () {
+            var name = $('#api-token-name', holder).value.trim();
+            if (!name) return false;
+            api.post('/api/tokens', { name: name }).then(function (created) {
+              dlg.close();
+              load();
+              showPhoneTokenDialog(created && created.token, created && created.name);
+            }).catch(function (err) {
+              toast('Create failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+            });
+            return false; // stay open until the POST resolves
+          } }
+        ]
+      });
+    });
+
+    load();
+  }
+
+  // renderApiTokenList renders name, created, last used and prefix (never the
+  // secret) with a Revoke button per token.
+  function renderApiTokenList(el, tokens) {
+    if (!tokens.length) {
+      el.innerHTML = '<div class="setting-sub">No tokens yet.</div>';
+      return;
+    }
+    el.innerHTML = tokens.map(function (t) {
+      return '<div class="dl-row api-token-row">' +
+        '<span class="dl-label">' + escapeHtml(t.name || '') +
+        '<span class="setting-sub">' + escapeHtml(t.prefix || '') + '… · created ' + escapeHtml(fmtDateTime(t.createdAt)) +
+        ' · last used ' + escapeHtml(t.lastUsedAt ? fmtDateTime(t.lastUsedAt) : 'never') + '</span></span>' +
+        '<button class="btn btn-danger btn-sm" data-revoke-token="' + escapeHtml(t.id) + '" data-token-name="' + escapeHtml(t.name || '') + '">Revoke</button></div>';
+    }).join('');
+  }
+
+  // showPhoneTokenDialog shows the plaintext token exactly once.
+  function showPhoneTokenDialog(token, name) {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<p class="wiz-hint">' + (name ? 'Device: ' + escapeHtml(name) + '<br>' : '') +
+      '<strong>This token will not be shown again.</strong> Enter it in the phone app. ' +
+      'It gives full access to this API; revoke it here if the phone is lost.</p>' +
+      '<div class="token-dialog"><div class="token-value mono">' + escapeHtml(token || '') + '</div>' +
+      '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
+    openModal('API token created', holder, { width: '480px', dismissible: false });
+    var copyBtn = $('.token-copy', holder);
+    if (copyBtn) copyBtn.addEventListener('click', function () {
+      copyText(token || '').then(function () {
+        toast('Token copied', 'success');
+      }).catch(function () {
+        toast('Copy failed', 'error');
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // AI access to Remote PCs (MCP) settings card
+  // ------------------------------------------------------------------
+  // A key is shown only inside its create dialog: it is kept in no global,
+  // no storage and no URL, and closing the dialog removes it from the page.
+
+  // mcpSend runs one MCP call. When the server wants the admin password (a web
+  // login older than 10 minutes), a dialog asks for it and the call is repeated.
+  // The promise rejects with {cancelled: true} when that dialog is closed.
+  function mcpSend(method, path, body, title, hint) {
+    return api[method](path, body, { quiet: true }).catch(function (e) {
+      if (!(e && e.status === 401 && e.data && e.data.error === 'password required')) throw e;
+      return mcpAskPassword(title, hint, function (pw) {
+        return api[method](path, Object.assign({}, body, { password: pw }), { quiet: true });
+      });
+    });
+  }
+
+  // mcpAskPassword opens the admin password dialog. send(pw) runs the call; a
+  // failure shows in the dialog, which stays open.
+  function mcpAskPassword(title, hint, send) {
+    return new Promise(function (resolve, reject) {
+      var body = document.createElement('div');
+      body.innerHTML = '<p class="term-pw-hint">' + escapeHtml(hint) + ' It is asked again after 10 minutes.</p>' +
+        machineField('mcp-pw-in', 'Admin password', 'password', '', '') +
+        '<div class="machine-dlg-err" id="mcp-pw-err" hidden></div>';
+      var dlg = openModal(title, body, {
+        onClose: function () { reject({ cancelled: true }); },
+        actions: [
+          { label: 'Cancel' },
+          {
+            label: 'Continue',
+            variant: 'btn-primary',
+            onClick: function () {
+              var pw = $('#mcp-pw-in', body).value;
+              if (!pw) { errShow('mcp-pw-err', body, 'Enter the admin password.'); return false; }
+              send(pw).then(function (res) {
+                resolve(res);
+                dlg.close();
+              }, function (e) {
+                errShow('mcp-pw-err', body, termErrText(e, 'Could not check the password.'));
+              });
+              return false;
+            }
+          }
+        ]
+      });
+      var pwIn = $('#mcp-pw-in', body);
+      pwIn.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        dlg.overlay.querySelector('.modal-footer .btn-primary').click();
+      });
+      pwIn.focus();
+    });
+  }
+
+  // mcpChecked lists the PC ids ticked in a key form.
+  function mcpChecked(root) {
+    return Array.prototype.map.call(root.querySelectorAll('.mcp-pc-in:checked'), function (c) {
+      return c.value;
+    });
+  }
+
+  // mcpFormHTML is the name and PC checkboxes of the create and edit dialogs.
+  function mcpFormHTML(name, selected, machines) {
+    var pcs = machines.length ? machines.map(function (m) {
+      return '<label class="mcp-pc"><input type="checkbox" class="mcp-pc-in" value="' + escapeHtml(m.id) + '"' +
+        (selected.indexOf(m.id) >= 0 ? ' checked' : '') + '><span>' + escapeHtml(m.name || m.id) + '</span></label>';
+    }).join('') : '<p class="setting-note">No Remote PCs yet.</p>';
+    return '<div class="field"><label class="field-label" for="mcp-name">Name</label>' +
+      '<input type="text" class="field-input" id="mcp-name" maxlength="64" placeholder="e.g. Laptop AI tool" value="' + escapeHtml(name) + '"></div>' +
+      '<fieldset class="mcp-pcs"><legend class="field-label">PCs this key may use</legend>' + pcs + '</fieldset>' +
+      '<div class="machine-dlg-err" id="mcp-form-err" hidden></div>';
+  }
+
+  // The setup text for each client. The key is read from GOPROXY_MCP_KEY.
+  function mcpSnippetOpencode(url) {
+    return JSON.stringify({ mcp: { servers: { 'goproxy-pcs': { type: 'remote', url: url, headers: { Authorization: 'Bearer {env:GOPROXY_MCP_KEY}' }, timeout: { execution: 620000 } } } } }, null, 2);
+  }
+  // The opencode service reads the variable when it starts, so it must be set there.
+  function mcpNoteOpencode() {
+    return 'Restart opencode afterwards (opencode service restart). GOPROXY_MCP_KEY must be set where the opencode service starts.';
+  }
+  function mcpSnippetClaude(url) {
+    return 'claude mcp add --transport http goproxy-pcs ' + url + ' --header "Authorization: Bearer $GOPROXY_MCP_KEY"';
+  }
+  function mcpSnippetCodex(url) {
+    return '[mcp_servers.goproxy-pcs]\nurl = "' + url + '"\nbearer_token_env_var = "GOPROXY_MCP_KEY"\ntool_timeout_sec = 620';
+  }
+
+  // showMcpKeyView turns the create dialog into the one-time key view.
+  function showMcpKeyView(dlg, res, url) {
+    var key = res.key || '';
+    var body = dlg.body;
+    body.innerHTML = '';
+    dlg.overlay.querySelector('.modal-header h3').textContent = 'Key created';
+    var intro = document.createElement('p');
+    intro.className = 'wiz-hint';
+    intro.innerHTML = '<strong>This is the only time you see it.</strong> Copy the key now and keep it safe. ' +
+      'If you lose it, delete the key and make a new one.';
+    body.appendChild(intro);
+
+    function copyBox(text, label, className) {
+      var box = document.createElement('div');
+      box.className = 'token-dialog';
+      var val = document.createElement('div');
+      val.className = 'token-value mono ' + (className || '');
+      val.textContent = text;
+      var btn = document.createElement('button');
+      btn.className = 'btn btn-secondary btn-sm token-copy';
+      btn.textContent = label;
+      btn.addEventListener('click', function () {
+        copyText(text).then(function () { toast('Copied', 'success'); }, function () { toast('Copy failed', 'error'); });
+      });
+      box.appendChild(val);
+      box.appendChild(btn);
+      return box;
+    }
+    body.appendChild(copyBox(key, 'Copy key'));
+
+    var exportLine = 'export GOPROXY_MCP_KEY=' + key;
+    var setupTitle = document.createElement('p');
+    setupTitle.className = 'setting-note';
+    setupTitle.textContent = 'Set the variable in the shell that starts your AI tool, then add the server to it:';
+    body.appendChild(setupTitle);
+    body.appendChild(copyBox(exportLine, 'Copy line'));
+
+    var sel = document.createElement('select');
+    sel.className = 'field-input';
+    sel.id = 'mcp-client';
+    [['opencode', 'opencode (opencode.json)'], ['claude', 'Claude Code'], ['codex', 'Codex (~/.codex/config.toml)']].forEach(function (o) {
+      var opt = document.createElement('option');
+      opt.value = o[0];
+      opt.textContent = o[1];
+      sel.appendChild(opt);
+    });
+    var label = document.createElement('label');
+    label.className = 'field-label';
+    label.setAttribute('for', 'mcp-client');
+    label.textContent = 'Tool';
+    body.appendChild(label);
+    body.appendChild(sel);
+
+    var current = '';
+    var pre = document.createElement('pre');
+    pre.className = 'token-value mono mcp-snippet';
+    var note = document.createElement('p');
+    note.className = 'setting-note';
+    body.appendChild(pre);
+    body.appendChild(note);
+    var snippetBtn = document.createElement('button');
+    snippetBtn.className = 'btn btn-secondary btn-sm token-copy';
+    snippetBtn.textContent = 'Copy setup';
+    body.appendChild(snippetBtn);
+    function show() {
+      var v = sel.value;
+      current = v === 'claude' ? mcpSnippetClaude(url) : v === 'codex' ? mcpSnippetCodex(url) : mcpSnippetOpencode(url);
+      pre.textContent = current;
+      note.textContent = v === 'opencode' ? mcpNoteOpencode() : '';
+    }
+    sel.addEventListener('change', show);
+    snippetBtn.addEventListener('click', function () {
+      copyText(current).then(function () { toast('Setup copied', 'success'); }, function () { toast('Copy failed', 'error'); });
+    });
+    show();
+
+    var footer = dlg.overlay.querySelector('.modal-footer');
+    footer.innerHTML = '';
+    var done = document.createElement('button');
+    done.className = 'btn btn-primary';
+    done.textContent = 'Done';
+    done.addEventListener('click', function () { dlg.close(); });
+    footer.appendChild(done);
+    dlg.setDismissible(false);
+  }
+
+  // openNewMcpKey is the create dialog. machines are the Remote PCs; reload
+  // refreshes the card behind it.
+  function openNewMcpKey(machines, url, reload) {
+    var holder = document.createElement('div');
+    holder.innerHTML = mcpFormHTML('', [], machines);
+    var dlg = openModal('New AI key', holder, {
+      width: '480px',
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Create',
+          variant: 'btn-primary',
+          onClick: function () {
+            var name = $('#mcp-name', holder).value.trim();
+            if (!name) { errShow('mcp-form-err', holder, 'Enter a name for the key.'); return false; }
+            mcpSend('post', '/api/mcp/keys', { name: name, machines: mcpChecked(holder) }, 'Create key',
+              'Creating a key needs the admin password.').then(function (res) {
+              reload();
+              showMcpKeyView(dlg, res, url);
+            }, function (e) {
+              if (e && e.cancelled) return;
+              errShow('mcp-form-err', holder, termErrText(e, 'Could not create the key.'));
+            });
+            return false; // stays open: the key is shown in this dialog
+          }
+        }
+      ]
+    });
+    $('#mcp-name', holder).focus();
+  }
+
+  // openEditMcpKey changes a key's name and PCs. The key itself is not shown again.
+  function openEditMcpKey(k, machines, reload) {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<p class="setting-note">The key itself cannot be shown again. If you lost it, delete this key and make a new one.</p>' +
+      mcpFormHTML(k.name || '', k.machines || [], machines);
+    var dlg = openModal('Edit key', holder, {
+      width: '480px',
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Save',
+          variant: 'btn-primary',
+          onClick: function () {
+            var name = $('#mcp-name', holder).value.trim();
+            if (!name) { errShow('mcp-form-err', holder, 'Enter a name for the key.'); return false; }
+            mcpSend('patch', '/api/mcp/keys/' + encodeURIComponent(k.id), { name: name, machines: mcpChecked(holder) }, 'Add a PC to the key',
+              'Adding a PC to a key needs the admin password.').then(function () {
+              dlg.close();
+              toast('Key saved', 'success');
+              reload();
+            }, function (e) {
+              if (e && e.cancelled) return;
+              errShow('mcp-form-err', holder, termErrText(e, 'Could not save the key.'));
+            });
+            return false;
+          }
+        }
+      ]
+    });
+  }
+
+  // wireMcpCard loads and draws the "AI access to Remote PCs (MCP)" card.
+  function wireMcpCard() {
+    var box = $('#set-mcp');
+    if (!box) return;
+    var st = { enabled: false, url: '', keys: [] };
+    var machines = [];
+
+    function load() {
+      box.innerHTML = '<div class="setting-sub">Loading…</div>';
+      Promise.all([api.get('/api/mcp', { quiet: true }), api.get('/api/machines', { quiet: true })]).then(function (res) {
+        st = res[0] || st;
+        st.keys = st.keys || [];
+        machines = (res[1] && res[1].machines) || [];
+        render();
+      }, function () {
+        box.innerHTML = '<div class="setting-sub">Could not load AI access settings.</div>';
+      });
+    }
+
+    function machineName(id) {
+      for (var i = 0; i < machines.length; i++) if (machines[i].id === id) return machines[i].name || id;
+      return '';
+    }
+
+    function keyPCs(k) {
+      var names = (k.machines || []).map(machineName).filter(Boolean);
+      return names.length ? names.join(', ') : 'no PCs';
+    }
+
+    function render() {
+      var nKeys = (st.keys || []).length;
+      setDiscValue('set:ai-access-to-remote-pcs-mcp', nKeys === 1 ? '1 key' : nKeys + ' keys');
+      var html = '<label class="setting-row mcp-switch" for="set-mcp-enabled"><span class="setting-label">Allow AI tools to use Remote PCs' +
+        '<span class="setting-sub">When off, keys do not work and running commands end</span></span>' +
+        '<span class="setting-control"><span class="switch"><input type="checkbox" id="set-mcp-enabled"' + (st.enabled ? ' checked' : '') + '><span class="track"></span></span></span></label>' +
+        '<div class="setting-row"><div class="setting-label">Address for AI tools' +
+        '<span class="setting-sub">Put this address in the tool\'s config</span></div>' +
+        '<button class="btn btn-secondary btn-sm" id="set-mcp-copy">' + icon('copy', 13) + ' Copy</button></div>' +
+        '<div class="mono-hint mt-4" id="set-mcp-url">' + escapeHtml(st.url || '') + '</div>' +
+        '<div class="mcp-keys-head"><span class="setting-label">Keys</span></div>';
+      if (!st.keys.length) {
+        html += '<div class="setting-sub">No keys yet.</div>';
+      } else {
+        html += st.keys.map(function (k) {
+          var ago = k.lastUsed ? timeAgo(k.lastUsed) : '';
+          return '<div class="dl-row api-token-row mcp-key-row">' +
+            '<span class="dl-label">' + escapeHtml(k.name || '') + (k.active ? ' <span class="badge badge-green">running now</span>' : '') +
+            '<span class="setting-sub">' + escapeHtml(keyPCs(k)) + ' · last used ' + escapeHtml(ago || 'never') + '</span></span>' +
+            '<span class="mcp-key-btns"><button class="btn btn-secondary btn-sm" data-mcp-edit="' + escapeHtml(k.id) + '">Edit</button>' +
+            '<button class="btn btn-danger btn-sm" data-mcp-delete="' + escapeHtml(k.id) + '">Delete</button></span></div>';
+        }).join('');
+      }
+      html += '<div class="api-token-actions"><button class="btn btn-primary btn-sm" id="set-mcp-new"' + (machines.length ? '' : ' disabled') + '>' +
+        icon('plus', 13) + ' New key</button></div>';
+      if (!machines.length) {
+        html += '<p class="setting-note">Add a Remote PC first, on the <a href="#/machines">Remote PCs</a> page.</p>';
+      }
+      box.innerHTML = html;
+
+      $('#set-mcp-enabled', box).addEventListener('change', onSwitch);
+      $('#set-mcp-copy', box).addEventListener('click', function () {
+        copyText(st.url || '').then(function () { toast('Address copied', 'success'); }, function () { toast('Copy failed', 'error'); });
+      });
+      var newBtn = $('#set-mcp-new', box);
+      newBtn.addEventListener('click', function () { openNewMcpKey(machines, st.url || '', load); });
+    }
+
+    function onSwitch(e) {
+      var on = e.target.checked;
+      if (on) {
+        mcpSend('put', '/api/mcp', { enabled: true }, 'Turn on AI access', 'Turning on AI access needs the admin password.').then(function () {
+          toast('AI access is on', 'success');
+          load();
+        }, function (err) {
+          if (!(err && err.cancelled)) toast(termErrText(err, 'Could not turn it on.'), 'error');
+          load();
+        });
+        return;
+      }
+      var off = function () {
+        api.put('/api/mcp', { enabled: false }, { quiet: true }).then(function () {
+          toast('AI access is off', 'success');
+          load();
+        }, function (err) {
+          toast(termErrText(err, 'Could not turn it off.'), 'error');
+          load();
+        });
+      };
+      if (!st.keys.length) { off(); return; }
+      confirmDialog('Running commands end and temporary logins to the PCs are taken back. AI tools lose access until you turn it on again.', {
+        title: 'Turn off AI access?', confirmLabel: 'Turn off', danger: true
+      }).then(function (ok) {
+        if (ok) off(); else load(); // a cancel shows the real state again
+      });
+    }
+
+    box.addEventListener('click', function (e) {
+      var edit = e.target.closest && e.target.closest('[data-mcp-edit]');
+      var del = e.target.closest && e.target.closest('[data-mcp-delete]');
+      if (!edit && !del) return;
+      var id = (edit || del).getAttribute(edit ? 'data-mcp-edit' : 'data-mcp-delete');
+      var k = st.keys.filter(function (x) { return x.id === id; })[0];
+      if (!k) return;
+      if (edit) { openEditMcpKey(k, machines, load); return; }
+      confirmDialog('Delete "' + k.name + '"? Its running commands end and its temporary logins to the PCs are taken back.', {
+        title: 'Delete key', confirmLabel: 'Delete', danger: true
+      }).then(function (ok) {
+        if (!ok) return;
+        api.del('/api/mcp/keys/' + encodeURIComponent(id), { quiet: true }).then(function () {
+          toast('Key deleted', 'success');
+          load();
+        }, function (err) {
+          toast(termErrText(err, 'Delete failed'), 'error');
+        });
+      });
+    });
+
+    load();
+  }
+
+  // loadMachineMcpAccess shows, above the PC's activity list, which MCP keys may
+  // use this PC. The page may have been replaced while the call ran.
+  function loadMachineMcpAccess(id) {
+    api.get('/api/mcp', { quiet: true }).then(function (st) {
+      var box = viewEl.querySelector('#mach-mcp-access');
+      if (!box || CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id) return;
+      var names = ((st && st.keys) || []).filter(function (k) {
+        return (k.machines || []).indexOf(id) >= 0;
+      }).map(function (k) { return k.name || ''; });
+      if (!names.length) return;
+      box.innerHTML = '<p class="mcp-access"><strong>AI access:</strong> ' + escapeHtml(names.join(', ')) +
+        ' · <a href="#/settings">Settings</a></p>';
+    }, function () { /* the list still works without this line */ });
+  }
+
+  // shrinkOptions and shrinkLabel: the choices of "Shrink screenshots before
+  // sending" (settings.shrinkImages) and the short text of the closed row.
+  function shrinkOptions(mode) {
+    return [['', 'Off'], ['medium', 'To 1024 px (about 40% of the size)'], ['small', 'To 768 px (about 25% of the size)']]
+      .map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === mode ? ' selected' : '') + '>' + escapeHtml(o[1]) + '</option>'; })
+      .join('');
+  }
+  function shrinkLabel(mode) {
+    return mode === 'medium' ? '1024 px' : mode === 'small' ? '768 px' : 'Off';
   }
 
   // settingsCard wraps a section title + body in a card.
@@ -3814,23 +6783,27 @@
     }).join('');
   }
 
-  // webhookEventChips renders the webhook event toggle chips.
-  var WEBHOOK_EVENT_NAMES = ['all.limited', 'account.state', 'quota.updated', 'config.changed', 'cache.blocked'];
-  var WEBHOOK_EVENT_LABELS = {
-    'cache.blocked': 'Session stopped by the cache guard',
-    'all.limited': 'All accounts limited',
-    'account.state': 'Account state (limited/invalid)',
-    'quota.updated': 'Quota updated (state change)',
-    'config.changed': 'Config changed'
-  };
-  var DEFAULT_WEBHOOK_EVENTS = ['all.limited', 'account.state'];
+  // machineCheckChoices lists the "Check Remote PCs" choices, with the current value.
+  function machineCheckChoices(current) {
+    var choices = [
+      { v: 0, label: 'Off (only Check now)' }, { v: 30, label: 'Every 30 seconds' },
+      { v: 60, label: 'Every minute' }, { v: 120, label: 'Every 2 minutes' },
+      { v: 300, label: 'Every 5 minutes' }, { v: 900, label: 'Every 15 minutes' }
+    ];
+    if (!choices.some(function (o) { return o.v === current; })) {
+      choices.push({ v: current, label: 'Every ' + current + ' seconds' });
+      choices.sort(function (a, b) { return a.v - b.v; });
+    }
+    return choices;
+  }
 
-  function webhookEventChips(s) {
-    var active = (s.webhookEvents && s.webhookEvents.length) ? s.webhookEvents : DEFAULT_WEBHOOK_EVENTS;
-    return WEBHOOK_EVENT_NAMES.map(function (name) {
-      var on = active.indexOf(name) >= 0;
-      return '<button type="button" class="chip' + (on ? ' active' : '') + '" data-event="' + name + '">' +
-        escapeHtml(WEBHOOK_EVENT_LABELS[name] || name) + '</button>';
+  function onOff(on) { return on ? 'On' : 'Off'; }
+
+  // machineCheckOptions renders the "Check Remote PCs" choices. A value set
+  // through the API that is not in the list is added, so it is still shown.
+  function machineCheckOptions(current) {
+    return machineCheckChoices(current).map(function (o) {
+      return '<option value="' + o.v + '"' + (current === o.v ? ' selected' : '') + '>' + escapeHtml(o.label) + '</option>';
     }).join('');
   }
 
@@ -3849,42 +6822,16 @@
     return '~/.config/goproxy';
   }
 
-  // wireSettingsView binds every settings control. All saves PUT the FULL
-  // current settings object with the changed field, then refresh + toast.
+  // wireSettingsView binds every settings control. Saves PUT only the changed
+  // keys (the server applies PATCH semantics: omitted keys keep their value,
+  // blank secrets keep the stored secret), then refresh + toast.
+  var settingsLogOpen = false;
+
   function wireSettingsView(d) {
     var s = (d && d.settings) || {};
 
-    function baseSettings() {
-      return JSON.parse(JSON.stringify((state.data && state.data.settings) || s));
-    }
-
-    // saveSettings: deep-copy the current settings, apply a patch, PUT,
-    // refresh, toast. Returns a promise.
-    // NOTE: the state snapshot carries a few read-only keys that are NOT
-    // Settings fields (e.g. adminUsername, proxyTokenSet, metricsPath,
-    // webhookSecretSet). Sending them back is harmless to the server (it
-    // decodes into config.Settings and ignores unknown keys) but they can
-    // bait browser autofill into stuffing the saved login username into the
-    // first text field — so strip them from the payload.
-    var SETTINGS_SEND_KEYS = [
-      'proxyPort', 'adminPort', 'switchThreshold', 'pollIntervalSec',
-      'autostart', 'notifications', 'proxyToken', 'responseCache',
-      'responseCacheMaxMB', 'captureBodies', 'captureResponses', 'mirrorEnabled',
-      'mirrorAccountId', 'mirrorModelOverride', 'mirrorEndpoint',
-      'replayMaxBodiesMB', 'redactEnabled', 'redactPatterns',
-      'redactReplacement', 'webhookURL', 'webhookSecret', 'webhookEvents',
-      'proxyBind', 'adminBind', 'trayEnabled', 'visionBridge', 'toolResultAging', 'globalVpn'
-    ];
-    function settingsPayload() {
-      var src = baseSettings();
-      var out = {};
-      SETTINGS_SEND_KEYS.forEach(function (k) {
-        if (k in src) out[k] = src[k];
-      });
-      return out;
-    }
     function saveSettings(patch) {
-      var next = settingsPayload();
+      var next = {};
       Object.keys(patch).forEach(function (k) { next[k] = patch[k]; });
       return api.put('/api/settings', next).then(function () {
         // Force re-render even if a toggle still has focus: the checkbox
@@ -3901,6 +6848,8 @@
         toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
       });
     }
+
+    wireOpencodeCard(saveSettings);
 
     // --- proxy port ---
     var portField = $('#set-proxy-port');
@@ -3940,10 +6889,22 @@
     }
 
     // --- poll interval ---
+    var shrinkSel = $('#set-shrink-images');
+    if (shrinkSel) shrinkSel.addEventListener('change', function () {
+      saveSettings({ shrinkImages: shrinkSel.value });
+    });
+
     var pollSel = $('#set-poll-interval');
     if (pollSel) pollSel.addEventListener('change', function () {
       var v = parseInt(pollSel.value, 10);
       if (!isNaN(v)) saveSettings({ pollIntervalSec: v });
+    });
+
+    // --- Remote PCs check interval (applies on the next tick, no reload) ---
+    var mcSel = $('#set-machine-check');
+    if (mcSel) mcSel.addEventListener('change', function () {
+      var v = parseInt(mcSel.value, 10);
+      if (!isNaN(v)) saveSettings({ machineCheckSec: v });
     });
 
     // --- re-check quotas ---
@@ -3965,14 +6926,10 @@
 
     // --- generic switches ---
     var switchIds = {
-      'set-tray': 'trayEnabled',
       'set-autostart': 'autostart',
       'set-notifications': 'notifications',
-      'set-cache': 'responseCache',
       'set-capture': 'captureBodies',
-      'set-capture-resp': 'captureResponses',
-      'set-mirror': 'mirrorEnabled',
-      'set-redact': 'redactEnabled'
+      'set-capture-resp': 'captureResponses'
     };
     Object.keys(switchIds).forEach(function (id) {
       var el = $('#' + id);
@@ -3984,8 +6941,56 @@
       });
     });
 
-    // --- numeric fields (cache MB / bodies MB) ---
-    ['set-cache-mb', 'set-bodies-mb'].forEach(function (id) {
+    // --- low-write mode: switch and memory total (nested, so not in switchIds) ---
+    var lwSwitch = $('#set-lowwrite');
+    if (lwSwitch) lwSwitch.addEventListener('change', function () {
+      saveSettings({ lowWrite: { enabled: lwSwitch.checked } });
+    });
+    var lwMB = $('#set-lowwrite-mb');
+    if (lwMB) lwMB.addEventListener('change', function () {
+      var v = parseInt(lwMB.value, 10);
+      if (isNaN(v) || v < 32 || v > 200) {
+        toast('Memory must be 32 to 200 MB', 'error');
+        var cur = (state.data && state.data.settings && state.data.settings.lowWrite) || {};
+        lwMB.value = cur.memoryMB || 200;
+        return;
+      }
+      saveSettings({ lowWrite: { memoryMB: v } });
+    });
+
+    // --- daemon log: fetched when the card opens, and on Refresh ---
+    var logCard = $('#set-log');
+    var logView = $('#set-log-view');
+    var logRefresh = $('#set-log-refresh');
+    var logStatus = $('#set-log-status');
+    function loadLog() {
+      if (!logView) return;
+      if (logRefresh) logRefresh.disabled = true;
+      if (logStatus) logStatus.textContent = 'Loading\u2026';
+      api.get('/api/logs?n=500').then(function (res) {
+        var lines = (res && res.lines) || [];
+        logView.textContent = lines.length ? lines.join('\n') : 'The log is empty.';
+        logView.scrollTop = logView.scrollHeight;
+        if (logStatus) logStatus.textContent = lines.length + ' lines';
+      }).catch(function () {
+        if (logStatus) logStatus.textContent = 'Could not load the log.';
+      }).finally(function () {
+        if (logRefresh) logRefresh.disabled = false;
+      });
+    }
+    // The page redraws when settings change; an open log stays open.
+    if (logCard) {
+      logCard.open = settingsLogOpen;
+      if (settingsLogOpen) loadLog();
+      logCard.addEventListener('toggle', function () {
+        if (logCard.open && !settingsLogOpen) loadLog();
+        settingsLogOpen = logCard.open;
+      });
+    }
+    if (logRefresh) logRefresh.addEventListener('click', loadLog);
+
+    // --- numeric fields (bodies MB) ---
+    ['set-bodies-mb'].forEach(function (id) {
       var el = $('#' + id);
       if (!el) return;
       el.addEventListener('change', function () {
@@ -3995,78 +7000,10 @@
           // Reset to the last good value (don't leave invalid input sitting
           // in the field).
           var s = (state.data && state.data.settings) || {};
-          el.value = (id === 'set-cache-mb' ? s.responseCacheMaxMB : s.replayMaxBodiesMB) || 64;
+          el.value = s.replayMaxBodiesMB || 64;
           return;
         }
-        saveSettings(id === 'set-cache-mb' ? { responseCacheMaxMB: v } : { replayMaxBodiesMB: v });
-      });
-    });
-
-    // --- mirror fields ---
-    var mirrorAcct = $('#set-mirror-account');
-    if (mirrorAcct) mirrorAcct.addEventListener('change', function () {
-      saveSettings({ mirrorAccountId: mirrorAcct.value });
-    });
-    var mirrorModel = $('#set-mirror-model');
-    if (mirrorModel) mirrorModel.addEventListener('change', function () {
-      saveSettings({ mirrorModelOverride: mirrorModel.value.trim() });
-    });
-    var mirrorEp = $('#set-mirror-endpoint');
-    if (mirrorEp) mirrorEp.addEventListener('change', function () {
-      saveSettings({ mirrorEndpoint: mirrorEp.value.trim() });
-    });
-
-    // --- webhook URL / secret ---
-    var webhookUrl = $('#set-webhook-url');
-    if (webhookUrl) {
-      // The rendered value is the server truth; a change event with the SAME
-      // value is autofill noise (browsers can stuff saved usernames into the
-      // first text field), so only save real edits. Empty = disable webhooks.
-      var initUrl = webhookUrl.value.trim();
-      webhookUrl.addEventListener('change', function () {
-        var v = webhookUrl.value.trim();
-        if (v === initUrl) return; // autofill/no-op: nothing to save
-        if (v && !/^https?:\/\//i.test(v)) {
-          toast('Webhook URL must start with http(s)://', 'error');
-          webhookUrl.value = initUrl;
-          return;
-        }
-        initUrl = v;
-        saveSettings({ webhookURL: v });
-      });
-    }
-    var webhookSecret = $('#set-webhook-secret');
-    if (webhookSecret) {
-      // Autofill armor: password managers can stuff this field without any
-      // user intent; only an actual keystroke (input event) marks it dirty,
-      // and only a dirty non-empty value is saved as the new secret.
-      var secretDirty = false;
-      webhookSecret.addEventListener('input', function () { secretDirty = true; });
-      webhookSecret.addEventListener('change', function () {
-        var v = webhookSecret.value.trim();
-        // Empty submit keeps the current secret (server-side preservation);
-        // only send a non-empty value that the user actually typed.
-        if (v && secretDirty) {
-          saveSettings({ webhookSecret: v }).then(function () {
-            webhookSecret.value = '';
-            secretDirty = false;
-          });
-        } else if (!v) {
-          secretDirty = false;
-        }
-      });
-    }
-
-    // --- webhook event chips ---
-    $$('.events-row[data-role="webhook-events"] .chip').forEach(function (chip) {
-      chip.addEventListener('click', function () {
-        var cur = (state.data && state.data.settings && state.data.settings.webhookEvents);
-        var base = (cur && cur.length) ? cur.slice() : DEFAULT_WEBHOOK_EVENTS.slice();
-        var name = chip.getAttribute('data-event');
-        var idx = base.indexOf(name);
-        if (idx >= 0) base.splice(idx, 1);
-        else base.push(name);
-        saveSettings({ webhookEvents: base });
+        saveSettings({ replayMaxBodiesMB: v });
       });
     });
 
@@ -4128,18 +7065,6 @@
         saveSettings({ globalVpn: gv });
       });
     })();
-
-    // --- redaction replacement + patterns ---
-    var redactRepl = $('#set-redact-repl');
-    if (redactRepl) redactRepl.addEventListener('change', function () {
-      saveSettings({ redactReplacement: redactRepl.value });
-    });
-    var redactPats = $('#set-redact-patterns');
-    if (redactPats) redactPats.addEventListener('change', function () {
-      var pats = redactPats.value.split('\n').map(function (l) { return l.trim(); })
-        .filter(function (l) { return l; });
-      saveSettings({ redactPatterns: pats });
-    });
 
     // --- vision bridge (nested block: merge, don't replace) ---
     function vbBase() {
@@ -4363,7 +7288,7 @@
   // ------------------------------------------------------------------
   // Models (Phase 6): Best Price | OpenCode Go | Command Code views.
   // ------------------------------------------------------------------
-  var modelsPane = 'best'; // 'best' | 'opencode' | 'commandcode' (persisted)
+  var modelsPane = 'best'; // 'best' | 'opencode' | 'commandcode' | 'opendesign'
 
   var MODEL_DISPLAY_NAMES = {
     'grok-4.5': 'Grok 4.5', 'gpt-5.6-luna': 'GPT 5.6 Luna', 'glm-5.3': 'GLM-5.3',
@@ -4461,17 +7386,46 @@
     return null;
   }
 
-  // cheaperFor picks the winning provider: lower input+output wins; a tie is
-  // broken by the higher monthly allowance; un-priced never wins.
-  function cheaperFor(openPrice, ccPrice) {
-    if (!openPrice && !ccPrice) return null;
-    if (!openPrice) return 'cc';
-    if (!ccPrice) return 'oc';
-    var a = Number(openPrice.input) + Number(openPrice.output);
-    var b = Number(ccPrice.input) + Number(ccPrice.output);
-    if (Math.abs(a - b) > 0.001) return a < b ? 'oc' : 'cc';
-    // Tie on per-token price: the higher monthly allowance is the better deal.
-    return (Number(openPrice.u) >= Number(ccPrice.u)) ? 'oc' : 'cc';
+  // odEntryFor: the Open-Design catalog entry for a model id (normalized
+  // match, so "open-design/DeepSeek-V4.1 Flash" finds "deepseek-v4.1-flash").
+  function odEntryFor(id) {
+    var d = state.data;
+    var list = (d && d.openDesignModels) || [];
+    var target = state.normalizeModel(id);
+    for (var i = 0; i < list.length; i++) {
+      if (state.normalizeModel(list[i].id) === target) return list[i];
+    }
+    return null;
+  }
+
+  // odPriceFor: the Open-Design list price as a {input,output,cacheRead,u}
+  // row (null when GoProxy has no price for the model). Open-Design bills in
+  // credits, so there is no monthly dollar allowance (u = 0).
+  function odPriceFor(id) {
+    var e = odEntryFor(id);
+    if (!e || e.priceIn === null || e.priceIn === undefined) return null;
+    return { input: e.priceIn, output: e.priceOut, cacheRead: e.priceCacheRead, cacheWrite: 0, u: 0 };
+  }
+
+  // winnerFor picks the cheapest provider among the priced ones: lower
+  // input+output wins; a tie goes to the higher monthly allowance. Returns
+  // 'oc' | 'cc' | 'od' or null when nothing is priced.
+  function winnerFor(prices) {
+    var best = null;
+    var bestSum = Infinity;
+    var bestU = -1;
+    ['oc', 'cc', 'od'].forEach(function (p) {
+      var pr = prices[p];
+      if (!pr) return;
+      var sum = Number(pr.input) + Number(pr.output);
+      var u = Number(pr.u) || 0;
+      if (best === null || sum < bestSum - 0.001 || (Math.abs(sum - bestSum) <= 0.001 && u > bestU)) {
+        best = p;
+        bestSum = sum;
+        bestU = u;
+      }
+    });
+    return best;
   }
 
   // routingForModel: the routing rule for a model id (exact or normalized
@@ -4581,37 +7535,226 @@
     return '$' + x.toFixed(2);
   }
 
-  // renderModelsView: the Models tab with the three-view toggle.
-  function renderModelsView(d) {
-    var models = (d && d.models) || [];
-    var cc = (d && d.commandCatalog) || [];
-    var rows = buildModelRows(d);
+  // PROV_NAME / PROV_TAG: the three providers shown on the Models page.
+  var PROV_NAME = { oc: 'OpenCode Go', cc: 'Command Code', od: 'Open-Design' };
+  var PROV_TAG = { oc: 'OC', cc: 'CC', od: 'OD' };
 
-    var html = '<div class="view-header">' +
-      '<div><h2>Models &amp; pricing \u00b7 ' + rows.length + ' models</h2>' +
-      '<p class="view-sub">' +
-      (modelsPane === 'best' ? 'cheapest per model (incl. monthly allowance)' :
-        modelsPane === 'commandcode' ? 'api.commandcode.ai GOAT pricing' : 'opencode.ai/zen/go pricing') +
-      '</p></div>' +
-      '<div class="view-actions">' +
-      '<button class="btn btn-secondary" id="models-refresh"><span>' + icon('refresh', 15) + '</span> Refresh catalog</button>' +
-      '</div></div>' +
-      '<div class="pane-toggle models-seg" data-role="models-pane">' +
-      '<button class="pane-btn' + (modelsPane === 'best' ? ' active' : '') + '" data-pane="best">Best Price</button>' +
-      '<button class="pane-btn' + (modelsPane === 'opencode' ? ' active' : '') + '" data-pane="opencode">OpenCode Go</button>' +
-      '<button class="pane-btn' + (modelsPane === 'commandcode' ? ' active' : '') + '" data-pane="commandcode">Command Code</button>' +
-      '</div>';
+  // noPriceHtml / notOfferedHtml: the muted placeholders that replace a bare
+  // dash, each with a tooltip saying why the cell is empty.
+  function noPriceHtml(why) {
+    return '<span class="np" title="' + escapeHtml(why || 'No price for this model') + '">no price</span>';
+  }
+  function notOfferedHtml(prov) {
+    return '<span class="np" title="' + escapeHtml(prov + ' does not offer this model') + '">not offered</span>';
+  }
 
-    if (!rows.length) {
-      html += '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
+  // priceHtml renders one per-1M value, or the "no price" placeholder.
+  function priceHtml(v, why) {
+    var x = Number(v);
+    if (!isFinite(x) || x <= 0) return noPriceHtml(why);
+    return escapeHtml(fmtPrice(x));
+  }
+
+  // hasODAccount: whether any open-design account is configured.
+  function hasODAccount(d) {
+    return ((d && d.accounts) || []).some(function (a) { return a.provider === 'open-design'; });
+  }
+
+  // providerGroups joins the three catalogs by normalized model name. Each
+  // group holds the OpenCode id, the Command Code slug and the Open-Design id
+  // (each null when that provider does not serve the model).
+  function providerGroups(d) {
+    var groups = {};
+    var order = [];
+    function slot(k) {
+      if (!groups[k]) {
+        groups[k] = { key: k, oc: null, cc: null, od: null };
+        order.push(k);
+      }
+      return groups[k];
+    }
+    ((d && d.models) || []).forEach(function (m) {
+      var g = slot(state.normalizeModel(m));
+      if (!g.oc) g.oc = m;
+    });
+    ((d && d.commandCatalog) || []).forEach(function (e) {
+      if (!e || !e.slug) return;
+      var g = slot(state.normalizeModel(e.slug));
+      if (!g.cc) g.cc = e.slug;
+    });
+    ((d && d.openDesignModels) || []).forEach(function (e) {
+      if (!e || !e.id) return;
+      // Open-Design build suffixes (deepseek-v4.1-flash-1214) are the same
+      // model GoProxy serves for the plain id, so they join its row.
+      var g = slot(state.normalizeModel(e.id.replace(/-\d{4}$/, '')));
+      if (!g.od) g.od = e.id;
+    });
+    return order.map(function (k) { return groups[k]; });
+  }
+
+  // groupCount is how many providers serve a group.
+  function groupCount(g) {
+    return (g.oc ? 1 : 0) + (g.cc ? 1 : 0) + (g.od ? 1 : 0);
+  }
+
+  // rowFromGroup turns a provider group into one table row: the member
+  // prices, the winner (Best Price) and the id used for the detail dialog.
+  function rowFromGroup(g) {
+    var members = {
+      oc: g.oc ? { id: g.oc, price: openPriceFor(g.oc) } : null,
+      cc: g.cc ? { slug: g.cc, price: ccPriceFor(g.cc), entry: ccEntryFor(g.cc) } : null,
+      od: g.od ? { id: g.od, price: odPriceFor(g.od), entry: odEntryFor(g.od) } : null
+    };
+    var prices = {
+      oc: members.oc && members.oc.price,
+      cc: members.cc && members.cc.price,
+      od: members.od && members.od.price
+    };
+    return {
+      key: g.key,
+      model: g.oc || g.cc || g.od,
+      members: members,
+      shared: groupCount(g) >= 2,
+      winner: winnerFor(prices),
+      anyPrice: !!(prices.oc || prices.cc || prices.od)
+    };
+  }
+
+  // buildModelRows assembles the sorted rows for the active pane. Rows on
+  // two or more providers come first, then single-provider rows.
+  function buildModelRows(d) {
+    d = d || state.data;
+    var groups = providerGroups(d);
+    var byKey = function (a, b) { return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0); };
+    var shared = groups.filter(function (g) { return groupCount(g) >= 2; }).sort(byKey);
+    var single = groups.filter(function (g) { return groupCount(g) === 1; }).sort(byKey);
+    var ordered = shared.concat(single);
+
+    var pick = function (prov) {
+      return ordered.filter(function (g) { return g[prov]; }).map(rowFromGroup);
+    };
+    if (modelsPane === 'opencode') return pick('oc');
+    if (modelsPane === 'commandcode') return pick('cc');
+    if (modelsPane === 'opendesign') {
+      return groups.filter(function (g) { return g.od; }).sort(byKey).map(rowFromGroup);
+    }
+    // Best Price: shared rows (with at least one price), then single-provider
+    // rows grouped OC, CC, OD.
+    var out = shared.map(rowFromGroup).filter(function (r) { return r.anyPrice; });
+    ['oc', 'cc', 'od'].forEach(function (prov) {
+      single.filter(function (g) { return g[prov]; }).forEach(function (g) {
+        out.push(rowFromGroup(g));
+      });
+    });
+    return out;
+  }
+
+  // rowName is the display name of a row (OpenCode docs name first).
+  function rowName(row) {
+    var mem = row.members;
+    if (mem.oc && mem.oc.id && modelCatalogName(mem.oc.id)) return modelCatalogName(mem.oc.id);
+    if (mem.cc && mem.cc.entry && mem.cc.entry.name) return mem.cc.entry.name;
+    if (mem.od && mem.od.entry && mem.od.entry.name) return mem.od.entry.name;
+    if (mem.oc) return modelDisplayName(mem.oc.id);
+    if (mem.cc) return modelDisplayName(state.bareModel(mem.cc.slug));
+    return mem.od ? mem.od.id : row.model;
+  }
+
+  function modelCatalogName(id) {
+    var d = state.data;
+    var mc = d && d.modelCatalog && d.modelCatalog[id];
+    return (mc && mc.displayName) || '';
+  }
+
+  // rowFacts renders the context / vision / tier chips of a row.
+  function rowFacts(row) {
+    var mem = row.members;
+    var mc = mem.oc && state.data && state.data.modelCatalog ? state.data.modelCatalog[mem.oc.id] : null;
+    var ctx = (mc && mc.contextWindow) || (mem.cc && mem.cc.entry && mem.cc.entry.contextWindow) ||
+      (mem.od && mem.od.entry && mem.od.entry.contextWindow) || 0;
+    var vision = (mc && mc.vision) || (mem.cc && mem.cc.entry && mem.cc.entry.vision) || false;
+    var html = '';
+    if (ctx) html += '<span class="tier-chip chip-muted">' + escapeHtml(fmtCtx(ctx)) + ' ctx</span>';
+    if (vision) html += '<span class="tier-chip chip-muted">vision</span>';
+    return html;
+  }
+
+  // metricHtml renders one provider's value for a metric key (input, output,
+  // cacheRead, or u = monthly allowance). Open-Design shows its credit
+  // multiplier in the monthly column.
+  function metricHtml(prov, mem, metric) {
+    if (prov === 'od' && metric === 'u') {
+      var e = mem.entry;
+      var mult = e ? e.multiplier : 1;
+      return '<span title="Open-Design Go-plan credit multiplier">×' + escapeHtml(String(mult)) + ' credits</span>';
+    }
+    var why = prov === 'od' ? 'GoProxy has no price for this model yet' : 'No public price for this model';
+    if (!mem.price) return noPriceHtml(why);
+    return priceHtml(mem.price[metric], why);
+  }
+
+  // multiCell renders the stacked per-provider values of a Best Price cell:
+  // the winner is bold, losers struck through, absent providers "not offered".
+  function multiCell(row, metric) {
+    var lines = '';
+    ['oc', 'cc', 'od'].forEach(function (prov) {
+      var mem = row.members[prov];
+      if (!mem && !row.shared) return;
+      var cls;
+      var val;
+      if (!mem) {
+        cls = 'dp-none';
+        val = notOfferedHtml(PROV_NAME[prov]);
+      } else {
+        var priced = prov === 'od' && metric === 'u' ? true : !!mem.price;
+        cls = !priced ? 'dp-none' : (row.winner === prov ? 'dp-win' : 'dp-lose');
+        val = metricHtml(prov, mem, metric);
+      }
+      lines += '<span class="dp-row ' + cls + '"><span class="dp-tag ' + prov + '">' + PROV_TAG[prov] + '</span>' + val + '</span>';
+    });
+    return '<div class="dual-price">' + lines + '</div>';
+  }
+
+  // singleCell renders a single-provider value with an optional peak sub-line.
+  function singleCell(valHtml, peak) {
+    var peakLine = (peak > 0) ? '<span class="sp-peak">peak ' + escapeHtml(fmtPrice(peak)) + '</span>' : '';
+    return '<div class="single-price"><span class="sp-val">' + valHtml + '</span>' + peakLine + '</div>';
+  }
+
+  // Models search text and legend state (phones). modelsQuery filters the
+  // rows by name and id; it survives redraws.
+  var modelsQuery = '';
+  var modelsLegendOpen = false;
+
+  // modelsFilter keeps the rows whose name or id contains the search text
+  // (phones only: the search field is hidden on desktop).
+  function modelsFilter(rows) {
+    var q = isPhone() ? modelsQuery.trim().toLowerCase() : '';
+    if (!q) return rows;
+    return rows.filter(function (row) {
+      var mem = row.members;
+      var hay = [rowName(row), row.model, mem.oc && mem.oc.id, mem.cc && mem.cc.slug, mem.od && mem.od.id]
+        .filter(Boolean).join(' ').toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+  }
+
+  // modelsBodyHTML is the list under the header for the active pane: the
+  // table (cards on phones), or the empty states.
+  function modelsBodyHTML(d) {
+    var all = buildModelRows(d);
+    var rows = modelsFilter(all);
+    var noMatch = '<div class="empty-state"><h3>No model matches “' + escapeHtml(modelsQuery.trim()) + '”</h3></div>';
+    if (modelsPane === 'opendesign') {
+      return openDesignPaneHtml(d, all, rows, noMatch);
+    }
+    if (!all.length) {
+      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
         '<h3>No models in the catalog yet</h3>' +
         '<p>Refresh the catalog to load model pricing data.</p></div>';
-      viewEl.innerHTML = html;
-      wireModelsView(d);
-      return;
     }
-
-    html += '<div class="price-table-wrap"><table class="price-table">' +
+    if (!rows.length) return noMatch;
+    var html = '<div class="price-table-wrap"><table class="price-table m-cards">' +
       '<thead><tr>' +
       '<th>Model</th>' +
       '<th class="num">Input $/1M</th>' +
@@ -4619,193 +7762,177 @@
       '<th class="num">Cache $/1M</th>' +
       '<th class="num">Monthly</th>' +
       '<th>Routing</th>' +
+      '<th class="oc-col">Show in opencode</th>' +
+      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th>' +
       '</tr></thead><tbody>';
     rows.forEach(function (row) {
       html += modelRowHtml(row, d);
     });
-    html += '</tbody></table></div>';
+    return html + '</tbody></table></div>';
+  }
+
+  // renderModelsView: the Models tab with the four-view toggle.
+  function renderModelsView(d) {
+    var rows = buildModelRows(d);
+    var paneSub = {
+      best: 'cheapest per model across OpenCode Go, Command Code and Open-Design',
+      opencode: 'opencode.ai/zen/go pricing',
+      commandcode: 'api.commandcode.ai GOAT pricing',
+      opendesign: 'Open-Design models on your Go plan (credit multipliers)'
+    };
+    var paneNames = [['best', 'Best Price'], ['opencode', 'OpenCode Go'], ['commandcode', 'Command Code'], ['opendesign', 'Open-Design']];
+
+    var html = '<div class="view-header">' +
+      '<div><h2>Models &amp; pricing · ' + rows.length + ' models</h2>' +
+      '<p class="view-sub">' + escapeHtml(paneSub[modelsPane] || '') + '</p></div>' +
+      '<div class="view-actions">' +
+      '<button class="btn btn-secondary" id="models-refresh"><span>' + icon('refresh', 15) + '</span> Refresh catalog</button>' +
+      '</div></div>' +
+      '<div class="pane-toggle models-seg" data-role="models-pane">' +
+      '<button class="pane-btn' + (modelsPane === 'best' ? ' active' : '') + '" data-pane="best">Best Price</button>' +
+      '<button class="pane-btn' + (modelsPane === 'opencode' ? ' active' : '') + '" data-pane="opencode">OpenCode Go</button>' +
+      '<button class="pane-btn' + (modelsPane === 'commandcode' ? ' active' : '') + '" data-pane="commandcode">Command Code</button>' +
+      '<button class="pane-btn' + (modelsPane === 'opendesign' ? ' active' : '') + '" data-pane="opendesign">Open-Design</button>' +
+      '</div>' +
+      '<label class="m-pane-label"><span class="sr-only">Price list</span>' +
+      '<select class="field-select m-pane-select" id="models-pane-select">' + paneNames.map(function (p) {
+        return '<option value="' + p[0] + '"' + (modelsPane === p[0] ? ' selected' : '') + '>' + escapeHtml(p[1]) + '</option>';
+      }).join('') + '</select></label>' +
+      '<label class="m-search"><span class="sr-only">Search models</span>' +
+      '<input type="search" class="field-input" id="models-search" placeholder="Search models by name or id" ' +
+      'autocomplete="off" value="' + escapeHtml(modelsQuery) + '"></label>' +
+      '<button type="button" class="m-legend-toggle" id="models-legend-toggle" aria-expanded="' + (modelsLegendOpen ? 'true' : 'false') +
+      '" aria-controls="models-legend">What do the prices mean?</button>' +
+      '<p class="models-legend muted' + (modelsLegendOpen ? ' is-open' : '') + '" id="models-legend">' +
+      '<span class="dp-tag oc">OC</span> OpenCode Go · ' +
+      '<span class="dp-tag cc">CC</span> Command Code · <span class="dp-tag od">OD</span> Open-Design · ' +
+      'prices are USD per 1M tokens · <span class="np">not offered</span> = that provider does not serve the model · ' +
+      '<span class="np">no price</span> = served but not priced yet</p>' +
+      '<div id="models-body">' + modelsBodyHTML(d) + '</div>';
     viewEl.innerHTML = html;
     wireModelsView(d);
   }
 
-  // buildModelRows assembles the sorted rows for the active pane.
-  function buildModelRows(d) {
-    d = d || state.data;
-    var models = (d && d.models) || [];
-    var cc = (d && d.commandCatalog) || [];
-    var shared = [];
-    var sharedCc = {};
-    models.forEach(function (m) {
-      var slug = ccSlugForOpen(m);
-      if (slug != null) {
-        shared.push(m);
-        sharedCc[m] = slug;
-      }
-    });
-    shared.sort(function (a, b) { return state.normalizeModel(a) < state.normalizeModel(b) ? -1 : 1; });
-
-    var openOnly = models.filter(function (m) { return ccSlugForOpen(m) == null; });
-    openOnly.sort(function (a, b) { return state.normalizeModel(a) < state.normalizeModel(b) ? -1 : 1; });
-
-    var ccOnly = cc.filter(function (e) { return openModelForCommand(e.slug) == null; });
-    ccOnly.sort(function (a, b) { return state.normalizeModel(a.slug) < state.normalizeModel(b.slug) ? -1 : 1; });
-
-    var rows = [];
-
-    if (modelsPane === 'opencode') {
-      shared.concat(openOnly).forEach(function (m) {
-        rows.push({ model: m, isCc: false, openPrice: openPriceFor(m), shared: shared.indexOf(m) >= 0 });
-      });
-      return rows;
+  // openDesignPaneHtml renders the Open-Design tab: the Coding Plan models
+  // with their Go-plan membership, credit multiplier and GoProxy's list price.
+  function openDesignPaneHtml(d, all, rows, noMatch) {
+    if (!hasODAccount(d)) {
+      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
+        '<h3>No Open-Design account yet</h3>' +
+        '<p>Add an Open-Design account in Accounts to see the models your Go plan includes here.</p></div>';
     }
-    if (modelsPane === 'commandcode') {
-      var sharedSlugs = shared.map(function (m) { return sharedCc[m]; });
-      sharedSlugs.concat(ccOnly.map(function (e) { return e.slug; })).forEach(function (slug) {
-        var e = ccEntryFor(slug);
-        rows.push({
-          model: slug, isCc: true, ccPrice: ccPriceFor(slug),
-          ccEntry: e, shared: sharedSlugs.indexOf(slug) >= 0
-        });
-      });
-      return rows;
+    if (!all.length) {
+      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
+        '<h3>Open-Design catalog not loaded</h3>' +
+        '<p>The model list is fetched from Open-Design hourly. Refresh the catalog to load it now.</p></div>';
     }
-
-    // Best Price: shared first (dual cells), then open-only, then cc-only.
-    shared.forEach(function (m) {
-      var slug = sharedCc[m];
-      var openP = openPriceFor(m);
-      var ccP = ccPriceFor(slug);
-      if (!openP && !ccP) return; // un-priced on both sides: skip the row
-      rows.push({
-        model: m, isCc: false, shared: true, ccSlug: slug,
-        openPrice: openP, ccPrice: ccP,
-        ccEntry: ccEntryFor(slug),
-        winner: cheaperFor(openP, ccP)
-      });
+    if (!rows.length) return noMatch;
+    var html = '<div class="price-table-wrap"><table class="price-table m-cards">' +
+      '<thead><tr>' +
+      '<th>Model</th>' +
+      '<th class="num">Input $/1M</th>' +
+      '<th class="num">Output $/1M</th>' +
+      '<th class="num">Cache $/1M</th>' +
+      '<th class="num">Credits</th>' +
+      '<th class="oc-col">Show in opencode</th>' +
+      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th>' +
+      '</tr></thead><tbody>';
+    rows.forEach(function (row) {
+      var e = row.members.od.entry || {};
+      var p = row.members.od.price;
+      var odName = e.name || row.members.od.id;
+      var plan = e.inGoPlan
+        ? '<span class="tier-chip plan-badge">In your Go plan</span>'
+        : '<span class="tier-chip chip-muted" title="Not in the Coding Plan list">not in Go plan</span>';
+      var mult = '×' + (e.multiplier || 1);
+      var pub = e.publishedMultiplier
+        ? ' <span class="np" title="Published by Open-Design as ×' + escapeHtml(String(e.publishedMultiplier)) +
+          '; GoProxy charges ×' + escapeHtml(String(e.multiplier)) + ' (calibrated on your own windows)">published ×' +
+          escapeHtml(String(e.publishedMultiplier)) + '</span>'
+        : '';
+      var why = 'GoProxy has no price for this model yet';
+      var cell = function (k) { return p ? priceHtml(p[k], why) : noPriceHtml(why); };
+      var key = 'md|od|' + row.key;
+      html += '<tr class="od-row m-card' + cardOpenClass(key) + '">' +
+        '<td class="m-title"><div class="pm-cell"><div><div class="pm-name">' + escapeHtml(odName) + '</div>' +
+        '<div class="pm-id">' + escapeHtml(row.members.od.id) + '</div></div>' +
+        '<div class="pm-chips">' + plan + rowFacts(row) + '</div></div></td>' +
+        '<td class="num" data-label="Input $/1M" data-prio="1">' + cell('input') + '</td>' +
+        '<td class="num" data-label="Output $/1M" data-prio="2">' + cell('output') + '</td>' +
+        '<td class="num" data-label="Cache $/1M" data-prio="3">' + cell('cacheRead') + '</td>' +
+        '<td class="num" data-label="Credits" data-prio="more">' + escapeHtml(mult) + pub + '</td>' +
+        ocCellHtml(row) + cardToggleCell(key) +
+        '</tr>';
     });
-    openOnly.forEach(function (m) {
-      var p = openPriceFor(m);
-      rows.push({ model: m, isCc: false, shared: false, openPrice: p, ccPrice: null, winner: 'oc' });
-    });
-    ccOnly.forEach(function (e) {
-      var p = ccPriceFor(e.slug);
-      rows.push({ model: e.slug, isCc: true, shared: false, openPrice: null, ccPrice: p, ccEntry: e, winner: 'cc' });
-    });
-    return rows;
+    html += '</tbody></table></div>';
+    return html;
   }
 
-  // modelRowHtml renders one table row (or a group label row).
+  // modelRowHtml renders one table row for the active pane.
   function modelRowHtml(row, d) {
     var d2 = d || state.data;
-    var proxyPort = (d2 && d2.settings && d2.settings.proxyPort) || 4880;
-
-    // group label rows between shared / provider-only blocks
-    if (row.groupLabel) {
-      return '<tr class="price-group-label"><td colspan="6">' + escapeHtml(row.groupLabel) + '</td></tr>';
-    }
-
+    var mem = row.members;
     var isBest = modelsPane === 'best';
-    var isCc = row.isCc;
-    var model = row.model;
-    var displayName = isCc
-      ? ((row.ccEntry && row.ccEntry.name) || modelDisplayName(state.bareModel(model)) || model)
-      : modelDisplayName(model);
-    if (!isCc) {
-      var mc = d2.modelCatalog && d2.modelCatalog[model];
-      if (mc && mc.displayName) displayName = mc.displayName;
-    }
-
-    var proto = isCc ? modelProtocol(state.bareModel(model)) : modelProtocol(model);
-    var tierCount = isCc ? 0 : (((d2.modelCatalog && d2.modelCatalog[model]) || {}).tiers || []).length;
-    var hint = configHintFor(model, d2);
-    var hasPrice = isBest
-      ? !!(row.openPrice || row.ccPrice)
-      : !!(isCc ? row.ccPrice : row.openPrice);
+    var isCc = modelsPane === 'commandcode';
+    // The detail dialog is OpenCode/Command Code only: the id it receives
+    // follows the pane (a Command Code pane passes the slug).
+    var clickable = modelsPane !== 'opendesign' && !!(mem.oc || mem.cc);
+    var rowModel = isCc ? mem.cc.slug : (modelsPane === 'opencode' ? mem.oc.id : row.model);
+    var hintModel = isCc ? mem.cc.slug : (mem.oc ? mem.oc.id : row.model);
+    var hasPrice = isBest ? row.anyPrice : !!(isCc ? (mem.cc && mem.cc.price) : (mem.oc && mem.oc.price));
+    var hint = configHintFor(hintModel, d2);
 
     var badge = '';
     if (isBest && row.shared && row.winner) {
-      badge = '<span class="' + (row.winner === 'cc' ? 'winner-cc' : 'winner-oc') + '">' +
-        (row.winner === 'cc' ? 'CC' : 'OC') + '</span>';
+      badge = '<span class="winner-' + row.winner + '">' + PROV_TAG[row.winner] + '</span>';
     }
-    var tiersChip = (tierCount > 1)
-      ? '<span class="tier-chip">' + tierCount + ' tiers</span>'
-      : '';
+    var tierCount = (mem.oc && d2.modelCatalog && d2.modelCatalog[mem.oc.id])
+      ? (d2.modelCatalog[mem.oc.id].tiers || []).length : 0;
+    var tiersChip = (tierCount > 1) ? '<span class="tier-chip">' + tierCount + ' tiers</span>' : '';
 
-    var factChips = '';
-    if (isCc) {
-      if (row.ccEntry && row.ccEntry.contextWindow) {
-        factChips += '<span class="tier-chip chip-muted">' + fmtCtx(row.ccEntry.contextWindow) + ' ctx</span>';
-      }
-      if (row.ccEntry && row.ccEntry.vision) {
-        factChips += '<span class="tier-chip chip-muted">vision</span>';
-      }
-    } else {
-      var mcRow = d2.modelCatalog && d2.modelCatalog[model];
-      if (mcRow && mcRow.contextWindow) {
-        factChips += '<span class="tier-chip chip-muted">' + fmtCtx(mcRow.contextWindow) + ' ctx</span>';
-      }
-      if (mcRow && mcRow.vision) {
-        factChips += '<span class="tier-chip chip-muted">vision</span>';
-      }
-    }
+    var cardKey = 'md|' + modelsPane + '|' + row.key;
+    var html = '<tr class="m-card' + cardOpenClass(cardKey) + '"' + (clickable ? ' data-model="' + escapeHtml(rowModel) + '" data-pane="' + modelsPane + '"' : '') + '>' +
+      '<td class="m-title"><div class="pm-cell">' +
+      '<div><div class="pm-name">' + escapeHtml(rowName(row)) + '</div>' +
+      '<div class="pm-id">' + escapeHtml(row.model) + '</div></div>' +
+      badge + tiersChip + rowFacts(row) + '</div></td>';
 
-    var html = '<tr data-model="' + escapeHtml(model) + '" data-pane="' + modelsPane + '">' +
-      '<td><div class="pm-cell">' +
-      '<div><div class="pm-name">' + escapeHtml(displayName) + '</div>' +
-      '<div class="pm-id">' + escapeHtml(model) + '</div></div>' +
-      badge + tiersChip + factChips + '</div></td>';
-
-    // Input / Output / Cache / Monthly cells.
-    var cells = ['input', 'output', 'cacheRead'];
-    cells.forEach(function (key) {
+    var priceCols = { input: 'Input $/1M', output: 'Output $/1M', cacheRead: 'Cache $/1M' };
+    ['input', 'output', 'cacheRead'].forEach(function (key, i) {
+      var attr = ' data-label="' + priceCols[key] + '" data-prio="' + (i + 1) + '"';
       if (isBest) {
-        var openV = row.openPrice ? fmtPrice(row.openPrice[key]) : '\u2014';
-        var ccV = row.ccPrice ? fmtPrice(row.ccPrice[key]) : '\u2014';
-        html += '<td class="num">' + dualCell(openV, ccV, row) + '</td>';
+        html += '<td class="num"' + attr + '>' + multiCell(row, key) + '</td>';
       } else if (isCc) {
-        var ccVal = row.ccPrice ? fmtPrice(row.ccPrice[key]) : '\u2014';
-        var peak = key === 'input' ? (row.ccEntry && row.ccEntry.peakInput || 0)
-          : key === 'output' ? (row.ccEntry && row.ccEntry.peakOutput || 0) : 0;
-        html += '<td class="num">' + singleCell(ccVal, peak) + '</td>';
+        var peak = key === 'input' ? (mem.cc.entry && mem.cc.entry.peakInput || 0)
+          : key === 'output' ? (mem.cc.entry && mem.cc.entry.peakOutput || 0) : 0;
+        var why = 'No public price for this model';
+        var v = mem.cc.price ? priceHtml(mem.cc.price[key], why) : noPriceHtml(why);
+        html += '<td class="num"' + attr + '>' + singleCell(v, peak) + '</td>';
       } else {
-        var openVal = row.openPrice ? fmtPrice(row.openPrice[key]) : '\u2014';
-        html += '<td class="num">' + escapeHtml(openVal) + '</td>';
+        var ov = mem.oc.price ? priceHtml(mem.oc.price[key], 'No public price for this model') : noPriceHtml('No public price for this model');
+        html += '<td class="num"' + attr + '>' + ov + '</td>';
       }
     });
 
-    // Monthly cell.
     if (isBest) {
-      var mOpen = row.openPrice ? fmtPrice(row.openPrice.u) : '\u2014';
-      var mCc = row.ccPrice ? fmtPrice(row.ccPrice.u) : '\u2014';
-      html += '<td class="num">' + dualCell(mOpen, mCc, row) + '</td>';
+      html += '<td class="num" data-label="Monthly" data-prio="more">' + multiCell(row, 'u') + '</td>';
     } else if (isCc) {
-      html += '<td class="num">' + escapeHtml(fmtPrice((row.ccEntry && row.ccEntry.monthly) || 0)) + '</td>';
+      var mv = (mem.cc.entry && mem.cc.entry.monthly) || 0;
+      html += '<td class="num" data-label="Monthly" data-prio="more">' + (mv > 0 ? escapeHtml(fmtPrice(mv)) : noPriceHtml('No monthly allowance')) + '</td>';
     } else {
-      html += '<td class="num">' + escapeHtml(fmtPrice((row.openPrice && row.openPrice.u) || 0)) + '</td>';
+      var uv = (mem.oc.price && mem.oc.price.u) || 0;
+      html += '<td class="num" data-label="Monthly" data-prio="more">' + (uv > 0 ? escapeHtml(fmtPrice(uv)) : noPriceHtml('No monthly allowance')) + '</td>';
     }
 
-    html += '<td class="hint-cell">' + escapeHtml(hasPrice ? hint : hint + ' \u00b7 (no public pricing)') + '</td>';
+    var hintText = hasPrice ? hint : hint + ' · no public pricing';
+    html += '<td class="hint-cell" data-label="Routing" data-prio="more">' + escapeHtml(hintText) + '</td>';
+    html += ocCellHtml(row) + cardToggleCell(cardKey);
     html += '</tr>';
     return html;
   }
 
-  // dualCell renders the stacked OC/CC value pair with the winner bolded.
-  function dualCell(openVal, ccVal, row) {
-    var win = row.winner;
-    return '<div class="dual-price" data-oc="' + escapeHtml(openVal) + '" data-cc="' + escapeHtml(ccVal) + '">' +
-      '<span class="dp-row' + (openVal === '\u2014' ? ' dp-none' : (win === 'oc' ? ' dp-win' : ' dp-lose')) + '">' +
-      '<span class="dp-tag oc">OC</span>' + escapeHtml(openVal) + '</span>' +
-      '<span class="dp-row' + (ccVal === '\u2014' ? ' dp-none' : (win === 'cc' ? ' dp-win' : ' dp-lose')) + '">' +
-      '<span class="dp-tag cc">CC</span>' + escapeHtml(ccVal) + '</span></div>';
-  }
-
-  // singleCell renders a single-provider value with an optional peak sub-line.
-  function singleCell(val, peak) {
-    var peakLine = (peak > 0) ? '<span class="sp-peak">peak ' + fmtPrice(peak) + '</span>' : '';
-    return '<div class="single-price"><span class="sp-val">' + escapeHtml(val) + '</span>' + peakLine + '</div>';
-  }
-
-  // wireModelsView binds the pane toggle, refresh button and row clicks.
+  // wireModelsView binds the pane toggle, the phone pane select and search,
+  // the refresh button and the row clicks.
   function wireModelsView(d) {
     $$('.pane-toggle[data-role="models-pane"] .pane-btn').forEach(function (btn) {
       btn.addEventListener('click', function () {
@@ -4813,15 +7940,33 @@
         renderView();
       });
     });
+    var paneSel = $('#models-pane-select');
+    if (paneSel) paneSel.addEventListener('change', function () {
+      modelsPane = paneSel.value;
+      renderView();
+    });
+    var search = $('#models-search');
+    if (search) search.addEventListener('input', function () {
+      modelsQuery = search.value;
+      var body = $('#models-body');
+      if (body) body.innerHTML = modelsBodyHTML(d || state.data);
+      wireModelRows();
+    });
+    var legendBtn = $('#models-legend-toggle');
+    if (legendBtn) legendBtn.addEventListener('click', function () {
+      modelsLegendOpen = !modelsLegendOpen;
+      legendBtn.setAttribute('aria-expanded', modelsLegendOpen ? 'true' : 'false');
+      var lg = $('#models-legend');
+      if (lg) lg.classList.toggle('is-open', modelsLegendOpen);
+    });
 
     var refresh = $('#models-refresh');
     if (refresh) refresh.addEventListener('click', function () {
       refresh.classList.add('is-loading');
       refresh.disabled = true;
       api.post('/api/actions/refresh-models').then(function (res) {
-        return state.refresh();
-      }).then(function () {
-        toast('Catalog refreshed', 'success');
+        var summary = catalogRefreshSummary(res);
+        return state.refresh().then(function () { toast(summary, 'success'); });
       }).catch(function (err) {
         toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
       }).finally(function () {
@@ -4830,9 +7975,263 @@
       });
     });
 
-    $$('.price-table tbody tr[data-model]').forEach(function (row) {
+    wireModelRows();
+  }
+
+  // wireModelRows binds the row clicks (detail dialog) and the Show-in-opencode
+  // boxes of the list. Called again after the list is redrawn by a search.
+  function wireModelRows() {
+    $$('#view .price-table tbody tr[data-model]').forEach(function (row) {
       row.addEventListener('click', function () {
         openModelDetail(row.getAttribute('data-model'), row.getAttribute('data-pane'));
+      });
+    });
+
+    // The Show-in-opencode cell never opens the model detail dialog.
+    $$('#view .oc-col').forEach(function (cell) {
+      cell.addEventListener('click', function (e) { e.stopPropagation(); });
+    });
+    $$('#view .oc-toggle').forEach(function (box) {
+      box.addEventListener('change', function () {
+        toggleOcModels(JSON.parse(box.getAttribute('data-ids') || '[]'), box.checked);
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // opencode: Show in opencode, approve view, sign-in toast
+  // ------------------------------------------------------------------
+  // ocRowIds: the ids opencode would see for a Models row: the OpenCode id, the
+  // Command Code id (commandcode/<slug>) and the Open-Design id (open-design/<id>).
+  function ocRowIds(row) {
+    var m = row.members;
+    var ids = [];
+    if (m.oc) ids.push(m.oc.id);
+    if (m.cc) ids.push('commandcode/' + m.cc.slug);
+    if (m.od) ids.push('open-design/' + m.od.id);
+    return ids;
+  }
+
+  // ocAllIds: every id opencode could be offered, in catalog order.
+  function ocAllIds() {
+    var d = state.data || {};
+    var ids = [];
+    (d.models || []).forEach(function (m) { if (String(m).indexOf('embed') < 0) ids.push(m); });
+    (d.commandCatalog || []).forEach(function (e) { if (e && e.slug) ids.push('commandcode/' + e.slug); });
+    (d.openDesignModels || []).forEach(function (e) { if (e && e.id) ids.push('open-design/' + e.id); });
+    return ids;
+  }
+
+  // ocShown: whether opencode is offered this id. Until the owner first chooses
+  // (modelsSet false) every model is offered.
+  function ocShown(id) {
+    var oc = state.opencode || {};
+    if (!oc.modelsSet) return true;
+    return (oc.models || []).indexOf(id) >= 0;
+  }
+
+  function ocCellHtml(row) {
+    var ids = ocRowIds(row);
+    var on = ids.length > 0 && ids.every(ocShown);
+    return '<td class="num oc-col" data-label="Show in opencode" data-prio="more"><label class="oc-check"><input type="checkbox" class="oc-toggle"' +
+      (on ? ' checked' : '') + ' data-ids="' + escapeHtml(JSON.stringify(ids)) +
+      '" aria-label="Show in opencode"></label></td>';
+  }
+
+  // toggleOcModels saves the Show-in-opencode list. The first change writes the
+  // full list of offered ids with modelsSet true.
+  function toggleOcModels(ids, on) {
+    var oc = state.opencode || {};
+    var current = ocAllIds().filter(ocShown);
+    var next;
+    if (on) {
+      next = current.concat(ids.filter(function (i) { return current.indexOf(i) < 0; }));
+    } else {
+      next = current.filter(function (i) { return ids.indexOf(i) < 0; });
+    }
+    api.put('/api/settings', {
+      opencode: {
+        publicURL: oc.publicURL || '',
+        providerID: oc.providerID || '',
+        workspaceName: oc.workspaceName || '',
+        models: next,
+        modelsSet: true
+      }
+    }).then(function () {
+      return state.refresh();
+    }).then(function () {
+      toast('Saved', 'success');
+    }).catch(function (err) {
+      toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+      state.refreshQuiet();
+    });
+  }
+
+  // wireOpencodeCard binds the Settings → opencode card: save, the by-hand
+  // command (with Copy) and the pending sign-in count.
+  function wireOpencodeCard(saveSettings) {
+    var save = $('#set-oc-save');
+    if (save) save.addEventListener('click', function () {
+      var cur = state.opencode || {};
+      saveSettings({
+        opencode: {
+          publicURL: $('#set-oc-url').value.trim(),
+          providerID: $('#set-oc-provider').value.trim(),
+          workspaceName: $('#set-oc-workspace').value.trim(),
+          models: cur.models || [],
+          modelsSet: !!cur.modelsSet,
+          headerTimeoutSec: parseInt($('#set-oc-wait').value, 10)
+        }
+      });
+    });
+
+    var cmd = $('#set-oc-command');
+    if (cmd) api.get('/api/opencode/connect', { quiet: true }).then(function (res) {
+      if (!$('#set-oc-command')) return;
+      cmd.textContent = (res && res.command) || 'Not available';
+      var copy = $('#set-oc-copy');
+      if (copy && res && res.command) copy.disabled = false;
+    }).catch(function () {
+      if ($('#set-oc-command')) $('#set-oc-command').textContent = 'Not available';
+    });
+    var copyBtn = $('#set-oc-copy');
+    if (copyBtn) copyBtn.addEventListener('click', function () {
+      copyText($('#set-oc-command').textContent).then(function () {
+        toast('Copied', 'success');
+      }).catch(function () {
+        toast('Copy failed', 'error');
+      });
+    });
+
+    var pendingLink = $('#set-oc-pending');
+    if (pendingLink) api.get('/api/opencode/signins', { quiet: true }).then(function (res) {
+      var n = ((res && res.pending) || []).length;
+      if ($('#set-oc-pending')) $('#set-oc-pending').textContent = n ? 'Review sign-ins (' + n + ' waiting)' : 'Review sign-ins (none waiting)';
+    }).catch(function () {});
+  }
+
+  // signinToast: a new opencode sign-in waits for approval (SSE event).
+  function signinToast(ev) {
+    var el = document.createElement('div');
+    el.className = 'toast toast-info';
+    var href = '#opencode-approve?code=' + encodeURIComponent(ev.userCode || '');
+    el.innerHTML = icon('bolt', 16) + '<span>opencode on ' + escapeHtml(ev.ip || 'another PC') +
+      ' wants to sign in</span> <a class="toast-link" href="' + escapeHtml(href) + '">Review</a>';
+    toastStack.appendChild(el);
+    setTimeout(function () {
+      el.classList.add('toast-out');
+      setTimeout(function () { el.remove(); }, 250);
+    }, 12000);
+    if (CURRENT_VIEW === 'opencode-approve') renderView(false);
+  }
+
+  // signinCodeFromHash reads ?code=XXXX-XXXX from #opencode-approve?code=...
+  function signinCodeFromHash() {
+    var q = location.hash.split('?')[1] || '';
+    var m = /(?:^|&)code=([^&]*)/.exec(q);
+    return m ? decodeURIComponent(m[1]).trim().toUpperCase() : '';
+  }
+
+  // Approval outcome kept across the re-renders that follow the approve call,
+  // so the success message stays on screen after the sign-in leaves the list.
+  var approvedNotice = null;
+
+  // renderApproveView: the approve view (#opencode-approve?code=XXXX-XXXX).
+  function renderApproveView() {
+    var code = signinCodeFromHash();
+    var titleEl = $('#topbar-title');
+    if (titleEl) titleEl.textContent = 'Approve opencode sign-in';
+    viewEl.innerHTML = '<div class="view-header"><div><h2>Approve opencode sign-in</h2>' +
+      '<p class="view-sub">Another PC running opencode asks to use GoProxy. Approve only a PC you set up yourself.</p>' +
+      '</div></div><div id="oc-approve-list"><div class="setting-sub">Loading\u2026</div></div>';
+    api.get('/api/opencode/signins').then(function (res) {
+      paintApprove(res || {}, code);
+    }).catch(function () {
+      var list = $('#oc-approve-list');
+      if (list) list.innerHTML = '<div class="error-state"><p>Could not load the sign-ins. Check the connection and try again.</p></div>';
+    });
+  }
+
+  function paintApprove(res, code) {
+    var list = $('#oc-approve-list');
+    if (!list) return;
+    var pending = res.pending || [];
+    var users = res.users || [];
+    var html = '';
+    if (approvedNotice && approvedNotice.code !== code) approvedNotice = null;
+    if (approvedNotice && !pending.some(function (p) { return p.userCode === approvedNotice.code; })) {
+      html += '<div class="setting-note oc-approved">' + escapeHtml(approvedNotice.text) + '</div>';
+    }
+    // The first approval turns on API-key auth for the proxy. Without a proxy
+    // token the UI may not know yet, so the note shows whenever there are no
+    // API users and no token is known to be set.
+    var st = state.data && state.data.settings;
+    var tokenSet = !!(st && st.proxyTokenSet);
+    if (!users.length && !tokenSet) {
+      html += '<div class="setting-note oc-first-user-note">Approving creates the first API user. From then on, every client must send a key; clients that send none will be refused.</div>';
+    }
+    if (!pending.length) {
+      html += '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
+        '<h3>No sign-ins are waiting</h3>' +
+        '<p>On the other PC, run the connect command from Settings &rarr; opencode. It then shows up here.</p></div>';
+      // Right after approving this code it is no longer pending; the success
+      // note above already says so, so don't also call it expired.
+      if (code && !(approvedNotice && approvedNotice.code === code)) {
+        html += '<p class="setting-note">The code ' + escapeHtml(code) + ' is not waiting. It may have expired (10 minutes) or been used already.</p>';
+      }
+      list.innerHTML = html;
+      return;
+    }
+    pending.forEach(function (p) {
+      var newName = 'opencode on ' + (p.ip || 'unknown address');
+      var exists = users.filter(function (u) { return u.name === newName; })[0];
+      var opts = users.map(function (u) {
+        return '<option value="' + escapeHtml(u.id) + '"' + (exists && exists.id === u.id ? ' selected' : '') + '>' + escapeHtml(u.name) + '</option>';
+      });
+      opts.push('<option value="__new__"' + (exists ? '' : ' selected') + '>New user: ' + escapeHtml(newName) + '</option>');
+      html += '<div class="settings-card oc-pending' + (p.userCode === code ? ' oc-pending-match' : '') +
+        '" data-code="' + escapeHtml(p.userCode) + '" data-ip="' + escapeHtml(p.ip || '') + '">' +
+        '<h3>Code <span class="oc-code">' + escapeHtml(p.userCode) + '</span></h3>' +
+        '<div class="dl-row"><span class="dl-label">Address</span><span class="dl-value mono">' + escapeHtml(p.ip || 'unknown') + '</span></div>' +
+        '<div class="dl-row"><span class="dl-label">Client</span><span class="dl-value">' + escapeHtml(p.userAgent || 'unknown') + '</span></div>' +
+        '<div class="dl-row"><span class="dl-label">Waiting</span><span class="dl-value">' + escapeHtml(timeAgo(p.created) || 'just now') + '</span></div>' +
+        '<div class="setting-row"><div class="setting-label">Use this for</div>' +
+        '<div class="setting-control"><div class="select-wrap"><select class="field-select oc-user" aria-label="Use this for">' +
+        opts.join('') + '</select></div></div></div>' +
+        '<div class="oc-actions"><button class="btn btn-primary btn-sm oc-approve">' + icon('check', 13) + ' Approve</button>' +
+        '<button class="btn btn-secondary btn-sm oc-deny">Deny</button></div>' +
+        '<div class="setting-note oc-result" hidden></div></div>';
+    });
+    list.innerHTML = html;
+
+    $$('.oc-pending', list).forEach(function (card) {
+      var userCode = card.getAttribute('data-code');
+      var ip = card.getAttribute('data-ip') || 'unknown address';
+      var result = $('.oc-result', card);
+      $('.oc-approve', card).addEventListener('click', function () {
+        var pick = $('.oc-user', card).value;
+        var body = { userCode: userCode };
+        if (pick === '__new__') body.newUserName = 'opencode on ' + ip;
+        else body.userID = pick;
+        var text = 'Approved. opencode on that PC is now signed in to GoProxy.';
+        api.post('/api/opencode/signins/approve', body).then(function () {
+          approvedNotice = { code: userCode, text: text };
+          toast(text, 'success');
+          state.refreshQuiet();
+          renderApproveView();
+        }).catch(function (err) {
+          result.textContent = (err && err.data && err.data.error) || 'Approve failed';
+          result.hidden = false;
+        });
+      });
+      $('.oc-deny', card).addEventListener('click', function () {
+        api.post('/api/opencode/signins/deny', { userCode: userCode }).then(function () {
+          toast('Sign-in denied', 'info');
+          renderApproveView();
+        }).catch(function (err) {
+          result.textContent = (err && err.data && err.data.error) || 'Deny failed';
+          result.hidden = false;
+        });
       });
     });
   }
@@ -5047,20 +8446,193 @@
   }
 
   // ------------------------------------------------------------------
-  // Statistics (Phase 4)
+  // Statistics: summary cards, activity chart, sessions / models / users.
+  // Data: GET /api/stats (aggregates) + GET /api/stats/series (chart), both
+  // for the selected window and user. Refreshed every 5 s while visible;
+  // sections are patched only when their HTML changes (no flicker).
   // ------------------------------------------------------------------
 
-  // statsState holds the statistics view's fetch cache + the active hours
-  // window. The 2s auto-refresh interval is cleared on navigation.
   var statsState = {
     hours: 24,
+    userId: '',
+    metric: 'tokens',
+    sort: { key: 'tokens', dir: -1 },
     data: null,
+    series: null,
+    error: '',
     timer: null,
-    userSel: null,
-    modelSel: null
+    providers: null,
+    // Last-seen display name per user id, so the selected user stays in the
+    // <select> (and keeps its name) even when a window has no traffic for them.
+    userNames: {},
+    // The Sessions card has its own period (minutes; 0 = all history).
+    sessMinutes: 30,
+    sessions: null,
+    inflight: null,
+    inflightKey: ""
   };
 
-  // stopStatsRefresh cancels the 2s auto-refresh timer (called on nav away).
+  // Phone layout (M2): tables with class m-cards become one card per row.
+  // isPhone matches the CSS breakpoint in mobile.css. cardOpenState keeps
+  // which cards are open (by key), so a live redraw does not close them.
+  var phoneMQ = window.matchMedia ? window.matchMedia('(max-width: 720px), (max-height: 500px) and (pointer: coarse)') : null;
+  var cardOpenState = {};
+  function isPhone() { return !!(phoneMQ && phoneMQ.matches); }
+
+  // ---- Phone disclosure (M3) ----
+  // On phones the cards of Settings and the Remote PC page open and close on a
+  // tap (discloseSections). On desktop nothing changes: no button, no hidden
+  // part. phoneOpen keeps each section's state by scope and key, so a redraw
+  // or a live update keeps what is open.
+  var phoneOpen = {};
+  var PHONE_OPEN_AT_FIRST = { 'pc:overview': true, 'pc:opencode': true };
+
+  function slugOf(text) {
+    return String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  }
+
+  // discloseSections turns each card (.settings-card, .machine-section) under
+  // root into a section: its header keeps the title and any actions; the rest
+  // moves into .sec-body, hidden while closed. values maps a key to the short
+  // text shown on the closed row. Does nothing on desktop; idempotent.
+  function discloseSections(root, scope, values) {
+    if (!isPhone() || !root) return;
+    var secs = [].slice.call(root.querySelectorAll('.machine-section, .settings-card'));
+    if (root.matches && root.matches('.machine-section, .settings-card')) secs.unshift(root);
+    secs.forEach(function (sec) {
+      if (sec.querySelector(':scope > .sec-body') || sec.querySelector(':scope > .kill-switch')) return;
+      var header = sec.querySelector(':scope > .card-header') || sec.querySelector(':scope > h3');
+      var h3 = header && (header.tagName === 'H3' ? header : header.querySelector('h3'));
+      if (!h3) return;
+      var key = scope + ':' + slugOf(h3.textContent);
+      var open = phoneOpen[key] !== undefined ? !!phoneOpen[key] : !!PHONE_OPEN_AT_FIRST[key];
+      var bodyId = 'sec-' + key.replace(/[^a-zA-Z0-9]+/g, '-');
+      var body = document.createElement('div');
+      body.className = 'sec-body';
+      body.id = bodyId;
+      [].slice.call(sec.childNodes).forEach(function (n) { if (n !== header) body.appendChild(n); });
+      sec.appendChild(body);
+      sec.setAttribute('data-sec', key);
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'disc-btn';
+      btn.setAttribute('data-disc', key);
+      btn.setAttribute('aria-controls', bodyId);
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      while (h3.firstChild) btn.appendChild(h3.firstChild);
+      var val = document.createElement('span');
+      val.className = 'disc-val';
+      val.textContent = (values && values[key]) || '';
+      btn.appendChild(val);
+      var chev = document.createElement('span');
+      chev.className = 'disc-chev';
+      chev.setAttribute('aria-hidden', 'true');
+      chev.innerHTML = icon('chevron-down', 16);
+      btn.appendChild(chev);
+      h3.classList.add('disc-h');
+      h3.appendChild(btn);
+      if (!open) body.hidden = true;
+    });
+  }
+
+  // setDiscValue sets the short text of a closed Settings row (for example
+  // "2 keys" once the MCP keys have loaded).
+  function setDiscValue(key, text) {
+    var v = viewEl.querySelector('.disc-btn[data-disc="' + key + '"] .disc-val');
+    if (v) v.textContent = text;
+  }
+
+  // A tap on a section header opens or closes it (phones only).
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest && e.target.closest('.disc-btn');
+    if (!btn || !isPhone()) return;
+    var key = btn.getAttribute('data-disc');
+    var open = btn.getAttribute('aria-expanded') !== 'true';
+    phoneOpen[key] = open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    var body = document.getElementById(btn.getAttribute('aria-controls'));
+    if (body) body.hidden = !open;
+  });
+
+  // Crossing the breakpoint (rotating a tablet) redraws the pages that differ.
+  if (phoneMQ) {
+    var onPhoneChange = function () {
+      if (CURRENT_VIEW === 'settings' || CURRENT_VIEW === 'machines') renderView(false);
+    };
+    if (phoneMQ.addEventListener) phoneMQ.addEventListener('change', onPhoneChange);
+    else if (phoneMQ.addListener) phoneMQ.addListener(onPhoneChange);
+  }
+
+  // cardToggleCell is the Details button of a card (shown on phones only).
+  function cardToggleCell(key) {
+    var open = !!cardOpenState[key];
+    return '<td class="m-toggle-cell"><button type="button" class="m-toggle" data-m-toggle="' + escapeHtml(key) +
+      '" aria-expanded="' + (open ? 'true' : 'false') + '" aria-label="' + (open ? 'Hide details' : 'Show details') + '">' +
+      icon('chevron-down', 18) + '</button></td>';
+  }
+
+  // cardOpenClass is the class of a card row that is open.
+  function cardOpenClass(key) { return cardOpenState[key] ? ' is-open' : ''; }
+
+  // cardTapToggle opens or closes a phone card when it is tapped outside its
+  // title and controls (the title keeps the row's own action). Returns true
+  // when it handled the tap.
+  function cardTapToggle(e) {
+    if (!isPhone() || !e.target.closest) return false;
+    var tr = e.target.closest('tr.m-card');
+    if (!tr) return false;
+    var btn = e.target.closest('.m-toggle');
+    if (!btn && e.target.closest('.m-title,button,a,input,select,textarea,label,.oc-col')) return false;
+    var tb = btn || tr.querySelector('.m-toggle');
+    if (!tb) return false;
+    var key = tb.getAttribute('data-m-toggle');
+    var open = !cardOpenState[key];
+    cardOpenState[key] = open;
+    tr.classList.toggle('is-open', open);
+    tb.setAttribute('aria-expanded', open ? 'true' : 'false');
+    tb.setAttribute('aria-label', open ? 'Hide details' : 'Show details');
+    return true;
+  }
+
+  // SESSION_PERIODS are the Sessions card's windows.
+  var SESSION_PERIODS = [
+    { v: 30, label: '30m' }, { v: 60, label: '1h' }, { v: 120, label: '2h' }, { v: 360, label: '6h' },
+    { v: 1440, label: '24h' }, { v: 10080, label: '7d' }, { v: 0, label: 'All' }
+  ];
+
+  // STATS_METRICS are the activity chart's views. Layers stack bottom-up;
+  // token layers are disjoint (new input + cached input + output).
+  var STATS_METRICS = {
+    tokens: {
+      label: 'Tokens',
+      layers: [
+        { key: 'cached', label: 'Cached input', cls: 'bar-cached', sw: 'sw-cached' },
+        { key: 'freshInput', label: 'New input', cls: 'bar-fresh', sw: 'sw-fresh' },
+        { key: 'output', label: 'Output', cls: 'bar-out', sw: 'sw-out' }
+      ],
+      format: function (v) { return FMT.compact(Math.round(v)); }
+    },
+    output: {
+      label: 'Output',
+      layers: [{ key: 'output', label: 'Output tokens', cls: 'bar-out', sw: 'sw-out' }],
+      format: function (v) { return FMT.compact(Math.round(v)); }
+    },
+    requests: {
+      label: 'Requests',
+      layers: [
+        { key: 'ok', label: 'Succeeded', cls: 'bar-ok', sw: 'sw-ok' },
+        { key: 'errors', label: 'Failed', cls: 'bar-err', sw: 'sw-err' }
+      ],
+      integer: true,
+      format: function (v) { return String(Math.round(v)); }
+    },
+    speed: {
+      label: 'Speed',
+      layers: [{ key: 'tps', label: 'Speed', cls: 'bar-speed', sw: 'sw-speed' }],
+      format: function (v) { return Math.round(v) + ' tok/s'; }
+    }
+  };
+
   function stopStatsRefresh() {
     if (statsState.timer) {
       clearInterval(statsState.timer);
@@ -5068,311 +8640,816 @@
     }
   }
 
-  // fetchStats loads /api/stats?hours=N and caches it.
-  function fetchStats(hours) {
-    return api.get('/api/stats', { query: { hours: hours || statsState.hours } }).then(function (res) {
-      statsState.data = res && res.stats;
+  function statsQuery() {
+    var q = { hours: statsState.hours };
+    if (statsState.userId) q.userId = statsState.userId;
+    return q;
+  }
+
+  function sessionsQuery() {
+    var q = statsState.sessMinutes > 0 ? { minutes: statsState.sessMinutes } : { hours: 0 };
+    if (statsState.userId) q.userId = statsState.userId;
+    return q;
+  }
+
+  function providersQuery() {
+    return statsState.userId ? { userId: statsState.userId } : {};
+  }
+
+  function statsFetchKey() {
+    return JSON.stringify([statsQuery(), sessionsQuery(), providersQuery()]);
+  }
+
+  // fetchStats loads the aggregates and the chart series for the current
+  // window/user. A fetch for the same query is shared; a reply for a query
+  // that is no longer selected is dropped (it never overwrites newer data).
+  function fetchStats() {
+    var q = statsQuery(), key = statsFetchKey();
+    if (statsState.inflight && statsState.inflightKey === key) return statsState.inflight;
+    var current = function () { return key === statsFetchKey(); };
+    var p = Promise.all([
+      api.get('/api/stats', { query: q }),
+      api.get('/api/stats/series', { query: q }),
+      api.get('/api/stats/providers', { query: providersQuery() }).catch(function () { return null; }),
+      api.get('/api/stats', { query: sessionsQuery() })
+    ]).then(function (r) {
+      if (!current()) return statsState.data;
+      statsState.data = (r[0] && r[0].stats) || null;
+      ((statsState.data && statsState.data.users) || []).forEach(function (u) {
+        statsState.userNames[u.userId] = u.userName || u.userId;
+      });
+      statsState.series = (r[1] && r[1].series) || null;
+      if (r[2]) statsState.providers = r[2];
+      statsState.sessions = (r[3] && r[3].stats) || null;
+      statsState.error = '';
       return statsState.data;
+    }, function (e) {
+      if (current()) statsState.error = (e && e.message) || 'request failed';
+      throw e;
+    });
+    statsState.inflight = p;
+    statsState.inflightKey = key;
+    var clear = function () { if (statsState.inflight === p) statsState.inflight = null; };
+    p.then(clear, clear);
+    return p;
+  }
+
+  // refreshStats fetches and repaints. On failure without data it shows the
+  // error state once; the 5 s timer retries (no tight retry loop).
+  function refreshStats() {
+    return fetchStats().then(function () {
+      if (CURRENT_VIEW !== 'statistics') return;
+      if (!patchStatistics(false)) renderStatisticsView(null, true);
+    }).catch(function () {
+      if (CURRENT_VIEW === 'statistics' && !statsState.data) renderStatisticsView(null, true);
     });
   }
 
-  // renderStatisticsView is the statistics view renderer (registered as the
-  // "statistics" view). It re-renders on each state change and every 2s.
-  function renderStatisticsView(d) {
-    var html = '<div class="view-header">' +
-      '<div><h2>Statistics</h2>' +
-      '<p class="view-sub">content-free \u00b7 auto-refresh 2s</p></div>' +
-      '<div class="view-actions">' + statsSegmented() + '</div></div>';
-
-    if (!statsState.data) {
-      html += '<div class="empty-state"><div class="empty-icon">' + icon('chart', 28) + '</div>' +
-        '<h3>Loading statistics\u2026</h3></div>';
-      viewEl.innerHTML = html;
-      wireStatsSegmented();
-      startStatsRefresh();
-      fetchStats().then(function () { renderStatisticsView(d); }).catch(function () {});
-      return;
-    }
-
-    var s = statsState.data;
-    var kpiHtml = kpiGrid(s);
-    var colsHtml = '<div class="stats-cols">' + perUserCard(s) + perModelCard(s) + '</div>';
-    var umHtml = perUserModelCard(s);
-    html += '<div id="stats-kpi">' + kpiHtml + '</div>';
-    html += '<div id="stats-cols">' + colsHtml + '</div>';
-    html += '<div id="stats-um">' + umHtml + '</div>';
-    viewEl.innerHTML = html;
-    // Fingerprints so the 2s patcher skips unchanged sections.
-    var k = $('#stats-kpi'), c = $('#stats-cols'), u = $('#stats-um');
-    if (k) k._fp = kpiHtml;
-    if (c) c._fp = colsHtml;
-    if (u) u._fp = umHtml;
-    wireStatsSegmented();
-    wireStatsCards(k, c, u);
-    startStatsRefresh();
-  }
-
-  // wireStatsCards binds the interactive bits inside the stats sections,
-  // scoped per section so a partial update only re-wires what it replaced.
-  function wireStatsCards(kpiEl, colsEl, umEl) {
-    if (kpiEl) {
-      $$('.kpi-card.kpi-click[data-kpi]', kpiEl).forEach(function (card) {
-        card.addEventListener('click', function () {
-          openKpiDetail(card.getAttribute('data-kpi'));
-        });
-      });
-    }
-    if (colsEl) {
-      $$('.user-row', colsEl).forEach(function (row) {
-        row.addEventListener('click', function () {
-          openUserChart(row.getAttribute('data-user'));
-        });
-      });
-    }
-    if (umEl) {
-      $$('.user-row', umEl).forEach(function (row) {
-        row.addEventListener('click', function () {
-          openUserChart(row.getAttribute('data-user'));
-        });
-      });
-    }
-  }
-
-  // patchStatistics updates the statistics sections in place (2s refresh):
-  // a section's innerHTML is replaced only when its content changed, and only
-  // the replaced section is re-wired. No full-view tear-down → no blink.
-  function patchStatistics() {
-    var s = statsState.data;
-    if (!s) return false; // loading state — the full render handles it
-    var kpiEl = $('#stats-kpi'), colsEl = $('#stats-cols'), umEl = $('#stats-um');
-    if (!kpiEl || !colsEl || !umEl) return false;
-    var kpiHtml = kpiGrid(s);
-    if (kpiEl._fp !== kpiHtml) {
-      kpiEl._fp = kpiHtml;
-      kpiEl.innerHTML = kpiHtml;
-      wireStatsCards(kpiEl, null, null);
-    }
-    var colsHtml = '<div class="stats-cols">' + perUserCard(s) + perModelCard(s) + '</div>';
-    if (colsEl._fp !== colsHtml) {
-      colsEl._fp = colsHtml;
-      colsEl.innerHTML = colsHtml;
-      wireStatsCards(null, colsEl, null);
-    }
-    var umHtml = perUserModelCard(s);
-    if (umEl._fp !== umHtml) {
-      umEl._fp = umHtml;
-      umEl.innerHTML = umHtml;
-      wireStatsCards(null, null, umEl);
-    }
-    return true;
-  }
-
-  // statsSegmented renders the 1h | 24h | 7d | All segmented control.
-  function statsSegmented() {
-    var opts = [
-      { v: 1, label: '1h' },
-      { v: 24, label: '24h' },
-      { v: 168, label: '7d' },
-      { v: 0, label: 'All' }
-    ];
-    return '<div class="segmented" data-role="stats-window">' +
-      opts.map(function (o) {
-        return '<button class="seg-btn' + (o.v === statsState.hours ? ' active' : '') + '" data-hours="' + o.v + '">' +
-          escapeHtml(o.label) + '</button>';
-      }).join('') + '</div>';
-  }
-
-  // wireStatsSegmented binds the segmented control's change → fetch.
-  function wireStatsSegmented() {
-    $$('.segmented[data-role="stats-window"] .seg-btn').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        statsState.hours = Number(btn.getAttribute('data-hours'));
-        $$('.segmented[data-role="stats-window"] .seg-btn').forEach(function (b) {
-          b.classList.toggle('active', b === btn);
-        });
-        fetchStats().then(function () {
-          if (!patchStatistics()) renderStatisticsView(state.data);
-        }).catch(function () {});
-      });
-    });
-  }
-
-  // startStatsRefresh starts (or restarts) the 2s auto-refresh. It patches
-  // the sections in place (never a full-view rebuild), so the numbers tick
-  // without any flicker.
   function startStatsRefresh() {
-    if (statsState.timer) clearInterval(statsState.timer);
+    stopStatsRefresh();
     statsState.timer = setInterval(function () {
-      fetchStats().then(function () {
-        if (!patchStatistics()) renderStatisticsView(state.data);
-      }).catch(function () {});
-    }, 2000);
+      if (document.hidden || CURRENT_VIEW !== 'statistics') return;
+      refreshStats();
+    }, 5000);
   }
 
-  // kpiGrid renders the KPI cards (requests, tokens, cache read, cache hit,
-  // errors, avg latency). Cache reads are subsets of input tokens, so the
-  // Tokens card is input+output and the cache cards decompose the input side.
-  function kpiGrid(s) {
-    var cachePct = (typeof s.cacheHitRate === 'number')
-      ? Math.round(s.cacheHitRate * 100) + '%'
-      : '\u2014';
-    var cacheTitle = 'Cache reads: ' + String(s.cacheReadTokens || 0) + ' tokens of ' +
-      String(s.totalTokensIn || 0) + ' input \u00b7 observed ' + String(s.cacheObservedRequests || 0) +
-      ' requests, synthesized ' + String(s.cacheSynthesizedRequests || 0) +
-      ', unknown ' + String(s.cacheUnknownRequests || 0) +
-      '. The hit rate averages observed requests only.';
-    var cards = [
-      { key: 'requests', label: 'Requests', icon: 'bolt', tint: 'kpi-blue',
-        value: String(s.totalRequests), fmt: null, click: 'requests' },
-      { key: 'tokens', label: 'Tokens', icon: 'chart', tint: 'kpi-teal',
-        title: 'Input + output; cache reads/writes are subsets of input.',
-        value: String(s.totalTokens), fmt: FMT.compact, click: 'tokens' },
-      { key: 'cache-read', label: 'Cache read', icon: 'tag', tint: 'kpi-teal',
-        title: cacheTitle,
-        value: String(s.cacheReadTokens || 0), fmt: FMT.compact, click: 'cache-read' },
-      { key: 'cache-hit', label: 'Cache hit', icon: 'check', tint: 'kpi-blue',
-        title: cacheTitle,
-        value: cachePct, fmt: null, click: 'cache-hit' },
-      { key: 'errors', label: 'Errors', icon: 'alert', tint: 'kpi-red',
-        value: String(s.errorRequests), fmt: null, click: 'errors' },
-      { key: 'latency', label: 'Avg latency', icon: 'clock', tint: 'kpi-amber',
-        value: String(Math.round(s.avgLatencyMs)), fmt: FMT.latency, click: 'latency' }
-    ];
-    return '<div class="kpi-grid">' + cards.map(function (c) {
-      var v = c.fmt ? c.fmt(c.value) : c.value;
-      return '<div class="kpi-card ' + c.tint + (c.click ? ' kpi-click' : '') + '" data-kpi="' + c.key + '"' +
-        (c.title ? ' title="' + escapeHtml(c.title) + '"' : '') + '>' +
-        '<div class="kpi-icon">' + icon(c.icon, 18) + '</div>' +
-        '<div class="kpi-val" data-value="' + escapeHtml(String(c.value)) + '" data-display="' + escapeHtml(v) + '">' +
-        escapeHtml(v) + '</div>' +
-        '<div class="kpi-label">' + escapeHtml(c.label) + '</div></div>';
+  function fmtSpeed(tps, samples) {
+    return samples > 0 && tps > 0 ? Math.round(tps) + ' tok/s' : '—';
+  }
+
+  function fmtWait(ms, samples) {
+    return ms > 0 ? FMT.latency(ms) : (samples === 0 ? '—' : FMT.latency(ms));
+  }
+
+  function fmtDay(iso) {
+    var d = new Date(iso);
+    return isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  // lastActive: "5 min ago" within a day, else a short date and time.
+  function lastActive(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    if (Date.now() - d.getTime() < 24 * 3600 * 1000) return timeAgo(iso);
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' +
+      d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function cachePct(cached, input) {
+    return input > 0 ? Math.round(cached / input * 100) + '%' : '—';
+  }
+
+  // tokenBarSVG is a small stacked bar (cached / new input / output) sized by
+  // SVG attributes (CSP: no inline style).
+  function tokenBarSVG(cached, fresh, out, width, cacheWrite) {
+    var w = width || 80, total = cached + fresh + out + (cacheWrite || 0);
+    var html = '<svg class="mini-bar" width="' + w + '" height="8" viewBox="0 0 ' + w + ' 8" aria-hidden="true">' +
+      '<rect x="0" y="0" width="' + w + '" height="8" rx="2" class="mini-bar-bg"/>';
+    if (total > 0) {
+      var x = 0;
+      [[cached, 'bar-cached'], [cacheWrite || 0, 'bar-cachewrite'], [fresh, 'bar-fresh'], [out, 'bar-out']].forEach(function (p) {
+        var bw = p[0] / total * w;
+        if (bw <= 0) return;
+        html += '<rect x="' + x.toFixed(2) + '" y="0" width="' + Math.max(bw, 1).toFixed(2) + '" height="8" class="' + p[1] + '"/>';
+        x += bw;
+      });
+    }
+    return html + '</svg>';
+  }
+
+  function tokenTitle(o) {
+    return 'New input ' + FMT.compact(o.freshInput || 0) + ' · Cached input ' + FMT.compact(o.cacheReadTokens || 0) +
+      ' · Output ' + FMT.compact(o.tokensOut || 0);
+  }
+
+  function statsSubtitle(s) {
+    var parts = ['Updates live'];
+    if (statsState.hours === 0 && s && s.oldestRecord) parts.push('all kept history, since ' + fmtDay(s.oldestRecord));
+    return parts.join(' · ');
+  }
+
+  function statsSegmented() {
+    var opts = [{ v: 1, label: '1h' }, { v: 24, label: '24h' }, { v: 168, label: '7d' }, { v: 0, label: 'All' }];
+    return '<div class="segmented" role="group" aria-label="Time window">' + opts.map(function (o) {
+      return '<button class="seg-btn' + (o.v === statsState.hours ? ' active' : '') + '" data-stats-hours="' + o.v + '">' +
+        escapeHtml(o.label) + '</button>';
     }).join('') + '</div>';
   }
 
-  // wireStatsCards binds KPI card actions (errors → error log dialog) and
-  // per-user rows (click → user usage chart dialog).
-  // perUserCard renders the per-user card (sorted by requests desc).
-  function perUserCard(s) {
-    var users = Object.keys(s.perUser || {}).map(function (id) { return s.perUser[id]; })
-      .sort(function (a, b) { return b.requests - a.requests; });
-    var html = '<div class="card stat-card"><div class="card-header"><h3>' + icon('users', 16) +
-      ' Per user</h3><span class="stat-count">' + users.length + '</span></div>';
-    if (!users.length) {
-      html += '<div class="stat-empty">No user traffic yet</div></div>';
-      return html;
+  function statsUserSelectHTML(s) {
+    var users = (s && s.users) || [];
+    if (users.length < 2 && !statsState.userId) return '';
+    var list = users.map(function (u) { return { id: u.userId, name: u.userName || u.userId }; });
+    if (statsState.userId && !list.some(function (u) { return u.id === statsState.userId; })) {
+      list.push({ id: statsState.userId, name: statsState.userNames[statsState.userId] || statsState.userId });
     }
-    html += '<div class="stat-rows">';
-    users.forEach(function (u) {
-      var name = u.userName || u.userId || 'unknown';
-      var sub = u.requests + ' req \u00b7 ' + FMT.compact(u.tokens) + ' tok \u00b7 ' +
-        FMT.latency(u.avgLatencyMs) + ' avg \u00b7 ' + u.errorRequests + ' errors';
-      if (u.cacheReadTokens > 0) {
-        sub += ' \u00b7 ' + FMT.compact(u.cacheReadTokens) + ' cached';
+    return '<select class="field-select stats-user" id="stats-user" aria-label="User">' +
+      '<option value="">All users</option>' + list.map(function (u) {
+        return '<option value="' + escapeHtml(u.id) + '"' + (u.id === statsState.userId ? ' selected' : '') + '>' +
+          escapeHtml(u.name) + '</option>';
+      }).join('') + '</select>';
+  }
+
+  // renderStatisticsView draws the page from cached data; unless noFetch it
+  // also fetches fresh numbers at once (returning to the page never shows
+  // old data for long).
+  function renderStatisticsView(_d, noFetch) {
+    var s = statsState.data;
+    var html = '<div class="view-header stats-header">' +
+      '<div class="stats-title"><h2>Statistics</h2><p class="view-sub" id="stats-sub">' + escapeHtml(statsSubtitle(s)) + '</p></div>' +
+      '<div class="view-actions stats-actions"><span id="stats-user-wrap">' + statsUserSelectHTML(s) + '</span>' +
+      '<span id="stats-window">' + statsSegmented() + '</span></div></div>';
+    if (!s) {
+      html += statsState.error
+        ? '<div class="empty-state"><h3>Could not load statistics</h3><p class="muted">' + escapeHtml(statsState.error) + '</p></div>'
+        : '<div class="empty-state"><div class="empty-icon">' + icon('chart', 28) + '</div><h3>Loading statistics…</h3></div>';
+      viewEl.innerHTML = html;
+      startStatsRefresh();
+      if (!noFetch) refreshStats();
+      return;
+    }
+    html += '<div id="stats-kpi"></div><div id="stats-providers"></div>' +
+      '<div class="card stats-card"><div class="card-header"><h3>' + icon('chart', 16) + ' Activity</h3>' +
+      '<span id="stats-metric"></span></div>' +
+      '<div id="stats-chart" class="stats-chart"></div><div id="stats-legend" class="chart-legend"></div></div>' +
+      '<div id="stats-sessions"></div><div id="stats-models"></div><div id="stats-users"></div>';
+    viewEl.innerHTML = html;
+    patchStatistics(true);
+    startStatsRefresh();
+    if (!noFetch) refreshStats();
+  }
+
+  // setSection replaces a section when its HTML changed. A live redraw does
+  // not take a select or text field away while it is in use, and it keeps the
+  // focus on a card's Details button.
+  function setSection(el, html, force) {
+    if (!el) return;
+    if (force || el._fp !== html) {
+      var a = document.activeElement;
+      var inside = !!(a && el.contains(a));
+      if (!force && inside && /^(SELECT|INPUT|TEXTAREA)$/.test(a.tagName)) return;
+      var keep = inside && a.getAttribute ? a.getAttribute('data-m-toggle') : null;
+      el._fp = html;
+      el.innerHTML = html;
+      if (keep) {
+        var nodes = el.querySelectorAll('[data-m-toggle]');
+        for (var i = 0; i < nodes.length; i++) {
+          if (nodes[i].getAttribute('data-m-toggle') === keep) { nodes[i].focus({ preventScroll: true }); break; }
+        }
       }
-      if (u.monthlyBudget > 0) {
-        sub += ' \u00b7 ' + FMT.money(u.estimatedCost) + '/' + FMT.money(u.monthlyBudget) + '$/mo';
-      }
-      var modelCount = Object.keys(u.models || {}).length;
-      html += '<div class="stat-row user-row" data-user="' + escapeHtml(u.userId) + '">' +
-        '<div class="avatar">' + escapeHtml((name.charAt(0) || '?').toUpperCase()) + '</div>' +
-        '<div class="stat-info"><div class="stat-name">' + escapeHtml(name) + '</div>' +
-        '<div class="stat-sub">' + escapeHtml(sub) + '</div></div>' +
-        '<span class="stat-trail">' + escapeHtml(String(modelCount)) + ' models \u203a</span></div>';
-    });
-    html += '</div></div>';
+    }
+  }
+
+  // patchStatistics updates every section in place from the cached data.
+  function patchStatistics(force) {
+    var s = statsState.data;
+    if (!s || CURRENT_VIEW !== 'statistics') return false;
+    var kpi = $('#stats-kpi', viewEl);
+    if (!kpi) return false;
+    var sub = $('#stats-sub', viewEl);
+    if (sub) sub.textContent = statsSubtitle(s);
+    setSection($('#stats-user-wrap', viewEl), statsUserSelectHTML(s), force);
+    setSection($('#stats-window', viewEl), statsSegmented(), force);
+    setSection(kpi, statsKpiHTML(s), force);
+    setSection($('#stats-providers', viewEl), statsProvidersHTML(statsState.providers), force);
+    setSection($('#stats-metric', viewEl), statsMetricSwitch(), force);
+    setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.sessions), force);
+    setSection($('#stats-models', viewEl), statsModelsHTML(s), force);
+    setSection($('#stats-users', viewEl), statsUsersHTML(s), force);
+    drawStatsChart(force);
+    return true;
+  }
+
+  function kpiCard(o) {
+    return '<div class="kpi-card ' + o.tint + (o.click ? ' kpi-click' : '') + '"' +
+      (o.click ? ' data-stats-kpi="' + o.click + '" role="button" tabindex="0"' : '') +
+      (o.title ? ' title="' + escapeHtml(o.title) + '"' : '') + '>' +
+      '<div class="kpi-icon">' + icon(o.icon, 18) + '</div>' +
+      '<div class="kpi-val">' + escapeHtml(o.value) + '</div>' +
+      '<div class="kpi-label">' + escapeHtml(o.label) + '</div>' +
+      '<div class="kpi-sub">' + o.sub + '</div></div>';
+  }
+
+  function statsKpiHTML(s) {
+    var measured = s.measuredSince ? 'measured since ' + fmtDay(s.measuredSince) : 'not measured yet (new requests only)';
+    var errSub = s.errorRequests > 0
+      ? '<button class="btn-link kpi-err" data-stats-kpi="errors">' + s.errorRequests + ' failed</button>'
+      : 'no failures';
+    // Same formula as the Sessions/Models/Users tables: cache reads ÷ all input.
+    var hit = cachePct(s.cacheReadTokens || 0, s.totalTokensIn || 0);
+    return '<div class="kpi-grid">' + [
+      kpiCard({ tint: 'kpi-blue', icon: 'bolt', label: 'Requests', value: String(s.totalRequests || 0),
+        sub: errSub, click: 'requests', title: 'Click for the request log' }),
+      kpiCard({ tint: 'kpi-teal', icon: 'chart', label: 'Tokens', value: FMT.compact(s.totalTokens || 0),
+        sub: '<span class="kpi-split">' + tokenBarSVG(s.cacheReadTokens || 0, s.freshInputTokens || 0, s.totalTokensOut || 0, 120) +
+          '<span>' + escapeHtml('New ' + FMT.compact(s.freshInputTokens || 0) + ' \u00b7 Cached ' + FMT.compact(s.cacheReadTokens || 0) +
+          ' \u00b7 Out ' + FMT.compact(s.totalTokensOut || 0)) + '</span></span>',
+        title: tokenTitle({ freshInput: s.freshInputTokens, cacheReadTokens: s.cacheReadTokens, tokensOut: s.totalTokensOut }) }),
+      kpiCard({ tint: 'kpi-teal', icon: 'tag', label: 'Cache hit', value: hit,
+        sub: escapeHtml(FMT.compact(s.cacheReadTokens || 0) + ' of ' + FMT.compact(s.totalTokensIn || 0) + ' input'),
+        title: 'Share of input tokens read from the provider\'s prompt cache' }),
+      kpiCard({ tint: 'kpi-blue', icon: 'bolt', label: 'Speed', value: fmtSpeed(s.speedTps, s.speedSamples),
+        sub: escapeHtml(s.speedSamples > 0 ? 'while writing · ' + s.speedSamples + ' replies' : measured),
+        title: 'Output tokens per second after the first token (streamed replies, ' + measured + ')' }),
+      kpiCard({ tint: 'kpi-amber', icon: 'clock', label: 'First token', value: fmtWait(s.firstTokenMs || 0, s.speedSamples),
+        sub: 'typical wait before the reply starts',
+        title: 'Median time until the first token, pause hours excluded (' + measured + ')' }),
+      kpiCard({ tint: 'kpi-amber', icon: 'tag', label: 'Est. cost', value: FMT.money(s.estimatedCost || 0),
+        sub: 'estimate from model prices',
+        title: 'Estimated from the per-model price table; not your provider bill' })
+    ].join('') + '</div>';
+  }
+
+  // ---- Provider limits: GoProxy's own count of each account's requests in
+  // the provider's limit windows (5-hour, 7-day, ...), next to what the
+  // provider last reported. For checking the provider's numbers by hand.
+  function plWhen(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    var hm = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    return d.toDateString() === new Date().toDateString() ? hm
+      : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' + hm;
+  }
+
+  function plDuration(sec) {
+    if (sec % 86400 === 0) return (sec / 86400) + (sec === 86400 ? ' day' : ' days');
+    if (sec % 3600 === 0) return (sec / 3600) + (sec === 3600 ? ' hour' : ' hours');
+    return Math.round(sec / 60) + ' min';
+  }
+
+  function plMoney(v) {
+    v = Number(v) || 0;
+    if (v === 0) return '$0.00';
+    if (v < 0.01) return '$' + v.toFixed(4);
+    return '$' + (v >= 100 ? v.toFixed(0) : v.toFixed(2));
+  }
+
+  function plCredits(v) { return Math.round(Number(v) || 0).toLocaleString(); }
+
+  function plPeriodHTML(w) {
+    if (w.sliding) return escapeHtml('last ' + plDuration(w.seconds)) +
+      (w.resetsAt ? '<div class="st-sub">provider resets ' + escapeHtml(plWhen(w.resetsAt)) + '</div>' : '');
+    return escapeHtml('since ' + plWhen(w.start)) + '<div class="st-sub">resets ' + escapeHtml(plWhen(w.resetsAt)) + '</div>';
+  }
+
+  function plProvider(p) {
+    if (!p) return '<span class="muted">—</span>';
+    var txt = p.unit === 'credits'
+      ? plCredits(p.used) + ' of ' + plCredits(p.limit) + ' credits (' + Math.round(p.percent || 0) + '%)'
+      : plMoney(p.used) + ' of ' + plMoney(p.limit) + ' (' + Math.round(p.percent || 0) + '%)';
+    return escapeHtml(txt) + plBarHTML(p.percent) + (p.readAt ? '<div class="st-sub">read ' + escapeHtml(timeAgo(p.readAt)) + '</div>' : '');
+  }
+
+  // plBarHTML is the used-share bar of a provider window (phones only, see
+  // mobile.css). The width is an SVG attribute, so CSP is not involved.
+  function plBarHTML(pct) {
+    var v = Math.max(0, Math.min(100, Number(pct) || 0));
+    return '<svg class="pl-bar' + (v >= 90 ? ' is-high' : '') + '" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">' +
+      '<rect class="pl-bar-bg" x="0" y="0" width="100" height="8"/><rect class="pl-bar-fill" x="0" y="0" width="' + v.toFixed(1) + '" height="8"/></svg>';
+  }
+
+  // plCreditsCompare: GoProxy's charge in the provider's credits and how far
+  // it is from what the provider reports for the same window.
+  function plCreditsCompare(w) {
+    if (!w.goproxyCredits && !(w.provider && w.provider.unit === 'credits')) return '';
+    var html = '';
+    var used = w.provider && w.provider.unit === 'credits' ? Number(w.provider.used) || 0 : 0;
+    if (used > 0) {
+      var diff = ((Number(w.goproxyCredits) || 0) - used) / used * 100; // the field is left out when it is 0
+      html += '<div class="st-sub' + (Math.abs(diff) > 5 ? ' st-bad' : '') + '" title="GoProxy vs what the provider reports for this window">' +
+        (diff >= 0 ? '+' : '') + diff.toFixed(1) + '% vs provider</div>';
+    }
     return html;
   }
 
-  // perModelCard renders the per-model card (sorted by tokens desc).
-  function perModelCard(s) {
-    var models = Object.keys(s.perModel || {}).map(function (m) { return s.perModel[m]; })
-      .sort(function (a, b) { return b.tokens - a.tokens; });
-    var html = '<div class="card stat-card"><div class="card-header"><h3>' + icon('tag', 16) +
-      ' Per model</h3><span class="stat-count">' + models.length + '</span></div>';
-    if (!models.length) {
-      html += '<div class="stat-empty">No model traffic yet</div></div>';
-      return html;
+  // plUsageHTML is GoProxy's usage in one window: Open-Design in credits
+  // (with the gap to the provider), other providers in USD with the share of
+  // the provider's limit.
+  function plUsageHTML(isOD, w, g) {
+    if (isOD) {
+      return '<strong>\u2248 ' + escapeHtml(plCredits(w.goproxyCredits)) + ' credits</strong>' + plCreditsCompare(w);
     }
-    html += '<div class="stat-rows">';
-    models.forEach(function (m) {
-      var prov = providerLabel(m.provider);
-      var sub = escapeHtml(String(m.requests)) + ' req \u00b7 ' + FMT.compact(m.tokens) + ' tok (in ' +
-        FMT.compact(m.tokensIn) + ' / out ' + FMT.compact(m.tokensOut) +
-        (m.cacheReadTokens > 0
-          ? ' \u00b7 ' + FMT.compact(m.cacheReadTokens) + ' cached (' +
-            (m.tokensIn > 0 ? Math.round(m.cacheReadTokens / m.tokensIn * 100) : 0) + '%)'
-          : '') + ') \u00b7 ' +
-        FMT.latency(m.avgLatencyMs) + ' avg \u00b7 ' + m.errorRequests + ' errors';
-      html += '<div class="stat-row model-row">' +
-        '<div class="stat-info"><div class="stat-name">' + escapeHtml(state.bareModel(m.model)) + '</div>' +
-        '<div class="stat-sub">' + escapeHtml(sub) + '</div></div>' +
-        '<span class="stat-trail"><span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span> ' +
-        escapeHtml(FMT.compact(Math.round(m.tps || 0))) + ' tok/s</span></div>';
-    });
-    html += '</div></div>';
-    return html;
+    var lim = w.provider && w.provider.unit === 'usd' ? Number(w.provider.limit) || 0 : 0;
+    return '<strong>\u2248 ' + escapeHtml(plMoney(g.charged)) + '</strong>' +
+      (lim > 0 ? ' \u00b7 ' + Math.round((g.charged || 0) / lim * 100) + '% of ' + escapeHtml(plMoney(lim)) : '');
   }
 
-  // perUserModelCard renders the per-user × model card (native <details>).
-  function perUserModelCard(s) {
-    var users = Object.keys(s.perUser || {}).map(function (id) { return s.perUser[id]; })
-      .sort(function (a, b) { return b.tokens - a.tokens; });
-    var html = '<div class="card stat-card"><div class="card-header"><h3>' + icon('split', 16) +
-      ' Per user \u00d7 model</h3></div>';
-    if (!users.length) {
-      html += '<div class="stat-empty">No user traffic yet</div></div>';
-      return html;
-    }
-    html += '<div class="details-group">';
-    users.forEach(function (u) {
-      var name = u.userName || u.userId || 'unknown';
-      var rows = Object.keys(u.models || {}).map(function (k) { return u.models[k]; })
-        .sort(function (a, b) { return b.tokens - a.tokens; });
-      html += '<details class="details-item"><summary>' +
-        '<span class="avatar avatar-sm">' + escapeHtml((name.charAt(0) || '?').toUpperCase()) + '</span>' +
-        '<span class="details-sum-name">' + escapeHtml(name) + '</span>' +
-        '<span class="details-sum-meta">' + rows.length + ' models \u00b7 ' +
-        FMT.compact(u.tokens) + ' tok</span></summary>';
-      html += '<div class="details-body">';
-      rows.forEach(function (m) {
-        var prov = providerLabel(m.provider);
-        html += '<div class="um-row">' +
-          '<span class="um-model">' + escapeHtml(state.bareModel(m.model)) + '</span>' +
-          '<span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span>' +
-          '<span class="um-meta">' + escapeHtml(String(m.requests)) + ' req \u00b7 ' + FMT.compact(m.tokens) +
-          ' tok \u00b7 ' + FMT.compact(Math.round(m.tps || 0)) + ' tok/s</span></div>';
+  function plTokCell(k, v) {
+    return '<span><i class="pl-tok-k">' + escapeHtml(k) + '</i>' + escapeHtml(FMT.compact(v || 0)) + '</span>';
+  }
+
+  function statsProvidersHTML(pd) {
+    var accts = ((pd && pd.accounts) || []).filter(function (a) { return a.windows && a.windows.length; });
+    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('clock', 16) + ' Provider limits</h3>' +
+      '<span class="muted pl-note">GoProxy’s own count of the requests in each provider window</span>' +
+      (pd && pd.userFiltered ? '<span class="muted pl-note">Provider figures are for the whole account</span>' : '') + '</div>';
+    if (!accts.length) return html + '<div class="stat-empty">No provider accounts</div></div>';
+    accts.forEach(function (a) {
+      var prov = providerLabel(a.provider);
+      html += '<div class="pl-account"><div class="pl-head"><strong>' + escapeHtml(a.name || a.id) + '</strong> ' +
+        '<span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span>' +
+        (a.tier ? ' <span class="muted">' + escapeHtml(a.tier) + '</span>' : '') + '</div>' +
+        '<div class="price-table-wrap"><table class="price-table stats-table pl-table m-cards"><thead><tr>' +
+        '<th>Window</th><th data-prio="3">Period</th><th class="num" data-prio="2">Requests</th><th>Tokens</th>' +
+        '<th title="GoProxy’s estimate of what the window used">GoProxy usage</th>' +
+        '<th data-prio="1">Provider reports</th><th></th><th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
+      a.windows.forEach(function (w) {
+        var g = w.goproxy || {};
+        var isOD = a.provider === 'open-design';
+        var key = 'pl|' + a.id + '|' + w.label;
+        html += '<tr class="m-card' + cardOpenClass(key) + '"><td class="m-title"><strong>' + escapeHtml(w.label) + '</strong></td>' +
+          '<td class="pl-period" data-label="Period" data-prio="3">' + plPeriodHTML(w) + '</td>' +
+          '<td class="num" data-label="Requests" data-prio="2">' + (g.requests || 0) + (g.errors ? '<div class="st-sub st-bad">' + g.errors + ' failed</div>' : '') + '</td>' +
+          '<td class="pl-tokcell" data-label="Tokens" data-prio="more"><div class="pl-tok">' +
+            tokenBarSVG(g.cached || 0, g.freshInput || 0, g.output || 0, 120, g.cacheWrite || 0) +
+            '<div class="pl-tok-grid">' + plTokCell('Input', g.freshInput) + plTokCell('Cache read', g.cached) +
+            plTokCell('Cache write', g.cacheWrite) + plTokCell('Output', g.output) + '</div></div></td>' +
+          '<td data-label="GoProxy usage" data-prio="more">' + plUsageHTML(isOD, w, g) +
+            (Math.abs((g.listUsd || 0) - (g.charged || 0)) > 0.005 ? '<div class="st-sub">list ' + escapeHtml(plMoney(g.listUsd)) + '</div>' : '') +
+            (g.unpriced ? '<div class="st-sub">+' + g.unpriced + ' without a price</div>' : '') + '</td>' +
+          '<td data-label="Provider reports" data-prio="1">' + plProvider(w.provider) + '</td>' +
+          '<td data-prio="more"><button class="btn btn-secondary btn-sm" data-pl-acct="' + escapeHtml(a.id) + '" data-pl-from="' +
+            escapeHtml(w.start) + '" data-pl-label="' + escapeHtml((a.name || a.id) + ' · ' + w.label) + '">Requests</button></td>' +
+          cardToggleCell(key) + '</tr>';
       });
-      html += '</div></details>';
+      html += '</tbody></table></div></div>';
     });
-    html += '</div></div>';
-    return html;
+    return html + '<p class="muted pl-foot">Open-Design credits: 1 credit = $0.0001 of list price (calibrated from your own windows, \u00b13%). ' +
+      'DeepSeek peak hours double OpenCode Go and Command Code prices. Prices are GoProxy’s estimate.</p></div>';
   }
+
+  // openWindowRequests lists every request of the account since from, with
+  // a CSV download for comparing against the provider's own records.
+  function openWindowRequests(acct, from, label) {
+    var to = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+    var fromISO = new Date(from).toISOString().replace(/\.\d+Z$/, 'Z');
+    var q = '?account=' + encodeURIComponent(acct) + '&from=' + encodeURIComponent(fromISO) + '&to=' + encodeURIComponent(to);
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="dlg-empty">Loading…</div>';
+    openModal(label, holder, { width: '900px' });
+    api.get('/api/stats/providers/requests' + q).then(function (res) {
+      var rows = (res && res.requests) || [];
+      var sum = rows.reduce(function (s, r) {
+        s.charged += r.charged || 0; s.list += r.listUsd || 0; s.fresh += r.freshInput || 0; s.cached += r.cached || 0; s.out += r.output || 0;
+        return s;
+      }, { charged: 0, list: 0, fresh: 0, cached: 0, out: 0 });
+      var shown = rows.slice(0, 500);
+      var html = '<div class="pl-dlg-head"><span>' + rows.length + ' requests · charged <strong>' + escapeHtml(plMoney(sum.charged)) +
+        '</strong> · list ' + escapeHtml(plMoney(sum.list)) + ' · new ' + escapeHtml(FMT.compact(sum.fresh)) +
+        ' · cached ' + escapeHtml(FMT.compact(sum.cached)) + ' · output ' + escapeHtml(FMT.compact(sum.out)) +
+        '</span><button class="btn btn-primary btn-sm" data-pl-csv>Download CSV</button></div>';
+      if (!rows.length) {
+        holder.innerHTML = html + '<div class="dlg-empty">No requests in this window</div>';
+      } else {
+        html += '<div class="price-table-wrap pl-dlg-table"><table class="price-table stats-table"><thead><tr><th>Time</th><th>Model</th><th>Session</th>' +
+          '<th class="num">New in</th><th class="num">Cached</th><th class="num">Output</th><th class="num">Charged</th><th class="num">Status</th></tr></thead><tbody>' +
+          shown.map(function (r) {
+            return '<tr><td>' + escapeHtml(plWhen(r.time)) + '</td><td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
+              '<td class="mono" data-label="Session">' + escapeHtml(r.session ? '…' + r.session.slice(-6) : '—') + '</td>' +
+              '<td class="num" data-label="New in">' + escapeHtml(FMT.compact(r.freshInput || 0)) + '</td><td class="num" data-label="Cached">' + escapeHtml(FMT.compact(r.cached || 0)) + '</td>' +
+              '<td class="num" data-label="Output">' + escapeHtml(FMT.compact(r.output || 0)) + '</td><td class="num" data-label="Charged">' + escapeHtml(r.priced ? plMoney(r.charged) : 'no price') + '</td>' +
+              '<td class="num' + (r.status >= 400 || r.status < 200 ? ' st-bad' : '') + '" data-label="Status">' + r.status + '</td></tr>';
+          }).join('') + '</tbody></table></div>' +
+          (rows.length > shown.length ? '<p class="muted">Showing the newest ' + shown.length + '; the CSV has all ' + rows.length + '.</p>' : '');
+        holder.innerHTML = html;
+      }
+      var btn = holder.querySelector('[data-pl-csv]');
+      if (btn) btn.addEventListener('click', function () {
+        exportDownload('/api/stats/providers/requests' + q + '&format=csv', 'goproxy-' + acct + '-' + fromISO.slice(0, 16).replace(/-/g, '').replace('T', '-').replace(':', '') + '.csv', btn);
+      });
+    }).catch(function (e) {
+      holder.innerHTML = '<div class="dlg-empty">Failed to load: ' + escapeHtml((e && e.message) || 'error') + '</div>';
+    });
+  }
+
+  function statsMetricSwitch() {
+    return '<div class="segmented segmented-sm" role="group" aria-label="Chart">' + Object.keys(STATS_METRICS).map(function (k) {
+      return '<button class="seg-btn' + (k === statsState.metric ? ' active' : '') + '" data-stats-metric="' + k + '">' +
+        escapeHtml(STATS_METRICS[k].label) + '</button>';
+    }).join('') + '</div>';
+  }
+
+  // chartBuckets maps API buckets to StackedBars input.
+  function chartBuckets(series) {
+    return ((series && series.buckets) || []).map(function (b) {
+      return { t: new Date(b.time).getTime(), freshInput: b.freshInput || 0, cached: b.cached || 0,
+        output: b.output || 0, ok: Math.max(0, (b.requests || 0) - (b.errors || 0)), errors: b.errors || 0, tps: b.tps || 0 };
+    });
+  }
+
+  function chartTimeFormat(bucketSeconds) {
+    if (bucketSeconds >= 86400) return function (d) { return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); };
+    if (bucketSeconds >= 6 * 3600) return function (d) {
+      return d.toLocaleDateString(undefined, { weekday: 'short' }) + ' ' + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    };
+    return function (d) { return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); };
+  }
+
+  // renderBarsInto draws series into box with the given metric; returns the
+  // legend HTML (with window totals per layer).
+  function renderBarsInto(box, series, metricKey, force) {
+    var m = STATS_METRICS[metricKey] || STATS_METRICS.tokens;
+    var buckets = chartBuckets(series);
+    var width = Math.max(240, (box.clientWidth || 900) - 4);
+    var fp = metricKey + '|' + width + '|' + JSON.stringify(series || null);
+    if (!force && box._fp === fp) return null;
+    box._fp = fp;
+    box.innerHTML = '';
+    var any = buckets.some(function (b) { return m.layers.some(function (l) { return b[l.key] > 0; }); });
+    if (!any) {
+      box.innerHTML = '<div class="stat-empty">' + (metricKey === 'speed'
+        ? 'No measured replies in this period yet'
+        : 'No requests in this period') + '</div>';
+    } else {
+      var bs = (series && series.bucketSeconds) || 0;
+      box.appendChild(StackedBars(buckets, { width: width, height: 230, layers: m.layers, format: m.format,
+        timeFormat: chartTimeFormat(bs), bucketMs: bs * 1000, integer: !!m.integer, labelWidth: isPhone() ? 84 : 0 }));
+    }
+    return m.layers.slice().reverse().map(function (l) {
+      var total = 0;
+      if (metricKey !== 'speed') buckets.forEach(function (b) { total += b[l.key] || 0; });
+      return '<span><i class="sw ' + l.sw + '"></i>' + escapeHtml(l.label) +
+        (metricKey !== 'speed' ? ' <strong>' + escapeHtml(m.format(total)) + '</strong>' : '') + '</span>';
+    }).join('');
+  }
+
+  function drawStatsChart(force) {
+    var box = $('#stats-chart', viewEl);
+    if (!box) return;
+    var legend = renderBarsInto(box, statsState.series, statsState.metric, force);
+    if (legend !== null) setSection($('#stats-legend', viewEl), legend, true);
+  }
+
+  function sortRows(rows, key, dir) {
+    var val = {
+      name: function (r) { return (r.name || r.model || '').toLowerCase(); },
+      lastSeen: function (r) { return new Date(r.lastSeen).getTime() || 0; },
+      requests: function (r) { return r.requests || 0; },
+      tokens: function (r) { return r.tokens || 0; },
+      cache: function (r) { return r.tokensIn > 0 ? (r.cacheReadTokens || 0) / r.tokensIn : -1; },
+      speed: function (r) { return r.speedSamples > 0 ? r.tps : -1; },
+      cost: function (r) { return r.estimatedCost || 0; }
+    }[key] || function (r) { return r.tokens || 0; };
+    return rows.slice().sort(function (a, b) {
+      var x = val(a), y = val(b);
+      return (x < y ? -1 : x > y ? 1 : 0) * dir;
+    });
+  }
+
+  function sortHeader(label, key, num) {
+    var on = statsState.sort.key === key;
+    return '<th class="' + (num ? 'num ' : '') + 'sortable' + (on ? ' sorted' : '') + '" data-stats-sort="' + key + '" tabindex="0" role="button">' +
+      escapeHtml(label) + (on ? (statsState.sort.dir < 0 ? ' ↓' : ' ↑') : '') + '</th>';
+  }
+
+  // sessionsSortHTML is the "Sort by" select of the Sessions card on phones:
+  // the same keys as the column headers, with the direction as a button.
+  function sessionsSortHTML() {
+    var keys = [['name', 'Session'], ['lastSeen', 'Last active'], ['requests', 'Requests'], ['tokens', 'Tokens'],
+      ['cache', 'Cache'], ['speed', 'Speed'], ['cost', 'Est. cost']];
+    return '<div class="m-sort"><label class="m-sort-label" for="stats-sort-key">Sort by</label>' +
+      '<select class="field-select" id="stats-sort-key">' + keys.map(function (k) {
+        return '<option value="' + k[0] + '"' + (k[0] === statsState.sort.key ? ' selected' : '') + '>' + escapeHtml(k[1]) + '</option>';
+      }).join('') + '</select>' +
+      '<button type="button" class="btn btn-secondary m-sort-dir" data-stats-sort-dir="1">' +
+      (statsState.sort.dir < 0 ? 'Descending ↓' : 'Ascending ↑') + '</button></div>';
+  }
+
+  var SESSIONS_SHOWN = 50;
+
+  function sessionsPeriodHTML() {
+    return '<div class="segmented segmented-sm" role="group" aria-label="Sessions period">' + SESSION_PERIODS.map(function (o) {
+      return '<button class="seg-btn' + (o.v === statsState.sessMinutes ? ' active' : '') + '" data-stats-sess-min="' + o.v + '">' +
+        escapeHtml(o.label) + '</button>';
+    }).join('') + '</div>';
+  }
+
+  function statsSessionsHTML(sd) {
+    var all = sd ? Object.keys(sd.perSession || {}).map(function (k) { return sd.perSession[k]; }) : [];
+    var top = sortRows(all, 'tokens', -1).slice(0, SESSIONS_SHOWN);
+    var rows = sortRows(top, statsState.sort.key, statsState.sort.dir);
+    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('users', 16) + ' Sessions</h3>' +
+      '<div class="sess-head-right"><span class="stat-count">' + (all.length > SESSIONS_SHOWN ? 'top ' + SESSIONS_SHOWN + ' of ' + all.length : String(all.length)) + '</span>' +
+      sessionsPeriodHTML() + '</div></div>';
+    if (!sd) return html + '<div class="stat-empty">Loading…</div></div>';
+    if (!rows.length) return html + '<div class="stat-empty">No sessions in this period</div></div>';
+    if (isPhone()) html += sessionsSortHTML();
+    html += '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
+      sortHeader('Session', 'name') + sortHeader('Last active', 'lastSeen') + sortHeader('Requests', 'requests', true) +
+      sortHeader('Tokens', 'tokens', true) + sortHeader('Cache', 'cache', true) + sortHeader('Speed', 'speed', true) +
+      sortHeader('Est. cost', 'cost', true) + '<th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
+    rows.forEach(function (r) {
+      var meta = [];
+      if (r.model) meta.push(state.bareModel(r.model));
+      if (r.subagents) meta.push(r.subagents + (r.subagents === 1 ? ' subagent' : ' subagents'));
+      if (r.errorRequests) meta.push(r.errorRequests + ' failed');
+      if (!r.id) meta = ['requests without an opencode session (incl. history before session tracking)'];
+      var key = 'ss|' + (r.id || '-');
+      html += '<tr class="clickable m-card' + cardOpenClass(key) + '" data-stats-session="' + escapeHtml(r.id || '-') + '" tabindex="0" role="button" title="Show this session’s activity">' +
+        '<td class="st-session m-title"><div class="st-name">' + escapeHtml(r.name || 'Session') + '</div>' +
+        '<div class="st-sub">' + escapeHtml(meta.join(' · ')) + '</div></td>' +
+        '<td data-label="Last active" data-prio="1">' + escapeHtml(lastActive(r.lastSeen)) + '</td>' +
+        '<td class="num" data-label="Requests" data-prio="3">' + (r.requests || 0) + '</td>' +
+        '<td class="num" data-label="Tokens" data-prio="2" title="' + escapeHtml(tokenTitle(r)) + '"><span class="st-tok">' +
+        tokenBarSVG(r.cacheReadTokens || 0, r.freshInput || 0, r.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(r.tokens || 0)) + '</span></td>' +
+        '<td class="num" data-label="Cache" data-prio="more">' + cachePct(r.cacheReadTokens || 0, r.tokensIn || 0) + '</td>' +
+        '<td class="num" data-label="Speed" data-prio="more">' + fmtSpeed(r.tps, r.speedSamples) + '</td>' +
+        '<td class="num" data-label="Est. cost" data-prio="4">' + escapeHtml(FMT.money(r.estimatedCost || 0)) + '</td>' +
+        cardToggleCell(key) + '</tr>';
+    });
+    return html + '</tbody></table></div></div>';
+  }
+
+  function statsModelsHTML(s) {
+    var rows = Object.keys(s.perModel || {}).map(function (k) { return s.perModel[k]; })
+      .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
+    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('tag', 16) + ' Models</h3>' +
+      '<span class="stat-count">' + rows.length + '</span></div>';
+    if (!rows.length) return html + '<div class="stat-empty">No model traffic in this period</div></div>';
+    html += '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
+      '<th>Model</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
+      '<th class="num">Speed</th><th class="num">First token</th><th class="num">Failed</th><th class="num">Est. cost</th>' +
+      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
+    rows.forEach(function (m) {
+      var prov = providerLabel(m.provider);
+      var key = 'sm|' + m.model;
+      html += '<tr class="m-card' + cardOpenClass(key) + '"><td class="st-session m-title"><div class="st-name">' + escapeHtml(state.bareModel(m.model)) + '</div>' +
+        '<div class="st-sub"><span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span></div></td>' +
+        '<td class="num" data-label="Requests" data-prio="2">' + (m.requests || 0) + '</td>' +
+        '<td class="num" data-label="Tokens" data-prio="1" title="' + escapeHtml(tokenTitle(m)) + '"><span class="st-tok">' +
+        tokenBarSVG(m.cacheReadTokens || 0, m.freshInput || 0, m.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(m.tokens || 0)) + '</span></td>' +
+        '<td class="num" data-label="Cache" data-prio="4">' + cachePct(m.cacheReadTokens || 0, m.tokensIn || 0) + '</td>' +
+        '<td class="num" data-label="Speed" data-prio="more">' + fmtSpeed(m.tps, m.speedSamples) + '</td>' +
+        '<td class="num" data-label="First token" data-prio="more">' + fmtWait(m.firstTokenMs || 0, m.speedSamples) + '</td>' +
+        '<td class="num' + (m.errorRequests ? ' st-bad' : '') + '" data-label="Failed" data-prio="more">' +
+        (m.errorRequests ? '<button class="btn-link" data-stats-failed-model="' + escapeHtml(m.model) + '" title="Show these failed requests">' +
+          m.errorRequests + '</button>' : '0') + '</td>' +
+        '<td class="num" data-label="Est. cost" data-prio="3">' + escapeHtml(FMT.money(m.estimatedCost || 0)) + '</td>' +
+        cardToggleCell(key) + '</tr>';
+    });
+    return html + '</tbody></table></div></div>';
+  }
+
+  function statsUsersHTML(s) {
+    if (statsState.userId || !s.users || s.users.length < 2) return '';
+    var rows = Object.keys(s.perUser || {}).map(function (k) { return s.perUser[k]; })
+      .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
+    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('users', 16) + ' Users</h3>' +
+      '<span class="stat-count">' + rows.length + '</span></div>' +
+      '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
+      '<th>User</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
+      '<th class="num">Speed</th><th class="num">Est. cost</th><th class="num">Budget</th>' +
+      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
+    rows.forEach(function (u) {
+      var key = 'us|' + u.userId;
+      html += '<tr class="clickable m-card' + cardOpenClass(key) + '" data-stats-user="' + escapeHtml(u.userId) + '" tabindex="0" role="button" title="Show only this user">' +
+        '<td class="st-session m-title"><div class="st-name">' + escapeHtml(u.userName || u.userId) + '</div></td>' +
+        '<td class="num" data-label="Requests" data-prio="2">' + (u.requests || 0) + '</td>' +
+        '<td class="num" data-label="Tokens" data-prio="1" title="' + escapeHtml(tokenTitle(u)) + '"><span class="st-tok">' +
+        tokenBarSVG(u.cacheReadTokens || 0, u.freshInput || 0, u.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(u.tokens || 0)) + '</span></td>' +
+        '<td class="num" data-label="Cache" data-prio="4">' + cachePct(u.cacheReadTokens || 0, u.tokensIn || 0) + '</td>' +
+        '<td class="num" data-label="Speed" data-prio="more">' + fmtSpeed(u.tps, u.speedSamples) + '</td>' +
+        '<td class="num" data-label="Est. cost" data-prio="3">' + escapeHtml(FMT.money(u.estimatedCost || 0)) + '</td>' +
+        '<td class="num" data-label="Budget" data-prio="more">' + (u.monthlyBudget > 0 ? escapeHtml(FMT.money(u.monthlyBudget)) + '/mo' : '—') + '</td>' +
+        cardToggleCell(key) + '</tr>';
+    });
+    return html + '</tbody></table></div></div>';
+  }
+
+  // openSessionStats shows one session's numbers and its activity chart.
+  function openSessionStats(id) {
+    var s = statsState.sessions;
+    var key = id === '-' ? '' : id;
+    var r = s && s.perSession && s.perSession[key];
+    if (!r) return;
+    var holder = document.createElement('div');
+    holder.className = 'chart-dlg';
+    var cell = function (label, value, sub) {
+      return '<div class="sd-cell"><div class="sd-label">' + escapeHtml(label) + '</div><div class="sd-val">' + escapeHtml(value) +
+        '</div>' + (sub ? '<div class="sd-sub">' + escapeHtml(sub) + '</div>' : '') + '</div>';
+    };
+    var grid = document.createElement('div');
+    grid.className = 'sd-grid';
+    grid.innerHTML =
+      cell('Requests', String(r.requests || 0), r.errorRequests ? r.errorRequests + ' failed' : 'no failures') +
+      cell('Tokens', FMT.compact(r.tokens || 0), 'output ' + FMT.compact(r.tokensOut || 0)) +
+      cell('Cache hit', cachePct(r.cacheReadTokens || 0, r.tokensIn || 0), FMT.compact(r.cacheReadTokens || 0) + ' cached') +
+      cell('Speed', fmtSpeed(r.tps, r.speedSamples), r.speedSamples ? r.speedSamples + ' replies measured' : 'not measured') +
+      cell('First token', fmtWait(r.firstTokenMs || 0, r.speedSamples), 'typical wait') +
+      cell('Est. cost', FMT.money(r.estimatedCost || 0), '');
+    holder.appendChild(grid);
+    var meta = document.createElement('div');
+    meta.className = 'sd-meta';
+    meta.textContent = [r.model ? state.bareModel(r.model) : '', r.subagents ? r.subagents + (r.subagents === 1 ? ' subagent included' : ' subagents included') : '',
+      'active ' + new Date(r.firstSeen).toLocaleString() + ' \u2192 ' +
+        (new Date(r.firstSeen).toDateString() === new Date(r.lastSeen).toDateString()
+          ? new Date(r.lastSeen).toLocaleTimeString() : new Date(r.lastSeen).toLocaleString())]
+      .filter(Boolean).join(' \u00b7 ');
+    holder.appendChild(meta);
+    var head = document.createElement('div');
+    head.className = 'chart-windows';
+    head.innerHTML = statsMetricSwitch().replace(/data-stats-metric/g, 'data-dlg-metric');
+    holder.appendChild(dlgSection('Activity'));
+    holder.appendChild(head);
+    var box = document.createElement('div');
+    box.className = 'stats-chart';
+    box.innerHTML = '<div class="dlg-empty">Loading…</div>';
+    holder.appendChild(box);
+    var legend = document.createElement('div');
+    legend.className = 'chart-legend';
+    holder.appendChild(legend);
+    var link = null;
+    if (key && Date.now() - new Date(r.lastSeen).getTime() < 25 * 3600 * 1000) {
+      link = document.createElement('a');
+      link.href = '#/sessions';
+      link.className = 'btn btn-secondary btn-sm stats-dlg-link';
+      link.textContent = 'Open in Sessions';
+      holder.appendChild(link);
+    }
+    var dlg = openModal(r.name || 'Session', holder, { width: '760px' });
+    if (link) link.addEventListener('click', function () { dlg.close(); });
+    var metric = statsState.metric, series = null;
+    function draw() {
+      var lg = renderBarsInto(box, series, metric, true);
+      legend.innerHTML = lg || '';
+      $$('[data-dlg-metric]', head).forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-dlg-metric') === metric); });
+    }
+    head.addEventListener('click', function (e) {
+      var b = e.target.closest('[data-dlg-metric]');
+      if (!b) return;
+      metric = b.getAttribute('data-dlg-metric');
+      draw();
+    });
+    var q = statsQuery();
+    q.sessionId = key || '-';
+    if (key) { // a session's chart covers its own active time
+      q.from = new Date(r.firstSeen).toISOString().replace(/\.\d+Z$/, 'Z');
+      q.to = new Date(new Date(r.lastSeen).getTime() + 60000).toISOString().replace(/\.\d+Z$/, 'Z');
+    }
+    api.get('/api/stats/series', { query: q }).then(function (res) {
+      series = res && res.series;
+      draw();
+    }).catch(function () { box.innerHTML = '<div class="dlg-empty">Failed to load the chart</div>'; });
+  }
+
+  function setStatsWindow(hours) {
+    statsState.hours = hours;
+    setSection($('#stats-window', viewEl), statsSegmented(), true);
+    refreshStats();
+  }
+
+  function setStatsUser(userId) {
+    statsState.userId = userId || '';
+    refreshStats();
+  }
+
+  function setSessionsPeriod(minutes) {
+    statsState.sessMinutes = minutes;
+    statsState.sessions = null;
+    setSection($('#stats-sessions', viewEl), statsSessionsHTML(null), true);
+    refreshStats();
+  }
+
+  // Phone cards (statistics, models): a tap outside a card's title opens or
+  // closes its details. Capture phase, so the row's own click does not run.
+  document.addEventListener('click', function (e) {
+    if (cardTapToggle(e)) e.stopPropagation();
+  }, true);
+
+  document.addEventListener('click', function (e) {
+    if (CURRENT_VIEW !== 'statistics' || !e.target.closest) return;
+    var t;
+    if ((t = e.target.closest('[data-stats-sort-dir]'))) {
+      statsState.sort = { key: statsState.sort.key, dir: -statsState.sort.dir };
+      setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.sessions), true);
+      var dirBtn = $('[data-stats-sort-dir]', viewEl);
+      if (dirBtn) dirBtn.focus();
+      return;
+    }
+    if ((t = e.target.closest('[data-stats-hours]'))) return setStatsWindow(Number(t.getAttribute('data-stats-hours')));
+    if ((t = e.target.closest('[data-stats-metric]'))) {
+      statsState.metric = t.getAttribute('data-stats-metric');
+      setSection($('#stats-metric', viewEl), statsMetricSwitch(), true);
+      return drawStatsChart(true);
+    }
+    if ((t = e.target.closest('[data-stats-sort]'))) {
+      var key = t.getAttribute('data-stats-sort');
+      statsState.sort = { key: key, dir: statsState.sort.key === key ? -statsState.sort.dir : (key === 'name' ? 1 : -1) };
+      return setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.sessions), true);
+    }
+    if ((t = e.target.closest('[data-stats-sess-min]'))) return setSessionsPeriod(Number(t.getAttribute('data-stats-sess-min')));
+    if ((t = e.target.closest('[data-stats-failed-model]'))) return openFailedDialog(t.getAttribute('data-stats-failed-model'));
+    if ((t = e.target.closest('[data-pl-acct]'))) return openWindowRequests(t.getAttribute('data-pl-acct'), t.getAttribute('data-pl-from'), t.getAttribute('data-pl-label'));
+    if ((t = e.target.closest('[data-stats-session]'))) return openSessionStats(t.getAttribute('data-stats-session'));
+    if ((t = e.target.closest('[data-stats-user]'))) return setStatsUser(t.getAttribute('data-stats-user'));
+    if ((t = e.target.closest('[data-stats-kpi]'))) {
+      if (t.getAttribute('data-stats-kpi') === 'errors') {
+        e.stopPropagation();
+        return openFailedDialog('');
+      }
+      return openRequestLog('Request log', null, 'No requests yet');
+    }
+  });
+
+  document.addEventListener('change', function (e) {
+    if (CURRENT_VIEW === 'statistics' && e.target && e.target.id === 'stats-user') setStatsUser(e.target.value);
+    if (CURRENT_VIEW === 'statistics' && e.target && e.target.id === 'stats-sort-key') {
+      statsState.sort = { key: e.target.value, dir: statsState.sort.dir };
+      setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.sessions), true);
+    }
+  });
+
+  var statsResizeTimer = null;
+  window.addEventListener('resize', function () {
+    if (CURRENT_VIEW !== 'statistics') return;
+    clearTimeout(statsResizeTimer);
+    statsResizeTimer = setTimeout(function () { drawStatsChart(false); }, 200);
+  });
 
   // providerLabel maps a provider string to {label, badge class}.
   function providerLabel(p) {
     if (p === 'commandcode') return { label: 'Command Code', cls: 'badge-indigo' };
     if (p === 'open-design') return { label: 'Open-Design', cls: 'badge-deepPurple' };
     if (p === 'opencode') return { label: 'OpenCode Go', cls: 'badge-teal' };
-    return { label: '\u2014', cls: 'badge-grey' };
+    return { label: '—', cls: 'badge-grey' };
   }
 
-  // openKpiDetail dispatches a KPI card click to its detail dialog, so every
-  // card explains the number it shows (errors already did).
-  function openKpiDetail(key) {
-    switch (key) {
-      case 'requests': return openRequestLog('Request log', null, 'No requests yet');
-      case 'tokens': return openTokensDetail();
-      case 'cache-read':
-      case 'cache-hit': return openCacheDetail();
-      case 'errors': return openRequestLog('Error log', isErrorRow, 'No errors in the last 200 requests');
-      case 'latency': return openLatencyDetail();
-    }
+  // openFailedDialog lists every failed request of the page window (and
+  // user), or only one model's, grouped by status and error at the top.
+  function openFailedDialog(model) {
+    var q = { hours: statsState.hours, limit: 500 };
+    if (statsState.userId) q.userId = statsState.userId;
+    if (model) q.model = model;
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+    openModal(model ? 'Failed · ' + state.bareModel(model) : 'Failed requests', holder, { width: '820px' });
+    api.get('/api/stats/failed', { query: q }).then(function (res) {
+      var rows = (res && res.failed) || [], groups = (res && res.groups) || [], total = (res && res.total) || 0;
+      if (!total) {
+        holder.innerHTML = '<div class="dlg-empty">No failed requests in this period</div>';
+        return;
+      }
+      var html = '<div class="pl-dlg-head"><span>' + total + ' failed' +
+        (rows.length < total ? ' · newest ' + rows.length + ' listed' : '') + '</span></div>';
+      html += '<div class="fl-groups">' + groups.map(function (g) {
+        return '<div class="fl-group"><span class="badge badge-red">' + escapeHtml(String(g.status)) + '</span>' +
+          '<span class="fl-err-text">' + escapeHtml(g.error || '(no message)') + '</span><strong>' + g.count + '</strong></div>';
+      }).join('') + '</div>';
+      html += '<div class="price-table-wrap fl-list"><table class="price-table stats-table"><thead><tr>' +
+        '<th>Time</th><th>Model</th><th>Account</th><th>Status</th><th>Error</th></tr></thead><tbody>' +
+        rows.map(function (r) {
+          return '<tr><td>' + escapeHtml(lastActive(r.time)) + '</td><td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
+            '<td data-label="Account">' + escapeHtml(r.account || '—') + '</td><td class="st-bad" data-label="Status">' + escapeHtml(String(r.status)) + '</td>' +
+            '<td class="fl-err" data-label="Error">' + escapeHtml(r.error || '—') + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+      holder.innerHTML = html;
+    }).catch(function (e) {
+      holder.innerHTML = '<div class="dlg-empty">Failed to load: ' + escapeHtml((e && e.message) || 'error') + '</div>';
+    });
   }
-
-  function isErrorRow(r) { return r.status < 200 || r.status >= 400; }
 
   // openRequestLog fetches the last 200 requests and renders them in a dialog,
-  // optionally filtered by filterFn (the error log uses isErrorRow).
+  // optionally filtered by filterFn.
   function openRequestLog(title, filterFn, emptyMsg) {
     var holder = document.createElement('div');
     holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
@@ -5407,205 +9484,6 @@
     row.innerHTML = '<span class="dlg-model">' + escapeHtml(label) + '</span>' +
       '<span class="dlg-meta">' + escapeHtml(value) + (hint ? ' \u00b7 ' + escapeHtml(hint) : '') + '</span>';
     return row;
-  }
-
-  function pctOf(part, whole) {
-    return (whole > 0 && part > 0) ? (Math.round(part / whole * 100) + '%') : '0%';
-  }
-
-  function modelRows(s) {
-    return Object.keys(s.perModel || {}).map(function (k) { return s.perModel[k]; })
-      .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
-  }
-
-  // openTokensDetail shows the canonical token accounting of the window: the
-  // cache buckets are subsets of input, so they are listed, never re-added.
-  function openTokensDetail() {
-    var s = statsState.data;
-    var holder = document.createElement('div');
-    if (!s) {
-      holder.innerHTML = '<div class="dlg-empty">No statistics yet</div>';
-      openModal('Token accounting', holder, { width: '560px' });
-      return;
-    }
-    holder.appendChild(dlgSection('Window totals'));
-    holder.appendChild(dlgInfoRow('Input', FMT.compact(s.totalTokensIn || 0), 'includes cache reads/writes'));
-    holder.appendChild(dlgInfoRow('Output', FMT.compact(s.totalTokensOut || 0)));
-    holder.appendChild(dlgInfoRow('Total', FMT.compact(s.totalTokens || 0), 'input + output'));
-    holder.appendChild(dlgInfoRow('Cache read', FMT.compact(s.cacheReadTokens || 0), pctOf(s.cacheReadTokens, s.totalTokensIn) + ' of input'));
-    holder.appendChild(dlgInfoRow('Cache write', FMT.compact(s.cacheWriteTokens || 0), pctOf(s.cacheWriteTokens, s.totalTokensIn) + ' of input'));
-    var models = modelRows(s);
-    if (models.length) {
-      holder.appendChild(dlgSection('Per model'));
-      models.slice(0, 20).forEach(function (m) {
-        var hint = 'in ' + FMT.compact(m.tokensIn || 0) + ' / out ' + FMT.compact(m.tokensOut || 0);
-        if (m.cacheReadTokens) hint += ' / cached ' + FMT.compact(m.cacheReadTokens);
-        holder.appendChild(dlgInfoRow(state.bareModel(m.model), FMT.compact(m.tokens || 0) + ' tok', hint));
-      });
-      if (models.length > 20) {
-        holder.appendChild(dlgInfoRow('\u2026', (models.length - 20) + ' more models', ''));
-      }
-    }
-    openModal('Token accounting', holder, { width: '560px' });
-  }
-
-  // openCacheDetail explains the cache decomposition and telemetry coverage.
-  function openCacheDetail() {
-    var s = statsState.data;
-    var holder = document.createElement('div');
-    if (!s) {
-      holder.innerHTML = '<div class="dlg-empty">No statistics yet</div>';
-      openModal('Cache', holder, { width: '560px' });
-      return;
-    }
-    var rate = (typeof s.cacheHitRate === 'number') ? Math.round(s.cacheHitRate * 100) + '%' : '\u2014';
-    holder.appendChild(dlgSection('Cache efficiency'));
-    holder.appendChild(dlgInfoRow('Hit rate', rate, 'cache reads / observed input, observed requests only'));
-    holder.appendChild(dlgInfoRow('Cache read', FMT.compact(s.cacheReadTokens || 0), pctOf(s.cacheReadTokens, s.totalTokensIn) + ' of all input'));
-    holder.appendChild(dlgInfoRow('Cache write', FMT.compact(s.cacheWriteTokens || 0), pctOf(s.cacheWriteTokens, s.totalTokensIn) + ' of all input'));
-    holder.appendChild(dlgSection('Telemetry coverage'));
-    holder.appendChild(dlgInfoRow('Observed', String(s.cacheObservedRequests || 0) + ' requests', 'nonzero cache count; the only rows in the rate'));
-    holder.appendChild(dlgInfoRow('Synthesized', String(s.cacheSynthesizedRequests || 0) + ' requests', 'all-zero cache detail; excluded from the rate'));
-    holder.appendChild(dlgInfoRow('Unknown', String(s.cacheUnknownRequests || 0) + ' requests', 'no cache fields (e.g. rows written before tracking); excluded'));
-    var cached = modelRows(s).filter(function (m) { return (m.cacheReadTokens || 0) > 0; });
-    if (cached.length) {
-      holder.appendChild(dlgSection('Per model'));
-      cached.slice(0, 20).forEach(function (m) {
-        holder.appendChild(dlgInfoRow(state.bareModel(m.model),
-          FMT.compact(m.cacheReadTokens) + ' cached',
-          pctOf(m.cacheReadTokens, m.tokensIn) + ' of its input (' + FMT.compact(m.tokensIn || 0) + ')'));
-      });
-    }
-    openModal('Cache', holder, { width: '560px' });
-  }
-
-  // openLatencyDetail shows the latency summary and the slowest models.
-  function openLatencyDetail() {
-    var s = statsState.data;
-    var holder = document.createElement('div');
-    if (!s) {
-      holder.innerHTML = '<div class="dlg-empty">No statistics yet</div>';
-      openModal('Latency', holder, { width: '560px' });
-      return;
-    }
-    holder.appendChild(dlgSection('Window'));
-    holder.appendChild(dlgInfoRow('Requests', String(s.totalRequests || 0)));
-    holder.appendChild(dlgInfoRow('Errors', String(s.errorRequests || 0)));
-    holder.appendChild(dlgInfoRow('Avg latency', FMT.latency(s.avgLatencyMs || 0)));
-    var models = modelRows(s).slice().sort(function (a, b) {
-      return (b.avgLatencyMs || 0) - (a.avgLatencyMs || 0);
-    });
-    if (models.length) {
-      holder.appendChild(dlgSection('Per model (slowest first)'));
-      models.slice(0, 20).forEach(function (m) {
-        holder.appendChild(dlgInfoRow(state.bareModel(m.model),
-          FMT.latency(m.avgLatencyMs || 0) + ' avg',
-          FMT.compact(Math.round(m.tps || 0)) + ' tok/s \u00b7 ' + String(m.requests || 0) + ' req \u00b7 ' + String(m.errorRequests || 0) + ' errors'));
-      });
-    }
-    openModal('Latency', holder, { width: '560px' });
-  }
-
-  // openUserChart opens the user usage dialog (timeseries chart + filters).
-  function openUserChart(userId) {
-    var holder = document.createElement('div');
-    holder.className = 'chart-dlg';
-    var name = 'User usage';
-    var u = state.userById(userId);
-    if (u && u.name) name += ' \u2014 ' + u.name;
-    else if (userId) name += ' \u2014 ' + userId;
-
-    var chips = document.createElement('div');
-    chips.className = 'chart-filters';
-    holder.appendChild(chips);
-    var winRow = document.createElement('div');
-    winRow.className = 'chart-windows';
-    holder.appendChild(winRow);
-
-    var legend = document.createElement('div');
-    legend.className = 'chart-legend';
-    legend.innerHTML = '<span><i class="sw sw-in"></i>Input</span>' +
-      '<span><i class="sw sw-out"></i>Output</span>' +
-      '<span><i class="sw sw-cache"></i>Cache</span>';
-    holder.appendChild(legend);
-
-    var box = document.createElement('div');
-    box.className = 'chart-box';
-    holder.appendChild(box);
-    box.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
-
-    var dlg = openModal(name, holder, { width: '720px' });
-
-    var winBtns = [
-      { v: 1, label: '1h' }, { v: 24, label: '24h' }, { v: 168, label: '7d' }
-    ];
-    var curHours = 24;
-    var curModel = '';
-
-    function render() {
-      box.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
-      api.get('/api/stats/timeseries', {
-        query: { userId: userId, model: curModel, hours: curHours, bucket: '5m' }
-      }).then(function (res) {
-        var ts = res && res.timeseries;
-        box.innerHTML = '';
-        if (!ts || !ts.buckets || !ts.buckets.length) {
-          box.innerHTML = '<div class="dlg-empty">No data</div>';
-          return;
-        }
-        var series = ts.buckets.map(function (b) {
-          return { t: new Date(b.time).getTime(), input: b.input || 0, output: b.output || 0, cache: b.cache || 0 };
-        });
-        box.appendChild(AreaChart(series, { width: 660, height: 240 }));
-        if (ts.models && ts.models.length && !curModel) {
-          chips.innerHTML = '';
-          var all = document.createElement('button');
-          all.className = 'chip' + (curModel === '' ? ' active' : '');
-          all.textContent = 'All models';
-          all.addEventListener('click', function () {
-            curModel = '';
-            renderChips();
-            render();
-          });
-          chips.appendChild(all);
-          ts.models.forEach(function (m) {
-            var b = document.createElement('button');
-            b.className = 'chip' + (curModel === m ? ' active' : '');
-            b.textContent = state.bareModel(m);
-            b.addEventListener('click', function () {
-              curModel = m;
-              renderChips();
-              render();
-            });
-            chips.appendChild(b);
-          });
-        }
-      }).catch(function () {
-        box.innerHTML = '<div class="dlg-empty">Failed to load chart data</div>';
-      });
-    }
-
-    function renderChips() {
-      $$('.chip', chips).forEach(function (c) {
-        var on = (curModel === '' && c.textContent === 'All models') || c.textContent === state.bareModel(curModel);
-        c.classList.toggle('active', on);
-      });
-    }
-
-    winRow.innerHTML = winBtns.map(function (w) {
-      return '<button class="seg-btn' + (w.v === curHours ? ' active' : '') + '" data-hours="' + w.v + '">' +
-        w.label + '</button>';
-    }).join('');
-    winRow.addEventListener('click', function (e) {
-      var btn = e.target.closest('.seg-btn');
-      if (!btn) return;
-      curHours = Number(btn.getAttribute('data-hours'));
-      $$('.seg-btn', winRow).forEach(function (b) { b.classList.toggle('active', b === btn); });
-      render();
-    });
-
-    render();
-    return dlg;
   }
 
   // ------------------------------------------------------------------

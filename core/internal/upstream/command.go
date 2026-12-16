@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -38,9 +39,10 @@ type CommandClient struct {
 	baseURL   string
 	transport *http.Transport
 	http      *http.Client
-	modelsMu  sync.RWMutex
-	models    []Model
-	modelsAt  time.Time
+	// modelsMu guards modelsByKey: probed catalogs keyed by key fingerprint
+	// (never the key itself). Empty results are never stored.
+	modelsMu    sync.RWMutex
+	modelsByKey map[string]cmdModelsEntry
 	// plan is the per-key entitlement (plan) memory (command_plan.go):
 	// SHA-256 key fingerprints → remembered /provider/v1 entitlement.
 	plan *planCache
@@ -59,11 +61,7 @@ func NewCommandClientWithDialContext(baseURL string, dialFn func(ctx context.Con
 		baseURL = CommandBaseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		ResponseHeaderTimeout: 600 * time.Second,
-		ForceAttemptHTTP2:     true,
-	}
+	tr := NewTransport()
 	if dialFn != nil {
 		tr.DialContext = dialFn
 	}
@@ -88,20 +86,6 @@ func (c *CommandClient) SetDial(fn func(ctx context.Context, network, addr strin
 	if c.http != nil {
 		c.http.CloseIdleConnections()
 	}
-}
-
-// NewCommandClientWithClient builds a client with a custom *http.Client
-// (used by tests).
-func NewCommandClientWithClient(baseURL string, hc *http.Client) *CommandClient {
-	if baseURL == "" {
-		baseURL = CommandBaseURL
-	}
-	baseURL = strings.TrimRight(baseURL, "/")
-	var tr *http.Transport
-	if ht, ok := hc.Transport.(*http.Transport); ok {
-		tr = ht
-	}
-	return &CommandClient{baseURL: baseURL, transport: tr, http: hc, plan: newPlanCache()}
 }
 
 // BaseURL returns the configured base URL.
@@ -175,10 +159,7 @@ func (b flexBool) Bool() bool { return bool(b) }
 func commandWindow(used, cap float64, exceeded bool, resetMs int64) quota.Window {
 	w := quota.Window{Status: "ok", Allowance: cap}
 	if cap > 0 {
-		w.Percent = used / cap * 100
-	}
-	if w.Percent > 100 {
-		w.Percent = 100
+		w.Percent = clampPercent(used / cap * 100)
 	}
 	if exceeded || w.Percent >= 100 {
 		w.Status = "rate-limited"
@@ -282,10 +263,24 @@ func (c *CommandClient) monthlyWindow(ctx context.Context, key string, credits *
 	}
 	w := quota.Window{Status: "ok", Allowance: remaining}
 	if summaryErr == nil {
-		w.Percent = spent / (spent + remaining) * 100
+		w.Percent = clampPercent(spent / (spent + remaining) * 100)
 		w.Allowance = spent + remaining
 	}
 	return w
+}
+
+// clampPercent bounds a usage percent to [0, 100]; NaN and -Inf become 0,
+// +Inf becomes 100.
+func clampPercent(p float64) float64 {
+	switch {
+	case math.IsNaN(p):
+		return 0
+	case p < 0:
+		return 0
+	case p > 100:
+		return 100
+	}
+	return p
 }
 
 // Usage fetches the quota view for a key from GET /alpha/billing/credits,
@@ -334,7 +329,7 @@ func (c *CommandClient) fetchSubscription(ctx context.Context, key string) (*com
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, ParseCommandError(resp, body)
@@ -365,7 +360,7 @@ func (c *CommandClient) fetchCredits(ctx context.Context, key string) (*commandC
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, ParseCommandError(resp, body)
@@ -388,7 +383,7 @@ func (c *CommandClient) fetchMonthlySpend(ctx context.Context, key string) (floa
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return 0, ParseCommandError(resp, body)
@@ -412,7 +407,7 @@ func (c *CommandClient) Whoami(ctx context.Context, key string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return "", ParseCommandError(resp, body)
@@ -428,14 +423,26 @@ func (c *CommandClient) Whoami(ctx context.Context, key string) (string, error) 
 	return doc.User.ID, nil
 }
 
-// Models returns the cached probed model catalog, probing on demand when the
-// cache is older than 4h (or on demand via ModelsForce).
+// cmdModelsEntry is one key's probed catalog and when it was probed.
+type cmdModelsEntry struct {
+	models []Model
+	at     time.Time
+}
+
+// ErrNoCommandModels is returned by ModelsForce when no catalog slug probed
+// successfully (every probe failed, or the plan exposes none). Such a result
+// is never cached, so the next call probes again.
+var ErrNoCommandModels = errors.New("commandcode: no catalog model probed successfully")
+
+// Models returns the cached probed model catalog for key, probing on demand
+// when the cache is older than 4h (or on demand via ModelsForce).
 func (c *CommandClient) Models(ctx context.Context, key string) ([]Model, error) {
+	fp := keyFingerprint(key)
 	c.modelsMu.RLock()
-	cached, fresh := c.models, time.Since(c.modelsAt) < commandModelsCacheTTL && c.modelsAt.After(time.Time{})
+	e, ok := c.modelsByKey[fp]
 	c.modelsMu.RUnlock()
-	if fresh {
-		return cached, nil
+	if ok && time.Since(e.at) < commandModelsCacheTTL {
+		return e.models, nil
 	}
 	return c.ModelsForce(ctx, key)
 }
@@ -447,15 +454,6 @@ func (c *CommandClient) Models(ctx context.Context, key string) ([]Model, error)
 // decides availability per account/plan at probe time (403 = plan-gated or not
 // recognized); only slugs that stream successfully are registered.
 var commandCatalog = goatCatalog
-
-// commandCatalogSlugs is just the slug list for probing.
-func commandCatalogSlugs() []string {
-	out := make([]string, 0, len(commandCatalog))
-	for _, m := range commandCatalog {
-		out = append(out, m.Slug)
-	}
-	return out
-}
 
 // CommandCatalogEntry is one model of the GOAT-plan Command Code catalog:
 // gateway slug, display name, per-1M-token USD prices and the embedded
@@ -555,7 +553,8 @@ func NormalizeModelName(s string) string {
 // ModelsForce probes every catalog slug via /alpha/generate (max_tokens: 1,
 // stream) and returns the slugs whose stream completed with a finish event.
 // This mirrors the opencode plugin's availability probe: 200-with-finish means
-// the account's plan can use the model.
+// the account's plan can use the model. When no probe succeeds it returns
+// ErrNoCommandModels and caches nothing.
 func (c *CommandClient) ModelsForce(ctx context.Context, key string) ([]Model, error) {
 	var mu sync.Mutex
 	available := make([]Model, 0, len(commandCatalog))
@@ -589,9 +588,14 @@ func (c *CommandClient) ModelsForce(ctx context.Context, key string) ([]Model, e
 		}
 	}
 
+	if len(available) == 0 {
+		return nil, ErrNoCommandModels
+	}
 	c.modelsMu.Lock()
-	c.models = available
-	c.modelsAt = time.Now()
+	if c.modelsByKey == nil {
+		c.modelsByKey = map[string]cmdModelsEntry{}
+	}
+	c.modelsByKey[keyFingerprint(key)] = cmdModelsEntry{models: available, at: time.Now()}
 	c.modelsMu.Unlock()
 	return available, nil
 }
@@ -613,15 +617,14 @@ func (c *CommandClient) probeModel(ctx context.Context, key, slug string) bool {
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return false
 	}
 	// A model is available only when the stream contains a finish event
 	// (filters out 200-with-error streams).
 	conv := &CommandStreamConverter{}
-	sc := &commandLineScanner{r: resp.Body}
-	sc.scan(func(line string) bool {
+	_, _ = ScanLines(resp.Body, func(line string) bool {
 		conv.FeedLine(line)
 		return conv.Finished()
 	})
@@ -676,37 +679,59 @@ func (c *CommandClient) Do(req *http.Request) (*http.Response, error) {
 	return c.http.Do(req)
 }
 
-// commandLineScanner splits an io.Reader into lines, calling fn per
-// non-empty trimmed line. It returns true as soon as fn returns true.
-type commandLineScanner struct {
-	r   io.Reader
-	buf []byte
-}
+// MaxStreamLine caps one NDJSON line of a gateway stream. The cap is per line,
+// never per stream: a stream may run for hours and carry gigabytes in total.
+// 16 MiB is about 30x the largest real line seen (a tool call whose arguments
+// carry a few hundred KB of file content) and bounds the memory one hostile or
+// broken upstream can pin per request.
+const MaxStreamLine = 16 << 20
 
-func (s *commandLineScanner) scan(fn func(line string) bool) bool {
-	if s == nil || s.r == nil {
-		return false
+// ErrLineTooLong is returned by ScanLines when one line exceeds MaxStreamLine.
+var ErrLineTooLong = errors.New("upstream stream line exceeds 16 MiB")
+
+// ScanLines splits r into lines and calls fn with each non-empty trimmed line
+// until fn returns true (stopped). A read error or EOF in the middle of a line
+// still delivers that trailing partial line to fn before returning, so a final
+// record without a newline is never dropped. The returned error is the read
+// error (io.EOF is reported as nil) or ErrLineTooLong.
+func ScanLines(r io.Reader, fn func(line string) bool) (bool, error) {
+	if r == nil {
+		return false, nil
 	}
 	chunk := make([]byte, 4096)
+	var buf []byte
+	scanned := 0 // bytes of buf already known to hold no newline
 	for {
-		n, err := s.r.Read(chunk)
-		s.buf = append(s.buf, chunk[:n]...)
+		n, readErr := r.Read(chunk)
+		buf = append(buf, chunk[:n]...)
 		for {
-			idx := indexByte(s.buf, '\n')
+			idx := bytes.IndexByte(buf[scanned:], '\n')
 			if idx < 0 {
+				scanned = len(buf)
 				break
 			}
-			line := strings.TrimSpace(string(s.buf[:idx]))
-			s.buf = s.buf[idx+1:]
+			end := scanned + idx
+			line := strings.TrimSpace(string(buf[:end]))
+			buf = buf[end+1:]
+			scanned = 0
 			if line == "" {
 				continue
 			}
 			if fn(line) {
-				return true
+				return true, nil
 			}
 		}
-		if err != nil {
-			return false
+		if len(buf) > MaxStreamLine {
+			return false, ErrLineTooLong
+		}
+		if readErr != nil {
+			if line := strings.TrimSpace(string(buf)); line != "" && fn(line) {
+				return true, nil
+			}
+			if errors.Is(readErr, io.EOF) {
+				return false, nil
+			}
+			return false, readErr
 		}
 	}
 }
@@ -718,4 +743,18 @@ func indexByte(b []byte, c byte) int {
 		}
 	}
 	return -1
+}
+
+// NewCommandClientWithClient builds a client with a custom *http.Client
+// (used by tests).
+func NewCommandClientWithClient(baseURL string, hc *http.Client) *CommandClient {
+	if baseURL == "" {
+		baseURL = CommandBaseURL
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	var tr *http.Transport
+	if ht, ok := hc.Transport.(*http.Transport); ok {
+		tr = ht
+	}
+	return &CommandClient{baseURL: baseURL, transport: tr, http: hc, plan: newPlanCache()}
 }

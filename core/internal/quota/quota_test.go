@@ -287,16 +287,20 @@ func TestPollerFastMode(t *testing.T) {
 	f := &fakeFetcher{usage: Usage{}}
 	var fast atomic.Bool
 	fast.Store(true)
+	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
 	p := newPollerForTest(src, f, PollerOptions{
 		Interval:     10 * time.Hour, // normal mode never fires
 		FastInterval: 50 * time.Millisecond,
 		FastMode:     func() bool { return fast.Load() },
 	})
+	p.now = clock.Now
+	p.tickEvery = 5 * time.Millisecond
 	p.Start()
 	defer p.Stop()
 
-	// The loop runs on a coarse 1s ticker, so fast mode yields ~1 poll/s;
-	// the initial poll plus the first fast tick must give >= 2 calls.
+	// Each step moves the fake clock a second forward, past the 50ms fast
+	// interval, so every schedule check finds a due poll. The initial poll
+	// plus one fast tick must give >= 2 calls.
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		f.mu.Lock()
@@ -305,7 +309,8 @@ func TestPollerFastMode(t *testing.T) {
 		if calls >= 2 {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		clock.Advance(time.Second)
+		time.Sleep(5 * time.Millisecond)
 	}
 	f.mu.Lock()
 	calls := f.calls
@@ -313,6 +318,24 @@ func TestPollerFastMode(t *testing.T) {
 	if calls < 2 {
 		t.Fatalf("fast mode did not accelerate polling (calls=%d)", calls)
 	}
+}
+
+// fakeClock is a manually advanced clock for poller tests.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
 }
 
 func TestPollerBackoff(t *testing.T) {
@@ -328,38 +351,44 @@ func TestPollerBackoff(t *testing.T) {
 		},
 		usage: Usage{Monthly: Window{Status: "ok", Percent: 5}},
 	}
-	var errs atomic.Int64
-	var firstErr, secondErr atomic.Int64 // unix nanos of the first two errors
-	recordErr := func() {
-		n := errs.Add(1)
-		now := time.Now().UnixNano()
-		if n == 1 {
-			firstErr.Store(now)
-		} else if n == 2 {
-			secondErr.Store(now)
-		}
-	}
+	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+	var mu sync.Mutex
+	var errTimes []time.Time
 	p := newPollerForTest(src, f, PollerOptions{
 		Interval: 30 * time.Millisecond, // without backoff, retries would be ~30ms apart
-		OnError:  func(id string, err error) { recordErr() },
+		OnError: func(id string, err error) {
+			mu.Lock()
+			errTimes = append(errTimes, clock.Now())
+			mu.Unlock()
+		},
 	})
+	p.now = clock.Now
+	p.tickEvery = 5 * time.Millisecond
 	p.Start()
 	defer p.Stop()
 
-	// Both configured failures must surface eventually; the poller's 1s tick
-	// plus exponential backoff (base 1s) delays but never drops them.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) && errs.Load() < 2 {
+	// Each step moves the fake clock one second forward, so backoff (base 1s,
+	// plus jitter) is always the thing that decides when a retry happens.
+	errCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(errTimes)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && errCount() < 2 {
+		clock.Advance(time.Second)
 		time.Sleep(10 * time.Millisecond)
 	}
-	if errs.Load() < 2 {
-		t.Fatalf("expected 2 poll errors, got %d", errs.Load())
+	if errCount() < 2 {
+		t.Fatalf("expected 2 poll errors, got %d", errCount())
 	}
-	// Backoff must have delayed the retry: gap between the two errors is far
-	// larger than the 30ms poll interval (>= 500ms proves backoff engaged).
-	gap := time.Duration(secondErr.Load()-firstErr.Load()) * time.Nanosecond
-	if gap < 500*time.Millisecond {
-		t.Fatalf("retry gap = %v, want >= 500ms (backoff should delay retries)", gap)
+	// The retry must wait out the backoff: the gap between the two failures is
+	// at least backoffBase, far more than the 30ms poll interval.
+	mu.Lock()
+	gap := errTimes[1].Sub(errTimes[0])
+	mu.Unlock()
+	if gap < backoffBase {
+		t.Fatalf("retry gap = %v, want >= %v (backoff should delay retries)", gap, backoffBase)
 	}
 	// Backoff bookkeeping must be recorded while failures persist.
 	p.mu.Lock()
@@ -371,7 +400,7 @@ func TestPollerBackoff(t *testing.T) {
 
 	// Recovery: once the fetcher stops failing (call index 3+), the backoff is
 	// cleared and polling resumes.
-	deadline = time.Now().Add(10 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		p.mu.Lock()
 		b := p.backoff["a"]
@@ -379,6 +408,7 @@ func TestPollerBackoff(t *testing.T) {
 		if b == 0 {
 			break
 		}
+		clock.Advance(time.Second)
 		time.Sleep(10 * time.Millisecond)
 	}
 	p.mu.Lock()

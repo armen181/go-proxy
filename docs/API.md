@@ -1,0 +1,260 @@
+# GoProxy phone API
+
+The admin API that the web UI uses is also available to a phone app. It is the
+same REST API and SSE stream, so anything the web UI can do, the phone app can do.
+
+Full machine-readable description: `GET /api/openapi.json` (OpenAPI 3.0, no auth).
+
+## Base URL
+
+```
+http://<PC-IP>:4881
+```
+
+The admin port listens on loopback (`127.0.0.1`) by default. To reach it from a
+phone on the same network, set the `adminBind` setting to `0.0.0.0` (via
+`PUT /api/settings`, or in the config) and restart the core, then use the PC's LAN IP.
+Make sure the PC firewall allows port 4881 from your LAN only.
+
+## 1. Create a token
+
+1. Open the web UI on the PC: **Settings → API tokens (phone app) → Create token**.
+2. Enter a device name (for example "My phone") and copy the token.
+3. The token is shown **once**. It is stored only as a hash, so it cannot be
+   displayed again; create a new one if you lose it.
+
+## 2. Authenticate
+
+Send the token on every request:
+
+```
+Authorization: Bearer gpx_...
+```
+
+A missing or wrong token returns `401`. Revoke a token in Settings → API tokens
+(the list shows the name, when it was created, when it was last used and its prefix).
+
+> A device token can read and change almost everything the web login can:
+> accounts, routing, settings and users, and it can pause routing. Keep it
+> secret, do not put it in screenshots or shared logs, and revoke the token of
+> a lost or retired phone right away.
+>
+> A few things need a web login and answer a device token with 403
+> `"web login required"`: importing a config, changing the address opencode uses
+> (`settings.opencode.publicURL`), everything that changes or opens a remote PC,
+> and opencode sign-in approvals. See `SECURITY.md`.
+
+Set `BASE=http://192.168.1.20:4881` and `TOKEN=gpx_...` in the examples below.
+
+## 3. Main screens (curl examples)
+
+### State (dashboard, accounts, quotas)
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/state"
+```
+
+### Statistics
+
+```bash
+# totals for the last 30 minutes
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/stats?minutes=30"
+# last 24 hours, one user
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/stats?hours=24&userId=u1"
+```
+
+### Sessions and the pause toggle
+
+```bash
+# list sessions
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions"
+# pause a session during peak hours
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"pausePeak": true}' "$BASE/api/sessions/<session-id>"
+# resume it for the current peak window
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions/<session-id>/resume"
+```
+
+### Failed requests
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/stats/failed?hours=24&limit=100"
+```
+
+### Provider limits (5-hour and 7-day windows)
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/stats/providers"
+# requests counted in one account's window
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$BASE/api/stats/providers/requests?account=<account-id>&from=2026-12-16T00:00:00Z&to=2026-12-16T05:00:00Z"
+```
+
+### Routing pause
+
+```bash
+# pause routing
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/actions/pause"
+# resume routing
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/actions/resume"
+```
+
+### Device tokens
+
+```bash
+# create (the token is returned only in this response)
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "My phone"}' "$BASE/api/tokens"
+# list (no secrets)
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/tokens"
+# revoke
+curl -s -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/api/tokens/<token-id>"
+```
+
+### Remote PCs
+
+Remote PCs (see `docs/runbook.md`, section 4a) are managed over SSH. A device
+token can **read** them; every write needs a web login. A write sent with a
+device token gets 403 `{"error":"web login required"}`.
+
+| Route | Method | Device token | Purpose |
+|---|---|---|---|
+| `/api/machines` | GET | read | list PCs and GoProxy's public key |
+| `/api/machines` | POST | 403 | add a PC: `{"name", "host", "port", "user"}`; stored unconfirmed |
+| `/api/machines/ssh-key` | GET | read | GoProxy's `authorized_keys` line and a shell command to install it by hand |
+| `/api/machines/{id}` | GET | read | one PC and its activity log, newest first |
+| `/api/machines/{id}` | PATCH | 403 | rename: `{"name"}` |
+| `/api/machines/{id}?removeKey=1` | DELETE | 403 | forget the PC; `removeKey=1` first removes GoProxy's line from its `authorized_keys` |
+| `/api/machines/{id}/hostkey` | POST | 403 | pin the host key after the user compared it: `{"fingerprint"}` (also used to re-confirm a changed key) |
+| `/api/machines/{id}/install-key` | POST | 403 | log in once with `{"password"}`, install GoProxy's key, check key login |
+| `/api/machines/{id}/check` | POST | 403 | run the status check now and return the result. Body `{"auto": true}` marks the web UI's periodic check (`settings.machineCheckSec`): the status is stored, but no "Checked" entry is added to the PC's activity list |
+| `/api/machines/{id}/terminal-ticket` | POST | 403 | get a one-time terminal ticket: `{"password"?, "cols"?, "rows"?}`; the password is needed when the web login's last password entry is over 10 minutes old |
+| `/api/machines/{id}/terminal?ticket=…` | GET (websocket) | ticket only | the PC's login shell; the ticket is the only credential |
+| `/api/machines/{id}/models` | GET | read | every model GoProxy offers, which ones are on for this PC, and its default |
+| `/api/machines/{id}/models` | PUT | 403 | `{models, default}`: choose them; answers 202 `{"jobId"}` for the job that restarts opencode on the PC and checks that the choice is live |
+| `/api/machines/{id}/header-timeout` | PUT | 403 | `{headerTimeoutSec}`: how long opencode on this PC waits for the first answer (0 or null = the general value, else 60 to 3600 s); answers 202 `{"jobId"}` for the job that restarts opencode there and checks that the running opencode has the value. An offline PC or one without opencode keeps the value, which applies at its next start. The PC detail has `headerTimeoutSec` (its own value) and `headerTimeoutEffectiveSec` |
+| `/api/machines/{id}/actions/setup` | POST | 403 | `{password, port, defaultModel}`: install or update opencode, connect it, set its default model and turn on its web UI with that password, as one job. Empty password keeps the current one |
+| `/api/machines/{id}/actions/{install\|update\|connect\|disconnect}` | POST | 403 | start an opencode action as a job; answers 202 `{"jobId"}`, or 409 when another action is running on that PC |
+| `/api/machines/{id}/webui` | POST | 403 | start a job that turns the PC's opencode web UI on the local network on or off: `{"lan", "port"?, "rotatePassword"?}`; answers 202 `{"jobId"}` |
+| `/api/machines/{id}/jobs/{jobId}` | GET | 403 | one job: `{"job"}` with `done`, `ok`, `error` and the last 100 output lines (secret-looking lines removed) |
+| `/api/machines/{id}/webui/password` | POST | 403 | read the web UI password GoProxy set on the PC: `{"password"?}`; the same recent-password re-check as the terminal; answers `{"password"}` |
+
+Notes on the PC actions:
+
+- The action, web UI and job routes are web login only. The operator admin
+  token also works; a device token gets 403.
+- Actions on one PC run one at a time. A second start while one runs gets 409.
+  Different PCs run in parallel.
+- Job output is not in the SSE stream. Each new output line, and the end of the
+  job, sends a `machine.job` event with `machineId`, `jobId` and `done`/`ok`
+  (on the end only). Fetch the lines with the job route.
+- The web UI password is sent in the JSON body of `webui/password` only, never in
+  the URL. It is returned only by that route, after the re-check. It is never
+  returned by `GET /api/machines` or `GET /api/machines/{id}`, and never appears in
+  job lines.
+- `POST /api/machines/{id}/webui` sends the password only as file content to the
+  PC, never on a command line. Its answer contains no password.
+
+Notes:
+
+- The password in `install-key` is used for that request only. It is never
+  stored, logged or echoed back. Send it in the JSON body, never in the URL.
+- Addresses must be loopback, private (LAN) or link-local. Other addresses get
+  400 and nothing is dialled. A hostname must resolve only to such addresses.
+- A PC whose host key changed fails with a 400 error until its new key is
+  confirmed with `hostkey`.
+- Each change publishes a `machine.updated` SSE event with `machineId`.
+- Remote PCs are Linux and macOS only for now.
+
+```bash
+# list (device token allowed)
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/machines"
+# add (web login; the response has the fingerprint step still to do)
+curl -s -X POST -H "Authorization: Bearer $WEB_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "Office Mac", "host": "192.168.1.20", "port": 22, "user": "<user>"}' "$BASE/api/machines"
+```
+
+### MCP server for Remote PCs (AI clients)
+
+Off by default. Switch it on with `PUT /api/mcp` (web login;
+switching on needs the password). Keys are created with `POST /api/mcp/keys` and the
+secret is shown once. The client talks to `POST /mcp` on the proxy listener with
+`Authorization: Bearer <MCP key>`. Replace the placeholders; never paste a real key
+into docs or tickets.
+
+```bash
+# state (web login)
+curl -s -H 'Authorization: Bearer <web-session>' http://127.0.0.1:4881/api/mcp
+# one tool call, with the key
+curl -s -H 'Authorization: Bearer <mcp-key>' -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_pcs","arguments":{}}}' \
+  http://127.0.0.1:4880/mcp
+```
+
+Tools: `list_pcs`, `run_command` (`pc`, `command`, `timeout_seconds`), `get_ssh_access`
+(`pc`, `public_key`, `minutes`). A missing or wrong key gets 401 with
+`WWW-Authenticate: Bearer` whether the server is on or off. Notifications get 202.
+
+### opencode sign-in and usage
+
+opencode signs in to GoProxy with its device flow (see `docs/runbook.md`,
+"Connect opencode to GoProxy"). The opencode-facing routes are on the proxy
+listener and are never forwarded upstream:
+
+| Route | Auth | Purpose |
+|---|---|---|
+| `POST /console/auth/device/code` | none; 10 starts per minute per IP, 50 pending in total | start a sign-in |
+| `POST /console/auth/device/token` | device code, or refresh token | poll for the result, or refresh |
+| `GET /console/api/user`, `GET /console/api/orgs` | Bearer | identity |
+| `GET /console/api/v2/config`, `GET /console/api/policies/current-budgets` | Bearer | provider config and per-model budgets |
+| `GET /zen/go/v1/usage` | Bearer | pool meters (5-hour, weekly, monthly) |
+
+A bad Bearer on `/console/api/*` gets 401 `{"_tag":"Unauthorized"}`, which makes
+opencode sign out. Other paths under `/console/` return 404.
+
+The admin routes below are on the admin listener. **They are web login only:
+a device (phone) token gets 403 `{"error":"web login required"}`**, so a phone
+cannot list, approve, deny or revoke sign-ins.
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/api/opencode/signins` | GET | pending sign-ins, and users with their sign-in counts |
+| `/api/opencode/signins/approve` | POST | approve a pending sign-in: `{"userCode", "userID"}` or `{"userCode", "newUserName"}` |
+| `/api/opencode/signins/deny` | POST | deny a pending sign-in: `{"userCode"}` |
+| `/api/opencode/connect` | GET | the server address and the one command for opencode |
+| `/api/users/{id}/console-revoke` | POST | revoke all opencode sign-in tokens of the user |
+
+The sign-in config (`GET /console/api/v2/config`) carries how long opencode waits
+for the first answer: `settings.headerTimeout` in the provider's settings, in
+milliseconds. It is the PC's own value when the user signs in from a Remote PC
+that has one, else the general value `settings.opencode.headerTimeoutSec`
+(`PUT /api/settings`, 0 or null = 600 s, else 60 to 3600). opencode reads it when
+it starts. `GET /api/settings` shows the stored general value.
+
+## 4. Live updates (SSE)
+
+`GET /api/events` is a Server-Sent Events stream. The first frame is
+`event: state` with a full snapshot. Each later frame is `event: <type>` with
+a JSON `data:` line. Keepalive comments arrive every 15 seconds.
+
+```bash
+curl -N -H "Authorization: Bearer $TOKEN" "$BASE/api/events"
+```
+
+Event types: `state`, `request.done`, `quota.updated`, `account.state`,
+`route.changed`, `config.changed`, `models.refreshed`, `group.changed`,
+`all.limited`, `cache.blocked`, `machine.updated` (with `machineId`). The exact
+payloads are in `x-sse-events` of the OpenAPI document.
+
+Mobile tips:
+
+- Most mobile HTTP clients can set the `Authorization` header on an SSE request.
+  If yours cannot (for example a browser `EventSource`), pass the token as
+  `?token=...`, but note it then appears in URLs and logs.
+- After a reconnect, call `GET /api/state` again to resync, as the web UI does.
+
+## 5. Errors
+
+Errors are JSON. `401` means the token is missing, wrong or revoked. `400` means
+the request body is invalid, and the `error` field explains why. `404` means the
+id is unknown.

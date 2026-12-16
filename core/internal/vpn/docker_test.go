@@ -3,6 +3,8 @@ package vpn
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -165,5 +167,81 @@ func TestDockerClose(t *testing.T) {
 	m.Close()
 	if len(m.GetStatus()) != 0 {
 		t.Fatalf("Close should clear status")
+	}
+}
+
+// TestDockerContainerModeCopiesInsteadOfBindMount covers GOPROXY_CONTAINER=1:
+// the host cannot see the daemon's /data, so the VPN container is created
+// without a bind mount, the account files are copied in with docker cp, and
+// only then started.
+func TestDockerContainerModeCopiesInsteadOfBindMount(t *testing.T) {
+	t.Setenv("GOPROXY_CONTAINER", "1")
+	dir := t.TempDir()
+	m := NewDockerManager(dir, nil)
+	base := fakeExecOK(t, nil)
+	var calls [][]string
+	m.SetExecFn(func(ctx context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		return base(ctx, args...)
+	})
+	ovpn := "client\nremote 1.2.3.4 1194\n"
+	refs := []VPNAccountRef{{ID: "acct-x", Provider: config.ProviderOpenCode, VPN: &config.AccountVPNConfig{Enabled: true, OVPN: ovpn}, Enabled: true, State: "ok"}}
+	if err := m.SyncAccounts(refs); err != nil {
+		t.Fatalf("SyncAccounts: %v", err)
+	}
+	name := "goproxy-vpn-acct-x"
+	wantCp := []string{"cp", filepath.Join(dir, "acct-x") + "/.", name + ":/ovpn"}
+	createAt, cpAt, startAt := -1, -1, -1
+	for i, c := range calls {
+		switch {
+		case c[0] == "run":
+			t.Fatalf("container mode must not call docker run: %v", c)
+		case c[0] == "create":
+			createAt = i
+			for _, a := range c {
+				if a == "-v" || strings.Contains(a, "/ovpn") {
+					t.Fatalf("container mode must not bind-mount: %v", c)
+				}
+			}
+		case reflect.DeepEqual(c, wantCp):
+			cpAt = i
+		case c[0] == "start" && c[len(c)-1] == name:
+			startAt = i
+		}
+	}
+	if createAt < 0 || cpAt < 0 || startAt < 0 {
+		t.Fatalf("create/cp/start not all seen: create=%d cp=%d start=%d calls=%v", createAt, cpAt, startAt, calls)
+	}
+	if createAt >= cpAt || cpAt >= startAt {
+		t.Fatalf("order must be create, cp, start: %d %d %d", createAt, cpAt, startAt)
+	}
+}
+
+// TestDockerBindMountOutsideContainer keeps the bind mount for a host install.
+func TestDockerBindMountOutsideContainer(t *testing.T) {
+	t.Setenv("GOPROXY_CONTAINER", "")
+	dir := t.TempDir()
+	m := NewDockerManager(dir, nil)
+	base := fakeExecOK(t, nil)
+	var calls [][]string
+	m.SetExecFn(func(ctx context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		return base(ctx, args...)
+	})
+	refs := []VPNAccountRef{{ID: "acct-y", Provider: config.ProviderOpenCode, VPN: &config.AccountVPNConfig{Enabled: true, OVPN: "client\n"}, Enabled: true, State: "ok"}}
+	if err := m.SyncAccounts(refs); err != nil {
+		t.Fatalf("SyncAccounts: %v", err)
+	}
+	var sawRun bool
+	for _, c := range calls {
+		if c[0] == "cp" || c[0] == "create" {
+			t.Fatalf("host mode must not use create/cp: %v", c)
+		}
+		if c[0] == "run" && strings.Contains(strings.Join(c, " "), filepath.Join(dir, "acct-y")+":/ovpn:ro") {
+			sawRun = true
+		}
+	}
+	if !sawRun {
+		t.Fatalf("host mode must bind-mount the account dir read-only; calls=%v", calls)
 	}
 }

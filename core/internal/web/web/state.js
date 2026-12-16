@@ -12,7 +12,16 @@
     lastStateEvent: 0,
     listeners: [],
     debounceTimer: null,
-    eventSource: null
+    eventSource: null,
+    // opencode settings (GET /api/settings → opencode). The state snapshot does
+    // not carry them, so refresh() fetches them on structural updates.
+    opencode: {},
+    // onSignin is set by app.js: it shows the toast for a new opencode sign-in.
+    onSignin: function () {},
+    // onMachine is set by app.js: a Remote PC changed (machine.updated).
+    onMachine: null,
+    // onMachineJob is set by app.js: a Remote PC job changed (machine.job).
+    onMachineJob: null
   };
 
   // --- pub/sub ---
@@ -49,8 +58,18 @@
     return api.get('/api/state').then(function (snap) {
       state.data = snap;
       state.live = true;
-      emit(kind || 'full');
-      return snap;
+      if (kind === 'live') {
+        emit('live');
+        return snap;
+      }
+      // Structural update: refresh the opencode settings too (the Settings
+      // card and the Models checkboxes read them). A failure keeps the last.
+      return api.get('/api/settings', { quiet: true }).then(function (set) {
+        state.opencode = (set && set.opencode) || {};
+      }, function () {}).then(function () {
+        emit(kind || 'full');
+        return snap;
+      });
     }).catch(function (err) {
       if (err && err.status !== 401) state.live = false;
       throw err;
@@ -98,6 +117,20 @@
     }
 
     switch (type) {
+      case 'machine.job':
+        // A Remote PC job printed a line or ended: the PC page follows it (app.js).
+        if (state.onMachineJob) state.onMachineJob(ev);
+        break;
+      case 'machine.updated':
+        // A Remote PC changed (action or status check): the Remote PCs view
+        // re-reads that PC itself (app.js). No full re-render here.
+        if (state.onMachine) state.onMachine(ev);
+        break;
+      case 'opencode.signin.pending':
+        // A new opencode sign-in waits for approval: toast it (app.js). The
+        // approve view re-renders itself from the hook.
+        if (ev) state.onSignin(ev);
+        break;
       case 'request.done':
         if (ev && ev.request) {
           var recs = (state.data && state.data.requests) || [];

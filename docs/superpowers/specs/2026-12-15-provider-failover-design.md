@@ -6,7 +6,7 @@
 
 Work must never stop because one account ran out of money or hit a limit. When an account answers "out of balance" or "limit reached", the proxy sends **the same request** to the next account, on the same provider or another one. It keeps the empty account out of rotation until its limit resets, then brings it back automatically. The user should never see `insufficient_balance`, quota or 429 errors while any other account can serve the request.
 
-**Trigger:** on 2026-12-15 the only account (Open-Design `1-tari`) returned
+**Trigger:** on 2026-12-15 the only account (Open-Design `od-account`) returned
 `402 insufficient_balance: … Coding Plan quota resets at 2026-12-19T18:28:22Z`, and the proxy passed it straight to the client. The user is adding a second account.
 
 ## Goals

@@ -46,22 +46,63 @@ func VerifyPassword(password string, hash, salt []byte) bool {
 		return false
 	}
 	derived := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	defer clear(derived)
 	return subtle.ConstantTimeCompare(derived, hash) == 1
 }
 
-// encryptedEnvelope is the on-disk format for password-protected configs.
-// Salt + nonce are stored alongside the ciphertext; the password itself is
-// never persisted.
-type encryptedEnvelope struct {
+// Envelope versions. v1 is the format written before this change (Argon2id
+// t=1, no stored parameters, no AAD, field "version"/"data"); it is read-only.
+// v2 stores its Argon2id parameters and binds them as GCM additional data.
+const (
+	envelopeVersionLegacy = 1
+	envelopeVersion       = 2
+
+	// envelopeTime is the Argon2id time cost used for new envelopes. The
+	// password hashes above keep argonTime so existing admin-credentials
+	// hashes still verify.
+	envelopeTime = 3
+	// minEnvelopeTime / minEnvelopeMemory bound the parameters a v2 envelope
+	// may carry, so a tampered file cannot request a trivial KDF.
+	minEnvelopeTime   = 1
+	minEnvelopeMemory = 8192
+	envelopeSaltLen   = 16
+)
+
+// envelopeV2 is the on-disk format for password-protected configs. Salt and
+// nonce are stored alongside the ciphertext; the password itself is never
+// persisted. The KDF parameters are authenticated as GCM additional data.
+type envelopeV2 struct {
+	V     int    `json:"v"`
+	KDF   string `json:"kdf"`
+	T     uint32 `json:"t"`
+	M     uint32 `json:"m"`
+	P     uint8  `json:"p"`
+	Salt  []byte `json:"salt"`
+	Nonce []byte `json:"nonce"`
+	CT    []byte `json:"ct"`
+}
+
+// envelopeRaw decodes both envelope versions and the plaintext probe.
+type envelopeRaw struct {
 	KDF     string `json:"kdf"`
+	V       int    `json:"v"`
 	Version int    `json:"version"`
+	T       uint32 `json:"t"`
+	M       uint32 `json:"m"`
+	P       uint8  `json:"p"`
 	Salt    []byte `json:"salt"`
 	Nonce   []byte `json:"nonce"`
+	CT      []byte `json:"ct"`
 	Data    []byte `json:"data"`
 }
 
+// envelopeAAD is the canonical byte string bound to the ciphertext: v|kdf|t|m|p|salt.
+func envelopeAAD(v int, kdf string, t, m uint32, p uint8, salt []byte) []byte {
+	return []byte(fmt.Sprintf("%d|%s|%d|%d|%d|%s", v, kdf, t, m, p, b64(salt)))
+}
+
 // Marshal serializes v to JSON. With a non-empty password the JSON payload is
-// encrypted (AES-256-GCM, Argon2id-derived key) and wrapped in an envelope;
+// encrypted (AES-256-GCM, Argon2id-derived key) and wrapped in a v2 envelope;
 // with an empty password it is returned as plain JSON (headless/dev mode).
 func Marshal(v any, password string) ([]byte, error) {
 	plain, err := json.Marshal(v)
@@ -71,11 +112,12 @@ func Marshal(v any, password string) ([]byte, error) {
 	if password == "" {
 		return plain, nil
 	}
-	salt := make([]byte, 16)
+	salt := make([]byte, envelopeSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return nil, err
 	}
-	key := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	key := argon2.IDKey([]byte(password), salt, envelopeTime, argonMemory, argonThreads, argonKeyLen)
+	defer clear(key)
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
@@ -88,49 +130,91 @@ func Marshal(v any, password string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	sealed := gcm.Seal(nil, nonce, plain, nil)
-	return json.Marshal(encryptedEnvelope{
-		KDF:     "argon2id",
-		Version: 1,
-		Salt:    salt,
-		Nonce:   nonce,
-		Data:    sealed,
+	aad := envelopeAAD(envelopeVersion, "argon2id", envelopeTime, argonMemory, argonThreads, salt)
+	sealed := gcm.Seal(nil, nonce, plain, aad)
+	return json.Marshal(envelopeV2{
+		V:     envelopeVersion,
+		KDF:   "argon2id",
+		T:     envelopeTime,
+		M:     argonMemory,
+		P:     argonThreads,
+		Salt:  salt,
+		Nonce: nonce,
+		CT:    sealed,
 	})
 }
 
 // Unmarshal parses data into v. It auto-detects the encrypted envelope
-// (presence of a "kdf":"argon2id" marker). Wrong passwords and any
-// modification of the ciphertext are detected by the GCM authentication tag
-// and returned as errors.
+// (presence of a "kdf":"argon2id" marker) and reads both v1 (legacy) and v2.
+// Wrong passwords and any modification of the envelope are detected by the
+// GCM authentication tag and returned as errors.
 func Unmarshal(data []byte, password string, v any) error {
-	var env encryptedEnvelope
+	var env envelopeRaw
 	if err := json.Unmarshal(data, &env); err == nil && env.KDF == "argon2id" {
 		if password == "" {
 			return errors.New("config file is encrypted but no password was provided")
 		}
-		key := argon2.IDKey([]byte(password), env.Salt, argonTime, argonMemory, argonThreads, argonKeyLen)
-		block, err := aes.NewCipher(key)
-		if err != nil {
-			return err
-		}
-		gcm, err := cipher.NewGCM(block)
-		if err != nil {
-			return err
-		}
-		if len(env.Nonce) != nonceSize {
-			return errors.New("config envelope has invalid nonce length")
-		}
-		plain, err := gcm.Open(nil, env.Nonce, env.Data, nil)
-		if err != nil {
-			return fmt.Errorf("config decrypt failed (wrong password or tampered file): %w", err)
-		}
-		return json.Unmarshal(plain, v)
+		return openEnvelope(env, password, v)
 	}
 	// Plain JSON fallback.
 	if password != "" {
 		return errors.New("config file is not encrypted but a password was provided")
 	}
 	return json.Unmarshal(data, v)
+}
+
+// openEnvelope decrypts a v1 or v2 envelope into v.
+func openEnvelope(env envelopeRaw, password string, v any) error {
+	version := env.V
+	if version == 0 {
+		version = env.Version
+	}
+	if version == 0 {
+		version = envelopeVersionLegacy
+	}
+	var (
+		t, m uint32
+		p    uint8
+		ct   []byte
+		aad  []byte
+	)
+	switch version {
+	case envelopeVersionLegacy:
+		// Pre-v2 files: fixed legacy cost, no stored parameters, no AAD.
+		t, m, p = 1, argonMemory, argonThreads
+		ct = env.Data
+	case envelopeVersion:
+		if env.T < minEnvelopeTime || env.M < minEnvelopeMemory || env.P < 1 {
+			return errors.New("config envelope has invalid argon2id parameters")
+		}
+		t, m, p = env.T, env.M, env.P
+		ct = env.CT
+		aad = envelopeAAD(envelopeVersion, env.KDF, t, m, p, env.Salt)
+	default:
+		return fmt.Errorf("config envelope version %d is not supported", version)
+	}
+	if len(env.Salt) < envelopeSaltLen {
+		return errors.New("config envelope salt is too short")
+	}
+	if len(env.Nonce) != nonceSize {
+		return errors.New("config envelope has invalid nonce length")
+	}
+	key := argon2.IDKey([]byte(password), env.Salt, t, m, p, argonKeyLen)
+	defer clear(key)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	plain, err := gcm.Open(nil, env.Nonce, ct, aad)
+	if err != nil {
+		return fmt.Errorf("config decrypt failed (wrong password or tampered file): %w", err)
+	}
+	defer clear(plain)
+	return json.Unmarshal(plain, v)
 }
 
 // base64 helpers used by tests for tampering.

@@ -1,0 +1,526 @@
+/* Phone layout, loaded after styles.css. Desktop is not affected.
+   One section per area; see docs/superpowers/specs/2026-12-16-mobile-web-ui-design.md. */
+
+/* ==== M1: shell and basics ==== */
+/* Phone breakpoint (docs/superpowers/specs/2026-12-16-mobile-web-ui-design.md).
+   Desktop never sees these rules. */
+
+.tabbar { display: none; }
+
+@keyframes sheetUp {
+  from { opacity: 0; transform: translateY(32px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (max-width: 720px), (max-height: 500px) and (pointer: coarse) {
+  /* --- viewport: notch and home bar --- */
+  html { -webkit-text-size-adjust: 100%; }
+  body { overscroll-behavior: none; }
+  #app-shell { height: 100vh; height: 100dvh; }
+  #topbar {
+    height: calc(52px + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-left: max(10px, env(safe-area-inset-left, 0px));
+    padding-right: max(10px, env(safe-area-inset-right, 0px));
+  }
+  #nav-rail { padding-top: env(safe-area-inset-top, 0px); }
+  #view {
+    overscroll-behavior: contain;
+    padding-left: max(12px, env(safe-area-inset-left, 0px));
+    padding-right: max(12px, env(safe-area-inset-right, 0px));
+    padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+    scroll-padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px)); /* what is scrolled to stays above the tab bar */
+  }
+  /* Behind a dialog or the terminal, the page does not move. */
+  body:has(.modal-backdrop) #view,
+  body:has(.term-overlay) #view { overflow: hidden; }
+  a, button, [role="button"], label, summary, select { -webkit-tap-highlight-color: transparent; }
+
+  /* --- tap targets and text --- */
+  .btn:hover { transform: none; }
+  .btn, .btn-sm {
+    min-height: 44px;
+    justify-content: center;
+    text-align: center;
+  }
+  .btn-sm { font-size: 14px; }
+  .icon-btn, .nav-toggle, #recheck-btn { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
+  #recheck-btn { width: 44px; }
+  /* #app-shell in front: some pages set their own fields smaller (13 px). */
+  #app-shell .field-input, #app-shell .field-select, #app-shell .field-textarea { font-size: 16px; }
+  #login-screen .field-input { font-size: 16px; }
+  .field-input, .field-select, .field-textarea { min-height: 44px; }
+  .field-textarea { min-height: 88px; }
+  /* Links and small buttons keep their look; the touch area is an overlay. */
+  .btn-link, .routing-link, .sess-info { position: relative; }
+  .btn-link::after, .routing-link::after, .sess-info::after {
+    content: "";
+    position: absolute;
+    left: 50%; top: 50%;
+    width: max(100%, 44px);
+    height: max(100%, 44px);
+    transform: translate(-50%, -50%);
+  }
+  /* Text at least 12 px (these are the small labels of the audit). */
+  #app-shell :is(.badge, .tracked-label, .st-pill, .today-label, .win-pct, .win-reset,
+  .machine-label, .machine-addr, .mm-sub, .bars-label, .kpi-sub, .st-sub, .num,
+  .tier-chip, .pm-id, .pl-tok-k, .backup-sub, .oc-col, .log-view, .scrape-snippet) { font-size: 12px; }
+
+  /* Page title: the top bar shows the same title, so the view's heading goes
+     when it is the same text. A longer heading (a PC's name) stays, smaller. */
+  #view.title-dup .view-header > div:first-child:not(:has(> :not(h2):not(.view-sub))) { display: none; }
+  #view .view-header h2 { font-size: 17px; }
+
+  /* --- bottom tab bar --- */
+  .tabbar {
+    display: flex;
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    z-index: 700;
+    height: calc(60px + env(safe-area-inset-bottom, 0px));
+    padding: 4px max(4px, env(safe-area-inset-right, 0px)) env(safe-area-inset-bottom, 0px) max(4px, env(safe-area-inset-left, 0px));
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+  }
+  .tab-item {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 4px 2px;
+    margin: 0;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .tab-icon { display: inline-flex; }
+  .tab-icon svg { display: block; }
+  .tab-label {
+    max-width: 100%;
+    font-size: 12px;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tab-item.active, .tab-item[aria-current="page"] { color: var(--primary); font-weight: 600; }
+  .tab-item.active::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 28%; right: 28%;
+    height: 3px;
+    border-radius: 0 0 3px 3px;
+    background: var(--primary);
+  }
+  /* Hidden while the terminal is open and while a field has the keyboard. */
+  #app-shell.kbd-open .tabbar,
+  body:has(.term-overlay) .tabbar { display: none; }
+  #toast-stack { left: 12px; right: 12px; bottom: calc(76px + env(safe-area-inset-bottom, 0px)); align-items: stretch; }
+
+  /* --- dialogs as sheets from the bottom --- */
+  .modal-backdrop {
+    align-items: flex-end;
+    padding-bottom: var(--kb, 0px);
+  }
+  .modal {
+    width: 100%;
+    max-width: none;
+    height: auto; /* styles.css makes dialogs full screen at 768 px: undo that */
+    max-height: 92vh;
+    max-height: min(92dvh, calc(var(--vvh, 100dvh) * .92));
+    min-height: 0;
+    border-radius: 16px 16px 0 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    animation: sheetUp 200ms var(--ease) both;
+  }
+  .modal-header { flex: none; padding: 14px 16px; }
+  .modal-body { flex: 1 1 auto; min-height: 0; padding: 16px; overscroll-behavior: contain; }
+  .modal-footer { flex: none; padding: 12px 16px calc(12px); gap: 8px; }
+  .modal-footer .btn { flex: 1 1 0; min-width: 0; }
+  /* Some dialogs put their button row inside the body: it sticks to the bottom
+     of the scrolling body, so the buttons stay in view. */
+  .modal-body .modal-footer {
+    position: sticky;
+    bottom: -16px; /* over the body's own padding */
+    margin: 12px -16px -16px;
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+    z-index: 1;
+  }
+  .modal-footer .btn:only-child { flex: 0 0 auto; }
+
+  /* --- terminal: the window is the visible height above the keyboard --- */
+  .term-overlay {
+    top: var(--vvt, 0px);
+    bottom: auto;
+    height: var(--vvh, 100dvh);
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px);
+  }
+  .term-panel { max-width: none; max-height: none; border-radius: 0; }
+  #term-full { display: none; } /* the terminal already fills the screen */
+  .term-keys {
+    display: flex;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    flex-wrap: nowrap;
+    gap: 4px;
+    padding: 6px max(6px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(6px, env(safe-area-inset-left, 0px));
+  }
+  .term-keys::-webkit-scrollbar { display: none; }
+  .term-keys .btn { flex: 1 0 auto; min-width: 44px; min-height: 44px; padding: 0 8px; font-size: 13px; }
+}
+/* ==== end M1 ==== */
+
+/* ==== M2: statistics, models, sessions, dashboard ==== */
+/* Helpers (also used by the other sections). */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
+
+/* Phone-only controls are hidden on desktop, where the layout stays as it was. */
+.m-sort, .m-toggle-cell, .m-toggle, .m-pane-select, .m-pane-label, .m-search, .m-legend-toggle, .pl-bar { display: none; }
+
+@media (max-width: 720px), (max-height: 500px) and (pointer: coarse) {
+  /* Text of 12 px and more on these pages. */
+  #view .stats-card .badge, #view .price-table .badge, #view .sess-card .badge, #view .peak-strip .badge,
+  #view .tier-chip, #view .pm-id, #view .st-sub, #view .kpi-sub, #view .kpi-label, #view .stat-count,
+  #view .pl-tok-k, #view .pl-tok-grid, #view .bars-label, #view .dp-tag, #view .np, #view .pl-foot,
+  #view .pl-note, #view .sess-meta, #view .sess-compact-meta { font-size: 12px; }
+  #view .tier-chip { padding: 3px 9px; }
+  #view .kpi-sub { min-height: 0; }
+
+  /* Statistics: the filters stand on top and scroll away with the page. */
+  #view .stats-title { display: none; }
+  #view .stats-header { flex-direction: column; align-items: stretch; gap: 0; margin: 0 0 12px; }
+  #view .stats-actions { flex-direction: column; align-items: stretch; gap: 8px; width: 100%; }
+  #view .stats-actions > span { display: block; min-width: 0; }
+  #view .stats-actions .stats-user { width: 100%; min-width: 0; min-height: 44px; font-size: 16px; }
+  #view .stats-actions .segmented { display: flex; width: 100%; overflow: visible; }
+  #view .stats-actions .seg-btn { flex: 1 1 0; min-height: 44px; padding: 8px 4px; }
+  #view .stats-card { padding: 14px; }
+  #view .stats-card .card-header { flex-wrap: wrap; }
+  #view .stats-chart { min-height: 0; width: 100%; }
+  #view .stats-chart svg.bars-chart { display: block; width: 100%; height: auto; max-width: 100%; }
+  #view .stats-card .chart-legend { font-size: 12px; }
+  #view .kpi-err { display: inline-flex; align-items: center; min-height: 44px; }
+  #view .segmented-sm .seg-btn { min-height: 44px; }
+  #view .sess-head-right { flex-direction: column; align-items: stretch; gap: 8px; width: 100%; }
+  #view .sess-head-right .segmented { display: flex; width: 100%; overflow: visible; }
+  #view .sess-head-right .seg-btn { flex: 1 1 0; min-width: 0; padding: 8px 2px; font-size: 12px; min-height: 44px; }
+  #view .btn-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; }
+  #view .mini-bar { max-width: 100%; height: auto; }
+  #view svg.mini-bar { width: 100%; max-width: 120px; }
+
+  /* Tables become cards: one card per row, name on top, label and value pairs below. */
+  #view .price-table-wrap { overflow: visible; max-width: 100%; }
+  #view .price-table-wrap .price-table.m-cards { border: 0; box-shadow: none; background: none; border-radius: 0; overflow: visible; }
+  #view .price-table-wrap .price-table.m-cards td:first-child, #view .price-table-wrap .price-table.m-cards th:first-child {
+    position: static; box-shadow: none; background: none; z-index: auto;
+  }
+  /* Every value carries its label, and "Sort by" replaces the sortable headers:
+     clipped ones would still take the keyboard focus. */
+  #view .price-table.m-cards thead { display: none; }
+  #view .price-table.m-cards, #view .price-table.m-cards tbody { display: block; width: 100%; }
+  #view .price-table.m-cards tbody tr.m-card {
+    position: relative; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 8px 10px; align-items: start;
+    margin: 0 0 8px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  }
+  #view .price-table.m-cards tbody tr.m-card:hover { background: var(--surface); }
+  #view .price-table.m-cards tbody tr.m-card > td {
+    display: block; min-width: 0; padding: 0; border: 0; text-align: left; white-space: normal;
+    overflow-wrap: anywhere; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums;
+    grid-column: span 6;
+  }
+  #view .price-table.m-cards tbody tr.m-card > td.m-title { grid-column: 1 / -1; order: 0; padding-right: 40px; }
+  #view .price-table.m-cards td.m-title .st-name, #view .price-table.m-cards td.m-title strong {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    white-space: normal; max-width: none; font-size: 15px; line-height: 1.3;
+  }
+  #view .price-table.m-cards td.m-title .st-sub { white-space: normal; max-width: none; font-weight: 400; }
+  #view .st-sub { white-space: normal; overflow: visible; text-overflow: clip; max-width: none; }
+  #view .price-table.m-cards td[data-label]::before {
+    content: attr(data-label); display: block; margin-bottom: 2px; font-size: 12px; font-weight: 500; color: var(--muted);
+  }
+  #view .price-table.m-cards td[data-prio="1"] { order: 1; }
+  #view .price-table.m-cards td[data-prio="2"] { order: 2; }
+  #view .price-table.m-cards td[data-prio="3"] { order: 3; }
+  #view .price-table.m-cards td[data-prio="4"] { order: 4; }
+  #view .price-table.m-cards td[data-prio="more"] { order: 10; }
+  /* As specific as the td rule above, which would show them otherwise. */
+  #view .price-table.m-cards tbody tr.m-card:not(.is-open) > td[data-prio="more"] { display: none; }
+  #view .price-table.m-cards tbody tr.m-card > td[data-label="Provider reports"] { grid-column: 1 / -1; }
+  /* The main values share one line: three prices, or four numbers. */
+  #view .price-table.m-cards tbody tr.m-card > td[data-label$="$/1M"] { grid-column: span 4; }
+  #view .stats-table.m-cards:not(.pl-table) tbody tr.m-card { grid-template-columns: 1.45fr 1fr .95fr .9fr; }
+  #view .stats-table.m-cards:not(.pl-table) tbody tr.m-card > td[data-label] { grid-column: span 1; }
+  #view .stats-table.m-cards tr.m-card:not(.is-open) .mini-bar { display: none; }
+  /* Provider windows: closed, the line below the bar says "104 requests · 1 failed" and when it resets. */
+  #view .pl-table.m-cards tr.m-card { row-gap: 6px; }
+  #view .pl-table.m-cards tbody tr.m-card:not(.is-open) > td[data-label]::before { display: none; }
+  #view .pl-table.m-cards tbody tr.m-card:not(.is-open) > td[data-label="Requests"] { display: flex; gap: 0 4px; font-size: 12.5px; font-weight: 500; color: var(--muted); }
+  #view .pl-table.m-cards tr.m-card:not(.is-open) > td[data-label="Requests"]::after { content: "requests"; order: 1; }
+  #view .pl-table.m-cards tr.m-card:not(.is-open) > td[data-label="Requests"] .st-sub { order: 2; margin: 0 0 0 4px; font-size: 12.5px; white-space: nowrap; }
+  #view .pl-table.m-cards tbody tr.m-card:not(.is-open) > td[data-label="Period"] { font-size: 0; text-align: right; }
+  #view .pl-table.m-cards tr.m-card:not(.is-open) > td[data-label="Period"] .st-sub { font-size: 12.5px; font-weight: 500; }
+  #view .pl-table.m-cards tr.m-card:not(.is-open) > td[data-label="Provider reports"] .st-sub { display: none; }
+  #view .price-table.m-cards td[data-label="Provider reports"] .pl-bar { display: block; width: 100%; height: 8px; margin-top: 6px; }
+  #view .price-table.m-cards .pl-bar-bg { fill: var(--surface-2); }
+  #view .price-table.m-cards .pl-bar-fill { fill: var(--primary); }
+  #view .price-table.m-cards .pl-bar.is-high .pl-bar-fill { fill: var(--red); }
+  #view .price-table.m-cards tbody tr.m-card > td.m-toggle-cell { position: absolute; top: 0; right: 0; }
+  #view .price-table.m-cards .m-toggle {
+    display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0;
+    background: none; border: 0; color: var(--muted); cursor: pointer;
+  }
+  #view .price-table.m-cards .m-toggle svg { transition: transform 160ms var(--ease); }
+  #view .price-table.m-cards tr.is-open .m-toggle svg { transform: rotate(180deg); }
+  #view .price-table.m-cards td.pl-tokcell { min-width: 0; }
+  #view .price-table.m-cards .pl-tok-grid { grid-template-columns: 1fr; gap: 3px; }
+  #view .price-table.m-cards .pl-tok-grid span { white-space: nowrap; font-size: 13px; }
+  #view .price-table.m-cards td.num .st-tok { flex-wrap: wrap; }
+  #view .price-table.m-cards .pl-period { white-space: normal; }
+  #view .price-table.m-cards td .btn { min-height: 44px; }
+
+  /* Sort by (Sessions card). */
+  #view .m-sort { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
+  #view .m-sort-label { font-size: 13px; color: var(--muted); }
+  #view .m-sort .field-select { flex: 1 1 0; min-width: 0; min-height: 44px; font-size: 16px; }
+  #view .m-sort-dir { flex: none; min-height: 44px; }
+  #view svg text { font-size: 12px; }
+
+  /* Models: select for the price list, search, legend behind a line. */
+  #view .pane-toggle.models-seg { display: none; }
+  #view .m-pane-label { display: block; margin: 0 0 10px; }
+  #view .m-pane-select { display: block; width: 100%; min-height: 44px; font-size: 16px; }
+  #view .m-search { display: block; margin: 0 0 10px; }
+  #view .m-search .field-input { width: 100%; min-height: 44px; font-size: 16px; }
+  #view .m-legend-toggle {
+    display: inline-flex; align-items: center; min-height: 44px; padding: 0; margin: 0 0 4px;
+    background: none; border: 0; color: var(--primary); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  #view .models-legend { display: none; margin: 0 0 12px; font-size: 13px; line-height: 1.5; }
+  #view .models-legend.is-open { display: block; }
+  /* Name on its own line, then the id and the tags together. */
+  #view .price-table.m-cards td.m-title .pm-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; min-width: 0; }
+  #view .price-table.m-cards td.m-title .pm-cell > div:not(.pm-chips) { display: contents; }
+  #view .price-table.m-cards td.m-title .pm-name { flex: 1 0 100%; font-size: 15px; overflow-wrap: anywhere; }
+  #view .price-table.m-cards td.m-title .pm-id { font-size: 12px; font-weight: 400; overflow-wrap: anywhere; margin: 0; }
+  #view .price-table.m-cards td.m-title .pm-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+  #view .price-table.m-cards td.m-title .tier-chip { margin: 0; padding: 1px 8px; }
+  #view .price-table.m-cards .dual-price { align-items: flex-start; }
+  #view .price-table.m-cards .dual-price .dp-row { font-size: 15px; }
+  #view .price-table.m-cards .dual-price .dp-tag { font-size: 12px; }
+  #view .price-table.m-cards .dual-price .dp-lose, #view .price-table.m-cards .dual-price .dp-none { font-size: 13px; }
+  #view .price-table.m-cards tr.m-card:not(.is-open) .dual-price:has(.dp-win) > .dp-row:not(.dp-win) { display: none; }
+  #view .price-table.m-cards .single-price { align-items: flex-start; }
+  #view .price-table.m-cards .single-price .sp-val { font-size: 15px; }
+  #view .price-table.m-cards .single-price .sp-peak { font-size: 12px; }
+  #view .price-table.m-cards tbody tr.m-card > td.hint-cell { font-size: 13px; color: var(--muted); font-weight: 400; min-width: 0; }
+  #view .price-table.m-cards td.oc-col { text-align: left; }
+  #view .price-table.m-cards td.oc-col .oc-check { min-width: 44px; min-height: 44px; }
+
+  /* Dashboard. */
+  #view .sess-summary-go { flex: none; white-space: nowrap; }
+  #view .view-actions > .field-select, #view .view-actions > select { flex: 2 1 190px; }
+
+  /* Sessions: the second line wraps, targets of 44 px, one row for state and switch. */
+  #view .sess-info { width: 44px; height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center; margin: -10px -10px -10px 0; padding: 0; font-size: 18px; }
+  #view .sess-name { white-space: normal; overflow-wrap: anywhere; }
+  #view .sess-compact { display: flex; flex-wrap: wrap; align-items: center; column-gap: 10px; row-gap: 6px; }
+  #view .sess-compact .sess-name { flex: 1 1 0; min-width: 0; font-size: 15px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  #view .sess-compact .sess-compact-meta { flex: 1 0 100%; order: 3; overflow: visible; white-space: normal; font-size: 13px; }
+  #view .sess-compact > .badge { order: 4; }
+  #view .sess-compact > .sess-switch-only { order: 4; margin-left: auto; }
+  #view .sess-compact > .sess-details { order: 5; min-height: 44px; padding: 0 10px; margin-left: 4px; }
+  #view .sess-card .sess-switch { min-height: 44px; align-items: center; }
+  #view .sess-meta { font-size: 13px; }
+  #view .sess-controls { gap: 12px; }
+  #view .sess-actions .btn { min-height: 44px; }
+  #view .sess-hours { font-size: 13px; line-height: 1.8; }
+  #view .sess-hours .btn-link { display: inline-flex; min-height: 44px; min-width: 44px; padding: 0 6px; font-size: 14px; }
+  #view .peak-sched summary { display: flex; align-items: center; min-height: 44px; font-size: 14px; }
+  #view .peak-sched p { font-size: 13px; }
+}
+
+/* ==== end M2 ==== */
+
+/* ==== M3: settings, accounts, Remote PCs ==== */
+/* Desktop: the phone-only markup (section buttons, group headings, the break
+   inside account titles) is built only on phones; these two rules hide it there. */
+.set-group, .ar-break { display: none; }
+
+@media (max-width: 720px), (max-height: 500px) and (pointer: coarse) {
+  /* --- Settings: a list of sections, in five groups (order is set here) --- */
+  .settings-grid { display: flex; flex-direction: column; column-count: auto; gap: 8px; }
+  .settings-card { display: block; width: auto; margin: 0; padding: 0; overflow: hidden; }
+  .settings-card:hover { transform: none; box-shadow: var(--shadow); }
+  .settings-card:has(> .kill-switch) { order: 0; padding: 14px 16px; }
+  .set-group {
+    display: block; margin: 12px 4px 0; font-size: 12px; font-weight: 600; letter-spacing: .04em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .set-group[data-grp="conn"] { order: 10; }
+  .settings-card[data-sec="set:proxy"] { order: 11; }
+  .settings-card[data-sec="set:opencode"] { order: 12; }
+  .settings-card[data-sec="set:api-tokens-phone-app"] { order: 13; }
+  .settings-card[data-sec="set:screenshots"] { order: 14; }
+  .set-group[data-grp="accounts"] { order: 20; }
+  .settings-card[data-sec="set:switching"] { order: 21; }
+  .settings-card[data-sec="set:global-vpn"] { order: 22; }
+  .set-group[data-grp="ai"] { order: 30; }
+  .settings-card[data-sec="set:remote-pcs"] { order: 31; }
+  .settings-card[data-sec="set:ai-access-to-remote-pcs-mcp"] { order: 32; }
+  .set-group[data-grp="storage"] { order: 40; }
+  .settings-card[data-sec="set:request-capture"] { order: 41; }
+  .settings-card[data-sec="set:low-write-mode-sd-card"] { order: 42; }
+  .settings-card[data-sec="set:backup"] { order: 43; }
+  .settings-card[data-sec="set:log"] { order: 44; }
+  .set-group[data-grp="advanced"] { order: 50; }
+  .settings-card[data-sec="set:startup"] { order: 51; }
+  .settings-card[data-sec="set:notifications"] { order: 52; }
+  .settings-card[data-sec="set:vision-bridge"] { order: 53; }
+  .settings-card[data-sec="set:tool-result-aging"] { order: 54; }
+  .settings-card[data-sec="set:observability"] { order: 55; }
+  .settings-card[data-sec="set:core"] { order: 56; }
+  .settings-card > h3 { margin: 0; }
+  .settings-card > .sec-body { padding: 0 16px 16px; }
+  .settings-card:has(> .kill-switch) .kill-switch { min-height: 44px; }
+  .kill-switch-label { font-size: 15px; }
+
+  /* --- section headers (Settings cards and Remote PC sections) --- */
+  .sec-body[hidden] { display: none !important; }
+  .disc-h { margin: 0; }
+  .disc-btn {
+    display: flex; align-items: center; gap: 10px; width: 100%; min-height: 52px; margin: 0; padding: 8px 16px;
+    background: none; border: 0; border-radius: 12px; color: var(--text); font: inherit; font-size: 15px; font-weight: 600;
+    line-height: 1.3; text-align: left; overflow-wrap: anywhere; cursor: pointer;
+  }
+  .disc-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+  .disc-btn > svg { color: var(--muted); flex: none; }
+  .disc-val { margin-left: auto; padding-left: 8px; font-size: 14px; font-weight: 500; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .disc-val:empty { display: none; }
+  .disc-val:empty + .disc-chev { margin-left: auto; }
+  .disc-chev { display: inline-flex; flex: none; color: var(--muted); transition: transform 150ms var(--ease); }
+  .disc-btn[aria-expanded="true"] .disc-chev { transform: rotate(180deg); }
+  .machine-section > .card-header { flex-wrap: wrap; gap: 8px; }
+  .machine-section > .card-header > .disc-h { flex: 1 1 100%; }
+  .machine-section { margin-top: 10px; padding: 0 16px; }
+  .machine-section > .card-header { margin: 0; padding: 0; }
+  .machine-section > .sec-body { padding: 4px 0 16px; }
+  .machine-section .disc-btn { padding: 8px 0; font-size: 16px; }
+  .machine-section .disc-val { display: none; }
+  .machine-section .disc-chev { margin-left: auto; }
+  #mach-webui-slot { display: flex; flex: 1 1 140px; min-width: 0; }
+  #mach-webui-slot .btn { flex: 1; white-space: nowrap; }
+  .machine-section > .card-header .view-actions { width: 100%; flex-wrap: wrap; gap: 8px; }
+  .machine-section > .card-header .view-actions .btn { min-height: 44px; }
+
+  /* --- Settings rows: label and help above a full-width field; switches stay right --- */
+  .setting-row { flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 8px; padding: 12px 0; }
+  .setting-row:has(> .setting-control > .switch) { flex-direction: row; align-items: center; justify-content: space-between; }
+  .setting-row:has(> .setting-control > .switch) .setting-control { width: auto; }
+  .setting-row + .setting-row { border-top: 1px solid var(--border); }
+  .setting-row > .btn { width: 100%; }
+  .setting-label { font-size: 15px; line-height: 1.35; }
+  .setting-label .setting-sub { font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+  .setting-control { width: 100%; min-width: 0; }
+  .setting-control .select-wrap { width: 100%; }
+  .setting-control .field-input, .setting-control .field-select, .setting-control .num-input {
+    width: 100%; min-width: 0; min-height: 44px; padding: 10px 12px; font-size: 16px;
+  }
+  /* The switch keeps its shape; the invisible input around it takes the tap. */
+  .switch input { inset: -11px -4px; width: calc(100% + 8px); max-width: none; height: calc(100% + 22px); }
+  .setting-note, .mono-hint, .setting-sub { font-size: 13px; overflow-wrap: anywhere; }
+  .mono-hint { line-height: 1.5; }
+  .mono-hint .icon-btn, .setting-row .icon-btn { min-width: 44px; min-height: 44px; }
+  .slider-head .th-label { font-size: 15px; }
+  .slider-head .th-value { font-size: 15px; }
+  .slider-row { padding: 8px 0 4px; }
+  input[type="range"].range { height: 44px; }
+  .setting-row > .setting-sub { font-size: 13px; }
+  .log-card summary, .machine-more > summary { display: flex; align-items: center; min-height: 44px; font-size: 14px; cursor: pointer; }
+  /* A flex summary loses the browser's own arrow. */
+  .log-card summary::before, .machine-more > summary::before, .peak-sched summary::before { content: "\25B8"; width: 16px; flex: none; color: var(--muted); }
+  .log-card details[open] > summary::before, details.log-card[open] > summary::before, .machine-more[open] > summary::before, .peak-sched[open] > summary::before { content: "\25BE"; }
+  .log-tools .btn { min-height: 44px; }
+  .log-view { font-size: 12px; }
+  .lowwrite-list { font-size: 13px; }
+  .backup-btn { min-height: 52px; }
+  .backup-btn .backup-sub { font-size: 12px; }
+  .dl-row { flex-direction: column; align-items: flex-start; gap: 4px; }
+  .dl-label { font-size: 13px; }
+  .dl-value { text-align: left; overflow-wrap: anywhere; }
+
+  /* --- Accounts: the drag handle is for the mouse; the menu moves a row --- */
+  .drag-handle { display: none; }
+  /* The three buttons stand beside the name; everything below has the full width. */
+  .account-row { position: relative; align-items: flex-start; padding: 8px 14px 12px; }
+  .account-row > .ar-main { flex: 1 1 100%; min-width: 0; }
+  .account-row > .ar-actions { position: absolute; top: 4px; right: 4px; gap: 0; }
+  .account-row .ar-name { display: flex; align-items: center; flex: 1 0 100%; min-height: 36px; padding-right: 130px; }
+  .ar-title { font-size: 15px; line-height: 1.35; gap: 6px; }
+  .ar-title .ar-name { min-width: 0; overflow-wrap: anywhere; }
+  .ar-title .chip-state { order: 0; }
+  .ar-break { display: block; flex: 0 0 100%; height: 0; order: 1; }
+  .ar-title .chip-badge { order: 2; }
+  .ar-title .chip { font-size: 12px; }
+  .ar-sub, .ar-sub .mono { font-size: 13px; overflow-wrap: anywhere; }
+  .ar-sub .dt-sub { font-size: 12px; }
+  .ar-control, .ar-tracked, .ar-probe { font-size: 12px; }
+  .ar-actions .icon-btn { min-width: 44px; min-height: 44px; }
+  .account-row:has(.kebab-menu:not([hidden])) { z-index: 5; } /* over the rows below it */
+  .kebab-menu { min-width: 220px; }
+  /* Room to scroll the last entry above the tab bar. */
+  .kebab-menu:not(.kebab-up)::after { content: ""; position: absolute; top: 100%; left: 0; width: 1px; height: 76px; pointer-events: none; }
+  .kebab-item { min-height: 44px; font-size: 15px; }
+  .kebab-item:disabled { opacity: .4; cursor: default; }
+  .pane-toggle .pane-btn { min-height: 44px; font-size: 14px; }
+  .groups-more { display: none; }
+  .groups-header { flex-wrap: wrap; gap: 10px; }
+  .groups-header .btn { min-height: 44px; white-space: nowrap; }
+  .groups-sub { font-size: 13px; }
+
+  /* --- Remote PCs list: two buttons in the first row, Check now below --- */
+  .machine-row .machine-label { font-size: 12px; }
+  .machine-head { font-size: 12px; }
+  .machine-row .machine-cell { font-size: 14px; }
+  .machine-err, .machine-addr { font-size: 12px; }
+  .machine-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .machine-actions .btn, .machine-actions .machine-webui { width: 100%; min-height: 44px; white-space: nowrap; justify-content: center; }
+  .machine-actions [data-check] { grid-column: 1 / -1; }
+
+  /* --- Remote PC page --- */
+  .machine-back .btn { min-height: 44px; }
+  .machine-fact { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 8px; font-size: 14px; }
+  .machine-fact > span:last-child { text-align: left; }
+  .machine-btns .btn { min-height: 44px; }
+  .machine-state, .machine-alert, .machine-alert strong { font-size: 14px; overflow-wrap: anywhere; }
+  .machine-activity { font-size: 13px; }
+
+  /* Models: the list scrolls inside the card; the search and Save stay in view. */
+  #mach-models { display: flex; flex-direction: column; max-height: calc(100dvh - 160px); }
+  #mach-models > .sec-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+  #mach-models #mm-q { flex: none; width: 100%; min-height: 44px; font-size: 16px; }
+  #mach-models .setting-note { flex: none; }
+  #mach-models .mm-list { flex: 1 1 auto; min-height: 120px; overflow-y: auto; overscroll-behavior: contain; margin: 8px 0; border: 1px solid var(--border); border-radius: 10px; }
+  #mach-models .machine-btns { flex: none; }
+  #mach-models .mm-result, #mach-models .machine-dlg-err { flex: none; font-size: 14px; }
+  .mm-row { display: flex; align-items: stretch; min-height: 48px; border-bottom: 1px solid var(--border); }
+  .mm-row:last-child { border-bottom: 0; }
+  .mm-main { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 6px 4px 6px 12px; cursor: pointer; }
+  .mm-main input[type="checkbox"] { flex: none; width: 22px; height: 22px; margin: 0; }
+  .mm-main > span:last-child { min-width: 0; }
+  .mm-name { font-size: 15px; overflow-wrap: anywhere; }
+  .mm-sub { font-size: 12px; overflow-wrap: anywhere; }
+  .mm-def { display: flex; align-items: center; justify-content: center; gap: 4px; flex: none; min-width: 44px; min-height: 44px; padding: 0 10px; margin: 2px 0; font-size: 13px; cursor: pointer; }
+  .mm-def input[type="radio"] { width: 20px; height: 20px; margin: 0; }
+  .mm-count { font-size: 13px; }
+}
+/* ==== end M3 ==== */

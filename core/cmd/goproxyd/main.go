@@ -7,18 +7,25 @@
 // Flags:
 //
 //	--config              path to the config file (default ~/.config/goproxy/config.json)
-//	--password            config decryption password (empty = plaintext dev mode)
+//	--password            (deprecated; visible in argv) config decryption password
+//	--password-file       file holding the config password (mode 0600)
+//	                      env GOPROXY_PASSWORD also works
 //	--data-dir            directory for state.json and requests.log
-//	--admin-token         session token for the admin API; if omitted, the first
+//	--admin-token-file    file holding the admin API token (mode 0600); preferred
+//	                      over --admin-token, which is visible in argv
+//	--admin-token         (deprecated) session token; if omitted, the first
 //	                      line of stdin is read (Flutter sidecar handoff)
 //	--upstream            upstream Zen base URL (default https://opencode.ai/zen/go)
 //	--commandcode-upstream  Command Code gateway base URL (default https://api.commandcode.ai)
 //	--open-design-upstream  Open-Design AMR link API base URL (default https://amr-link.open-design.ai/v1)
-//	--open-design-api-key   Open-Design API token (default OD_API_TOKEN env; never persisted)
+//	--open-design-api-key-file      file holding the Open-Design API token (env OD_API_TOKEN also works; never persisted)
+//	--open-design-api-key   (deprecated) Open-Design API token
 //	--open-design-control-upstream  Open-Design control-plane base URL (default https://amr-api.open-design.ai)
-//	--open-design-control-api-key   Open-Design control key vela_ctrl_… (default OD_CONTROL_TOKEN env; never persisted)
+//	--open-design-control-api-key-file  file holding the control key vela_ctrl_… (env OD_CONTROL_TOKEN also works; never persisted)
+//	--open-design-control-api-key   (deprecated) Open-Design control key
 //
-// Keys and request bodies are never logged.
+// Keys are never logged. Request bodies are stored only when captureBodies is
+// enabled; stored bodies are always redacted and kept for bodiesRetentionHours.
 package main
 
 import (
@@ -29,9 +36,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -43,6 +52,10 @@ import (
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/logbuf"
+	"github.com/goproxy/goproxy-core/internal/machines"
+	"github.com/goproxy/goproxy-core/internal/mcp"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/proxy"
@@ -50,7 +63,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
-	"github.com/goproxy/goproxy-core/internal/tray"
+	"github.com/goproxy/goproxy-core/internal/terminal"
 	"github.com/goproxy/goproxy-core/internal/upstream"
 	"github.com/goproxy/goproxy-core/internal/users"
 	"github.com/goproxy/goproxy-core/internal/vision"
@@ -58,12 +71,17 @@ import (
 	"github.com/goproxy/goproxy-core/internal/web"
 )
 
-// Version is stamped at build time.
+// Version is stamped at build time by scripts/version.sh (-X main.Version=...).
 var Version = "dev"
+
+// daemonLog keeps the daemon log in memory (served by GET /api/logs) and
+// writes it to stderr. Warnings and errors always reach stderr; in low-write
+// mode the rest stays in memory.
+var daemonLog = logbuf.New(logbuf.DefaultMaxBytes, os.Stderr)
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	log.SetOutput(os.Stderr)
+	log.SetOutput(daemonLog)
 	if err := run(); err != nil {
 		log.Fatalf("goproxyd: %v", err)
 	}
@@ -73,21 +91,48 @@ func run() error {
 	fs := flag.NewFlagSet("goproxyd", flag.ContinueOnError)
 	var (
 		configPath                = fs.String("config", "", "config file path (default ~/.config/goproxy/config.json)")
-		password                  = fs.String("password", "", "config decryption password (empty = plaintext dev mode)")
+		password                  = fs.String("password", "", "(deprecated: visible in argv; use --password-file or GOPROXY_PASSWORD) config decryption password")
+		passwordFile              = fs.String("password-file", "", "file holding the config decryption password (empty = plaintext dev mode)")
 		dataDir                   = fs.String("data-dir", "", "data dir for state.json + requests.log (default = config dir)")
-		adminToken                = fs.String("admin-token", "", "admin API session token (default: read first line of stdin)")
+		adminToken                = fs.String("admin-token", "", "(deprecated: visible in argv; use --admin-token-file) admin API session token (default: read first line of stdin)")
+		adminTokenFile            = fs.String("admin-token-file", "", "file holding the admin API session token (mode 0600)")
 		upstreamBase              = fs.String("upstream", upstream.DefaultBaseURL, "upstream Zen base URL")
 		commandcodeUpstream       = fs.String("commandcode-upstream", upstream.CommandBaseURL, "Command Code gateway base URL")
 		openDesignUpstream        = fs.String("open-design-upstream", config.DefaultOpenDesignUpstream, "Open-Design AMR link API base URL")
-		openDesignAPIKey          = fs.String("open-design-api-key", os.Getenv("OD_API_TOKEN"), "Open-Design API token (default OD_API_TOKEN env)")
+		openDesignAPIKey          = fs.String("open-design-api-key", "", "(deprecated: visible in argv; use --open-design-api-key-file or OD_API_TOKEN) Open-Design API token")
+		openDesignAPIKeyFile      = fs.String("open-design-api-key-file", "", "file holding the Open-Design API token (mode 0600)")
 		openDesignControlUpstream = fs.String("open-design-control-upstream", config.DefaultOpenDesignControlUpstream, "Open-Design control-plane base URL (Coding Plan usage)")
-		openDesignControlAPIKey   = fs.String("open-design-control-api-key", os.Getenv("OD_CONTROL_TOKEN"), "Open-Design control-plane key vela_ctrl_… (default OD_CONTROL_TOKEN env)")
+		openDesignControlAPIKey   = fs.String("open-design-control-api-key", "", "(deprecated: visible in argv; use --open-design-control-api-key-file or OD_CONTROL_TOKEN) Open-Design control-plane key vela_ctrl_…")
+		openDesignControlKeyFile  = fs.String("open-design-control-api-key-file", "", "file holding the Open-Design control key vela_ctrl_… (mode 0600)")
 		memLimitFlag              = fs.String("mem-limit", "", "soft heap limit (e.g. 64MiB, 128MiB); overrides GOMEMLIMIT; SBC default 64MiB when GOPROXY_SBC=1")
+		showVersion               = fs.Bool("version", false, "print the version and exit (reads no config)")
 	)
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
 	}
+	if *showVersion {
+		fmt.Printf("goproxyd %s (%s/%s, %s)\n", Version, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		return nil
+	}
 	applyMemoryTuning(*memLimitFlag)
+
+	// Secrets: file / LoadCredential / env first; the argv flags are a
+	// deprecated last resort (see resolveSecret).
+	configPassword, _, err := resolveSecret("config-password", *password, *passwordFile, "GOPROXY_PASSWORD")
+	if err != nil {
+		return err
+	}
+	*password = configPassword
+	odAPIKey, _, err := resolveSecret("od-api-key", *openDesignAPIKey, *openDesignAPIKeyFile, "OD_API_TOKEN")
+	if err != nil {
+		return err
+	}
+	*openDesignAPIKey = odAPIKey
+	odControlKey, _, err := resolveSecret("od-control-key", *openDesignControlAPIKey, *openDesignControlKeyFile, "OD_CONTROL_TOKEN")
+	if err != nil {
+		return err
+	}
+	*openDesignControlAPIKey = odControlKey
 
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -101,13 +146,35 @@ func run() error {
 		*dataDir = filepath.Dir(*configPath)
 	}
 
-	// Config: load or create.
+	// Config: load or create. Permissions first, so the config dir is 0700
+	// before any secret is written into it. A failure here is a warning only.
+	if err := checkDataDirPerms(*dataDir, log.Printf); err != nil {
+		log.Printf("WARN data dir permissions: %v", err)
+	}
+	inContainer := containerMode()
+	if inContainer {
+		if err := seedContainerAdmin(*dataDir); err != nil {
+			return err
+		}
+	}
 	cfg, created, err := config.LoadOrCreate(*configPath, *password)
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 	if created {
 		log.Printf("created default config at %s", *configPath)
+	}
+	if inContainer {
+		if created {
+			if err := cfg.ApplyContainerDefaults(); err != nil {
+				return err
+			}
+		} else if w := config.ContainerBindWarning(cfg.Settings.ProxyBind, cfg.Settings.AdminBind); w != "" {
+			log.Print(w)
+		}
+	}
+	if *password == "" {
+		log.Printf("WARN config is stored in plaintext; pass --password-file (or GOPROXY_PASSWORD) to encrypt it")
 	}
 	// Open-Design runtime wiring: base URL + API token (flag, else the
 	// OD_API_TOKEN env) mirrored onto the runtime config. Both fields are
@@ -136,15 +203,20 @@ func run() error {
 	// SBC low-RAM: cap caches to 16 MiB when operator left defaults.
 	applySBCCacheCaps(cfg)
 
-	// Admin token: flag, else first line of stdin (sidecar handoff).
-	token := *adminToken
-	if token == "" {
+	// Admin token: credential/file/env/flag, else first line of stdin (sidecar handoff).
+	token, _, err := resolveSecret("admin-token", *adminToken, *adminTokenFile, "GOPROXY_ADMIN_TOKEN")
+	if err != nil {
+		return err
+	}
+	// In the container there is no sidecar: stdin is /dev/null or a pipe, and
+	// the admin login comes from admin-credentials.json.
+	if token == "" && !inContainer {
 		token, err = readTokenFromStdin()
 		if err != nil {
 			return err
 		}
 	}
-	if token == "" {
+	if token == "" && !inContainer {
 		return fmt.Errorf("no --admin-token provided and stdin is a terminal; pass --admin-token or pipe it via stdin")
 	}
 
@@ -152,8 +224,9 @@ func run() error {
 	// VPN Docker factory (host untouched, no ip netns/iptables on host).
 	// Legacy per-provider NetNS still exists as fallback but is not used for
 	// new per-account tunnels; Docker is the source of truth.
-	vpnMgr := vpn.NewManager(filepath.Join(*dataDir, "vpn"), nil)
-	dockerMgr := vpn.NewDockerManager(filepath.Join(*dataDir, "vpn"), nil)
+	vpnLog := log.New(daemonLog, "vpn: ", log.LstdFlags)
+	vpnMgr := vpn.NewManager(filepath.Join(*dataDir, "vpn"), vpnLog)
+	dockerMgr := vpn.NewDockerManager(filepath.Join(*dataDir, "vpn"), log.New(daemonLog, "vpn-docker: ", log.LstdFlags))
 	dockerMgr.SetGlobalVPN(cfg.Settings.GlobalVPN)
 	shouldSyncVPN := false
 	if cfg.Settings.GlobalVPN != nil && cfg.Settings.GlobalVPN.Enabled {
@@ -181,6 +254,8 @@ func run() error {
 	client := upstream.New(*upstreamBase)
 	commandClient := upstream.NewCommandClient(*commandcodeUpstream)
 	openDesignClient := upstream.NewOpenDesignClient(cfg.OpenDesignUpstream, cfg.OpenDesignAPIKey)
+	client.SetCatalogDir(*dataDir)
+	openDesignClient.SetCatalogDir(*dataDir)
 	openDesignControlClient := upstream.NewOpenDesignControlClient(cfg.OpenDesignControlUpstream, cfg.OpenDesignControlKey)
 	openDesignClient.SetControlClient(openDesignControlClient)
 	live := config.NewLiveConfig(cfg)
@@ -188,16 +263,24 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
 	}
-	defer st.Close()
+	defer func() {
+		if err := st.Close(); err != nil {
+			log.Printf("store close: %v", err)
+		}
+	}()
 	// Apply the configured bodies ring cap (M2; settings.ReplayMaxBodiesMB).
 	if err := st.SetBodiesMax(cfg.Settings.ReplayMaxBodiesMB); err != nil {
 		return fmt.Errorf("store bodies cap: %w", err)
 	}
+	st.SetBodiesRetention(time.Duration(cfg.Settings.BodiesRetentionHours) * time.Hour)
 
 	reg := accounts.NewRegistry(client, commandClient)
 	reg.SetOpenDesignClient(openDesignClient)
 	userReg := users.NewRegistry()
 	userReg.ApplyConfig(cfg)
+	// opencode device sign-ins; an approved sign-in issues console tokens to
+	// its API user.
+	devices := console.NewDeviceStore(userReg.AddConsoleToken, time.Now)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
@@ -206,22 +289,14 @@ func run() error {
 		c := live.Get()
 		rtr.RebuildFull(reg, c.Routing, c.Settings.SwitchThreshold, c.Groups)
 		// Persist the non-secret snapshot on every registry mutation (quota
-		// polls, cooldown marks, CRUD) so the tray is correct even before the
-		// next poll.
-		saveState(st, reg, rtr)
+		// polls, cooldown marks, CRUD) so the dashboard is correct even before the
+		// next poll. Throttled: low-write mode writes it every 30 minutes.
+		saveStateThrottled(st, reg, rtr)
 	})
 
 	// Restore last-known state so the dashboard is correct before first poll.
 	if snap, err := st.LoadState(); err == nil {
-		restore := make([]accounts.SnapshotAccount, 0, len(snap.Accounts))
-		for _, a := range snap.Accounts {
-			restore = append(restore, accounts.SnapshotAccount{
-				ID: a.ID, Name: a.Name, Enabled: a.Enabled, Provider: a.Provider,
-				State: a.State, Quota: a.Quota, CooldownUntil: a.CooldownUntil, Invalid: a.Invalid,
-				CooldownReason: a.CooldownReason, NoApiAccess: a.NoApiAccess,
-			})
-		}
-		reg.RestoreState(restore)
+		restoreAccountState(reg, snap)
 	}
 
 	bus := proxy.NewEventBus()
@@ -231,6 +306,11 @@ func run() error {
 	// Recent opencode sessions (Sessions page, "Pause in peak hours"),
 	// persisted so names and switches survive restarts.
 	sessionReg := sessions.New(filepath.Join(*dataDir, "sessions.json"))
+	// New root sessions start paused when settings.peakHours.pauseNewSessions is on.
+	sessionReg.SetDefaultPause(func() bool {
+		cfg := live.Get()
+		return cfg.Settings.PeakHours != nil && cfg.Settings.PeakHours.PauseNewSessions
+	})
 	sessionStop := make(chan struct{})
 	defer close(sessionStop)
 	go sessionReg.RunFlusher(sessionStop, 5*time.Second)
@@ -277,9 +357,9 @@ func run() error {
 		OnQuotaUpdated: func(id string, u quota.Usage) {
 			bus.Publish(proxy.Event{Type: proxy.EventQuotaUpdated, AccountID: id, State: string(reg.StateFor(id)), Message: "quota polled"})
 			// Persist the snapshot after every successful poll (not just on
-			// state transitions) so the tray/dashboard survives restarts with
-			// fresh data.
-			saveState(st, reg, rtr)
+			// state transitions) so the dashboard survives restarts with
+			// fresh data. Throttled: low-write mode writes it every 30 minutes.
+			saveStateThrottled(st, reg, rtr)
 		},
 		OnStateChange: func(id string, prev, next quota.State) {
 			bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: id, PrevState: string(prev), State: string(next)})
@@ -288,9 +368,6 @@ func run() error {
 			log.Printf("quota poll failed for account %s: %v", id, err)
 		},
 	})
-	poller.Start()
-	defer poller.Stop()
-
 	// Proxy server.
 	// Vision bridge (VISION_BRIDGE_REQUIREMENTS.md): always constructed — when
 	// disabled/unconfigured it STRIPS image parts (placeholder text) so a
@@ -308,6 +385,9 @@ func run() error {
 		vbEngine, vbEffort, vbLocal = vb.Engine, vb.Effort, vb.Local
 		vbProvider, vbVisionModel = vb.Provider, vb.VisionModel
 	}
+	// Command Code vision and context come from the GOAT builtin layer until a
+	// live Command catalog is installed (facts registry, Task 29).
+	config.SetBuiltinFacts(config.ProviderCommandCode, upstream.CommandBuiltinFacts())
 	visionBridge := vision.NewBridge(vision.Options{
 		Enabled:     vb != nil && vb.Enabled,
 		Engine:      vbEngine,
@@ -319,16 +399,14 @@ func run() error {
 		Command:     commandClient,
 		Accounts:    reg,
 		Cache:       vision.NewRecordCache(),
+		// Provider-scoped capability (Task 29): the route decides the provider,
+		// so the same bare name can be vision-capable on one route and
+		// text-only on another (OpenCode glm-5.3 is text-only).
+		VisionCapableRoute: visionCapableRoute,
+		// Engine selection and the pin check see bare names: OpenCode first,
+		// then the Command Code GOAT layer.
 		VisionCapable: func(bare string) bool {
-			for _, e := range commandClient.CommandCatalog() {
-				if e.Vision && upstream.NormalizeModelName(e.Slug) == upstream.NormalizeModelName(bare) {
-					return true
-				}
-			}
-			// Also check OpenCode live models vision flag.
-			// Use a short ctx; if fails, fall back to catalog only.
-			// This closure captures client; avoid blocking — best effort.
-			return false
+			return config.VisionCapable(config.ProviderOpenCode, bare) || config.VisionCapable(config.ProviderCommandCode, bare)
 		},
 	})
 	// Tool-result aging retention store (TOOL_RESULT_AGING_REQUIREMENTS.md
@@ -341,7 +419,24 @@ func run() error {
 		agingState = aging.NewState(filepath.Join(*dataDir, "retained-tool-results"), cfg.Settings.ToolResultAging.RetentionTTLDays)
 	}
 
+	// Auth-aware binds: a non-loopback listener needs configured auth, else it
+	// falls back to loopback with a warning (never a crash-loop). Admin auth is
+	// the admin credentials (not must-change), the admin token or a device token.
+	proxyAuthConfigured := cfg.Settings.ProxyToken != "" || userReg.HasEnabled()
+	proxyBind, proxyBindWarn := config.EffectiveBind(cfg.Settings.ProxyBind, proxyAuthConfigured)
+	adminAuthConfigured := (cfg.AdminAuth != nil && !cfg.AdminAuth.MustChange) || token != "" || len(cfg.APITokens) > 0
+	adminBind, adminBindWarn := config.EffectiveAdminBind(cfg.Settings.AdminBind, adminAuthConfigured)
+	var bindWarnings []string
+	for _, w := range []string{proxyBindWarn, adminBindWarn} {
+		if w != "" {
+			log.Printf("ERROR: %s", w)
+			bindWarnings = append(bindWarnings, w)
+		}
+	}
+
 	proxySrv := proxy.New(proxy.Options{
+		MCPEnabled:     func() bool { m := live.Get().Settings.MCP; return m != nil && m.Enabled },
+		ProxyBind:      proxyBind,
 		CacheWatch:     cacheWatch,
 		Sessions:       sessionReg,
 		PeakSchedule:   peakSchedule,
@@ -359,58 +454,164 @@ func run() error {
 		Aging:          agingState,
 		VPNProxy:       dockerMgr.ProxyURLForAccount,
 		VPNDialAccount: vpnMgr.DialContextForAccount,
+		// Global VPN on: every account must egress through its tunnel (fail closed).
+		GlobalVPNEnabled: dockerMgr.GlobalVPNEnabled,
 	})
+	// opencode sign-in and usage routes, served on the proxy listener. The
+	// model list is built from the same catalogs as /v1/models.
+	var machineSvc *machines.Service // set below; opencode only signs in after start
+	// headerTimeout is the wait for the first answer opencode gets when it
+	// signs in as userID: its PC's own value, else the general one.
+	headerTimeout := func(userID string) int {
+		c := live.Get()
+		return config.UserHeaderTimeoutSec(c.Settings.Opencode, c.Machines, userID)
+	}
+	consoleDeps := console.Deps{
+		HeaderTimeout: headerTimeout,
+		PCModels: func(userID string) ([]string, bool) {
+			if machineSvc == nil {
+				return nil, false
+			}
+			return machineSvc.ModelsForUser(userID)
+		},
+		Users:      userReg,
+		Devices:    devices,
+		Settings:   func() config.OpencodeSettings { return live.Get().Settings.Opencode },
+		Models:     proxySrv.OpencodeModels,
+		Accounts:   reg.List,
+		Candidates: rtr.Candidates,
+		AdminURL: func(r *http.Request) string {
+			return consoleAdminURL(live.Get().Settings, r)
+		},
+		Now: time.Now,
+		Log: log.Printf,
+	}
+	proxySrv.SetConsole(console.NewHandler(consoleDeps))
+	// Storage mode (low-write) before the poller, the listeners and the first
+	// request: the first writes and log lines already follow the settings.
+	stor := &storage{store: st, sessions: sessionReg, aging: agingState, proxy: proxySrv, log: daemonLog}
+	currentSettings := func() config.Settings { return live.Get().Settings }
+	stor.apply(currentSettings)
+	poller.Start()
+	defer poller.Stop()
 
 	// Admin server.
 	// Cache-bust the embedded web assets with the build version so a rebuilt
 	// binary invalidates the browser's cached styles/scripts.
 	web.Version = Version
+	// The proxy's /healthz reports the same version as the admin API.
+	proxy.Version = Version
+	// Remote PCs (SSH). The key comment names this host so that the PC's
+	// authorized_keys shows where the key came from.
+	hostname, _ := os.Hostname()
+	machineSvc = machines.New(machines.Options{
+		Live:    live,
+		Save:    saveConfig,
+		Comment: "goproxy@" + hostname,
+	})
+	machineSvc.SetOpencodeDeps(machines.OpencodeDeps{
+		Users:         userReg,
+		Devices:       devices,
+		Server:        func(pc net.IP) string { return machineOpencodeServer(live.Get().Settings, pc) },
+		Workspace:     func() string { return live.Get().Settings.Opencode.Resolved().WorkspaceName },
+		ProviderID:    func() string { return live.Get().Settings.Opencode.Resolved().ProviderID },
+		HeaderTimeout: headerTimeout,
+		Offered: func(ctx context.Context, userID string) []string {
+			var ids []string
+			for _, m := range consoleDeps.ModelsFor(ctx, userID, live.Get().Settings.Opencode.Resolved()) {
+				ids = append(ids, m.ID)
+			}
+			return ids
+		},
+		SeedModels: func(ids []string) {
+			changed := false
+			if _, err := live.Update(func(c *config.Config) error {
+				if c.Settings.Opencode.ModelsSet {
+					return nil
+				}
+				c.Settings.Opencode.Models = ids
+				c.Settings.Opencode.ModelsSet = true
+				changed = true
+				return nil
+			}); err != nil {
+				log.Printf("machines: could not seed the opencode model list: %v", err)
+				return
+			}
+			if changed {
+				if err := saveConfig(); err != nil {
+					log.Printf("machines: save config: %v", err)
+				}
+			}
+		},
+	})
+	// MCP server for Remote PCs: /mcp on the proxy listener, off until the
+	// owner switches it on (PUT /api/mcp). Keys are checked against the live
+	// config on every request.
+	mcpHandler := mcp.NewHandler(mcp.Deps{
+		Enabled: func() bool {
+			m := live.Get().Settings.MCP
+			return m != nil && m.Enabled
+		},
+		Lookup: func(tok string) (mcp.Caller, bool) {
+			k, ok := live.MatchMCPKey(tok)
+			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines}, ok
+		},
+		Machines: machineSvc,
+		Version:  Version,
+		Log:      log.Printf,
+	})
+	proxySrv.SetMCP(mcpHandler)
 	adminSrv := admin.New(admin.Options{
-		CacheWatch:   cacheWatch,
-		Sessions:     sessionReg,
-		PeakSchedule: peakSchedule,
-		Token:        token,
-		Registry:     reg,
-		Router:       rtr,
-		Client:       client,
-		Command:      commandClient,
-		OpenDesign:   openDesignClient,
-		Users:        userReg,
-		Store:        st,
-		Bus:          bus,
-		Poller:       poller,
-		Live:         live,
-		Proxy:        proxySrv,
-		Save:         saveConfig,
-		DataDir:      *dataDir,
-		VPN:          vpnMgr,
-		DockerVPN:    dockerMgr,
-		Version:      Version,
-		// M5: initial webhook settings. The admin server owns the notifier
-		// and rebuilds it on every settings PUT (config changes take effect
-		// without a restart).
-		WebhookURL:    cfg.Settings.WebhookURL,
-		WebhookSecret: cfg.Settings.WebhookSecret,
-		WebhookEvents: cfg.Settings.WebhookEventsResolved(),
-		Aging:         agingState,
-		Vision:        visionBridge,
+		ODControl:      openDesignControlClient,
+		Machines:       machineSvc,
+		MCP:            mcpHandler,
+		OpencodeModels: proxySrv.OpencodeModels,
+		Terminals:      terminal.NewManager(4, 30*time.Minute),
+		CacheWatch:     cacheWatch,
+		Sessions:       sessionReg,
+		PeakSchedule:   peakSchedule,
+		Token:          token,
+		Registry:       reg,
+		Router:         rtr,
+		Client:         client,
+		Command:        commandClient,
+		OpenDesign:     openDesignClient,
+		Users:          userReg,
+		Devices:        devices,
+		Store:          st,
+		Bus:            bus,
+		Poller:         poller,
+		Live:           live,
+		Proxy:          proxySrv,
+		Save:           saveConfig,
+		DataDir:        *dataDir,
+		VPN:            vpnMgr,
+		DockerVPN:      dockerMgr,
+		Version:        Version,
+		Warnings:       bindWarnings,
+		Aging:          agingState,
+		Vision:         visionBridge,
 		// Embedded static web UI (phase 2): served on the admin port, same
 		// origin as /api (no CORS). Gzip wraps the SPA handler so static
 		// assets and the index fallback are served compressed (cached per
 		// path); both live in core/internal/web.
 		WebUI: web.Gzip(web.Handler()),
+		// Low-write mode follows the settings at once (PUT and config import).
+		OnSettingsChanged: func(config.Settings) { stor.apply(currentSettings) },
+		// The owner's preferred account and kill switch live only in state.json.
+		PersistState: func() { saveState(st, reg, rtr) },
+		DaemonLog:    daemonLog,
 	})
-
 	// Listeners: the proxy binds to ProxyBind and the admin API / web UI to
 	// AdminBind (both default 127.0.0.1; 0.0.0.0/:: for LAN access).
-	proxyLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Settings.ProxyBind, cfg.Settings.ProxyPort))
+	proxyLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", proxyBind, cfg.Settings.ProxyPort))
 	if err != nil {
-		return fmt.Errorf("proxy %s:%d: %w", cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, err)
+		return fmt.Errorf("proxy %s:%d: %w", proxyBind, cfg.Settings.ProxyPort, err)
 	}
-	adminLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Settings.AdminBind, cfg.Settings.AdminPort))
+	adminLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", adminBind, cfg.Settings.AdminPort))
 	if err != nil {
-		proxyLn.Close()
-		return fmt.Errorf("admin %s:%d: %w", cfg.Settings.AdminBind, cfg.Settings.AdminPort, err)
+		_ = proxyLn.Close()
+		return fmt.Errorf("admin %s:%d: %w", adminBind, cfg.Settings.AdminPort, err)
 	}
 
 	proxyHTTP := &http.Server{
@@ -424,22 +625,21 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	trayCtl := tray.New(cfg.Settings.AdminPort)
-	trayCtl.Start(cfg.Settings.TrayEnabledResolved())
-	adminSrv.SetOnSettingsChanged(func(enabled *bool) {
-		if enabled != nil {
-			trayCtl.SetEnabled(*enabled)
-		}
-	})
-
 	errCh := make(chan error, 2)
 	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
 	go func() { errCh <- adminHTTP.Serve(adminLn) }()
-	log.Printf("goproxyd %s: proxy on %s:%d, admin on %s:%d, accounts=%d, poll=%ds tray=%v",
-		Version, cfg.Settings.ProxyBind, cfg.Settings.ProxyPort, cfg.Settings.AdminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec, cfg.Settings.TrayEnabledResolved())
+	log.Printf("goproxyd %s: proxy on %s:%d, admin on %s:%d, accounts=%d, poll=%ds",
+		Version, proxyBind, cfg.Settings.ProxyPort, adminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec)
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// Retention: expired request records and captured bodies are pruned hourly,
+	// even when no traffic arrives (the window comes from settings; see
+	// bodiesRetentionHours).
+	st.StartRetention(ctx, time.Hour)
+	// Usage totals and state are written by the flusher (every 30 minutes in
+	// low-write mode); Close writes everything at a clean stop.
+	st.StartFlusher(ctx)
 	// Desktop notification when the cache guard stops a session
 	// (settings.notifications, default on; best effort via notify-send).
 	go notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() }).Watch(ctx, bus)
@@ -453,7 +653,6 @@ func run() error {
 		}
 	}
 
-	trayCtl.Stop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = proxyHTTP.Shutdown(shutdownCtx)
@@ -653,18 +852,143 @@ func applySBCCacheCaps(cfg *config.Config) {
 		return
 	}
 	// Only cap when at default — an operator who set 128MB explicitly keeps it.
-	if cfg.Settings.ResponseCacheMaxMB == 0 || cfg.Settings.ResponseCacheMaxMB == config.DefaultResponseCacheMaxMB {
-		cfg.Settings.ResponseCacheMaxMB = 16
-		log.Printf("goproxyd: SBC cache cap — ResponseCacheMaxMB 64→16 MiB (low-RAM mode)")
-	}
 	if cfg.Settings.ReplayMaxBodiesMB == 0 || cfg.Settings.ReplayMaxBodiesMB == config.DefaultReplayMaxBodiesMB {
 		cfg.Settings.ReplayMaxBodiesMB = 16
 		log.Printf("goproxyd: SBC cache cap — ReplayMaxBodiesMB 64→16 MiB (low-RAM mode)")
 	}
 }
 
-// saveState persists the non-secret snapshot after quota changes.
+// restoreAccountState applies a loaded state.json to the registry. It is the
+// read side of saveState: both map store.StateAccount <-> accounts.SnapshotAccount.
+// consoleAdminURL is the admin UI address opencode shows for approving a
+// sign-in: the host name of the request (or of settings.opencode.publicURL)
+// with the admin listener's port, over http.
+func consoleAdminURL(s config.Settings, r *http.Request) string {
+	host := console.RequestHostName(r)
+	if pu := s.Opencode.Resolved().PublicURL; pu != "" {
+		if u, err := url.Parse(pu); err == nil && u.Hostname() != "" {
+			host = u.Hostname()
+		}
+	}
+	port := s.AdminPort
+	if port <= 0 {
+		port = config.DefaultAdminPort
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// machineOpencodeServer is the sign-in address opencode on a remote PC uses:
+// settings.opencode.publicURL when set, else this host's LAN address with the
+// proxy port (the proxy bind when it is a concrete address and no LAN address
+// is found), plus /console. It is empty when no address is known.
+func machineOpencodeServer(s config.Settings, pc net.IP) string {
+	if base := s.Opencode.Resolved().PublicURL; base != "" {
+		return base + "/console"
+	}
+	port := s.ProxyPort
+	if port <= 0 {
+		port = config.DefaultProxyPort
+	}
+	bind := net.ParseIP(s.ProxyBind)
+	if s.ProxyBind == "" {
+		bind = net.ParseIP(config.DefaultProxyBind)
+	}
+	var host net.IP
+	switch {
+	case bind != nil && bind.IsLoopback():
+		// The proxy only listens on this computer: only the GoProxy host
+		// itself (added as a PC over loopback) can reach it.
+		if pc == nil || !pc.IsLoopback() {
+			return ""
+		}
+		host = bind
+	case bind != nil && !bind.IsUnspecified():
+		host = bind // listening on one address: the PC must use it
+	default:
+		host = localAddrToward(pc)
+		if host == nil {
+			if ip := net.ParseIP(lanIPv4()); ip != nil {
+				host = ip
+			}
+		}
+	}
+	if host == nil {
+		return ""
+	}
+	return "http://" + net.JoinHostPort(host.String(), strconv.Itoa(port)) + "/console"
+}
+
+// localAddrToward returns this host's address on the route to ip: the one a
+// PC at ip reaches GoProxy on. A UDP "connect" picks the route without
+// sending anything.
+func localAddrToward(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	conn, err := net.Dial("udp", net.JoinHostPort(ip.String(), "9"))
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = conn.Close() }()
+	if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && !ua.IP.IsUnspecified() {
+		return ua.IP
+	}
+	return nil
+}
+
+// lanIPv4 returns the first non-loopback, non-link-local IPv4 address of this
+// host, or "" when there is none.
+func lanIPv4() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip4 := ipn.IP.To4()
+		if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+			continue
+		}
+		return ip4.String()
+	}
+	return ""
+}
+
+func restoreAccountState(reg *accounts.Registry, snap store.StateSnapshot) {
+	restore := make([]accounts.SnapshotAccount, 0, len(snap.Accounts))
+	for _, a := range snap.Accounts {
+		restore = append(restore, accounts.SnapshotAccount{
+			ID: a.ID, Name: a.Name, Enabled: a.Enabled, Provider: a.Provider,
+			State: a.State, Quota: a.Quota,
+			CooldownUntil: a.CooldownUntil, CooldownManual: a.CooldownManual, CooldownLimit: a.CooldownLimit,
+			CooldownReason: a.CooldownReason, Invalid: a.Invalid, NoApiAccess: a.NoApiAccess,
+		})
+	}
+	reg.RestoreState(restore)
+}
+
+// saveState persists the non-secret snapshot at once. Used for changes the
+// owner makes (preferred account, kill switch) and at a clean stop.
 func saveState(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
+	if err := st.SaveState(stateSnapshot(reg, rtr)); err != nil {
+		log.Printf("goproxyd: save state: %v", err)
+	}
+}
+
+// saveStateThrottled records the snapshot for the next state write. Quota
+// polls and registry changes use it: in low-write mode the write waits up to
+// 30 minutes.
+func saveStateThrottled(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
+	if err := st.SaveStateThrottled(stateSnapshot(reg, rtr)); err != nil {
+		log.Printf("goproxyd: save state: %v", err)
+	}
+}
+
+// stateSnapshot builds the non-secret state the store writes.
+func stateSnapshot(reg *accounts.Registry, rtr *router.Router) store.StateSnapshot {
 	rs := rtr.Snapshot()
 	snaps := reg.SnapshotForState()
 	out := store.StateSnapshot{
@@ -676,11 +1000,26 @@ func saveState(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
 	for _, s := range snaps {
 		out.Accounts = append(out.Accounts, store.StateAccount{
 			ID: s.ID, Name: s.Name, Enabled: s.Enabled, Provider: s.Provider,
-			State: s.State, Quota: s.Quota, CooldownUntil: s.CooldownUntil, Invalid: s.Invalid,
-			CooldownReason: s.CooldownReason, NoApiAccess: s.NoApiAccess,
+			State: s.State, Quota: s.Quota,
+			CooldownUntil: s.CooldownUntil, CooldownManual: s.CooldownManual, CooldownLimit: s.CooldownLimit,
+			CooldownReason: s.CooldownReason, Invalid: s.Invalid, NoApiAccess: s.NoApiAccess,
 		})
 	}
-	if err := st.SaveState(out); err != nil {
-		log.Printf("goproxyd: save state: %v", err)
+	return out
+}
+
+// visionCapableRoute reports whether a route model accepts image input. The
+// route prefix selects the provider (commandcode/, opencode-go/, open-design/);
+// bare ids are OpenCode routes.
+func visionCapableRoute(route string) bool {
+	p := config.ProviderOpenCode
+	switch {
+	case strings.HasPrefix(route, "commandcode/"):
+		p, route = config.ProviderCommandCode, strings.TrimPrefix(route, "commandcode/")
+	case strings.HasPrefix(route, "open-design/"):
+		p, route = config.ProviderOpenDesign, strings.TrimPrefix(route, "open-design/")
+	case strings.HasPrefix(route, "opencode-go/"):
+		route = strings.TrimPrefix(route, "opencode-go/")
 	}
+	return config.VisionCapable(p, route)
 }

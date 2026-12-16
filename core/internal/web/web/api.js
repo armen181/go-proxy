@@ -1,4 +1,4 @@
-// GoProxy web UI — fetch wrapper (Bearer session) + SSE EventSource.
+// GoProxy web UI — fetch wrapper (Bearer session) + SSE EventSource (ticket).
 // Every /api/* call carries the session; 401 globally re-logs-in, network
 // failures surface the "core unreachable" state without dropping last data.
 (function () {
@@ -16,6 +16,9 @@
   // onUnauthorized is wired by app.js at boot; onUnreachable too.
   api.onUnauthorized = function () {};
   api.onUnreachable = function () {};
+  // Called when an API call comes back 403 "password change required" (the
+  // session was created with a first-run or default password).
+  api.onPasswordChangeRequired = function () {};
 
   function session() { return api.getSession(); }
 
@@ -48,17 +51,27 @@
     return fetch(url, init).then(function (res) {
       if (res.status === 401) {
         // Login/logout handle their own 401s; the global handler is for
-        // authenticated calls whose session expired mid-session.
-        if (!opts || !opts.quiet) api.onUnauthorized();
-        var e401 = new Error('unauthorized');
-        e401.status = 401; // lets the catch below distinguish auth errors
-        throw e401;
+        // authenticated calls whose session expired mid-session. The body is
+        // kept on the error: some 401s explain what is missing (for example
+        // "password required" before a re-check).
+        return res.text().then(function (text) {
+          var body401 = null;
+          if (text) { try { body401 = JSON.parse(text); } catch (e) { body401 = null; } }
+          if (!opts || !opts.quiet) api.onUnauthorized();
+          var e401 = new Error('unauthorized');
+          e401.status = 401; // lets the catch below distinguish auth errors
+          e401.data = body401;
+          throw e401;
+        });
       }
       // Try JSON; fall back to raw text for non-JSON responses.
       return res.text().then(function (text) {
         var data = null;
         if (text) {
           try { data = JSON.parse(text); } catch (e) { data = text; }
+        }
+        if (res.status === 403 && data && data.error === 'password change required') {
+          api.onPasswordChangeRequired();
         }
         if (!res.ok) {
           var err = new Error('request failed: ' + res.status);
@@ -129,37 +142,74 @@
     });
   };
 
-  // sse — EventSource can't set headers, so the session rides in ?token=.
-  // Auto-reconnect is built into EventSource; readyState changes are what
-  // the live pill reflects.
+  // sse — EventSource cannot set headers, so the stream is opened with a
+  // single-use ticket (POST /api/auth/sse-ticket, 60 s lifetime) in ?ticket=.
+  // The browser re-uses the URL when it auto-reconnects, and a ticket works
+  // once, so a stream that ends CLOSED (its reconnect was refused) gets a
+  // fresh ticket here. The returned handle has close() and a readyState-like
+  // getter, which state.js uses in place of a raw EventSource.
   api.sse = {
     connect: function (path, onEvent, onStateChange) {
-      var tok = session();
-      if (!tok) return null;
-      var url = buildURL(path, { token: tok });
-      var es = new EventSource(url);
-      es.onopen = function () {
-        if (onStateChange) onStateChange(es.readyState);
-      };
-      es.onerror = function () {
-        if (onStateChange) onStateChange(es.readyState);
-      };
-      es.onmessage = function (e) {
-        if (onEvent) onEvent('message', e.data);
-      };
-      // event: <name> frames are delivered to addEventListener handlers.
-      if (onEvent) {
-        es.addEventListener('state', function (e) { onEvent('state', e.data); });
-        es.addEventListener('request.done', function (e) { onEvent('request.done', e.data); });
-        es.addEventListener('quota.updated', function (e) { onEvent('quota.updated', e.data); });
-        es.addEventListener('account.state', function (e) { onEvent('account.state', e.data); });
-        es.addEventListener('route.changed', function (e) { onEvent('route.changed', e.data); });
-        es.addEventListener('config.changed', function (e) { onEvent('config.changed', e.data); });
-        es.addEventListener('models.refreshed', function (e) { onEvent('models.refreshed', e.data); });
-        es.addEventListener('all.limited', function (e) { onEvent('all.limited', e.data); });
-        es.addEventListener('cache.blocked', function (e) { onEvent('cache.blocked', e.data); });
+      if (!session()) return null;
+      var closed = false;
+      var es = null;
+      var timer = null;
+      var names = ['state', 'request.done', 'quota.updated', 'account.state', 'route.changed',
+        'config.changed', 'models.refreshed', 'all.limited', 'cache.blocked', 'opencode.signin.pending', 'machine.updated', 'machine.job', 'group.changed'];
+
+      function schedule(ms) {
+        if (closed) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(open, ms);
       }
-      return es;
+
+      function wire(src) {
+        src.onopen = function () {
+          if (onStateChange) onStateChange(src.readyState);
+        };
+        src.onerror = function () {
+          if (onStateChange) onStateChange(src.readyState);
+          if (src.readyState === EventSource.CLOSED && !closed) {
+            // Refused (expired or used ticket): mint a new one.
+            src.close();
+            es = null;
+            schedule(1000);
+          }
+        };
+        src.onmessage = function (e) {
+          if (onEvent) onEvent('message', e.data);
+        };
+        names.forEach(function (name) {
+          src.addEventListener(name, function (e) { if (onEvent) onEvent(name, e.data); });
+        });
+      }
+
+      function open() {
+        if (closed) return;
+        api.post('/api/auth/sse-ticket', {}, { quiet: true }).then(function (res) {
+          if (closed) return;
+          if (!res || !res.ticket) throw new Error('no stream ticket');
+          es = new EventSource(buildURL(path, { ticket: res.ticket }));
+          wire(es);
+        }).catch(function () {
+          if (closed) return;
+          if (onStateChange) onStateChange(EventSource.CLOSED);
+          schedule(3000);
+        });
+      }
+
+      open();
+      return {
+        close: function () {
+          closed = true;
+          if (timer) clearTimeout(timer);
+          if (es) es.close();
+          es = null;
+        },
+        get readyState() {
+          return es ? es.readyState : EventSource.CONNECTING;
+        }
+      };
     }
   };
 

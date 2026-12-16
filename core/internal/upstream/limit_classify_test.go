@@ -116,3 +116,14 @@ func TestParseResetTimeWithoutPreposition(t *testing.T) {
 		t.Fatalf("got %v %v", got, ok)
 	}
 }
+
+// String names the kind in test diagnostics (fmt uses it for %v).
+func (k LimitKind) String() string {
+	switch k {
+	case LimitRate:
+		return "rate"
+	case LimitQuota:
+		return "quota"
+	}
+	return "none"
+}

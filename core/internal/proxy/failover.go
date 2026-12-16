@@ -1,0 +1,585 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/quota"
+	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/upstream"
+)
+
+// attemptVerdict is the classification of one failed upstream attempt. Its
+// flags are independent: one error can be several things at once (an
+// Open-Design plan gate that also says "quota exhausted" is both). The
+// failover loop reads them in a fixed order, so a flag that is set but
+// not acted on (for example PlanGatedOD with no further candidate) falls
+// through to the next check exactly as before.
+type attemptVerdict struct {
+	// PlanGatedOD: the Open-Design per-model plan gate. Fails over without
+	// benching the account (Task 18).
+	PlanGatedOD bool
+	// Limit: the account is out of quota or rate-limited (benched).
+	Limit upstream.LimitKind
+	// ModelNotFound: this provider does not carry the model. A fallback
+	// provider answering this is skipped without a bench.
+	ModelNotFound bool
+	// Auth: the upstream rejected the account key (401 / AuthError).
+	Auth bool
+	// CommandPlanGated: the Command Code gateway's plan-gate answer.
+	CommandPlanGated bool
+	// ServerError: any 5xx status (the generic retry budget applies).
+	ServerError bool
+}
+
+// classifyAttempt parses a pre-stream error response for the provider that
+// served it and classifies it. It is pure: it has no side effects. The
+// caller still owns the side effects (the Command Code entitlement memory,
+// benching, invalidation, events).
+func classifyAttempt(kind config.ProviderKind, resp *http.Response, errBody []byte) (attemptVerdict, *upstream.Error) {
+	b := backendFor(kind)
+	uerr := b.Classify(resp, errBody)
+	gate := b.PlanGate(uerr)
+	return attemptVerdict{
+		PlanGatedOD:      gate == gateOpenDesignModel,
+		Limit:            upstream.ClassifyLimit(uerr),
+		ModelNotFound:    upstream.IsModelNotFound(uerr),
+		Auth:             uerr.IsAuthError(),
+		CommandPlanGated: gate == gateCommandEntitlement,
+		ServerError:      resp.StatusCode >= http.StatusInternalServerError,
+	}, uerr
+}
+
+// retryClassMax is the max extra attempts per PROVIDER for the generic
+// 5xx / network-failure class (Section 5.2: "up to 2 extra attempts"). After
+// 1+retryClassMax such failures a provider's remaining accounts are skipped
+// for this request (they usually share the outage), but the request moves on
+// to the next provider instead of stopping.
+const retryClassMax = 2
+
+// forwardWithRetryMethod runs the retry state machine across the candidate
+// chain and returns the final response status, the account used, the last
+// error (if any) and any parsed token usage. The method is the client's
+// (inference is POST; /v1/usage is GET; replays reuse the captured method).
+func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind) (int, string, error, store.Tokens) {
+	var lastErr error
+	// classFails counts 5xx / network failures per provider for this request.
+	classFails := map[config.ProviderKind]int{}
+	overBudget := func(p config.ProviderKind) bool { return classFails[p] > retryClassMax }
+
+	// finishSuccess relays a successful upstream response to the client
+	// (responses↔chat translation, passive rate-limit harvesting) and returns
+	// the lifecycle result. Shared by the first attempt and the open-design
+	// reasoning-effort repair retry below.
+	finishSuccess := func(resp *http.Response, acctID string, acct *accounts.Account) (int, string, error, store.Tokens) {
+		// Passive rate-limit harvesting: providers report remaining quota on
+		// every response — when a counter is exhausted with a known reset,
+		// cool the account down without waiting for the next poll or a 429
+		// (zero extra requests).
+		s.harvestRateLimits(acctID, resp.Header)
+		// A responses→chat auto-translation must be undone downstream: the
+		// client speaks responses and cannot parse a chat reply. Opencode
+		// accounts convert directly; Command Code accounts go through the
+		// gateway first and then back to responses (pipeCommandAsResponses).
+		if translatedToChat {
+			if backendFor(acct.Provider).GatewayReply() {
+				tokens := s.pipeCommandAsResponses(w, resp, requestIsStreaming(body), model)
+				return resp.StatusCode, acctID, nil, tokens
+			}
+			tokens := s.pipeChatAsResponses(w, resp, requestIsStreaming(body), model)
+			return resp.StatusCode, acctID, nil, tokens
+		}
+		// A chat→responses auto-translation (muse-spark) must be undone the
+		// same way: the client speaks chat. Command Code replies come back
+		// in the gateway shape, so they are rendered as responses first
+		// (buffered) and then re-read as chat.
+		if translatedToResponses {
+			if backendFor(acct.Provider).GatewayReply() {
+				buf := &bufferedResponse{}
+				s.pipeCommandAsResponses(buf, resp, requestIsStreaming(body), model)
+				status := buf.status
+				if status == 0 {
+					status = http.StatusOK
+				}
+				replay := &http.Response{
+					StatusCode: status,
+					Header:     buf.Header(),
+					Body:       io.NopCloser(strings.NewReader(buf.body.String())),
+				}
+				tokens := s.pipeResponsesAsChat(w, replay, requestIsStreaming(body), model)
+				return resp.StatusCode, acctID, nil, tokens
+			}
+			tokens := s.pipeResponsesAsChat(w, resp, requestIsStreaming(body), model)
+			return resp.StatusCode, acctID, nil, tokens
+		}
+		// A responses-protocol model served by the Command Code gateway: the
+		// request was translated to the chat envelope per account, so the
+		// NDJSON reply must come back in the responses shape.
+		if path == "/v1/responses" && backendFor(acct.Provider).GatewayReply() {
+			tokens := s.pipeCommandAsResponses(w, resp, requestIsStreaming(body), model)
+			return resp.StatusCode, acctID, nil, tokens
+		}
+		tokens, copyErr := s.pipeResponse(w, resp, backendFor(acct.Provider).GatewayReply(), requestIsStreaming(body), model)
+		if copyErr != nil && ctx.Err() != nil {
+			copyErr = errClientLeft
+		}
+		return resp.StatusCode, acctID, copyErr, tokens
+	}
+
+	// sawLimit records that at least one candidate was skipped or benched for a
+	// quota/rate limit: when the chain runs out, the client gets one clear
+	// "all accounts exhausted" error instead of a raw upstream limit body.
+	sawLimit := false
+	lastAcct := ""
+	// An account already benched anywhere in the chain counts: the chain is
+	// rotated so the router's pick leads, so a benched pinned account may
+	// only come up after the fallback accounts have answered.
+	for _, id := range candidates {
+		if a, ok := s.opts.Accounts.Get(id); ok && a.Enabled && !a.Invalid && time.Now().Before(a.CooldownUntil) {
+			sawLimit = true
+			break
+		}
+	}
+	// home is the provider the request is pinned to (/open-design/v1,
+	// /opencode-go/v1, /commandcode/v1; "" for unpinned ids). It comes from
+	// the route, never from the chain order: once the pinned account is
+	// benched, the chain leads with a fallback-tier account. Accounts of other
+	// providers form the fallback tier (router: crossProviderFailover).
+	//
+	// canServe filters what a provider cannot carry: the Command Code gateway
+	// converter speaks OpenAI chat only, so an Anthropic /v1/messages request
+	// never goes to it unless the client pinned Command Code itself.
+	canServe := func(a accounts.Account) bool {
+		if !backendFor(a.Provider).Accepts(path, home == a.Provider) {
+			return false
+		}
+		// A provider whose catalog says the model is not served over this
+		// endpoint at all (Unsupported) is skipped, never dispatched to.
+		_, err := config.ProtocolFor(a.Provider, model, path)
+		return !errors.Is(err, config.ErrUnsupportedProtocol)
+	}
+	// hasMore reports whether a later candidate can still be tried now. The
+	// router snapshot may lag the registry by a moment, so eligibility is
+	// re-checked against the live registry here.
+	hasMore := func(i int) bool {
+		for _, id := range candidates[i+1:] {
+			if a, ok := s.opts.Accounts.Get(id); ok && eligibleForFailover(a, time.Now()) && canServe(a) && !overBudget(a.Provider) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// exhausted writes the one clear all-accounts-limited reply (never the
+	// raw upstream body) and publishes the same all.limited event the router
+	// path emits. Used when the chain runs out after a limit was seen, even
+	// when the last candidate's own error is a non-limit one (e.g. 401).
+	exhausted := func() (int, string, error, store.Tokens) {
+		e := s.opts.Router.ExhaustedError(model, candidates)
+		if s.opts.Bus != nil {
+			s.opts.Bus.Publish(Event{
+				Type:    EventAllLimited,
+				Message: "all accounts limited: " + e.Message,
+				Request: &store.RequestRecord{Model: model},
+			})
+		}
+		writeSynthesizedLimit(w, e)
+		return e.StatusCode, lastAcct, e, store.Tokens{}
+	}
+
+	for i, acctID := range candidates {
+		// The client went away (cancel or disconnect): nothing left to
+		// deliver, so no further account is tried and nothing is written.
+		if ctx.Err() != nil {
+			return clientCanceled(acctID)
+		}
+		acct, ok := s.opts.Accounts.Get(acctID)
+		if !ok {
+			continue
+		}
+		// Never send to a disabled, invalid or benched account: a benched
+		// one already said it is out of quota (or rate-limited) until its
+		// reset, and asking again only wastes a round-trip.
+		if !eligibleForFailover(acct, time.Now()) {
+			if time.Now().Before(acct.CooldownUntil) {
+				sawLimit = true
+			}
+			continue
+		}
+		if !canServe(acct) || overBudget(acct.Provider) {
+			continue
+		}
+		lastAcct = acctID
+		// Open-Design backends accept a narrower reasoning-effort vocabulary
+		// than clients speak; apply the known per-model mappings before
+		// forwarding (see open_design_reasoning.go).
+		sendBody := body
+		// OpenCode and Open-Design ids are bare ("deepseek-v4.1-flash"); a
+		// vendor-prefixed Command Code slug ("deepseek/deepseek-v4.1-flash")
+		// falling back to them is sent under its bare name. Command Code maps
+		// bare ids to its slugs itself (mapModelToCommandSlug).
+		sendBody = backendFor(acct.Provider).WireBody(sendBody)
+		if nb, action := backendFor(acct.Provider).Normalize(model, sendBody); action != "" {
+			s.logf("open-design reasoning effort for %s: %s", model, action)
+			sendBody = nb
+		}
+		// OpenCode's Anthropic endpoint authenticates with x-api-key +
+		// anthropic-version, whatever route the request came in on (an
+		// /open-design/v1/messages request falling back to OpenCode arrives
+		// with the Bearer style).
+		acctStyle := backendFor(acct.Provider).StyleFor(path, style)
+		resp, err := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
+		if err != nil {
+			// A canceled client is not an account failure: no failover, no
+			// cooldown, no 502 written to a connection that is gone.
+			if ctx.Err() != nil {
+				return clientCanceled(acctID)
+			}
+			// A malformed client body is not an upstream failure: it does not
+			// depend on the account, so failover cannot help and a 502 would
+			// blame the upstream for the client's bytes. Report it as the 400
+			// it is, without retrying.
+			if errors.Is(err, upstream.ErrMalformedBody) {
+				writeMalformedBody(w, err)
+				return http.StatusBadRequest, acctID, err, store.Tokens{}
+			}
+			// Tunnel down: fail closed on this account and move on. It is not
+			// a transport retry, so the class-retry budget is untouched.
+			if errors.Is(err, errEgressUnavailable) {
+				lastErr = err
+				if hasMore(i) {
+					continue
+				}
+				writeBadGateway(w, err)
+				return http.StatusBadGateway, acctID, err, store.Tokens{}
+			}
+			// Network-level failure: treat like 5xx.
+			lastErr = err
+			classFails[acct.Provider]++
+			if hasMore(i) {
+				continue
+			}
+			writeBadGateway(w, err)
+			return http.StatusBadGateway, acctID, err, store.Tokens{}
+		}
+
+		// Success (or stream): pass through, no further retries.
+		if resp.StatusCode < 400 {
+			return finishSuccess(resp, acctID, &acct)
+		}
+
+		// Pre-stream error: parse and classify.
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		// Open-Design rejects effort values its models do not know with a 400
+		// enumerating the accepted set; rewrite the effort (alias xhigh→max
+		// when possible, else drop it) and retry the SAME account once.
+		// Bounded: at most one repair per candidate.
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
+			if repaired, action, ok := backendFor(acct.Provider).Repair(sendBody, errBody); ok {
+				s.logf("open-design reasoning effort repair for %s: %s (retrying once)", model, action)
+				if resp2, err2 := s.forwardWithTransportRetry(ctx, &acct, repaired, path, method, style); err2 == nil {
+					resp = resp2
+					if resp.StatusCode < 400 {
+						return finishSuccess(resp, acctID, &acct)
+					}
+					errBody, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+					_ = resp.Body.Close()
+				}
+			}
+		}
+		v, uerr := classifyAttempt(acct.Provider, resp, errBody)
+		// A 403 with the plan-gate shape ("upgrade_required" / "Your Go
+		// plan doesn't include API access") is the gateway's honest
+		// entitlement answer: remember it so the UI surfaces the account
+		// as "no API access" and later requests can short-circuit.
+		if v.CommandPlanGated && s.opts.Command != nil && resp.StatusCode == http.StatusForbidden {
+			s.opts.Command.RememberNotEntitled(acct.Key)
+			s.opts.Accounts.MarkNoApiAccess(acctID)
+		}
+		lastErr = uerr
+
+		// Open-Design plan gate (tier_request_kind_not_entitled): this account
+		// may not serve THIS model. Move to the next account without a bench;
+		// the account is not flagged — it keeps serving every other model.
+		if v.PlanGatedOD {
+			s.logf("account %s is not entitled to %s; trying the next account", acctID, model)
+			if hasMore(i) {
+				continue
+			}
+		}
+
+		// Out of quota/balance or rate-limited: bench the account until its
+		// reset and send the SAME request to the next candidate. The client
+		// never sees the limit while another account can serve it.
+		if kind := v.Limit; kind != upstream.LimitNone {
+			until := benchUntil(uerr, acct, kind, time.Now())
+			reason := "rate limited"
+			var limitName quota.WindowName
+			if kind == upstream.LimitQuota {
+				reason = "quota exhausted"
+				if name, named := limitWindowFor(uerr); named {
+					limitName = name
+				}
+			}
+			s.opts.Accounts.MarkBenched(acctID, until, limitName, reason)
+			s.logf("account %s %s (HTTP %d): benched until %s, failing over", acctID, reason, resp.StatusCode, until.UTC().Format(time.RFC3339))
+			if s.opts.Bus != nil {
+				s.opts.Bus.Publish(Event{
+					Type: EventAccountState, AccountID: acctID, State: "rate-limited",
+					Message: fmt.Sprintf("%s: benched until %s", reason, until.UTC().Format(time.RFC3339)),
+				})
+			}
+			if s.opts.Poller != nil {
+				s.opts.Poller.Trigger(acctID)
+			}
+			sawLimit = true
+			continue
+		}
+
+		// A fallback provider that does not carry this model is skipped
+		// without a bench: the account itself is fine. When it was the last
+		// option after limits, the client gets the clear all-exhausted
+		// message (the model does exist on the pinned provider).
+		if acct.Provider != home && v.ModelNotFound && (hasMore(i) || sawLimit) {
+			s.logf("account %s (%s) does not serve %s; trying the next provider", acctID, acct.Provider, model)
+			continue
+		}
+
+		switch {
+		case v.Auth:
+			s.opts.Accounts.MarkInvalid(acctID, uerr.Message)
+			if s.opts.Bus != nil {
+				s.opts.Bus.Publish(Event{
+					Type: EventAccountState, AccountID: acctID, State: "invalid",
+					Message: "AuthError: account key rejected by upstream",
+				})
+			}
+			if hasMore(i) {
+				continue
+			}
+			if sawLimit {
+				return exhausted()
+			}
+			writeUpstreamError(w, resp, uerr, errBody)
+			return resp.StatusCode, acctID, uerr, store.Tokens{}
+
+		case v.CommandPlanGated:
+			// The gateway says this account's plan has no API access: it can
+			// never serve /alpha/generate, so fail over to the next candidate
+			// (the entitlement was already remembered above). All candidates
+			// plan-gated → pass the last 403 through.
+			if hasMore(i) {
+				continue
+			}
+			if sawLimit {
+				return exhausted()
+			}
+			writeUpstreamError(w, resp, uerr, errBody)
+			return resp.StatusCode, acctID, uerr, store.Tokens{}
+
+		default:
+			// Generic 5xx: try the next account; a provider that keeps failing
+			// is skipped (retryClassMax), the next provider is still tried.
+			if v.ServerError {
+				classFails[acct.Provider]++
+				if hasMore(i) {
+					continue
+				}
+			}
+			if sawLimit {
+				return exhausted()
+			}
+			writeUpstreamError(w, resp, uerr, errBody)
+			return resp.StatusCode, acctID, uerr, store.Tokens{}
+		}
+	}
+
+	// The chain ran out after quota/rate limits (or every remaining account
+	// was already benched): one clear message naming when the first account
+	// comes back — never the raw upstream limit body.
+	if sawLimit {
+		return exhausted()
+	}
+
+	// Unreachable when candidates is non-empty; defensive. Guard against a nil
+	// lastErr (every candidate vanished via Accounts.Get between resolving the
+	// chain and forwarding) so writeBadGateway never dereferences nil.
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no eligible account candidates")
+	}
+	writeBadGateway(w, lastErr)
+	return http.StatusBadGateway, "", lastErr, store.Tokens{}
+}
+
+// harvestRateLimits reads the upstream's rate-limit headers from a successful
+// response and, when a quota counter is exhausted with a known reset time,
+// places the account in cooldown until then. This reacts to an exhausted
+// window faster than the interval poller and without spending an extra
+// request. The window is attributed to the 5-hour rolling window (the
+// shortest shared-plan window these headers describe); the next poll
+// reconciles the exact per-window state.
+func (s *Server) harvestRateLimits(acctID string, h http.Header) {
+	if s.opts.Accounts == nil {
+		return
+	}
+	info := upstream.ParseRateLimitHeaders(h)
+	if !info.HasData || !info.Exhausted || info.Reset.IsZero() {
+		return
+	}
+	if !info.Reset.After(time.Now()) {
+		return
+	}
+	// Empty window name: a transient cooldown. A per-minute counter must not
+	// mark the 5-hour window (or any window) exhausted; the poll decides that.
+	s.opts.Accounts.MarkCooldown(acctID, info.Reset, "")
+	if s.opts.Bus != nil {
+		s.opts.Bus.Publish(Event{
+			Type: EventAccountState, AccountID: acctID, State: "rate-limited",
+			Message: "rate-limit headers: cooldown until " + info.Reset.UTC().Format(time.RFC3339),
+		})
+	}
+	if s.opts.Poller != nil {
+		s.opts.Poller.Trigger(acctID)
+	}
+}
+
+// clientCanceled is the lifecycle result when the client went away mid-chain:
+// status 499 (client closed request), no response written, no account blamed.
+func clientCanceled(acctID string) (int, string, error, store.Tokens) {
+	return 499, acctID, errClientCanceled, store.Tokens{}
+}
+
+var errClientCanceled = errors.New("client canceled")
+
+// errClientLeft is recorded when the client closed the connection in the middle
+// of an answer: stopped by the user, or the client itself went away.
+var errClientLeft = errors.New("the client closed the connection before the answer ended")
+
+// isDialError reports whether err happened before a TCP connection to the
+// upstream existed (refused, unreachable, dial timeout). Only these are safe
+// to repeat against the same account; a reset or timeout after the request
+// was written is not.
+func isDialError(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// forwardWithTransportRetry issues the upstream request and retries the SAME
+// account up to twice, with a short backoff (250 ms, then 750 ms), but only
+// for dial-phase errors (isDialError): nothing was sent, so repeating is
+// safe. Any other transport error (reset, header timeout, egress down, client
+// cancel) returns at once so the failover chain decides. Every error returned
+// by doForwardMethod happens before any response bytes reach the client.
+func (s *Server) forwardWithTransportRetry(ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle) (*http.Response, error) {
+	resp, err := s.doForwardMethod(ctx, acct, body, path, method, style)
+	if err == nil || !isDialError(err) {
+		return resp, err
+	}
+	for _, backoff := range []time.Duration{250 * time.Millisecond, 750 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+		resp, err = s.doForwardMethod(ctx, acct, body, path, method, style)
+		if err == nil || !isDialError(err) {
+			return resp, err
+		}
+	}
+	return resp, err
+}
+
+// doForwardMethod is doForward with an explicit method (replays reuse the
+// captured method).
+func (s *Server) doForwardMethod(ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle) (*http.Response, error) {
+	req, err := backendFor(acct.Provider).NewRequest(s, ctx, acct, body, path, method, style)
+	if err != nil {
+		return nil, err
+	}
+	return s.send(req, acct)
+}
+
+// limitWindowFor returns the quota window a usage-limit error is attributed
+// to: the window it names, or the monthly default for an unnamed usage limit
+// (the same attribution the failover loop applies when it marks the window).
+func limitWindowFor(e *upstream.Error) (quota.WindowName, bool) {
+	if e.LimitName != "" || e.IsUsageLimit() {
+		return quotaWindowName(e.LimitName), true
+	}
+	return "", false
+}
+
+// quotaWindowName maps an upstream limitName to a quota.WindowName.
+func quotaWindowName(name string) quota.WindowName {
+	switch name {
+	case "rolling":
+		return quota.WindowRolling
+	case "weekly":
+		return quota.WindowWeekly
+	default:
+		return quota.WindowMonthly
+	}
+}
+
+// eligibleForFailover reports whether acct may be sent a request right now: enabled,
+// key not rejected, and not benched. It deliberately ignores the usage
+// threshold — over-threshold accounts are the router's best-effort tier.
+func eligibleForFailover(acct accounts.Account, now time.Time) bool {
+	return acct.Enabled && !acct.Invalid && !now.Before(acct.CooldownUntil)
+}
+
+// maxBench caps any bench: a stated reset months away is more likely bogus
+// (or echoed text) than real, and an over-long bench is invisible downtime.
+const maxBench = 35 * 24 * time.Hour
+
+// benchUntil decides how long an account that answered with a quota or rate
+// limit stays out of rotation. In order: the reset time the provider states
+// in the error ("quota resets at <RFC3339>"), Retry-After, the account's own
+// quota reset (authoritative providers only), else 1h for an exhausted quota
+// and 60s for a rate limit.
+func benchUntil(e *upstream.Error, acct accounts.Account, kind upstream.LimitKind, now time.Time) time.Time {
+	until := benchUntilUncapped(e, acct, kind, now)
+	if limit := now.Add(maxBench); until.After(limit) {
+		return limit
+	}
+	return until
+}
+
+func benchUntilUncapped(e *upstream.Error, acct accounts.Account, kind upstream.LimitKind, now time.Time) time.Time {
+	for _, src := range []string{e.Message, e.Raw} {
+		if t, ok := upstream.ParseResetTime(src); ok && t.After(now) {
+			return t
+		}
+	}
+	if e.RetryAfterSecs > 0 {
+		return now.Add(time.Duration(e.RetryAfterSecs) * time.Second)
+	}
+	if kind == upstream.LimitQuota && !acct.QuotaAdvisory && !acct.Quota.Advisory {
+		// A usage-limit error names the window it hit: the bench follows that
+		// window's reset, not the soonest reset of any window.
+		if name, named := limitWindowFor(e); named {
+			if t := acct.Quota.ResetFor(name); t.After(now) {
+				return t
+			}
+		} else if t := acct.Quota.EarliestReset(); t.After(now) {
+			return t
+		}
+	}
+	if kind == upstream.LimitQuota {
+		return now.Add(time.Hour)
+	}
+	return now.Add(60 * time.Second)
+}
