@@ -70,6 +70,7 @@ type HourLog struct {
 	needNL     bool // the file ends in a torn line: start a new line before appending
 	flushEvery time.Duration
 	lastFlush  time.Time
+	write      func(f *os.File, b []byte) (int, error) // tests only; nil writes to f
 }
 
 // hoursFlushNormal and hoursFlushLowWrite bound how often the flusher appends
@@ -294,9 +295,23 @@ func (h *HourLog) flushLocked(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	_, werr := f.Write(buf.Bytes())
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	write := h.write
+	if write == nil {
+		write = func(f *os.File, b []byte) (int, error) { return f.Write(b) }
+	}
+	_, werr := write(f, buf.Bytes())
 	if werr == nil {
 		werr = f.Sync()
+	}
+	if werr != nil {
+		// Take back what landed: the next flush writes all of it again, and
+		// loading sums the lines.
+		_ = f.Truncate(fi.Size())
 	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
@@ -369,7 +384,14 @@ func (h *HourLog) residual(since time.Time, held map[HourKey]HourValue) []Reques
 		if !since.IsZero() && !start.Add(time.Hour).After(since) {
 			continue
 		}
-		out = append(out, summaryRecords(key, row.minus(held[key]))...)
+		for _, r := range summaryRecords(key, row.minus(held[key])) {
+			// An hour that began before the window is shown at its start, so
+			// that the statistics, which filter by time, keep it.
+			if r.Time.Before(since) {
+				r.Time = since.UTC()
+			}
+			out = append(out, r)
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
 	return out
@@ -386,6 +408,7 @@ func summaryRecords(key HourKey, d HourValue) []RequestRecord {
 	base := RequestRecord{
 		Time: time.Unix(key.Hour, 0).UTC(), Model: key.Model, AccountID: key.AccountID,
 		Provider: key.Provider, UserID: key.UserID, UserName: key.UserName, hourly: true,
+		hourEnd: time.Unix(key.Hour, 0).UTC().Add(time.Hour),
 	}
 	tok := Tokens{Input: int(d.Input), Output: int(d.Output), Cached: int(d.CacheRead),
 		CacheWrite: int(d.CacheWrite), Total: int(d.Input + d.Output)}

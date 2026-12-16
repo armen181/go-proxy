@@ -57,7 +57,7 @@ func inWindow(rec *RequestRecord, accountID string, from, to time.Time) bool {
 		return false
 	}
 	if rec.hourly {
-		return rec.Time.Add(time.Hour).After(from) && !rec.Time.After(to)
+		return rec.hourEnd.After(from) && !rec.Time.After(to)
 	}
 	return !rec.Time.Before(from) && !rec.Time.After(to)
 }

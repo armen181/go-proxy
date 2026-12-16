@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -385,4 +386,80 @@ func TestHourLogConcurrentAddAndFlushLosesNothing(t *testing.T) {
 	}
 	defer s2.Close()
 	requireSameTotals(t, BuildStatsQuery(recs, StatsQuery{}), BuildStatsQuery(s2.History(), StatsQuery{}))
+}
+
+// "Last 30 minutes" right after a restart: the hour that overlaps the window
+// is on the page in the totals, per user, in the chart and in the user series.
+func TestStatisticsKeepTheOverlappingHour(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetMode(StorageMode{LowWrite: true, RequestsBytes: 1 << 20, BodiesBytes: 1 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	hour := time.Now().UTC().Truncate(time.Hour)
+	for i := range 4 {
+		_ = st.RecordRequest(RequestRecord{Time: hour.Add(time.Duration(i) * time.Second), UserID: "u", UserName: "U", AccountID: "a", Provider: "p", Model: "m", Status: 200, Tokens: Tokens{Input: 10, Output: 5}})
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = New(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	since := hour.Add(20 * time.Minute)
+	recs := st.HistorySince(since)
+	stats := BuildStatsQuery(recs, StatsQuery{Since: since})
+	if stats.TotalRequests != 4 || stats.TotalTokensIn != 40 || stats.PerUser["u"] == nil || stats.PerUser["u"].Requests != 4 {
+		t.Errorf("totals = %d requests, %d in, user %+v; want 4, 40, 4", stats.TotalRequests, stats.TotalTokensIn, stats.PerUser["u"])
+	}
+	n := 0
+	for _, b := range BuildSeries(recs, SeriesQuery{Since: since, Until: hour.Add(time.Hour), Bucket: 5 * time.Minute}).Buckets {
+		n += b.Requests
+	}
+	if n != 4 {
+		t.Errorf("chart shows %d requests, want 4", n)
+	}
+	n = 0
+	for _, b := range BuildUserTimeSeries(recs, since, "u", "", time.Hour).Buckets {
+		n += b.Requests
+	}
+	if n != 4 {
+		t.Errorf("user series shows %d requests, want 4", n)
+	}
+}
+
+// A write that fails half way is taken back, so the retry counts nothing twice.
+func TestHoursFailedWriteIsNotCountedTwice(t *testing.T) {
+	path := filepath.Join(t.TempDir(), hoursFileName)
+	h, err := openHourLog(path, func() []RequestRecord { return nil }, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.add(RequestRecord{Time: time.Now(), UserID: "u", Status: 200})
+	h.write = func(f *os.File, b []byte) (int, error) {
+		n, _ := f.Write(b) // everything lands, then the disk reports an error
+		return n, errors.New("no space left on device")
+	}
+	if h.Flush() == nil {
+		t.Fatal("the failed write was not reported")
+	}
+	h.write = nil
+	if err := h.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := openHourLog(path, func() []RequestRecord { return nil }, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := int64(0)
+	for _, v := range again.rows {
+		total += v.Requests
+	}
+	if total != 1 {
+		t.Errorf("%d requests on disk, want 1", total)
+	}
 }

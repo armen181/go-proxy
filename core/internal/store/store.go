@@ -152,6 +152,8 @@ type RequestRecord struct {
 	// hourly marks a summary record built from the hourly totals. It has no
 	// ID, latency or session, and is never stored.
 	hourly bool
+	// hourEnd is the end of the hour a summary record stands for.
+	hourEnd time.Time
 }
 
 // Requests is the number of requests the record stands for (Count, 0 = 1).
