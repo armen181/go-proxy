@@ -48,7 +48,7 @@ Commands:
   build [--vpn] [--platform P]  build the image for this machine or for P
                                 (--vpn: the variant with the Docker CLI)
   export <file> [--platform P]  build for P (default linux/arm64) and write a tar
-                                for "docker load -i <file>" (Raspberry Pi)
+                                for "docker load -i <file>" (ARM devices)
   import [dir]                  copy an existing setup (default ~/.config/goproxy)
                                 into docker/data; stop the old GoProxy first
   up [--vpn]                    start GoProxy in the background
@@ -169,7 +169,7 @@ cmd_export() {
     --build-arg "VERSION=$(version_string)" \
     --output "type=docker,dest=$out" "$ROOT_DIR"
   chmod 600 -- "$out"
-  info "done. On the Raspberry Pi: docker load -i $(basename -- "$out")"
+  info "done. On the ARM device: docker load -i $(basename -- "$out")"
 }
 
 cmd_import() {

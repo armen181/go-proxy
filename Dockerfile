@@ -40,7 +40,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 # What the runtime needs besides the binary. Prepared on the build machine's own
 # platform, because certificates, time zones and an empty folder are the same on
-# every CPU: the Raspberry Pi images then build without ARM emulation.
+# every CPU: the ARM images then build without ARM emulation.
 FROM --platform=$BUILDPLATFORM ${RUNTIME_IMAGE} AS rootfs
 RUN apk add --no-cache ca-certificates tzdata \
  && mkdir -p /out/etc/ssl /out/usr/share /out/data \

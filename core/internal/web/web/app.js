@@ -6157,7 +6157,7 @@
     // saved when. The server resolves lowWrite (absent = off, 200 MB).
     var lw = (s.lowWrite && typeof s.lowWrite === 'object') ? s.lowWrite : {};
     html += settingsCard('Low-write mode (SD card)', 'shield',
-      settingsSwitchRow('set-lowwrite', 'Low-write mode', 'Fewer writes to the SD card (Raspberry Pi, Docker). Applies at once.', !!lw.enabled) +
+      settingsSwitchRow('set-lowwrite', 'Low-write mode', 'Fewer writes to the SD card or disk. Applies at once.', !!lw.enabled) +
       '<div class="setting-row"><div class="setting-label">Memory for data kept in RAM (MB)<span class="setting-sub">32 to 200. Only used while low-write mode is on.</span></div>' +
       '<div class="setting-control"><input type="number" class="field-input num-input" id="set-lowwrite-mb" min="32" max="200" value="' + escapeHtml(String(lw.memoryMB || 200)) + '"></div></div>' +
       '<div class="lowwrite-list">' +

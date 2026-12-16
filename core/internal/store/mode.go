@@ -27,7 +27,7 @@ const (
 	lowWriteStateEvery = 30 * time.Minute
 	// flusherTick is how often StartFlusher checks what is due.
 	flusherTick = 5 * time.Second
-	// plausibleYear: a timestamp before it is treated as unknown (a Pi without
+	// plausibleYear: a timestamp before it is treated as unknown (a device without
 	// a clock reports 1970 or zero at boot).
 	plausibleYear = 2000
 )
@@ -312,7 +312,7 @@ func (l *RequestLog) setMode(on bool, memBytes int64) error {
 	return err
 }
 
-// gzipBytes compresses b (fast level: the Pi is slow, bodies are large).
+// gzipBytes compresses b (fast level: small devices are slow, bodies are large).
 func gzipBytes(b []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)

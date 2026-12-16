@@ -1,7 +1,7 @@
 // Package logbuf keeps the daemon log in memory: a bounded ring of lines that
 // an io.Writer (log.SetOutput) fills. Every line is kept; in quiet mode only
 // lines that look like warnings or errors also reach the real output (stderr),
-// so a Raspberry Pi SD card sees almost no log writes.
+// so an SD card sees almost no log writes.
 package logbuf
 
 import (

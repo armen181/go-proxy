@@ -5,8 +5,8 @@
 # see docs/docker.md ("Bridge network variant").
 #
 # Health check: none on purpose. Each check runs a command inside the container
-# and writes to the SD card or disk on a schedule; a Raspberry Pi should not do
-# that. Check the daemon with: docker/goproxy-docker.sh logs
+# and writes to the SD card or disk on a schedule, which wears
+# an SD card. Check the daemon with: docker/goproxy-docker.sh logs
 name: goproxy
 
 services:

@@ -1,40 +1,24 @@
-# GoProxy CI: Go core checks on Linux, cross-OS daemon builds, release files.
+# GoProxy checks. They run for a pull request only, and build no files.
 #
-#   * linux:    apt deps for the tray (ayatana-appindicator), `make check`
-#               (gofmt, go vet, golangci-lint, race tests, docs, version test),
-#               `go mod tidy -diff`, govulncheck, gitleaks, and the .deb package
-#               (build-deb.sh).
-#   * cross:    `go vet ./...` and `go build ./cmd/goproxyd` on windows-latest and
-#               macos-latest. The tray program and per-account netns are
-#               Linux-only; the daemon builds without them (see
-#               core/cmd/goproxy-tray and core/internal/vpn/netns_other.go).
-#   * release:  only on a pushed tag v*. Checks that the tag equals v<VERSION>
-#               (the VERSION file), then builds the Linux release files with
-#               scripts/release.sh --no-docker and uploads them as a workflow
-#               artifact. Nothing is published: a person creates the GitHub
-#               release from the artifact (see docs/runbook.md, "Release").
-#               Docker images are built by hand on a machine with docker.
+#   make check (gofmt, go vet, golangci-lint, race tests, docs, version rule),
+#   go mod tidy -diff, a compile check for Windows and macOS, govulncheck and
+#   gitleaks.
 #
-# Pushes to main and master and pull requests run linux and cross; a tag push
-# runs linux, cross and release.
+# A push to main or master starts nothing: the pull request before it was
+# checked. The release files are built by release.yml, for a version tag only.
 #
-# The Go version comes from core/go.mod (`go` directive); do not pin it here.
-# No secrets are used by the release job.
+# The Go version comes from core/go.mod; do not pin it here.
 
-name: CI
+name: checks
 
 on:
-  push:
-    branches: [main, master]
-    tags: ["v*"]
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  linux:
-    name: linux (make check)
+  checks:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -59,12 +43,20 @@ jobs:
         working-directory: core
         run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
 
-      - name: Make check (gofmt, vet, lint, race tests, docs)
+      - name: Make check
         run: make check
 
       - name: Go module tidy
         working-directory: core
         run: go mod tidy -diff
+
+      # The daemon is not released for these systems, but it should compile.
+      - name: Compile check for Windows and macOS
+        working-directory: core
+        run: |
+          for os in windows darwin; do
+            CGO_ENABLED=0 GOOS=$os go build -o /dev/null ./cmd/goproxyd
+          done
 
       - name: govulncheck
         run: |
@@ -75,90 +67,3 @@ jobs:
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build .deb
-        shell: bash
-        run: bash packaging/linux/build-deb.sh
-
-      - name: Upload .deb
-        uses: actions/upload-artifact@v4
-        with:
-          name: goproxy-linux-deb
-          path: packaging/linux/out/*.deb
-
-  cross:
-    name: ${{ matrix.os }} (daemon build)
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            core_bin: goproxyd.exe
-          - os: macos-latest
-            core_bin: goproxyd
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: core/go.mod
-          cache-dependency-path: core/go.sum
-
-      - name: Vet (this OS's build tags)
-        working-directory: core
-        run: go vet ./...
-
-      - name: Build daemon
-        working-directory: core
-        run: go build -trimpath -ldflags "-s -w" -o ${{ matrix.core_bin }} ./cmd/goproxyd
-
-      - name: Upload daemon artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: goproxy-${{ matrix.os }}-${{ matrix.core_bin }}
-          path: core/${{ matrix.core_bin }}
-
-  release:
-    name: release files (tags v* only)
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    steps:
-      - name: Checkout (full history, for the tag)
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Check that the tag is v<VERSION>
-        shell: bash
-        run: |
-          version="$(tr -d '[:space:]' < VERSION)"
-          tag="${GITHUB_REF_NAME}"
-          if [[ "$tag" != "v$version" ]]; then
-            echo "tag $tag does not match VERSION $version (expected v$version)" >&2
-            exit 1
-          fi
-          echo "tag $tag matches VERSION $version"
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: core/go.mod
-          cache-dependency-path: core/go.sum
-
-      - name: Build the Linux release files (no Docker)
-        shell: bash
-        run: bash scripts/release.sh --no-docker
-
-      - name: Upload release files
-        uses: actions/upload-artifact@v4
-        with:
-          name: goproxy-release-${{ github.ref_name }}
-          path: dist/*
-          if-no-files-found: error

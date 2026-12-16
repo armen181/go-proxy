@@ -277,7 +277,7 @@ type Settings struct {
 	// applied to all enabled accounts with distinct egress). Nil/absent =
 	// never configured → OFF. Enabled requires AuthUser/AuthPass.
 	GlobalVPN *GlobalVPNConfig `json:"globalVpn,omitempty"`
-	// LowWrite is the low-write mode for SD cards (Raspberry Pi): writes to
+	// LowWrite is the low-write mode for SD cards: writes to
 	// disk are batched and most data is kept in memory. Nil (absent) = off
 	// with the default memory size. See LowWriteSettings.
 	LowWrite *LowWriteSettings `json:"lowWrite,omitempty"`

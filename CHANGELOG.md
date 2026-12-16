@@ -156,8 +156,8 @@ First release, built with Go 1.27.5.
   the daemon log stay in memory (lost on restart) within a total of 32 to 200 MB.
 - The daemon log is kept in memory and shown in Settings → Log (newest 500 lines,
   `GET /api/logs`, web login or operator token only).
-- GoProxy runs as a container: `docker/goproxy-docker.sh up`. One image for PC and
-  Raspberry Pi. All state is in `docker/data`. See `docs/docker.md`.
+- GoProxy runs as a container: `docker/goproxy-docker.sh up`. Images for amd64,
+  arm64 and 32-bit ARM. All state is in `docker/data`. See `docs/docker.md`.
 - `goproxy-tray` is a standalone program (`--url`, `--token-file`). goproxyd does
   not start or stop it. Old `trayEnabled` values still load and do nothing.
   `goproxy.sh tray start|stop|autostart` manages it.

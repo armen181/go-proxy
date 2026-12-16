@@ -39,7 +39,7 @@ UI works in a desktop browser and on a phone.
 - **Phone.** The web UI has a phone layout with a tab bar at the bottom. You can
   add it to the home screen. A phone app can use the admin API with a device
   token.
-- **Low-write mode.** For SD cards (for example on a Raspberry Pi). Usage is
+- **Low-write mode.** For SD cards, as small ARM boards use them. Usage is
   saved every 30 minutes, and the request list and daemon log stay in memory.
   It is off by default.
 - **Smaller screenshots.** Optional. GoProxy can shrink screenshots before it
@@ -73,7 +73,7 @@ Each release has these files (see `docs/releases/`):
 
 | File | For |
 |---|---|
-| `goproxy_<version>_linux_amd64.tar.gz`, `_linux_arm64.tar.gz`, `_linux_armv7.tar.gz` | Linux programs |
+| `goproxy_<version>_linux_amd64.tar.gz`, `_linux_arm64.tar.gz`, `_linux_armv7.tar.gz` | Linux programs: 64-bit Intel/AMD, 64-bit ARM, 32-bit ARM |
 | `goproxy_<version>_amd64.deb` | Debian and Ubuntu (amd64) |
 | `goproxy_<version>_docker_amd64.tar.gz`, `_docker_arm64.tar.gz`, `_docker_armv7.tar.gz` | container images, for `docker load` |
 | `SHA256SUMS` | checksums |
@@ -103,7 +103,7 @@ goproxy autostart on      # start at login
 The tray program `goproxy-tray` in the package also needs `libgtk-3-0` and
 `libayatana-appindicator3-1`. GoProxy itself does not.
 
-**Container** on a PC or a Raspberry Pi. The archive above has the `docker/`
+**Container** (amd64, arm64 or armv7). The archive above has the `docker/`
 folder; run these in it:
 
 ```bash
@@ -194,7 +194,7 @@ private route described there.
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | guide for contributors and coding agents: layout, providers, endpoints |
 | [`docs/runbook.md`](docs/runbook.md) | build, run, flags, Remote PCs, MCP, smoke test |
-| [`docs/docker.md`](docs/docker.md) | running GoProxy in a container (PC and Raspberry Pi) |
+| [`docs/docker.md`](docs/docker.md) | running GoProxy in a container (amd64, arm64, 32-bit ARM) |
 | [`docs/API.md`](docs/API.md) | API for phone apps and scripts |
 | [`docs/architecture.md`](docs/architecture.md) | design (partly historical; see its status note) |
 | [`SECURITY.md`](SECURITY.md) | threat model, network exposure, secrets, reporting |
@@ -214,16 +214,19 @@ make check      # gofmt check, go vet, golangci-lint, race tests, docs check
 `make check` needs golangci-lint v2 (`PATH` or `~/go/bin`). The tests do not call
 provider APIs. They use `httptest` servers and recorded data in `core/testdata/`.
 
-The CI workflow (`.github/workflows/ci.yml`) runs the same checks on Linux, and
-it vets and builds the daemon on Windows and macOS.
+GitHub runs the same checks for a pull request (`.github/workflows/ci.yml`); this
+builds no files. The release files are built only when a version tag such as
+`v1.0.0` is pushed (`.github/workflows/release.yml`). A push to `main` starts
+nothing.
 
 ## Known limits
 
 Not tested yet, or tested only in part:
 
-- The Raspberry Pi container images have been built, but not run on a real Pi.
+- The arm64 and armv7 files (archives and container images) have been built, but
+  not run on a real device.
 - macOS as a Remote PC has not been tested.
-- The daemon has not been run on Windows or macOS. CI only compiles it there.
+- The daemon has not been run on Windows or macOS. It is only checked that it compiles.
 - The AppImage build (`packaging/linux/build-appimage.sh`) is best effort and has
   not been tested as a release file.
 - Remote PCs: Windows is not supported.

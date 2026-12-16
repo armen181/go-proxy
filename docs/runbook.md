@@ -554,7 +554,7 @@ after a key is deleted its requests give 401.
 
 ## 4b. Low-write mode and the daemon log
 
-Low-write mode keeps writes to the disk low, for an SD card (Raspberry Pi) or
+Low-write mode keeps writes to the disk low, for an SD card or
 any disk you do not want to wear. It is off by default. Turn it on in
 **Settings → Low-write mode (SD card)**, or with
 `PUT /api/settings {"lowWrite":{"enabled":true}}`. It applies at once, with no
@@ -665,8 +665,10 @@ Steps, in order:
    with a message when docker or buildx is missing) and `SHA256SUMS`.
    Check: `(cd dist && sha256sum -c SHA256SUMS)`.
 5. Check the amd64 archive: unpack it elsewhere, run `./goproxyd --version`.
-6. Push the tag: `git push origin v<version>`. The CI `release` job checks the tag
-   against `VERSION` and uploads the Linux files as a workflow artifact.
+6. Push the tag: `git push origin v<version>`. This starts `.github/workflows/release.yml`,
+   the only place where GitHub builds files: it checks the tag against `VERSION`, runs
+   the tests, builds the same files and keeps them as an artifact of that run. A push
+   to `main` builds nothing; a pull request runs the checks only (`ci.yml`).
 7. Publish: `gh release create v<version> dist/goproxy_<version>_* dist/SHA256SUMS --title "GoProxy <version>" --notes-file docs/releases/<version>.md`
    (review with `--draft` first). Nothing is published automatically.
 

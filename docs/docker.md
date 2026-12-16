@@ -34,14 +34,19 @@ ports to the internet.
 Without the script: `cd docker && docker compose up -d` (the image must already
 be built, and `docker/data` must be owned by user 1000).
 
-## Raspberry Pi
+## ARM devices (arm64 and 32-bit ARM)
 
-Build on a PC, then load the image on the Pi. The Pi does not compile anything.
+Load an image from a release, or build one on a PC. The ARM device does not
+compile anything. Check the device with `uname -m`:
 
-Which platform: a 64-bit Raspberry Pi OS (Pi 3, 4, 5, Zero 2 W) uses
-`linux/arm64`. A 32-bit OS on a Pi 2, 3 or 4 uses `linux/arm/v7`. A Pi 1 or Zero
-uses `linux/arm/v6`. Check with `uname -m`: `aarch64` means arm64, `armv7l` means
-arm/v7, `armv6l` means arm/v6.
+| `uname -m` | Release file | Platform for a build |
+|---|---|---|
+| `aarch64` | `goproxy_<version>_docker_arm64.tar.gz` | `linux/arm64` |
+| `armv7l` | `goproxy_<version>_docker_armv7.tar.gz` | `linux/arm/v7` |
+| `armv6l` | none; build it | `linux/arm/v6` |
+
+With a release file start at step 3. The `docker` folder is in the Linux archive
+of the release.
 
 1. On the PC, write the image file (arm64 is the default):
    ```bash
@@ -49,18 +54,18 @@ arm/v7, `armv6l` means arm/v6.
    ```
    For arm/v7 use `--platform linux/arm/v7` and a different file name. The PC needs
    no ARM emulation for this. (Only the VPN variant does.)
-2. Copy the tar file and the `docker` folder to the Pi, for example with `scp`
+2. Copy the tar file and the `docker` folder to the device, for example with `scp`
    (the `docker` folder holds `compose.yaml`, the script and `.env.example`; not
    `docker/data`).
-3. On the Pi:
+3. On the device:
    ```bash
    docker load -i goproxy-arm64.tar       # from a release: goproxy_<version>_docker_arm64.tar.gz
    cp docker/.env.example docker/.env     # set GOPROXY_ADMIN_PASSWORD
    docker/goproxy-docker.sh up
    ```
-4. Use `http://<pi-ip>:4881`.
+4. Use `http://<device-ip>:4881`.
 
-The SD card wears out with many writes. On a Raspberry Pi turn on
+An SD card wears out with many writes. On a device that runs from one, turn on
 **Settings → Low-write mode (SD card)**: writes then go to the disk every 30
 minutes at most, and the request list and daemon log stay in memory (up to
 200 MB, set there). Docker's own log is capped at 2 files of 1 MB. A USB SSD
@@ -87,7 +92,7 @@ An encrypted `config.json` works too: put its password in `docker/.env` as
 
 ```bash
 git pull
-docker/goproxy-docker.sh build      # or export + load on the Pi
+docker/goproxy-docker.sh build      # or export + load on the ARM device
 docker/goproxy-docker.sh up         # recreates the container with the new image
 ```
 
