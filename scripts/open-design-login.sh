@@ -11,7 +11,7 @@
 #
 # Usage:
 #   scripts/open-design-login.sh                  # apply to the only open-design account
-#   scripts/open-design-login.sh --account 1-tari # apply to a named account
+#   scripts/open-design-login.sh --account NAME   # apply to a named account
 #   scripts/open-design-login.sh --no-apply       # just store the key
 #   scripts/open-design-login.sh --resume FILE    # poll an existing start response
 #

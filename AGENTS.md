@@ -52,7 +52,7 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/cmd/measure-aging/` | command that measures the bytes and tokens saved by tool-result aging |
 | `docs/` | `architecture.md`, `runbook.md`, `API.md` (phone API), `adr/`, `design/`, `archive/` |
 | `goproxy.sh` | build, run, start, stop, status, logs, autostart |
-| `packaging/` | Linux packages; macOS and Windows scripts (see `docs/runbook.md`, open items) |
+| `packaging/` | Linux packages (.deb, AppImage) and the systemd unit |
 
 ## Build and test
 

@@ -21,8 +21,7 @@ data without a second process.
 - A small optional tray app (`core/cmd/goproxy-tray`) provides a status icon and
   push-to-talk dictation. It is not required to run the proxy.
 - The Flutter app, its packaging and its sidecar handoff were removed.
-  Packaging scripts that still mention Flutter are tracked separately (see
-  `docs/runbook.md`, "Open items").
+  Its macOS and Windows packaging scripts were removed before 1.0.0.
 
 ## Consequences
 

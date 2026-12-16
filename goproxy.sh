@@ -36,8 +36,8 @@ if [[ ! -d "$CORE_DIR" && -f "$ROOT_DIR/goproxyd" ]]; then
   ARCHIVE_MODE=1
   BIN_PATH="$ROOT_DIR/goproxyd"
 fi
-GO_BIN_DEFAULT="/home/armen/.local/opt/go/bin"
-if [[ ":$PATH:" != *":$GO_BIN_DEFAULT:"* ]]; then
+GO_BIN_DEFAULT="$HOME/.local/opt/go/bin" # a Go that is not on PATH
+if [[ -d "$GO_BIN_DEFAULT" && ":$PATH:" != *":$GO_BIN_DEFAULT:"* ]]; then
   export PATH="$GO_BIN_DEFAULT:$PATH"
 fi
 

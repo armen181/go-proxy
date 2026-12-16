@@ -54,7 +54,7 @@ arm/v7, `armv6l` means arm/v6.
    `docker/data`).
 3. On the Pi:
    ```bash
-   docker load -i goproxy-arm64.tar
+   docker load -i goproxy-arm64.tar       # from a release: goproxy_<version>_docker_arm64.tar.gz
    cp docker/.env.example docker/.env     # set GOPROXY_ADMIN_PASSWORD
    docker/goproxy-docker.sh up
    ```

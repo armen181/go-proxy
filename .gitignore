@@ -12,8 +12,6 @@ dist/
 packaging/linux/out/
 packaging/linux/stage/
 packaging/linux/.cache/
-packaging/macos/out/
-packaging/windows/out/
 
 # --- secrets and runtime state (never commit) ---
 .commandcode/

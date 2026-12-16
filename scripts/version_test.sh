@@ -1,45 +1,31 @@
 #!/usr/bin/env bash
-# Tests scripts/version.sh in throwaway repositories (run by `make check`).
+# Tests the rule in scripts/version.sh (run by `make check`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRIPT="$ROOT/scripts/version.sh"
-work="$(mktemp -d "${TMPDIR:-/tmp}/goproxy-version-test.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
 fail=0
 
-check() { # name want got
-  if [[ "$2" == "$3" ]]; then
-    echo "ok   $1: $3"
-  else
-    echo "FAIL $1: want '$2', got '$3'" >&2
+check() { # name want version commit tags
+  local got
+  got="$(bash "$ROOT/scripts/version.sh" --for "$3" "$4" "$5" 2>/dev/null || echo refused)"
+  if [[ "$2" != "$got" ]]; then
+    echo "version-test: $1: want '$2', got '$got'" >&2
     fail=1
   fi
 }
 
-mkdir -p "$work/nogit/scripts"
-cp "$SCRIPT" "$work/nogit/scripts/"
-echo 1.0.0 > "$work/nogit/VERSION"
-check "no git" "1.0.0-dev" "$(bash "$work/nogit/scripts/version.sh")"
+check "no git"                   "1.0.0-dev"         1.0.0 ""      ""
+check "commit without a tag"     "1.0.0-dev+abc1234" 1.0.0 abc1234 ""
+check "commit with the tag"      "1.0.0"             1.0.0 abc1234 "v1.0.0"
+check "the tag among others"     "1.0.0"             1.0.0 abc1234 $'nightly\nv1.0.0\nv1.0.0-rc1'
+check "only a similar tag"       "1.0.0-dev+abc1234" 1.0.0 abc1234 $'v1.0.0-rc1\nv1x0.0'
+check "the tag of an older one"  "1.0.1-dev+abc1234" 1.0.1 abc1234 "v1.0.0"
+check "not a version"            "refused"           1.0   abc1234 ""
 
-repo="$work/repo"
-mkdir -p "$repo/scripts"
-cp "$SCRIPT" "$repo/scripts/"
-echo 1.0.0 > "$repo/VERSION"
-git -C "$repo" init -q
-git -C "$repo" add -A
-GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid \
-  git -C "$repo" commit -q -m init
-short="$(git -C "$repo" rev-parse --short HEAD)"
-check "untagged commit" "1.0.0-dev+$short" "$(bash "$repo/scripts/version.sh")"
-
-git -C "$repo" tag v1.0.0
-check "tag v1.0.0 at HEAD" "1.0.0" "$(bash "$repo/scripts/version.sh")"
-
-echo 1.0.1 > "$repo/VERSION"
-GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid \
-  git -C "$repo" commit -q -am next
-short="$(git -C "$repo" rev-parse --short HEAD)"
-check "next commit, VERSION bumped" "1.0.1-dev+$short" "$(bash "$repo/scripts/version.sh")"
-
+here="$(bash "$ROOT/scripts/version.sh")"
+if [[ "$here" != "$(tr -d '[:space:]' < "$ROOT/VERSION")"* ]]; then
+  echo "version-test: this checkout: '$here' does not start with the VERSION file" >&2
+  fail=1
+fi
+[[ "$fail" == 0 ]] && echo "version-test: ok (this checkout: $here)"
 exit "$fail"

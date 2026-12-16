@@ -654,7 +654,8 @@ into the binaries through `scripts/version.sh`: `1.0.0` when HEAD is the tag
 
 Steps, in order:
 
-1. Write the `## <version>` section in `CHANGELOG.md`, and update `README.md`.
+1. Write the `## <version>` section in `CHANGELOG.md` and the release text
+   `docs/releases/<version>.md`, and update `README.md`.
    Commit everything. `scripts/release.sh` refuses a dirty tree and a missing section.
 2. Run `make check` (includes `scripts/version_test.sh`).
 3. Tag the commit: `git tag -a v<version> -m "GoProxy <version>"`.
@@ -666,15 +667,9 @@ Steps, in order:
 5. Check the amd64 archive: unpack it elsewhere, run `./goproxyd --version`.
 6. Push the tag: `git push origin v<version>`. The CI `release` job checks the tag
    against `VERSION` and uploads the Linux files as a workflow artifact.
-7. Publish: `gh release create v<version> dist/goproxy_<version>_* dist/SHA256SUMS --title "GoProxy <version>"`
+7. Publish: `gh release create v<version> dist/goproxy_<version>_* dist/SHA256SUMS --title "GoProxy <version>" --notes-file docs/releases/<version>.md`
    (review with `--draft` first). Nothing is published automatically.
 
 `scripts/release.sh` prints these commands at its end; it never tags, pushes or uploads.
 A release archive has no source tree: its `goproxy.sh` runs `status`, `start`,
 `logs` and the rest, and refuses `build`.
-
-## 7. Open items
-
-- Packaging still contains Flutter-era scripts (`packaging/macos/build-macos.sh`,
-  `packaging/windows/build-windows.ps1`, `packaging/windows/installer.nsi`).
-  Decide whether to delete them or rewrite them daemon-only.

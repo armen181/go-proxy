@@ -1,5 +1,5 @@
 # GoProxy convenience targets.
-# Requires: go on PATH (see core/RUNBOOK.md for PATH hints).
+# Requires: go on PATH (see docs/runbook.md).
 
 GO ?= go
 CORE_DIR := core
