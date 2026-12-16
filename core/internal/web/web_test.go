@@ -4,8 +4,10 @@ import (
 	"compress/gzip"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -348,5 +350,56 @@ func TestGzipCacheBounded(t *testing.T) {
 	}
 	if got := gzipCacheCount.Load(); got > maxGzipCacheEntries {
 		t.Fatalf("gzip cache entries = %d, want <= %d", got, maxGzipCacheEntries)
+	}
+}
+
+// The compressed copy of a page is cached. Every later load must carry the
+// same headers as the first one: the security headers were missing from it,
+// so browsers got the policy only once after each start.
+func TestGzipCachedKeepsHeaders(t *testing.T) {
+	ResetGzipCacheForTest()
+	h := Gzip(Handler())
+	for _, path := range []string{"/?headers", "/app.js", "/some/spa/route-headers"} {
+		var first http.Header
+		for i := range 3 {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			got := rec.Header()
+			for _, name := range []string{"Content-Security-Policy", "X-Frame-Options", "X-Content-Type-Options", "Referrer-Policy", "Content-Encoding", "Vary"} {
+				if got.Get(name) == "" {
+					t.Errorf("%s, load %d: no %s", path, i+1, name)
+				}
+			}
+			if i == 0 {
+				first = got.Clone()
+			} else if !maps.EqualFunc(first, got, slices.Equal) {
+				t.Errorf("%s, load %d: headers %v, first load %v", path, i+1, got, first)
+			}
+		}
+	}
+}
+
+// xterm writes <style> text and style attributes, which the page's policy
+// blocks; the terminal was then unreadable. app.js hands it a document that
+// sets styles in an allowed way, and every element must come from it.
+func TestTerminalStylesPassThePolicy(t *testing.T) {
+	read := func(name string) string {
+		raw, err := webFS.ReadFile("web/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	if !strings.Contains(read("app.js"), "documentOverride: termDocument(") {
+		t.Error("app.js: the terminal does not use termDocument")
+	}
+	xterm := read("vendor/xterm/xterm.js")
+	if !strings.Contains(xterm, "DomRendererRowFactory,this._document)") || strings.Contains(xterm, "DomRendererRowFactory,document)") {
+		t.Error("xterm.js: text spans ignore documentOverride; see VENDOR.md")
+	}
+	if csp := do(t, Handler(), http.MethodGet, "/", "").Header().Get("Content-Security-Policy"); !strings.Contains(csp, "style-src 'self';") {
+		t.Errorf("policy loosened: %q", csp)
 	}
 }

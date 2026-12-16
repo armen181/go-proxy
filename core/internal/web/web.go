@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,9 +179,8 @@ var gzipContentTypes = []string{
 // must accompany it. Because the embed is static, entries are never
 // invalidated.
 type cachedResponse struct {
-	body         []byte
-	contentType  string
-	cacheControl string
+	body   []byte
+	header http.Header // all of them: the security headers must be on every load
 }
 
 // gzipCache holds pre-compressed responses keyed by the request path. The
@@ -210,10 +210,9 @@ func Gzip(next http.Handler) http.Handler {
 		if v, ok := gzipCache.Load(key); ok {
 			c := v.(cachedResponse)
 			h := w.Header()
-			h.Set("Content-Encoding", "gzip")
-			h.Add("Vary", "Accept-Encoding")
-			h.Set("Content-Type", c.contentType)
-			h.Set("Cache-Control", c.cacheControl)
+			for name, values := range c.header {
+				h[name] = slices.Clone(values)
+			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(c.body)
 			return
@@ -269,10 +268,9 @@ func (g *gzipResponseWriter) WriteHeader(status int) {
 		h.Add("Vary", "Accept-Encoding")
 		h.Del("Content-Length")
 		g.w = &gzipWriter{
-			w:            g.w,
-			key:          g.key,
-			contentType:  h.Get("Content-Type"),
-			cacheControl: h.Get("Cache-Control"),
+			w:      g.w,
+			key:    g.key,
+			header: h.Clone(),
 		}
 	}
 	g.w.WriteHeader(status)
@@ -318,10 +316,9 @@ func gzipContentType(ct string) bool {
 // under the path key, and flushes the buffer to the underlying writer when
 // the response completes.
 type gzipWriter struct {
-	w            http.ResponseWriter
-	key          string
-	contentType  string
-	cacheControl string
+	w      http.ResponseWriter
+	key    string
+	header http.Header // as sent with the first response
 
 	buf  bytes.Buffer
 	gz   *gzip.Writer
@@ -355,9 +352,8 @@ func (g *gzipWriter) cache() {
 	out := make([]byte, g.buf.Len())
 	copy(out, g.buf.Bytes())
 	gzipCache.Store(g.key, cachedResponse{
-		body:         out,
-		contentType:  g.contentType,
-		cacheControl: g.cacheControl,
+		body:   out,
+		header: g.header,
 	})
 	gzipCacheCount.Add(1)
 }

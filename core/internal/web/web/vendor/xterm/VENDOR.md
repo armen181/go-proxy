@@ -1,7 +1,15 @@
 # Vendored: xterm.js
 
-Used by the Remote PCs browser terminal. Copied unmodified from the npm
-packages below; the tarball sha512 matched the registry's `dist.integrity`.
+Used by the Remote PCs browser terminal. Copied from the npm packages below;
+the tarball sha512 matched the registry's `dist.integrity`. One change, marked
+here because a re-copy would lose it:
+
+- `xterm.js`: `createInstance(n.DomRendererRowFactory,document)` is now
+  `createInstance(n.DomRendererRowFactory,this._document)`, so that text spans
+  also come from the `documentOverride` option. `termDocument` in `app.js` needs
+  that: it sets styles in a way the page's `style-src 'self'` policy allows.
+  Without it, truecolor, inverse and contrast-corrected text is unreadable.
+  `TestTerminalStylesPassThePolicy` checks it.
 
 | Package | Version | License | Tarball sha512 (npm integrity) |
 |---|---|---|---|

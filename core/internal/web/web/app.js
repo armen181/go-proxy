@@ -3291,6 +3291,41 @@
     });
   }
 
+  // termDocument is the document xterm creates its elements with. The page's
+  // security policy (style-src 'self') blocks <style> text and style attributes
+  // written by scripts, and xterm uses both for its font, colours and cursor:
+  // without this the text is unreadable. Style sheet objects and element.style
+  // are allowed, so the same rules go in through those.
+  function termDocument(sheets) {
+    function createElement(name) {
+      var isStyle = String(name).toLowerCase() === 'style';
+      // A placeholder for <style>: even an empty one counts as blocked.
+      var el = document.createElement(isStyle ? 'template' : name);
+      if (isStyle) {
+        var sheet = new CSSStyleSheet();
+        sheets.push(sheet);
+        document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+        Object.defineProperty(el, 'textContent', {
+          get: function () { return ''; },
+          set: function (css) { sheet.replaceSync(css); }
+        });
+        return el;
+      }
+      el.setAttribute = function (attr, value) {
+        if (attr === 'style') el.style.cssText = value;
+        else Element.prototype.setAttribute.call(el, attr, value);
+      };
+      return el;
+    }
+    return new Proxy(document, {
+      get: function (doc, key) {
+        if (key === 'createElement') return createElement;
+        var v = doc[key];
+        return typeof v === 'function' ? v.bind(doc) : v;
+      }
+    });
+  }
+
   // termMount builds the terminal window. It lies over the page, outside the
   // view, so redraws, scrolling and the view's animation never touch it.
   function termMount(id, addr) {
@@ -3317,7 +3352,9 @@
     document.body.appendChild(overlay);
 
     var t = { machineId: id, addr: addr, hash: location.hash, overlay: overlay, panel: panel, ws: null, ctrl: false, resizeTimer: null, disposed: false };
+    t.sheets = [];
     t.xt = new window.Terminal({
+      documentOverride: termDocument(t.sheets),
       cursorBlink: true,
       scrollback: 2000,
       fontSize: 13,
@@ -3498,6 +3535,7 @@
     t.ws = null;
     if (ws) { try { ws.close(1000); } catch (e) { /* already closing */ } }
     try { t.xt.dispose(); } catch (e) { /* already disposed */ }
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter(function (x) { return t.sheets.indexOf(x) < 0; });
     t.overlay.remove();
   }
 

@@ -21,6 +21,11 @@ Commit subjects are the detailed record: `git log --oneline`.
 - Saving a PC's models restarts opencode there and checks that the running
   opencode really has the new list and default; the result shows under **Save**.
 - Terminal colours are readable on the dark background.
+- Fixed: the web UI sent its security headers (Content-Security-Policy,
+  X-Frame-Options and others) only on the first compressed load of each page after
+  a start. They are now on every load.
+- Fixed: with that policy in place the terminal lost its font, colours and cursor.
+  It now styles itself in a way the policy allows; the policy is unchanged.
 
 ### Setup OpenCode
 
