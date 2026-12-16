@@ -2447,6 +2447,17 @@ input[type="range"].range::-moz-range-thumb {
 .machine-check-item.is-on { color: var(--green); }
 .machine-state { font-size: 14px; margin: 0 0 4px; overflow-wrap: anywhere; }
 .machine-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+#mm-q { margin-top: 10px; }
+.mm-list { margin-top: 10px; max-height: 420px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+.mm-row { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-top: 1px solid var(--border); }
+.mm-row:first-child { border-top: none; }
+.mm-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.mm-main input, .mm-def input { width: 16px; height: 16px; flex: none; margin: 0; }
+.mm-name { display: block; font-size: 13.5px; }
+.mm-on .mm-name { font-weight: 600; }
+.mm-sub { display: block; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.mm-def { flex: none; display: flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
+.mm-count { font-size: 12.5px; color: var(--muted); }
 .machine-more { margin-top: 14px; }
 .machine-more summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
 .setup-steps { margin: 0 0 14px; padding-left: 20px; font-size: 13.5px; line-height: 1.6; }

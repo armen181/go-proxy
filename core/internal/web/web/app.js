@@ -2121,7 +2121,7 @@
   // ------------------------------------------------------------------
   var MACHINE_RECHECK_MS = 60000;
   var mach = { list: null, publicKey: '', timer: null, inflight: false, page: null,
-    job: null, jobTimer: null, revealed: null, usage: null };
+    job: null, jobTimer: null, revealed: null, usage: null, models: null };
 
   function machineIdFromHash() {
     var m = /^#\/?machines\/([^?\/]+)/.exec(location.hash);
@@ -2409,6 +2409,7 @@
 
     html += '<div id="mach-job-holder">' + machJobHTML() + '</div>';
     html += machOCSectionHTML(v);
+    html += '<div id="mach-models-slot"></div>';
     html += machWebSectionHTML(v);
     html += machUsageSectionHTML(v);
     html += '<section class="card machine-section machine-soon"><h3>Terminal</h3><p class="muted">A login shell on this PC, like ssh.</p>' +
@@ -2431,7 +2432,11 @@
       '<p class="muted">Forgets this PC in GoProxy. You can also remove GoProxy\'s key from the PC.</p>' +
       '<button class="btn btn-danger btn-sm" id="mach-remove">Remove PC</button></section>';
 
+    // Replacing the page takes the focus away; remember it for the Models
+    // section, whose node is put back below.
+    var focused = mach.models && mach.models.node.contains(document.activeElement) ? document.activeElement : null;
     el.innerHTML = html;
+    attachMachModels(v, focused);
     var c = $('#mach-check', el);
     if (c) c.addEventListener('click', function () { checkNow(v.id, c); });
     $('#mach-rename', el).addEventListener('click', function () { openRenameMachine(v); });
@@ -2586,6 +2591,7 @@
     stopJobPoll();
     toast(j.ok ? j.label + ' finished.' : j.label + ' failed' + (j.error ? ': ' + j.error : '.'), j.ok ? 'success' : 'error');
     mach.usage = null;
+    if (mach.models && !mach.models.dirty) mach.models = null; // a setup can change the list
     paintMachinePage();
     var refreshed = (state.refresh ? state.refresh('live') : Promise.resolve());
     Promise.resolve(refreshed).catch(function () {}).then(function () {
@@ -2663,7 +2669,7 @@
     return '<section class="card machine-section" id="mach-oc"><div class="card-header"><h3>opencode</h3></div>' +
       '<p class="machine-state">' + escapeHtml(machOpencodeLine(v)) +
       (st.opencodeUntested && !st.opencodeTooOld ? ' <span class="badge badge-amber">untested version</span>' : '') + '</p>' +
-      '<p class="setting-note">Setup OpenCode installs or updates opencode, connects it to GoProxy and turns on its web UI with your password.</p>' +
+      '<p class="setting-note">Setup OpenCode installs or updates opencode, connects it to GoProxy, sets its default model and turns on its web UI with your password.</p>' +
       '<div class="machine-btns">' + setup + '</div>' +
       '<details class="machine-more"' + (mach.moreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' + btns + '</div></details></section>';
   }
@@ -2703,6 +2709,125 @@
     }).then(function (ok) {
       if (ok) startMachineJob(v, '/actions/disconnect', {}, 'Disconnect from GoProxy');
     });
+  }
+
+  // ---- Models ----
+
+  // attachMachModels puts the Models section back after a repaint. It is its
+  // own node, so a live update never throws away unsaved choices or the
+  // search text.
+  function attachMachModels(v, focused) {
+    var slot = $('#mach-models-slot', viewEl);
+    if (!slot) return;
+    var mm = mach.models;
+    if (!mm || mm.machineId !== v.id) {
+      mm = mach.models = { machineId: v.id, v: v, node: document.createElement('section'), rows: null, on: {}, def: '', q: '', dirty: false };
+      mm.node.className = 'card machine-section';
+      mm.node.id = 'mach-models';
+      mm.node.innerHTML = '<div class="card-header"><h3>Models</h3></div><p class="machine-state">Loading…</p>';
+      loadMachModels(mm);
+    }
+    mm.v = v;
+    slot.appendChild(mm.node);
+    if (focused && mm.node.contains(focused)) focused.focus({ preventScroll: true });
+    updateMachModelsBar(mm);
+  }
+
+  function loadMachModels(mm) {
+    return api.get(machinePath(mm.machineId, '/models'), { quiet: true }).then(function (res) {
+      mm.rows = (res.models || []).slice();
+      mm.set = !!res.set;
+      mm.suggested = res.suggested || '';
+      mm.on = {};
+      mm.rows.forEach(function (r) { if (r.on) mm.on[r.id] = true; });
+      mm.def = res['default'] || (mm.rows.some(function (r) { return r.id === res.suggested; }) ? res.suggested : '');
+      mm.dirty = false;
+      // What is on comes first; the order then stays put while choosing.
+      mm.rows.sort(function (a, b) { return (b.on ? 1 : 0) - (a.on ? 1 : 0) || a.name.localeCompare(b.name); });
+      paintMachModels(mm);
+    }).catch(function (e) {
+      mm.node.innerHTML = '<div class="card-header"><h3>Models</h3></div><p class="machine-state">' + escapeHtml(machineErrText(e, 'Could not load the models.')) + '</p>';
+    });
+  }
+
+  function paintMachModels(mm) {
+    mm.node.innerHTML = '<div class="card-header"><h3>Models</h3></div>' +
+      '<p class="setting-note">Only these models show up in opencode on this PC. Each is listed once: GoProxy picks the provider and changes it when one runs out. The default is the model opencode starts with.</p>' +
+      '<input class="field-input" id="mm-q" type="search" placeholder="Search models" aria-label="Search models" value="' + escapeHtml(mm.q) + '">' +
+      '<div class="mm-list" id="mm-list"></div>' +
+      '<div class="machine-dlg-err" id="mm-err" hidden></div>' +
+      '<div class="machine-btns"><button class="btn btn-primary btn-sm" id="mm-save">Save</button>' +
+      '<button class="btn btn-secondary btn-sm" id="mm-none">Turn all off</button><span class="mm-count" id="mm-count"></span></div>';
+    $('#mm-q', mm.node).addEventListener('input', function () { mm.q = this.value; paintMachModelRows(mm); });
+    $('#mm-save', mm.node).addEventListener('click', function () { saveMachModels(mm); });
+    $('#mm-none', mm.node).addEventListener('click', function () {
+      mm.on = {};
+      if (mm.def) mm.on[mm.def] = true; // the default always stays on
+      mm.dirty = true;
+      paintMachModelRows(mm);
+    });
+    var list = $('#mm-list', mm.node);
+    list.addEventListener('change', function (e) {
+      var t = e.target, id = t.getAttribute('data-id');
+      errShow('mm-err', mm.node, '');
+      if (t.type === 'radio') {
+        mm.def = id;
+        mm.on[id] = true;
+      } else if (t.checked) {
+        mm.on[id] = true;
+      } else if (id === mm.def) {
+        errShow('mm-err', mm.node, 'This is the default model. Choose another default first, then turn it off.');
+      } else {
+        delete mm.on[id];
+      }
+      mm.dirty = true;
+      paintMachModelRows(mm);
+      // The rows were redrawn: keep the keyboard where it was.
+      var again = [].filter.call(list.querySelectorAll('input[type=' + t.type + ']'), function (x) { return x.getAttribute('data-id') === id; })[0];
+      if (again) again.focus();
+    });
+    paintMachModelRows(mm);
+  }
+
+  function paintMachModelRows(mm) {
+    var list = $('#mm-list', mm.node);
+    if (!list) return;
+    var top = list.scrollTop;
+    var q = mm.q.trim().toLowerCase();
+    var rows = mm.rows.filter(function (r) { return !q || (r.name + ' ' + r.id).toLowerCase().indexOf(q) >= 0; });
+    list.innerHTML = rows.map(function (r) {
+      var id = escapeHtml(r.id);
+      var sub = [r.id !== r.name ? r.id : '', (r.providers || []).join(', '), (r.efforts || []).length ? 'thinking: ' + r.efforts.join(', ') : '']
+        .filter(Boolean).join(' · ');
+      return '<div class="mm-row' + (mm.on[r.id] ? ' mm-on' : '') + '">' +
+        '<label class="mm-main"><input type="checkbox" data-id="' + id + '"' + (mm.on[r.id] ? ' checked' : '') + '>' +
+        '<span><span class="mm-name">' + escapeHtml(r.name) + '</span><span class="mm-sub">' + escapeHtml(sub) + '</span></span></label>' +
+        '<label class="mm-def"><input type="radio" name="mm-def" data-id="' + id + '"' + (mm.def === r.id ? ' checked' : '') + '> Default</label></div>';
+    }).join('') || '<p class="setting-note">No model matches.</p>';
+    list.scrollTop = top;
+    updateMachModelsBar(mm);
+  }
+
+  function updateMachModelsBar(mm) {
+    var save = $('#mm-save', mm.node), count = $('#mm-count', mm.node);
+    if (!save || !mm.rows) return;
+    var v = mm.v, n = Object.keys(mm.on).length;
+    var up = !!(v.status || {}).online && !machineNeedsKey(v) && !machineBusy(v);
+    save.disabled = !mm.dirty || !mm.def || !up;
+    count.textContent = n + ' of ' + mm.rows.length + ' on' + (mm.dirty ? (!mm.def ? ' · choose a default' : up ? ' · not saved yet' : ' · not saved yet; the PC must be online and free') : '');
+  }
+
+  function saveMachModels(mm) {
+    var ids = mm.rows.filter(function (r) { return mm.on[r.id]; }).map(function (r) { return r.id; });
+    api.put(machinePath(mm.machineId, '/models'), { models: ids, 'default': mm.def }).then(function (res) {
+      mm.dirty = false;
+      mm.set = true;
+      mach.job = { machineId: mm.machineId, jobId: res.jobId, label: 'Save models', lines: [], done: false, ok: false, error: '' };
+      toast('Models saved. opencode shows the new list within about 5 minutes, or right away after a restart of opencode.', 'success');
+      paintMachinePage();
+      startJobPoll();
+      followJob();
+    }).catch(function (e) { errShow('mm-err', mm.node, machineErrText(e, 'Could not save the models.')); });
   }
 
   // ---- Web UI ----
@@ -2824,13 +2949,30 @@
         'opencode ' + (st.opencodeVersion || '') + ' is already installed';
     var intro = '<ol class="setup-steps"><li>' + escapeHtml(first) + '</li>' +
       '<li>' + (st.connected ? 'Already connected to GoProxy' : 'Connect it to GoProxy; it becomes the active account of that opencode') + '</li>' +
+      '<li>Set its default model</li>' +
       '<li>Turn on its web UI on your network and check that it opens</li></ol>';
-    var port = machineField('wp-port', 'Web UI port', 'number', String(v.webUIPort || st.webUIPort || MACHINE_WEBUI_PORT), '');
-    webPasswordDialog('Setup OpenCode on ' + v.name, intro, keep, 'Set up', port, function (pw, wrap) {
+    var extra = '<div class="field"><label class="field-label" for="wp-model">Default model</label><div class="select-wrap"><select class="field-select" id="wp-model" disabled><option>Loading…</option></select></div>' +
+      '<p class="setting-note" id="wp-model-note"></p></div>' +
+      machineField('wp-port', 'Web UI port', 'number', String(v.webUIPort || st.webUIPort || MACHINE_WEBUI_PORT), '');
+    webPasswordDialog('Setup OpenCode on ' + v.name, intro, keep, 'Set up', extra, function (pw, wrap) {
       var n = parseInt($('#wp-port', wrap).value, 10);
       if (!(n >= 1 && n <= 65535)) { errShow('wp-err', wrap, 'Port must be between 1 and 65535.'); return false; }
-      startMachineJob(v, '/actions/setup', { password: pw, port: n }, 'Setup OpenCode');
+      var sel = $('#wp-model', wrap);
+      startMachineJob(v, '/actions/setup', { password: pw, port: n, defaultModel: sel.disabled ? '' : sel.value }, 'Setup OpenCode');
     });
+    api.get(machinePath(v.id, '/models'), { quiet: true }).then(function (res) {
+      var sel = $('#wp-model');
+      if (!sel) return;
+      var rows = (res.models || []).slice().sort(function (a, b) { return a.name.localeCompare(b.name); });
+      var has = function (id) { return rows.some(function (r) { return r.id === id; }); };
+      var pick = has(res['default']) ? res['default'] : (has(res.suggested) ? res.suggested : (rows[0] || {}).id);
+      sel.innerHTML = rows.map(function (r) {
+        return '<option value="' + escapeHtml(r.id) + '"' + (r.id === pick ? ' selected' : '') + '>' + escapeHtml(r.name) + '</option>';
+      }).join('');
+      sel.disabled = !rows.length;
+      $('#wp-model-note').textContent = res.set ? 'The models you chose for this PC stay on.' :
+        'Only this model is on at first. Turn on more in the Models section of this page.';
+    }).catch(function () {});
   }
 
   function confirmNewPassword(v) {

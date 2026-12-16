@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/console"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/sshx/sshtest"
@@ -51,6 +52,8 @@ type termFixture struct {
 	svc   *machines.Service
 	clock *fakeClock
 	bus   *proxy.EventBus
+	// models is what GoProxy would offer opencode.
+	models []console.Model
 }
 
 func newTermFixture(t *testing.T) *termFixture {
@@ -60,21 +63,19 @@ func newTermFixture(t *testing.T) *termFixture {
 	live := config.NewLiveConfig(cfg)
 	bus := proxy.NewEventBus()
 	ms := machines.New(machines.Options{Live: live, Comment: "goproxy@test"})
+	f := &termFixture{}
 	srv := New(Options{
-		Token: testToken, Live: live, Bus: bus, Machines: ms, Version: "test",
+		OpencodeModels: f.listModels,
+		Token:          testToken, Live: live, Bus: bus, Machines: ms, Version: "test",
 		Terminals: terminal.NewManager(4, 30*time.Minute),
 	})
 	clk := &fakeClock{t: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
 	srv.sessions.clock = clk.Now
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return &termFixture{
-		ts:    ts,
-		ssh:   sshtest.Start(t, sshtest.Options{Password: testMachinePassword}),
-		svc:   ms,
-		clock: clk,
-		bus:   bus,
-	}
+	f.ts, f.svc, f.clock, f.bus = ts, ms, clk, bus
+	f.ssh = sshtest.Start(t, sshtest.Options{Password: testMachinePassword})
+	return f
 }
 
 // call sends one request and decodes the JSON answer.

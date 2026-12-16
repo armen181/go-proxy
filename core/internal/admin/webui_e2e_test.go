@@ -699,6 +699,9 @@ func TestWebUIRemotePCs(t *testing.T) {
 		// Browser terminal (Task 3): the button, the ticket and socket paths,
 		// the password re-check, the panel controls and the close texts.
 		"Open terminal",
+		"Search models",
+		"Default model",
+		"'/models'",
 		"Setup OpenCode",
 		"/actions/setup",
 		"/terminal-ticket",

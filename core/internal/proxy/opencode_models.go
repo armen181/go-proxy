@@ -5,6 +5,7 @@ import (
 	"context"
 	"log"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -121,13 +122,14 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 				}
 				f := config.FactsFor(config.ProviderOpenCode, m.ID)
 				cm := console.Model{
-					ID:      m.ID,
-					Name:    cmp.Or(m.Name, m.ID),
-					Context: f.ContextWindow,
-					Output:  f.MaxOutput,
-					Efforts: f.Efforts,
-					Tools:   true,
-					Vision:  m.Vision || config.VisionCapable(config.ProviderOpenCode, m.ID),
+					Providers: []string{providerTitles[config.ProviderOpenCode]},
+					ID:        m.ID,
+					Name:      cmp.Or(m.Name, m.ID),
+					Context:   f.ContextWindow,
+					Output:    f.MaxOutput,
+					Efforts:   f.Efforts,
+					Tools:     true,
+					Vision:    m.Vision || config.VisionCapable(config.ProviderOpenCode, m.ID),
 				}
 				if cm.Context == 0 {
 					cm.Context = m.ContextLength
@@ -152,8 +154,9 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 			}
 			f := config.FactsFor(config.ProviderCommandCode, e.Slug)
 			cm := console.Model{
+				Providers:     []string{providerTitles[config.ProviderCommandCode]},
 				ID:            "commandcode/" + e.Slug,
-				Name:          name + " · Command Code",
+				Name:          name,
 				Context:       e.ContextWindow,
 				Output:        e.MaxOutput,
 				InputUSD:      e.Input,
@@ -188,13 +191,14 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 				name := cmp.Or(m.Name, pricing.OpenDesignDisplayName(m.ID), m.ID)
 				f := config.FactsFor(config.ProviderOpenDesign, m.ID)
 				cm := console.Model{
-					ID:      "open-design/" + m.ID,
-					Name:    name + " · Open-Design",
-					Context: f.ContextWindow,
-					Output:  f.MaxOutput,
-					Efforts: openDesignEfforts(m.ID, f.Efforts),
-					Tools:   true,
-					Vision:  m.Vision || config.VisionCapable(config.ProviderOpenDesign, m.ID),
+					Providers: []string{providerTitles[config.ProviderOpenDesign]},
+					ID:        "open-design/" + m.ID,
+					Name:      name,
+					Context:   f.ContextWindow,
+					Output:    f.MaxOutput,
+					Efforts:   openDesignEfforts(m.ID, f.Efforts),
+					Tools:     true,
+					Vision:    m.Vision || config.VisionCapable(config.ProviderOpenDesign, m.ID),
 				}
 				if row, ok := byKey[pricing.ModelKey(m.ID)]; ok {
 					cm.InputUSD, cm.OutputUSD = row.In, row.Out
@@ -204,7 +208,7 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 			}
 		}
 	}
-	return out, complete
+	return mergeOpencodeModels(out), complete
 }
 
 // openDesignVariantRe matches what Open-Design appends to a model name for a
@@ -230,4 +234,65 @@ func openDesignEfforts(id string, known []string) []string {
 		}
 	}
 	return nil
+}
+
+var providerTitles = map[config.ProviderKind]string{
+	config.ProviderOpenCode:    "OpenCode Go",
+	config.ProviderCommandCode: "Command Code",
+	config.ProviderOpenDesign:  "Open-Design",
+}
+
+var datedModelRe = regexp.MustCompile(`-\d{4}$`)
+
+// mergeOpencodeModels lists every model once, however many providers serve
+// it: the owner picks a model and GoProxy picks the provider. The first entry
+// wins, which is the plain OpenCode Go id where there is one; a provider
+// prefix only puts that provider first, the others stay its fallback
+// (router.Candidates). A dated build counts as its plain name when that name
+// is listed too.
+func mergeOpencodeModels(all []console.Model) []console.Model {
+	keys := make(map[string]bool, len(all))
+	for _, m := range all {
+		keys[pricing.ModelKey(m.ID)] = true
+	}
+	at := make(map[string]int, len(all))
+	out := make([]console.Model, 0, len(all))
+	for _, m := range all {
+		key := pricing.ModelKey(m.ID)
+		if plain := pricing.ModelKey(datedModelRe.ReplaceAllString(m.ID, "")); keys[plain] {
+			key = plain
+		}
+		i, seen := at[key]
+		if !seen {
+			at[key] = len(out)
+			out = append(out, m)
+			continue
+		}
+		e := &out[i]
+		e.Aliases = append(e.Aliases, m.ID)
+		for _, p := range m.Providers {
+			if !slices.Contains(e.Providers, p) {
+				e.Providers = append(e.Providers, p)
+			}
+		}
+		if len(e.Efforts) == 0 {
+			e.Efforts = m.Efforts
+		}
+		if e.Name == e.ID && m.Name != m.ID {
+			e.Name = m.Name
+		}
+		e.Context, e.Output = cmp.Or(e.Context, m.Context), cmp.Or(e.Output, m.Output)
+	}
+	// Different models can still share a display name; their ids tell them
+	// apart.
+	count := make(map[string]int, len(out))
+	for _, m := range out {
+		count[m.Name]++
+	}
+	for i := range out {
+		if count[out[i].Name] > 1 && out[i].Name != out[i].ID {
+			out[i].Name += " (" + out[i].ID + ")"
+		}
+	}
+	return out
 }

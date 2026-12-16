@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,7 @@ type fixture struct {
 	models   []Model
 	cands    map[string][]string
 	h        http.Handler
+	pcModels map[string][]string // user id -> the PC's own list
 }
 
 func must(t *testing.T, err error) {
@@ -87,6 +89,7 @@ func newFixture(t *testing.T) *fixture {
 	f.cands["model-free"] = []string{"acc-1"}
 
 	f.h = NewHandler(Deps{
+		PCModels: func(uid string) ([]string, bool) { ids, ok := f.pcModels[uid]; return ids, ok },
 		Users:    f.users,
 		Devices:  f.devices,
 		Settings: func() config.OpencodeSettings { return f.settings.Resolved() },
@@ -533,4 +536,45 @@ func TestUnknownConsolePath404(t *testing.T) {
 	f := newFixture(t)
 	expectError(t, f.do("GET", "/console/nope", "", nil), http.StatusNotFound, "not found")
 	expectError(t, f.do("POST", "/console/api/user", "", nil), http.StatusNotFound, "not found")
+}
+
+// A PC with its own model list gets that list, in the config and in the
+// per-model limits; other PCs follow the general one.
+func TestPCModelListWinsOverGeneralList(t *testing.T) {
+	f := newFixture(t)
+	f.models[1].Aliases = []string{"commandcode/v/model-b"}
+	f.settings.Models, f.settings.ModelsSet = []string{"model-a"}, true
+	access, _ := f.signIn()
+	listed := func() []string {
+		rec := f.do("GET", "/console/api/v2/config", "", bearer(access))
+		expectStatus(t, rec, http.StatusOK)
+		var doc struct {
+			Providers map[string]struct {
+				Models map[string]any `json:"models"`
+			} `json:"providers"`
+		}
+		decodeBody(t, rec, &doc)
+		var ids []string
+		for id := range doc.Providers["goproxy"].Models {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	if got := listed(); !slices.Equal(got, []string{"model-a"}) {
+		t.Fatalf("general list = %v", got)
+	}
+	f.pcModels = map[string][]string{f.userID: {"commandcode/v/model-b", "model-free"}}
+	if got := listed(); !slices.Equal(got, []string{"model-b", "model-free"}) {
+		t.Fatalf("PC list = %v", got)
+	}
+	rec := f.do("GET", "/console/api/policies/current-budgets", "", bearer(access))
+	expectStatus(t, rec, http.StatusOK)
+	var items []struct {
+		RuleID string `json:"ruleID"`
+	}
+	decodeBody(t, rec, &items)
+	if len(items) != 1 || items[0].RuleID != "goproxy:model-b" {
+		t.Fatalf("budgets = %+v", items)
+	}
 }

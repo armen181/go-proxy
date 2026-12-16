@@ -70,6 +70,8 @@ type Options struct {
 	// Machines is the remote PC registry (Remote PCs menu). Nil: the
 	// /api/machines routes answer 503.
 	Machines *machines.Service
+	// OpencodeModels lists the models GoProxy offers opencode (nil: none).
+	OpencodeModels func(ctx context.Context) []console.Model
 	// Terminals limits and runs the browser terminals of Remote PCs (nil:
 	// the terminal routes answer 503). Production: terminal.NewManager(4, 30m).
 	Terminals *terminal.Manager
@@ -232,6 +234,7 @@ func (s *Server) routes() http.Handler {
 	// PC setup: jobs (install, update, connect, disconnect, web UI). Every
 	// route here needs a web login or the operator token.
 	mux.HandleFunc("/api/machines/{id}/actions/{action}", s.authWeb(s.handleMachineAction))
+	mux.HandleFunc("/api/machines/{id}/models", s.machinesRoute(s.handleMachineModels, s.handleMachineModelsSave))
 	mux.HandleFunc("/api/machines/{id}/webui", s.authWeb(s.handleMachineWebUI))
 	mux.HandleFunc("/api/machines/{id}/webui/password", s.authWeb(s.handleMachineWebUIPassword))
 	mux.HandleFunc("/api/machines/{id}/jobs/{jobId}", s.authWeb(s.handleMachineJob))

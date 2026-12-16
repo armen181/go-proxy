@@ -1,6 +1,7 @@
 package console
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goproxy/goproxy-core/internal/config"
@@ -15,7 +16,13 @@ type Model struct {
 	InputUSD, OutputUSD, CacheReadUSD, CacheWriteUSD float64
 	Tools, Vision                                    bool
 	Efforts                                          []string
+	// Providers are the display names of the providers that serve it; Aliases
+	// are the ids of the entries merged into this one.
+	Providers, Aliases []string
 }
+
+// is reports whether id names this model, under its own id or a merged one.
+func (m Model) is(id string) bool { return m.ID == id || slices.Contains(m.Aliases, id) }
 
 // FilterModels returns the models the sign-in should show. Without a chosen
 // list (ModelsSet false) every model is shown; otherwise only the chosen ids,
@@ -24,13 +31,9 @@ func FilterModels(s config.OpencodeSettings, all []Model) []Model {
 	if !s.ModelsSet {
 		return all
 	}
-	want := make(map[string]bool, len(s.Models))
-	for _, id := range s.Models {
-		want[id] = true
-	}
 	var out []Model
 	for _, m := range all {
-		if want[m.ID] {
+		if slices.ContainsFunc(s.Models, m.is) {
 			out = append(out, m)
 		}
 	}

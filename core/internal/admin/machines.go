@@ -403,24 +403,33 @@ func (s *Server) handleMachineAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "unknown action"})
 		return
 	}
-	s.startMachineJob(w, r.PathValue("id"), a, machines.WebUIParams{})
+	s.startMachineJob(w, r.PathValue("id"), a, machines.ActionParams{})
 }
 
-// handleMachineSetup implements POST /actions/setup {password, port}: the one
+// handleMachineSetup implements POST /actions/setup {password, port, defaultModel}: the one
 // button that installs or updates opencode, connects it and opens its web UI
 // on the local network with the owner's password. An empty password keeps the
 // current one.
 func (s *Server) handleMachineSetup(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Password string `json:"password"`
-		Port     int    `json:"port"`
+		Password     string `json:"password"`
+		Port         int    `json:"port"`
+		DefaultModel string `json:"defaultModel"`
 	}
 	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 		return
 	}
-	s.startMachineJob(w, r.PathValue("id"), machines.ActionSetup, machines.WebUIParams{
-		LAN: true, Port: body.Port, Password: body.Password,
+	if body.DefaultModel != "" {
+		id, ok := knownModel(s.opencodeModels(r), body.DefaultModel)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "GoProxy does not offer the model " + body.DefaultModel})
+			return
+		}
+		body.DefaultModel = id
+	}
+	s.startMachineJob(w, r.PathValue("id"), machines.ActionSetup, machines.ActionParams{
+		LAN: true, Port: body.Port, Password: body.Password, DefaultModel: body.DefaultModel,
 	})
 }
 
@@ -444,13 +453,13 @@ func (s *Server) handleMachineWebUI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 		return
 	}
-	s.startMachineJob(w, r.PathValue("id"), machines.ActionWebUI, machines.WebUIParams{
+	s.startMachineJob(w, r.PathValue("id"), machines.ActionWebUI, machines.ActionParams{
 		LAN: body.LAN, Port: body.Port, RotatePassword: body.RotatePassword, Password: body.Password,
 	})
 }
 
 // startMachineJob starts an action and writes its 202 answer or the failure.
-func (s *Server) startMachineJob(w http.ResponseWriter, id string, a machines.Action, p machines.WebUIParams) {
+func (s *Server) startMachineJob(w http.ResponseWriter, id string, a machines.Action, p machines.ActionParams) {
 	jobID, err := s.opts.Machines.Start(id, a, p)
 	switch {
 	case errors.Is(err, machines.ErrBusy):

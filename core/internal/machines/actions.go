@@ -31,7 +31,8 @@ const (
 	ActionConnect    Action = "connect"
 	ActionDisconnect Action = "disconnect"
 	ActionWebUI      Action = "webui"
-	ActionSetup      Action = "setup" // all of it in one go (setup.go)
+	ActionSetup      Action = "setup"  // all of it in one go (setup.go)
+	ActionModels     Action = "models" // writes the default model (models.go)
 )
 
 const (
@@ -71,12 +72,13 @@ if [ -z "$GP_OC" ]; then GP_OC=$(command -v opencode 2>/dev/null); fi
 if [ -z "$GP_OC" ]; then echo "opencode is not installed" >&2; exit 3; fi
 `
 
-// WebUIParams are the settings applied by the webui action.
-type WebUIParams struct {
+// ActionParams are the settings of the webui and setup actions.
+type ActionParams struct {
 	LAN            bool
 	Port           int // 0 keeps the current port
 	RotatePassword bool
 	Password       string // the owner's own choice; "" keeps or creates one
+	DefaultModel   string // setup only; "" keeps the PC's choice
 }
 
 // Job is one action run on a PC. Lines holds the last 100 output lines with
@@ -99,6 +101,8 @@ type OpencodeDeps struct {
 	Workspace func() string          // settings.opencode workspace name
 	// SeedModels sets settings.opencode.models while modelsSet is false.
 	SeedModels func(ids []string)
+	// ProviderID is the provider name GoProxy has in opencode.
+	ProviderID func() string
 }
 
 // actions holds the job table and the per-PC busy marks.
@@ -130,13 +134,13 @@ func (s *Service) opencodeDeps() OpencodeDeps {
 
 // Start runs an action on a PC in the background and returns the job id. A
 // PC runs one action at a time; a second start returns ErrBusy.
-func (s *Service) Start(id string, a Action, p WebUIParams) (string, error) {
+func (s *Service) Start(id string, a Action, p ActionParams) (string, error) {
 	m, ok := s.find(id)
 	if !ok {
 		return "", ErrNotFound
 	}
 	switch a {
-	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup:
+	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup, ActionModels:
 	default:
 		return "", errors.New("unknown action")
 	}
@@ -149,6 +153,9 @@ func (s *Service) Start(id string, a Action, p WebUIParams) (string, error) {
 		}
 	} else if a == ActionSetup && m.WebUIPassword == "" {
 		return "", errors.New("choose a web UI password")
+	}
+	if p.DefaultModel != "" && !modelIDRe.MatchString(p.DefaultModel) {
+		return "", errors.New("invalid model id")
 	}
 	jobID, err := newID()
 	if err != nil {
@@ -225,7 +232,7 @@ func (a *actions) pruneLocked() {
 	}
 }
 
-func (s *Service) runJob(m config.Machine, job *Job, p WebUIParams) {
+func (s *Service) runJob(m config.Machine, job *Job, p ActionParams) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeoutOf(job.Action))
 	defer cancel()
 	err := s.execute(ctx, m, job, p)
@@ -257,6 +264,8 @@ func actionTitle(a Action) string {
 		return "Disconnected from GoProxy"
 	case ActionSetup:
 		return "Set up OpenCode"
+	case ActionModels:
+		return "Models changed"
 	default:
 		return "Web UI changed"
 	}
@@ -297,7 +306,7 @@ func (s *Service) addLine(job *Job, line string) {
 	}
 }
 
-func (s *Service) execute(ctx context.Context, m config.Machine, job *Job, p WebUIParams) error {
+func (s *Service) execute(ctx context.Context, m config.Machine, job *Job, p ActionParams) error {
 	emit := func(line string) { s.addLine(job, line) }
 	switch job.Action {
 	case ActionInstall, ActionUpdate:
@@ -310,6 +319,8 @@ func (s *Service) execute(ctx context.Context, m config.Machine, job *Job, p Web
 		return s.setWebUI(ctx, m, p, emit)
 	case ActionSetup:
 		return s.setupPC(ctx, m, p, emit)
+	case ActionModels:
+		return s.writeDefaultModel(ctx, m, emit)
 	}
 	return errors.New("unknown action")
 }
@@ -739,7 +750,7 @@ func credentialIDs(stdout []byte, ws string) ([]string, error) {
 
 // setWebUI changes opencode's web UI settings in service.json and restarts
 // the service. The password only travels as file content.
-func (s *Service) setWebUI(ctx context.Context, m config.Machine, p WebUIParams, emit func(string)) error {
+func (s *Service) setWebUI(ctx context.Context, m config.Machine, p ActionParams, emit func(string)) error {
 	c, err := s.connect(ctx, m)
 	if err != nil {
 		return err

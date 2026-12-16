@@ -7734,6 +7734,10 @@
                   "port": {
                     "type": "integer",
                     "description": "Web UI port (default 49374)."
+                  },
+                  "defaultModel": {
+                    "type": "string",
+                    "description": "opencode's default model; empty keeps the PC's choice, or deepseek-v4.1-flash on a new PC."
                   }
                 }
               }
@@ -8284,6 +8288,175 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/models": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "summary": "Models of a remote PC's opencode",
+        "operationId": "get_api_machines_id_models",
+        "description": "Every model GoProxy offers, each once (GoProxy picks the provider), with on = listed by opencode on this PC. set is false while the PC follows the general Show in opencode list. default is the model opencode starts with; suggested is the one a new setup picks.",
+        "responses": {
+          "200": {
+            "description": "Models",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "providers": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "context": {
+                            "type": "integer"
+                          },
+                          "efforts": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "vision": {
+                            "type": "boolean"
+                          },
+                          "on": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    },
+                    "default": {
+                      "type": "string"
+                    },
+                    "set": {
+                      "type": "boolean"
+                    },
+                    "suggested": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "404": {
+            "description": "Unknown PC"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "machines"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "summary": "Choose a remote PC's models",
+        "operationId": "put_api_machines_id_models",
+        "description": "Stores which models opencode on this PC lists and its default model (one of them). opencode reads the list from GoProxy about every 5 minutes; a job writes the default into opencode's config on the PC. Web login or operator token only; device tokens get 403.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "models",
+                  "default"
+                ],
+                "properties": {
+                  "models": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "default": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "List saved; a job writes the default model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "jobId": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown model, empty list, or a default that is not on"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Web login required"
+          },
+          "404": {
+            "description": "Unknown PC"
+          },
+          "409": {
+            "description": "List saved, but another action is running on this PC"
           }
         }
       }

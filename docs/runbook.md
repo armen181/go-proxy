@@ -272,11 +272,14 @@ on this PC" until the first ends. Actions on different PCs run in parallel.
 
 **Setup OpenCode** is the one button for a PC in any state. It asks for a web UI
 password of your choice (8 to 128 plain characters; the user name is
-`opencode`), then does three steps and skips the ones already done:
+`opencode`) and a default model, then does four steps and skips the ones already
+done:
 
 1. installs OpenCode 2, or updates an older opencode to it;
 2. connects opencode to GoProxy;
-3. turns on opencode's web UI on the local network and checks from GoProxy that
+3. makes the chosen model opencode's default (`deepseek-v4.1-flash` unless you
+   pick another), after backing up the config file it changes;
+4. turns on opencode's web UI on the local network and checks from GoProxy that
    it opens with that login.
 
 It ends with the address to open. If GoProxy cannot reach the web UI, the PC
@@ -285,6 +288,13 @@ probably has a firewall: allow the port there, for example
 free disk space; with less, it says how much is free and changes nothing.
 Pressing it again later is safe; leave the field empty to keep the current
 password. The single steps below are under **Single steps**.
+
+**Models.** The **Models** section of a PC turns models on and off for opencode on
+that PC and sets its default. Every model is listed once, whichever providers
+serve it: GoProxy picks the provider and moves to the next one when it runs
+out. A new setup turns on only the default model. opencode reads the list
+from GoProxy about every 5 minutes; a restart of opencode shows it at once. A PC
+without its own choice follows **Show in opencode** on the Models page.
 
 **Install.** Downloads and runs the OpenCode 2 installer,
 `https://opencode.ai/v2/install`, on the PC (it needs `curl` there). The plain

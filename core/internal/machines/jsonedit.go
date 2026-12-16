@@ -185,3 +185,109 @@ func stripJSONComments(raw []byte) []byte {
 	}
 	return out
 }
+
+// maskJSONC returns raw with comments and trailing commas replaced by spaces.
+// The length and every other byte stay the same, so an offset found in the
+// result points at the same place in raw.
+func maskJSONC(raw []byte) []byte {
+	out := bytes.Clone(raw)
+	blank := func(from, to int) {
+		for i := from; i < to; i++ {
+			if out[i] != '\n' {
+				out[i] = ' '
+			}
+		}
+	}
+	comma := -1 // the last comma with only blanks after it
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; {
+		case c == '"':
+			comma = -1
+			for i++; i < len(raw) && raw[i] != '"'; i++ {
+				if raw[i] == '\\' {
+					i++
+				}
+			}
+		case bytes.HasPrefix(raw[i:], []byte("//")):
+			end := len(raw)
+			if n := bytes.IndexByte(raw[i:], '\n'); n >= 0 {
+				end = i + n
+			}
+			blank(i, end)
+			i = end - 1
+		case bytes.HasPrefix(raw[i:], []byte("/*")):
+			end := len(raw)
+			if n := bytes.Index(raw[i+2:], []byte("*/")); n >= 0 {
+				end = i + 2 + n + 2
+			}
+			blank(i, end)
+			i = end - 1
+		case c == ',':
+			comma = i
+		case (c == '}' || c == ']') && comma >= 0:
+			out[comma] = ' '
+			comma = -1
+		case c != ' ' && c != '\t' && c != '\r' && c != '\n':
+			comma = -1
+		}
+	}
+	return out
+}
+
+// SetJSONString sets a top-level member of a JSON object, with or without
+// comments, to a string. Only that value changes (or one line is added at the
+// top); everything else is kept byte for byte. changed is false when the
+// member already has the value.
+func SetJSONString(raw []byte, key, value string) (out []byte, changed bool, err error) {
+	doc := maskJSONC(raw)
+	if !json.Valid(doc) {
+		return raw, false, errors.New("invalid JSON")
+	}
+	start := bytes.IndexByte(doc, '{')
+	if start < 0 || len(bytes.TrimSpace(doc[:start])) > 0 {
+		return raw, false, errNotObject
+	}
+	members, _, err := scanObject(doc, start)
+	if err != nil {
+		return raw, false, err
+	}
+	val, err := json.Marshal(value)
+	if err != nil {
+		return raw, false, err
+	}
+	splice := func(from, to int, with string) []byte {
+		return slices.Concat(raw[:from], []byte(with), raw[to:])
+	}
+	// The last one wins when a key is repeated, so change that one.
+	for _, m := range slices.Backward(members) {
+		if m.key == key {
+			if bytes.Equal(raw[m.valStart:m.valEnd], val) {
+				return raw, false, nil
+			}
+			return splice(m.valStart, m.valEnd, string(val)), true, nil
+		}
+	}
+	name, err := json.Marshal(key)
+	if err != nil {
+		return raw, false, err
+	}
+	line := "\n  " + string(name) + ": " + string(val)
+	if len(members) > 0 {
+		return splice(start+1, start+1, line+","), true, nil
+	}
+	if bytes.HasPrefix(bytes.TrimLeft(raw[start+1:], " \t\r"), []byte("}")) {
+		line += "\n"
+	}
+	return splice(start+1, start+1, line), true, nil
+}
+
+// hasJSONKey reports whether a JSON object, with or without comments, has the
+// top-level member key.
+func hasJSONKey(raw []byte, key string) bool {
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(maskJSONC(raw), &doc) != nil {
+		return false
+	}
+	_, ok := doc[key]
+	return ok
+}

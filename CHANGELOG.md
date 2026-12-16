@@ -10,8 +10,10 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 - Open-Design models offer the thinking efforts of the same model in the
   OpenCode Go list (for example low, high and max for DeepSeek V4.1 Flash).
-- Model names say where they come from: plain names use your groups and
-  failover, "· Open-Design" and "· Command Code" are pinned to that provider.
+- Every model shows up once in opencode. GoProxy picks the provider and moves to
+  the next one when it runs out.
+- Each remote PC has a **Models** section: which models its opencode lists, and
+  its default. Setup OpenCode sets the default and starts with just that model.
 
 ### Setup OpenCode
 

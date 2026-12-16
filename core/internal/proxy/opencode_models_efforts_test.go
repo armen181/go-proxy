@@ -12,11 +12,10 @@ import (
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
-// Open-Design's list does not name the thinking efforts of a model, so they
-// come from the same model in the OpenCode Go list: without them opencode
-// offers no "max" for the Open-Design models. And the same model can come
-// from three places, so the names say which.
-func TestOpencodeModelsOpenDesignEffortsAndNames(t *testing.T) {
+// The same model can come from three providers. opencode shows it once, under
+// the plain id that GoProxy routes through groups and failover; Open-Design's
+// list names no thinking efforts, so those come from the OpenCode Go list.
+func TestOpencodeModelsOneEntryPerModel(t *testing.T) {
 	serve := func(body string) string {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -26,16 +25,13 @@ func TestOpencodeModelsOpenDesignEffortsAndNames(t *testing.T) {
 		return ts.URL
 	}
 	oc := serve(`{"object":"list","data":[
-		{"id":"deepseek-v4.1-flash","object":"model","name":"DeepSeek V4.1 Flash","type":"chat","capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"effort":["low","high","max"]}}},
+		{"id":"deepseek-v4.1-flash","object":"model","name":"DeepSeek V4.1 Flash"},
 		{"id":"plain-model","object":"model"}]}`)
 	od := serve(`{"object":"list","data":[
 		{"id":"deepseek-v4.1-flash","object":"model","name":"DeepSeek V4.1 Flash"},
 		{"id":"deepseek-v4.1-flash-1214","object":"model","name":"DeepSeek V4.1 Flash 1214"},
 		{"id":"deepseek-v4.1-flash-eco","object":"model","name":"DeepSeek V4.1 Flash Eco"},
-		{"id":"glm-5.3-flash","object":"model","name":"GLM-5.3 Flash"},
-		{"id":"no-such-model","object":"model"}]}`)
-	// What the live OpenCode Go catalog reports (it hands its facts over when
-	// it is loaded; here they are set directly).
+		{"id":"only-here-0901","object":"model","name":"Only Here 0901"}]}`)
 	installLiveFacts(t, config.ProviderOpenCode, literalFacts{"deepseek-v4.1-flash": {Efforts: []string{"low", "high", "max"}}})
 	srv := New(Options{
 		Client:     upstream.New(oc),
@@ -45,26 +41,38 @@ func TestOpencodeModelsOpenDesignEffortsAndNames(t *testing.T) {
 		Bus:        NewEventBus(),
 	})
 	byID := map[string]console.Model{}
+	names := map[string]string{}
 	for _, m := range srv.OpencodeModels(context.Background()) {
 		byID[m.ID] = m
+		if other, dup := names[m.Name]; dup {
+			t.Errorf("%s and %s are both called %q", other, m.ID, m.Name)
+		}
+		names[m.Name] = m.ID
 	}
-	want := []string{"low", "high", "max"}
-	for _, id := range []string{"deepseek-v4.1-flash", "open-design/deepseek-v4.1-flash", "open-design/deepseek-v4.1-flash-1214", "open-design/deepseek-v4.1-flash-eco", "open-design/glm-5.3-flash"} {
-		if got := byID[id].Efforts; !slices.Equal(got, want) {
-			t.Errorf("%s efforts = %v, want %v", id, got, want)
+	ds := byID["deepseek-v4.1-flash"]
+	if ds.Name != "DeepSeek V4.1 Flash" || !slices.Equal(ds.Efforts, []string{"low", "high", "max"}) {
+		t.Errorf("merged entry = %+v", ds)
+	}
+	if !slices.Equal(ds.Providers, []string{"OpenCode Go", "Command Code", "Open-Design"}) {
+		t.Errorf("providers = %v", ds.Providers)
+	}
+	for _, gone := range []string{"commandcode/deepseek/deepseek-v4.1-flash", "open-design/deepseek-v4.1-flash", "open-design/deepseek-v4.1-flash-1214"} {
+		if _, ok := byID[gone]; ok {
+			t.Errorf("%s still listed next to deepseek-v4.1-flash", gone)
+		}
+		if !slices.Contains(ds.Aliases, gone) {
+			t.Errorf("aliases %v lack %s: an older choice of it would be lost", ds.Aliases, gone)
 		}
 	}
-	if got := byID["open-design/no-such-model"].Efforts; len(got) != 0 {
-		t.Errorf("unknown model got efforts %v", got)
+	// The economy tier is another product, and a dated model without a plain
+	// twin stays as it is.
+	if eco := byID["open-design/deepseek-v4.1-flash-eco"]; eco.Name != "DeepSeek V4.1 Flash Eco" || len(eco.Efforts) != 3 {
+		t.Errorf("eco = %+v", eco)
 	}
-	for id, name := range map[string]string{
-		"deepseek-v4.1-flash":                      "DeepSeek V4.1 Flash",
-		"plain-model":                              "plain-model",
-		"open-design/deepseek-v4.1-flash-1214":     "DeepSeek V4.1 Flash 1214 · Open-Design",
-		"commandcode/deepseek/deepseek-v4.1-flash": "DeepSeek V4.1 Flash · Command Code",
-	} {
-		if got := byID[id].Name; got != name {
-			t.Errorf("%s name = %q, want %q", id, got, name)
-		}
+	if _, ok := byID["open-design/only-here-0901"]; !ok {
+		t.Error("open-design/only-here-0901 is missing")
+	}
+	if byID["plain-model"].Name != "plain-model" {
+		t.Errorf("plain-model = %+v", byID["plain-model"])
 	}
 }

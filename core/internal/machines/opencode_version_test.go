@@ -61,7 +61,7 @@ func (af *actFixture) curlCalls(t *testing.T) string {
 func TestInstallUsesOpencode2Installer(t *testing.T) {
 	af := newActFixture(t)
 	af.fakeCurl(t, false)
-	job := af.run(t, ActionInstall, WebUIParams{})
+	job := af.run(t, ActionInstall, ActionParams{})
 	if !job.OK {
 		t.Fatalf("job = %+v", job)
 	}
@@ -73,7 +73,7 @@ func TestInstallUsesOpencode2Installer(t *testing.T) {
 func TestInstallReportsFailedDownload(t *testing.T) {
 	af := newActFixture(t)
 	af.fakeCurl(t, true)
-	if job := af.run(t, ActionInstall, WebUIParams{}); job.OK {
+	if job := af.run(t, ActionInstall, ActionParams{}); job.OK {
 		t.Fatal("a failed download was reported as a successful install")
 	}
 }
@@ -82,7 +82,7 @@ func TestUpdateMovesOpencode1To2AndKeepsACopy(t *testing.T) {
 	af := newActFixture(t)
 	af.fakeCurl(t, false)
 	p := af.setVersion(t, "1.18.32")
-	job := af.run(t, ActionUpdate, WebUIParams{})
+	job := af.run(t, ActionUpdate, ActionParams{})
 	if !job.OK {
 		t.Fatalf("job = %+v", job)
 	}
@@ -99,7 +99,7 @@ func TestUpdateOnOpencode2UsesUpgrade(t *testing.T) {
 	af := newActFixture(t)
 	af.fakeCurl(t, false)
 	af.setVersion(t, "2.4.0")
-	if job := af.run(t, ActionUpdate, WebUIParams{}); !job.OK {
+	if job := af.run(t, ActionUpdate, ActionParams{}); !job.OK {
 		t.Fatalf("job = %+v", job)
 	}
 	if !strings.Contains(af.calls(t), "upgrade") || af.curlCalls(t) != "" {
@@ -113,7 +113,7 @@ func TestOpencode1IsRefusedBeforeAnyChange(t *testing.T) {
 	for _, a := range []Action{ActionConnect, ActionDisconnect, ActionWebUI} {
 		af := newActFixture(t)
 		af.setVersion(t, "1.18.32")
-		job := af.run(t, a, WebUIParams{LAN: true})
+		job := af.run(t, a, ActionParams{LAN: true})
 		if job.OK || !strings.Contains(job.Error, "1.18.32") || !strings.Contains(job.Error, "OpenCode 2") {
 			t.Errorf("%s: job = %+v, want a clear too-old error", a, job)
 		}
@@ -145,7 +145,7 @@ func TestConnectEditsCommentFreeJSONC(t *testing.T) {
 	if err := os.WriteFile(p, []byte(`{"provider": {"goproxy": {"models": {"qwen": {}}}, "other": {"name": "keep"}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if job := af.run(t, ActionConnect, WebUIParams{}); !job.OK {
+	if job := af.run(t, ActionConnect, ActionParams{}); !job.OK {
 		t.Fatalf("job = %+v", job)
 	}
 	out, err := os.ReadFile(p)
@@ -168,7 +168,7 @@ func TestInstallAndUpdateNeedFreeSpace(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(af.srv.Bin, "df"), []byte(df), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		job := af.run(t, a, WebUIParams{})
+		job := af.run(t, a, ActionParams{})
 		if job.OK || !strings.Contains(job.Error, "89 MB free") {
 			t.Errorf("%s: job = %+v, want a not-enough-space error", a, job)
 		}

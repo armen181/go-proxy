@@ -58,7 +58,7 @@ func TestSetupUpdatesConnectsAndOpensWebUI(t *testing.T) {
 	af.setVersion(t, "1.18.32")
 	af.arm(t)
 	port := af.webUI(t)
-	job := af.run(t, ActionSetup, WebUIParams{LAN: true, Port: port, Password: setupPassword})
+	job := af.run(t, ActionSetup, ActionParams{LAN: true, Port: port, Password: setupPassword})
 	if !job.OK {
 		t.Fatalf("job: %s\n%s", job.Error, strings.Join(job.Lines, "\n"))
 	}
@@ -81,11 +81,11 @@ func TestSetupSkipsWhatIsDone(t *testing.T) {
 	af.fakeCurl(t, false)
 	af.arm(t)
 	port := af.webUI(t)
-	if job := af.run(t, ActionSetup, WebUIParams{LAN: true, Port: port, Password: setupPassword}); !job.OK {
+	if job := af.run(t, ActionSetup, ActionParams{LAN: true, Port: port, Password: setupPassword}); !job.OK {
 		t.Fatalf("first run: %s", job.Error)
 	}
 	before := strings.Count(af.calls(t), "auth login")
-	job := af.run(t, ActionSetup, WebUIParams{LAN: true, Port: port}) // keeps the password
+	job := af.run(t, ActionSetup, ActionParams{LAN: true, Port: port}) // keeps the password
 	if !job.OK {
 		t.Fatalf("second run: %s", job.Error)
 	}
@@ -104,7 +104,7 @@ func TestSetupSaysWhenWebUIIsNotReachable(t *testing.T) {
 	af.svc.webUIWait = 300 * time.Millisecond
 	port, closeLn := listenLocal(t)
 	closeLn()
-	job := af.run(t, ActionSetup, WebUIParams{LAN: true, Port: port, Password: setupPassword})
+	job := af.run(t, ActionSetup, ActionParams{LAN: true, Port: port, Password: setupPassword})
 	if job.OK || !strings.Contains(job.Error, "firewall") || !strings.Contains(job.Error, strconv.Itoa(port)) {
 		t.Fatalf("job = ok %v, error %q; want a firewall hint with the port", job.OK, job.Error)
 	}
@@ -119,7 +119,7 @@ func TestSetupStopsOnFullDisk(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(af.srv.Bin, "df"), []byte(df), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	job := af.run(t, ActionSetup, WebUIParams{LAN: true, Password: setupPassword})
+	job := af.run(t, ActionSetup, ActionParams{LAN: true, Password: setupPassword})
 	if job.OK || !strings.Contains(job.Error, "89 MB free") {
 		t.Fatalf("job = %+v", job)
 	}
@@ -132,7 +132,7 @@ func TestWebUIPasswordRules(t *testing.T) {
 	af := newActFixture(t)
 	for _, a := range []Action{ActionSetup, ActionWebUI} {
 		for _, pw := range []string{"abc1", "short12", "tab\tinside", "with\nnewline", "пароль-пароль", strings.Repeat("x", 129)} {
-			_, err := af.svc.Start(af.machineID, a, WebUIParams{LAN: true, Password: pw})
+			_, err := af.svc.Start(af.machineID, a, ActionParams{LAN: true, Password: pw})
 			if err == nil {
 				t.Errorf("%s accepted %q", a, pw)
 			} else if strings.Contains(err.Error(), pw) {
@@ -140,7 +140,7 @@ func TestWebUIPasswordRules(t *testing.T) {
 			}
 		}
 	}
-	if _, err := af.svc.Start(af.machineID, ActionSetup, WebUIParams{LAN: true}); err == nil {
+	if _, err := af.svc.Start(af.machineID, ActionSetup, ActionParams{LAN: true}); err == nil {
 		t.Error("setup without any password was accepted")
 	}
 }

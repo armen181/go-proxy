@@ -431,7 +431,14 @@ func run() error {
 	})
 	// opencode sign-in and usage routes, served on the proxy listener. The
 	// model list is built from the same catalogs as /v1/models.
+	var machineSvc *machines.Service // set below; opencode only signs in after start
 	proxySrv.SetConsole(console.NewHandler(console.Deps{
+		PCModels: func(userID string) ([]string, bool) {
+			if machineSvc == nil {
+				return nil, false
+			}
+			return machineSvc.ModelsForUser(userID)
+		},
 		Users:      userReg,
 		Devices:    devices,
 		Settings:   func() config.OpencodeSettings { return live.Get().Settings.Opencode },
@@ -452,16 +459,17 @@ func run() error {
 	// Remote PCs (SSH). The key comment names this host so that the PC's
 	// authorized_keys shows where the key came from.
 	hostname, _ := os.Hostname()
-	machineSvc := machines.New(machines.Options{
+	machineSvc = machines.New(machines.Options{
 		Live:    live,
 		Save:    saveConfig,
 		Comment: "goproxy@" + hostname,
 	})
 	machineSvc.SetOpencodeDeps(machines.OpencodeDeps{
-		Users:     userReg,
-		Devices:   devices,
-		Server:    func(pc net.IP) string { return machineOpencodeServer(live.Get().Settings, pc) },
-		Workspace: func() string { return live.Get().Settings.Opencode.Resolved().WorkspaceName },
+		Users:      userReg,
+		Devices:    devices,
+		Server:     func(pc net.IP) string { return machineOpencodeServer(live.Get().Settings, pc) },
+		Workspace:  func() string { return live.Get().Settings.Opencode.Resolved().WorkspaceName },
+		ProviderID: func() string { return live.Get().Settings.Opencode.Resolved().ProviderID },
 		SeedModels: func(ids []string) {
 			changed := false
 			if _, err := live.Update(func(c *config.Config) error {
@@ -484,31 +492,32 @@ func run() error {
 		},
 	})
 	adminSrv := admin.New(admin.Options{
-		ODControl:    openDesignControlClient,
-		Machines:     machineSvc,
-		Terminals:    terminal.NewManager(4, 30*time.Minute),
-		CacheWatch:   cacheWatch,
-		Sessions:     sessionReg,
-		PeakSchedule: peakSchedule,
-		Token:        token,
-		Registry:     reg,
-		Router:       rtr,
-		Client:       client,
-		Command:      commandClient,
-		OpenDesign:   openDesignClient,
-		Users:        userReg,
-		Devices:      devices,
-		Store:        st,
-		Bus:          bus,
-		Poller:       poller,
-		Live:         live,
-		Proxy:        proxySrv,
-		Save:         saveConfig,
-		DataDir:      *dataDir,
-		VPN:          vpnMgr,
-		DockerVPN:    dockerMgr,
-		Version:      Version,
-		Warnings:     bindWarnings,
+		ODControl:      openDesignControlClient,
+		Machines:       machineSvc,
+		OpencodeModels: proxySrv.OpencodeModels,
+		Terminals:      terminal.NewManager(4, 30*time.Minute),
+		CacheWatch:     cacheWatch,
+		Sessions:       sessionReg,
+		PeakSchedule:   peakSchedule,
+		Token:          token,
+		Registry:       reg,
+		Router:         rtr,
+		Client:         client,
+		Command:        commandClient,
+		OpenDesign:     openDesignClient,
+		Users:          userReg,
+		Devices:        devices,
+		Store:          st,
+		Bus:            bus,
+		Poller:         poller,
+		Live:           live,
+		Proxy:          proxySrv,
+		Save:           saveConfig,
+		DataDir:        *dataDir,
+		VPN:            vpnMgr,
+		DockerVPN:      dockerMgr,
+		Version:        Version,
+		Warnings:       bindWarnings,
 		// M5: initial webhook settings. The admin server owns the notifier
 		// and rebuilds it on every settings PUT (config changes take effect
 		// without a restart).

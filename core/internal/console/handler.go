@@ -33,6 +33,9 @@ const (
 // Deps are the handler's collaborators. The func fields are read on every
 // request, so the daemon can change settings and accounts at runtime.
 type Deps struct {
+	// PCModels is the model list chosen for the PC that signs in as a user
+	// (Remote PCs → Models); set is false when it follows the general list.
+	PCModels   func(userID string) (models []string, set bool) // may be nil
 	Users      *users.Registry
 	Devices    *DeviceStore
 	Settings   func() config.OpencodeSettings    // already Resolved()
@@ -190,7 +193,8 @@ func (h *handler) orgs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) config(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.authUser(r); !ok {
+	uid, ok := h.authUser(r)
+	if !ok {
 		writeUnauthorized(w)
 		return
 	}
@@ -199,14 +203,15 @@ func (h *handler) config(w http.ResponseWriter, r *http.Request) {
 	if base == "" {
 		base = "http://" + r.Host
 	}
-	models := FilterModels(s, h.d.Models(r.Context()))
+	models := h.modelsFor(r.Context(), uid, s)
 	writeJSON(w, http.StatusOK, ConfigDocument(s, base, models))
 }
 
 // budgets returns one dollar limit per priced model that has candidate
 // accounts with a usable window.
 func (h *handler) budgets(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.authUser(r); !ok {
+	uid, ok := h.authUser(r)
+	if !ok {
 		writeUnauthorized(w)
 		return
 	}
@@ -215,7 +220,7 @@ func (h *handler) budgets(w http.ResponseWriter, r *http.Request) {
 	all := h.d.Accounts()
 
 	items := []map[string]any{}
-	for _, m := range FilterModels(s, h.d.Models(r.Context())) {
+	for _, m := range h.modelsFor(r.Context(), uid, s) {
 		if m.InputUSD <= 0 && m.OutputUSD <= 0 {
 			continue
 		}
@@ -290,6 +295,16 @@ func (h *handler) authUser(r *http.Request) (string, bool) {
 	}
 	id := h.d.Users.ByToken(strings.TrimSpace(ah[len(prefix):]))
 	return id, id != ""
+}
+
+// modelsFor is the list opencode gets when it signs in as userID.
+func (h *handler) modelsFor(ctx context.Context, userID string, s config.OpencodeSettings) []Model {
+	if h.d.PCModels != nil {
+		if ids, set := h.d.PCModels(userID); set {
+			s.Models, s.ModelsSet = ids, true
+		}
+	}
+	return FilterModels(s, h.d.Models(ctx))
 }
 
 func (h *handler) settings() config.OpencodeSettings {

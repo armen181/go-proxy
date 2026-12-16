@@ -50,37 +50,47 @@ func setupFirstStep(version string, installed bool) Action {
 }
 
 // setupPC takes a PC from whatever state its opencode is in to a working web
-// UI: install or update, connect to GoProxy, turn on the web UI, and check
-// that it answers. Finished steps are skipped, so it can be run again.
-func (s *Service) setupPC(ctx context.Context, m config.Machine, p WebUIParams, emit func(string)) error {
+// UI: install or update, connect to GoProxy, set the default model, turn on
+// the web UI, and check that it answers. Finished steps are skipped, so it can be run again.
+func (s *Service) setupPC(ctx context.Context, m config.Machine, p ActionParams, emit func(string)) error {
 	version, signedIn, err := s.opencodeState(ctx, m)
 	if err != nil && !errors.Is(err, errNotInstall) {
 		return err
 	}
-	switch step := setupFirstStep(version, err == nil); step {
+	installed := err == nil
+	// Chosen before the sign-in, so the first list opencode reads is short.
+	if m, err = s.chooseSetupModels(m, p.DefaultModel); err != nil {
+		return err
+	}
+	switch step := setupFirstStep(version, installed); step {
 	case ActionInstall, ActionUpdate:
 		if step == ActionInstall {
-			emit("Step 1 of 3: installing OpenCode 2")
+			emit("Step 1 of 4: installing OpenCode 2")
 		} else {
-			emit("Step 1 of 3: updating opencode " + version + " to OpenCode 2")
+			emit("Step 1 of 4: updating opencode " + version + " to OpenCode 2")
 		}
 		if err := s.installOrUpdate(ctx, m, step, emit); err != nil {
 			return err
 		}
 	default:
-		emit("Step 1 of 3: opencode " + version + " is already installed")
+		emit("Step 1 of 4: opencode " + version + " is already installed")
 	}
 
 	if signedIn {
-		emit("Step 2 of 3: already connected to GoProxy")
+		emit("Step 2 of 4: already connected to GoProxy")
 	} else {
-		emit("Step 2 of 3: connecting opencode to GoProxy")
+		emit("Step 2 of 4: connecting opencode to GoProxy")
 		if err := s.connectPC(ctx, m, emit); err != nil {
 			return err
 		}
 	}
 
-	emit("Step 3 of 3: turning on the web UI")
+	emit("Step 3 of 4: setting the default model")
+	if err := s.writeDefaultModel(ctx, m, emit); err != nil {
+		return err
+	}
+
+	emit("Step 4 of 4: turning on the web UI")
 	if err := s.setWebUI(ctx, m, p, emit); err != nil {
 		return err
 	}

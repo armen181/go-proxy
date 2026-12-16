@@ -533,6 +533,12 @@ type Machine struct {
 	// WebUIPort is the port GoProxy last set for the web UI (0 = opencode's
 	// default).
 	WebUIPort int `json:"webUIPort,omitempty"`
+	// Models are the models opencode on this PC lists while ModelsSet is true
+	// (otherwise the general "Show in opencode" list applies). DefaultModel is
+	// the one it starts with.
+	Models       []string `json:"models,omitempty"`
+	ModelsSet    bool     `json:"modelsSet,omitempty"`
+	DefaultModel string   `json:"defaultModel,omitempty"`
 }
 
 // SSHIdentity is GoProxy's own SSH key, used to log in to remote PCs.
@@ -1350,6 +1356,9 @@ func cloneConfig(c *Config) *Config {
 	}
 	cp.APITokens = append([]APIToken(nil), c.APITokens...)
 	cp.Machines = append([]Machine(nil), c.Machines...)
+	for i := range cp.Machines {
+		cp.Machines[i].Models = append([]string(nil), c.Machines[i].Models...)
+	}
 	if c.SSHIdentity != nil {
 		id := *c.SSHIdentity
 		cp.SSHIdentity = &id

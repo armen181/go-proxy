@@ -150,7 +150,7 @@ func (af *actFixture) pendingHas(code string) bool {
 	return false
 }
 
-func (af *actFixture) run(t *testing.T, a Action, p WebUIParams) Job {
+func (af *actFixture) run(t *testing.T, a Action, p ActionParams) Job {
 	t.Helper()
 	jobID, err := af.svc.Start(af.machineID, a, p)
 	if err != nil {
@@ -203,7 +203,7 @@ func TestConnectApprovesOnlyItsOwnCode(t *testing.T) {
 	}
 	own := af.arm(t)
 
-	job := af.run(t, ActionConnect, WebUIParams{})
+	job := af.run(t, ActionConnect, ActionParams{})
 	if !job.OK {
 		t.Fatalf("connect failed: %s (lines %v)", job.Error, job.Lines)
 	}
@@ -233,7 +233,7 @@ func TestConnectSeedsModelsAndRemovesBlock(t *testing.T) {
 	}
 	af.arm(t)
 
-	job := af.run(t, ActionConnect, WebUIParams{})
+	job := af.run(t, ActionConnect, ActionParams{})
 	if !job.OK {
 		t.Fatalf("connect failed: %s (lines %v)", job.Error, job.Lines)
 	}
@@ -314,7 +314,7 @@ func TestConnectJSONCNotEdited(t *testing.T) {
 	}
 	af.arm(t)
 
-	job := af.run(t, ActionConnect, WebUIParams{})
+	job := af.run(t, ActionConnect, ActionParams{})
 	if !job.OK {
 		t.Fatalf("connect failed: %s (lines %v)", job.Error, job.Lines)
 	}
@@ -344,7 +344,7 @@ func TestConnectTimeoutLeavesNothing(t *testing.T) {
 	code := af.arm(t)
 	af.writeCtl(t, "fail", "")
 
-	job := af.run(t, ActionConnect, WebUIParams{})
+	job := af.run(t, ActionConnect, ActionParams{})
 	if job.OK {
 		t.Fatal("connect succeeded although the sign-in never printed a code")
 	}
@@ -359,7 +359,7 @@ func TestConnectTimeoutLeavesNothing(t *testing.T) {
 	if err := os.Remove(filepath.Join(af.ctl, "fail")); err != nil {
 		t.Fatal(err)
 	}
-	job = af.run(t, ActionConnect, WebUIParams{})
+	job = af.run(t, ActionConnect, ActionParams{})
 	if !job.OK {
 		t.Fatalf("retry failed: %s (lines %v)", job.Error, job.Lines)
 	}
@@ -377,13 +377,13 @@ func machineUserID(t *testing.T, af *actFixture) string {
 func TestConnectReusesUser(t *testing.T) {
 	af := newActFixture(t)
 	af.arm(t)
-	if job := af.run(t, ActionConnect, WebUIParams{}); !job.OK {
+	if job := af.run(t, ActionConnect, ActionParams{}); !job.OK {
 		t.Fatalf("first connect: %s", job.Error)
 	}
 	first := machineUserID(t, af)
 
 	af.arm(t)
-	if job := af.run(t, ActionConnect, WebUIParams{}); !job.OK {
+	if job := af.run(t, ActionConnect, ActionParams{}); !job.OK {
 		t.Fatalf("second connect: %s", job.Error)
 	}
 	if second := machineUserID(t, af); second != first {
@@ -397,7 +397,7 @@ func TestConnectReusesUser(t *testing.T) {
 func TestConnectRejectsBadServerURL(t *testing.T) {
 	af := newActFixture(t)
 	af.server = "http://192.168.1.10:4880/console';rm -rf ~;'"
-	job := af.run(t, ActionConnect, WebUIParams{})
+	job := af.run(t, ActionConnect, ActionParams{})
 	if job.OK || job.Error != invalidServerText {
 		t.Fatalf("job = %+v, want the invalid-address error", job)
 	}
@@ -419,7 +419,7 @@ func TestDisconnectLogsOutAndRevokes(t *testing.T) {
 	}
 	af.setConsoleUser(t, uid.ID)
 
-	job := af.run(t, ActionDisconnect, WebUIParams{})
+	job := af.run(t, ActionDisconnect, ActionParams{})
 	if !job.OK {
 		t.Fatalf("disconnect failed: %s (lines %v)", job.Error, job.Lines)
 	}
@@ -440,7 +440,7 @@ func TestWebUIPasswordNeverInCommands(t *testing.T) {
 	port, closeLn := listenLocal(t)
 	defer closeLn()
 
-	job := af.run(t, ActionWebUI, WebUIParams{LAN: true, Port: port, RotatePassword: true})
+	job := af.run(t, ActionWebUI, ActionParams{LAN: true, Port: port, RotatePassword: true})
 	if !job.OK {
 		t.Fatalf("webui failed: %s (lines %v)", job.Error, job.Lines)
 	}
@@ -492,7 +492,7 @@ func TestWebUIKeepsOtherServiceKeys(t *testing.T) {
 	af := newActFixture(t)
 	af.writeServiceJSON(t, `{"hostname":"127.0.0.1","port":5000,"password":"old-pw-1234","logLevel":"debug"}`)
 
-	job := af.run(t, ActionWebUI, WebUIParams{LAN: true})
+	job := af.run(t, ActionWebUI, ActionParams{LAN: true})
 	if !job.OK {
 		t.Fatalf("webui failed: %s (lines %v)", job.Error, job.Lines)
 	}
@@ -518,17 +518,17 @@ func TestWebUIKeepsOtherServiceKeys(t *testing.T) {
 func TestOneActionPerPC(t *testing.T) {
 	af := newActFixture(t)
 	af.writeCtl(t, "slow", "")
-	jobID, err := af.svc.Start(af.machineID, ActionWebUI, WebUIParams{})
+	jobID, err := af.svc.Start(af.machineID, ActionWebUI, ActionParams{})
 	if err != nil {
 		t.Fatalf("first Start: %v", err)
 	}
-	if _, err := af.svc.Start(af.machineID, ActionDisconnect, WebUIParams{}); !errors.Is(err, ErrBusy) {
+	if _, err := af.svc.Start(af.machineID, ActionDisconnect, ActionParams{}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("second Start err = %v, want ErrBusy", err)
 	}
 	if job := waitJob(t, af.svc, af.machineID, jobID); !job.OK {
 		t.Fatalf("first job failed: %s", job.Error)
 	}
-	if _, err := af.svc.Start(af.machineID, ActionWebUI, WebUIParams{}); err != nil {
+	if _, err := af.svc.Start(af.machineID, ActionWebUI, ActionParams{}); err != nil {
 		t.Errorf("Start after the first job finished: %v", err)
 	}
 }
