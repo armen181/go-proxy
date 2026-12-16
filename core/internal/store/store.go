@@ -380,29 +380,28 @@ func (s *Store) GetBody(id string) (BodyRecord, bool) {
 	if s.Bodies == nil || id == "" {
 		return BodyRecord{}, false
 	}
-	lines, err := s.Bodies.readAllLines(0)
-	if err != nil {
+	var rec BodyRecord
+	found := false
+	needle := []byte(id)
+	err := s.Bodies.find(func(line []byte) bool {
+		if !bytes.Contains(line, needle) {
+			return false // cheap: most lines are large and not the one
+		}
+		rec = BodyRecord{}
+		found = json.Unmarshal(line, &rec) == nil && rec.ID == id
+		return found
+	})
+	if err != nil || !found {
 		return BodyRecord{}, false
 	}
-	// readAllLines returns newest first; scan for the matching id.
-	for _, ln := range lines {
-		var rec BodyRecord
-		if json.Unmarshal(ln, &rec) != nil {
-			continue
+	if len(rec.RequestGz) > 0 {
+		raw, err := gunzipBytes(rec.RequestGz)
+		if err != nil {
+			return BodyRecord{}, false
 		}
-		if rec.ID == id {
-			if len(rec.RequestGz) > 0 {
-				raw, err := gunzipBytes(rec.RequestGz)
-				if err != nil {
-					return BodyRecord{}, false
-				}
-				rec.RequestJSON = raw
-				rec.RequestGz = nil
-			}
-			return rec, true
-		}
+		rec.RequestJSON, rec.RequestGz = raw, nil
 	}
-	return BodyRecord{}, false
+	return rec, true
 }
 
 // SaveState writes the snapshot to state.json (atomic rename) at once.
@@ -661,6 +660,7 @@ func (l *RequestLog) appendLocked(data []byte) error {
 	}
 	wasEmpty := l.size == 0
 	if l.mem {
+		l.growLocked(len(data))
 		l.buf = append(l.buf, data...)
 		l.size = int64(len(l.buf))
 	} else {

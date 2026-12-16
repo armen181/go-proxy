@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -441,4 +443,84 @@ func TestStartFlusherStopsWithContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.StartFlusher(ctx)
 	cancel()
+}
+
+// Captured prompts must not outlive low-write mode on disk: they move to
+// memory when it starts, and deleting them deletes every copy.
+func TestLowWriteLeavesNoBodiesOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	add := func(id string) {
+		t.Helper()
+		if err := st.AppendBody(BodyRecord{ID: id, Time: time.Now(), RequestJSON: []byte(`{"prompt":"secret"}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	size := func() int64 {
+		fi, err := os.Stat(filepath.Join(dir, "request_bodies.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Size()
+	}
+	add("on-disk")
+	mode := StorageMode{LowWrite: true, RequestsBytes: 1 << 20, BodiesBytes: 1 << 20}
+	if err := st.SetMode(mode); err != nil {
+		t.Fatal(err)
+	}
+	if n := size(); n != 0 {
+		t.Errorf("%d bytes of bodies stay on disk in low-write mode", n)
+	}
+	if _, ok := st.GetBody("on-disk"); !ok {
+		t.Error("the body did not move to memory")
+	}
+	add("in-memory")
+	if err := st.SetMode(StorageMode{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"on-disk", "in-memory"} {
+		if b, ok := st.GetBody(id); !ok || string(b.RequestJSON) != `{"prompt":"secret"}` {
+			t.Errorf("%s lost when leaving low-write mode", id)
+		}
+	}
+	if size() == 0 {
+		t.Error("bodies were not written back")
+	}
+}
+
+// The memory buffer never holds more than its cap, and reading one body does
+// not copy all of them.
+func TestMemoryStaysWithinTheCap(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	const limit = 8 << 20
+	if err := st.SetMode(StorageMode{LowWrite: true, RequestsBytes: 1 << 20, BodiesBytes: limit}); err != nil {
+		t.Fatal(err)
+	}
+	noise := make([]byte, 64<<10)
+	for i := range 400 {
+		_, _ = rand.Read(noise) // does not compress
+		if err := st.AppendBody(BodyRecord{ID: fmt.Sprintf("b%d", i), Time: time.Now(), RequestJSON: noise}); err != nil {
+			t.Fatal(err)
+		}
+		if c := cap(st.Bodies.buf); c > limit {
+			t.Fatalf("after %d bodies the buffer holds %d bytes, cap %d", i+1, c, limit)
+		}
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, ok := st.GetBody("b399"); !ok {
+		t.Fatal("newest body not found")
+	}
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 2<<20 {
+		t.Errorf("reading one 64 KB body allocated %d bytes", got)
+	}
 }

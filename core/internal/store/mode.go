@@ -55,6 +55,12 @@ func (s *Store) SetMode(m StorageMode) error {
 	if s.Bodies != nil {
 		if err := s.Bodies.setMode(m.LowWrite, m.BodiesBytes); err != nil {
 			errs = append(errs, fmt.Errorf("request_bodies.log: %w", err))
+		} else if m.LowWrite {
+			// Captured prompts live in memory now. A copy left on disk would
+			// escape the retention window and "delete recorded requests".
+			if err := s.Bodies.emptyFile(); err != nil {
+				errs = append(errs, fmt.Errorf("request_bodies.log: %w", err))
+			}
 		}
 	}
 	if s.Ledger != nil {
@@ -160,6 +166,67 @@ func (l *RequestLog) inMemory() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.mem
+}
+
+// emptyFile truncates the file a memory-held log left behind, if it has any
+// content. It never touches a log that still writes to its file.
+func (l *RequestLog) emptyFile() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.mem {
+		return nil
+	}
+	fi, err := os.Stat(l.path)
+	if os.IsNotExist(err) || (err == nil && fi.Size() == 0) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.Truncate(l.path, 0)
+}
+
+// growLocked makes room for n more bytes without passing the cap: append's own
+// growth would overshoot it by a quarter.
+func (l *RequestLog) growLocked(n int) {
+	need := len(l.buf) + n
+	if need <= cap(l.buf) {
+		return
+	}
+	size := max(need, min(2*cap(l.buf), int(l.capLocked())))
+	l.buf = append(make([]byte, 0, size), l.buf...)
+}
+
+// find calls match with each line, newest first, until it returns true. Lines
+// of a memory-held log are not copied, so match must not keep them.
+func (l *RequestLog) find(match func(line []byte) bool) error {
+	l.mu.Lock()
+	if !l.mem {
+		l.mu.Unlock()
+		lines, err := l.readAllLines(0)
+		if err != nil {
+			return err
+		}
+		for _, line := range lines {
+			if match(line) {
+				break
+			}
+		}
+		return nil
+	}
+	defer l.mu.Unlock()
+	for rest := bytes.TrimSuffix(l.buf, []byte("\n")); len(rest) > 0; {
+		line := rest
+		if i := bytes.LastIndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[i+1:], rest[:i]
+		} else {
+			rest = nil
+		}
+		if match(line) {
+			return nil
+		}
+	}
+	return nil
 }
 
 // setMax changes the file cap (normal mode). The memory backend keeps its own
