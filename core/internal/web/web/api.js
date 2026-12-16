@@ -51,11 +51,18 @@
     return fetch(url, init).then(function (res) {
       if (res.status === 401) {
         // Login/logout handle their own 401s; the global handler is for
-        // authenticated calls whose session expired mid-session.
-        if (!opts || !opts.quiet) api.onUnauthorized();
-        var e401 = new Error('unauthorized');
-        e401.status = 401; // lets the catch below distinguish auth errors
-        throw e401;
+        // authenticated calls whose session expired mid-session. The body is
+        // kept on the error: some 401s explain what is missing (for example
+        // "password required" before a re-check).
+        return res.text().then(function (text) {
+          var body401 = null;
+          if (text) { try { body401 = JSON.parse(text); } catch (e) { body401 = null; } }
+          if (!opts || !opts.quiet) api.onUnauthorized();
+          var e401 = new Error('unauthorized');
+          e401.status = 401; // lets the catch below distinguish auth errors
+          e401.data = body401;
+          throw e401;
+        });
       }
       // Try JSON; fall back to raw text for non-JSON responses.
       return res.text().then(function (text) {

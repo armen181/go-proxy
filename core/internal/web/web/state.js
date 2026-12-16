@@ -19,7 +19,9 @@
     // onSignin is set by app.js: it shows the toast for a new opencode sign-in.
     onSignin: function () {},
     // onMachine is set by app.js: a Remote PC changed (machine.updated).
-    onMachine: null
+    onMachine: null,
+    // onMachineJob is set by app.js: a Remote PC job changed (machine.job).
+    onMachineJob: null
   };
 
   // --- pub/sub ---
@@ -115,6 +117,10 @@
     }
 
     switch (type) {
+      case 'machine.job':
+        // A Remote PC job printed a line or ended: the PC page follows it (app.js).
+        if (state.onMachineJob) state.onMachineJob(ev);
+        break;
       case 'machine.updated':
         // A Remote PC changed (action or status check): the Remote PCs view
         // re-reads that PC itself (app.js). No full re-render here.
