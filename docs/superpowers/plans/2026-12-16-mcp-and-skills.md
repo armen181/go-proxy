@@ -62,5 +62,5 @@ opencode, Claude Code and Codex), edit, delete, password dialog when asked. The 
 shows who ran what. Phone layout, no inline styles.
 
 ## Validation (controller)
-A real MCP client against a test GoProxy; the i5 for `run_command`, `get_ssh_access`, expiry
+A real MCP client against a test GoProxy; the pc-b for `run_command`, `get_ssh_access`, expiry
 and revocation; security review of the diff.

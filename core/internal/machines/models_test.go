@@ -14,7 +14,7 @@ import (
 
 func TestSetJSONString(t *testing.T) {
 	for _, c := range []struct{ name, in, want string }{
-		{"replaces", `{"a": 1, "model": "akna/akna-deep", "b": {"model": "inner"}}`, `{"a": 1, "model": "goproxy/x", "b": {"model": "inner"}}`},
+		{"replaces", `{"a": 1, "model": "acct-a/acct-a-deep", "b": {"model": "inner"}}`, `{"a": 1, "model": "goproxy/x", "b": {"model": "inner"}}`},
 		{"keeps comments and trailing commas", "{\n  // default \"model\": \"no\"\n  \"model\": \"old\", /* keep */\n  \"x\": [1, 2,],\n}\n", "{\n  // default \"model\": \"no\"\n  \"model\": \"goproxy/x\", /* keep */\n  \"x\": [1, 2,],\n}\n"},
 		{"adds first", "{\n  \"x\": 1\n}", "{\n  \"model\": \"goproxy/x\",\n  \"x\": 1\n}"},
 		{"adds to empty", "{}", "{\n  \"model\": \"goproxy/x\"\n}"},
@@ -72,7 +72,7 @@ func TestSetupSetsDefaultModel(t *testing.T) {
 	af.arm(t)
 	port := af.webUI(t)
 	p := filepath.Join(af.configDir(), "opencode.jsonc")
-	const before = "{\n  // mine\n  \"model\": \"akna/akna-deep\",\n  \"provider\": {\"akna\": {}}\n}\n"
+	const before = "{\n  // mine\n  \"model\": \"acct-a/acct-a-deep\",\n  \"provider\": {\"acct-a\": {}}\n}\n"
 	if err := os.WriteFile(p, []byte(before), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestSetupSetsDefaultModel(t *testing.T) {
 		t.Fatalf("job: %s\n%s", job.Error, strings.Join(job.Lines, "\n"))
 	}
 	raw, _ := os.ReadFile(p)
-	if want := strings.Replace(before, "akna/akna-deep", "goproxy/deepseek-v4.1-flash", 1); string(raw) != want {
+	if want := strings.Replace(before, "acct-a/acct-a-deep", "goproxy/deepseek-v4.1-flash", 1); string(raw) != want {
 		t.Errorf("config =\n%s", raw)
 	}
 	b, _ := filepath.Glob(p + ".bak-goproxy-*")
@@ -173,7 +173,7 @@ func TestModelsActionRestartsAndChecks(t *testing.T) {
 func TestModelsActionFailsWhenNotLive(t *testing.T) {
 	for name, tc := range map[string]struct{ file, content, want string }{
 		"old list":      {"stale", "", "still shows another model list"},
-		"other default": {"default", `{"data":{"id":"akna-deep","providerID":"akna"}}`, "starts with akna/akna-deep"},
+		"other default": {"default", `{"data":{"id":"acct-a-deep","providerID":"acct-a"}}`, "starts with acct-a/acct-a-deep"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			af := connected(t)

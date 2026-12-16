@@ -15,7 +15,7 @@ type ConsoleToken struct {
 	AccessHash  string `json:"accessHash"`
 	RefreshHash string `json:"refreshHash"`
 	CreatedAt   string `json:"createdAt"`       // RFC 3339 UTC
-	Label       string `json:"label,omitempty"` // e.g. "192.168.5.20" or a PC name
+	Label       string `json:"label,omitempty"` // e.g. "192.168.1.20" or a PC name
 }
 
 // OpencodeSettings tunes how opencode sees GoProxy as its provider. Empty

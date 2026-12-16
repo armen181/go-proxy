@@ -94,8 +94,8 @@ cost lever after the prompt-prefix cache.
 the turn over to another model *before the first relayed byte* (the one legal
 window), with per-provider cooldowns persisted to disk.
 **GoProxy:** already has account-level failover + cooldowns in the router. The
-gap: **cross-provider failover** — currently `command.181`, `hovhannis`,
-`akna` are tried within their own pool, but a Command Code model isn't
+gap: **cross-provider failover** — currently `acct-b`, `acct-c`,
+`acct-a` are tried within their own pool, but a Command Code model isn't
 automatically retried on the OpenCode account even when the same model exists
 there (normalized-name matching already exists — AGENTS.md §3).
 **Add:** optional cross-provider retry for normalized-equal models when the

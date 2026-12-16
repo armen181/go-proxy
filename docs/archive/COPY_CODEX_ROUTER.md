@@ -1,5 +1,7 @@
 # Copying codex-router's Command Code implementation
 
+> **Archived.** Moved from the repository root to `docs/archive/`. Historical notes; not maintained. Current state: `AGENTS.md`, `docs/architecture.md`, `docs/runbook.md`. It is the source of `docs/adr/0003-command-code-gateway.md`.
+
 > What to adopt from [duolahypercho/codex-router](https://github.com/duolahypercho/codex-router)
 > (v1.14.1-era `src/commandcode-*.mjs`) into GoProxy's Command Code integration,
 > and what GoProxy already does better.

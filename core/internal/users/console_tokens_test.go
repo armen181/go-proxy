@@ -21,7 +21,7 @@ func newConsoleUser(t *testing.T) (*Registry, string, string) {
 
 func TestConsoleTokenAuthenticates(t *testing.T) {
 	reg, id, main := newConsoleUser(t)
-	access, refresh, err := reg.AddConsoleToken(id, "192.168.5.20")
+	access, refresh, err := reg.AddConsoleToken(id, "192.168.1.20")
 	if err != nil {
 		t.Fatalf("AddConsoleToken: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestDisabledUserConsoleTokenRejected(t *testing.T) {
 
 func TestConsoleTokensSurviveConfigRoundTrip(t *testing.T) {
 	reg, id, _ := newConsoleUser(t)
-	access, refresh, err := reg.AddConsoleToken(id, "192.168.5.20")
+	access, refresh, err := reg.AddConsoleToken(id, "192.168.1.20")
 	if err != nil {
 		t.Fatalf("AddConsoleToken: %v", err)
 	}

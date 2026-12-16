@@ -102,7 +102,8 @@ Device tokens have the same access as a web session, except:
 - **Config at rest:** with a password, `config.json` uses an envelope
   (Argon2id key derivation, AES-256-GCM, authenticated header data). Without a
   password it is plaintext (development mode) and the daemon warns about it.
-  Keep the data directory at mode 0700; the daemon warns when it is looser.
+  The daemon sets the data directory to mode 0700 at start. It warns about files
+  in that directory that other users can read, and it does not change those files.
 - Provider keys are never returned in full by the API. Masked forms such as
   `sk-…abcd` are shown unless `showKeys=1` is requested from an authenticated
   session.
@@ -202,7 +203,8 @@ its key listed. An SSH session that is already open is not cut either.
 Do not add the computer GoProxy itself runs on as a PC for an MCP key: its user can
 read GoProxy's config, with every account key and GoProxy's SSH key.
 
-Limits: output is cut to 64 KB per stream; at most 4 commands run at a time; a command
+Limits: a stream keeps its first and last 32 KiB of output, and a command that prints
+more than 4 MB is stopped; at most 4 commands run at a time; a command
 and everything it started is ended at its timeout (max 600 s), when the key is
 deleted, or when the server is switched off. At most
 10 temporary logins per PC.
@@ -216,7 +218,8 @@ Do not give a key to a model or tool you do not trust with the PC.
   redacted; it cannot be turned off (`redactEnabled` is ignored). Redaction covers
   JSON and header forms of `x-api-key` and `authorization`, `Bearer` and `Basic`
   credentials, and common key prefixes (`sk-…`, `sk-ant-…`, `sk-proj-…`,
-  `sk-amr-…`, `vela_ctrl_…`). Custom patterns are set in the config file
+  `sk-amr-…`, `vela_ctrl_…`), e-mail addresses and IPv4 addresses. Custom patterns
+  are set in the config file
   (`redactPatterns`, `redactReplacement`); the web UI does not edit them.
 - Bodies are kept for `settings.bodiesRetentionHours` (default 24, maximum
   720). Old records are pruned on a schedule, not only when a new record arrives.

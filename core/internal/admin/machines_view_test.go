@@ -16,7 +16,7 @@ func TestMachineViewCarriesSignInAndWebUIState(t *testing.T) {
 	used := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	v := machines.View{
 		Machine: config.Machine{
-			ID: "m1", Name: "Office Mac", Host: "192.168.5.20", Port: 22, User: "me",
+			ID: "m1", Name: "Office Mac", Host: "192.168.1.20", Port: 22, User: "me",
 			ConsoleUserID: "user-1", WebUILAN: true, WebUIPort: 49374,
 			WebUIPassword: "secret-web-password-1",
 		},

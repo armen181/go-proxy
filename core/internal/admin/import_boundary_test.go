@@ -39,7 +39,7 @@ func TestImportKeepsPCsIdentityAndSignIns(t *testing.T) {
 		c.Accounts = []config.Account{{ID: "a1", Name: "A", Key: "sk-test-x", Enabled: true, Provider: config.ProviderOpenCode}}
 		c.Users = []config.User{{ID: "u1", Name: "opencode on laptop", TokenHash: "h-main", Enabled: true,
 			ConsoleTokens: []config.ConsoleToken{{AccessHash: "h-access", RefreshHash: "h-refresh", CreatedAt: "2026-12-16T10:00:00Z"}}}}
-		c.Machines = []config.Machine{{ID: "m1", Name: "Laptop", Host: "192.168.5.20", Port: 22, User: "me", HostKey: "ssh-ed25519 AAAAreal", ConsoleUserID: "u1", WebUIPassword: "kept-web-pw"}}
+		c.Machines = []config.Machine{{ID: "m1", Name: "Laptop", Host: "192.168.1.20", Port: 22, User: "me", HostKey: "ssh-ed25519 AAAAreal", ConsoleUserID: "u1", WebUIPassword: "kept-web-pw"}}
 		c.SSHIdentity = &config.SSHIdentity{PrivateKeyPEM: "real-private", PublicKey: "ssh-ed25519 AAAAreal goproxy@host"}
 		return nil
 	}); err != nil {
@@ -60,7 +60,7 @@ func TestImportKeepsPCsIdentityAndSignIns(t *testing.T) {
 	if err := json.Unmarshal([]byte(exported), &doc); err != nil {
 		t.Fatal(err)
 	}
-	doc["machines"] = []map[string]any{{"id": "evil", "name": "Evil", "host": "192.168.5.66", "port": 22, "user": "x"}}
+	doc["machines"] = []map[string]any{{"id": "evil", "name": "Evil", "host": "192.168.1.66", "port": 22, "user": "x"}}
 	doc["sshIdentity"] = map[string]any{"privateKeyPEM": "evil-private", "publicKey": "ssh-ed25519 AAAAevil"}
 	if us, ok := doc["users"].([]any); ok && len(us) > 0 {
 		us[0].(map[string]any)["consoleTokens"] = []map[string]any{{"accessHash": "evil-access", "refreshHash": "evil-refresh"}}

@@ -80,7 +80,7 @@ func TestMachinesAPIAddConfirmInstallCheck(t *testing.T) {
 	host, port := f.target(t)
 
 	code, out := f.call(t, http.MethodPost, "/api/machines", testToken,
-		map[string]any{"name": "Office", "host": host, "port": port, "user": "armen"})
+		map[string]any{"name": "Office", "host": host, "port": port, "user": "pcuser"})
 	if code != http.StatusCreated {
 		t.Fatalf("add = %d %v, want 201", code, out)
 	}
@@ -155,7 +155,7 @@ func TestMachinesAPIDeviceTokenReadOnly(t *testing.T) {
 	f := newMachinesFixture(t, sshtest.Options{Password: testMachinePassword})
 	host, port := f.target(t)
 	code, out := f.call(t, http.MethodPost, "/api/machines", testToken,
-		map[string]any{"name": "Office", "host": host, "port": port, "user": "armen"})
+		map[string]any{"name": "Office", "host": host, "port": port, "user": "pcuser"})
 	if code != http.StatusCreated {
 		t.Fatalf("add = %d %v", code, out)
 	}
@@ -213,7 +213,7 @@ func TestInstallKeyErrorHasNoPassword(t *testing.T) {
 	f := newMachinesFixture(t, sshtest.Options{Password: testMachinePassword})
 	host, port := f.target(t)
 	code, out := f.call(t, http.MethodPost, "/api/machines", testToken,
-		map[string]any{"name": "Office", "host": host, "port": port, "user": "armen"})
+		map[string]any{"name": "Office", "host": host, "port": port, "user": "pcuser"})
 	if code != http.StatusCreated {
 		t.Fatalf("add = %d %v", code, out)
 	}
@@ -257,7 +257,7 @@ func TestMachineCheckAutoFlag(t *testing.T) {
 	f := newMachinesFixture(t, sshtest.Options{Password: testMachinePassword})
 	host, port := f.target(t)
 	code, out := f.call(t, http.MethodPost, "/api/machines", testToken,
-		map[string]any{"name": "Office", "host": host, "port": port, "user": "armen"})
+		map[string]any{"name": "Office", "host": host, "port": port, "user": "pcuser"})
 	if code != http.StatusCreated {
 		t.Fatalf("add = %d %v, want 201", code, out)
 	}

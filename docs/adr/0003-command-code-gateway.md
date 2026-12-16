@@ -1,7 +1,7 @@
 # ADR 0003: Command Code is reached through its gateway and converted to OpenAI chat
 
 - **Status:** accepted.
-- **Source:** `COPY_CODEX_ROUTER.md` (repo root), which compares GoProxy with the
+- **Source:** `docs/archive/COPY_CODEX_ROUTER.md` (archived), which compares GoProxy with the
   codex-router reference implementation.
 
 ## Context

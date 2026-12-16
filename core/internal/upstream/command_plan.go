@@ -1,5 +1,5 @@
 // Entitlement (plan) memory for Command Code credentials, mirroring
-// codex-router's commandcode-plan.mjs (COPY_CODEX_ROUTER.md §4).
+// codex-router's commandcode-plan.mjs (docs/archive/COPY_CODEX_ROUTER.md §4).
 //
 // The gateway has two routes:
 //

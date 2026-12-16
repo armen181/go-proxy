@@ -15,7 +15,7 @@ var t0 = time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
 
 func TestNamePrefersTitleThenFirstPrompt(t *testing.T) {
 	r := New("")
-	r.Observe(Request{ID: "ses_aaaaaaaaaaaa111111", Model: "deepseek-v4.1-flash", Account: "akna", Time: t0,
+	r.Observe(Request{ID: "ses_aaaaaaaaaaaa111111", Model: "deepseek-v4.1-flash", Account: "acct-a", Time: t0,
 		FirstPrompt: "  Please   refactor the router\nso that failover respects groups and also add tests for every branch  "})
 	v := r.Get("ses_aaaaaaaaaaaa111111")
 	if v.Name != "Please refactor the router so that failover respects groups…" {

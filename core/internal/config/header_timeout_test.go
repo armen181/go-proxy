@@ -33,13 +33,13 @@ func TestHeaderTimeoutDefaultsAndBounds(t *testing.T) {
 	}
 	for _, sec := range []int{59, 3601} {
 		c := New()
-		c.Machines = []Machine{{ID: "m1", Name: "i5", Host: "192.168.1.5", HeaderTimeoutSec: sec}}
+		c.Machines = []Machine{{ID: "m1", Name: "pc-b", Host: "192.168.1.5", HeaderTimeoutSec: sec}}
 		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "headerTimeoutSec") {
 			t.Errorf("machine %d: err = %v, want a headerTimeoutSec error", sec, err)
 		}
 	}
 	c := New()
-	c.Machines = []Machine{{ID: "m1", Name: "i5", Host: "192.168.1.5", HeaderTimeoutSec: 0}}
+	c.Machines = []Machine{{ID: "m1", Name: "pc-b", Host: "192.168.1.5", HeaderTimeoutSec: 0}}
 	if err := c.Validate(); err != nil {
 		t.Errorf("machine 0 (general) rejected: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestHeaderTimeoutForPCAndUser(t *testing.T) {
 func TestHeaderTimeoutJSONAndClone(t *testing.T) {
 	// An old config without the field loads with 0 (general).
 	var old Machine
-	if err := json.Unmarshal([]byte(`{"id":"m1","name":"i5","host":"192.168.1.5"}`), &old); err != nil {
+	if err := json.Unmarshal([]byte(`{"id":"m1","name":"pc-b","host":"192.168.1.5"}`), &old); err != nil {
 		t.Fatal(err)
 	}
 	if old.HeaderTimeoutSec != 0 {
@@ -111,7 +111,7 @@ func TestHeaderTimeoutJSONAndClone(t *testing.T) {
 func TestHeaderTimeoutSurvivesExportImport(t *testing.T) {
 	c := New()
 	c.Settings.Opencode.HeaderTimeoutSec = 1500
-	c.Machines = []Machine{{ID: "m1", Name: "i5", Host: "192.168.1.5", HeaderTimeoutSec: 900}}
+	c.Machines = []Machine{{ID: "m1", Name: "pc-b", Host: "192.168.1.5", HeaderTimeoutSec: 900}}
 	b, err := json.Marshal(c)
 	if err != nil {
 		t.Fatal(err)
