@@ -6,6 +6,13 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 ## Unreleased
 
+### Models in opencode
+
+- Open-Design models offer the thinking efforts of the same model in the
+  OpenCode Go list (for example low, high and max for DeepSeek V4.1 Flash).
+- Model names say where they come from: plain names use your groups and
+  failover, "· Open-Design" and "· Command Code" are pinned to that provider.
+
 ### Setup OpenCode
 
 - One button on a PC's page installs OpenCode 2 or updates to it, connects it to

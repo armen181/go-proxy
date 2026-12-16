@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -120,7 +122,7 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 				f := config.FactsFor(config.ProviderOpenCode, m.ID)
 				cm := console.Model{
 					ID:      m.ID,
-					Name:    m.ID,
+					Name:    cmp.Or(m.Name, m.ID),
 					Context: f.ContextWindow,
 					Output:  f.MaxOutput,
 					Efforts: f.Efforts,
@@ -151,7 +153,7 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 			f := config.FactsFor(config.ProviderCommandCode, e.Slug)
 			cm := console.Model{
 				ID:            "commandcode/" + e.Slug,
-				Name:          name,
+				Name:          name + " · Command Code",
 				Context:       e.ContextWindow,
 				Output:        e.MaxOutput,
 				InputUSD:      e.Input,
@@ -183,17 +185,14 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 				byKey[pricing.ModelKey(id)] = row
 			}
 			for _, m := range models {
-				name := pricing.OpenDesignDisplayName(m.ID)
-				if name == "" {
-					name = m.ID
-				}
+				name := cmp.Or(m.Name, pricing.OpenDesignDisplayName(m.ID), m.ID)
 				f := config.FactsFor(config.ProviderOpenDesign, m.ID)
 				cm := console.Model{
 					ID:      "open-design/" + m.ID,
-					Name:    name,
+					Name:    name + " · Open-Design",
 					Context: f.ContextWindow,
 					Output:  f.MaxOutput,
-					Efforts: f.Efforts,
+					Efforts: openDesignEfforts(m.ID, f.Efforts),
 					Tools:   true,
 					Vision:  m.Vision || config.VisionCapable(config.ProviderOpenDesign, m.ID),
 				}
@@ -206,4 +205,29 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 		}
 	}
 	return out, complete
+}
+
+// openDesignVariantRe matches what Open-Design appends to a model name for a
+// dated build or its economy tier.
+var openDesignVariantRe = regexp.MustCompile(`-(\d{4}|eco)$`)
+
+// openDesignEfforts returns the thinking efforts to offer for an Open-Design
+// model. Its catalog does not list them, so they come from the set learned
+// from its own replies, else from the same model in the OpenCode Go catalog.
+// Offering one that Open-Design rejects is harmless: the request is repaired
+// to an accepted effort and sent again (repairOpenDesignReasoningEffort).
+func openDesignEfforts(id string, known []string) []string {
+	if len(known) > 0 {
+		return known
+	}
+	key := strings.ToLower(id)
+	for _, k := range []string{key, openDesignVariantRe.ReplaceAllString(key, "")} {
+		if e := openDesignReasoningEfforts[k]; len(e) > 0 {
+			return e
+		}
+		if e := config.FactsFor(config.ProviderOpenCode, k).Efforts; len(e) > 0 {
+			return e
+		}
+	}
+	return nil
 }

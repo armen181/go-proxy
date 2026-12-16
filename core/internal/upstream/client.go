@@ -42,6 +42,7 @@ const (
 // Model is one entry of the OpenAI-style model catalog.
 type Model struct {
 	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"` // display name, "" when the catalog has none
 	Object  string `json:"object"`
 	Created int64  `json:"created,omitempty"`
 	OwnedBy string `json:"owned_by,omitempty"`
@@ -269,6 +270,7 @@ func modelsFromCatalog(cat *Catalog) []Model {
 	for _, m := range cat.Models {
 		out = append(out, Model{
 			ID:            m.ID,
+			Name:          m.Name,
 			Object:        "model",
 			Created:       m.Created,
 			OwnedBy:       m.OwnedBy,
