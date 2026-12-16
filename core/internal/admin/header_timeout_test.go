@@ -16,10 +16,12 @@ import (
 // wait it falls back to is read here from the live config.
 func TestHeaderTimeoutGeneralAndPCAPI(t *testing.T) {
 	f, id, _ := newActionsFixture(t)
-	f.live.Update(func(c *config.Config) error {
+	if _, err := f.live.Update(func(c *config.Config) error {
 		c.Settings.Opencode.HeaderTimeoutSec = 300
 		return nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	detail := func() map[string]any {
 		t.Helper()
