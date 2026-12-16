@@ -1,13 +1,15 @@
 module github.com/goproxy/goproxy-core
 
-go 1.24.5
+go 1.26.0
+
+toolchain go1.27.5
 
 require (
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.16
 	github.com/getlantern/systray v1.2.2
 	github.com/godbus/dbus/v5 v5.1.0
-	golang.org/x/crypto v0.33.0
-	golang.org/x/sys v0.32.0
+	golang.org/x/crypto v0.62.0
+	golang.org/x/sys v0.51.0
 )
 
 require (

@@ -6,8 +6,8 @@
 # TARGETOS/TARGETARCH/TARGETVARIANT, so an arm64 or arm/v7 image is built
 # without emulating the compiler. CGO is off, so the binary is static.
 
-ARG GO_IMAGE=golang:1.24.5-alpine
-ARG RUNTIME_IMAGE=alpine:3.22
+ARG GO_IMAGE=golang:1.27.5-alpine
+ARG RUNTIME_IMAGE=alpine:3.24
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 WORKDIR /src/core

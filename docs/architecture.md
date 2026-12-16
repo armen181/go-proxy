@@ -175,7 +175,7 @@ go-proxy/
 ```
 
 Tech choices:
-- **Go 1.24** (`core/go.mod`). Standard library plus `golang.org/x/crypto`
+- **Go 1.26** (`core/go.mod`). Standard library plus `golang.org/x/crypto`
   (Argon2id, AES-GCM) and the tray/dictation dependencies.
 - Config encryption: `x/crypto/argon2` (KDF) + `crypto/aes` GCM, no OS keychain.
 - Web UI: vanilla JavaScript embedded with `go:embed`. No build step.

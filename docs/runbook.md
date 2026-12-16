@@ -9,7 +9,7 @@ paste real keys into shell history, tickets or commits.
 
 ## 1. Build and test
 
-Requirements: Go 1.24 (`core/go.mod`). On Linux the tray needs the ayatana
+Requirements: Go 1.26 or newer (`core/go.mod`). On Linux the tray needs the ayatana
 appindicator shim, which `goproxy.sh` creates for you.
 
 ```bash

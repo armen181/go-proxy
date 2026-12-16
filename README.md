@@ -19,7 +19,7 @@ and a web UI. The UI works in a desktop browser and on phones.
 
 ## Quick start
 
-Requirements: Go 1.24 (see `core/go.mod`).
+Requirements: Go 1.26 or newer (see `core/go.mod`; Go downloads the exact version it needs).
 
 ```bash
 ./goproxy.sh build        # build goproxyd
