@@ -79,8 +79,9 @@ func Signer(privatePEM string) (ssh.Signer, error) {
 func ProbeHostKey(ctx context.Context, ip net.IP, port int) (fingerprint, authorizedKey string, err error) {
 	var got ssh.PublicKey
 	cfg := &ssh.ClientConfig{
-		User:    "goproxy-probe",
-		Timeout: connectTimeout,
+		User:              "goproxy-probe",
+		Timeout:           connectTimeout,
+		HostKeyAlgorithms: hostKeyAlgorithms(""),
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			got = key
 			return errProbeDone
@@ -118,6 +119,28 @@ type Client struct {
 	c *ssh.Client
 }
 
+// hostKeyAlgorithms is the order in which host key types are asked for. A
+// server has several keys; ed25519 first gives the fingerprint ssh itself
+// shows, which is what the owner compares with. A pinned type comes before
+// that, so a PC is recognised by the key that was confirmed; the others stay
+// in the list so that a replaced key is reported as changed.
+func hostKeyAlgorithms(pinned string) []string {
+	all := []string{
+		ssh.KeyAlgoED25519,
+		ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521,
+		ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256,
+	}
+	var first, rest []string
+	for _, a := range all {
+		if a == pinned || (pinned == ssh.KeyAlgoRSA && (a == ssh.KeyAlgoRSASHA512 || a == ssh.KeyAlgoRSASHA256)) {
+			first = append(first, a)
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	return append(first, rest...)
+}
+
 // Dial connects to a pinned PC. An empty HostKey or a different key returns a
 // *HostKeyError without running anything on the PC.
 func Dial(ctx context.Context, t Target, auth ...ssh.AuthMethod) (*Client, error) {
@@ -130,9 +153,10 @@ func Dial(ctx context.Context, t Target, auth ...ssh.AuthMethod) (*Client, error
 	}
 	var mismatch *HostKeyError
 	cfg := &ssh.ClientConfig{
-		User:    t.User,
-		Auth:    auth,
-		Timeout: connectTimeout,
+		User:              t.User,
+		Auth:              auth,
+		Timeout:           connectTimeout,
+		HostKeyAlgorithms: hostKeyAlgorithms(pinned.Type()),
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			if bytes.Equal(key.Marshal(), pinned.Marshal()) {
 				return nil

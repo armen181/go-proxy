@@ -44,6 +44,7 @@ type Server struct {
 
 	mu       sync.Mutex
 	signer   ssh.Signer
+	extra    []ssh.Signer // further host keys, as real servers have (AddHostKey)
 	password string
 	commands []string
 	ln       net.Listener
@@ -105,6 +106,14 @@ func (s *Server) rotate() error {
 	s.signer = signer
 	s.HostKey = signer.PublicKey()
 	return nil
+}
+
+// AddHostKey makes the server offer another host key next to the ed25519 one.
+// Call it before the first connection.
+func (s *Server) AddHostKey(k ssh.Signer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.extra = append(s.extra, k)
 }
 
 // RotateHostKey replaces the host key, simulating a reinstalled PC.
@@ -195,6 +204,7 @@ func (s *Server) handle(nc net.Conn) {
 	}()
 	s.mu.Lock()
 	signer := s.signer
+	extra := s.extra
 	password := s.password
 	s.mu.Unlock()
 
@@ -215,6 +225,9 @@ func (s *Server) handle(nc net.Conn) {
 		}
 	}
 	cfg.AddHostKey(signer)
+	for _, k := range extra {
+		cfg.AddHostKey(k)
+	}
 
 	sc, chans, reqs, err := ssh.NewServerConn(nc, cfg)
 	if err != nil {
