@@ -129,6 +129,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			return resp.StatusCode, acctID, nil, tokens
 		}
 		tokens, copyErr := s.pipeResponse(w, resp, backendFor(acct.Provider).GatewayReply(), requestIsStreaming(body), model)
+		if copyErr != nil && ctx.Err() != nil {
+			copyErr = errClientLeft
+		}
 		return resp.StatusCode, acctID, copyErr, tokens
 	}
 
@@ -457,6 +460,10 @@ func clientCanceled(acctID string) (int, string, error, store.Tokens) {
 }
 
 var errClientCanceled = errors.New("client canceled")
+
+// errClientLeft is recorded when the client closed the connection in the middle
+// of an answer: stopped by the user, or the client itself went away.
+var errClientLeft = errors.New("the client closed the connection before the answer ended")
 
 // isDialError reports whether err happened before a TCP connection to the
 // upstream existed (refused, unreachable, dial timeout). Only these are safe

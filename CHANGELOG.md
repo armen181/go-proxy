@@ -21,6 +21,10 @@ Commit subjects are the detailed record: `git log --oneline`.
 - Saving a PC's models restarts opencode there and checks that the running
   opencode really has the new list and default; the result shows under **Save**.
 - Terminal colours are readable on the dark background.
+- Fixed: complete answers were logged with the error "context canceled" when the
+  client closed the connection at the end marker, before the provider closed its
+  side, as opencode does. A connection closed in the middle of an answer now says
+  "the client closed the connection before the answer ended".
 - Fixed: the web UI sent its security headers (Content-Security-Policy,
   X-Frame-Options and others) only on the first compressed load of each page after
   a start. They are now on every load.

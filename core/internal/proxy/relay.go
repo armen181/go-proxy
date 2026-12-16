@@ -76,8 +76,9 @@ func parseStreamingUsage(resp *http.Response) store.Tokens {
 // body assembled from the stream instead of an SSE stream it never asked for.
 //
 // The returned error is the first failed copy (an upstream read or a client
-// write). The status line is already sent by then, so the caller records it
-// on the request instead of retrying.
+// write), or nil when the whole answer had come through by then. The status
+// line is already sent, so the caller records it on the request instead of
+// retrying.
 func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isCommand bool, streaming bool, model string) (store.Tokens, error) {
 	defer func() { _ = resp.Body.Close() }()
 	copyInferenceHeaders(w.Header(), resp.Header)
@@ -104,13 +105,13 @@ func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isComm
 			conv.RestoreToolNames(upstream.ToolNameRestore(resp.Request))
 			pr := &sniffReader{r: &commandToSSEReader{src: resp.Body, conv: conv}}
 			_, copyErr := io.Copy(fw, pr)
-			return pr.tokens, copyErr
+			return pr.tokens, pr.copyError(copyErr)
 		}
 		// Sniff a small prefix so we can parse usage for JSON/SSE responses
 		// while still streaming transparently.
 		pr := &sniffReader{r: resp.Body}
 		_, copyErr := io.Copy(fw, pr)
-		return pr.tokens, copyErr
+		return pr.tokens, pr.copyError(copyErr)
 	}
 	_, copyErr := io.Copy(w, resp.Body)
 	return tokens, copyErr
@@ -143,6 +144,16 @@ func (s *sniffReader) Read(p []byte) (int, error) {
 		s.parse()
 	}
 	return n, err
+}
+
+// copyError drops a copy error that came after the end of the answer. Clients
+// such as opencode close the connection at the end marker, often before the
+// provider has closed its side; nothing was lost.
+func (s *sniffReader) copyError(err error) error {
+	if err != nil && streamEnded(s.tail) {
+		return nil
+	}
+	return err
 }
 
 // observe appends one chunk to the head window and the sliding tail window.
