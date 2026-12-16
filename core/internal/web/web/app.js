@@ -7525,6 +7525,56 @@
     return '<div class="single-price"><span class="sp-val">' + valHtml + '</span>' + peakLine + '</div>';
   }
 
+  // Models search text and legend state (phones). modelsQuery filters the
+  // rows by name and id; it survives redraws.
+  var modelsQuery = '';
+  var modelsLegendOpen = false;
+
+  // modelsFilter keeps the rows whose name or id contains the search text
+  // (phones only: the search field is hidden on desktop).
+  function modelsFilter(rows) {
+    var q = isPhone() ? modelsQuery.trim().toLowerCase() : '';
+    if (!q) return rows;
+    return rows.filter(function (row) {
+      var mem = row.members;
+      var hay = [rowName(row), row.model, mem.oc && mem.oc.id, mem.cc && mem.cc.slug, mem.od && mem.od.id]
+        .filter(Boolean).join(' ').toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+  }
+
+  // modelsBodyHTML is the list under the header for the active pane: the
+  // table (cards on phones), or the empty states.
+  function modelsBodyHTML(d) {
+    var all = buildModelRows(d);
+    var rows = modelsFilter(all);
+    var noMatch = '<div class="empty-state"><h3>No model matches “' + escapeHtml(modelsQuery.trim()) + '”</h3></div>';
+    if (modelsPane === 'opendesign') {
+      return openDesignPaneHtml(d, all, rows, noMatch);
+    }
+    if (!all.length) {
+      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
+        '<h3>No models in the catalog yet</h3>' +
+        '<p>Refresh the catalog to load model pricing data.</p></div>';
+    }
+    if (!rows.length) return noMatch;
+    var html = '<div class="price-table-wrap"><table class="price-table m-cards">' +
+      '<thead><tr>' +
+      '<th>Model</th>' +
+      '<th class="num">Input $/1M</th>' +
+      '<th class="num">Output $/1M</th>' +
+      '<th class="num">Cache $/1M</th>' +
+      '<th class="num">Monthly</th>' +
+      '<th>Routing</th>' +
+      '<th class="oc-col">Show in opencode</th>' +
+      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th>' +
+      '</tr></thead><tbody>';
+    rows.forEach(function (row) {
+      html += modelRowHtml(row, d);
+    });
+    return html + '</tbody></table></div>';
+  }
+
   // renderModelsView: the Models tab with the four-view toggle.
   function renderModelsView(d) {
     var rows = buildModelRows(d);
@@ -7534,6 +7584,7 @@
       commandcode: 'api.commandcode.ai GOAT pricing',
       opendesign: 'Open-Design models on your Go plan (credit multipliers)'
     };
+    var paneNames = [['best', 'Best Price'], ['opencode', 'OpenCode Go'], ['commandcode', 'Command Code'], ['opendesign', 'Open-Design']];
 
     var html = '<div class="view-header">' +
       '<div><h2>Models &amp; pricing · ' + rows.length + ' models</h2>' +
@@ -7547,59 +7598,40 @@
       '<button class="pane-btn' + (modelsPane === 'commandcode' ? ' active' : '') + '" data-pane="commandcode">Command Code</button>' +
       '<button class="pane-btn' + (modelsPane === 'opendesign' ? ' active' : '') + '" data-pane="opendesign">Open-Design</button>' +
       '</div>' +
-      '<p class="models-legend muted"><span class="dp-tag oc">OC</span> OpenCode Go · ' +
+      '<label class="m-pane-label"><span class="sr-only">Price list</span>' +
+      '<select class="field-select m-pane-select" id="models-pane-select">' + paneNames.map(function (p) {
+        return '<option value="' + p[0] + '"' + (modelsPane === p[0] ? ' selected' : '') + '>' + escapeHtml(p[1]) + '</option>';
+      }).join('') + '</select></label>' +
+      '<label class="m-search"><span class="sr-only">Search models</span>' +
+      '<input type="search" class="field-input" id="models-search" placeholder="Search models by name or id" ' +
+      'autocomplete="off" value="' + escapeHtml(modelsQuery) + '"></label>' +
+      '<button type="button" class="m-legend-toggle" id="models-legend-toggle" aria-expanded="' + (modelsLegendOpen ? 'true' : 'false') +
+      '" aria-controls="models-legend">What do the prices mean?</button>' +
+      '<p class="models-legend muted' + (modelsLegendOpen ? ' is-open' : '') + '" id="models-legend">' +
+      '<span class="dp-tag oc">OC</span> OpenCode Go · ' +
       '<span class="dp-tag cc">CC</span> Command Code · <span class="dp-tag od">OD</span> Open-Design · ' +
       'prices are USD per 1M tokens · <span class="np">not offered</span> = that provider does not serve the model · ' +
-      '<span class="np">no price</span> = served but not priced yet</p>';
-
-    if (modelsPane === 'opendesign') {
-      html += openDesignPaneHtml(d, rows);
-      viewEl.innerHTML = html;
-      wireModelsView(d);
-      return;
-    }
-
-    if (!rows.length) {
-      html += '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
-        '<h3>No models in the catalog yet</h3>' +
-        '<p>Refresh the catalog to load model pricing data.</p></div>';
-      viewEl.innerHTML = html;
-      wireModelsView(d);
-      return;
-    }
-
-    html += '<div class="price-table-wrap"><table class="price-table">' +
-      '<thead><tr>' +
-      '<th>Model</th>' +
-      '<th class="num">Input $/1M</th>' +
-      '<th class="num">Output $/1M</th>' +
-      '<th class="num">Cache $/1M</th>' +
-      '<th class="num">Monthly</th>' +
-      '<th>Routing</th>' +
-      '<th class="oc-col">Show in opencode</th>' +
-      '</tr></thead><tbody>';
-    rows.forEach(function (row) {
-      html += modelRowHtml(row, d);
-    });
-    html += '</tbody></table></div>';
+      '<span class="np">no price</span> = served but not priced yet</p>' +
+      '<div id="models-body">' + modelsBodyHTML(d) + '</div>';
     viewEl.innerHTML = html;
     wireModelsView(d);
   }
 
   // openDesignPaneHtml renders the Open-Design tab: the Coding Plan models
   // with their Go-plan membership, credit multiplier and GoProxy's list price.
-  function openDesignPaneHtml(d, rows) {
+  function openDesignPaneHtml(d, all, rows, noMatch) {
     if (!hasODAccount(d)) {
       return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
         '<h3>No Open-Design account yet</h3>' +
         '<p>Add an Open-Design account in Accounts to see the models your Go plan includes here.</p></div>';
     }
-    if (!rows.length) {
+    if (!all.length) {
       return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
         '<h3>Open-Design catalog not loaded</h3>' +
         '<p>The model list is fetched from Open-Design hourly. Refresh the catalog to load it now.</p></div>';
     }
-    var html = '<div class="price-table-wrap"><table class="price-table">' +
+    if (!rows.length) return noMatch;
+    var html = '<div class="price-table-wrap"><table class="price-table m-cards">' +
       '<thead><tr>' +
       '<th>Model</th>' +
       '<th class="num">Input $/1M</th>' +
@@ -7607,6 +7639,7 @@
       '<th class="num">Cache $/1M</th>' +
       '<th class="num">Credits</th>' +
       '<th class="oc-col">Show in opencode</th>' +
+      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th>' +
       '</tr></thead><tbody>';
     rows.forEach(function (row) {
       var e = row.members.od.entry || {};
@@ -7623,15 +7656,16 @@
         : '';
       var why = 'GoProxy has no price for this model yet';
       var cell = function (k) { return p ? priceHtml(p[k], why) : noPriceHtml(why); };
-      html += '<tr class="od-row">' +
-        '<td><div class="pm-cell"><div><div class="pm-name">' + escapeHtml(odName) + '</div>' +
+      var key = 'md|od|' + row.key;
+      html += '<tr class="od-row m-card' + cardOpenClass(key) + '">' +
+        '<td class="m-title"><div class="pm-cell"><div><div class="pm-name">' + escapeHtml(odName) + '</div>' +
         '<div class="pm-id">' + escapeHtml(row.members.od.id) + '</div></div>' +
         '<div class="pm-chips">' + plan + rowFacts(row) + '</div></div></td>' +
-        '<td class="num">' + cell('input') + '</td>' +
-        '<td class="num">' + cell('output') + '</td>' +
-        '<td class="num">' + cell('cacheRead') + '</td>' +
-        '<td class="num">' + escapeHtml(mult) + pub + '</td>' +
-        ocCellHtml(row) +
+        '<td class="num" data-label="Input $/1M" data-prio="1">' + cell('input') + '</td>' +
+        '<td class="num" data-label="Output $/1M" data-prio="2">' + cell('output') + '</td>' +
+        '<td class="num" data-label="Cache $/1M" data-prio="3">' + cell('cacheRead') + '</td>' +
+        '<td class="num" data-label="Credits" data-prio="more">' + escapeHtml(mult) + pub + '</td>' +
+        ocCellHtml(row) + cardToggleCell(key) +
         '</tr>';
     });
     html += '</tbody></table></div>';
@@ -7660,51 +7694,74 @@
       ? (d2.modelCatalog[mem.oc.id].tiers || []).length : 0;
     var tiersChip = (tierCount > 1) ? '<span class="tier-chip">' + tierCount + ' tiers</span>' : '';
 
-    var html = '<tr' + (clickable ? ' data-model="' + escapeHtml(rowModel) + '" data-pane="' + modelsPane + '"' : '') + '>' +
-      '<td><div class="pm-cell">' +
+    var cardKey = 'md|' + modelsPane + '|' + row.key;
+    var html = '<tr class="m-card' + cardOpenClass(cardKey) + '"' + (clickable ? ' data-model="' + escapeHtml(rowModel) + '" data-pane="' + modelsPane + '"' : '') + '>' +
+      '<td class="m-title"><div class="pm-cell">' +
       '<div><div class="pm-name">' + escapeHtml(rowName(row)) + '</div>' +
       '<div class="pm-id">' + escapeHtml(row.model) + '</div></div>' +
       badge + tiersChip + rowFacts(row) + '</div></td>';
 
-    ['input', 'output', 'cacheRead'].forEach(function (key) {
+    var priceCols = { input: 'Input $/1M', output: 'Output $/1M', cacheRead: 'Cache $/1M' };
+    ['input', 'output', 'cacheRead'].forEach(function (key, i) {
+      var attr = ' data-label="' + priceCols[key] + '" data-prio="' + (i + 1) + '"';
       if (isBest) {
-        html += '<td class="num">' + multiCell(row, key) + '</td>';
+        html += '<td class="num"' + attr + '>' + multiCell(row, key) + '</td>';
       } else if (isCc) {
         var peak = key === 'input' ? (mem.cc.entry && mem.cc.entry.peakInput || 0)
           : key === 'output' ? (mem.cc.entry && mem.cc.entry.peakOutput || 0) : 0;
         var why = 'No public price for this model';
         var v = mem.cc.price ? priceHtml(mem.cc.price[key], why) : noPriceHtml(why);
-        html += '<td class="num">' + singleCell(v, peak) + '</td>';
+        html += '<td class="num"' + attr + '>' + singleCell(v, peak) + '</td>';
       } else {
         var ov = mem.oc.price ? priceHtml(mem.oc.price[key], 'No public price for this model') : noPriceHtml('No public price for this model');
-        html += '<td class="num">' + ov + '</td>';
+        html += '<td class="num"' + attr + '>' + ov + '</td>';
       }
     });
 
     if (isBest) {
-      html += '<td class="num">' + multiCell(row, 'u') + '</td>';
+      html += '<td class="num" data-label="Monthly" data-prio="more">' + multiCell(row, 'u') + '</td>';
     } else if (isCc) {
       var mv = (mem.cc.entry && mem.cc.entry.monthly) || 0;
-      html += '<td class="num">' + (mv > 0 ? escapeHtml(fmtPrice(mv)) : noPriceHtml('No monthly allowance')) + '</td>';
+      html += '<td class="num" data-label="Monthly" data-prio="more">' + (mv > 0 ? escapeHtml(fmtPrice(mv)) : noPriceHtml('No monthly allowance')) + '</td>';
     } else {
       var uv = (mem.oc.price && mem.oc.price.u) || 0;
-      html += '<td class="num">' + (uv > 0 ? escapeHtml(fmtPrice(uv)) : noPriceHtml('No monthly allowance')) + '</td>';
+      html += '<td class="num" data-label="Monthly" data-prio="more">' + (uv > 0 ? escapeHtml(fmtPrice(uv)) : noPriceHtml('No monthly allowance')) + '</td>';
     }
 
     var hintText = hasPrice ? hint : hint + ' · no public pricing';
-    html += '<td class="hint-cell">' + escapeHtml(hintText) + '</td>';
-    html += ocCellHtml(row);
+    html += '<td class="hint-cell" data-label="Routing" data-prio="more">' + escapeHtml(hintText) + '</td>';
+    html += ocCellHtml(row) + cardToggleCell(cardKey);
     html += '</tr>';
     return html;
   }
 
-  // wireModelsView binds the pane toggle, refresh button and row clicks.
+  // wireModelsView binds the pane toggle, the phone pane select and search,
+  // the refresh button and the row clicks.
   function wireModelsView(d) {
     $$('.pane-toggle[data-role="models-pane"] .pane-btn').forEach(function (btn) {
       btn.addEventListener('click', function () {
         modelsPane = btn.getAttribute('data-pane');
         renderView();
       });
+    });
+    var paneSel = $('#models-pane-select');
+    if (paneSel) paneSel.addEventListener('change', function () {
+      modelsPane = paneSel.value;
+      renderView();
+    });
+    var search = $('#models-search');
+    if (search) search.addEventListener('input', function () {
+      modelsQuery = search.value;
+      var body = $('#models-body');
+      if (body) body.innerHTML = modelsBodyHTML(d || state.data);
+      wireModelRows();
+    });
+    var legendBtn = $('#models-legend-toggle');
+    if (legendBtn) legendBtn.addEventListener('click', function () {
+      modelsLegendOpen = !modelsLegendOpen;
+      legendBtn.setAttribute('aria-expanded', modelsLegendOpen ? 'true' : 'false');
+      var lg = $('#models-legend');
+      if (lg) lg.classList.toggle('is-open', modelsLegendOpen);
     });
 
     var refresh = $('#models-refresh');
@@ -7722,7 +7779,13 @@
       });
     });
 
-    $$('.price-table tbody tr[data-model]').forEach(function (row) {
+    wireModelRows();
+  }
+
+  // wireModelRows binds the row clicks (detail dialog) and the Show-in-opencode
+  // boxes of the list. Called again after the list is redrawn by a search.
+  function wireModelRows() {
+    $$('#view .price-table tbody tr[data-model]').forEach(function (row) {
       row.addEventListener('click', function () {
         openModelDetail(row.getAttribute('data-model'), row.getAttribute('data-pane'));
       });
@@ -7774,7 +7837,7 @@
   function ocCellHtml(row) {
     var ids = ocRowIds(row);
     var on = ids.length > 0 && ids.every(ocShown);
-    return '<td class="num oc-col"><label class="oc-check"><input type="checkbox" class="oc-toggle"' +
+    return '<td class="num oc-col" data-label="Show in opencode" data-prio="more"><label class="oc-check"><input type="checkbox" class="oc-toggle"' +
       (on ? ' checked' : '') + ' data-ids="' + escapeHtml(JSON.stringify(ids)) +
       '" aria-label="Show in opencode"></label></td>';
   }
@@ -8212,6 +8275,43 @@
     inflightKey: ""
   };
 
+  // Phone layout (M2): tables with class m-cards become one card per row.
+  // isPhone matches the CSS breakpoint in mobile.css. cardOpenState keeps
+  // which cards are open (by key), so a live redraw does not close them.
+  var phoneMQ = window.matchMedia ? window.matchMedia('(max-width: 720px), (max-height: 500px) and (pointer: coarse)') : null;
+  var cardOpenState = {};
+  function isPhone() { return !!(phoneMQ && phoneMQ.matches); }
+
+  // cardToggleCell is the Details button of a card (shown on phones only).
+  function cardToggleCell(key) {
+    var open = !!cardOpenState[key];
+    return '<td class="m-toggle-cell"><button type="button" class="m-toggle" data-m-toggle="' + escapeHtml(key) +
+      '" aria-expanded="' + (open ? 'true' : 'false') + '">' + (open ? 'Hide details' : 'Show details') + '</button></td>';
+  }
+
+  // cardOpenClass is the class of a card row that is open.
+  function cardOpenClass(key) { return cardOpenState[key] ? ' is-open' : ''; }
+
+  // cardTapToggle opens or closes a phone card when it is tapped outside its
+  // title and controls (the title keeps the row's own action). Returns true
+  // when it handled the tap.
+  function cardTapToggle(e) {
+    if (!isPhone() || !e.target.closest) return false;
+    var tr = e.target.closest('tr.m-card');
+    if (!tr) return false;
+    var btn = e.target.closest('.m-toggle');
+    if (!btn && e.target.closest('.m-title,button,a,input,select,textarea,label,.oc-col')) return false;
+    var tb = btn || tr.querySelector('.m-toggle');
+    if (!tb) return false;
+    var key = tb.getAttribute('data-m-toggle');
+    var open = !cardOpenState[key];
+    cardOpenState[key] = open;
+    tr.classList.toggle('is-open', open);
+    tb.setAttribute('aria-expanded', open ? 'true' : 'false');
+    tb.textContent = open ? 'Hide details' : 'Show details';
+    return true;
+  }
+
   // SESSION_PERIODS are the Sessions card's windows.
   var SESSION_PERIODS = [
     { v: 30, label: '30m' }, { v: 60, label: '1h' }, { v: 120, label: '2h' }, { v: 360, label: '6h' },
@@ -8413,8 +8513,8 @@
   // old data for long).
   function renderStatisticsView(_d, noFetch) {
     var s = statsState.data;
-    var html = '<div class="view-header">' +
-      '<div><h2>Statistics</h2><p class="view-sub" id="stats-sub">' + escapeHtml(statsSubtitle(s)) + '</p></div>' +
+    var html = '<div class="view-header stats-header">' +
+      '<div class="stats-title"><h2>Statistics</h2><p class="view-sub" id="stats-sub">' + escapeHtml(statsSubtitle(s)) + '</p></div>' +
       '<div class="view-actions stats-actions"><span id="stats-user-wrap">' + statsUserSelectHTML(s) + '</span>' +
       '<span id="stats-window">' + statsSegmented() + '</span></div></div>';
     if (!s) {
@@ -8437,11 +8537,24 @@
     if (!noFetch) refreshStats();
   }
 
+  // setSection replaces a section when its HTML changed. A live redraw does
+  // not take a select or text field away while it is in use, and it keeps the
+  // focus on a card's Details button.
   function setSection(el, html, force) {
     if (!el) return;
     if (force || el._fp !== html) {
+      var a = document.activeElement;
+      var inside = !!(a && el.contains(a));
+      if (!force && inside && /^(SELECT|INPUT|TEXTAREA)$/.test(a.tagName)) return;
+      var keep = inside && a.getAttribute ? a.getAttribute('data-m-toggle') : null;
       el._fp = html;
       el.innerHTML = html;
+      if (keep) {
+        var nodes = el.querySelectorAll('[data-m-toggle]');
+        for (var i = 0; i < nodes.length; i++) {
+          if (nodes[i].getAttribute('data-m-toggle') === keep) { nodes[i].focus({ preventScroll: true }); break; }
+        }
+      }
     }
   }
 
@@ -8542,7 +8655,15 @@
     var txt = p.unit === 'credits'
       ? plCredits(p.used) + ' of ' + plCredits(p.limit) + ' credits (' + Math.round(p.percent || 0) + '%)'
       : plMoney(p.used) + ' of ' + plMoney(p.limit) + ' (' + Math.round(p.percent || 0) + '%)';
-    return escapeHtml(txt) + (p.readAt ? '<div class="st-sub">read ' + escapeHtml(timeAgo(p.readAt)) + '</div>' : '');
+    return escapeHtml(txt) + plBarHTML(p.percent) + (p.readAt ? '<div class="st-sub">read ' + escapeHtml(timeAgo(p.readAt)) + '</div>' : '');
+  }
+
+  // plBarHTML is the used-share bar of a provider window (phones only, see
+  // mobile.css). The width is an SVG attribute, so CSP is not involved.
+  function plBarHTML(pct) {
+    var v = Math.max(0, Math.min(100, Number(pct) || 0));
+    return '<svg class="pl-bar' + (v >= 90 ? ' is-high' : '') + '" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">' +
+      '<rect class="pl-bar-bg" x="0" y="0" width="100" height="8"/><rect class="pl-bar-fill" x="0" y="0" width="' + v.toFixed(1) + '" height="8"/></svg>';
   }
 
   // plCreditsCompare: GoProxy's charge in the provider's credits and how far
@@ -8586,26 +8707,28 @@
       html += '<div class="pl-account"><div class="pl-head"><strong>' + escapeHtml(a.name || a.id) + '</strong> ' +
         '<span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span>' +
         (a.tier ? ' <span class="muted">' + escapeHtml(a.tier) + '</span>' : '') + '</div>' +
-        '<div class="price-table-wrap"><table class="price-table stats-table pl-table"><thead><tr>' +
-        '<th>Window</th><th>Period</th><th class="num">Requests</th><th>Tokens</th>' +
+        '<div class="price-table-wrap"><table class="price-table stats-table pl-table m-cards"><thead><tr>' +
+        '<th>Window</th><th data-prio="3">Period</th><th class="num" data-prio="2">Requests</th><th>Tokens</th>' +
         '<th title="GoProxy’s estimate of what the window used">GoProxy usage</th>' +
-        '<th>Provider reports</th><th></th></tr></thead><tbody>';
+        '<th data-prio="1">Provider reports</th><th></th><th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
       a.windows.forEach(function (w) {
         var g = w.goproxy || {};
         var isOD = a.provider === 'open-design';
-        html += '<tr><td><strong>' + escapeHtml(w.label) + '</strong></td>' +
-          '<td class="pl-period">' + plPeriodHTML(w) + '</td>' +
-          '<td class="num">' + (g.requests || 0) + (g.errors ? '<div class="st-sub st-bad">' + g.errors + ' failed</div>' : '') + '</td>' +
-          '<td class="pl-tokcell"><div class="pl-tok">' +
+        var key = 'pl|' + a.id + '|' + w.label;
+        html += '<tr class="m-card' + cardOpenClass(key) + '"><td class="m-title"><strong>' + escapeHtml(w.label) + '</strong></td>' +
+          '<td class="pl-period" data-label="Period" data-prio="3">' + plPeriodHTML(w) + '</td>' +
+          '<td class="num" data-label="Requests" data-prio="2">' + (g.requests || 0) + (g.errors ? '<div class="st-sub st-bad">' + g.errors + ' failed</div>' : '') + '</td>' +
+          '<td class="pl-tokcell" data-label="Tokens" data-prio="more"><div class="pl-tok">' +
             tokenBarSVG(g.cached || 0, g.freshInput || 0, g.output || 0, 120, g.cacheWrite || 0) +
             '<div class="pl-tok-grid">' + plTokCell('Input', g.freshInput) + plTokCell('Cache read', g.cached) +
             plTokCell('Cache write', g.cacheWrite) + plTokCell('Output', g.output) + '</div></div></td>' +
-          '<td>' + plUsageHTML(isOD, w, g) +
+          '<td data-label="GoProxy usage" data-prio="more">' + plUsageHTML(isOD, w, g) +
             (Math.abs((g.listUsd || 0) - (g.charged || 0)) > 0.005 ? '<div class="st-sub">list ' + escapeHtml(plMoney(g.listUsd)) + '</div>' : '') +
             (g.unpriced ? '<div class="st-sub">+' + g.unpriced + ' without a price</div>' : '') + '</td>' +
-          '<td>' + plProvider(w.provider) + '</td>' +
-          '<td><button class="btn btn-secondary btn-sm" data-pl-acct="' + escapeHtml(a.id) + '" data-pl-from="' +
-            escapeHtml(w.start) + '" data-pl-label="' + escapeHtml((a.name || a.id) + ' · ' + w.label) + '">Requests</button></td></tr>';
+          '<td data-label="Provider reports" data-prio="1">' + plProvider(w.provider) + '</td>' +
+          '<td data-prio="more"><button class="btn btn-secondary btn-sm" data-pl-acct="' + escapeHtml(a.id) + '" data-pl-from="' +
+            escapeHtml(w.start) + '" data-pl-label="' + escapeHtml((a.name || a.id) + ' · ' + w.label) + '">Requests</button></td>' +
+          cardToggleCell(key) + '</tr>';
       });
       html += '</tbody></table></div></div>';
     });
@@ -8698,7 +8821,7 @@
     } else {
       var bs = (series && series.bucketSeconds) || 0;
       box.appendChild(StackedBars(buckets, { width: width, height: 230, layers: m.layers, format: m.format,
-        timeFormat: chartTimeFormat(bs), bucketMs: bs * 1000, integer: !!m.integer }));
+        timeFormat: chartTimeFormat(bs), bucketMs: bs * 1000, integer: !!m.integer, labelWidth: isPhone() ? 84 : 0 }));
     }
     return m.layers.slice().reverse().map(function (l) {
       var total = 0;
@@ -8737,6 +8860,19 @@
       escapeHtml(label) + (on ? (statsState.sort.dir < 0 ? ' ↓' : ' ↑') : '') + '</th>';
   }
 
+  // sessionsSortHTML is the "Sort by" select of the Sessions card on phones:
+  // the same keys as the column headers, with the direction as a button.
+  function sessionsSortHTML() {
+    var keys = [['name', 'Session'], ['lastSeen', 'Last active'], ['requests', 'Requests'], ['tokens', 'Tokens'],
+      ['cache', 'Cache'], ['speed', 'Speed'], ['cost', 'Est. cost']];
+    return '<div class="m-sort"><label class="m-sort-label" for="stats-sort-key">Sort by</label>' +
+      '<select class="field-select" id="stats-sort-key">' + keys.map(function (k) {
+        return '<option value="' + k[0] + '"' + (k[0] === statsState.sort.key ? ' selected' : '') + '>' + escapeHtml(k[1]) + '</option>';
+      }).join('') + '</select>' +
+      '<button type="button" class="btn btn-secondary m-sort-dir" data-stats-sort-dir="1">' +
+      (statsState.sort.dir < 0 ? 'Descending ↓' : 'Ascending ↑') + '</button></div>';
+  }
+
   var SESSIONS_SHOWN = 50;
 
   function sessionsPeriodHTML() {
@@ -8755,26 +8891,29 @@
       sessionsPeriodHTML() + '</div></div>';
     if (!sd) return html + '<div class="stat-empty">Loading…</div></div>';
     if (!rows.length) return html + '<div class="stat-empty">No sessions in this period</div></div>';
-    html += '<div class="price-table-wrap"><table class="price-table stats-table"><thead><tr>' +
+    if (isPhone()) html += sessionsSortHTML();
+    html += '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
       sortHeader('Session', 'name') + sortHeader('Last active', 'lastSeen') + sortHeader('Requests', 'requests', true) +
       sortHeader('Tokens', 'tokens', true) + sortHeader('Cache', 'cache', true) + sortHeader('Speed', 'speed', true) +
-      sortHeader('Est. cost', 'cost', true) + '</tr></thead><tbody>';
+      sortHeader('Est. cost', 'cost', true) + '<th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
     rows.forEach(function (r) {
       var meta = [];
       if (r.model) meta.push(state.bareModel(r.model));
       if (r.subagents) meta.push(r.subagents + (r.subagents === 1 ? ' subagent' : ' subagents'));
       if (r.errorRequests) meta.push(r.errorRequests + ' failed');
       if (!r.id) meta = ['requests without an opencode session (incl. history before session tracking)'];
-      html += '<tr class="clickable" data-stats-session="' + escapeHtml(r.id || '-') + '" tabindex="0" role="button" title="Show this session’s activity">' +
-        '<td class="st-session"><div class="st-name">' + escapeHtml(r.name || 'Session') + '</div>' +
+      var key = 'ss|' + (r.id || '-');
+      html += '<tr class="clickable m-card' + cardOpenClass(key) + '" data-stats-session="' + escapeHtml(r.id || '-') + '" tabindex="0" role="button" title="Show this session’s activity">' +
+        '<td class="st-session m-title"><div class="st-name">' + escapeHtml(r.name || 'Session') + '</div>' +
         '<div class="st-sub">' + escapeHtml(meta.join(' · ')) + '</div></td>' +
-        '<td>' + escapeHtml(lastActive(r.lastSeen)) + '</td>' +
-        '<td class="num">' + (r.requests || 0) + '</td>' +
-        '<td class="num" title="' + escapeHtml(tokenTitle(r)) + '"><span class="st-tok">' +
+        '<td data-label="Last active" data-prio="1">' + escapeHtml(lastActive(r.lastSeen)) + '</td>' +
+        '<td class="num" data-label="Tokens" data-prio="2" title="' + escapeHtml(tokenTitle(r)) + '"><span class="st-tok">' +
         tokenBarSVG(r.cacheReadTokens || 0, r.freshInput || 0, r.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(r.tokens || 0)) + '</span></td>' +
-        '<td class="num">' + cachePct(r.cacheReadTokens || 0, r.tokensIn || 0) + '</td>' +
-        '<td class="num">' + fmtSpeed(r.tps, r.speedSamples) + '</td>' +
-        '<td class="num">' + escapeHtml(FMT.money(r.estimatedCost || 0)) + '</td></tr>';
+        '<td class="num" data-label="Requests" data-prio="3">' + (r.requests || 0) + '</td>' +
+        '<td class="num" data-label="Est. cost" data-prio="4">' + escapeHtml(FMT.money(r.estimatedCost || 0)) + '</td>' +
+        '<td class="num" data-label="Cache" data-prio="more">' + cachePct(r.cacheReadTokens || 0, r.tokensIn || 0) + '</td>' +
+        '<td class="num" data-label="Speed" data-prio="more">' + fmtSpeed(r.tps, r.speedSamples) + '</td>' +
+        cardToggleCell(key) + '</tr>';
     });
     return html + '</tbody></table></div></div>';
   }
@@ -8785,24 +8924,26 @@
     var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('tag', 16) + ' Models</h3>' +
       '<span class="stat-count">' + rows.length + '</span></div>';
     if (!rows.length) return html + '<div class="stat-empty">No model traffic in this period</div></div>';
-    html += '<div class="price-table-wrap"><table class="price-table stats-table"><thead><tr>' +
+    html += '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
       '<th>Model</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
       '<th class="num">Speed</th><th class="num">First token</th><th class="num">Failed</th><th class="num">Est. cost</th>' +
-      '</tr></thead><tbody>';
+      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
     rows.forEach(function (m) {
       var prov = providerLabel(m.provider);
-      html += '<tr><td class="st-session"><div class="st-name">' + escapeHtml(state.bareModel(m.model)) + '</div>' +
+      var key = 'sm|' + m.model;
+      html += '<tr class="m-card' + cardOpenClass(key) + '"><td class="st-session m-title"><div class="st-name">' + escapeHtml(state.bareModel(m.model)) + '</div>' +
         '<div class="st-sub"><span class="badge ' + prov.cls + '">' + escapeHtml(prov.label) + '</span></div></td>' +
-        '<td class="num">' + (m.requests || 0) + '</td>' +
-        '<td class="num" title="' + escapeHtml(tokenTitle(m)) + '"><span class="st-tok">' +
+        '<td class="num" data-label="Requests" data-prio="2">' + (m.requests || 0) + '</td>' +
+        '<td class="num" data-label="Tokens" data-prio="1" title="' + escapeHtml(tokenTitle(m)) + '"><span class="st-tok">' +
         tokenBarSVG(m.cacheReadTokens || 0, m.freshInput || 0, m.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(m.tokens || 0)) + '</span></td>' +
-        '<td class="num">' + cachePct(m.cacheReadTokens || 0, m.tokensIn || 0) + '</td>' +
-        '<td class="num">' + fmtSpeed(m.tps, m.speedSamples) + '</td>' +
-        '<td class="num">' + fmtWait(m.firstTokenMs || 0, m.speedSamples) + '</td>' +
-        '<td class="num' + (m.errorRequests ? ' st-bad' : '') + '">' +
+        '<td class="num" data-label="Cache" data-prio="4">' + cachePct(m.cacheReadTokens || 0, m.tokensIn || 0) + '</td>' +
+        '<td class="num" data-label="Speed" data-prio="more">' + fmtSpeed(m.tps, m.speedSamples) + '</td>' +
+        '<td class="num" data-label="First token" data-prio="more">' + fmtWait(m.firstTokenMs || 0, m.speedSamples) + '</td>' +
+        '<td class="num' + (m.errorRequests ? ' st-bad' : '') + '" data-label="Failed" data-prio="more">' +
         (m.errorRequests ? '<button class="btn-link" data-stats-failed-model="' + escapeHtml(m.model) + '" title="Show these failed requests">' +
           m.errorRequests + '</button>' : '0') + '</td>' +
-        '<td class="num">' + escapeHtml(FMT.money(m.estimatedCost || 0)) + '</td></tr>';
+        '<td class="num" data-label="Est. cost" data-prio="3">' + escapeHtml(FMT.money(m.estimatedCost || 0)) + '</td>' +
+        cardToggleCell(key) + '</tr>';
     });
     return html + '</tbody></table></div></div>';
   }
@@ -8813,19 +8954,22 @@
       .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
     var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('users', 16) + ' Users</h3>' +
       '<span class="stat-count">' + rows.length + '</span></div>' +
-      '<div class="price-table-wrap"><table class="price-table stats-table"><thead><tr>' +
+      '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
       '<th>User</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
-      '<th class="num">Speed</th><th class="num">Est. cost</th><th class="num">Budget</th></tr></thead><tbody>';
+      '<th class="num">Speed</th><th class="num">Est. cost</th><th class="num">Budget</th>' +
+      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
     rows.forEach(function (u) {
-      html += '<tr class="clickable" data-stats-user="' + escapeHtml(u.userId) + '" tabindex="0" role="button" title="Show only this user">' +
-        '<td class="st-session"><div class="st-name">' + escapeHtml(u.userName || u.userId) + '</div></td>' +
-        '<td class="num">' + (u.requests || 0) + '</td>' +
-        '<td class="num" title="' + escapeHtml(tokenTitle(u)) + '"><span class="st-tok">' +
+      var key = 'us|' + u.userId;
+      html += '<tr class="clickable m-card' + cardOpenClass(key) + '" data-stats-user="' + escapeHtml(u.userId) + '" tabindex="0" role="button" title="Show only this user">' +
+        '<td class="st-session m-title"><div class="st-name">' + escapeHtml(u.userName || u.userId) + '</div></td>' +
+        '<td class="num" data-label="Requests" data-prio="2">' + (u.requests || 0) + '</td>' +
+        '<td class="num" data-label="Tokens" data-prio="1" title="' + escapeHtml(tokenTitle(u)) + '"><span class="st-tok">' +
         tokenBarSVG(u.cacheReadTokens || 0, u.freshInput || 0, u.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(u.tokens || 0)) + '</span></td>' +
-        '<td class="num">' + cachePct(u.cacheReadTokens || 0, u.tokensIn || 0) + '</td>' +
-        '<td class="num">' + fmtSpeed(u.tps, u.speedSamples) + '</td>' +
-        '<td class="num">' + escapeHtml(FMT.money(u.estimatedCost || 0)) + '</td>' +
-        '<td class="num">' + (u.monthlyBudget > 0 ? escapeHtml(FMT.money(u.monthlyBudget)) + '/mo' : '—') + '</td></tr>';
+        '<td class="num" data-label="Cache" data-prio="4">' + cachePct(u.cacheReadTokens || 0, u.tokensIn || 0) + '</td>' +
+        '<td class="num" data-label="Speed" data-prio="more">' + fmtSpeed(u.tps, u.speedSamples) + '</td>' +
+        '<td class="num" data-label="Est. cost" data-prio="3">' + escapeHtml(FMT.money(u.estimatedCost || 0)) + '</td>' +
+        '<td class="num" data-label="Budget" data-prio="more">' + (u.monthlyBudget > 0 ? escapeHtml(FMT.money(u.monthlyBudget)) + '/mo' : '—') + '</td>' +
+        cardToggleCell(key) + '</tr>';
     });
     return html + '</tbody></table></div></div>';
   }
@@ -8924,9 +9068,22 @@
     refreshStats();
   }
 
+  // Phone cards (statistics, models): a tap outside a card's title opens or
+  // closes its details. Capture phase, so the row's own click does not run.
+  document.addEventListener('click', function (e) {
+    if (cardTapToggle(e)) e.stopPropagation();
+  }, true);
+
   document.addEventListener('click', function (e) {
     if (CURRENT_VIEW !== 'statistics' || !e.target.closest) return;
     var t;
+    if ((t = e.target.closest('[data-stats-sort-dir]'))) {
+      statsState.sort = { key: statsState.sort.key, dir: -statsState.sort.dir };
+      setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.sessions), true);
+      var dirBtn = $('[data-stats-sort-dir]', viewEl);
+      if (dirBtn) dirBtn.focus();
+      return;
+    }
     if ((t = e.target.closest('[data-stats-hours]'))) return setStatsWindow(Number(t.getAttribute('data-stats-hours')));
     if ((t = e.target.closest('[data-stats-metric]'))) {
       statsState.metric = t.getAttribute('data-stats-metric');
@@ -8954,6 +9111,10 @@
 
   document.addEventListener('change', function (e) {
     if (CURRENT_VIEW === 'statistics' && e.target && e.target.id === 'stats-user') setStatsUser(e.target.value);
+    if (CURRENT_VIEW === 'statistics' && e.target && e.target.id === 'stats-sort-key') {
+      statsState.sort = { key: e.target.value, dir: statsState.sort.dir };
+      setSection($('#stats-sessions', viewEl), statsSessionsHTML(statsState.sessions), true);
+    }
   });
 
   var statsResizeTimer = null;

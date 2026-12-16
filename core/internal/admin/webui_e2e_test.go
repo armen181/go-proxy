@@ -468,6 +468,47 @@ func TestWebUIShellMarkers(t *testing.T) {
 	}
 }
 
+// TestWebUIMobileM2Markers guards the phone layout of statistics, models and
+// sessions (M2): the card tables, the phone-only controls and the single
+// phone breakpoint in mobile.css.
+func TestWebUIMobileM2Markers(t *testing.T) {
+	_, ts := buildWebUITestServer(t)
+	resp, css := webUIReq(t, ts, http.MethodGet, "/mobile.css", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mobile.css = %d", resp.StatusCode)
+	}
+	if !strings.Contains(css, "/* ==== M2:") || !strings.Contains(css, "/* ==== end M2 ==== */") {
+		t.Fatalf("mobile.css M2 section markers missing")
+	}
+	if !strings.Contains(css, "@media (max-width: 720px), (max-height: 500px) and (pointer: coarse)") {
+		t.Fatalf("phone breakpoint missing from mobile.css")
+	}
+	resp, js := webUIReq(t, ts, http.MethodGet, "/app.js", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("app.js = %d", resp.StatusCode)
+	}
+	for _, m := range []string{
+		"m-cards",        // statistics, models and sessions tables as cards
+		"data-prio=",     // visible values and the ones behind Show details
+		"m-toggle",       // Details button of a card (aria-expanded)
+		"cardOpenState",  // open cards survive a live redraw
+		"stats-sort-key", // Sort by select of the Sessions card
+		"models-search",  // search field of the models list
+		"models-pane-select",
+		"models-legend-toggle",
+	} {
+		if !strings.Contains(js, m) {
+			t.Fatalf("app.js missing M2 marker %q", m)
+		}
+	}
+	// CSP: no inline style or handler attributes in the phone markup.
+	for _, bad := range []string{` style="`, ` onclick="`} {
+		if strings.Contains(js, bad) {
+			t.Fatalf("app.js contains inline %q", bad)
+		}
+	}
+}
+
 // TestWebUISSEFirstFrameGuards the SSE first-frame contract independently
 // (the browser EventSource relies on it to skip the initial state fetch).
 func TestWebUISSEFirstFrame(t *testing.T) {

@@ -276,6 +276,12 @@
   // opts: { width, height, layers: [{key, label, cls}], format(v),
   //         timeFormat(Date), bucketMs, integer }  (integer: whole-number axis)
   // Geometry uses SVG attributes and classes only (CSP: no inline style).
+  // The bar tooltip shown by a touch tap stays until the next tap elsewhere.
+  var tipHide = null, tipHit = null;
+  document.addEventListener('pointerdown', function (e) {
+    if (tipHide && e.target !== tipHit) { tipHide(); tipHide = null; tipHit = null; }
+  });
+
   function StackedBars(buckets, opts) {
     opts = opts || {};
     var w = opts.width || 640, h = opts.height || 220;
@@ -324,9 +330,13 @@
     });
 
     // X labels: about 5 evenly spaced bucket starts.
-    var step = Math.max(1, Math.ceil(n / 5));
+    // labelWidth (phones) keeps neighbouring labels apart when they are wide.
+    var step = Math.max(1, Math.ceil(n / 5), opts.labelWidth ? Math.ceil(opts.labelWidth / slot) : 0);
     for (var i = 0; i < n; i += step) {
-      var lx = el('text', { x: (padL + i * slot + slot / 2).toFixed(2), y: h - 6, 'text-anchor': 'middle', 'class': 'bars-label' });
+      var lxPos = padL + i * slot + slot / 2;
+      // On phones (labelWidth) a label at the right edge is anchored to its end, so it is not cut.
+      var anchor = opts.labelWidth && lxPos + opts.labelWidth / 2 > w ? 'end' : 'middle';
+      var lx = el('text', { x: lxPos.toFixed(2), y: h - 6, 'text-anchor': anchor, 'class': 'bars-label' });
       lx.textContent = tfmt(new Date(buckets[i].t));
       root.appendChild(lx);
     }
@@ -368,15 +378,24 @@
       band.setAttribute('x', (padL + i * slot).toFixed(2));
       band.setAttribute('opacity', 1);
     }
-    hit.addEventListener('mousemove', function (e) {
+    function pick(e) {
       var r = hit.getBoundingClientRect ? hit.getBoundingClientRect() : null;
       if (!r || !r.width) return;
       var i = Math.floor(((e.clientX - r.left) / r.width) * n);
       if (i >= 0 && i < n) show(i);
-    });
-    hit.addEventListener('mouseleave', function () {
+    }
+    function hide() {
       tip.setAttribute('opacity', 0);
       band.setAttribute('opacity', 0);
+    }
+    hit.addEventListener('mousemove', pick);
+    hit.addEventListener('mouseleave', hide);
+    // Touch: a tap on a bar shows its values; a tap elsewhere hides them.
+    hit.addEventListener('pointerdown', function (e) {
+      if (!e.pointerType || e.pointerType === 'mouse') return;
+      pick(e);
+      tipHide = hide;
+      tipHit = hit;
     });
     root._showBucket = show; // for tests
     return root;

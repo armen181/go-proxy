@@ -51,6 +51,15 @@ Commit subjects are the detailed record: `git log --oneline`.
   browser bars). The login hint now states the real lockout (5 failures in 15 minutes,
   15-minute block).
 
+### Phone layout: statistics, models, sessions
+
+- On phones (same breakpoint as the rest of mobile.css) the statistics tables, the
+  model price list and the Sessions card read as cards: the name on top, the most
+  important values visible, the rest behind "Show details". Filters stick under the
+  top bar, provider windows show a used-share bar, the models page has a search
+  field and a price-list select, and the chart shows a bar's values on tap. Desktop is
+  unchanged.
+
 ### AI access to Remote PCs (web UI)
 
 - Settings card "AI access to Remote PCs (MCP)": on/off switch, the MCP address with
