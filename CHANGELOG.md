@@ -6,6 +6,16 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 ## Unreleased
 
+### MCP server for Remote PCs
+
+- `POST /mcp` on the proxy listener (MCP Streamable HTTP, stateless). Off by
+  default; switched on in Settings or with `PUT /api/mcp` (password needed).
+- MCP keys (`gpm_`, stored as SHA-256, shown once) each list the PCs they may use.
+  Tools: `list_pcs`, `run_command` (as the PC's user, through `sh -c`), and
+  `get_ssh_access` (a restricted, expiring SSH line for the client's own key).
+- Commands and grants appear in the PC's activity log with the key's name; device
+  tokens do not see the command text.
+
 ### Low-write mode and the daemon log
 
 - Low-write mode (Settings → Low-write mode, off by default) keeps SD card

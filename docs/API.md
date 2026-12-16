@@ -173,6 +173,27 @@ curl -s -X POST -H "Authorization: Bearer $WEB_TOKEN" -H "Content-Type: applicat
   -d '{"name": "Office Mac", "host": "192.168.1.20", "port": 22, "user": "<user>"}' "$BASE/api/machines"
 ```
 
+### MCP server for Remote PCs (AI clients)
+
+Off by default. Switch it on with `PUT /api/mcp` (web login;
+switching on needs the password). Keys are created with `POST /api/mcp/keys` and the
+secret is shown once. The client talks to `POST /mcp` on the proxy listener with
+`Authorization: Bearer <MCP key>`. Replace the placeholders; never paste a real key
+into docs or tickets.
+
+```bash
+# state (web login)
+curl -s -H 'Authorization: Bearer <web-session>' http://127.0.0.1:4881/api/mcp
+# one tool call, with the key
+curl -s -H 'Authorization: Bearer <mcp-key>' -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_pcs","arguments":{}}}' \
+  http://127.0.0.1:4880/mcp
+```
+
+Tools: `list_pcs`, `run_command` (`pc`, `command`, `timeout_seconds`), `get_ssh_access`
+(`pc`, `public_key`, `minutes`). A missing or wrong key gets 401 with
+`WWW-Authenticate: Bearer` whether the server is on or off. Notifications get 202.
+
 ### opencode sign-in and usage
 
 opencode signs in to GoProxy with its device flow (see `docs/runbook.md`,

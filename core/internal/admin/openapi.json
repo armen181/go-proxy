@@ -99,6 +99,10 @@
       "description": "Remote PCs managed over SSH (LAN only). Reads accept device tokens; writes need the operator token or a web login."
     },
     {
+      "name": "mcp",
+      "description": "MCP server for Remote PCs: keys and the switch. Web login only; a key works only on POST /mcp of the proxy listener."
+    },
+    {
       "name": "auth",
       "description": "Web UI login"
     },
@@ -8515,6 +8519,378 @@
           },
           "403": {
             "description": "A device token; web login required."
+          }
+        }
+      }
+    },
+    "/api/mcp": {
+      "get": {
+        "summary": "MCP server state and keys (never the key secrets)",
+        "tags": [
+          "mcp"
+        ],
+        "operationId": "get_api_mcp",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "State",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "url": {
+                      "type": "string",
+                      "description": "opencode publicURL + /mcp when set, else the request host with the proxy port"
+                    },
+                    "keys": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "machines": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "createdAt": {
+                            "type": "string"
+                          },
+                          "lastUsed": {
+                            "type": "string",
+                            "description": "RFC 3339; empty when not used since start (memory only)"
+                          },
+                          "active": {
+                            "type": "boolean",
+                            "description": "true while a call of this key is running"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credential"
+          },
+          "403": {
+            "description": "Web login required (device tokens are refused)"
+          }
+        }
+      },
+      "put": {
+        "summary": "Switch the MCP server on or off",
+        "description": "Switching on needs the password. Switching off ends running MCP calls and takes back temporary SSH access.",
+        "tags": [
+          "mcp"
+        ],
+        "operationId": "put_api_mcp",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "Admin password. Needed when the web login's last password entry is older than 10 minutes (the operator token needs none)."
+                  }
+                },
+                "required": [
+                  "enabled"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "New state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "url": {
+                      "type": "string",
+                      "description": "opencode publicURL + /mcp when set, else the request host with the proxy port"
+                    },
+                    "keys": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "machines": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "createdAt": {
+                            "type": "string"
+                          },
+                          "lastUsed": {
+                            "type": "string",
+                            "description": "RFC 3339; empty when not used since start (memory only)"
+                          },
+                          "active": {
+                            "type": "boolean",
+                            "description": "true while a call of this key is running"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "enabled missing"
+          },
+          "401": {
+            "description": "Password required or wrong"
+          },
+          "403": {
+            "description": "Web login required"
+          },
+          "503": {
+            "description": "MCP server disabled"
+          }
+        }
+      }
+    },
+    "/api/mcp/keys": {
+      "post": {
+        "summary": "Create an MCP key (the secret is returned once)",
+        "description": "Needs the password unless the operator token is used. A key works only on POST /mcp of the proxy listener.",
+        "tags": [
+          "mcp"
+        ],
+        "operationId": "post_api_mcp_keys",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "machines": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Remote PC ids this key may use (no duplicates)"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "Admin password. Needed when the web login's last password entry is older than 10 minutes (the operator token needs none)."
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Key created; the key is shown only now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "machines": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "key": {
+                      "type": "string",
+                      "description": "The MCP key. Shown only in this answer."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid name or PC, duplicate name, or more than 50 keys"
+          },
+          "401": {
+            "description": "Password required or wrong"
+          },
+          "403": {
+            "description": "Web login required"
+          }
+        }
+      }
+    },
+    "/api/mcp/keys/{id}": {
+      "patch": {
+        "summary": "Rename a key or change its PCs",
+        "description": "Adding a PC needs the password. Removing PCs ends running calls on them and takes back their SSH lines.",
+        "tags": [
+          "mcp"
+        ],
+        "operationId": "patch_api_mcp_keys_id",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "machines": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "Admin password. Needed when the web login's last password entry is older than 10 minutes (the operator token needs none)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "machines": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid change"
+          },
+          "401": {
+            "description": "Password required or wrong"
+          },
+          "404": {
+            "description": "Key not found"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a key",
+        "description": "Ends its running calls and takes back its temporary SSH access.",
+        "tags": [
+          "mcp"
+        ],
+        "operationId": "delete_api_mcp_keys_id",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "404": {
+            "description": "Key not found"
           }
         }
       }

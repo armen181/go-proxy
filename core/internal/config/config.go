@@ -298,6 +298,8 @@ type Settings struct {
 	// disk are batched and most data is kept in memory. Nil (absent) = off
 	// with the default memory size. See LowWriteSettings.
 	LowWrite *LowWriteSettings `json:"lowWrite,omitempty"`
+	// MCP is the MCP server switch for Remote PCs (/mcp). Nil (absent) = off.
+	MCP *MCPSettings `json:"mcp,omitempty"`
 }
 
 // LowWriteSettings configures low-write mode. MemoryMB is the total of
@@ -637,6 +639,9 @@ type Config struct {
 	Machines []Machine `json:"machines,omitempty"`
 	// SSHIdentity is GoProxy's SSH key for remote PCs, generated on first use.
 	SSHIdentity *SSHIdentity `json:"sshIdentity,omitempty"`
+	// MCPKeys are the credentials of the MCP server. Kept on Config (not
+	// Settings) so a settings PUT cannot change them; never exported.
+	MCPKeys []MCPKey `json:"mcpKeys,omitempty"`
 }
 
 // New returns a Config with defaults applied.
@@ -999,6 +1004,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Settings.BodiesRetentionHours < 0 || c.Settings.BodiesRetentionHours > MaxBodiesRetentionHours {
 		return fmt.Errorf("bodiesRetentionHours %d out of range [0, %d]", c.Settings.BodiesRetentionHours, MaxBodiesRetentionHours)
+	}
+	if err := c.validateMCPKeys(); err != nil {
+		return err
 	}
 	if c.Settings.ProxyPort < 1 || c.Settings.ProxyPort > 65535 {
 		return fmt.Errorf("proxyPort %d out of range", c.Settings.ProxyPort)
@@ -1404,6 +1412,15 @@ func cloneConfig(c *Config) *Config {
 	if c.SSHIdentity != nil {
 		id := *c.SSHIdentity
 		cp.SSHIdentity = &id
+	}
+	cp.MCPKeys = make([]MCPKey, len(c.MCPKeys))
+	for i, k := range c.MCPKeys {
+		cp.MCPKeys[i] = k
+		cp.MCPKeys[i].Machines = append([]string(nil), k.Machines...)
+	}
+	if c.Settings.MCP != nil {
+		m := *c.Settings.MCP
+		cp.Settings.MCP = &m
 	}
 	cp.Groups = make([]ProviderGroup, len(c.Groups))
 	for i, g := range c.Groups {

@@ -222,9 +222,16 @@ func (s *Server) handleMachineGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	acts := s.opts.Machines.Activity(id)
+	device := callerOf(r) == callerDevice
 	log := make([]activityJSON, 0, len(acts))
 	for _, a := range acts {
-		log = append(log, activityJSON{Time: a.Time, Action: a.Action, Result: a.Result, Detail: a.Detail})
+		detail := a.Detail
+		// Commands and SSH grants by MCP keys: device tokens see the entry
+		// without the command text.
+		if device && (strings.HasPrefix(a.Action, "Command by ") || strings.HasPrefix(a.Action, "SSH access by ")) {
+			detail = ""
+		}
+		log = append(log, activityJSON{Time: a.Time, Action: a.Action, Result: a.Result, Detail: detail})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"machine": machineView(v), "activity": log})
 }
@@ -276,6 +283,10 @@ func (s *Server) handleMachineRemove(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		machineErr(w, err)
 		return
+	}
+	if s.opts.MCP != nil {
+		// The PC is gone: MCP calls on it end; its key list was cleaned in Remove.
+		s.opts.MCP.EndCalls("", id)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -118,6 +118,8 @@ type Server struct {
 	mirrorSlots chan struct{}
 	// console is the opencode sign-in and usage handler (nil: 404).
 	console atomic.Pointer[http.Handler]
+	// mcp is the MCP server for Remote PCs (nil: 404). See SetMCP.
+	mcp atomic.Pointer[http.Handler]
 	// ocModels memoizes the opencode model list served to the console
 	// handler (see opencode_models.go).
 	ocModels opencodeModelCache
@@ -137,6 +139,22 @@ func New(opts Options) *Server {
 // after New; requests before the call see 404.
 func (s *Server) SetConsole(h http.Handler) {
 	s.console.Store(&h)
+}
+
+// SetMCP installs the MCP server handler on /mcp. It owns its own checks (method,
+// key, on/off); nil or unset means 404.
+func (s *Server) SetMCP(h http.Handler) {
+	s.mcp.Store(&h)
+}
+
+// handleMCP forwards /mcp to the installed MCP handler. MCP keys work only here.
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	h := s.mcp.Load()
+	if h == nil {
+		handleNotFound(w, r)
+		return
+	}
+	(*h).ServeHTTP(w, r)
 }
 
 // handleConsole forwards the console paths to the installed handler. They are
@@ -296,6 +314,8 @@ func (s *Server) routes() http.Handler {
 	// the console handler; the paths are never forwarded upstream.
 	mux.HandleFunc("/console/", s.handleConsole)
 	mux.HandleFunc("/zen/go/v1/usage", s.handleConsole)
+	// MCP server for Remote PCs (its own key, method and on/off checks).
+	mux.HandleFunc("/mcp", s.handleMCP)
 	mux.HandleFunc("/v1/responses", s.handleInference(upstream.AuthBearer, true))
 	mux.HandleFunc("/v1/chat/completions", s.handleInference(upstream.AuthBearer, true))
 	mux.HandleFunc("/v1/messages", s.handleInference(upstream.AuthXAPIKey, true))

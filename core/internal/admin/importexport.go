@@ -60,7 +60,7 @@ func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 	view := exportConfigView{
 		Version:      cfg.Version,
 		Routing:      cfg.Routing,
-		Settings:     redactSecretSettings(cfg.Settings),
+		Settings:     exportSettings(cfg.Settings),
 		Prices:       cfg.Prices,
 		Exported:     time.Now().UTC(),
 		KeysIncluded: includeKeys,
@@ -273,6 +273,14 @@ func mergeImported(cur, in *config.Config, replaceAdminAuth bool) *config.Config
 	// must never come from a document: a planted identity would end up in a
 	// PC's authorized_keys. Keep this GoProxy's own.
 	in.Machines = append([]config.Machine(nil), cur.Machines...)
+	// MCP keys and the MCP switch are never taken from a document (an import
+	// neither adds nor changes them).
+	in.MCPKeys = cloneMCPKeys(cur.MCPKeys)
+	in.Settings.MCP = nil
+	if cur.Settings.MCP != nil {
+		m := *cur.Settings.MCP
+		in.Settings.MCP = &m
+	}
 	if cur.SSHIdentity != nil {
 		id := *cur.SSHIdentity
 		in.SSHIdentity = &id
@@ -292,4 +300,21 @@ func mergeImported(cur, in *config.Config, replaceAdminAuth bool) *config.Config
 		in.AdminAuth = cur.AdminAuth
 	}
 	return in
+}
+
+// exportSettings is the settings as exported: secrets blanked, and the MCP
+// switch left out (an import never takes it).
+func exportSettings(s config.Settings) config.Settings {
+	s = redactSecretSettings(s)
+	s.MCP = nil
+	return s
+}
+
+func cloneMCPKeys(keys []config.MCPKey) []config.MCPKey {
+	out := make([]config.MCPKey, 0, len(keys))
+	for _, k := range keys {
+		k.Machines = append([]string(nil), k.Machines...)
+		out = append(out, k)
+	}
+	return out
 }

@@ -52,6 +52,11 @@ func (s *Server) authorize(r *http.Request) (authResult, bool) {
 		res.ViaProxyToken = true
 		return res, true
 	}
+	// An MCP key is good for /mcp only, never for inference or model lists,
+	// even when auth is not required.
+	if strings.HasPrefix(tok, mcpKeyPrefix) {
+		return res, false
+	}
 	if s.opts.Users != nil && tok != "" {
 		if uid := s.opts.Users.ByToken(tok); uid != "" {
 			res.UserID = uid
@@ -66,6 +71,9 @@ func (s *Server) authorize(r *http.Request) (authResult, bool) {
 	}
 	return res, true
 }
+
+// mcpKeyPrefix marks MCP keys (see internal/admin/mcp.go).
+const mcpKeyPrefix = "gpm_"
 
 // sameSecret compares two secrets via their SHA-256 digests in constant time,
 // so neither the length nor a prefix leaks through timing.

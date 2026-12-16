@@ -102,6 +102,12 @@ type Service struct {
 	webUIWait time.Duration
 	// liveWait is how long a restarted opencode gets to show the new models.
 	liveWait time.Duration
+
+	// grantMu guards grants: the temporary SSH access granted to MCP keys, by
+	// key name (names are unique). It is memory only; expiry-time in the PC's
+	// authorized_keys ends a grant that outlives a restart.
+	grantMu sync.Mutex
+	grants  map[string][]mcpGrant
 }
 
 // New returns a Service over the live config.
@@ -118,6 +124,7 @@ func New(o Options) *Service {
 		act:       newActions(),
 		webUIWait: 30 * time.Second,
 		liveWait:  30 * time.Second,
+		grants:    map[string][]mcpGrant{},
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -382,7 +389,8 @@ func (s *Service) refreshPending(ctx context.Context, m config.Machine, ip net.I
 // connect opens a key-authenticated session to a confirmed PC.
 func (s *Service) connect(ctx context.Context, m config.Machine) (*sshx.Client, error) {
 	if m.HostKey == "" {
-		return nil, errors.New("host key not confirmed")
+		// The typed error maps to the same text as before ("host key not confirmed").
+		return nil, &sshx.HostKeyError{}
 	}
 	ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
 	if err != nil {
@@ -491,6 +499,7 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 			return err
 		}
 	}
+	s.revokeGrants("", m)
 	if _, err := s.live.Update(func(c *config.Config) error {
 		kept := c.Machines[:0]
 		for _, x := range c.Machines {
@@ -499,6 +508,9 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 			}
 		}
 		c.Machines = kept
+		for i := range c.MCPKeys {
+			c.MCPKeys[i].Machines = withoutString(c.MCPKeys[i].Machines, id)
+		}
 		return nil
 	}); err != nil {
 		return err
