@@ -187,6 +187,7 @@ clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
 | `/api/tokens`, `/api/tokens/{id}` | device API tokens (phone app) |
 | `/api/machines`, `/api/machines/{id}`, `/api/machines/ssh-key` | Remote PCs: list and read (device tokens allowed); add, rename, remove (web login only) |
 | `/api/machines/{id}/hostkey`, `/api/machines/{id}/install-key`, `/api/machines/{id}/check` | Remote PCs: confirm host key, install GoProxy's key, check status (web login only) |
+| `/api/machines/{id}/terminal-ticket`, `/api/machines/{id}/terminal` | Remote PCs: terminal ticket (web login only) and the terminal websocket (ticket only) |
 | `/api/stats`, `/api/stats/timeseries`, `/api/stats/series`, `/api/stats/failed`, `/api/stats/providers`, `/api/stats/providers/requests` | statistics |
 | `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/aging/purge` | actions |
 | `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import |
@@ -257,8 +258,37 @@ Each PC has an activity log (newest first) with the action, the result and a
 short detail. It never contains passwords, keys or script output. The log is in
 memory and is lost on restart.
 
-The opencode, Web UI, Usage and Terminal sections of a PC are placeholders for
-now and are "Coming in a later update".
+The opencode, Web UI and Usage sections of a PC are placeholders for now and
+are "Coming in a later update". The terminal is described below.
+
+### Terminal
+
+**Open terminal** on a PC's page opens a login shell on that PC in the browser,
+the same as `ssh` would. It needs an online PC with a confirmed host key.
+
+- **Password re-check.** A web login must have entered the admin password in the
+  last 10 minutes. If it has not, the dialog asks for the password once, then the
+  terminal opens. A wrong password is refused and counts toward the same login
+  lockout as a failed sign-in. The operator admin token never asks.
+- **Phone tokens cannot open a terminal.** A device (phone) token gets 403.
+- **One use, one PC.** Each terminal gets a ticket that is valid for 60 seconds,
+  works once, and only for the PC it was issued for. A reused, expired or
+  other-PC ticket is refused.
+- **Origin.** The browser must load the admin page from the same origin. Other
+  origins are refused at the websocket upgrade.
+- **Limits.** At most 4 terminals can be open at once across GoProxy. A fifth
+  closes at once with "Too many terminals open (4 max)". A terminal with no
+  traffic in either direction for 30 minutes closes with "Closed after 30 minutes
+  idle". The shell's `exit` closes the terminal cleanly. Closing the browser tab
+  ends the SSH session too.
+- **Errors.** If the PC's host key has changed, the terminal closes with "This
+  PC's identity changed" and nothing is run. If GoProxy cannot connect, it closes
+  with "Couldn't connect".
+- **Recorded.** The PC's activity log gets "Terminal opened" and "Terminal closed"
+  with the session length. Keystrokes, command text and output are never logged or
+  stored. The terminal runs as the SSH user set for the PC, not as root.
+- **Not recorded anywhere else.** The ticket is not logged. The activity log is in
+  memory, like the rest of it.
 
 ## 5. Smoke test after a deploy
 
