@@ -59,8 +59,11 @@ func classifyAttempt(kind config.ProviderKind, resp *http.Response, errBody []by
 	}, uerr
 }
 
-// retryClassMax is the max extra attempts per request for the generic
-// 429/5xx class (Section 5.2: "up to 2 extra attempts").
+// retryClassMax is the max extra attempts per PROVIDER for the generic
+// 5xx / network-failure class (Section 5.2: "up to 2 extra attempts"). After
+// 1+retryClassMax such failures a provider's remaining accounts are skipped
+// for this request (they usually share the outage), but the request moves on
+// to the next provider instead of stopping.
 const retryClassMax = 2
 
 // forwardWithRetryMethod runs the retry state machine across the candidate
@@ -69,7 +72,9 @@ const retryClassMax = 2
 // (inference is POST; /v1/usage is GET; replays reuse the captured method).
 func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind) (int, string, error, store.Tokens) {
 	var lastErr error
-	classRetries := 0
+	// classFails counts 5xx / network failures per provider for this request.
+	classFails := map[config.ProviderKind]int{}
+	overBudget := func(p config.ProviderKind) bool { return classFails[p] > retryClassMax }
 
 	// finishSuccess relays a successful upstream response to the client
 	// (responses↔chat translation, passive rate-limit harvesting) and returns
@@ -164,7 +169,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// re-checked against the live registry here.
 	hasMore := func(i int) bool {
 		for _, id := range candidates[i+1:] {
-			if a, ok := s.opts.Accounts.Get(id); ok && eligibleForFailover(a, time.Now()) && canServe(a) {
+			if a, ok := s.opts.Accounts.Get(id); ok && eligibleForFailover(a, time.Now()) && canServe(a) && !overBudget(a.Provider) {
 				return true
 			}
 		}
@@ -207,7 +212,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			}
 			continue
 		}
-		if !canServe(acct) {
+		if !canServe(acct) || overBudget(acct.Provider) {
 			continue
 		}
 		lastAcct = acctID
@@ -256,8 +261,8 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			}
 			// Network-level failure: treat like 5xx.
 			lastErr = err
-			if hasMore(i) && classRetries < retryClassMax {
-				classRetries++
+			classFails[acct.Provider]++
+			if hasMore(i) {
 				continue
 			}
 			writeBadGateway(w, err)
@@ -380,10 +385,13 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			return resp.StatusCode, acctID, uerr, store.Tokens{}
 
 		default:
-			// Generic 429 / 5xx: retry next account up to 2 extra attempts.
-			if v.ServerError && classRetries < retryClassMax && hasMore(i) {
-				classRetries++
-				continue
+			// Generic 5xx: try the next account; a provider that keeps failing
+			// is skipped (retryClassMax), the next provider is still tried.
+			if v.ServerError {
+				classFails[acct.Provider]++
+				if hasMore(i) {
+					continue
+				}
 			}
 			if sawLimit {
 				return exhausted()
