@@ -61,7 +61,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	since := statsSince(r.URL.Query(), time.Now())
-	recs := s.recentRequests(0)
+	recs := s.history(since)
 	stats := store.BuildStatsQuery(recs, store.StatsQuery{Since: since, UserID: r.URL.Query().Get("userId"), Cost: s.statsCost()})
 	s.nameSessions(stats)
 	// Overlay each user's monthly budget from the users registry (BuildStats
@@ -111,7 +111,7 @@ func (s *Server) handleStatsTimeseries(w http.ResponseWriter, r *http.Request) {
 		}
 		bucket = d
 	}
-	recs := s.recentRequests(0)
+	recs := s.history(since)
 	ts := store.BuildUserTimeSeries(recs, since, userID, model, bucket)
 	writeJSON(w, http.StatusOK, map[string]any{"timeseries": ts})
 }
@@ -124,7 +124,7 @@ func (s *Server) handleExportStats(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	recs := s.recentRequests(0)
+	recs := s.history(time.Time{})
 	stats := store.BuildStats(recs, time.Time{})
 	if s.opts.Users != nil {
 		for id, us := range stats.PerUser {

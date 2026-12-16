@@ -188,10 +188,23 @@ func (s *Server) handleStatsProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	userID := r.URL.Query().Get("userId")
-	recs := s.recentRequests(0)
 	cost := s.costFunc()
+	accts := s.opts.Registry.List()
+	// Read the history once, from the oldest window start: hourly rows older
+	// than that are never needed.
+	windows := make([][]limitWindow, len(accts))
+	var since time.Time
+	for i, a := range accts {
+		windows[i] = windowsFor(a, now)
+		for _, lw := range windows[i] {
+			if since.IsZero() || lw.Start.Before(since) {
+				since = lw.Start
+			}
+		}
+	}
+	recs := s.history(since)
 	out := []limitAccount{}
-	for _, a := range s.opts.Registry.List() {
+	for i, a := range accts {
 		la := limitAccount{ID: a.ID, Name: a.Name, Provider: string(a.Provider)}
 		if la.Provider == "" {
 			la.Provider = string(config.ProviderOpenCode)
@@ -199,7 +212,7 @@ func (s *Server) handleStatsProviders(w http.ResponseWriter, r *http.Request) {
 		if a.Quota.Control != nil {
 			la.Tier = a.Quota.Control.Tier
 		}
-		for _, lw := range windowsFor(a, now) {
+		for _, lw := range windows[i] {
 			lw.GoProxy = store.BuildWindowTotals(recs, a.ID, userID, lw.Start, now, cost)
 			lw.GoProxyCredits = pricing.Credits(a.Provider, lw.GoProxy.Charged)
 			la.Windows = append(la.Windows, lw)

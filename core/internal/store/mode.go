@@ -70,6 +70,13 @@ func (s *Store) SetMode(m StorageMode) error {
 		}
 		s.Ledger.SetFlushInterval(every)
 	}
+	if s.Hours != nil {
+		every := hoursFlushNormal
+		if m.LowWrite {
+			every = hoursFlushLowWrite
+		}
+		s.Hours.setFlushInterval(every)
+	}
 	every := normalStateEvery
 	if m.LowWrite {
 		every = lowWriteStateEvery
@@ -95,6 +102,9 @@ func (s *Store) StartFlusher(ctx context.Context) {
 					if err := s.Ledger.flushIfDue(now); err != nil {
 						log.Printf("store: usage ledger flush: %v", err)
 					}
+				}
+				if err := s.Hours.flushIfDue(now); err != nil {
+					log.Printf("store: usage hours flush: %v", err)
 				}
 				if err := s.flushStateDue(now); err != nil {
 					log.Printf("store: state flush: %v", err)

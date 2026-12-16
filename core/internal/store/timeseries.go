@@ -47,7 +47,7 @@ func BuildUserTimeSeries(recs []RequestRecord, since time.Time, userID, model st
 	buckets := map[int64]*TimeSeriesBucket{}
 	order := []int64{}
 
-	add := func(t time.Time, in, out, cache int) {
+	add := func(t time.Time, in, out, cache, requests int) {
 		idx := t.UTC().Unix() / int64(bucketSize.Seconds())
 		b, ok := buckets[idx]
 		if !ok {
@@ -65,7 +65,7 @@ func BuildUserTimeSeries(recs []RequestRecord, since time.Time, userID, model st
 		b.Input += in
 		b.Output += out
 		b.Cache += cache
-		b.Requests++
+		b.Requests += requests
 	}
 
 	for i := range recs {
@@ -85,7 +85,7 @@ func BuildUserTimeSeries(recs []RequestRecord, since time.Time, userID, model st
 		if rec.Model != "" {
 			modelSeen[rec.Model] = true
 		}
-		add(rec.Time, rec.Tokens.Input, rec.Tokens.Output, rec.Tokens.Cached)
+		add(rec.Time, rec.Tokens.Input, rec.Tokens.Output, rec.Tokens.Cached, rec.Requests())
 	}
 
 	for m := range modelSeen {

@@ -109,6 +109,9 @@ func (q SeriesQuery) matches(rec *RequestRecord) bool {
 	if q.UserID != "" && rec.UserID != q.UserID {
 		return false
 	}
+	if rec.hourly && q.SessionID != "" {
+		return false // summary rows have no session: only the unfiltered series keeps them
+	}
 	switch q.SessionID {
 	case "":
 		return true
@@ -163,9 +166,9 @@ func BuildSeries(recs []RequestRecord, q SeriesQuery) *Series {
 		b.FreshInput += freshInput(rec.Tokens)
 		b.Cached += rec.Tokens.Cached
 		b.Output += rec.Tokens.Output
-		b.Requests++
+		b.Requests += rec.Requests()
 		if rec.Status < 200 || rec.Status >= 400 {
-			b.Errors++
+			b.Errors += rec.Requests()
 		}
 		b.sp.add(rec)
 	}

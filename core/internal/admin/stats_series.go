@@ -60,5 +60,5 @@ func (s *Server) handleStatsSeries(w http.ResponseWriter, r *http.Request) {
 		sq.Since, sq.Until = from, to
 		sq.Bucket = store.BucketFor(int(math.Ceil(to.Sub(from).Hours())))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"series": store.BuildSeries(s.recentRequests(0), sq)})
+	writeJSON(w, http.StatusOK, map[string]any{"series": store.BuildSeries(s.history(sq.Since), sq)})
 }

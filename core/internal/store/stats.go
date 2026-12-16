@@ -105,7 +105,8 @@ type UserStats struct {
 	// Models is the per-model breakdown for this user.
 	Models map[string]*ModelStats `json:"models"`
 
-	sp speedAcc
+	sp   speedAcc
+	latN int // requests that carry a latency (summary rows do not)
 }
 
 // ModelStats aggregates one model's usage.
@@ -132,7 +133,8 @@ type ModelStats struct {
 	// FirstTokenMS is the median wait for the first token (pause excluded).
 	FirstTokenMS int64 `json:"firstTokenMs"`
 
-	sp speedAcc
+	sp   speedAcc
+	latN int
 }
 
 // SessionStats aggregates one opencode session, subagents included.
@@ -245,7 +247,11 @@ func (ms *ModelStats) add(rec *RequestRecord) {
 	if rec.Provider != "" {
 		ms.Provider = rec.Provider
 	}
-	ms.Requests++
+	ms.Requests += rec.Requests()
+	if !rec.hourly {
+		ms.latN += rec.Requests()
+		ms.AvgLatencyMS += float64(rec.LatencyMS)
+	}
 	ms.Tokens += rec.Tokens.AccountingTotal()
 	ms.TokensIn += rec.Tokens.Input
 	ms.TokensOut += rec.Tokens.Output
@@ -253,16 +259,15 @@ func (ms *ModelStats) add(rec *RequestRecord) {
 	ms.CacheReadTokens += rec.Tokens.Cached
 	ms.CacheWriteTokens += rec.Tokens.CacheWrite
 	ms.EstimatedCost += rec.EstimatedCost
-	ms.AvgLatencyMS += float64(rec.LatencyMS)
 	if rec.Status < 200 || rec.Status >= 400 {
-		ms.ErrorRequests++
+		ms.ErrorRequests += rec.Requests()
 	}
 	ms.sp.add(rec)
 }
 
 func (ms *ModelStats) finalize() {
-	if ms.Requests > 0 {
-		ms.AvgLatencyMS /= float64(ms.Requests)
+	if ms.latN > 0 {
+		ms.AvgLatencyMS /= float64(ms.latN)
 	}
 	ms.TPS, ms.SpeedSamples, ms.FirstTokenMS = ms.sp.result()
 }
@@ -296,6 +301,7 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 		s.Since = time.Unix(0, 0)
 	}
 	var latencySum int64
+	latencyN := 0
 	cacheObservedInput, cacheObservedRead := 0, 0
 	users := map[string]int{}            // user id -> index in s.Users
 	userNameAt := map[string]time.Time{} // user id -> time of the name kept
@@ -332,7 +338,8 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 			t := rec.Time
 			s.MeasuredSince = &t
 		}
-		s.TotalRequests++
+		n := rec.Requests()
+		s.TotalRequests += n
 		s.TotalTokens += rec.Tokens.AccountingTotal()
 		s.TotalTokensIn += rec.Tokens.Input
 		s.TotalTokensOut += rec.Tokens.Output
@@ -342,19 +349,22 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 		s.EstimatedCost += rec.EstimatedCost
 		switch rec.Tokens.CacheProvenance {
 		case CacheObserved:
-			s.CacheObservedRequests++
+			s.CacheObservedRequests += n
 			cacheObservedInput += rec.Tokens.Input
 			cacheObservedRead += rec.Tokens.Cached
 		case CacheSynthesized:
-			s.CacheSynthesizedRequests++
+			s.CacheSynthesizedRequests += n
 		default:
-			s.CacheUnknownRequests++
+			s.CacheUnknownRequests += n
 		}
 		s.ToolResultsAged += rec.ToolResultsAged
 		s.ToolResultBytesSaved += rec.ToolResultBytesSaved
-		latencySum += rec.LatencyMS
+		if !rec.hourly {
+			latencySum += rec.LatencyMS
+			latencyN++
+		}
 		if rec.Status < 200 || rec.Status >= 400 {
-			s.ErrorRequests++
+			s.ErrorRequests += n
 		}
 		s.sp.add(rec)
 
@@ -366,7 +376,11 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 				us = &UserStats{UserID: rec.UserID, UserName: rec.UserName, Models: map[string]*ModelStats{}}
 				s.PerUser[rec.UserID] = us
 			}
-			us.Requests++
+			us.Requests += n
+			if !rec.hourly {
+				us.latN++
+				us.AvgLatencyMS += float64(rec.LatencyMS)
+			}
 			us.Tokens += rec.Tokens.AccountingTotal()
 			us.TokensIn += rec.Tokens.Input
 			us.TokensOut += rec.Tokens.Output
@@ -374,9 +388,8 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 			us.CacheReadTokens += rec.Tokens.Cached
 			us.CacheWriteTokens += rec.Tokens.CacheWrite
 			us.EstimatedCost += rec.EstimatedCost
-			us.AvgLatencyMS += float64(rec.LatencyMS)
 			if rec.Status < 200 || rec.Status >= 400 {
-				us.ErrorRequests++
+				us.ErrorRequests += n
 			}
 			us.sp.add(rec)
 			umKey := rec.Model + "\x00" + rec.Provider
@@ -403,7 +416,11 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 		}
 		ms.add(rec)
 
-		// Per-session (root session; subagents roll up).
+		// Per-session (root session; subagents roll up). Summary rows have no
+		// session and are left out.
+		if rec.hourly {
+			continue
+		}
 		key := SessionKey(rec)
 		ss := s.PerSession[key]
 		if ss == nil {
@@ -434,8 +451,8 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 		ss.sp.add(rec)
 	}
 
-	if s.TotalRequests > 0 {
-		s.AvgLatencyMS = float64(latencySum) / float64(s.TotalRequests)
+	if latencyN > 0 {
+		s.AvgLatencyMS = float64(latencySum) / float64(latencyN)
 	}
 	// Cache hit rate over OBSERVED requests only; see the field comment.
 	if cacheObservedInput > 0 {
@@ -453,8 +470,8 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 		ms.finalize()
 	}
 	for _, us := range s.PerUser {
-		if us.Requests > 0 {
-			us.AvgLatencyMS /= float64(us.Requests)
+		if us.latN > 0 {
+			us.AvgLatencyMS /= float64(us.latN)
 		}
 		us.TPS, us.SpeedSamples, us.FirstTokenMS = us.sp.result()
 		for _, ms := range us.Models {

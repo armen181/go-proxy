@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/goproxy/goproxy-core/internal/store"
 )
@@ -20,6 +21,16 @@ func (s *Server) recentRequests(n int) []store.RequestRecord {
 		return nil
 	}
 	return recs
+}
+
+// history is the request list plus hourly summary rows (store.HistorySince),
+// the source for totals, series and provider windows. Single-request views
+// keep using recentRequests. since zero means all history.
+func (s *Server) history(since time.Time) []store.RequestRecord {
+	if s.opts.Store == nil {
+		return nil
+	}
+	return s.opts.Store.HistorySince(since)
 }
 
 // handleRequests implements GET /api/requests?n=…

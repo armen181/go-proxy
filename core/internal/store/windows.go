@@ -48,8 +48,18 @@ func windowFreshInput(t Tokens) int {
 	return 0
 }
 
+// inWindow reports whether rec belongs to accountID's window [from, to].
+// A request-list record counts by its own time. A summary row (hourly totals)
+// stands for an hour's unlisted share, so it counts when its hour overlaps the
+// window: the whole share is included once, and never dropped.
 func inWindow(rec *RequestRecord, accountID string, from, to time.Time) bool {
-	return rec.AccountID == accountID && !rec.Time.Before(from) && !rec.Time.After(to)
+	if rec.AccountID != accountID {
+		return false
+	}
+	if rec.hourly {
+		return rec.Time.Add(time.Hour).After(from) && !rec.Time.After(to)
+	}
+	return !rec.Time.Before(from) && !rec.Time.After(to)
 }
 
 // BuildWindowTotals sums accountID's requests with from <= time <= to. A
@@ -61,9 +71,10 @@ func BuildWindowTotals(recs []RequestRecord, accountID, userID string, from, to 
 		if !inWindow(rec, accountID, from, to) || (userID != "" && rec.UserID != userID) {
 			continue
 		}
-		w.Requests++
+		n := rec.Requests()
+		w.Requests += n
 		if rec.Status < 200 || rec.Status >= 400 {
-			w.Errors++
+			w.Errors += n
 		}
 		m := w.Models[rec.Model]
 		if m == nil {
@@ -71,7 +82,7 @@ func BuildWindowTotals(recs []RequestRecord, accountID, userID string, from, to 
 			w.Models[rec.Model] = m
 		}
 		fresh := windowFreshInput(rec.Tokens)
-		m.Requests++
+		m.Requests += n
 		w.FreshInput += fresh
 		m.FreshInput += fresh
 		w.Cached += rec.Tokens.Cached

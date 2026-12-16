@@ -159,14 +159,12 @@ func (s *Server) finish(rec store.RequestRecord, start time.Time) {
 			rec.Error = r.Redact(rec.Error)
 		}
 	}
-	if s.opts.Store != nil && s.opts.Store.Log != nil {
-		if err := s.opts.Store.Log.Append(rec); err != nil {
+	// One call writes the request list, the durable usage ledger and the
+	// hourly totals, so they cannot drift apart.
+	if s.opts.Store != nil {
+		if err := s.opts.Store.RecordRequest(rec); err != nil {
 			log.Printf("proxy: record request: %v", err)
 		}
-	}
-	// The durable ledger gets every finished request (budgets, local usage).
-	if s.opts.Store != nil {
-		s.opts.Store.Ledger.Add(rec)
 	}
 	if s.opts.Bus != nil {
 		s.opts.Bus.Publish(Event{Type: EventRequestDone, Request: &rec})

@@ -146,6 +146,20 @@ type RequestRecord struct {
 	PausedMS int64 `json:"pausedMs,omitempty"`
 	// Stream reports whether the client asked for a streamed reply.
 	Stream bool `json:"stream,omitempty"`
+	// Count is how many requests a summary record stands for (hourly
+	// totals, see History). 0 means 1; request-list records never set it.
+	Count int `json:"count,omitempty"`
+	// hourly marks a summary record built from the hourly totals. It has no
+	// ID, latency or session, and is never stored.
+	hourly bool
+}
+
+// Requests is the number of requests the record stands for (Count, 0 = 1).
+func (r RequestRecord) Requests() int {
+	if r.Count <= 0 {
+		return 1
+	}
+	return r.Count
 }
 
 // Tokens is the canonical token accounting for one request.
@@ -194,7 +208,9 @@ type Store struct {
 	Bodies *RequestLog
 	// Ledger is the durable per-day usage ledger (budgets, local usage
 	// windows). It survives restarts and is flushed on Close.
-	Ledger  *UsageLedger
+	Ledger *UsageLedger
+	// Hours holds the hourly usage totals (usage-hours.jsonl), see History.
+	Hours   *HourLog
 	dataDir string
 	mu      sync.Mutex
 	// modeMu serialises SetMode and SetBodiesMax, the two calls that change
@@ -237,7 +253,20 @@ func New(dataDir string) (*Store, error) {
 		_ = bodies.Close()
 		return nil, err
 	}
-	return &Store{Log: reqLog, Bodies: bodies, Ledger: ledger, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention, stateEvery: normalStateEvery}, nil
+	seed := func() []RequestRecord {
+		recs, rerr := reqLog.Recent(0)
+		if rerr != nil {
+			log.Printf("store: seed usage hours: %v", rerr)
+		}
+		return recs
+	}
+	hours, err := openHourLog(filepath.Join(dataDir, hoursFileName), seed, time.Now())
+	if err != nil {
+		_ = reqLog.Close()
+		_ = bodies.Close()
+		return nil, err
+	}
+	return &Store{Log: reqLog, Bodies: bodies, Ledger: ledger, Hours: hours, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention, stateEvery: normalStateEvery}, nil
 }
 
 // openLedgerSeeded opens the durable usage ledger. When the ledger file does
@@ -282,6 +311,7 @@ func (s *Store) Close() error {
 	if s.Ledger != nil {
 		_ = s.Ledger.Flush()
 	}
+	_ = s.Hours.Flush()
 	_ = s.flushStatePending()
 	_ = s.Log.Close()
 	return s.Bodies.Close()
