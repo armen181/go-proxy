@@ -195,9 +195,17 @@ exit code and the duration. The first 300 characters of a command are kept in me
 only; they are never written to the log file, and device tokens do not see them.
 Command output is never logged.
 
+What taking access away cannot undo: while it had access, the client could change
+anything that user can change, also its `~/.ssh/authorized_keys`, and so leave
+itself a lasting way in. If you stop trusting a client, look at that file on each PC
+its key listed. An SSH session that is already open is not cut either.
+Do not add the computer GoProxy itself runs on as a PC for an MCP key: its user can
+read GoProxy's config, with every account key and GoProxy's SSH key.
+
 Limits: output is cut to 64 KB per stream; at most 4 commands run at a time; a command
-stops at its timeout (max 600 s), when the key is deleted, or when the server is
-switched off. `list_pcs` shows the result of the last check, not a live one.
+and everything it started is ended at its timeout (max 600 s), when the key is
+deleted, or when the server is switched off. At most
+10 temporary logins per PC.
 Do not give a key to a model or tool you do not trust with the PC.
 
 ## Captured prompts, redaction and retention
