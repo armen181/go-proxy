@@ -36,6 +36,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -50,6 +51,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/console"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/proxy"
@@ -244,6 +246,9 @@ func run() error {
 	reg.SetOpenDesignClient(openDesignClient)
 	userReg := users.NewRegistry()
 	userReg.ApplyConfig(cfg)
+	// opencode device sign-ins; an approved sign-in issues console tokens to
+	// its API user.
+	devices := console.NewDeviceStore(userReg.AddConsoleToken, time.Now)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
 	rtr.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
@@ -422,6 +427,21 @@ func run() error {
 		// Global VPN on: every account must egress through its tunnel (fail closed).
 		GlobalVPNEnabled: dockerMgr.GlobalVPNEnabled,
 	})
+	// opencode sign-in and usage routes, served on the proxy listener. The
+	// model list is built from the same catalogs as /v1/models.
+	proxySrv.SetConsole(console.NewHandler(console.Deps{
+		Users:      userReg,
+		Devices:    devices,
+		Settings:   func() config.OpencodeSettings { return live.Get().Settings.Opencode },
+		Models:     proxySrv.OpencodeModels,
+		Accounts:   reg.List,
+		Candidates: rtr.Candidates,
+		AdminURL: func(r *http.Request) string {
+			return consoleAdminURL(live.Get().Settings, r)
+		},
+		Now: time.Now,
+		Log: log.Printf,
+	}))
 
 	// Admin server.
 	// Cache-bust the embedded web assets with the build version so a rebuilt
@@ -439,6 +459,7 @@ func run() error {
 		Command:      commandClient,
 		OpenDesign:   openDesignClient,
 		Users:        userReg,
+		Devices:      devices,
 		Store:        st,
 		Bus:          bus,
 		Poller:       poller,
@@ -732,6 +753,23 @@ func applySBCCacheCaps(cfg *config.Config) {
 
 // restoreAccountState applies a loaded state.json to the registry. It is the
 // read side of saveState: both map store.StateAccount <-> accounts.SnapshotAccount.
+// consoleAdminURL is the admin UI address opencode shows for approving a
+// sign-in: the host name of the request (or of settings.opencode.publicURL)
+// with the admin listener's port, over http.
+func consoleAdminURL(s config.Settings, r *http.Request) string {
+	host := console.RequestHostName(r)
+	if pu := s.Opencode.Resolved().PublicURL; pu != "" {
+		if u, err := url.Parse(pu); err == nil && u.Hostname() != "" {
+			host = u.Hostname()
+		}
+	}
+	port := s.AdminPort
+	if port <= 0 {
+		port = config.DefaultAdminPort
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
 func restoreAccountState(reg *accounts.Registry, snap store.StateSnapshot) {
 	restore := make([]accounts.SnapshotAccount, 0, len(snap.Accounts))
 	for _, a := range snap.Accounts {

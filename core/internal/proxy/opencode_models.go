@@ -1,0 +1,195 @@
+package proxy
+
+import (
+	"context"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/pricing"
+)
+
+const (
+	// opencodeModelsTTL is how long a built model list is served before a
+	// background rebuild starts.
+	opencodeModelsTTL = 5 * time.Minute
+	// opencodeModelsBuildTimeout bounds one build of the model list.
+	opencodeModelsBuildTimeout = 5 * time.Second
+)
+
+// opencodeModelCache memoizes the model list. Only the very first build runs
+// in a caller's request; afterwards a stale list is returned at once and one
+// background rebuild refreshes it.
+type opencodeModelCache struct {
+	mu     sync.Mutex
+	built  bool
+	models []console.Model
+	at     time.Time
+	// inflight is non-nil while a build runs; it is closed when the build
+	// ends.
+	inflight chan struct{}
+}
+
+// OpencodeModels returns the model list opencode sees (see console.Model). The
+// list is built from the OpenCode, Command Code and Open-Design catalogs, in
+// that order. It never blocks on the network in steady state.
+func (s *Server) OpencodeModels(ctx context.Context) []console.Model {
+	c := &s.ocModels
+	c.mu.Lock()
+	if c.built {
+		models := c.models
+		if time.Since(c.at) > opencodeModelsTTL && c.inflight == nil {
+			done := make(chan struct{})
+			c.inflight = done
+			go s.rebuildOpencodeModels(context.Background(), done)
+		}
+		c.mu.Unlock()
+		return models
+	}
+	if done := c.inflight; done != nil {
+		c.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil
+		}
+		c.mu.Lock()
+		models := c.models
+		c.mu.Unlock()
+		return models
+	}
+	done := make(chan struct{})
+	c.inflight = done
+	c.mu.Unlock()
+
+	s.rebuildOpencodeModels(ctx, done)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.models
+}
+
+// rebuildOpencodeModels builds the list under the build timeout and stores it.
+// It closes done when the store is updated.
+func (s *Server) rebuildOpencodeModels(parent context.Context, done chan struct{}) {
+	ctx, cancel := context.WithTimeout(parent, opencodeModelsBuildTimeout)
+	defer cancel()
+	models := s.buildOpencodeModels(ctx)
+
+	c := &s.ocModels
+	c.mu.Lock()
+	c.models = models
+	c.built = true
+	c.at = time.Now()
+	c.inflight = nil
+	c.mu.Unlock()
+	close(done)
+}
+
+// buildOpencodeModels assembles the list. A catalog that fails is left out and
+// only its count is logged.
+func (s *Server) buildOpencodeModels(ctx context.Context) []console.Model {
+	prices := pricing.Table(livePrices(s.liveCfg()))
+	var out []console.Model
+
+	if s.opts.Client != nil {
+		models, err := s.opts.Client.Models(ctx)
+		if err != nil {
+			log.Printf("opencode models: opencode catalog unavailable (0 models)")
+		} else {
+			for _, m := range models {
+				if strings.Contains(m.ID, "embed") {
+					continue
+				}
+				f := config.FactsFor(config.ProviderOpenCode, m.ID)
+				cm := console.Model{
+					ID:      m.ID,
+					Name:    m.ID,
+					Context: f.ContextWindow,
+					Output:  f.MaxOutput,
+					Efforts: f.Efforts,
+					Tools:   true,
+					Vision:  m.Vision || config.VisionCapable(config.ProviderOpenCode, m.ID),
+				}
+				if cm.Context == 0 {
+					cm.Context = m.ContextLength
+				}
+				if cm.Output == 0 {
+					cm.Output = m.MaxOutput
+				}
+				if row, ok := prices[m.ID]; ok {
+					cm.InputUSD, cm.OutputUSD = row.In, row.Out
+					cm.CacheReadUSD, cm.CacheWriteUSD = row.CacheRead, row.CacheWrite
+				}
+				out = append(out, cm)
+			}
+		}
+	}
+
+	if s.opts.Command != nil {
+		for _, e := range s.opts.Command.CommandCatalog() {
+			name := e.Name
+			if name == "" {
+				name = e.Slug
+			}
+			f := config.FactsFor(config.ProviderCommandCode, e.Slug)
+			cm := console.Model{
+				ID:            "commandcode/" + e.Slug,
+				Name:          name,
+				Context:       e.ContextWindow,
+				Output:        e.MaxOutput,
+				InputUSD:      e.Input,
+				OutputUSD:     e.Output,
+				CacheReadUSD:  e.CacheRead,
+				CacheWriteUSD: e.CacheWrite,
+				Tools:         true,
+				Vision:        e.Vision,
+				Efforts:       f.Efforts,
+			}
+			if cm.Context == 0 {
+				cm.Context = f.ContextWindow
+			}
+			if cm.Output == 0 {
+				cm.Output = f.MaxOutput
+			}
+			out = append(out, cm)
+		}
+	}
+
+	if s.opts.OpenDesign != nil {
+		models, err := s.openDesignModels(ctx)
+		if err != nil {
+			log.Printf("opencode models: open-design catalog unavailable (0 models)")
+		} else {
+			byKey := make(map[string]config.PriceRow, len(prices))
+			for id, row := range prices {
+				byKey[pricing.ModelKey(id)] = row
+			}
+			for _, m := range models {
+				name := pricing.OpenDesignDisplayName(m.ID)
+				if name == "" {
+					name = m.ID
+				}
+				f := config.FactsFor(config.ProviderOpenDesign, m.ID)
+				cm := console.Model{
+					ID:      "open-design/" + m.ID,
+					Name:    name,
+					Context: f.ContextWindow,
+					Output:  f.MaxOutput,
+					Efforts: f.Efforts,
+					Tools:   true,
+					Vision:  m.Vision || config.VisionCapable(config.ProviderOpenDesign, m.ID),
+				}
+				if row, ok := byKey[pricing.ModelKey(m.ID)]; ok {
+					cm.InputUSD, cm.OutputUSD = row.In, row.Out
+					cm.CacheReadUSD, cm.CacheWriteUSD = row.CacheRead, row.CacheWrite
+				}
+				out = append(out, cm)
+			}
+		}
+	}
+	return out
+}

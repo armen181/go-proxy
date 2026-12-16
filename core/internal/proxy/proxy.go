@@ -82,6 +82,10 @@ type Options struct {
 	// GlobalVPNEnabled reports whether the global VPN is on. When it is, every
 	// account must egress through its tunnel (fail closed). May be nil.
 	GlobalVPNEnabled func() bool
+	// Console serves /console/* and /zen/go/v1/usage (the opencode sign-in
+	// and usage routes). May be nil: those paths then 404. SetConsole can
+	// install it later, once the handler's collaborators exist.
+	Console http.Handler
 }
 
 // Server is the loopback HTTP proxy.
@@ -109,13 +113,38 @@ type Server struct {
 	// lazy creation; see startMirror).
 	mirrorOnce  sync.Once
 	mirrorSlots chan struct{}
+	// console is the opencode sign-in and usage handler (nil: 404).
+	console atomic.Pointer[http.Handler]
+	// ocModels memoizes the opencode model list served to the console
+	// handler (see opencode_models.go).
+	ocModels opencodeModelCache
 }
 
 // New builds the proxy server and its request handler.
 func New(opts Options) *Server {
 	s := &Server{opts: opts, started: time.Now(), Responses: NewResponseCapture()}
+	if opts.Console != nil {
+		s.SetConsole(opts.Console)
+	}
 	s.handler = netguard.Guard(s.routes(), netguard.AllowLocal(s.allowedHosts))
 	return s
+}
+
+// SetConsole installs the opencode sign-in and usage handler. It may be called
+// after New; requests before the call see 404.
+func (s *Server) SetConsole(h http.Handler) {
+	s.console.Store(&h)
+}
+
+// handleConsole forwards the console paths to the installed handler. They are
+// never proxied upstream.
+func (s *Server) handleConsole(w http.ResponseWriter, r *http.Request) {
+	h := s.console.Load()
+	if h == nil {
+		handleNotFound(w, r)
+		return
+	}
+	(*h).ServeHTTP(w, r)
 }
 
 // redactor returns the cached M4 Redactor for the current live settings,
@@ -247,6 +276,10 @@ func (s *Server) routes() http.Handler {
 	// unknown path upstream (which answered 404 HTML).
 	mux.HandleFunc("/models", s.handleModels)
 	mux.HandleFunc("/v1/usage", s.handleUsage)
+	// opencode sign-in (device flow) and its usage meters. Served locally by
+	// the console handler; the paths are never forwarded upstream.
+	mux.HandleFunc("/console/", s.handleConsole)
+	mux.HandleFunc("/zen/go/v1/usage", s.handleConsole)
 	mux.HandleFunc("/v1/responses", s.handleInference(upstream.AuthBearer, true))
 	mux.HandleFunc("/v1/chat/completions", s.handleInference(upstream.AuthBearer, true))
 	mux.HandleFunc("/v1/messages", s.handleInference(upstream.AuthXAPIKey, true))
