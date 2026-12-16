@@ -9189,12 +9189,12 @@
         '<td class="st-session m-title"><div class="st-name">' + escapeHtml(r.name || 'Session') + '</div>' +
         '<div class="st-sub">' + escapeHtml(meta.join(' · ')) + '</div></td>' +
         '<td data-label="Last active" data-prio="1">' + escapeHtml(lastActive(r.lastSeen)) + '</td>' +
+        '<td class="num" data-label="Requests" data-prio="3">' + (r.requests || 0) + '</td>' +
         '<td class="num" data-label="Tokens" data-prio="2" title="' + escapeHtml(tokenTitle(r)) + '"><span class="st-tok">' +
         tokenBarSVG(r.cacheReadTokens || 0, r.freshInput || 0, r.tokensOut || 0) + ' ' + escapeHtml(FMT.compact(r.tokens || 0)) + '</span></td>' +
-        '<td class="num" data-label="Requests" data-prio="3">' + (r.requests || 0) + '</td>' +
-        '<td class="num" data-label="Est. cost" data-prio="4">' + escapeHtml(FMT.money(r.estimatedCost || 0)) + '</td>' +
         '<td class="num" data-label="Cache" data-prio="more">' + cachePct(r.cacheReadTokens || 0, r.tokensIn || 0) + '</td>' +
         '<td class="num" data-label="Speed" data-prio="more">' + fmtSpeed(r.tps, r.speedSamples) + '</td>' +
+        '<td class="num" data-label="Est. cost" data-prio="4">' + escapeHtml(FMT.money(r.estimatedCost || 0)) + '</td>' +
         cardToggleCell(key) + '</tr>';
     });
     return html + '</tbody></table></div></div>';

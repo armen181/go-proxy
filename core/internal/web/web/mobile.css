@@ -196,13 +196,9 @@
   #view .tier-chip { padding: 3px 9px; }
   #view .kpi-sub { min-height: 0; }
 
-  /* Statistics: the filters stick under the top bar. */
+  /* Statistics: the filters stand on top and scroll away with the page. */
   #view .stats-title { display: none; }
-  #view .stats-header {
-    position: sticky; top: -14px; z-index: 4; flex-direction: column; align-items: stretch; gap: 0;
-    margin: -14px -12px 12px; padding: 10px 12px; background: var(--bg); border-bottom: 1px solid var(--border);
-    box-shadow: 0 2px 6px rgba(15, 23, 42, .06);
-  }
+  #view .stats-header { flex-direction: column; align-items: stretch; gap: 0; margin: 0 0 12px; }
   #view .stats-actions { flex-direction: column; align-items: stretch; gap: 8px; width: 100%; }
   #view .stats-actions > span { display: block; min-width: 0; }
   #view .stats-actions .stats-user { width: 100%; min-width: 0; min-height: 44px; font-size: 16px; }
