@@ -177,6 +177,11 @@ func TestIntegrationMirrorSendsCopyAndRecordsMirror(t *testing.T) {
 		t.Fatalf("primary status = %d, want 200", resp.StatusCode)
 	}
 
+	// Two records: primary + mirror. The mirror runs in the background, so
+	// wait for its record (written after the mirror call returns) before
+	// counting calls.
+	recs := waitForRecords(t, st, 2)
+
 	// Both accounts received the request (primary + mirror).
 	if z.callsFor("/v1/chat/completions:sk-a") != 1 {
 		t.Fatalf("primary calls = %d, want 1", z.callsFor("/v1/chat/completions:sk-a"))
@@ -184,10 +189,6 @@ func TestIntegrationMirrorSendsCopyAndRecordsMirror(t *testing.T) {
 	if z.callsFor("/v1/chat/completions:sk-m") != 1 {
 		t.Fatalf("mirror calls = %d, want 1", z.callsFor("/v1/chat/completions:sk-m"))
 	}
-
-	// Two records. The mirror is finished before the primary forward lands, so
-	// newest-first = [primary, mirror].
-	recs := waitForRecords(t, st, 2)
 	if len(recs) != 2 {
 		t.Fatalf("log len = %d, want 2 (primary + mirror)", len(recs))
 	}
