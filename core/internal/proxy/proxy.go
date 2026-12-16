@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -597,26 +596,6 @@ func normalizeModel(m string) string {
 	return m
 }
 
-// writeSynthesizedLimit renders a router-synthesized GoUsageLimitError as an
-// HTTP response with retry-after preserved.
-func writeSynthesizedLimit(w http.ResponseWriter, err *upstream.Error) {
-	h := w.Header()
-	h.Set("Content-Type", "text/plain;charset=UTF-8")
-	if err.RetryAfterSecs > 0 {
-		h.Set("Retry-After", fmt.Sprintf("%d", err.RetryAfterSecs))
-	}
-	w.WriteHeader(err.StatusCode)
-	payload := map[string]any{
-		"type":  "error",
-		"error": map[string]any{"type": err.Type, "message": err.Message},
-		"metadata": map[string]any{
-			"workspace": err.Workspace,
-			"limitName": err.LimitName,
-		},
-	}
-	_ = json.NewEncoder(w).Encode(payload)
-}
-
 // bearerToken extracts the bearer token from the incoming Authorization
 // header.
 func bearerToken(r *http.Request) string {
@@ -642,19 +621,3 @@ func copyInferenceHeaders(dst, src http.Header) {
 		}
 	}
 }
-
-// flushWriter flushes after every write so SSE chunks reach opencode promptly.
-type flushWriter struct {
-	w io.Writer
-	f http.Flusher
-}
-
-func (fw *flushWriter) Write(p []byte) (int, error) {
-	n, err := fw.w.Write(p)
-	if err == nil {
-		fw.f.Flush()
-	}
-	return n, err
-}
-
-var _ io.Writer = (*flushWriter)(nil)
