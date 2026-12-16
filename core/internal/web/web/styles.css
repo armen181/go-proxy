@@ -2340,11 +2340,13 @@ input[type="range"].range::-moz-range-thumb {
 .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
 .machine-head, .machine-row {
   display: grid;
-  grid-template-columns: minmax(170px, 1.5fr) minmax(120px, 1fr) minmax(120px, 1fr) minmax(130px, 1.1fr) minmax(110px, .9fr) auto;
+  /* Fixed last column: with "auto" the header (empty) and the rows (a button)
+     sized it differently, so the header labels drifted off their columns. */
+  grid-template-columns: minmax(170px, 1.5fr) minmax(120px, 1fr) minmax(120px, 1fr) minmax(130px, 1.1fr) minmax(110px, .9fr) 112px;
   gap: 12px;
   align-items: center;
 }
-.machine-head { padding: 0 14px; font-size: 11.5px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+.machine-head { padding: 0 14px; border: 1px solid transparent; font-size: 11.5px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
 .machine-table { display: flex; flex-direction: column; gap: 8px; }
 .machine-row {
   padding: 12px 14px;
