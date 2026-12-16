@@ -254,11 +254,27 @@ func mergeImported(cur, in *config.Config, replaceAdminAuth bool) *config.Config
 	}
 	for i := range in.Users {
 		u := &in.Users[i]
-		if u.TokenHash == "" {
-			if c, ok := curUsers[u.ID]; ok {
-				u.TokenHash = c.TokenHash
-			}
+		c, ok := curUsers[u.ID]
+		if u.TokenHash == "" && ok {
+			u.TokenHash = c.TokenHash
 		}
+		// opencode sign-ins are never exported and never taken from a
+		// document: they belong to the PCs this GoProxy signed in.
+		u.ConsoleTokens = nil
+		if ok {
+			u.ConsoleTokens = append([]config.ConsoleToken(nil), c.ConsoleTokens...)
+		}
+	}
+
+	// Remote PCs and GoProxy's SSH key are left out of exports on purpose and
+	// must never come from a document: a planted identity would end up in a
+	// PC's authorized_keys. Keep this GoProxy's own.
+	in.Machines = append([]config.Machine(nil), cur.Machines...)
+	if cur.SSHIdentity != nil {
+		id := *cur.SSHIdentity
+		in.SSHIdentity = &id
+	} else {
+		in.SSHIdentity = nil
 	}
 
 	if in.Groups == nil {

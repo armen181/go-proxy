@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -74,6 +75,10 @@ func (o OpencodeSettings) validate() error {
 		if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 			return fmt.Errorf("opencode.publicURL %q must not have a path", o.PublicURL)
 		}
+		// opencode sends its key and every prompt there.
+		if !localHost(u.Hostname()) {
+			return fmt.Errorf("opencode.publicURL %q must be an address on your local network (an IP such as 192.168.1.10, or a name such as mypc or mypc.lan)", o.PublicURL)
+		}
 	}
 	if utf8.RuneCountInString(o.WorkspaceName) > maxOpencodeWorkspaceName {
 		return fmt.Errorf("opencode.workspaceName is longer than %d characters", maxOpencodeWorkspaceName)
@@ -82,4 +87,26 @@ func (o OpencodeSettings) validate() error {
 		return fmt.Errorf("opencode.models has more than %d ids", maxOpencodeModels)
 	}
 	return nil
+}
+
+// localHost reports whether host names something on the local network: a
+// loopback, private or link-local IP, a single-label name, or a name under a
+// suffix home routers use.
+func localHost(host string) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	}
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	if h == "" {
+		return false
+	}
+	if !strings.Contains(h, ".") {
+		return true
+	}
+	for _, suf := range []string{".local", ".lan", ".home", ".internal", ".localdomain", ".home.arpa"} {
+		if strings.HasSuffix(h, suf) {
+			return true
+		}
+	}
+	return false
 }

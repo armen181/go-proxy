@@ -6,6 +6,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -251,7 +252,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/actions/resume", s.auth(s.handleResume))
 	mux.HandleFunc("/api/actions/aging/purge", s.auth(s.handleAgingPurge))
 	mux.HandleFunc("/api/export/config", s.auth(s.handleExportConfig))
-	mux.HandleFunc("/api/import/config", s.auth(s.handleImportConfig))
+	// Importing replaces accounts, users and the admin login: a device token
+	// must not be able to plant its own.
+	mux.HandleFunc("/api/import/config", s.authWeb(s.handleImportConfig))
 	mux.HandleFunc("/api/export/requests", s.auth(s.handleExportRequests))
 	mux.HandleFunc("/api/export/bodies", s.auth(s.handleExportBodies))
 	mux.HandleFunc("/api/export/stats.json", s.auth(s.handleExportStats))
@@ -283,7 +286,7 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		// the URL ends up in logs and browser history.
 		tok := bearer(r.Header.Get("Authorization"))
 		if s.opts.Token != "" && equal(tok, s.opts.Token) {
-			next(w, r)
+			next(w, withCaller(r, callerOperator))
 			return
 		}
 		if info, ok := s.sessions.lookup(tok); ok {
@@ -291,7 +294,7 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "password change required"})
 				return
 			}
-			next(w, r)
+			next(w, withCaller(r, callerSession))
 			return
 		}
 		// Device tokens (phone app) get the same full access as a session.
@@ -302,7 +305,7 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 						s.log.Printf("admin: persist config: %v", err)
 					}
 				}
-				next(w, r)
+				next(w, withCaller(r, callerDevice))
 				return
 			}
 		}
@@ -319,7 +322,7 @@ func (s *Server) authWeb(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := bearer(r.Header.Get("Authorization"))
 		if s.opts.Token != "" && equal(tok, s.opts.Token) {
-			next(w, r)
+			next(w, withCaller(r, callerOperator))
 			return
 		}
 		if info, ok := s.sessions.lookup(tok); ok {
@@ -327,7 +330,7 @@ func (s *Server) authWeb(next http.HandlerFunc) http.HandlerFunc {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "password change required"})
 				return
 			}
-			next(w, r)
+			next(w, withCaller(r, callerSession))
 			return
 		}
 		if s.opts.Live != nil {
@@ -494,4 +497,26 @@ func randID() string {
 		return fmt.Sprintf("%016x", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(b)
+}
+
+// callerKind says how an admin request was authenticated. Handlers use it to
+// keep a few settings (those that redirect traffic) to web logins.
+type callerKind int
+
+const (
+	callerUnknown callerKind = iota
+	callerOperator
+	callerSession
+	callerDevice
+)
+
+type callerKey struct{}
+
+func withCaller(r *http.Request, k callerKind) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), callerKey{}, k))
+}
+
+func callerOf(r *http.Request) callerKind {
+	k, _ := r.Context().Value(callerKey{}).(callerKind)
+	return k
 }

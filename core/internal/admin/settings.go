@@ -54,6 +54,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		// The address opencode sends its key and prompts to is a routing
+		// decision for every connected PC: only a web login may change it.
+		if next.Opencode.PublicURL != cur.Settings.Opencode.PublicURL && callerOf(r) == callerDevice {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "web login required to change the address opencode uses"})
+			return
+		}
 		if err := checkLanProxyAuth(next, cur.Users, restart); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
