@@ -243,21 +243,30 @@
       versionEl.textContent = '';
     }
 
-    // Helper endpoints next to the status line: agent skills + model catalog.
+    // Helper links next to the status line: agent skills, and the Models page
+    // of this web UI. The proxy speaks http, so the links use http unless the
+    // owner set a public URL; the host is the one this page was opened with.
     if (linksEl) {
       if (state.live && d) {
         var port = (d.settings && d.settings.proxyPort) || 4880;
-        var base = 'http://127.0.0.1:' + port;
+        var pubUrl = state.opencode && state.opencode.publicURL;
+        var host = location.hostname;
+        if (host.indexOf(':') >= 0) host = '[' + host + ']';
+        var base = pubUrl ? String(pubUrl).replace(/\/+$/, '') : 'http://' + host + ':' + port;
         var items = [
           ['/skills', 'Agent skills index (JSON)'],
           ['/skill.md', 'Agent skill: how to configure a coding agent'],
-          ['/llms.txt', 'llms.txt pointer'],
-          ['/v1/models', 'Merged model catalog (OpenAI-compatible)']
+          ['/llms.txt', 'llms.txt index'],
+          ['#/models', 'Models in this web UI']
         ];
         linksEl.innerHTML = items.map(function (it) {
+          if (it[0].charAt(0) === '#') {
+            return '<a class="status-link" href="' + escapeHtml(it[0]) + '" title="' + escapeHtml(it[1]) + '">' +
+              escapeHtml(it[0]) + '</a>';
+          }
           var url = base + it[0];
           return '<a class="status-link" href="' + escapeHtml(url) + '" target="_blank" rel="noopener" title="' +
-            escapeHtml(it[1] + ' \u2014 ' + url) + '">:' + port + it[0] + '</a>';
+            escapeHtml(it[1] + ' \u2014 ' + url) + '">' + escapeHtml(it[0]) + '</a>';
         }).join(' ');
       } else {
         linksEl.innerHTML = '';

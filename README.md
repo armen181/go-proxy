@@ -98,7 +98,13 @@ Coding agents can discover GoProxy and configure themselves:
 
 - `GET http://127.0.0.1:4880/skills`: skill index (JSON)
 - `GET http://127.0.0.1:4880/skill.md`: the Agent Skill document (markdown)
-- `GET http://127.0.0.1:4880/llms.txt`: pointer file
+- `GET http://127.0.0.1:4880/llms.txt`: llms.txt index
+- `GET http://127.0.0.1:4880/.well-known/skills/index.json`: skill discovery index,
+  with `/.well-known/skills/<name>/SKILL.md` for each skill
+
+The documents use this instance's address (or its public URL), its auth rule,
+its enabled providers and its current model list. They hold no key and no name
+of an account, a PC or a user.
 
 Model catalogs, with context length, output limit and vision flags:
 
