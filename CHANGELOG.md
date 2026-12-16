@@ -22,6 +22,9 @@ First release, built with Go 1.27.5.
 
 ### Fixed
 - A complete answer closed by the client is no longer logged as "context canceled".
+- Pictures inside tool results reach the model as pictures, not as text.
+- Empty lists in the admin API are `[]`, not `null`.
+- The account menu (Edit, VPN, Pause, Delete) works after a live usage update.
 
 ### Removed
 - Traffic mirroring, response cache and webhook alerts (development builds only).
