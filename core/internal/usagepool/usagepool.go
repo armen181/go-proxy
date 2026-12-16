@@ -159,7 +159,7 @@ func slotForSeconds(sec int) (Slot, bool) {
 }
 
 // Pool aggregates the accounts' windows into one meter per slot.
-func Pool(accts []AccountWindows) Meters {
+func Pool(accts []AccountWindows, now time.Time) Meters {
 	var m Meters
 	for _, slot := range []Slot{Rolling, Weekly, Monthly} {
 		var meter Meter
@@ -176,7 +176,7 @@ func Pool(accts []AccountWindows) Meters {
 			if !w.Limited {
 				allLimited = false
 			}
-			if !w.ResetsAt.IsZero() && (meter.ResetsAt.IsZero() || w.ResetsAt.Before(meter.ResetsAt)) {
+			if w.ResetsAt.After(now) && (meter.ResetsAt.IsZero() || w.ResetsAt.Before(meter.ResetsAt)) {
 				meter.ResetsAt = w.ResetsAt
 			}
 		}
@@ -202,7 +202,7 @@ func Pool(accts []AccountWindows) Meters {
 
 // ForAccounts is the budget of a model over the given accounts (its candidate
 // accounts). It reports the slot with the least money left.
-func ForAccounts(accts []AccountWindows) ModelBudget {
+func ForAccounts(accts []AccountWindows, now time.Time) ModelBudget {
 	var best ModelBudget
 	bestLeft := math.Inf(1)
 	for _, slot := range []Slot{Rolling, Weekly, Monthly} {
@@ -218,7 +218,7 @@ func ForAccounts(accts []AccountWindows) ModelBudget {
 			allow += w.AllowanceUSD
 			used += w.UsedUSD
 			left += math.Max(0, w.AllowanceUSD-w.UsedUSD)
-			if !w.ResetsAt.IsZero() && (resets.IsZero() || w.ResetsAt.Before(resets)) {
+			if w.ResetsAt.After(now) && (resets.IsZero() || w.ResetsAt.Before(resets)) {
 				resets = w.ResetsAt
 			}
 		}

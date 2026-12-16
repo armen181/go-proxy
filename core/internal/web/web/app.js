@@ -3164,9 +3164,24 @@
     if (b) b.setAttribute('aria-pressed', on ? 'true' : 'false');
   }
 
+  // The server reads at most 64 KiB per websocket message and closes the
+  // terminal on more, so input goes out in frames of at most 16 KiB. A cut
+  // never lands inside a UTF-8 sequence: continuation bytes (10xxxxxx) are
+  // skipped back to their lead byte.
+  var TERM_CHUNK_BYTES = 16 * 1024;
+
   function termSend(t, s) {
     if (!t.ws || t.ws.readyState !== WebSocket.OPEN) return;
-    t.ws.send(new TextEncoder().encode(s));
+    var bytes = new TextEncoder().encode(s);
+    var start = 0;
+    while (start < bytes.length) {
+      var end = Math.min(start + TERM_CHUNK_BYTES, bytes.length);
+      if (end < bytes.length) {
+        while (end > start + 1 && (bytes[end] & 0xc0) === 0x80) end--;
+      }
+      t.ws.send(bytes.slice(start, end));
+      start = end;
+    }
   }
 
   function termFit(t) {
@@ -6988,6 +7003,14 @@
     if (approvedNotice && approvedNotice.code !== code) approvedNotice = null;
     if (approvedNotice && !pending.some(function (p) { return p.userCode === approvedNotice.code; })) {
       html += '<div class="setting-note oc-approved">' + escapeHtml(approvedNotice.text) + '</div>';
+    }
+    // The first approval turns on API-key auth for the proxy. Without a proxy
+    // token the UI may not know yet, so the note shows whenever there are no
+    // API users and no token is known to be set.
+    var st = state.data && state.data.settings;
+    var tokenSet = !!(st && st.proxyTokenSet);
+    if (!users.length && !tokenSet) {
+      html += '<div class="setting-note oc-first-user-note">Approving creates the first API user. From then on, every client must send a key; clients that send none will be refused.</div>';
     }
     if (!pending.length) {
       html += '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +

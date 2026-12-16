@@ -229,7 +229,7 @@ func (h *handler) budgets(w http.ResponseWriter, r *http.Request) {
 				windows = append(windows, usagepool.FromAccount(a, now))
 			}
 		}
-		b := usagepool.ForAccounts(windows)
+		b := usagepool.ForAccounts(windows, now)
 		if !b.OK {
 			continue
 		}
@@ -267,7 +267,7 @@ func (h *handler) usage(w http.ResponseWriter, r *http.Request) {
 	for _, a := range h.d.Accounts() {
 		windows = append(windows, usagepool.FromAccount(a, now))
 	}
-	m := usagepool.Pool(windows)
+	m := usagepool.Pool(windows, now)
 	if !m.Any() {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "no usage windows"})
 		return

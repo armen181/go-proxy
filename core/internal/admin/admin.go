@@ -6,6 +6,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -302,7 +303,7 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 						s.log.Printf("admin: persist config: %v", err)
 					}
 				}
-				next(w, r)
+				next(w, r.WithContext(context.WithValue(r.Context(), deviceClientKey{}, true)))
 				return
 			}
 		}
@@ -310,6 +311,16 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			"error": map[string]any{"type": "AuthError", "message": "Invalid admin token."},
 		})
 	}
+}
+
+// deviceClientKey marks a request context whose caller authenticated with a
+// device (phone) token.
+type deviceClientKey struct{}
+
+// isDeviceClient reports whether the request came in with a device token.
+func isDeviceClient(r *http.Request) bool {
+	v, _ := r.Context().Value(deviceClientKey{}).(bool)
+	return v
 }
 
 // authWeb is auth for the routes a device token must not reach: the operator
@@ -424,6 +435,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ch, cancel := s.opts.Bus.Subscribe()
 	defer cancel()
+	// Sign-in codes and IPs are for the web UI only; a device token never
+	// receives opencode.signin.pending.
+	device := isDeviceClient(r)
 
 	// Initial full snapshot.
 	sendSSE(w, "state", s.buildState(false))
@@ -441,6 +455,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, ": keepalive\n\n")
 			flusher.Flush()
 		case e := <-ch:
+			if device && e.Type == proxy.EventOpencodeSigninPending {
+				continue
+			}
 			sendSSE(w, e.Type, e)
 			flusher.Flush()
 		}

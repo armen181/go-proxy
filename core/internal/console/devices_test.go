@@ -348,3 +348,77 @@ func TestDeviceStoreConcurrentUse(t *testing.T) {
 		t.Fatalf("issue calls = %d, want %d", iss.count(), workers)
 	}
 }
+
+// TestApproveDoesNotBlockPolls: the issue function persists config and may be
+// slow. While it runs, polls and listings must still answer, and a second
+// Approve must return ErrNotFound.
+func TestApproveDoesNotBlockPolls(t *testing.T) {
+	clk := newFakeClock()
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+	issue := func(userID, label string) (string, string, error) {
+		started <- struct{}{}
+		<-gate
+		return "acc", "ref", nil
+	}
+	d := NewDeviceStore(issue, clk.Now)
+	dc, uc := mustStart(t, d, "192.168.5.20")
+
+	first := make(chan error, 1)
+	go func() { first <- d.Approve(uc, "user-1", "x") }()
+	<-started
+
+	answered := make(chan struct{})
+	go func() {
+		_ = d.Poll(dc)
+		_ = d.List()
+		_ = d.Approve(uc, "user-1", "x")
+		close(answered)
+	}()
+	select {
+	case <-answered:
+	case <-time.After(2 * time.Second):
+		close(gate)
+		t.Fatal("Poll, List or a second Approve blocked while the issue ran")
+	}
+
+	close(gate)
+	if err := <-first; err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	clk.Advance(pollInterval)
+	if got := d.Poll(dc); got.Status != PollApproved || got.Access != "acc" {
+		t.Fatalf("poll after approve = %+v, want approved with the issued tokens", got)
+	}
+}
+
+// TestApproveDroppedWhenDeniedOrExpiredMeanwhile: a sign-in denied or expired
+// while its issue runs gets no tokens, and Approve reports ErrNotFound.
+func TestApproveDroppedWhenDeniedOrExpiredMeanwhile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(d *DeviceStore, clk *fakeClock, uc string)
+	}{
+		{"denied", func(d *DeviceStore, _ *fakeClock, uc string) { _ = d.Deny(uc) }},
+		{"expired", func(_ *DeviceStore, clk *fakeClock, _ string) { clk.Advance(codeLifetime) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newFakeClock()
+			var d *DeviceStore
+			var uc string
+			issue := func(userID, label string) (string, string, error) {
+				tc.change(d, clk, uc)
+				return "acc", "ref", nil
+			}
+			d = NewDeviceStore(issue, clk.Now)
+			var dc string
+			dc, uc = mustStart(t, d, "192.168.5.20")
+			if err := d.Approve(uc, "user-1", "x"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("Approve = %v, want ErrNotFound", err)
+			}
+			if got := d.Poll(dc); got.Status == PollApproved || got.Access != "" {
+				t.Fatalf("poll = %+v, want no tokens", got)
+			}
+		})
+	}
+}

@@ -134,3 +134,50 @@ func TestOpencodeModelsMemoized(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestOpencodeModelsFirstBuildIgnoresCallerCancel: a first call whose request
+// context is already cancelled must not cache an empty list. The next call
+// still sees the catalog.
+func TestOpencodeModelsFirstBuildIgnoresCallerCancel(t *testing.T) {
+	var hits atomic.Int64
+	up := opencodeModelsServer(t, &hits)
+	live := config.NewLiveConfig(config.New())
+	srv := New(Options{Client: upstream.New(up.URL), Live: live.Get, Bus: NewEventBus()})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = srv.OpencodeModels(ctx)
+
+	if got := srv.OpencodeModels(context.Background()); len(got) == 0 {
+		t.Fatal("a cancelled first build was cached as an empty list")
+	}
+}
+
+// TestOpencodeModelsFailedFetchIsNotFresh: a catalog that fails on the first
+// build must not be stored as fresh. The next call retries and gets the list.
+func TestOpencodeModelsFailedFetchIsNotFresh(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(opencodeTestModels))
+	}))
+	t.Cleanup(ts.Close)
+	live := config.NewLiveConfig(config.New())
+	srv := New(Options{Client: upstream.New(ts.URL), Live: live.Get, Bus: NewEventBus()})
+
+	if got := srv.OpencodeModels(context.Background()); len(got) != 0 {
+		t.Fatalf("failed fetch returned %d models, want 0", len(got))
+	}
+	// The upstream catalog store backs off for a minute after a failure; a
+	// fresh client stands in for the retry that follows that window.
+	fail.Store(false)
+	srv.opts.Client = upstream.New(ts.URL)
+	if got := srv.OpencodeModels(context.Background()); len(got) == 0 {
+		t.Fatal("failed fetch was stored as fresh; the next call did not retry")
+	}
+}

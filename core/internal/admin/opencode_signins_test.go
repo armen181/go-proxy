@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -374,5 +376,103 @@ func TestSigninPendingEventPublished(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no opencode.signin.pending event")
+	}
+}
+
+// sseEventNames opens GET /api/events with the bearer and sends each event
+// name on the returned channel until the stream ends or ctx is cancelled.
+func sseEventNames(ctx context.Context, t *testing.T, url, bearer string) <-chan string {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("events: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("events status = %d", resp.StatusCode)
+	}
+	names := make(chan string, 64)
+	go func() {
+		defer close(names)
+		defer resp.Body.Close()
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			if name, ok := strings.CutPrefix(sc.Text(), "event: "); ok {
+				names <- name
+			}
+		}
+	}()
+	return names
+}
+
+// readUntil reads names until marker arrives and reports whether want was seen
+// before it. ok is false when the stream ends or times out first.
+func readUntil(names <-chan string, want, marker string) (sawWant, ok bool) {
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case n, open := <-names:
+			if !open {
+				return sawWant, false
+			}
+			if n == want {
+				sawWant = true
+			}
+			if n == marker {
+				return sawWant, true
+			}
+		case <-deadline:
+			return sawWant, false
+		}
+	}
+}
+
+// TestSigninPendingNotDeliveredToDeviceToken: sign-in codes go to the web UI
+// session only. A phone device token gets every other event but not
+// opencode.signin.pending.
+func TestSigninPendingNotDeliveredToDeviceToken(t *testing.T) {
+	srv, _, _, _, bus, live := buildAdmin(t)
+	const device = "gpx_device-test-token"
+	if _, err := live.Update(func(c *config.Config) error {
+		c.APITokens = append(c.APITokens, config.APIToken{
+			ID: "phone-1", Name: "phone", Hash: config.HashAPIToken(device), CreatedAt: time.Now(),
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("add device token: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	sess := sessionFromLogin(t, ts)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	web := sseEventNames(ctx, t, ts.URL+"/api/events", sess)
+	phone := sseEventNames(ctx, t, ts.URL+"/api/events", device)
+	if _, ok := readUntil(web, "state", "state"); !ok {
+		t.Fatal("no snapshot on the web stream")
+	}
+	if _, ok := readUntil(phone, "state", "state"); !ok {
+		t.Fatal("no snapshot on the device stream")
+	}
+
+	bus.Publish(proxy.Event{Type: proxy.EventOpencodeSigninPending, UserCode: "ABCD-EFGH", IP: "10.0.0.9"})
+	bus.Publish(proxy.Event{Type: "quota.updated", AccountID: "marker"})
+
+	webSaw, ok := readUntil(web, proxy.EventOpencodeSigninPending, "quota.updated")
+	if !ok || !webSaw {
+		t.Fatal("web session did not receive opencode.signin.pending")
+	}
+	phoneSaw, ok := readUntil(phone, proxy.EventOpencodeSigninPending, "quota.updated")
+	if !ok {
+		t.Fatal("device stream did not reach the marker event")
+	}
+	if phoneSaw {
+		t.Fatal("device token received opencode.signin.pending")
 	}
 }
