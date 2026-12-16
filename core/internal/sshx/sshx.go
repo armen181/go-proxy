@@ -14,6 +14,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -184,21 +185,80 @@ func connect(ctx context.Context, ip net.IP, port int, cfg *ssh.ClientConfig) (*
 // Run executes script on the PC with "sh -s", so the remote login shell does
 // not matter. Cancelling ctx closes the session.
 func (c *Client) Run(ctx context.Context, script string) (Result, error) {
-	var res Result
+	var stdout, stderr bytes.Buffer
+	exit, err := c.run(ctx, script, &stdout, &stderr)
+	return Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes(), Exit: exit}, err
+}
+
+// RunStream is Run, but it also calls onLine for every complete output line as
+// it arrives (without the trailing newline). Calls are serialized, so onLine
+// needs no locking of its own. A final partial line is delivered when the
+// command ends. The full output is still returned in the Result.
+func (c *Client) RunStream(ctx context.Context, script string, onLine func(stderr bool, line string)) (Result, error) {
+	var mu sync.Mutex
+	var stdout, stderr bytes.Buffer
+	outW := &lineWriter{all: &stdout, stderr: false, onLine: onLine, mu: &mu}
+	errW := &lineWriter{all: &stderr, stderr: true, onLine: onLine, mu: &mu}
+	exit, err := c.run(ctx, script, outW, errW)
+	// run waits for the output copies to finish, so no writes race with flush.
+	outW.flush()
+	errW.flush()
+	return Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes(), Exit: exit}, err
+}
+
+// lineWriter keeps everything written to it and reports complete lines.
+type lineWriter struct {
+	all    *bytes.Buffer
+	stderr bool
+	onLine func(stderr bool, line string)
+	mu     *sync.Mutex
+	part   []byte
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.all.Write(p)
+	w.part = append(w.part, p...)
+	for {
+		i := bytes.IndexByte(w.part, '\n')
+		if i < 0 {
+			break
+		}
+		line := string(w.part[:i])
+		w.part = w.part[i+1:]
+		w.emit(line)
+	}
+	return len(p), nil
+}
+
+func (w *lineWriter) flush() {
+	if len(w.part) > 0 {
+		w.emit(string(w.part))
+		w.part = nil
+	}
+}
+
+func (w *lineWriter) emit(line string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.onLine(w.stderr, strings.TrimSuffix(line, "\r"))
+}
+
+// run is the shared "sh -s" session. It returns the exit status, or the
+// context error when ctx ended the session.
+func (c *Client) run(ctx context.Context, script string, stdout, stderr io.Writer) (int, error) {
 	sess, err := c.c.NewSession()
 	if err != nil {
-		return res, err
+		return 0, err
 	}
 	defer func() { _ = sess.Close() }()
 	stdin, err := sess.StdinPipe()
 	if err != nil {
-		return res, err
+		return 0, err
 	}
-	var stdout, stderr bytes.Buffer
-	sess.Stdout = &stdout
-	sess.Stderr = &stderr
+	sess.Stdout = stdout
+	sess.Stderr = stderr
 	if err := sess.Start("sh -s"); err != nil {
-		return res, err
+		return 0, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = sess.Close() })
 	defer stop()
@@ -208,20 +268,17 @@ func (c *Client) Run(ctx context.Context, script string) (Result, error) {
 	}()
 
 	err = sess.Wait()
-	res.Stdout = stdout.Bytes()
-	res.Stderr = stderr.Bytes()
 	if err == nil {
-		return res, nil
+		return 0, nil
 	}
 	var ee *ssh.ExitError
 	if errors.As(err, &ee) {
-		res.Exit = ee.ExitStatus()
-		return res, nil
+		return ee.ExitStatus(), nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return res, ctxErr
+		return 0, ctxErr
 	}
-	return res, err
+	return 0, err
 }
 
 // Close closes the connection.
