@@ -17,7 +17,9 @@
     // not carry them, so refresh() fetches them on structural updates.
     opencode: {},
     // onSignin is set by app.js: it shows the toast for a new opencode sign-in.
-    onSignin: function () {}
+    onSignin: function () {},
+    // onMachine is set by app.js: a Remote PC changed (machine.updated).
+    onMachine: null
   };
 
   // --- pub/sub ---
@@ -113,6 +115,11 @@
     }
 
     switch (type) {
+      case 'machine.updated':
+        // A Remote PC changed (action or status check): the Remote PCs view
+        // re-reads that PC itself (app.js). No full re-render here.
+        if (state.onMachine) state.onMachine(ev);
+        break;
       case 'opencode.signin.pending':
         // A new opencode sign-in waits for approval: toast it (app.js). The
         // approve view re-renders itself from the hook.

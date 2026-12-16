@@ -626,3 +626,52 @@ func TestWebUIOpencodeSignin(t *testing.T) {
 		}
 	})
 }
+
+// TestWebUIRemotePCs covers the Remote PCs pages: the nav entry, the list,
+// the add dialog and the PC page. The UI is vanilla JS, so the checks are the
+// markers the views render and the API paths they call.
+func TestWebUIRemotePCs(t *testing.T) {
+	_, ts := buildWebUITestServer(t)
+
+	_, indexHTML := webUIReq(t, ts, http.MethodGet, "/", nil, "")
+	if !strings.Contains(indexHTML, `data-view="machines"`) || !strings.Contains(indexHTML, "Remote PCs") {
+		t.Fatalf("nav entry for Remote PCs missing from index.html")
+	}
+
+	_, appJS := webUIReq(t, ts, http.MethodGet, "/app.js", nil, "")
+	for _, want := range []string{
+		"Remote PCs",
+		"Add PC",
+		"Not confirmed",
+		"Online",
+		"Offline",
+		"untested version",
+		"Check now",
+		"Last checked", // list column
+		"/api/machines",
+		"/api/machines/ssh-key",
+		"/hostkey",
+		"/install-key",
+		"/check",
+		"Confirm this is the PC's key: ",
+		"I'll add GoProxy's key myself",
+		"Use my SSH password once",
+		"Also remove GoProxy's key from the PC",
+		"This PC's identity changed. Confirm only if you reinstalled it.",
+		"Coming in a later update",
+		"opencode",
+		"Web UI",
+		"Usage",
+		"Terminal",
+		"web login required",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+
+	_, stateJS := webUIReq(t, ts, http.MethodGet, "/state.js", nil, "")
+	if !strings.Contains(stateJS, "machine.updated") {
+		t.Fatalf("state.js does not handle machine.updated")
+	}
+}

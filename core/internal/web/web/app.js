@@ -160,6 +160,8 @@
 
   function currentRoute() {
     var h = location.hash.replace(/^#\/?/, '').split('?')[0];
+    // #machines/<id> is the Remote PC page of the machines view.
+    if (h.indexOf('machines/') === 0) h = 'machines';
     // hasOwnProperty guard: #/constructor etc. would otherwise resolve to a
     // prototype function.
     if (!Object.prototype.hasOwnProperty.call(views, h)) return 'dashboard';
@@ -175,6 +177,7 @@
     if (name !== 'statistics') stopStatsRefresh();
     if (name !== 'sessions') stopSessionsRefresh();
     if (name !== 'dashboard') stopDashTimer();
+    if (name !== 'machines') stopMachinesTimer();
     navItems.forEach(function (item) {
       var active = item.getAttribute('data-view') === name;
       item.classList.toggle('active', active);
@@ -2110,6 +2113,541 @@
     stampDashboardCards(d); // fingerprints for the live patcher
     startDashTimer();
   });
+
+  // ------------------------------------------------------------------
+  // Remote PCs (#machines and #machines/<id>): Linux and macOS computers
+  // GoProxy reaches over SSH. The API is core/internal/admin/machines.go.
+  // ------------------------------------------------------------------
+  var MACHINE_RECHECK_MS = 60000;
+  var mach = { list: null, publicKey: '', timer: null, inflight: false, page: null };
+
+  function machineIdFromHash() {
+    var m = /^#\/?machines\/([^?\/]+)/.exec(location.hash);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  function machinePath(id, rest) {
+    return '/api/machines/' + encodeURIComponent(id) + (rest || '');
+  }
+
+  function machineAddress(v) { return v.user + '@' + v.host + ':' + v.port; }
+
+  // A PC needs attention while its host key is unconfirmed or has changed.
+  function machineNeedsKey(v) {
+    return !v.confirmed || !!(v.pendingKey && v.pendingKey.changed);
+  }
+
+  function machineFingerprint(v) {
+    if (v.pendingKey && v.pendingKey.fingerprint) return v.pendingKey.fingerprint;
+    return v.fingerprint || '';
+  }
+
+  function machineBadgeHTML(v) {
+    if (machineNeedsKey(v)) return '<span class="badge badge-amber">Not confirmed</span>';
+    var st = v.status || {};
+    if (!st.checked) return '<span class="badge badge-grey">Not checked yet</span>';
+    return st.online ? '<span class="badge badge-green">Online</span>' : '<span class="badge badge-red">Offline</span>';
+  }
+
+  function machineOSText(st) {
+    if (!st.os) return '—';
+    return [st.os, st.arch, st.osVersion].filter(Boolean).join(' ');
+  }
+
+  function machineOpencodeHTML(st) {
+    if (!st.online) return '<span class="muted">—</span>';
+    if (!st.opencodeVersion) return '<span class="muted">not installed</span>';
+    var h = '<span class="mono">' + escapeHtml(st.opencodeVersion) + '</span>';
+    if (st.opencodeUntested) h += ' <span class="badge badge-amber">untested version</span>';
+    return h;
+  }
+
+  function machineCheckedText(st) {
+    return st.checked ? agoText(st.checked) : 'never';
+  }
+
+  // machineErrText turns a failed call into the text the owner reads. A device
+  // token gets 403 "web login required" on writes; that text is shown as is.
+  function machineErrText(e, fallback) {
+    if (e && e.status === 403) return "web login required: sign in with the web login to change Remote PCs.";
+    return (e && e.data && e.data.error) || fallback || 'Something went wrong. Try again.';
+  }
+
+  function machineField(id, label, type, value, placeholder) {
+    return '<div class="field"><label class="field-label" for="' + id + '">' + escapeHtml(label) + '</label>' +
+      '<input class="field-input" id="' + id + '" type="' + type + '" value="' + escapeHtml(value) + '"' +
+      (placeholder ? ' placeholder="' + escapeHtml(placeholder) + '"' : '') + '></div>';
+  }
+
+  function machineFact(label, valueHTML) {
+    return '<div class="machine-fact"><span class="machine-label">' + escapeHtml(label) + '</span><span>' + valueHTML + '</span></div>';
+  }
+
+  function errShow(id, root, msg) {
+    var el = $('#' + id, root);
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = !msg;
+  }
+
+  // ---- list ----
+
+  var MACHINE_HEAD = '<div class="machine-head" aria-hidden="true"><span>PC</span><span>Status</span>' +
+    '<span>System</span><span>opencode</span><span>Last checked</span><span></span></div>';
+
+  function machineRowHTML(v) {
+    var st = v.status || {};
+    var needs = machineNeedsKey(v);
+    var err = !needs && !st.online && st.error ?
+      '<div class="machine-err">' + escapeHtml(st.error) + '</div>' : '';
+    return '<div class="machine-row" role="button" tabindex="0" data-machine="' + escapeHtml(v.id) + '">' +
+      '<div class="machine-cell machine-name"><span class="machine-title">' + escapeHtml(v.name) + '</span>' +
+        '<span class="machine-addr">' + escapeHtml(machineAddress(v)) + '</span></div>' +
+      '<div class="machine-cell machine-status">' + machineBadgeHTML(v) + err + '</div>' +
+      '<div class="machine-cell machine-os"><span class="machine-label">System</span>' + escapeHtml(machineOSText(st)) + '</div>' +
+      '<div class="machine-cell machine-oc"><span class="machine-label">opencode</span>' + machineOpencodeHTML(st) + '</div>' +
+      '<div class="machine-cell machine-checked"><span class="machine-label">Last checked</span>' + escapeHtml(machineCheckedText(st)) + '</div>' +
+      '<div class="machine-cell machine-actions"><button class="btn btn-secondary btn-sm" data-check="' + escapeHtml(v.id) + '"' +
+        (needs ? ' disabled title="Confirm this PC first"' : '') + '>Check now</button></div>' +
+      '</div>';
+  }
+
+  function machinesListHTML(list) {
+    if (!list.length) {
+      return '<div class="empty-state"><div class="empty-icon">' + icon('network', 28) + '</div>' +
+        '<h3>No Remote PCs yet</h3>' +
+        '<p>Add a Linux or macOS PC on your local network. GoProxy connects to it over SSH and can set up opencode there.</p></div>';
+    }
+    return '<div class="machine-table">' + MACHINE_HEAD + list.map(machineRowHTML).join('') + '</div>';
+  }
+
+  function wireMachinesList() {
+    $$('.machine-row[data-machine]', viewEl).forEach(function (row) {
+      row.addEventListener('click', function () {
+        location.hash = '#/machines/' + encodeURIComponent(row.getAttribute('data-machine'));
+      });
+    });
+    $$('[data-check]', viewEl).forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        checkNow(btn.getAttribute('data-check'), btn);
+      });
+    });
+  }
+
+  function paintMachinesList() {
+    var el = $('#mach-body', viewEl);
+    if (!el || CURRENT_VIEW !== 'machines' || machineIdFromHash()) return;
+    el.innerHTML = machinesListHTML(mach.list || []);
+    wireMachinesList();
+  }
+
+  function loadMachines() {
+    return api.get('/api/machines').then(function (res) {
+      mach.list = (res && res.machines) || [];
+      mach.publicKey = (res && res.publicKey) || '';
+      return mach.list;
+    });
+  }
+
+  function loadMachinePage(id) {
+    return api.get(machinePath(id)).then(function (res) {
+      mach.page = { id: id, machine: res.machine, activity: res.activity || [] };
+      return mach.page;
+    });
+  }
+
+  // reloadMachineView re-reads whatever Remote PCs page is open.
+  function reloadMachineView() {
+    if (CURRENT_VIEW !== 'machines') return Promise.resolve();
+    var id = machineIdFromHash();
+    if (id) return loadMachinePage(id).then(paintMachinePage).catch(function () {});
+    return loadMachines().then(paintMachinesList).catch(function () {});
+  }
+
+  function checkMachine(id) {
+    return api.post(machinePath(id, '/check'), {}).then(function (res) {
+      return (res && res.status) || {};
+    });
+  }
+
+  function checkNow(id, btn) {
+    if (btn) btn.disabled = true;
+    return checkMachine(id).then(function (st) {
+      toast(st.online ? 'Checked: online' : 'Checked: offline' + (st.error ? ' — ' + st.error : ''),
+        st.online ? 'success' : 'error');
+      return reloadMachineView();
+    }).catch(function (e) {
+      toast(machineErrText(e, 'Check failed'), 'error');
+    }).then(function () {
+      if (btn && btn.isConnected) btn.disabled = false;
+    });
+  }
+
+  // checkAllMachines re-checks every confirmed PC in turn (one at a time).
+  function checkAllMachines() {
+    if (mach.inflight || !mach.list) return;
+    var ids = mach.list.filter(function (v) { return !machineNeedsKey(v); }).map(function (v) { return v.id; });
+    if (!ids.length) return;
+    mach.inflight = true;
+    ids.reduce(function (p, id) {
+      return p.then(function () { return checkMachine(id).catch(function () {}); });
+    }, Promise.resolve()).then(function () {
+      mach.inflight = false;
+      return reloadMachineView();
+    });
+  }
+
+  function stopMachinesTimer() {
+    if (mach.timer) { clearInterval(mach.timer); mach.timer = null; }
+  }
+
+  // The 60 s re-check runs only while the list is on screen and the tab is
+  // visible; leaving the view stops it (renderView).
+  function startMachinesTimer() {
+    stopMachinesTimer();
+    mach.timer = setInterval(function () {
+      if (CURRENT_VIEW !== 'machines' || machineIdFromHash() || document.hidden) return;
+      checkAllMachines();
+    }, MACHINE_RECHECK_MS);
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (CURRENT_VIEW !== 'machines' || machineIdFromHash()) return;
+    if (document.hidden) { stopMachinesTimer(); return; }
+    startMachinesTimer();
+    checkAllMachines();
+  });
+
+  function renderMachinesView() {
+    var id = machineIdFromHash();
+    if (id) { renderMachinePage(id); return; }
+    viewEl.innerHTML = '<div class="view-header"><div><h2>Remote PCs</h2>' +
+      '<p class="view-sub">Linux and macOS computers on your local network. GoProxy reaches them over SSH.</p></div>' +
+      '<div class="view-actions"><button class="btn btn-primary" id="mach-add">' + icon('plus', 16) + ' Add PC</button></div></div>' +
+      '<div id="mach-body">' + (mach.list ? machinesListHTML(mach.list) : '<div class="setting-sub">Loading…</div>') + '</div>';
+    wireMachinesList();
+    $('#mach-add', viewEl).addEventListener('click', openAddMachine);
+    var firstLoad = !mach.timer;
+    loadMachines().then(function () {
+      paintMachinesList();
+      if (firstLoad) { startMachinesTimer(); checkAllMachines(); }
+    }).catch(function () {
+      var el = $('#mach-body', viewEl);
+      if (el && !mach.list) el.innerHTML = '<div class="error-state"><p>Could not load Remote PCs. Check the connection and try again.</p></div>';
+    });
+  }
+
+  // ---- PC page ----
+
+  function renderMachinePage(id) {
+    stopMachinesTimer();
+    viewEl.innerHTML = '<div class="machine-back"><a href="#/machines" class="btn btn-ghost btn-sm">&larr; Remote PCs</a></div>' +
+      '<div id="mach-page"><div class="setting-sub">Loading…</div></div>';
+    loadMachinePage(id).then(paintMachinePage).catch(function (e) {
+      var el = $('#mach-page', viewEl);
+      if (el) el.innerHTML = '<div class="error-state"><p>' + escapeHtml(machineErrText(e, 'Could not load this PC.')) + '</p></div>';
+    });
+  }
+
+  function paintMachinePage() {
+    var el = $('#mach-page', viewEl);
+    if (!el || CURRENT_VIEW !== 'machines' || !mach.page || mach.page.id !== machineIdFromHash()) return;
+    var v = mach.page.machine;
+    var st = v.status || {};
+    var needs = machineNeedsKey(v);
+    var acts = mach.page.activity.slice().sort(function (a, b) {
+      return Date.parse(b.time) - Date.parse(a.time);
+    });
+    var html = '<div class="view-header"><div><h2>' + escapeHtml(v.name) + '</h2>' +
+      '<p class="view-sub">' + escapeHtml(machineAddress(v)) + '</p></div></div>';
+
+    if (v.pendingKey && v.pendingKey.changed) {
+      html += '<div class="machine-alert"><strong>' + "This PC's identity changed. Confirm only if you reinstalled it." + '</strong>' +
+        '<div>New fingerprint: <span class="mono">' + escapeHtml(v.pendingKey.fingerprint) + '</span></div>' +
+        '<div class="machine-alert-actions"><button class="btn btn-danger btn-sm" id="mach-confirm-key">Confirm new key</button></div></div>';
+    } else if (!v.confirmed) {
+      html += '<div class="machine-alert machine-alert-info"><strong>' + "Confirm this is the PC's key" + '</strong>' +
+        '<div>Fingerprint: <span class="mono">' + escapeHtml(machineFingerprint(v)) + '</span></div>' +
+        '<div class="machine-alert-actions"><button class="btn btn-primary btn-sm" id="mach-confirm-key">Confirm key</button></div></div>';
+    }
+
+    html += '<section class="card machine-section"><div class="card-header"><h3>Overview</h3>' +
+      '<div class="view-actions"><button class="btn btn-secondary btn-sm" id="mach-check"' + (needs ? ' disabled' : '') + '>Check now</button>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-rename">Rename</button></div></div>' +
+      '<div class="machine-facts">' +
+      machineFact('Status', machineBadgeHTML(v)) +
+      machineFact('System', escapeHtml(machineOSText(st))) +
+      machineFact('opencode', machineOpencodeHTML(st)) +
+      machineFact('Last checked', escapeHtml(machineCheckedText(st))) +
+      machineFact('Host key', '<span class="mono">' + escapeHtml(machineFingerprint(v)) + '</span>') +
+      '</div>' +
+      (!needs && !st.online && st.error ? '<p class="setting-note">' + escapeHtml(st.error) + '</p>' : '') +
+      '</section>';
+
+    html += '<div class="machine-soon-grid">' + ['opencode', 'Web UI', 'Usage', 'Terminal'].map(function (t) {
+      return '<section class="card machine-soon"><h3>' + escapeHtml(t) + '</h3><p class="muted">Coming in a later update</p></section>';
+    }).join('') + '</div>';
+
+    html += '<section class="card machine-section"><div class="card-header"><h3>Activity</h3></div>';
+    if (!acts.length) {
+      html += '<p class="muted">Nothing yet.</p>';
+    } else {
+      html += '<ol class="machine-activity">' + acts.map(function (a) {
+        return '<li><span class="machine-act-time">' + escapeHtml(new Date(a.time).toLocaleString()) + '</span> ' +
+          '<strong>' + escapeHtml(a.action) + '</strong> ' +
+          '<span class="badge ' + (a.result === 'ok' ? 'badge-green' : 'badge-red') + '">' + escapeHtml(a.result) + '</span>' +
+          (a.detail ? '<div class="muted">' + escapeHtml(a.detail) + '</div>' : '') + '</li>';
+      }).join('') + '</ol>';
+    }
+    html += '</section>';
+
+    html += '<section class="card machine-section machine-danger"><div class="card-header"><h3>Remove</h3></div>' +
+      '<p class="muted">Forgets this PC in GoProxy. You can also remove GoProxy\'s key from the PC.</p>' +
+      '<button class="btn btn-danger btn-sm" id="mach-remove">Remove PC</button></section>';
+
+    el.innerHTML = html;
+    var c = $('#mach-check', el);
+    if (c) c.addEventListener('click', function () { checkNow(v.id, c); });
+    $('#mach-rename', el).addEventListener('click', function () { openRenameMachine(v); });
+    $('#mach-remove', el).addEventListener('click', function () { openRemoveMachine(v); });
+    var ck = $('#mach-confirm-key', el);
+    if (ck) ck.addEventListener('click', function () { confirmMachineKey(v, ck); });
+  }
+
+  function confirmMachineKey(v, btn) {
+    if (btn) btn.disabled = true;
+    return api.post(machinePath(v.id, '/hostkey'), { fingerprint: machineFingerprint(v) }).then(function () {
+      toast('Key confirmed', 'success');
+      return reloadMachineView();
+    }).catch(function (e) {
+      toast(machineErrText(e, 'Could not confirm the key'), 'error');
+      if (btn) btn.disabled = false;
+    });
+  }
+
+  function openRenameMachine(v) {
+    var body = document.createElement('div');
+    body.innerHTML = machineField('mach-rename-name', 'Name', 'text', v.name, '') +
+      '<div class="machine-dlg-err" id="mach-rename-err" hidden></div>';
+    var dlg = openModal('Rename PC', body, {
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Save',
+          variant: 'btn-primary',
+          onClick: function () {
+            var name = $('#mach-rename-name', body).value.trim();
+            if (!name) { errShow('mach-rename-err', body, 'Give the PC a name.'); return false; }
+            api.patch(machinePath(v.id), { name: name }).then(function () {
+              dlg.close();
+              toast('Renamed', 'success');
+              return reloadMachineView();
+            }).catch(function (e) { errShow('mach-rename-err', body, machineErrText(e, 'Rename failed.')); });
+            return false;
+          }
+        }
+      ]
+    });
+  }
+
+  function openRemoveMachine(v) {
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="confirm-text">' + escapeHtml('Remove ' + v.name + ' from GoProxy?') + '</p>' +
+      '<label class="machine-check"><input type="checkbox" id="mach-rm-key"> <span>' + "Also remove GoProxy's key from the PC" + '</span></label>' +
+      '<p class="setting-note">If the key cannot be removed, the PC stays in GoProxy so you can try again.</p>' +
+      '<div class="machine-dlg-err" id="mach-rm-err" hidden></div>';
+    var dlg = openModal('Remove PC', body, {
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Remove PC',
+          variant: 'btn-danger',
+          onClick: function () {
+            var tick = $('#mach-rm-key', body).checked;
+            api.del(machinePath(v.id), { query: tick ? { removeKey: '1' } : undefined }).then(function () {
+              dlg.close();
+              mach.page = null;
+              mach.list = (mach.list || []).filter(function (x) { return x.id !== v.id; });
+              toast('PC removed', 'success');
+              location.hash = '#/machines';
+            }).catch(function (e) { errShow('mach-rm-err', body, machineErrText(e, 'Remove failed.')); });
+            return false;
+          }
+        }
+      ]
+    });
+  }
+
+  // ---- add dialog: details, fingerprint, access, done ----
+
+  function openAddMachine() {
+    var wrap = document.createElement('div');
+    var dlg = openModal('Add PC', wrap, {});
+    var draft = { id: '', fp: '' };
+
+    function stepDetails() {
+      wrap.innerHTML = '<form id="ap-form" autocomplete="off">' +
+        '<p class="setting-note">Use a Linux or macOS PC on your local network. Windows is not supported yet.</p>' +
+        machineField('ap-name', 'Name', 'text', '', 'Office Mac') +
+        machineField('ap-host', 'Address', 'text', '', '192.168.1.20') +
+        machineField('ap-port', 'SSH port', 'number', '22', '') +
+        machineField('ap-user', 'User', 'text', '', 'login name on the PC') +
+        '<div class="machine-dlg-err" id="ap-err" hidden></div>' +
+        '<div class="modal-footer"><button type="button" class="btn" id="ap-cancel">Cancel</button>' +
+        '<button type="submit" class="btn btn-primary" id="ap-next">Next</button></div></form>';
+      $('#ap-cancel', wrap).addEventListener('click', dlg.close);
+      $('#ap-form', wrap).addEventListener('submit', function (e) {
+        e.preventDefault();
+        var name = $('#ap-name', wrap).value.trim();
+        var host = $('#ap-host', wrap).value.trim();
+        var user = $('#ap-user', wrap).value.trim();
+        var port = parseInt($('#ap-port', wrap).value, 10) || 22;
+        if (!name) return errShow('ap-err', wrap, 'Give the PC a name.');
+        if (!host) return errShow('ap-err', wrap, 'Enter its address.');
+        if (!user) return errShow('ap-err', wrap, 'Enter the user to log in as.');
+        if (port < 1 || port > 65535) return errShow('ap-err', wrap, 'Port must be 1 to 65535.');
+        var next = $('#ap-next', wrap);
+        next.disabled = true;
+        api.post('/api/machines', { name: name, host: host, port: port, user: user }).then(function (res) {
+          draft.id = res.machine.id;
+          draft.fp = machineFingerprint(res.machine);
+          reloadMachineView();
+          stepFingerprint();
+        }).catch(function (err) {
+          next.disabled = false;
+          errShow('ap-err', wrap, machineErrText(err, 'Could not add this PC.'));
+        });
+      });
+    }
+
+    function stepFingerprint() {
+      wrap.innerHTML = '<p>' + "Confirm this is the PC's key: " + '<span class="mono">' + escapeHtml(draft.fp) + '</span></p>' +
+        '<p class="setting-note">Compare it with the fingerprint on the PC, for example with ' +
+        '<code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>. Cancel keeps the PC saved as Not confirmed.</p>' +
+        '<div class="machine-dlg-err" id="ap-err" hidden></div>' +
+        '<div class="modal-footer"><button type="button" class="btn" id="ap-cancel">Cancel</button>' +
+        '<button type="button" class="btn btn-primary" id="ap-confirm">Confirm</button></div>';
+      $('#ap-cancel', wrap).addEventListener('click', function () {
+        toast('Saved as Not confirmed. Confirm it from the PC page.', 'info');
+        reloadMachineView();
+        dlg.close();
+      });
+      $('#ap-confirm', wrap).addEventListener('click', function () {
+        var b = this;
+        b.disabled = true;
+        api.post(machinePath(draft.id, '/hostkey'), { fingerprint: draft.fp }).then(stepAccess).catch(function (err) {
+          b.disabled = false;
+          errShow('ap-err', wrap, machineErrText(err, 'Could not confirm the key.'));
+        });
+      });
+    }
+
+    function stepAccess() {
+      wrap.innerHTML = '<p>How should GoProxy get its key onto the PC?</p>' +
+        '<div class="machine-choice">' +
+        '<div class="radio-card selected" data-how="password"><strong>' + "Use my SSH password once" + '</strong>' +
+        '<div class="muted">GoProxy logs in one time to add its key. The password is not stored.</div></div>' +
+        '<div class="radio-card" data-how="manual"><strong>' + "I'll add GoProxy's key myself" + '</strong>' +
+        '<div class="muted">Run one command on the PC.</div></div></div>' +
+        '<div id="ap-how-body"></div>' +
+        '<div class="machine-dlg-err" id="ap-err" hidden></div>' +
+        '<div class="modal-footer"><button type="button" class="btn" id="ap-cancel">Cancel</button></div>';
+      $('#ap-cancel', wrap).addEventListener('click', function () {
+        toast('Saved as Not confirmed. Add the key later from the PC page.', 'info');
+        reloadMachineView();
+        dlg.close();
+      });
+      $$('.radio-card[data-how]', wrap).forEach(function (card) {
+        card.addEventListener('click', function () {
+          $$('.radio-card[data-how]', wrap).forEach(function (c) { c.classList.toggle('selected', c === card); });
+          showHow(card.getAttribute('data-how'));
+        });
+      });
+      showHow('password');
+    }
+
+    function showHow(how) {
+      errShow('ap-err', wrap, '');
+      var body = $('#ap-how-body', wrap);
+      if (how === 'manual') { showManual(body); return; }
+      body.innerHTML = '<form id="ap-pw-form" autocomplete="off">' +
+        machineField('ap-pw', 'SSH password', 'password', '', '') +
+        '<p class="setting-note">Used once for this install. The field is cleared as soon as it is sent.</p>' +
+        '<div class="modal-footer"><button type="submit" class="btn btn-primary" id="ap-install">Install</button></div></form>';
+      $('#ap-pw-form', wrap).addEventListener('submit', function (e) {
+        e.preventDefault();
+        var pwEl = $('#ap-pw', wrap);
+        var pw = pwEl.value;
+        pwEl.value = '';
+        if (!pw) return errShow('ap-err', wrap, 'Enter the SSH password.');
+        var btn = $('#ap-install', wrap);
+        btn.disabled = true;
+        api.post(machinePath(draft.id, '/install-key'), { password: pw }).then(function () {
+          pw = '';
+          return checkMachine(draft.id).catch(function () { return null; });
+        }).then(stepDone, function (err) {
+          pw = '';
+          btn.disabled = false;
+          errShow('ap-err', wrap, machineErrText(err, 'Install failed.'));
+        });
+      });
+    }
+
+    function showManual(body) {
+      body.innerHTML = '<p class="setting-note">Run this on the PC, in a terminal, as the user you entered:</p>' +
+        '<div class="code-block-wrap"><pre class="code-block" id="ap-cmd">Loading…</pre>' +
+        '<button class="btn btn-secondary btn-sm dl-copy-btn" id="ap-copy">Copy</button></div>' +
+        '<div class="modal-footer"><button type="button" class="btn btn-primary" id="ap-check">Check now</button></div>';
+      api.get('/api/machines/ssh-key').then(function (res) {
+        var cmd = (res && res.command) || '';
+        var pre = $('#ap-cmd', wrap);
+        if (pre) pre.textContent = cmd;
+        var copy = $('#ap-copy', wrap);
+        if (copy) copy.addEventListener('click', function () {
+          copyText(cmd).then(function () { toast('Copied', 'success'); }).catch(function () { toast('Copy failed', 'error'); });
+        });
+      }).catch(function (err) {
+        var pre = $('#ap-cmd', wrap);
+        if (pre) pre.textContent = machineErrText(err, 'Could not load the command.');
+      });
+      $('#ap-check', wrap).addEventListener('click', function () {
+        var b = this;
+        b.disabled = true;
+        checkMachine(draft.id).then(function (st) {
+          if (st.online) return stepDone(st);
+          b.disabled = false;
+          errShow('ap-err', wrap, 'Not reachable yet' + (st.error ? ': ' + st.error : '') + '. Run the command on the PC, then check again.');
+        }).catch(function (err) {
+          b.disabled = false;
+          errShow('ap-err', wrap, machineErrText(err, 'Check failed.'));
+        });
+      });
+    }
+
+    function stepDone(st) {
+      st = st || {};
+      var ok = !!st.online;
+      wrap.innerHTML = '<div class="machine-done"><div class="machine-done-icon">' + icon(ok ? 'check' : 'alert', 28) + '</div>' +
+        '<h3>' + (ok ? 'Connected' : 'Saved, not connected yet') + '</h3>' +
+        '<p>' + (ok ? 'GoProxy reached this PC. Set up opencode on it from its page.' :
+          escapeHtml(st.error || 'GoProxy could not reach this PC yet. Check it later from its page.')) + '</p>' +
+        '<div class="modal-footer"><button type="button" class="btn" id="ap-open">Open PC</button>' +
+        '<button type="button" class="btn btn-primary" id="ap-done">Done</button></div></div>';
+      $('#ap-open', wrap).addEventListener('click', function () {
+        dlg.close();
+        location.hash = '#/machines/' + encodeURIComponent(draft.id);
+      });
+      $('#ap-done', wrap).addEventListener('click', dlg.close);
+      reloadMachineView();
+    }
+
+    stepDetails();
+  }
+
+  state.onMachine = function () { reloadMachineView(); };
+
+  registerView('machines', renderMachinesView);
 
   registerView('statistics', renderStatisticsView);
   registerView('sessions', renderSessionsView);
