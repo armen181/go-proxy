@@ -41,7 +41,18 @@ type User struct {
 	// DeniedModels blocks these models regardless of AllowedModels
 	// (normalized match; denied wins over allowed).
 	DeniedModels []string `json:"deniedModels,omitempty"`
+	// ConsoleTokens are the opencode sign-in credentials (hashes only; never
+	// serialized to the admin API).
+	ConsoleTokens []config.ConsoleToken `json:"-"`
 }
+
+// MaxConsoleTokens caps the sign-in credentials kept per user; the oldest pair
+// is dropped when a new one is issued.
+const MaxConsoleTokens = 8
+
+// ErrInvalidGrant is returned when a console refresh token is unknown, revoked
+// or belongs to a disabled user.
+var ErrInvalidGrant = errors.New("invalid_grant")
 
 // limiter is the in-memory per-user rate-limit state: one minute bucket
 // holding the request count and token count. Only the current minute is kept.
@@ -109,6 +120,7 @@ func (r *Registry) ApplyConfig(cfg *config.Config) {
 			TPM:           u.TPM,
 			AllowedModels: append([]string(nil), u.AllowedModels...),
 			DeniedModels:  append([]string(nil), u.DeniedModels...),
+			ConsoleTokens: append([]config.ConsoleToken(nil), u.ConsoleTokens...),
 		}
 		if t, err := time.Parse(time.RFC3339, u.CreatedAt); err == nil {
 			ru.CreatedAt = t
@@ -116,6 +128,9 @@ func (r *Registry) ApplyConfig(cfg *config.Config) {
 		r.users[u.ID] = ru
 		r.order = append(r.order, u.ID)
 		r.tokenIndex[u.TokenHash] = u.ID
+		for _, ct := range ru.ConsoleTokens {
+			r.tokenIndex[ct.AccessHash] = u.ID
+		}
 	}
 	r.mu.Unlock()
 	r.notify()
@@ -136,6 +151,7 @@ func (r *Registry) ConfigUsers() []config.User {
 				TPM:           u.TPM,
 				AllowedModels: append([]string(nil), u.AllowedModels...),
 				DeniedModels:  append([]string(nil), u.DeniedModels...),
+				ConsoleTokens: append([]config.ConsoleToken(nil), u.ConsoleTokens...),
 			})
 		}
 	}
@@ -276,6 +292,9 @@ func (r *Registry) Delete(id string) error {
 	}
 	delete(r.users, id)
 	delete(r.tokenIndex, u.TokenHash)
+	for _, ct := range u.ConsoleTokens {
+		delete(r.tokenIndex, ct.AccessHash)
+	}
 	delete(r.limits, id)
 	for i, x := range r.order {
 		if x == id {
@@ -466,6 +485,7 @@ func clone(u *User) *User {
 	cp := *u
 	cp.AllowedModels = append([]string(nil), u.AllowedModels...)
 	cp.DeniedModels = append([]string(nil), u.DeniedModels...)
+	cp.ConsoleTokens = append([]config.ConsoleToken(nil), u.ConsoleTokens...)
 	return &cp
 }
 
@@ -480,4 +500,136 @@ func (r *Registry) HasEnabled() bool {
 		}
 	}
 	return false
+}
+
+// AddConsoleToken issues an opencode sign-in credential pair for a user and
+// returns the plaintext access and refresh tokens exactly once. Only their
+// hashes are kept. The newest MaxConsoleTokens pairs are kept.
+func (r *Registry) AddConsoleToken(id, label string) (access, refresh string, err error) {
+	access, err = GenerateToken()
+	if err != nil {
+		return "", "", err
+	}
+	refresh, err = GenerateToken()
+	if err != nil {
+		return "", "", err
+	}
+	r.mu.Lock()
+	u, ok := r.users[id]
+	if !ok {
+		r.mu.Unlock()
+		return "", "", ErrNotFound
+	}
+	r.appendConsoleTokenLocked(u, config.ConsoleToken{
+		AccessHash:  HashToken(access),
+		RefreshHash: HashToken(refresh),
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+		Label:       label,
+	})
+	r.mu.Unlock()
+	r.notify()
+	return access, refresh, nil
+}
+
+// appendConsoleTokenLocked appends a pair and evicts the oldest beyond the
+// cap, keeping the token index in step. Caller holds r.mu for writing.
+func (r *Registry) appendConsoleTokenLocked(u *User, ct config.ConsoleToken) {
+	u.ConsoleTokens = append(u.ConsoleTokens, ct)
+	for len(u.ConsoleTokens) > MaxConsoleTokens {
+		delete(r.tokenIndex, u.ConsoleTokens[0].AccessHash)
+		u.ConsoleTokens = append([]config.ConsoleToken(nil), u.ConsoleTokens[1:]...)
+	}
+	r.tokenIndex[ct.AccessHash] = u.ID
+}
+
+// RefreshConsoleToken exchanges a refresh token for a new access and refresh
+// pair of the same user. Older pairs stay valid. An unknown refresh token, or
+// one whose user is disabled, returns ErrInvalidGrant.
+func (r *Registry) RefreshConsoleToken(refresh string) (access, newRefresh, userID string, err error) {
+	if refresh == "" {
+		return "", "", "", ErrInvalidGrant
+	}
+	hash := HashToken(refresh)
+	access, err = GenerateToken()
+	if err != nil {
+		return "", "", "", err
+	}
+	newRefresh, err = GenerateToken()
+	if err != nil {
+		return "", "", "", err
+	}
+	r.mu.Lock()
+	var (
+		u     *User
+		label string
+	)
+	for _, cand := range r.users {
+		for _, ct := range cand.ConsoleTokens {
+			if ct.RefreshHash == hash {
+				u, label = cand, ct.Label
+				break
+			}
+		}
+		if u != nil {
+			break
+		}
+	}
+	if u == nil || !u.Enabled {
+		r.mu.Unlock()
+		return "", "", "", ErrInvalidGrant
+	}
+	r.appendConsoleTokenLocked(u, config.ConsoleToken{
+		AccessHash:  HashToken(access),
+		RefreshHash: HashToken(newRefresh),
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+		Label:       label,
+	})
+	userID = u.ID
+	r.mu.Unlock()
+	r.notify()
+	return access, newRefresh, userID, nil
+}
+
+// ClearConsoleTokens revokes every opencode sign-in credential of a user.
+// Their access tokens stop authenticating and their refresh tokens return
+// ErrInvalidGrant at once.
+func (r *Registry) ClearConsoleTokens(id string) error {
+	r.mu.Lock()
+	u, ok := r.users[id]
+	if !ok {
+		r.mu.Unlock()
+		return ErrNotFound
+	}
+	for _, ct := range u.ConsoleTokens {
+		delete(r.tokenIndex, ct.AccessHash)
+	}
+	u.ConsoleTokens = nil
+	r.mu.Unlock()
+	r.notify()
+	return nil
+}
+
+// ConsoleTokenCount returns how many opencode sign-in credential pairs a user
+// holds (0 for an unknown user).
+func (r *Registry) ConsoleTokenCount(id string) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if u, ok := r.users[id]; ok {
+		return len(u.ConsoleTokens)
+	}
+	return 0
+}
+
+// FindByName returns the first user (creation order) whose name matches,
+// ignoring case and surrounding spaces.
+func (r *Registry) FindByName(name string) (User, bool) {
+	want := strings.TrimSpace(name)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, id := range r.order {
+		if u := r.users[id]; u != nil && strings.EqualFold(u.Name, want) {
+			return *clone(u), true
+		}
+	}
+	return User{}, false
 }
