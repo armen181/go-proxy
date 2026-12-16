@@ -2440,3 +2440,22 @@ input[type="range"].range::-moz-range-thumb {
   .term-screen, .term-panel.term-full .term-screen { flex: 1 1 auto; height: auto; min-height: 0; }
   .term-keys { display: flex; }
 }
+
+/* Remote PC setup: opencode, Web UI and Usage sections (PC page), checks in the list. */
+.machine-checks { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; }
+.machine-check-item { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.machine-check-item.is-on { color: var(--green); }
+.machine-state { font-size: 14px; margin: 0 0 4px; overflow-wrap: anywhere; }
+.machine-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+.machine-btns .btn:disabled { opacity: .5; cursor: not-allowed; }
+.machine-switch { display: flex; align-items: center; gap: 10px; margin: 12px 0 8px; font-size: 13.5px; cursor: pointer; }
+.machine-switch input:disabled + .track { opacity: .5; }
+.machine-spin { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -2px; border: 2px solid var(--border); border-top-color: var(--primary); border-radius: 50%; animation: spin .7s linear infinite; }
+.machine-job-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.machine-job-log { margin: 10px 0 0; max-height: 240px; overflow: auto; padding: 10px 12px; background: #0F172A; color: #E2E8F0; border-radius: 6px; font: 12px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.machine-pw { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.machine-pw .machine-label { margin: 0; }
+.machine-pw-text { font: 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: var(--surface-2); padding: 4px 8px; border-radius: 6px; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  .machine-btns .btn { min-height: 44px; flex: 1 1 auto; }
+}

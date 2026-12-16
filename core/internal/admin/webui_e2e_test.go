@@ -658,12 +658,44 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"Use my SSH password once",
 		"Also remove GoProxy's key from the PC",
 		"This PC's identity changed. Confirm only if you reinstalled it.",
-		"Coming in a later update",
 		"opencode",
 		"Web UI",
 		"Usage",
 		"Terminal",
 		"web login required",
+		// PC setup options (Task 4): opencode, Web UI and Usage sections.
+		"/actions/",
+		"/webui",
+		"/webui/password",
+		"/jobs/",
+		"/console-revoke",
+		"Not installed",
+		"Installed ",
+		"Connected to GoProxy",
+		"Web UI on",
+		"Install",
+		"Update",
+		"Connect to GoProxy",
+		"Disconnect",
+		"This signs opencode on ",
+		"GoProxy becomes the active one",
+		"The goproxy block in its config file is removed after a backup.",
+		"machine-job-log",
+		"machine-spin",
+		"Off",
+		"On at http://",
+		"Configured but not reachable",
+		"Reachable from the local network",
+		"Apply",
+		"Show password",
+		"New password",
+		"Open",
+		"Anyone with this password can run commands on ",
+		"Revoke sign-in",
+		"Today",
+		"Last 7 days",
+		"Admin password",
+		"Set a new password?",
 		// Browser terminal (Task 3): the button, the ticket and socket paths,
 		// the password re-check, the panel controls and the close texts.
 		"Open terminal",
@@ -705,5 +737,11 @@ func TestWebUIRemotePCs(t *testing.T) {
 	_, stateJS := webUIReq(t, ts, http.MethodGet, "/state.js", nil, "")
 	if !strings.Contains(stateJS, "machine.updated") {
 		t.Fatalf("state.js does not handle machine.updated")
+	}
+	if !strings.Contains(stateJS, "machine.job") {
+		t.Fatalf("state.js does not handle machine.job")
+	}
+	if strings.Contains(appJS, "Coming in a later update") {
+		t.Fatalf("app.js still shows the Coming in a later update placeholder")
 	}
 }

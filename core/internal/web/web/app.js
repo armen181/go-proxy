@@ -2120,7 +2120,8 @@
   // GoProxy reaches over SSH. The API is core/internal/admin/machines.go.
   // ------------------------------------------------------------------
   var MACHINE_RECHECK_MS = 60000;
-  var mach = { list: null, publicKey: '', timer: null, inflight: false, page: null };
+  var mach = { list: null, publicKey: '', timer: null, inflight: false, page: null,
+    job: null, jobTimer: null, revealed: null, usage: null };
 
   function machineIdFromHash() {
     var m = /^#\/?machines\/([^?\/]+)/.exec(location.hash);
@@ -2196,6 +2197,20 @@
   var MACHINE_HEAD = '<div class="machine-head" aria-hidden="true"><span>PC</span><span>Status</span>' +
     '<span>System</span><span>opencode</span><span>Last checked</span><span></span></div>';
 
+  // machineChecksHTML shows the two setup facts under the status badge, once
+  // the PC has been checked.
+  function machineChecksHTML(st) {
+    if (!st.online) return '';
+    return '<div class="machine-checks">' +
+      machineCheck(!!st.connected, 'Connected to GoProxy', 'Not connected to GoProxy') +
+      machineCheck(!!st.webUIOn, 'Web UI on', 'Web UI off') + '</div>';
+  }
+
+  function machineCheck(on, yes, no) {
+    return '<span class="machine-check-item ' + (on ? 'is-on' : 'is-off') + '">' +
+      icon(on ? 'check' : 'x', 12) + ' ' + escapeHtml(on ? yes : no) + '</span>';
+  }
+
   function machineRowHTML(v) {
     var st = v.status || {};
     var needs = machineNeedsKey(v);
@@ -2204,7 +2219,7 @@
     return '<div class="machine-row" role="button" tabindex="0" data-machine="' + escapeHtml(v.id) + '">' +
       '<div class="machine-cell machine-name"><span class="machine-title">' + escapeHtml(v.name) + '</span>' +
         '<span class="machine-addr">' + escapeHtml(machineAddress(v)) + '</span></div>' +
-      '<div class="machine-cell machine-status">' + machineBadgeHTML(v) + err + '</div>' +
+      '<div class="machine-cell machine-status">' + machineBadgeHTML(v) + machineChecksHTML(st) + err + '</div>' +
       '<div class="machine-cell machine-os"><span class="machine-label">System</span>' + escapeHtml(machineOSText(st)) + '</div>' +
       '<div class="machine-cell machine-oc"><span class="machine-label">opencode</span>' + machineOpencodeHTML(st) + '</div>' +
       '<div class="machine-cell machine-checked"><span class="machine-label">Last checked</span>' + escapeHtml(machineCheckedText(st)) + '</div>' +
@@ -2343,6 +2358,8 @@
 
   function renderMachinePage(id) {
     stopMachinesTimer();
+    mach.revealed = null;
+    mach.usage = null;
     viewEl.innerHTML = '<div class="machine-back"><a href="#/machines" class="btn btn-ghost btn-sm">&larr; Remote PCs</a></div>' +
       '<div id="mach-term"></div>' +
       '<div id="mach-page"><div class="setting-sub">Loading…</div></div>';
@@ -2351,6 +2368,7 @@
       var el = $('#mach-page', viewEl);
       if (el) el.innerHTML = '<div class="error-state"><p>' + escapeHtml(machineErrText(e, 'Could not load this PC.')) + '</p></div>';
     });
+    if (mach.job && !mach.job.done) { startJobPoll(); followJob(); }
   }
 
   function paintMachinePage() {
@@ -2388,12 +2406,12 @@
       (!needs && !st.online && st.error ? '<p class="setting-note">' + escapeHtml(st.error) + '</p>' : '') +
       '</section>';
 
-    html += '<div class="machine-soon-grid">' + ['opencode', 'Web UI', 'Usage'].map(function (t) {
-      return '<section class="card machine-soon"><h3>' + escapeHtml(t) + '</h3><p class="muted">Coming in a later update</p></section>';
-    }).join('') +
-      '<section class="card machine-soon"><h3>Terminal</h3><p class="muted">A login shell on this PC, like ssh.</p>' +
-      '<button class="btn btn-secondary btn-sm" id="mach-term-open"' + (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button></section>' +
-      '</div>';
+    html += '<div id="mach-job-holder">' + machJobHTML() + '</div>';
+    html += machOCSectionHTML(v);
+    html += machWebSectionHTML(v);
+    html += machUsageSectionHTML(v);
+    html += '<section class="card machine-section machine-soon"><h3>Terminal</h3><p class="muted">A login shell on this PC, like ssh.</p>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-term-open"' + (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button></section>';
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Activity</h3></div>';
     if (!acts.length) {
@@ -2421,6 +2439,8 @@
     if (ck) ck.addEventListener('click', function () { confirmMachineKey(v, ck); });
     var to = $('#mach-term-open', el);
     if (to) to.addEventListener('click', function () { termOpen(v); });
+    wireMachineSections(v, el);
+    if (!mach.usage || mach.usage.machineId !== v.id) loadMachineUsage(v);
   }
 
   function confirmMachineKey(v, btn) {
@@ -2486,6 +2506,399 @@
       ]
     });
   }
+
+  // ---- PC setup: opencode, Web UI and Usage (Task 4) ----
+  // Actions run as jobs on the API (core/internal/admin/machines.go). mach.job
+  // is the job the page follows; its lines come from GET .../jobs/<id>, and the
+  // machine.job event says when to fetch again. mach.revealed holds a web UI
+  // password the owner asked to see on this page only.
+  var MACHINE_WEBUI_PORT = 49374;
+  var JOB_POLL_MS = 3000;
+
+  // machineUserName is the GoProxy user the connect action creates for a PC.
+  function machineUserName(v) { return 'opencode on ' + v.name; }
+
+  function machineUserFor(v) {
+    var users = (state.data && state.data.users) || [];
+    for (var i = 0; i < users.length; i++) {
+      if (users[i].name === machineUserName(v)) return users[i];
+    }
+    return null;
+  }
+
+  // machineBusy is true while a job on this PC has not ended.
+  function machineBusy(v) {
+    return !!(mach.job && mach.job.machineId === v.id && !mach.job.done);
+  }
+
+  // machineHostPart is the PC's address as a URL host (IPv6 in brackets).
+  function machineHostPart(v) {
+    return v.host.indexOf(':') >= 0 ? '[' + v.host + ']' : v.host;
+  }
+
+  // ---- jobs ----
+
+  // startMachineJob asks the API to run one action and follows the job it
+  // answers with. A second action on the same PC is refused (409).
+  function startMachineJob(v, path, body, label) {
+    if (machineBusy(v)) { toast('Another action is running on this PC.', 'error'); return Promise.resolve(); }
+    return api.post(machinePath(v.id, path), body || {}).then(function (res) {
+      mach.job = { machineId: v.id, jobId: res.jobId, label: label, lines: [], done: false, ok: false, error: '' };
+      paintMachinePage();
+      startJobPoll();
+      followJob();
+    }).catch(function (e) {
+      if (e && e.status === 409) toast('Another action is running on this PC.', 'error');
+      else toast(machineErrText(e, 'Could not start this action.'), 'error');
+    });
+  }
+
+  // followJob reads the current job. Its lines only change the log panel; the
+  // end of the job runs jobFinished once.
+  function followJob() {
+    var j = mach.job;
+    if (!j || j.done) return;
+    api.get(machinePath(j.machineId, '/jobs/' + encodeURIComponent(j.jobId)), { quiet: true }).then(function (res) {
+      if (mach.job !== j || !res || !res.job) return;
+      var wasDone = j.done;
+      j.lines = res.job.lines || [];
+      j.done = !!res.job.done;
+      j.ok = !!res.job.ok;
+      j.error = res.job.error || '';
+      if (j.done && !wasDone) { jobFinished(j); return; }
+      paintJobPanel();
+    }).catch(function () {});
+  }
+
+  // jobFinished tells the owner the result, then re-reads the PC: the action
+  // changed its status (installed, connected, web UI on or off).
+  function jobFinished(j) {
+    stopJobPoll();
+    toast(j.ok ? j.label + ' finished.' : j.label + ' failed' + (j.error ? ': ' + j.error : '.'), j.ok ? 'success' : 'error');
+    mach.usage = null;
+    paintMachinePage();
+    var refreshed = (state.refresh ? state.refresh('live') : Promise.resolve());
+    Promise.resolve(refreshed).catch(function () {}).then(function () {
+      return checkMachine(j.machineId).catch(function () {});
+    }).then(function () {
+      return reloadMachineView();
+    });
+  }
+
+  // The poll is a safety net for a missed machine.job event; it runs only
+  // while the owner has that PC open.
+  function stopJobPoll() {
+    if (mach.jobTimer) { clearInterval(mach.jobTimer); mach.jobTimer = null; }
+  }
+
+  function startJobPoll() {
+    stopJobPoll();
+    mach.jobTimer = setInterval(function () {
+      if (!mach.job || mach.job.done) { stopJobPoll(); return; }
+      if (CURRENT_VIEW !== 'machines' || machineIdFromHash() !== mach.job.machineId) return;
+      followJob();
+    }, JOB_POLL_MS);
+  }
+
+  function machJobHTML() {
+    var j = mach.job;
+    if (!j || !mach.page || j.machineId !== mach.page.id) return '';
+    var status = j.done ?
+      (j.ok ? '<span class="badge badge-green">Done</span>' : '<span class="badge badge-red">Failed</span>') :
+      '<span class="machine-spin" aria-hidden="true"></span><span class="muted">Running…</span>';
+    var text = j.lines.join('\n') || (j.done ? '' : 'Waiting for output…');
+    var err = j.done && !j.ok && j.error ? '<p class="machine-dlg-err">' + escapeHtml(j.error) + '</p>' : '';
+    return '<section class="card machine-section" id="mach-job" aria-live="polite">' +
+      '<div class="card-header machine-job-head"><h3>' + escapeHtml(j.label) + '</h3><span>' + status + '</span></div>' +
+      '<pre class="machine-job-log" aria-label="Job output">' + escapeHtml(text) + '</pre>' + err + '</section>';
+  }
+
+  // paintJobPanel redraws only the log panel, so typing in the page survives.
+  function paintJobPanel() {
+    var h = $('#mach-job-holder', viewEl);
+    if (!h) return;
+    h.innerHTML = machJobHTML();
+    var log = $('.machine-job-log', h);
+    if (log) log.scrollTop = log.scrollHeight;
+  }
+
+  // ---- opencode ----
+
+  function machOpencodeLine(v) {
+    var st = v.status || {};
+    if (!st.online) return st.checked ? 'The PC is offline, so its opencode state is unknown.' : 'Not checked yet.';
+    if (!st.opencodePath) return 'Not installed';
+    if (st.connected) return 'Connected to GoProxy · ' + (st.lastUsed ? 'last used ' + agoText(st.lastUsed) : 'not used yet');
+    return st.opencodeVersion ? 'Installed ' + st.opencodeVersion : 'Installed';
+  }
+
+  function machOCSectionHTML(v) {
+    var st = v.status || {};
+    var installed = !!st.opencodePath;
+    var conn = !!st.connected;
+    var up = !!st.online && !machineNeedsKey(v) && !machineBusy(v);
+    var why = machineNeedsKey(v) ? 'Confirm this PC first' : (machineBusy(v) ? 'Wait for the running job' : '');
+    function btn(id, label, on, variant) {
+      return '<button class="btn ' + (variant || 'btn-secondary') + ' btn-sm" id="' + id + '"' +
+        (on ? '' : ' disabled' + (why ? ' title="' + escapeHtml(why) + '"' : '')) + '>' + escapeHtml(label) + '</button>';
+    }
+    var btns = btn('mach-oc-install', 'Install', up && !installed) +
+      btn('mach-oc-update', 'Update', up && installed) +
+      btn('mach-oc-connect', 'Connect to GoProxy', up && installed && !conn, 'btn-primary') +
+      btn('mach-oc-disconnect', 'Disconnect', up && conn);
+    return '<section class="card machine-section" id="mach-oc"><div class="card-header"><h3>opencode</h3></div>' +
+      '<p class="machine-state">' + escapeHtml(machOpencodeLine(v)) +
+      (st.opencodeUntested ? ' <span class="badge badge-amber">untested version</span>' : '') + '</p>' +
+      '<div class="machine-btns">' + btns + '</div></section>';
+  }
+
+  // confirmConnect asks first: connecting changes which account opencode uses
+  // on that PC and edits its config file.
+  function confirmConnect(v) {
+    confirmDialog('This signs opencode on ' + v.name + ' in to GoProxy. If that opencode is signed in to an OpenCode account, GoProxy becomes the active one. The goproxy block in its config file is removed after a backup.', {
+      title: 'Connect to GoProxy',
+      confirmLabel: 'Connect'
+    }).then(function (ok) {
+      if (ok) startMachineJob(v, '/actions/connect', {}, 'Connect to GoProxy');
+    });
+  }
+
+  function confirmDisconnect(v) {
+    confirmDialog('This signs opencode on ' + v.name + ' out of GoProxy. Its GoProxy sign-in stops working at once.', {
+      title: 'Disconnect from GoProxy',
+      confirmLabel: 'Disconnect',
+      danger: true
+    }).then(function (ok) {
+      if (ok) startMachineJob(v, '/actions/disconnect', {}, 'Disconnect from GoProxy');
+    });
+  }
+
+  // ---- Web UI ----
+
+  // machWebState is the web UI line: Off, On at the URL, or configured but not
+  // reachable from GoProxy.
+  function machWebState(v) {
+    var st = v.status || {};
+    var port = st.webUIPort || MACHINE_WEBUI_PORT;
+    if (st.webUIHost !== '0.0.0.0') return 'Off';
+    if (st.webUIOn) return 'On at http://' + machineHostPart(v) + ':' + port;
+    return 'Configured but not reachable';
+  }
+
+  function machWebSectionHTML(v) {
+    var st = v.status || {};
+    var lan = st.webUIHost === '0.0.0.0';
+    var port = st.webUIPort || MACHINE_WEBUI_PORT;
+    var up = !!st.online && !machineNeedsKey(v) && !machineBusy(v);
+    var dis = up ? '' : ' disabled';
+    var open = lan && st.webUIOn ?
+      '<a class="btn btn-ghost btn-sm" href="http://' + escapeHtml(machineHostPart(v)) + ':' + port +
+      '" target="_blank" rel="noopener">Open</a>' : '';
+    return '<section class="card machine-section" id="mach-web"><div class="card-header"><h3>Web UI</h3></div>' +
+      '<p class="machine-state">' + escapeHtml(machWebState(v)) + '</p>' +
+      '<label class="sess-switch machine-switch"><span class="switch"><input type="checkbox" id="mach-web-lan"' +
+      (lan ? ' checked' : '') + dis + ' aria-label="Reachable from the local network"><span class="track"></span></span>' +
+      '<span>Reachable from the local network</span></label>' +
+      machineField('mach-web-port', 'Port', 'number', String(port), '') +
+      '<div class="machine-dlg-err" id="mach-web-err" hidden></div>' +
+      '<div class="machine-btns">' +
+      '<button class="btn btn-primary btn-sm" id="mach-web-apply"' + dis + '>Apply</button>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-web-show">Show password</button>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-web-new"' + dis + '>New password</button>' + open + '</div>' +
+      '<div id="mach-pw-box">' + machRevealedHTML(v) + '</div>' +
+      '<p class="setting-note">Anyone with this password can run commands on ' + escapeHtml(v.name) + '.</p></section>';
+  }
+
+  function machRevealedHTML(v) {
+    if (!mach.revealed || mach.revealed.machineId !== v.id) return '';
+    return '<div class="machine-pw"><span class="machine-label">Password</span>' +
+      '<code class="machine-pw-text">' + escapeHtml(mach.revealed.password) + '</code>' +
+      '<button class="btn btn-ghost btn-sm" id="mach-pw-hide">Hide</button></div>';
+  }
+
+  function paintRevealed() {
+    var v = mach.page && mach.page.machine;
+    var box = $('#mach-pw-box', viewEl);
+    if (!v || !box) return;
+    box.innerHTML = machRevealedHTML(v);
+    var hide = $('#mach-pw-hide', box);
+    if (hide) hide.addEventListener('click', function () { mach.revealed = null; paintRevealed(); });
+  }
+
+  // applyWebUI starts the web UI job from the form's values. rotate asks for
+  // a new password as well.
+  function applyWebUI(v, rotate) {
+    var port = parseInt($('#mach-web-port', viewEl).value, 10);
+    if (!(port >= 1 && port <= 65535)) {
+      errShow('mach-web-err', viewEl, 'Port must be between 1 and 65535.');
+      return;
+    }
+    errShow('mach-web-err', viewEl, '');
+    var lan = !!$('#mach-web-lan', viewEl).checked;
+    startMachineJob(v, '/webui', { lan: lan, port: port, rotatePassword: !!rotate },
+      rotate ? 'New web UI password' : 'Apply web UI settings');
+  }
+
+  function confirmNewPassword(v) {
+    confirmDialog('Set a new password? The web UI restarts and the old password stops working.', {
+      title: 'New password',
+      confirmLabel: 'Set new password',
+      danger: true
+    }).then(function (ok) {
+      if (ok) applyWebUI(v, true);
+    });
+  }
+
+  // machineRecheck posts to path. When the server wants the admin password
+  // (a web login older than 10 minutes), the same dialog as the terminal asks
+  // for it, then the call is repeated with it.
+  function machineRecheck(v, path, title, onOK) {
+    return api.post(machinePath(v.id, path), {}, { quiet: true }).then(onOK, function (e) {
+      if (e && e.status === 401 && e.data && e.data.error === 'password required') {
+        machineAskAdminPassword(v, title, function (pw) {
+          return api.post(machinePath(v.id, path), { password: pw }, { quiet: true }).then(onOK);
+        });
+        return;
+      }
+      toast(termErrText(e, 'Could not do that.'), 'error');
+    });
+  }
+
+  function machineAskAdminPassword(v, title, submit) {
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="term-pw-hint">Enter the admin password to continue on ' + escapeHtml(v.name) +
+      '. It is asked again after 10 minutes.</p>' +
+      machineField('mach-pw-in', 'Admin password', 'password', '', '') +
+      '<div class="machine-dlg-err" id="mach-pw-err" hidden></div>';
+    var dlg = openModal(title, body, {
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Continue',
+          variant: 'btn-primary',
+          onClick: function () {
+            var pw = $('#mach-pw-in', body).value;
+            if (!pw) { errShow('mach-pw-err', body, 'Enter the admin password.'); return false; }
+            submit(pw).then(function () {
+              dlg.close();
+            }).catch(function (e) {
+              errShow('mach-pw-err', body, termErrText(e, 'Could not check the password.'));
+            });
+            return false;
+          }
+        }
+      ]
+    });
+    var pwIn = $('#mach-pw-in', body);
+    pwIn.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      dlg.overlay.querySelector('.modal-footer .btn-primary').click();
+    });
+    pwIn.focus();
+  }
+
+  // ---- Usage ----
+
+  // loadMachineUsage reads the PC's GoProxy user: today's requests and tokens,
+  // and the last 7 days' cost. It uses the existing per-user statistics.
+  function loadMachineUsage(v) {
+    var id = v.id;
+    var u = machineUserFor(v);
+    if (!u) { mach.usage = { machineId: id, user: null }; return; }
+    mach.usage = { machineId: id, user: u, loading: true };
+    var now = new Date();
+    var midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var todayHours = Math.max(1, Math.ceil((now - midnight) / 3600000));
+    Promise.all([
+      api.get('/api/stats', { query: { hours: todayHours, userId: u.id }, quiet: true }),
+      api.get('/api/stats', { query: { hours: 168, userId: u.id }, quiet: true })
+    ]).then(function (r) {
+      if (!mach.usage || mach.usage.machineId !== id) return;
+      mach.usage = { machineId: id, user: u, today: (r[0] && r[0].stats) || {}, week: (r[1] && r[1].stats) || {} };
+      paintMachinePage();
+    }).catch(function () {
+      if (!mach.usage || mach.usage.machineId !== id) return;
+      mach.usage = { machineId: id, user: u, error: true };
+      paintMachinePage();
+    });
+  }
+
+  function machUsageSectionHTML(v) {
+    var st = v.status || {};
+    var u = machineUserFor(v);
+    var use = mach.usage && mach.usage.machineId === v.id ? mach.usage : null;
+    var body;
+    if (!u) {
+      body = '<p class="muted">No GoProxy user yet. Connect this PC to GoProxy to create one.</p>';
+    } else {
+      var today = use && use.today, week = use && use.week;
+      var todayText = !use || use.loading ? 'Loading…' : use.error ? 'Could not load' :
+        (today.totalRequests || 0).toLocaleString() + ' requests · ' + (today.totalTokens || 0).toLocaleString() + ' tokens';
+      var weekText = !use || use.loading ? 'Loading…' : use.error ? 'Could not load' :
+        usd(week.estimatedCost || 0);
+      body = '<div class="machine-facts">' +
+        machineFact('GoProxy user', escapeHtml(u.name)) +
+        machineFact('opencode sign-ins', String(u.consoleSignins || 0)) +
+        machineFact('Today', escapeHtml(todayText)) +
+        machineFact('Last 7 days', escapeHtml(weekText)) + '</div>';
+    }
+    var up = !!st.online && !machineNeedsKey(v) && !machineBusy(v) && !!st.opencodePath;
+    var revoke = '<button class="btn btn-danger btn-sm" id="mach-usage-revoke"' +
+      (u && u.consoleSignins > 0 ? '' : ' disabled') + '>Revoke sign-in</button>';
+    var reconnect = '<button class="btn btn-secondary btn-sm" id="mach-usage-reconnect"' +
+      (up ? '' : ' disabled') + '>Reconnect</button>';
+    return '<section class="card machine-section" id="mach-usage"><div class="card-header"><h3>Usage</h3></div>' +
+      body + '<div class="machine-btns">' + revoke + reconnect + '</div></section>';
+  }
+
+  function revokeMachineSignin(v) {
+    var u = machineUserFor(v);
+    if (!u) return;
+    confirmDialog('Every opencode PC signed in as ' + u.name + ' stops working at once. They can sign in again with a new approval.', {
+      title: 'Revoke sign-in',
+      confirmLabel: 'Revoke',
+      danger: true
+    }).then(function (ok) {
+      if (!ok) return;
+      return api.post('/api/users/' + encodeURIComponent(u.id) + '/console-revoke').then(function () {
+        toast('opencode sign-ins revoked', 'success');
+        mach.usage = null;
+        return Promise.resolve(state.refresh ? state.refresh('live') : null).catch(function () {})
+          .then(function () { return checkMachine(v.id).catch(function () {}); })
+          .then(function () { return reloadMachineView(); });
+      }).catch(function () {
+        toast('Revoke failed', 'error');
+      });
+    });
+  }
+
+  // wireMachineSections attaches the handlers of the opencode, Web UI and
+  // Usage buttons after the page has been painted.
+  function wireMachineSections(v, el) {
+    function on(id, fn) {
+      var b = $('#' + id, el);
+      if (b) b.addEventListener('click', fn);
+    }
+    on('mach-oc-install', function () { startMachineJob(v, '/actions/install', {}, 'Install opencode'); });
+    on('mach-oc-update', function () { startMachineJob(v, '/actions/update', {}, 'Update opencode'); });
+    on('mach-oc-connect', function () { confirmConnect(v); });
+    on('mach-oc-disconnect', function () { confirmDisconnect(v); });
+    on('mach-web-apply', function () { applyWebUI(v, false); });
+    on('mach-web-new', function () { confirmNewPassword(v); });
+    on('mach-web-show', function () {
+      machineRecheck(v, '/webui/password', 'Show the web UI password', function (res) {
+        if (!res || !res.password) return;
+        mach.revealed = { machineId: v.id, password: res.password };
+        paintRevealed();
+      });
+    });
+    on('mach-usage-revoke', function () { revokeMachineSignin(v); });
+    on('mach-usage-reconnect', function () { confirmConnect(v); });
+    var hide = $('#mach-pw-hide', el);
+    if (hide) hide.addEventListener('click', function () { mach.revealed = null; paintRevealed(); });
+  }
+
 
   // ---- PC terminal: xterm.js over the admin websocket ----
   // The ticket route re-checks the admin password when the web login is older
@@ -2946,6 +3359,9 @@
   }
 
   state.onMachine = function () { reloadMachineView(); };
+  state.onMachineJob = function (ev) {
+    if (ev && mach.job && ev.jobId === mach.job.jobId) followJob();
+  };
 
   registerView('machines', renderMachinesView);
 
