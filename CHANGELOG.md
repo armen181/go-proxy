@@ -12,6 +12,10 @@ Commit subjects are the detailed record: `git log --oneline`.
   OpenCode Go list (for example low, high and max for DeepSeek V4.1 Flash).
 - Every model shows up once in opencode. GoProxy picks the provider and moves to
   the next one when it runs out.
+- **Open terminal** is next to **Check now** in the Remote PCs list. The terminal is
+  now a window over the page: it no longer opens out of view, Full screen covers
+  the whole window, and after a session ends Enter starts a new one.
+- The log of a finished setup job has a **Close** button.
 - Each remote PC has a **Models** section: which models its opencode lists, and
   its default. Setup OpenCode sets the default and starts with just that model.
 

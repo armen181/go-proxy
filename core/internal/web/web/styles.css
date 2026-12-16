@@ -2337,17 +2337,25 @@ input[type="range"].range::-moz-range-thumb {
 }
 
 /* ---- Remote PCs (#machines, #machines/<id>) ---- */
+/* Looks like a terminal, so it stands out from the plain buttons beside it. */
+.btn-term { background: #0F172A; color: #fff; border-color: #0F172A; }
+.btn-term:hover { background: #1E293B; }
 .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
 .machine-head, .machine-row {
   display: grid;
   /* Fixed last column: with "auto" the header (empty) and the rows (a button)
      sized it differently, so the header labels drifted off their columns. */
-  grid-template-columns: minmax(170px, 1.5fr) minmax(120px, 1fr) minmax(120px, 1fr) minmax(130px, 1.1fr) minmax(110px, .9fr) 112px;
+  grid-template-columns: minmax(170px, 1.5fr) minmax(120px, 1fr) minmax(120px, 1fr) minmax(130px, 1.1fr) minmax(110px, .9fr) 226px;
   gap: 12px;
   align-items: center;
 }
 .machine-head { padding: 0 14px; border: 1px solid transparent; font-size: 11.5px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
 .machine-table { display: flex; flex-direction: column; gap: 8px; }
+/* Narrower windows: the two buttons go one above the other. */
+@media (max-width: 1320px) {
+  .machine-head, .machine-row { grid-template-columns: minmax(150px, 1.5fr) minmax(110px, 1fr) minmax(90px, 1fr) minmax(110px, 1.1fr) minmax(80px, .9fr) 116px; }
+  .machine-actions .btn { width: 100%; justify-content: center; }
+}
 .machine-row {
   padding: 12px 14px;
   background: var(--surface);
@@ -2363,7 +2371,7 @@ input[type="range"].range::-moz-range-thumb {
 .machine-title { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .machine-addr { display: block; font-size: 11.5px; color: var(--muted); font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; overflow-wrap: anywhere; }
 .machine-err { font-size: 11.5px; color: var(--red); margin-top: 4px; overflow-wrap: anywhere; }
-.machine-actions { text-align: right; }
+.machine-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .machine-actions .btn:disabled { opacity: .5; cursor: not-allowed; }
 .machine-row .machine-label { display: none; }
 .machine-label { display: block; color: var(--muted); font-size: 12.5px; font-weight: 500; margin-bottom: 2px; }
@@ -2389,9 +2397,6 @@ input[type="range"].range::-moz-range-thumb {
 .machine-alert-info { background: var(--primary-soft); border-color: var(--border); }
 .machine-alert-info strong { color: var(--text); }
 .machine-alert-actions { margin-top: 4px; }
-.machine-soon-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
-.machine-soon h3 { font-size: 14px; margin-bottom: 4px; }
-.machine-soon p { font-size: 12.5px; margin: 0; }
 .machine-activity { list-style: none; margin: 0; padding: 0; }
 .machine-activity li { padding: 8px 0; border-top: 1px solid var(--border); font-size: 13px; overflow-wrap: anywhere; }
 .machine-activity li:first-child { border-top: none; }
@@ -2412,32 +2417,34 @@ input[type="range"].range::-moz-range-thumb {
   .machine-row { grid-template-columns: 1fr 1fr; gap: 10px 12px; }
   .machine-row .machine-label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
   .machine-name, .machine-actions { grid-column: 1 / -1; }
-  .machine-actions { text-align: left; }
-  .machine-actions .btn { width: 100%; min-height: 44px; }
-  .machine-soon-grid { grid-template-columns: 1fr 1fr; }
+  .machine-actions .btn { flex: 1 1 0; min-height: 44px; }
 }
 
 /* ---- PC terminal (Remote PC page, vendored xterm.js) ---- */
-.term-panel { display: flex; flex-direction: column; margin-top: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
-.term-panel.term-full { position: fixed; inset: 0; z-index: 150; margin: 0; border-radius: 0; border: none; }
+.term-overlay { position: fixed; inset: 0; z-index: 800; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(15, 23, 42, .55); }
+.term-panel { display: flex; flex-direction: column; width: 100%; max-width: 1200px; height: 100%; max-height: 820px; background: var(--surface); border-radius: var(--radius); box-shadow: var(--shadow-lift); overflow: hidden; }
+.term-overlay:has(.term-full) { padding: 0; }
+.term-panel.term-full { max-width: none; max-height: none; border-radius: 0; }
 .term-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
 .term-status { font-size: 13px; color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .term-status.term-status-closed { color: var(--red); }
 .term-actions { display: flex; gap: 6px; flex: none; }
-.term-screen { flex: 1 1 auto; min-height: 320px; height: 60vh; padding: 6px; background: #0F172A; }
-.term-panel.term-full .term-screen { height: auto; min-height: 0; flex: 1 1 auto; }
-.term-screen .xterm { height: 100%; }
+.term-screen { flex: 1 1 auto; min-height: 0; background: #0F172A; overflow: hidden; }
+/* The padding sits on .xterm: the fit add-on subtracts it only there. On the
+   holder it cut off the last line and column. */
+.term-screen .xterm { height: 100%; padding: 8px; }
 .term-keys { display: none; gap: 6px; padding: 8px; border-top: 1px solid var(--border); background: var(--surface-2); }
 .term-keys .btn { flex: 1 1 0; min-height: 44px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 .term-keys .btn[aria-pressed="true"] { background: var(--primary); color: #fff; }
 .term-pw-hint { font-size: 13px; color: var(--muted); margin: 0 0 10px; }
 
 @media (max-width: 720px) {
-  .term-panel { position: fixed; inset: 0; z-index: 150; margin: 0; border-radius: 0; border: none; }
+  .term-overlay { padding: 0; }
+  .term-panel { max-width: none; max-height: none; border-radius: 0; }
+  #term-full { display: none; } /* it already fills the screen */
   .term-bar { flex-wrap: wrap; padding: 10px 12px; }
   .term-actions { width: 100%; }
   .term-actions .btn { flex: 1 1 0; min-height: 44px; }
-  .term-screen, .term-panel.term-full .term-screen { flex: 1 1 auto; height: auto; min-height: 0; }
   .term-keys { display: flex; }
 }
 
@@ -2467,6 +2474,7 @@ input[type="range"].range::-moz-range-thumb {
 .machine-switch input:disabled + .track { opacity: .5; }
 .machine-spin { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -2px; border: 2px solid var(--border); border-top-color: var(--primary); border-radius: 50%; animation: spin .7s linear infinite; }
 .machine-job-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.machine-job-state { display: inline-flex; align-items: center; gap: 10px; }
 .machine-job-log { margin: 10px 0 0; max-height: 240px; overflow: auto; padding: 10px 12px; background: #0F172A; color: #E2E8F0; border-radius: 6px; font: 12px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .machine-pw { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .machine-pw .machine-label { margin: 0; }

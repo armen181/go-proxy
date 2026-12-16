@@ -173,7 +173,7 @@
     var render = views[name];
     if (!render) name = 'dashboard';
     CURRENT_VIEW = name;
-    if (term && (name !== 'machines' || machineIdFromHash() !== term.machineId)) termDispose();
+    if (term && location.hash !== term.hash) termDispose();
     // The statistics auto-refresh timer only runs while the view is active.
     if (name !== 'statistics') stopStatsRefresh();
     if (name !== 'sessions') stopSessionsRefresh();
@@ -294,6 +294,7 @@
   // Login / logout flow
   // ------------------------------------------------------------------
   function showLogin() {
+    termDispose();
     appShell.hidden = true;
     loginScreen.hidden = false;
     // Brand glyphs: the login clock and the rail logo are plain <span>s that
@@ -2224,7 +2225,9 @@
       '<div class="machine-cell machine-os"><span class="machine-label">System</span>' + escapeHtml(machineOSText(st)) + '</div>' +
       '<div class="machine-cell machine-oc"><span class="machine-label">opencode</span>' + machineOpencodeHTML(st) + '</div>' +
       '<div class="machine-cell machine-checked"><span class="machine-label">Last checked</span>' + escapeHtml(machineCheckedText(st)) + '</div>' +
-      '<div class="machine-cell machine-actions"><button class="btn btn-secondary btn-sm" data-check="' + escapeHtml(v.id) + '"' +
+      '<div class="machine-cell machine-actions"><button class="btn btn-term btn-sm" data-term="' + escapeHtml(v.id) + '"' +
+        (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+        '<button class="btn btn-secondary btn-sm" data-check="' + escapeHtml(v.id) + '"' +
         (needs ? ' disabled title="Confirm this PC first"' : '') + '>Check now</button></div>' +
       '</div>';
   }
@@ -2242,6 +2245,13 @@
     $$('.machine-row[data-machine]', viewEl).forEach(function (row) {
       row.addEventListener('click', function () {
         location.hash = '#/machines/' + encodeURIComponent(row.getAttribute('data-machine'));
+      });
+    });
+    $$('[data-term]', viewEl).forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var v = (mach.list || []).filter(function (x) { return x.id === btn.getAttribute('data-term'); })[0];
+        if (v) termOpen(v);
       });
     });
     $$('[data-check]', viewEl).forEach(function (btn) {
@@ -2362,9 +2372,7 @@
     mach.revealed = null;
     mach.usage = null;
     viewEl.innerHTML = '<div class="machine-back"><a href="#/machines" class="btn btn-ghost btn-sm">&larr; Remote PCs</a></div>' +
-      '<div id="mach-term"></div>' +
       '<div id="mach-page"><div class="setting-sub">Loading…</div></div>';
-    termAttach();
     loadMachinePage(id).then(paintMachinePage).catch(function (e) {
       var el = $('#mach-page', viewEl);
       if (el) el.innerHTML = '<div class="error-state"><p>' + escapeHtml(machineErrText(e, 'Could not load this PC.')) + '</p></div>';
@@ -2395,7 +2403,8 @@
     }
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Overview</h3>' +
-      '<div class="view-actions"><button class="btn btn-secondary btn-sm" id="mach-check"' + (needs ? ' disabled' : '') + '>Check now</button>' +
+      '<div class="view-actions"><button class="btn btn-term btn-sm" id="mach-term-open"' + (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+      '<button class="btn btn-secondary btn-sm" id="mach-check"' + (needs ? ' disabled' : '') + '>Check now</button>' +
       '<button class="btn btn-secondary btn-sm" id="mach-rename">Rename</button></div></div>' +
       '<div class="machine-facts">' +
       machineFact('Status', machineBadgeHTML(v)) +
@@ -2412,8 +2421,6 @@
     html += '<div id="mach-models-slot"></div>';
     html += machWebSectionHTML(v);
     html += machUsageSectionHTML(v);
-    html += '<section class="card machine-section machine-soon"><h3>Terminal</h3><p class="muted">A login shell on this PC, like ssh.</p>' +
-      '<button class="btn btn-secondary btn-sm" id="mach-term-open"' + (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button></section>';
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Activity</h3></div>';
     if (!acts.length) {
@@ -2437,6 +2444,10 @@
     var focused = mach.models && mach.models.node.contains(document.activeElement) ? document.activeElement : null;
     el.innerHTML = html;
     attachMachModels(v, focused);
+    // One handler on the holder: the panel inside is redrawn while a job runs.
+    $('#mach-job-holder', el).addEventListener('click', function (e) {
+      if (e.target.closest('[data-job-close]')) closeJobPanel();
+    });
     var c = $('#mach-check', el);
     if (c) c.addEventListener('click', function () { checkNow(v.id, c); });
     $('#mach-rename', el).addEventListener('click', function () { openRenameMachine(v); });
@@ -2625,8 +2636,16 @@
     var text = j.lines.join('\n') || (j.done ? '' : 'Waiting for output…');
     var err = j.done && !j.ok && j.error ? '<p class="machine-dlg-err">' + escapeHtml(j.error) + '</p>' : '';
     return '<section class="card machine-section" id="mach-job" aria-live="polite">' +
-      '<div class="card-header machine-job-head"><h3>' + escapeHtml(j.label) + '</h3><span>' + status + '</span></div>' +
+      '<div class="card-header machine-job-head"><h3>' + escapeHtml(j.label) + '</h3><span class="machine-job-state">' + status +
+      (j.done ? '<button class="btn btn-secondary btn-sm" data-job-close>Close</button>' : '') + '</span></div>' +
       '<pre class="machine-job-log" aria-label="Job output">' + escapeHtml(text) + '</pre>' + err + '</section>';
+  }
+
+  // The log of a finished job stays until the owner closes it.
+  function closeJobPanel() {
+    if (!mach.job || !mach.job.done) return;
+    mach.job = null;
+    paintJobPanel();
   }
 
   // paintJobPanel redraws only the log panel, so typing in the page survives.
@@ -3179,11 +3198,12 @@
 
   // termGetTicket gets a one-time ticket. When the server wants the admin
   // password, the dialog asks for it first. Callbacks run only while the
-  // Remote PC page for id is still open.
+  // page it was asked on is still open.
   function termGetTicket(id, addr, size, onTicket, onFail) {
     if (termPending) return;
     termPending = true;
-    function stillHere() { return CURRENT_VIEW === 'machines' && machineIdFromHash() === id; }
+    var hash = location.hash;
+    function stillHere() { return location.hash === hash; }
     termTicket(id, size).then(function (res) {
       termPending = false;
       if (stillHere()) onTicket(res.ticket);
@@ -3199,6 +3219,7 @@
   }
 
   function termAskPassword(id, addr, size, onTicket) {
+    var hash = location.hash;
     var body = document.createElement('div');
     body.innerHTML = '<p class="term-pw-hint">Enter the admin password to open a terminal on ' + escapeHtml(addr) +
       '. It is asked again after 10 minutes.</p>' +
@@ -3215,7 +3236,7 @@
             if (!pw) { errShow('term-pw-err', body, 'Enter the admin password.'); return false; }
             termTicket(id, size, pw).then(function (res) {
               dlg.close();
-              if (CURRENT_VIEW === 'machines' && machineIdFromHash() === id) onTicket(res.ticket);
+              if (location.hash === hash) onTicket(res.ticket);
             }).catch(function (e) {
               errShow('term-pw-err', body, termErrText(e, 'Could not check the password.'));
             });
@@ -3236,7 +3257,8 @@
   // termOpen is the "Open terminal" button: ticket first (dialog if needed),
   // then the panel.
   function termOpen(v) {
-    if (term) { term.panel.scrollIntoView({ block: 'start' }); return; }
+    if (term && term.ws && term.machineId === v.id) { term.xt.focus(); return; }
+    termDispose(); // an ended terminal, or one for another PC
     termGetTicket(v.id, termAddr(v), termGuessSize(), function (ticket) {
       if (term) return;
       var t = termMount(v.id, termAddr(v));
@@ -3244,13 +3266,16 @@
     });
   }
 
-  // termMount builds the panel and the xterm instance in the page's holder.
+  // termMount builds the terminal window. It lies over the page, outside the
+  // view, so redraws, scrolling and the view's animation never touch it.
   function termMount(id, addr) {
-    var holder = $('#mach-term', viewEl);
-    if (!holder) return null;
+    var overlay = document.createElement('div');
+    overlay.className = 'term-overlay';
     var panel = document.createElement('section');
     panel.className = 'term-panel';
-    panel.setAttribute('aria-label', 'Terminal');
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    panel.setAttribute('aria-label', 'Terminal on ' + addr);
     panel.innerHTML = '<div class="term-bar"><span class="term-status" id="term-status"></span>' +
       '<div class="term-actions">' +
       '<button class="btn btn-secondary btn-sm" id="term-reconnect" disabled>Reconnect</button>' +
@@ -3263,14 +3288,15 @@
       '<button class="btn btn-secondary btn-sm" data-key="ctrl" aria-pressed="false">Ctrl</button>' +
       '<button class="btn btn-secondary btn-sm" data-key="up" aria-label="Up arrow">&uarr;</button>' +
       '<button class="btn btn-secondary btn-sm" data-key="down" aria-label="Down arrow">&darr;</button></div>';
-    holder.innerHTML = '';
-    holder.appendChild(panel);
+    overlay.appendChild(panel);
+    document.body.appendChild(overlay);
 
-    var t = { machineId: id, addr: addr, panel: panel, ws: null, ctrl: false, resizeTimer: null, disposed: false };
+    var t = { machineId: id, addr: addr, hash: location.hash, overlay: overlay, panel: panel, ws: null, ctrl: false, resizeTimer: null, disposed: false };
     t.xt = new window.Terminal({
       cursorBlink: true,
       scrollback: 2000,
       fontSize: 13,
+      lineHeight: 1.25,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       theme: { background: '#0F172A' }
     });
@@ -3278,8 +3304,12 @@
     t.xt.loadAddon(t.fit);
     t.xt.open($('#term-screen', panel));
     t.xt.onData(function (s) { termInput(t, s); });
-    t.onWinResize = function () { termFit(t); };
-    window.addEventListener('resize', t.onWinResize);
+    t.sizeWatch = new ResizeObserver(function () { termFit(t); });
+    t.sizeWatch.observe($('#term-screen', panel));
+    // A click beside the text (the bar, the dimmed page) keeps the keyboard here.
+    overlay.addEventListener('click', function (e) {
+      if (!e.target.closest('button')) t.xt.focus();
+    });
 
     $('#term-reconnect', panel).addEventListener('click', function () { termReconnect(t); });
     var full = $('#term-full', panel);
@@ -3302,12 +3332,6 @@
     termStatus(t, 'Connecting to ' + addr + '…', false);
     termFit(t);
     return t;
-  }
-
-  // termAttach moves the open panel into a freshly rendered PC page.
-  function termAttach() {
-    var holder = $('#mach-term', viewEl);
-    if (term && holder) holder.appendChild(term.panel);
   }
 
   function termConnect(t, ticket) {
@@ -3333,6 +3357,7 @@
       if (t.ws !== ws) return;
       t.ws = null;
       termStatus(t, 'Closed: ' + termCloseText(e), true);
+      t.xt.write('\r\n\x1b[0m\x1b[31m' + termCloseText(e) + '.\x1b[0m Press Enter to connect again.\r\n');
       termBtns(t);
     };
   }
@@ -3356,6 +3381,7 @@
     if (t.ws || termPending || term !== t) return;
     termGetTicket(t.machineId, t.addr, { cols: t.xt.cols, rows: t.xt.rows }, function (ticket) {
       if (term !== t) return;
+      t.xt.reset(); // the old session may have left colours or a full-screen program behind
       termConnect(t, ticket);
     }, function () { termBtns(t); });
   }
@@ -3363,6 +3389,10 @@
   // termInput sends keystrokes as binary frames. A sticky Ctrl turns the next
   // single key into its control character.
   function termInput(t, s) {
+    if (!t.ws) {
+      if (s === '\r') termReconnect(t);
+      return;
+    }
     if (t.ctrl) {
       termSetCtrl(t, false);
       if (s.length === 1) {
@@ -3436,12 +3466,12 @@
     term = null;
     t.disposed = true;
     clearTimeout(t.resizeTimer);
-    window.removeEventListener('resize', t.onWinResize);
+    t.sizeWatch.disconnect();
     var ws = t.ws;
     t.ws = null;
     if (ws) { try { ws.close(1000); } catch (e) { /* already closing */ } }
     try { t.xt.dispose(); } catch (e) { /* already disposed */ }
-    if (t.panel.parentNode) t.panel.parentNode.removeChild(t.panel);
+    t.overlay.remove();
   }
 
   // ---- add dialog: details, fingerprint, access, done ----

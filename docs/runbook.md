@@ -406,13 +406,17 @@ changes nothing.
 - **Job log lines are missing.** GoProxy hides any line that looks like it
   contains a password, token or secret. Only the last 100 lines are kept.
 - **The job is still running.** Install and Update can take up to 5 minutes. The
-  page shows the job until it ends. A second action on the same PC is refused
+  page shows the job until it ends, then keeps its log until you press
+  **Close**. A second action on the same PC is refused
   with 409 until then.
 
 ### Terminal
 
-**Open terminal** on a PC's page opens a login shell on that PC in the browser,
-the same as `ssh` would. It needs an online PC with a confirmed host key.
+**Open terminal** (the dark button next to **Check now**, in the list and on a PC's
+page) opens a login shell on that PC in a window over the page, the same as `ssh`
+would. It needs an online PC with a confirmed host key. When the session ends,
+the window says why; press Enter or **Reconnect** to start a new one. Leaving the
+page or signing out closes it.
 
 - **Password re-check.** A web login must have entered the admin password in the
   last 10 minutes. If it has not, the dialog asks for the password once, then the

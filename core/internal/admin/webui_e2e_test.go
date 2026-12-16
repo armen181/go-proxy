@@ -699,6 +699,9 @@ func TestWebUIRemotePCs(t *testing.T) {
 		// Browser terminal (Task 3): the button, the ticket and socket paths,
 		// the password re-check, the panel controls and the close texts.
 		"Open terminal",
+		"data-term=",
+		"Press Enter to connect again",
+		"data-job-close",
 		"Search models",
 		"Default model",
 		"'/models'",
