@@ -29,6 +29,7 @@
     padding-left: max(12px, env(safe-area-inset-left, 0px));
     padding-right: max(12px, env(safe-area-inset-right, 0px));
     padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+    scroll-padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px)); /* what is scrolled to stays above the tab bar */
   }
   /* Behind a dialog or the terminal, the page does not move. */
   body:has(.modal-backdrop) #view,
@@ -408,12 +409,19 @@
   .disc-btn > svg { color: var(--muted); flex: none; }
   .disc-val { margin-left: auto; padding-left: 8px; font-size: 14px; font-weight: 500; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .disc-val:empty { display: none; }
+  .disc-val:empty + .disc-chev { margin-left: auto; }
   .disc-chev { display: inline-flex; flex: none; color: var(--muted); transition: transform 150ms var(--ease); }
   .disc-btn[aria-expanded="true"] .disc-chev { transform: rotate(180deg); }
   .machine-section > .card-header { flex-wrap: wrap; gap: 8px; }
   .machine-section > .card-header > .disc-h { flex: 1 1 100%; }
-  .machine-section .disc-btn { min-height: 44px; padding: 0; font-size: 16px; }
+  .machine-section { margin-top: 10px; padding: 0 16px; }
+  .machine-section > .card-header { margin: 0; padding: 0; }
+  .machine-section > .sec-body { padding: 4px 0 16px; }
+  .machine-section .disc-btn { padding: 8px 0; font-size: 16px; }
   .machine-section .disc-val { display: none; }
+  .machine-section .disc-chev { margin-left: auto; }
+  #mach-webui-slot { display: flex; flex: 1 1 140px; min-width: 0; }
+  #mach-webui-slot .btn { flex: 1; white-space: nowrap; }
   .machine-section > .card-header .view-actions { width: 100%; flex-wrap: wrap; gap: 8px; }
   .machine-section > .card-header .view-actions .btn { min-height: 44px; }
 
@@ -430,7 +438,8 @@
   .setting-control .field-input, .setting-control .field-select, .setting-control .num-input {
     width: 100%; min-width: 0; min-height: 44px; padding: 10px 12px; font-size: 16px;
   }
-  .setting-control .switch { min-width: 52px; min-height: 44px; display: inline-flex; align-items: center; }
+  /* The switch keeps its shape; the invisible input around it takes the tap. */
+  .switch input { inset: -11px -4px; width: calc(100% + 8px); max-width: none; height: calc(100% + 22px); }
   .setting-note, .mono-hint, .setting-sub { font-size: 13px; overflow-wrap: anywhere; }
   .mono-hint { line-height: 1.5; }
   .mono-hint .icon-btn, .setting-row .icon-btn { min-width: 44px; min-height: 44px; }
@@ -440,6 +449,9 @@
   input[type="range"].range { height: 44px; }
   .setting-row > .setting-sub { font-size: 13px; }
   .log-card summary, .machine-more > summary { display: flex; align-items: center; min-height: 44px; font-size: 14px; cursor: pointer; }
+  /* A flex summary loses the browser's own arrow. */
+  .log-card summary::before, .machine-more > summary::before, .peak-sched summary::before { content: "\25B8"; width: 16px; flex: none; color: var(--muted); }
+  .log-card details[open] > summary::before, details.log-card[open] > summary::before, .machine-more[open] > summary::before, .peak-sched[open] > summary::before { content: "\25BE"; }
   .log-tools .btn { min-height: 44px; }
   .log-view { font-size: 12px; }
   .lowwrite-list { font-size: 13px; }
@@ -451,9 +463,11 @@
 
   /* --- Accounts: the drag handle is for the mouse; the menu moves a row --- */
   .drag-handle { display: none; }
-  .account-row { flex-wrap: wrap; align-items: flex-start; gap: 4px 8px; padding: 12px 14px; }
+  /* The three buttons stand beside the name; everything below has the full width. */
+  .account-row { position: relative; align-items: flex-start; padding: 8px 14px 12px; }
   .account-row > .ar-main { flex: 1 1 100%; min-width: 0; }
-  .account-row > .ar-actions { flex: 1 1 100%; justify-content: flex-end; gap: 2px; margin-top: 2px; }
+  .account-row > .ar-actions { position: absolute; top: 4px; right: 4px; gap: 0; }
+  .account-row .ar-name { display: flex; align-items: center; flex: 1 0 100%; min-height: 36px; padding-right: 130px; }
   .ar-title { font-size: 15px; line-height: 1.35; gap: 6px; }
   .ar-title .ar-name { min-width: 0; overflow-wrap: anywhere; }
   .ar-title .chip-state { order: 0; }
@@ -464,7 +478,10 @@
   .ar-sub .dt-sub { font-size: 12px; }
   .ar-control, .ar-tracked, .ar-probe { font-size: 12px; }
   .ar-actions .icon-btn { min-width: 44px; min-height: 44px; }
+  .account-row:has(.kebab-menu:not([hidden])) { z-index: 5; } /* over the rows below it */
   .kebab-menu { min-width: 220px; }
+  /* Room to scroll the last entry above the tab bar. */
+  .kebab-menu:not(.kebab-up)::after { content: ""; position: absolute; top: 100%; left: 0; width: 1px; height: 76px; pointer-events: none; }
   .kebab-item { min-height: 44px; font-size: 15px; }
   .kebab-item:disabled { opacity: .4; cursor: default; }
   .pane-toggle .pane-btn { min-height: 44px; font-size: 14px; }
@@ -484,7 +501,7 @@
 
   /* --- Remote PC page --- */
   .machine-back .btn { min-height: 44px; }
-  .machine-fact { flex-direction: column; align-items: stretch; gap: 2px; font-size: 14px; }
+  .machine-fact { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 8px; font-size: 14px; }
   .machine-fact > span:last-child { text-align: left; }
   .machine-btns .btn { min-height: 44px; }
   .machine-state, .machine-alert, .machine-alert strong { font-size: 14px; overflow-wrap: anywhere; }

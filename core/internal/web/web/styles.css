@@ -1282,6 +1282,7 @@ p { margin: 0; }
   display: flex;
   flex-direction: column;
 }
+.kebab-menu.kebab-up { top: auto; bottom: 100%; }
 .kebab-menu[hidden] { display: none; }
 .kebab-item {
   display: flex;
@@ -2412,7 +2413,7 @@ input[type="range"].range::-moz-range-thumb {
 .machine-addr { display: block; font-size: 11.5px; color: var(--muted); font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; overflow-wrap: anywhere; }
 .machine-err { font-size: 11.5px; color: var(--red); margin-top: 4px; overflow-wrap: anywhere; }
 .machine-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
-.machine-actions .btn:disabled, .machine-actions .btn.is-disabled { opacity: .5; cursor: not-allowed; }
+.machine-actions .btn:disabled, .btn.is-disabled { opacity: .5; cursor: not-allowed; }
 .machine-row .machine-label { display: none; }
 .machine-label { display: block; color: var(--muted); font-size: 12.5px; font-weight: 500; margin-bottom: 2px; }
 .machine-back { margin-bottom: 8px; }

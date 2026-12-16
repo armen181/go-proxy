@@ -4021,6 +4021,7 @@
       var html = accountRow(a, i, preferred);
       var el = rows[i];
       if (el._fp === html) return; // unchanged → keep the node as-is
+      if (el.querySelector('.kebab-menu:not([hidden])')) return; // its menu is open: next time
       el._fp = html;
       var tpl = document.createElement('template');
       tpl.innerHTML = html.trim();
@@ -4773,21 +4774,24 @@
 
     if (!list) return;
 
-    // Row-level icon buttons (delegated — rows re-render on reorder).
+    // Row buttons and menu items, delegated: a live update replaces single
+    // rows (patchAccounts), and listeners on the items would go with them.
     list.addEventListener('click', function (e) {
       var btn = e.target.closest('[data-action]');
-      if (!btn) return;
-      var id = btn.getAttribute('data-id');
-      if (id === null) return; // kebab menu items carry no data-id; handled below
+      var row = btn && btn.closest('.account-row');
+      if (!row) return;
       var action = btn.getAttribute('data-action');
-      var acct = state.accountById(id);
+      var acct = state.accountById(row.getAttribute('data-id'));
       if (!acct) return;
+      if (btn.classList.contains('kebab-item')) closeKebabs();
       if (action === 'vpn') openAccountVPNConfig(acct);
       else if (action === 'reveal') revealKey(acct);
       else if (action === 'kebab') toggleKebab(btn);
       else if (action === 'move-up') moveAccountRow(acct.id, -1);
       else if (action === 'move-down') moveAccountRow(acct.id, 1);
       else if (action === 'edit') openAccountWizard(acct);
+      else if (action === 'probe') runAMRProbe(acct);
+      else if (action === 'od-login') signInForUsage(acct);
       else if (action === 'pause') {
         api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
           state.refreshQuiet();
@@ -4810,47 +4814,6 @@
       }
     });
 
-    // Kebab menu items are wired separately (they are re-rendered with the row).
-    // The move items are handled by the list's delegated click above.
-    $$('.kebab-item', list).forEach(function (item) {
-      item.addEventListener('click', function (e) {
-        var mv = item.getAttribute('data-action');
-        if (mv === 'move-up' || mv === 'move-down') return;
-        e.stopPropagation();
-        var menu = item.closest('.kebab-menu');
-        var btn = menu && menu.previousElementSibling;
-        var id = btn && btn.getAttribute('data-id');
-        var acct = id && state.accountById(id);
-        if (!acct) return;
-        menu.hidden = true;
-        var action = item.getAttribute('data-action');
-        if (action === 'vpn') openAccountVPNConfig(acct);
-        else if (action === 'edit') openAccountWizard(acct);
-        else if (action === 'probe') runAMRProbe(acct);
-        else if (action === 'od-login') signInForUsage(acct);
-        else if (action === 'pause') {
-          api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
-            state.refreshQuiet();
-            toast(acct.enabled ? 'Account paused' : 'Account resumed', 'success');
-          }).catch(function (err) {
-            toast('Update failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-          });
-        } else if (action === 'delete') {
-          confirmDialog('Remove "' + acct.name + '"? This cannot be undone.', {
-            title: 'Delete account?', confirmLabel: 'Delete', danger: true
-          }).then(function (ok) {
-            if (!ok) return;
-            api.del('/api/accounts/' + encodeURIComponent(acct.id)).then(function () {
-              state.refreshQuiet();
-              toast('Account deleted', 'success');
-            }).catch(function (err) {
-              toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-            });
-          });
-        }
-      });
-    });
-
     // Close kebab menus on outside click (global, wired once at boot).
   }
 
@@ -4863,7 +4826,17 @@
     var menu = btn.nextElementSibling;
     var open = menu && !menu.hidden;
     closeKebabs();
-    if (menu) menu.hidden = open;
+    if (!menu) return;
+    menu.hidden = open;
+    menu.classList.remove('kebab-up');
+    if (open) return;
+    // Near the end of the page it opens upwards, so it is not cut off.
+    var bar = $('#tabbar'), barTop = bar ? bar.getBoundingClientRect().top : 0; // 0: not shown
+    var end = Math.min(viewEl.getBoundingClientRect().bottom, barTop || Infinity);
+    var r = menu.getBoundingClientRect();
+    if (r.bottom <= end) return;
+    if (btn.getBoundingClientRect().top - r.height > viewEl.getBoundingClientRect().top) menu.classList.add('kebab-up');
+    else menu.scrollIntoView({ block: 'nearest' }); // no room above either (small phones)
   }
 
   // ------------------------------------------------------------------
@@ -5935,7 +5908,7 @@
       '<p class="view-sub">Core daemon configuration \u2014 changes apply immediately (except the proxy port)</p></div></div>';
     html += '<div class="settings-grid">';
 
-html += '<h3 class="set-group" data-grp="conn">Connection</h3>';
+    html += '<h3 class=\"set-group\" data-grp="conn">Connection</h3>';
     // 1. Proxy
     html += settingsCard('Proxy', 'network', '<div class="setting-row">' +
       '<div class="setting-label">Proxy port' +
@@ -5945,7 +5918,7 @@ html += '<h3 class="set-group" data-grp="conn">Connection</h3>';
       '<div class="mono-hint" id="set-baseurl-hint">&quot;baseURL&quot;: &quot;http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '&quot;' +
       '<button class="icon-btn mono-copy" data-copy="http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '" title="Copy base URL" aria-label="Copy base URL">' + icon('copy', 14) + '</button></div>');
 
-html += '<h3 class="set-group" data-grp="accounts">Accounts and quota</h3>';
+    html += '<h3 class=\"set-group\" data-grp="accounts">Accounts and quota</h3>';
     // 1.5 Global VPN
     var gv = (s.globalVpn && typeof s.globalVpn === 'object') ? s.globalVpn : {};
     var gvHasAuth = !!gv.hasAuth;
@@ -5974,14 +5947,14 @@ html += '<h3 class="set-group" data-grp="accounts">Accounts and quota</h3>';
       '<button class="btn btn-secondary btn-sm" id="set-recheck"><span>' + icon('bolt', 14) + '</span> Re-check quotas</button>' +
       '</div>');
 
-html += '<h3 class="set-group" data-grp="advanced">Advanced</h3>';
+    html += '<h3 class=\"set-group\" data-grp="advanced">Advanced</h3>';
     // 3. Startup
     html += settingsCard('Startup', 'power', settingsSwitchRow('set-autostart', 'Launch at login', 'Linux autostart .desktop entry; on the web this still controls the daemon setting.', s.autostart));
 
     // 4. Notifications
     html += settingsCard('Notifications', 'clock', settingsSwitchRow('set-notifications', 'Desktop notifications', 'Web UI shows in-app toasts; this controls the desktop app.', s.notifications));
 
-html += '<h3 class="set-group" data-grp="storage">Storage</h3>';
+    html += '<h3 class=\"set-group\" data-grp="storage">Storage</h3>';
     // 5. Request capture
     html += settingsCard('Request capture', 'split', settingsSwitchRow('set-capture', 'Capture request bodies', 'Store request bodies locally so they can be replayed. Off keeps the request log content-free.', s.captureBodies) +
       '<div class="setting-row">' +
@@ -6124,7 +6097,7 @@ html += '<h3 class="set-group" data-grp="storage">Storage</h3>';
     // 11d. AI access to Remote PCs (MCP): switch, address, keys. wireMcpCard loads
     // GET /api/mcp and GET /api/machines and fills #set-mcp.
     var mcSec = (typeof s.machineCheckSec === 'number') ? s.machineCheckSec : 60;
-html += '<h3 class="set-group" data-grp="ai">AI access and PCs</h3>';
+    html += '<h3 class=\"set-group\" data-grp="ai">AI access and PCs</h3>';
     html += settingsCard('Remote PCs', 'network', '<div class="setting-row">' +
       '<div class="setting-label">Check Remote PCs' +
       '<span class="setting-sub">How often the open Remote PC pages refresh their status. Checks run only while the tab is visible.</span></div>' +

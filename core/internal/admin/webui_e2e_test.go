@@ -983,7 +983,7 @@ func TestWebUIAlignedCardsAndCheckInterval(t *testing.T) {
 		t.Fatal("the old Open link in the Web UI section must be removed")
 	}
 	_, css := webUIReq(t, ts, http.MethodGet, "/styles.css", nil, "")
-	for _, want := range []string{"subgrid", ".account-bars { margin-top: auto; }", ".machine-actions .btn.is-disabled"} {
+	for _, want := range []string{"subgrid", ".account-bars { margin-top: auto; }", ".btn.is-disabled"} {
 		if !strings.Contains(css, want) {
 			t.Fatalf("styles.css missing %q", want)
 		}

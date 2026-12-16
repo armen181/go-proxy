@@ -23,6 +23,12 @@ Commit subjects are the detailed record: `git log --oneline`.
   while the tab is visible. Automatic checks are marked `auto` and add no activity
   entry.
 
+### Fixed: account menu
+
+- Accounts: Edit, VPN, Pause and Delete in an account's menu did nothing after a
+  live usage update had replaced the row. An open menu stays open over such an
+  update, and it opens upwards near the end of the page.
+
 ### Removed: mirror requests, response cache, webhook alerts
 
 - Removed three features that were unused and off by default: traffic
