@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -30,6 +31,9 @@ type Options struct {
 	AuthorizedKeys []ssh.PublicKey
 }
 
+// WindowSize is a "window-change" request received on a session.
+type WindowSize struct{ Cols, Rows uint32 }
+
 // Server is a loopback SSH server. Exec and shell requests run /bin/sh on the
 // test host with HOME=Home and PATH=Bin:/usr/bin:/bin.
 type Server struct {
@@ -44,6 +48,9 @@ type Server struct {
 	commands []string
 	ln       net.Listener
 	conns    map[net.Conn]struct{}
+
+	windows chan WindowSize
+	ended   chan struct{}
 }
 
 // Start listens on 127.0.0.1 and stops the server when the test ends.
@@ -62,7 +69,14 @@ func Start(t *testing.T, o Options) *Server {
 		t.Fatal(err)
 	}
 
-	s := &Server{Home: home, Bin: bin, password: o.Password, conns: map[net.Conn]struct{}{}}
+	s := &Server{
+		Home:     home,
+		Bin:      bin,
+		password: o.Password,
+		conns:    map[net.Conn]struct{}{},
+		windows:  make(chan WindowSize, 64),
+		ended:    make(chan struct{}, 64),
+	}
 	if err := s.rotate(); err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +119,18 @@ func (s *Server) SetPassword(p string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.password = p
+}
+
+// WindowChanges delivers each window-change request, in order. Events are
+// dropped when the buffer (64) is full.
+func (s *Server) WindowChanges() <-chan WindowSize {
+	return s.windows
+}
+
+// SessionEnded receives one value each time a session channel closes. Events
+// are dropped when the buffer (64) is full.
+func (s *Server) SessionEnded() <-chan struct{} {
+	return s.ended
 }
 
 // Commands returns every exec command string received, in order.
@@ -213,10 +239,25 @@ func (s *Server) handle(nc net.Conn) {
 }
 
 func (s *Server) session(ctx context.Context, ch ssh.Channel, reqs <-chan *ssh.Request) {
-	defer func() { _ = ch.Close() }()
+	defer func() {
+		_ = ch.Close()
+		select {
+		case s.ended <- struct{}{}:
+		default:
+		}
+	}()
 	for req := range reqs {
 		switch req.Type {
-		case "pty-req", "env", "window-change":
+		case "pty-req", "env":
+			reply(req, true)
+		case "window-change":
+			var p struct{ Cols, Rows, Width, Height uint32 }
+			if err := ssh.Unmarshal(req.Payload, &p); err == nil {
+				select {
+				case s.windows <- WindowSize{Cols: p.Cols, Rows: p.Rows}:
+				default:
+				}
+			}
 			reply(req, true)
 		case "exec":
 			var p struct{ Command string }
@@ -228,14 +269,13 @@ func (s *Server) session(ctx context.Context, ch ssh.Channel, reqs <-chan *ssh.R
 			s.commands = append(s.commands, p.Command)
 			s.mu.Unlock()
 			reply(req, true)
-			code := s.run(ctx, ch, []string{"/bin/sh", "-c", p.Command})
+			code := s.run(ctx, ch, ch, []string{"/bin/sh", "-c", p.Command})
 			sendExit(ch, code)
 			return
 		case "shell":
+			// Run in the background so later requests (window-change) are read.
 			reply(req, true)
-			code := s.run(ctx, ch, []string{"/bin/sh", "-i"})
-			sendExit(ch, code)
-			return
+			go s.shell(ctx, ch)
 		default:
 			reply(req, false)
 		}
@@ -252,11 +292,31 @@ func sendExit(ch ssh.Channel, code int) {
 	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(code)}))
 }
 
-func (s *Server) run(ctx context.Context, ch ssh.Channel, argv []string) int {
+// shell runs an interactive /bin/sh. Its stdin is an OS pipe fed from the
+// channel, so the shell's exit ends the session even if the client keeps
+// the channel open.
+func (s *Server) shell(ctx context.Context, ch ssh.Channel) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		sendExit(ch, 255)
+		_ = ch.Close()
+		return
+	}
+	go func() {
+		_, _ = io.Copy(pw, ch)
+		_ = pw.Close()
+	}()
+	code := s.run(ctx, pr, ch, []string{"/bin/sh", "-i"})
+	_ = pr.Close()
+	sendExit(ch, code)
+	_ = ch.Close()
+}
+
+func (s *Server) run(ctx context.Context, stdin io.Reader, ch ssh.Channel, argv []string) int {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = s.Home
 	cmd.Env = []string{"HOME=" + s.Home, "PATH=" + s.Bin + ":/usr/bin:/bin"}
-	cmd.Stdin = ch
+	cmd.Stdin = stdin
 	cmd.Stdout = ch
 	cmd.Stderr = ch.Stderr()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
