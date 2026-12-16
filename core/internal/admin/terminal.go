@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ const (
 
 // termTicket is a one-shot grant to open a terminal on one PC at one size.
 type termTicket struct {
+	session    string // web session that asked for it; "" = operator token
 	machine    string
 	cols, rows int
 	exp        time.Time
@@ -37,7 +39,7 @@ type termTicket struct {
 
 // mintTerminalTicket issues a ticket bound to machine and size, valid for
 // terminalTicketTTL. Expired tickets are pruned on each mint.
-func (s *sessionStore) mintTerminalTicket(machine string, cols, rows int) string {
+func (s *sessionStore) mintTerminalTicket(session, machine string, cols, rows int) string {
 	tok := randomToken(32)
 	if tok == "" {
 		return ""
@@ -50,24 +52,27 @@ func (s *sessionStore) mintTerminalTicket(machine string, cols, rows int) string
 			delete(s.termTickets, t)
 		}
 	}
-	s.termTickets[tok] = termTicket{machine: machine, cols: cols, rows: rows, exp: now.Add(terminalTicketTTL)}
+	s.termTickets[tok] = termTicket{session: session, machine: machine, cols: cols, rows: rows, exp: now.Add(terminalTicketTTL)}
 	return tok
 }
 
 // redeemTerminalTicket consumes a ticket. It is single use whether or not it
 // matches, so a ticket tried against another PC is spent too.
-func (s *sessionStore) redeemTerminalTicket(tok, machine string) (cols, rows int, ok bool) {
+func (s *sessionStore) redeemTerminalTicket(tok, machine string) (session string, cols, rows int, ok bool) {
 	if tok == "" {
-		return 0, 0, false
+		return "", 0, 0, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tk, found := s.termTickets[tok]
 	delete(s.termTickets, tok)
 	if !found || s.now().After(tk.exp) || tk.machine != machine {
-		return 0, 0, false
+		return "", 0, 0, false
 	}
-	return tk.cols, tk.rows, true
+	if _, live := s.sessions[tk.session]; tk.session != "" && !live {
+		return "", 0, 0, false // that login has ended
+	}
+	return tk.session, tk.cols, tk.rows, true
 }
 
 // clampTermSize applies the default 80x24 for unset sizes and limits the rest
@@ -125,7 +130,13 @@ func (s *Server) handleTerminalTicket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cols, rows := clampTermSize(body.Cols, body.Rows)
-	ticket := s.sessions.mintTerminalTicket(id, cols, rows)
+	// Tie the ticket to the web login that asked for it (not to the
+	// operator token), so logout ends it.
+	session := bearer(r.Header.Get("Authorization"))
+	if callerOf(r) == callerOperator {
+		session = ""
+	}
+	ticket := s.sessions.mintTerminalTicket(session, id, cols, rows)
 	if ticket == "" {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ticket allocation failed"})
 		return
@@ -232,7 +243,7 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	cols, rows, ok := s.sessions.redeemTerminalTicket(r.URL.Query().Get("ticket"), id)
+	session, cols, rows, ok := s.sessions.redeemTerminalTicket(r.URL.Query().Get("ticket"), id)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"error": map[string]any{"type": "AuthError", "message": "Invalid or used terminal ticket."},
@@ -250,7 +261,15 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		return // Accept has already answered the request
 	}
 
-	ctx := r.Context()
+	// Cancelled when the browser login that opened this terminal ends.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	untrack, live := s.sessions.trackTerminal(session, cancel)
+	defer untrack()
+	if !live {
+		_ = conn.Close(websocket.StatusPolicyViolation, "login ended")
+		return
+	}
 	client, err := s.opts.Machines.Dial(ctx, id)
 	if err != nil {
 		var hk *sshx.HostKeyError

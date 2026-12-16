@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -184,6 +185,8 @@ func connect(ctx context.Context, ip net.IP, port int, cfg *ssh.ClientConfig) (*
 
 // Run executes script on the PC with "sh -s", so the remote login shell does
 // not matter. Cancelling ctx closes the session.
+// Run ends (and closes the whole connection, so c cannot be used again) when
+// ctx ends or the PC prints more than maxOutput.
 func (c *Client) Run(ctx context.Context, script string) (Result, error) {
 	var stdout, stderr bytes.Buffer
 	exit, err := c.run(ctx, script, &stdout, &stderr)
@@ -213,28 +216,44 @@ type lineWriter struct {
 	onLine func(stderr bool, line string)
 	mu     *sync.Mutex
 	part   []byte
+	cut    bool // the pending line reached maxLine; the rest of it is dropped
 }
 
 func (w *lineWriter) Write(p []byte) (int, error) {
 	w.all.Write(p)
-	w.part = append(w.part, p...)
-	for {
-		i := bytes.IndexByte(w.part, '\n')
+	n := len(p)
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		chunk := p
+		if i >= 0 {
+			chunk = p[:i]
+		}
+		if room := maxLine - len(w.part); room > 0 {
+			w.part = append(w.part, chunk[:min(len(chunk), room)]...)
+		}
+		if len(chunk) > 0 && len(w.part) == maxLine {
+			w.cut = true
+		}
 		if i < 0 {
 			break
 		}
-		line := string(w.part[:i])
-		w.part = w.part[i+1:]
-		w.emit(line)
+		w.flush()
+		p = p[i+1:]
 	}
-	return len(p), nil
+	return n, nil
 }
 
+// flush reports the pending line, marking one that was longer than maxLine.
 func (w *lineWriter) flush() {
-	if len(w.part) > 0 {
-		w.emit(string(w.part))
-		w.part = nil
+	if len(w.part) == 0 && !w.cut {
+		return
 	}
+	line := string(w.part)
+	if w.cut && len(line) == maxLine {
+		line += "…"
+	}
+	w.part, w.cut = w.part[:0], false
+	w.emit(line)
 }
 
 func (w *lineWriter) emit(line string) {
@@ -246,42 +265,86 @@ func (w *lineWriter) emit(line string) {
 // run is the shared "sh -s" session. It returns the exit status, or the
 // context error when ctx ended the session.
 func (c *Client) run(ctx context.Context, script string, stdout, stderr io.Writer) (int, error) {
+	// When the time is up, or the PC floods us, close the whole connection:
+	// closing only the session waits for the PC to answer, and a PC that went
+	// to sleep never does. The client cannot be used after either.
+	stop := context.AfterFunc(ctx, func() { _ = c.c.Close() })
+	defer stop()
+	var tripped atomic.Bool
+	b := &outputBudget{over: func() { tripped.Store(true); _ = c.c.Close() }}
+	b.left.Store(maxOutput)
+	fail := func(err error) (int, error) {
+		if tripped.Load() {
+			return 0, ErrOutputTooLarge
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		return 0, err
+	}
+
 	sess, err := c.c.NewSession()
 	if err != nil {
-		return 0, err
+		return fail(err)
 	}
 	defer func() { _ = sess.Close() }()
 	stdin, err := sess.StdinPipe()
 	if err != nil {
-		return 0, err
+		return fail(err)
 	}
-	sess.Stdout = stdout
-	sess.Stderr = stderr
+	sess.Stdout = &cappedWriter{w: stdout, b: b}
+	sess.Stderr = &cappedWriter{w: stderr, b: b}
 	if err := sess.Start("sh -s"); err != nil {
-		return 0, err
+		return fail(err)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = sess.Close() })
-	defer stop()
 	go func() {
 		_, _ = io.WriteString(stdin, script)
 		_ = stdin.Close()
 	}()
 
 	err = sess.Wait()
-	if err == nil {
+	if err == nil && !tripped.Load() {
 		return 0, nil
 	}
 	var ee *ssh.ExitError
-	if errors.As(err, &ee) {
+	if errors.As(err, &ee) && !tripped.Load() {
 		return ee.ExitStatus(), nil
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return 0, ctxErr
-	}
-	return 0, err
+	return fail(err)
 }
 
-// Close closes the connection.
+// Output limits for one Run or RunStream: a compromised or broken PC must not
+// be able to fill GoProxy's memory.
+const (
+	maxOutput = 4 << 20 // stdout and stderr together
+	maxLine   = 8 << 10 // longer lines are cut
+)
+
+// ErrOutputTooLarge is returned when a command printed more than maxOutput.
+var ErrOutputTooLarge = errors.New("the PC sent too much output")
+
+// outputBudget counts output of one command and calls over once when the
+// total passes the limit.
+type outputBudget struct {
+	left atomic.Int64
+	over func()
+	once sync.Once
+}
+
+// cappedWriter passes output to w while the shared budget lasts.
+type cappedWriter struct {
+	w io.Writer
+	b *outputBudget
+}
+
+func (cw *cappedWriter) Write(p []byte) (int, error) {
+	if cw.b.left.Add(-int64(len(p))) < 0 {
+		cw.b.once.Do(cw.b.over)
+		return 0, ErrOutputTooLarge
+	}
+	return cw.w.Write(p)
+}
+
 func (c *Client) Close() error {
 	return c.c.Close()
 }

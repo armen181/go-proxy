@@ -33,6 +33,7 @@ const (
 	bufSize      = 32 << 10
 	maxMessage   = 64 << 10
 	writeTimeout = 10 * time.Second
+	setupTimeout = 15 * time.Second
 )
 
 // ErrBusy is returned by Serve when the concurrent-terminal limit is reached.
@@ -67,7 +68,8 @@ type endReason struct {
 }
 
 // Serve runs one terminal: the websocket on one side, a PTY shell on client on
-// the other. It closes ws before returning. It returns ErrBusy when the limit
+// the other. It owns both: it closes ws and client before returning (except
+// on ErrBusy, where client is left to the caller). It returns ErrBusy when the limit
 // is reached (ws closes with 4002), and a wrapped error when the SSH session
 // cannot start (ws closes with 4004). Otherwise it returns nil once either side
 // ends.
@@ -89,8 +91,14 @@ func (m *Manager) Serve(ctx context.Context, ws *websocket.Conn, client *ssh.Cli
 	}
 	cols, rows = clampSize(cols, rows)
 
+	// Serve owns the SSH connection from here: closing it is the only way to
+	// end reads and writes on a PC that stopped answering. The same limit
+	// covers a PC that vanishes while the shell is being set up.
+	setupStop := time.AfterFunc(setupTimeout, func() { _ = client.Close() })
 	sess, stdin, stdout, err := startShell(client, cols, rows)
+	setupStop.Stop()
 	if err != nil {
+		_ = client.Close()
 		_ = ws.Close(CloseSSHFailed, "ssh failed")
 		return fmt.Errorf("terminal: %w", err)
 	}
@@ -100,7 +108,10 @@ func (m *Manager) Serve(ctx context.Context, ws *websocket.Conn, client *ssh.Cli
 		h.Opened()
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
+	// The websocket drops the connection (without a close frame) when the
+	// context of a Read ends, so the pumps run on their own context and ctx is
+	// only watched below, which closes politely first.
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
 	activity := make(chan struct{}, 1)
@@ -142,14 +153,15 @@ loop:
 		case <-timer.C:
 			end = endReason{CloseIdle, "idle timeout"}
 			break loop
-		case <-runCtx.Done():
-			end = endReason{websocket.StatusGoingAway, "server shutdown"}
+		case <-ctx.Done():
+			end = endReason{websocket.StatusGoingAway, "session ended"}
 			break loop
 		}
 	}
 
 	// Closing the session unblocks the SSH side; closing the websocket
 	// unblocks its reader. Cancelling then unblocks any pending write.
+	_ = client.Close() // first: a vanished PC never answers a session close
 	_ = sess.Close()
 	_ = ws.Close(end.code, end.reason)
 	cancel()

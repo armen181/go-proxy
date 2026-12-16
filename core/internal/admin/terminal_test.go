@@ -361,3 +361,69 @@ func TestTerminalRefusesForeignOrigin(t *testing.T) {
 		t.Fatalf("foreign origin = %d, want 403", resp.StatusCode)
 	}
 }
+
+// Logging out (and changing the password, which ends every other login) must
+// also end that login's terminals and unused tickets: a shell is the most
+// powerful thing a session can hold.
+func TestLogoutEndsItsTerminals(t *testing.T) {
+	f := newTermFixture(t)
+	id := f.addMachine(t)
+	sess := f.passwordLogin(t)
+	tk := f.mintTicket(t, id, sess, map[string]any{})
+	spare := f.mintTicket(t, id, sess, map[string]any{})
+	opTicket := f.mintTicket(t, id, testToken, map[string]any{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	open := func(ticket string) *websocket.Conn {
+		t.Helper()
+		ws, _, err := websocket.Dial(ctx, f.wsURL(id, ticket), &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{f.ts.URL}}})
+		if err != nil {
+			t.Fatalf("dial terminal: %v", err)
+		}
+		if err := ws.Write(ctx, websocket.MessageBinary, []byte("echo up\n")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ws.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return ws
+	}
+	ws := open(tk)
+	defer ws.CloseNow()
+	opWS := open(opTicket)
+	defer opWS.CloseNow()
+
+	if code, body := f.call(t, http.MethodPost, "/api/auth/logout", sess, nil); code != http.StatusOK && code != http.StatusNoContent {
+		t.Fatalf("logout: %d %v", code, body)
+	}
+	closed := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, err := ws.Read(ctx); err != nil {
+				closed <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-closed:
+		if websocket.CloseStatus(err) == -1 {
+			t.Fatalf("terminal ended without a close frame: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal still open 5 s after logout")
+	}
+	resp, err := http.Get(f.httpURL(id, spare))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("ticket of a logged-out session: %d, want 401", resp.StatusCode)
+	}
+	// The operator token's terminal is not part of that login.
+	if err := opWS.Write(ctx, websocket.MessageBinary, []byte("echo still-here\n")); err != nil {
+		t.Fatalf("operator terminal ended with the other login: %v", err)
+	}
+}

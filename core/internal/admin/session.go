@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -83,6 +84,9 @@ type sessionStore struct {
 	locks    map[string]*lockState
 	tickets  map[string]time.Time // ticket → expiry
 	// termTickets are the one-shot terminal tickets (terminal.go).
+	// terminals are the open terminals of each web session (trackTerminal).
+	terminals   map[string]map[int]context.CancelFunc
+	terminalSeq int
 	termTickets map[string]termTicket
 	kdf         chan struct{} // bounds concurrent password verification
 }
@@ -160,18 +164,70 @@ func (s *sessionStore) valid(token string) bool {
 func (s *sessionStore) destroy(token string) {
 	s.mu.Lock()
 	delete(s.sessions, token)
+	ended := s.takeTerminalsLocked(token)
 	s.mu.Unlock()
+	for _, cancel := range ended {
+		cancel()
+	}
 }
 
 // destroyAllExcept removes every session except keep.
 func (s *sessionStore) destroyAllExcept(keep string) {
 	s.mu.Lock()
+	var ended []context.CancelFunc
 	for tok := range s.sessions {
 		if tok != keep {
 			delete(s.sessions, tok)
+			ended = append(ended, s.takeTerminalsLocked(tok)...)
 		}
 	}
 	s.mu.Unlock()
+	for _, cancel := range ended {
+		cancel()
+	}
+}
+
+// trackTerminal ties an open terminal to the web session that opened it, so
+// logout and a password change end it. The operator token ("") is never
+// tied. It returns false when that session has already ended. untrack must
+// be called when the terminal ends.
+func (s *sessionStore) trackTerminal(session string, cancel context.CancelFunc) (untrack func(), ok bool) {
+	if session == "" {
+		return func() {}, true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, live := s.sessions[session]; !live {
+		return func() {}, false
+	}
+	if s.terminals == nil {
+		s.terminals = map[string]map[int]context.CancelFunc{}
+	}
+	if s.terminals[session] == nil {
+		s.terminals[session] = map[int]context.CancelFunc{}
+	}
+	s.terminalSeq++
+	id := s.terminalSeq
+	s.terminals[session][id] = cancel
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.terminals[session], id)
+		if len(s.terminals[session]) == 0 {
+			delete(s.terminals, session)
+		}
+	}, true
+}
+
+// takeTerminalsLocked removes and returns the cancels of a session's open
+// terminals. s.mu is held; the caller runs them after unlocking.
+func (s *sessionStore) takeTerminalsLocked(session string) []context.CancelFunc {
+	var out []context.CancelFunc
+	for _, c := range s.terminals[session] {
+		out = append(out, c)
+	}
+	delete(s.terminals, session)
+	return out
 }
 
 // markPassword records that the admin password was just entered in token's
