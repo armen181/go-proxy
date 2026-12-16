@@ -205,6 +205,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 				"redactEnabled":        cfg.Settings.RedactEnabled,
 				"redactPatterns":       cfg.Settings.RedactPatterns,
 				"redactReplacement":    cfg.Settings.RedactReplacement,
+				"shrinkImages":         cfg.Settings.ShrinkImages,
 				"adminUsername":        cfg.AdminAuthUsername(),
 			}
 			if cfg.Settings.GlobalVPN != nil {

@@ -35,6 +35,8 @@ func TestValidateRejectsEveryInvalidField(t *testing.T) {
 		{"switch threshold above range", func(c *Config) { c.Settings.SwitchThreshold = 1.01 }, "switchThreshold"},
 		{"negative bodies retention", func(c *Config) { c.Settings.BodiesRetentionHours = -1 }, "bodiesRetentionHours"},
 		{"bodies retention above 30 days", func(c *Config) { c.Settings.BodiesRetentionHours = MaxBodiesRetentionHours + 1 }, "bodiesRetentionHours"},
+		{"shrink images unknown level", func(c *Config) { c.Settings.ShrinkImages = "large" }, "shrinkImages"},
+		{"shrink images wrong case", func(c *Config) { c.Settings.ShrinkImages = "Medium" }, "shrinkImages"},
 		{"proxy port zero", func(c *Config) { c.Settings.ProxyPort = 0 }, "proxyPort"},
 		{"proxy port above 65535", func(c *Config) { c.Settings.ProxyPort = 65536 }, "proxyPort"},
 		{"admin port zero", func(c *Config) { c.Settings.AdminPort = 0 }, "adminPort"},

@@ -263,6 +263,11 @@ type Settings struct {
 	// TOOL_RESULT_AGING_REQUIREMENTS.md). Pointer + omitempty (three-case:
 	// never configured / off / on).
 	ToolResultAging *ToolResultAgingSettings `json:"toolResultAging,omitempty"`
+	// ShrinkImages shrinks the screenshots (base64 images) in forwarded
+	// requests before they are sent: "" (off, the default), "medium" (longest
+	// side 1024 px) or "small" (768 px). Every retry sends the same smaller
+	// body; the captured body keeps the original. See internal/imageshrink.
+	ShrinkImages string `json:"shrinkImages,omitempty"`
 	// TrayEnabled is no longer used: the tray is a separate program
 	// (goproxy-tray) that the daemon never starts. The key is still read and
 	// written so old configs load and save unchanged; nothing reads it.
@@ -1011,6 +1016,11 @@ func (c *Config) Validate() error {
 		if tr.RetentionTTLDays < 0 || tr.RetentionTTLDays > MaxToolResultAgingTTLDays {
 			return fmt.Errorf("toolResultAging.retentionTTLDays %d out of range [%d, %d]", tr.RetentionTTLDays, 0, MaxToolResultAgingTTLDays)
 		}
+	}
+	switch c.Settings.ShrinkImages {
+	case "", "medium", "small":
+	default:
+		return fmt.Errorf("shrinkImages %q not in {\"\", medium, small}", c.Settings.ShrinkImages)
 	}
 	// Global VPN: when enabled, service credentials required
 	if gv := c.Settings.GlobalVPN; gv != nil && gv.Enabled {

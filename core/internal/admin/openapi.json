@@ -4308,6 +4308,11 @@
                   "redactEnabled": {
                     "type": "boolean"
                   },
+                  "shrinkImages": {
+                    "type": "string",
+                    "enum": ["", "medium", "small"],
+                    "description": "Shrink screenshots before they are sent: off (\"\"), medium (longest side 1024 px) or small (768 px). JSON null resets to off."
+                  },
                   "proxyBind": {
                     "type": "string",
                     "description": "Non-loopback values need confirmLanBind:true and a proxyToken or an enabled user."

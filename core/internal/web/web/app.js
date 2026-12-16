@@ -1482,6 +1482,9 @@
       meta.push(tokTxt);
     }
     if (r.estimatedCost) meta.push(FMT.money(r.estimatedCost));
+    if (r.imagesShrunk) {
+      meta.push('Screenshots: ' + r.imagesShrunk + ' shrunk, ' + ((r.imageBytesSaved || 0) / 1e6).toFixed(1) + ' MB saved');
+    }
     html += ' <span class="dlg-meta">\u00b7 ' + meta.map(escapeHtml).join(' \u00b7 ') + '</span>';
     if (r.error) html += '<div class="dlg-err">' + escapeHtml(r.error) + '</div>';
     row.innerHTML = html;
@@ -6036,6 +6039,15 @@
       '<div class="mono-hint" id="set-baseurl-hint">&quot;baseURL&quot;: &quot;http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '&quot;' +
       '<button class="icon-btn mono-copy" data-copy="http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '" title="Copy base URL" aria-label="Copy base URL">' + icon('copy', 14) + '</button></div>');
 
+    // Screenshots (Connection group on phones): shrink images before they are
+    // sent. settings.shrinkImages: "" off, "medium" 1024 px, "small" 768 px.
+    var shrinkMode = (s.shrinkImages === 'medium' || s.shrinkImages === 'small') ? s.shrinkImages : '';
+    html += settingsCard('Screenshots', 'eye', '<div class="setting-row">' +
+      '<div class="setting-label">Shrink screenshots before sending' +
+      '<span class="setting-sub">opencode sends all earlier screenshots again with every step. Smaller ones upload faster; the model sees less fine detail.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-shrink-images">' +
+      shrinkOptions(shrinkMode) + '</select></div></div></div>');
+
     html += '<h3 class=\"set-group\" data-grp="accounts">Accounts and quota</h3>';
     // 1.5 Global VPN
     var gv = (s.globalVpn && typeof s.globalVpn === 'object') ? s.globalVpn : {};
@@ -6259,6 +6271,7 @@
       'set:vision-bridge': onOff(vb.enabled),
       'set:tool-result-aging': onOff(ta.enabled),
       'set:low-write-mode-sd-card': onOff(lw.enabled),
+      'set:screenshots': shrinkLabel(shrinkMode),
       'set:remote-pcs': machineCheckChoices(mcSec).filter(function (o) { return o.v === mcSec; })[0].label
     });
     wireSettingsView(d);
@@ -6735,6 +6748,17 @@
     }, function () { /* the list still works without this line */ });
   }
 
+  // shrinkOptions and shrinkLabel: the choices of "Shrink screenshots before
+  // sending" (settings.shrinkImages) and the short text of the closed row.
+  function shrinkOptions(mode) {
+    return [['', 'Off'], ['medium', 'To 1024 px (about 40% of the size)'], ['small', 'To 768 px (about 25% of the size)']]
+      .map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === mode ? ' selected' : '') + '>' + escapeHtml(o[1]) + '</option>'; })
+      .join('');
+  }
+  function shrinkLabel(mode) {
+    return mode === 'medium' ? '1024 px' : mode === 'small' ? '768 px' : 'Off';
+  }
+
   // settingsCard wraps a section title + body in a card.
   function settingsCard(title, iconName, body) {
     return '<div class="settings-card">' +
@@ -6869,6 +6893,11 @@
     }
 
     // --- poll interval ---
+    var shrinkSel = $('#set-shrink-images');
+    if (shrinkSel) shrinkSel.addEventListener('change', function () {
+      saveSettings({ shrinkImages: shrinkSel.value });
+    });
+
     var pollSel = $('#set-poll-interval');
     if (pollSel) pollSel.addEventListener('change', function () {
       var v = parseInt(pollSel.value, 10);

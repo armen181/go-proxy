@@ -20,6 +20,19 @@ Commit subjects are the detailed record: `git log --oneline`.
 - The PC detail shows `headerTimeoutSec` and `headerTimeoutEffectiveSec`;
   `GET /api/settings` shows the general value.
 
+### Screenshots: shrink before sending (off by default)
+
+- New setting `settings.shrinkImages` (`""` off, `"medium"` to 1024 px, `"small"` to
+  768 px), in Settings under "Screenshots" (on phones in the Connection group). It
+  shrinks the base64 screenshots of a request before the account is picked, so every
+  retry sends the smaller body. The captured body keeps the originals.
+- The shrink is JPEG quality 60, area-averaged, transparency on white, never
+  enlarged, used only when at least 10 % smaller. Deterministic output keeps the
+  provider's prompt cache working. Images above 20 million pixels and anything that
+  does not decode are left as they are.
+- Results are cached in memory by SHA-256 (at most 32 MB). Requests record
+  `imagesShrunk` and `imageBytesSaved`.
+
 ### Web UI: aligned account cards and Remote PC checks
 
 - Dashboard account cards keep the same six parts in the same order (head, key,

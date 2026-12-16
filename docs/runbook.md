@@ -591,6 +591,26 @@ To put GoProxy on the home screen: in Chrome on Android use the menu, "Add to Ho
 screen"; in Safari on iPhone use the Share button, "Add to Home Screen". It then opens
 without browser bars, with the GoProxy icon.
 
+## 4d. Screenshots: shrink before sending
+
+opencode sends every earlier screenshot again with each step, so a long session
+uploads 15 to 18 MB per step. **Settings → Screenshots → Shrink screenshots before
+sending** makes them smaller before GoProxy sends them: "To 1024 px" (longest side,
+about 40 % of the size) or "To 768 px" (about 25 %). Off is the default. The same
+API: `PUT /api/settings {"shrinkImages":"medium"}` ("small", or `""`/`null` for off).
+
+- Applies at once, to every retry and failover of a request. The captured request
+  body (Inspect, Replay) keeps the original screenshots.
+- Only base64 images in chat, Responses and Anthropic shapes are changed. A result
+  is used only when it is at least 10 % smaller. Remote image URLs are never fetched.
+- Results are kept in memory (at most 32 MB, least recently used first), so the same
+  screenshot costs nothing on the next step, and the bytes stay the same for the
+  provider's prompt cache.
+- The request list shows `Screenshots: N shrunk, X MB saved` for a changed request.
+  The daemon log gets one line per changed request: count, image bytes before and
+  after, time, model. No image content or file names are logged.
+- The model sees less fine detail; keep it off when small text in screenshots matters.
+
 ## 5. Smoke test after a deploy
 
 Run these after `./goproxy.sh restart` (or after updating the unit). Use your own
