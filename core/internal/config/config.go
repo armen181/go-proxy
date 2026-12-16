@@ -523,6 +523,16 @@ type Machine struct {
 	User    string `json:"user"`
 	HostKey string `json:"hostKey,omitempty"`
 	AddedAt string `json:"addedAt"`
+	// ConsoleUserID is the GoProxy user that opencode on this PC signs in as.
+	ConsoleUserID string `json:"consoleUserID,omitempty"`
+	// WebUIPassword is the opencode web UI password last set by GoProxy. It
+	// is never sent to the UI.
+	WebUIPassword string `json:"webUIPassword,omitempty"`
+	// WebUILAN is true when GoProxy set the web UI to listen on the LAN.
+	WebUILAN bool `json:"webUILAN,omitempty"`
+	// WebUIPort is the port GoProxy last set for the web UI (0 = opencode's
+	// default).
+	WebUIPort int `json:"webUIPort,omitempty"`
 }
 
 // SSHIdentity is GoProxy's own SSH key, used to log in to remote PCs.
