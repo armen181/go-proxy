@@ -2,7 +2,181 @@
    One section per area; see docs/superpowers/specs/2026-12-16-mobile-web-ui-design.md. */
 
 /* ==== M1: shell and basics ==== */
+/* Phone breakpoint (docs/superpowers/specs/2026-12-16-mobile-web-ui-design.md).
+   Desktop never sees these rules. */
 
+.tabbar { display: none; }
+
+@keyframes sheetUp {
+  from { opacity: 0; transform: translateY(32px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (max-width: 720px), (max-height: 500px) and (pointer: coarse) {
+  /* --- viewport: notch and home bar --- */
+  html { -webkit-text-size-adjust: 100%; }
+  body { overscroll-behavior: none; }
+  #app-shell { height: 100vh; height: 100dvh; }
+  #topbar {
+    height: calc(52px + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-left: max(10px, env(safe-area-inset-left, 0px));
+    padding-right: max(10px, env(safe-area-inset-right, 0px));
+  }
+  #nav-rail { padding-top: env(safe-area-inset-top, 0px); }
+  #view {
+    overscroll-behavior: contain;
+    padding-left: max(12px, env(safe-area-inset-left, 0px));
+    padding-right: max(12px, env(safe-area-inset-right, 0px));
+    padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+  }
+  /* Behind a dialog or the terminal, the page does not move. */
+  body:has(.modal-backdrop) #view,
+  body:has(.term-overlay) #view { overflow: hidden; }
+  a, button, [role="button"], label, summary, select { -webkit-tap-highlight-color: transparent; }
+
+  /* --- tap targets and text --- */
+  .btn:hover { transform: none; }
+  .btn, .btn-sm {
+    min-height: 44px;
+    justify-content: center;
+    text-align: center;
+  }
+  .btn-sm { font-size: 14px; }
+  .icon-btn, .nav-toggle, #recheck-btn { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
+  #recheck-btn { width: 44px; }
+  /* #app-shell in front: some pages set their own fields smaller (13 px). */
+  #app-shell .field-input, #app-shell .field-select, #app-shell .field-textarea { font-size: 16px; }
+  #login-screen .field-input { font-size: 16px; }
+  .field-input, .field-select, .field-textarea { min-height: 44px; }
+  .field-textarea { min-height: 88px; }
+  /* Links and small buttons keep their look; the touch area is an overlay. */
+  .btn-link, .routing-link, .sess-info { position: relative; }
+  .btn-link::after, .routing-link::after, .sess-info::after {
+    content: "";
+    position: absolute;
+    left: 50%; top: 50%;
+    width: max(100%, 44px);
+    height: max(100%, 44px);
+    transform: translate(-50%, -50%);
+  }
+  /* Text at least 12 px (these are the small labels of the audit). */
+  #app-shell :is(.badge, .tiny, .tracked-label, .st-pill, .today-label, .win-pct, .win-reset,
+  .machine-label, .machine-addr, .mm-sub, .bars-label, .kpi-sub, .st-sub, .num,
+  .tier-chip, .pm-id, .pl-tok-k, .backup-sub, .oc-col, .log-view, .scrape-snippet) { font-size: 12px; }
+
+  /* Page title: the top bar shows the same title, so the view's heading goes
+     when it is the same text. A longer heading (a PC's name) stays, smaller. */
+  #view.title-dup .view-header > div:first-child:not(:has(> :not(h2):not(.view-sub))) { display: none; }
+  #view .view-header h2 { font-size: 17px; }
+
+  /* --- bottom tab bar --- */
+  .tabbar {
+    display: flex;
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    z-index: 700;
+    height: calc(60px + env(safe-area-inset-bottom, 0px));
+    padding: 4px max(4px, env(safe-area-inset-right, 0px)) env(safe-area-inset-bottom, 0px) max(4px, env(safe-area-inset-left, 0px));
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+  }
+  .tab-item {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 4px 2px;
+    margin: 0;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .tab-icon { display: inline-flex; }
+  .tab-icon svg { display: block; }
+  .tab-label {
+    max-width: 100%;
+    font-size: 12px;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tab-item.active, .tab-item[aria-current="page"] { color: var(--primary); font-weight: 600; }
+  .tab-item.active::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 28%; right: 28%;
+    height: 3px;
+    border-radius: 0 0 3px 3px;
+    background: var(--primary);
+  }
+  /* Hidden while the terminal is open and while a field has the keyboard. */
+  #app-shell.kbd-open .tabbar,
+  body:has(.term-overlay) .tabbar { display: none; }
+  #toast-stack { left: 12px; right: 12px; bottom: calc(76px + env(safe-area-inset-bottom, 0px)); align-items: stretch; }
+
+  /* --- dialogs as sheets from the bottom --- */
+  .modal-backdrop {
+    align-items: flex-end;
+    padding-bottom: var(--kb, 0px);
+  }
+  .modal {
+    width: 100%;
+    max-width: none;
+    height: auto; /* styles.css makes dialogs full screen at 768 px: undo that */
+    max-height: 92vh;
+    max-height: min(92dvh, calc(var(--vvh, 100dvh) * .92));
+    min-height: 0;
+    border-radius: 16px 16px 0 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    animation: sheetUp 200ms var(--ease) both;
+  }
+  .modal-header { flex: none; padding: 14px 16px; }
+  .modal-body { flex: 1 1 auto; min-height: 0; padding: 16px; overscroll-behavior: contain; }
+  .modal-footer { flex: none; padding: 12px 16px calc(12px); gap: 8px; }
+  .modal-footer .btn { flex: 1 1 0; min-width: 0; }
+  /* Some dialogs put their button row inside the body: it sticks to the bottom
+     of the scrolling body, so the buttons stay in view. */
+  .modal-body .modal-footer {
+    position: sticky;
+    bottom: 0;
+    margin: 12px -16px -16px;
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+    z-index: 1;
+  }
+  .modal-footer .btn:only-child { flex: 0 0 auto; }
+
+  /* --- terminal: the window is the visible height above the keyboard --- */
+  .term-overlay {
+    top: var(--vvt, 0px);
+    bottom: auto;
+    height: var(--vvh, 100dvh);
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px);
+  }
+  .term-panel { max-width: none; max-height: none; border-radius: 0; }
+  #term-full { display: none; } /* the terminal already fills the screen */
+  .term-keys {
+    display: flex;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    flex-wrap: nowrap;
+    gap: 4px;
+    padding: 6px max(6px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(6px, env(safe-area-inset-left, 0px));
+  }
+  .term-keys::-webkit-scrollbar { display: none; }
+  .term-keys .btn { flex: 1 0 auto; min-width: 44px; min-height: 44px; padding: 0 8px; font-size: 13px; }
+}
 /* ==== end M1 ==== */
 
 /* ==== M2: statistics, models, sessions, dashboard ==== */

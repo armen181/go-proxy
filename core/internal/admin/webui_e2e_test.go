@@ -848,3 +848,56 @@ func TestWebUILowWriteAndLogCards(t *testing.T) {
 		t.Fatal("styles.css missing the low-write or log rules")
 	}
 }
+
+// TestWebUIPhoneMarkers guards the phone layout (mobile.css, the tab bar, the
+// sheets, the terminal keys and the home-screen links) against silent drops:
+// each marker is a piece the browser checks depend on.
+func TestWebUIPhoneMarkers(t *testing.T) {
+	_, ts := buildWebUITestServer(t)
+	_, page := webUIReq(t, ts, http.MethodGet, "/", nil, "")
+	for _, want := range []string{
+		`viewport-fit=cover`,
+		`name="theme-color"`,
+		`rel="manifest" href="/manifest.webmanifest`,
+		`rel="apple-touch-icon"`,
+		`<nav class="tabbar" id="tabbar" aria-label="Main">`,
+		`id="tab-more"`,
+		`Lockout: 5 failed attempts within 15 min`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("index.html missing %q", want)
+		}
+	}
+	_, css := webUIReq(t, ts, http.MethodGet, "/mobile.css", nil, "")
+	for _, want := range []string{
+		"@media (max-width: 720px), (max-height: 500px) and (pointer: coarse)",
+		"env(safe-area-inset-bottom",
+		".tabbar {",
+		"#app-shell.kbd-open .tabbar",
+		"--vvh",
+		"sheetUp",
+		"/* ==== M1: shell and basics ==== */",
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("mobile.css missing %q", want)
+		}
+	}
+	_, appJS := webUIReq(t, ts, http.MethodGet, "/app.js", nil, "")
+	for _, want := range []string{
+		"syncVisualViewport",
+		"setProperty('--vvh'",
+		"MORE_VIEWS",
+		"aria-current",
+		"termPaste(t)",
+		"data-key=\"ctrlc\"",
+		"TERM_KEYS_APP = { up: '\\x1bOA', down: '\\x1bOB', right: '\\x1bOC', left: '\\x1bOD' }",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+	resp, _ := webUIReq(t, ts, http.MethodGet, "/manifest.webmanifest", nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/manifest+json") {
+		t.Fatalf("manifest = %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+}

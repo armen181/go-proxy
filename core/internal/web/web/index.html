@@ -2,8 +2,12 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1565C0">
+<meta name="mobile-web-app-capable" content="yes">
 <title>GoProxy</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <link rel="stylesheet" href="/styles.css">
 <link rel="stylesheet" href="/mobile.css">
 <link rel="stylesheet" href="vendor/xterm/xterm.css">
@@ -19,17 +23,17 @@
     <p class="login-sub">Sign in with your username and password</p>
     <form id="login-form" autocomplete="off">
       <div class="field">
-        <input type="text" id="login-username" class="field-input" placeholder="Username" autocomplete="username" required>
+        <input type="text" id="login-username" class="field-input" placeholder="Username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next" required>
       </div>
       <div class="field">
-        <input type="password" id="login-password" class="field-input" placeholder="Password" autocomplete="current-password" required>
+        <input type="password" id="login-password" class="field-input" placeholder="Password" autocomplete="current-password" autocapitalize="none" autocorrect="off" enterkeyhint="go" required>
       </div>
       <div class="login-error" id="login-error" hidden></div>
       <button type="submit" class="btn btn-primary btn-block" id="login-submit">
         <span class="btn-label">Sign in</span>
       </button>
     </form>
-    <p class="login-hint">Lockout: 3 failed attempts &mdash; 10 min block</p>
+    <p class="login-hint">Lockout: 5 failed attempts within 15 min block sign-in for 15 min</p>
   </div>
 </div>
 
@@ -110,6 +114,30 @@
     </header>
     <main id="view"></main>
   </div>
+
+  <!-- Phone only (mobile.css): bottom tab bar. "More" opens the drawer above. -->
+  <nav class="tabbar" id="tabbar" aria-label="Main">
+    <a class="tab-item" href="#/dashboard" data-view="dashboard">
+      <span class="tab-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>
+      <span class="tab-label">Dashboard</span>
+    </a>
+    <a class="tab-item" href="#/sessions" data-view="sessions">
+      <span class="tab-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg></span>
+      <span class="tab-label">Sessions</span>
+    </a>
+    <a class="tab-item" href="#/statistics" data-view="statistics">
+      <span class="tab-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M22 20H2"/></svg></span>
+      <span class="tab-label">Statistics</span>
+    </a>
+    <a class="tab-item" href="#/machines" data-view="machines">
+      <span class="tab-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="19" height="13" rx="2"/><path d="M8 21h8M12 16.5V21"/></svg></span>
+      <span class="tab-label">Remote PCs</span>
+    </a>
+    <button type="button" class="tab-item" id="tab-more" aria-expanded="false" aria-controls="nav-rail">
+      <span class="tab-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg></span>
+      <span class="tab-label">More</span>
+    </button>
+  </nav>
 </div>
 
 <div id="toast-stack"></div>
