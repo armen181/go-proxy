@@ -664,9 +664,41 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"Usage",
 		"Terminal",
 		"web login required",
+		// Browser terminal (Task 3): the button, the ticket and socket paths,
+		// the password re-check, the panel controls and the close texts.
+		"Open terminal",
+		"/terminal-ticket",
+		"/terminal",
+		"?ticket=",
+		"password required",
+		"Admin password",
+		"Full screen",
+		"Reconnect",
+		"Connected to ",
+		"Closed: ",
+		"Shell exited",
+		"Closed after 30 minutes idle",
+		"Too many terminals open (4 max)",
+		"Couldn't connect",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("app.js missing %q", want)
+		}
+	}
+
+	for _, want := range []string{
+		`href="vendor/xterm/xterm.css"`,
+		`src="vendor/xterm/xterm.js"`,
+		`src="vendor/xterm/addon-fit.js"`,
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Fatalf("index.html missing %s", want)
+		}
+	}
+	for _, path := range []string{"/vendor/xterm/xterm.js", "/vendor/xterm/addon-fit.js", "/vendor/xterm/xterm.css"} {
+		resp, body := webUIReq(t, ts, http.MethodGet, path, nil, "")
+		if resp.StatusCode != http.StatusOK || len(body) == 0 {
+			t.Fatalf("GET %s = %d, %d bytes", path, resp.StatusCode, len(body))
 		}
 	}
 

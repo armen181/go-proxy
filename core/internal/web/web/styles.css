@@ -2416,3 +2416,27 @@ input[type="range"].range::-moz-range-thumb {
   .machine-actions .btn { width: 100%; min-height: 44px; }
   .machine-soon-grid { grid-template-columns: 1fr 1fr; }
 }
+
+/* ---- PC terminal (Remote PC page, vendored xterm.js) ---- */
+.term-panel { display: flex; flex-direction: column; margin-top: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
+.term-panel.term-full { position: fixed; inset: 0; z-index: 150; margin: 0; border-radius: 0; border: none; }
+.term-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.term-status { font-size: 13px; color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-status.term-status-closed { color: var(--red); }
+.term-actions { display: flex; gap: 6px; flex: none; }
+.term-screen { flex: 1 1 auto; min-height: 320px; height: 60vh; padding: 6px; background: #0F172A; }
+.term-panel.term-full .term-screen { height: auto; min-height: 0; flex: 1 1 auto; }
+.term-screen .xterm { height: 100%; }
+.term-keys { display: none; gap: 6px; padding: 8px; border-top: 1px solid var(--border); background: var(--surface-2); }
+.term-keys .btn { flex: 1 1 0; min-height: 44px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.term-keys .btn[aria-pressed="true"] { background: var(--primary); color: #fff; }
+.term-pw-hint { font-size: 13px; color: var(--muted); margin: 0 0 10px; }
+
+@media (max-width: 720px) {
+  .term-panel { position: fixed; inset: 0; z-index: 150; margin: 0; border-radius: 0; border: none; }
+  .term-bar { flex-wrap: wrap; padding: 10px 12px; }
+  .term-actions { width: 100%; }
+  .term-actions .btn { flex: 1 1 0; min-height: 44px; }
+  .term-screen, .term-panel.term-full .term-screen { flex: 1 1 auto; height: auto; min-height: 0; }
+  .term-keys { display: flex; }
+}
