@@ -8286,7 +8286,8 @@
   function cardToggleCell(key) {
     var open = !!cardOpenState[key];
     return '<td class="m-toggle-cell"><button type="button" class="m-toggle" data-m-toggle="' + escapeHtml(key) +
-      '" aria-expanded="' + (open ? 'true' : 'false') + '">' + (open ? 'Hide details' : 'Show details') + '</button></td>';
+      '" aria-expanded="' + (open ? 'true' : 'false') + '" aria-label="' + (open ? 'Hide details' : 'Show details') + '">' +
+      icon('chevron-down', 18) + '</button></td>';
   }
 
   // cardOpenClass is the class of a card row that is open.
@@ -8308,7 +8309,7 @@
     cardOpenState[key] = open;
     tr.classList.toggle('is-open', open);
     tb.setAttribute('aria-expanded', open ? 'true' : 'false');
-    tb.textContent = open ? 'Hide details' : 'Show details';
+    tb.setAttribute('aria-label', open ? 'Hide details' : 'Show details');
     return true;
   }
 
@@ -8673,7 +8674,7 @@
     var html = '';
     var used = w.provider && w.provider.unit === 'credits' ? Number(w.provider.used) || 0 : 0;
     if (used > 0) {
-      var diff = (w.goproxyCredits - used) / used * 100;
+      var diff = ((Number(w.goproxyCredits) || 0) - used) / used * 100; // the field is left out when it is 0
       html += '<div class="st-sub' + (Math.abs(diff) > 5 ? ' st-bad' : '') + '" title="GoProxy vs what the provider reports for this window">' +
         (diff >= 0 ? '+' : '') + diff.toFixed(1) + '% vs provider</div>';
     }
