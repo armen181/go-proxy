@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
@@ -19,6 +20,18 @@ var errEmptyCatalog = errors.New("catalog: upstream returned no models; keeping 
 
 // catalogFailMax caps the back-off after repeated refresh failures.
 const catalogFailMax = 15 * time.Minute
+
+// catalogLowWrite is the process-wide low-write switch: when on, a catalog
+// file is written only when no file exists yet.
+var catalogLowWrite atomic.Bool
+
+// SetCatalogLowWrite switches catalog persistence for the whole process. In
+// normal mode a file is written only when its bytes differ from what is on
+// disk. In low-write mode it is written only when no file exists. The file's
+// modification time is when its bytes last changed; it is read at boot as the
+// fetch time of the boot catalog (which is Stale until refreshed), so nothing
+// here depends on it for freshness.
+func SetCatalogLowWrite(on bool) { catalogLowWrite.Store(on) }
 
 // CatalogStore caches one provider's catalog: single-flight refreshes, serve
 // stale on error with a negative cache (exponential back-off), never swap in
@@ -159,7 +172,7 @@ func (s *CatalogStore) Refresh(ctx context.Context, fetch func(context.Context) 
 
 	if err == nil {
 		if s.path != "" {
-			if werr := writeFileAtomic(s.path, body); werr != nil {
+			if werr := s.persist(body); werr != nil {
 				log.Printf("catalog %s: persist failed: %v", s.provider, werr)
 			}
 		}
@@ -169,6 +182,19 @@ func (s *CatalogStore) Refresh(ctx context.Context, fetch func(context.Context) 
 	}
 	close(f.done)
 	return f.cat, f.err
+}
+
+// persist writes the raw body unless the file already holds it (normal mode)
+// or already exists (low-write mode).
+func (s *CatalogStore) persist(body []byte) error {
+	old, err := os.ReadFile(s.path)
+	switch {
+	case err == nil && catalogLowWrite.Load():
+		return nil
+	case err == nil && bytes.Equal(old, body):
+		return nil
+	}
+	return writeFileAtomic(s.path, body)
 }
 
 func (s *CatalogStore) fetchAndDecode(ctx context.Context, fetch func(context.Context) ([]byte, error)) (*Catalog, []byte, error) {

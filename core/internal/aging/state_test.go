@@ -324,3 +324,137 @@ func TestStateTTLExpiry(t *testing.T) {
 		t.Fatalf("files after expiry = %d, want 1 (only the new one)", f)
 	}
 }
+
+// Memory mode: no file is created or changed; reads and dedup still work.
+func TestMemoryModeWritesNothing(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retained-tool-results")
+	s := NewState(dir, 7)
+	s.SetMemoryMode(true, 10<<20)
+	var texts []string
+	for i := 0; i < 20; i++ {
+		txt := strings.Repeat(string(rune('a'+i)), 2000)
+		texts = append(texts, txt)
+		if !s.MaybeRetain(txt) {
+			t.Fatalf("MaybeRetain(%d) = false in memory mode", i)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("memory mode wrote %d files", len(entries))
+	}
+	for _, txt := range texts {
+		got, ok := s.Read(hashOf(txt))
+		if !ok || got != txt {
+			t.Fatalf("Read of an in-memory result failed")
+		}
+	}
+	if _, ok := s.Read("not-a-hash"); ok {
+		t.Fatal("Read must reject a non-hash name")
+	}
+}
+
+// Over the memory cap the oldest in-memory results go first.
+func TestMemoryModeEvictsOldestFirst(t *testing.T) {
+	s := NewState(filepath.Join(t.TempDir(), "r"), 7)
+	s.SetMemoryMode(true, 3500)
+	var texts []string
+	for i := 0; i < 5; i++ {
+		txt := strings.Repeat(string(rune('a'+i)), 1000)
+		texts = append(texts, txt)
+		if !s.MaybeRetain(txt) {
+			t.Fatalf("MaybeRetain(%d) = false", i)
+		}
+	}
+	for i, txt := range texts {
+		_, ok := s.Read(hashOf(txt))
+		if want := i >= 2; ok != want {
+			t.Fatalf("result %d present=%v, want %v", i, ok, want)
+		}
+	}
+	if s.memBytes > 3500 {
+		t.Fatalf("memBytes=%d over cap", s.memBytes)
+	}
+}
+
+// A result larger than the whole memory cap cannot be kept: the caller must
+// forward it unaged, like a failed write.
+func TestMemoryModeTooBigForMemory(t *testing.T) {
+	s := NewState(filepath.Join(t.TempDir(), "r"), 7)
+	s.SetMemoryMode(true, 100)
+	if s.MaybeRetain(strings.Repeat("q", 1000)) {
+		t.Fatal("a result over the memory cap must return false")
+	}
+}
+
+// Results on disk stay readable in memory mode; dedup sees them too.
+func TestMemoryModeReadsDiskAndDedups(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "r")
+	s := NewState(dir, 7)
+	disk := strings.Repeat("d", 5000)
+	if !s.MaybeRetain(disk) {
+		t.Fatal("normal write failed")
+	}
+	s.SetMemoryMode(true, 1<<20)
+	if got, ok := s.Read(hashOf(disk)); !ok || got != disk {
+		t.Fatal("result on disk not readable in memory mode")
+	}
+	for i := 0; i < 5; i++ {
+		if !s.MaybeRetain(disk) {
+			t.Fatal("dedup of a disk result failed in memory mode")
+		}
+	}
+	if s.memBytes != 0 {
+		t.Fatalf("a disk result was copied into memory: %d bytes", s.memBytes)
+	}
+}
+
+// Switching back to files writes the memory content in the existing format
+// and respects the file caps.
+func TestMemoryModeOffWritesBack(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "r")
+	s := NewState(dir, 7)
+	s.SetMemoryMode(true, 1<<20)
+	var texts []string
+	for i := 0; i < 3; i++ {
+		txt := strings.Repeat(string(rune('k'+i)), 3000)
+		texts = append(texts, txt)
+		s.MaybeRetain(txt)
+	}
+	s.maxFiles = 2
+	s.SetMemoryMode(false, 0)
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 2 {
+		t.Fatalf("write-back wrote %d files, want 2 (file cap)", len(entries))
+	}
+	for _, txt := range texts[:2] {
+		b, err := os.ReadFile(filepath.Join(dir, hashOf(txt)+".result"))
+		if err != nil || string(b) != txt {
+			t.Fatalf("written-back file differs: %v", err)
+		}
+		if info, _ := os.Stat(filepath.Join(dir, hashOf(txt)+".result")); info.Mode().Perm() != 0o600 {
+			t.Fatalf("mode = %v, want 0600", info.Mode().Perm())
+		}
+	}
+	if s.memBytes != 0 || len(s.mem) != 0 {
+		t.Fatal("memory not cleared after switching off")
+	}
+	if !s.MaybeRetain(texts[0]) {
+		t.Fatal("dedup after switching off failed")
+	}
+}
+
+// Purge in memory mode clears memory too.
+func TestMemoryModePurgeClearsMemory(t *testing.T) {
+	s := NewState(filepath.Join(t.TempDir(), "r"), 7)
+	s.SetMemoryMode(true, 1<<20)
+	s.MaybeRetain(strings.Repeat("p", 4000))
+	if n, _, err := s.Purge(false); err != nil || n != 1 {
+		t.Fatalf("purge = %d, %v", n, err)
+	}
+	if f, b := s.Stats(); f != 0 || b != 0 {
+		t.Fatalf("stats after purge = %d/%d", f, b)
+	}
+}

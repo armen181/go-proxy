@@ -88,6 +88,32 @@ type Registry struct {
 	// defaultPause, when set, decides whether a new root session starts with
 	// "Pause in peak hours" on.
 	defaultPause func() bool
+	// flushEvery is the interval set by SetFlushInterval; flushSet tells that
+	// it was set, so RunFlusher's own argument no longer overrides it.
+	flushEvery time.Duration
+	flushSet   bool
+	// flushWake tells a running RunFlusher that the interval changed.
+	flushWake chan struct{}
+}
+
+// SetFlushInterval sets how often a running (or the next) RunFlusher writes
+// the registry. 0 means only at stop; the final write at stop always happens.
+// It takes effect at once on a running flusher.
+func (r *Registry) SetFlushInterval(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.flushEvery = d
+	r.flushSet = true
+	if r.flushWake == nil {
+		r.flushWake = make(chan struct{}, 1)
+	}
+	select {
+	case r.flushWake <- struct{}{}:
+	default:
+	}
 }
 
 // SetDefaultPause sets the function that tells whether new root sessions
@@ -365,17 +391,51 @@ func (r *Registry) Flush() error {
 	return os.Rename(tmp.Name(), r.path)
 }
 
-// RunFlusher flushes every interval until stop is closed (and once at stop).
+// RunFlusher flushes every interval until stop is closed, and once more at
+// stop. every is the starting interval unless SetFlushInterval was called; a
+// later SetFlushInterval changes the running flusher.
 func (r *Registry) RunFlusher(stop <-chan struct{}, every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
+	r.mu.Lock()
+	if !r.flushSet {
+		r.flushEvery = every
+	}
+	if r.flushWake == nil {
+		r.flushWake = make(chan struct{}, 1)
+	}
+	wake := r.flushWake
+	interval := r.flushEvery
+	r.mu.Unlock()
+
+	var tick <-chan time.Time
+	var t *time.Ticker
+	reset := func(d time.Duration) {
+		if t != nil {
+			t.Stop()
+			t, tick = nil, nil
+		}
+		if d > 0 {
+			t = time.NewTicker(d)
+			tick = t.C
+		}
+	}
+	reset(interval)
+	defer func() {
+		if t != nil {
+			t.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-stop:
 			_ = r.Flush()
 			return
-		case <-t.C:
+		case <-tick:
 			_ = r.Flush()
+		case <-wake:
+			r.mu.Lock()
+			d := r.flushEvery
+			r.mu.Unlock()
+			reset(d)
 		}
 	}
 }

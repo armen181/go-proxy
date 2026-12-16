@@ -1,12 +1,14 @@
 package sessions
 
 import (
-	"github.com/goproxy/goproxy-core/internal/peak"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/goproxy/goproxy-core/internal/peak"
 )
 
 var t0 = time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
@@ -208,5 +210,40 @@ func TestFirstPromptFullKeptUpTo2000(t *testing.T) {
 	r.Observe(Request{ID: "short", Time: t0, FirstPrompt: "  hello\n  there "})
 	if got := r.Get("short").FirstPromptFull; got != "hello\n  there" {
 		t.Fatalf("short full prompt = %q", got)
+	}
+}
+
+// SetFlushInterval changes a running flusher; 0 flushes only at stop.
+func TestSetFlushIntervalOnRunningFlusher(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	r := New(path)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	r.SetFlushInterval(time.Hour)
+	go func() { r.RunFlusher(stop, time.Hour); close(done) }()
+
+	r.Observe(Request{ID: "ses_first", Time: t0})
+	r.SetFlushInterval(20 * time.Millisecond)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if b, err := os.ReadFile(path); err == nil && strings.Contains(string(b), "ses_first") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("running flusher ignored the new interval")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	r.SetFlushInterval(0)
+	r.Observe(Request{ID: "ses_second", Time: t0})
+	time.Sleep(150 * time.Millisecond)
+	if b, _ := os.ReadFile(path); strings.Contains(string(b), "ses_second") {
+		t.Fatal("interval 0 must not flush periodically")
+	}
+	close(stop)
+	<-done
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "ses_second") {
+		t.Fatal("final flush at stop did not happen")
 	}
 }

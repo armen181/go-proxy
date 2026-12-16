@@ -277,3 +277,57 @@ func TestCatalogStorePersistAndBoot(t *testing.T) {
 		t.Fatalf("boot catalog stale=%v models=%d", cat.Stale, len(cat.Models))
 	}
 }
+
+// Normal mode writes a catalog file only when its bytes differ.
+func TestCatalogNormalModeWritesOnlyChangedBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog", "opencode.json")
+	s := NewCatalogStore(config.ProviderOpenCode, time.Hour, path, nil)
+	body := listBody("w-1", "w-2")
+	if _, err := s.Get(context.Background(), func(context.Context) ([]byte, error) { return body, nil }); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Refresh(context.Background(), func(context.Context) ([]byte, error) { return body, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(path); !fi.ModTime().Equal(old) {
+		t.Fatalf("identical bytes rewrote the file (mtime %v)", fi.ModTime())
+	}
+	changed := listBody("w-1", "w-2", "w-3")
+	if _, err := s.Refresh(context.Background(), func(context.Context) ([]byte, error) { return changed, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, changed) {
+		t.Fatal("changed bytes were not written")
+	}
+}
+
+// Low-write mode writes only when no file exists yet.
+func TestCatalogLowWriteOnlyWhenNoFile(t *testing.T) {
+	SetCatalogLowWrite(true)
+	defer SetCatalogLowWrite(false)
+	path := filepath.Join(t.TempDir(), "catalog", "opencode.json")
+	s := NewCatalogStore(config.ProviderOpenCode, time.Hour, path, nil)
+	first := listBody("l-1")
+	if _, err := s.Get(context.Background(), func(context.Context) ([]byte, error) { return first, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, first) {
+		t.Fatalf("first fetch must be persisted: %v", err)
+	}
+	old := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(path, old, old)
+	second := listBody("l-1", "l-2")
+	if _, err := s.Refresh(context.Background(), func(context.Context) ([]byte, error) { return second, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, first) {
+		t.Fatal("low-write mode rewrote an existing catalog file")
+	}
+	if cat, _ := s.Peek(); cat == nil || len(cat.Models) != 2 {
+		t.Fatal("low-write mode must still keep the fresh catalog in memory")
+	}
+}
