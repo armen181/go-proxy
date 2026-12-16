@@ -40,6 +40,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -70,7 +71,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/web"
 )
 
-// Version is stamped at build time.
+// Version is stamped at build time by scripts/version.sh (-X main.Version=...).
 var Version = "dev"
 
 // daemonLog keeps the daemon log in memory (served by GET /api/logs) and
@@ -104,9 +105,14 @@ func run() error {
 		openDesignControlAPIKey   = fs.String("open-design-control-api-key", "", "(deprecated: visible in argv; use --open-design-control-api-key-file or OD_CONTROL_TOKEN) Open-Design control-plane key vela_ctrl_…")
 		openDesignControlKeyFile  = fs.String("open-design-control-api-key-file", "", "file holding the Open-Design control key vela_ctrl_… (mode 0600)")
 		memLimitFlag              = fs.String("mem-limit", "", "soft heap limit (e.g. 64MiB, 128MiB); overrides GOMEMLIMIT; SBC default 64MiB when GOPROXY_SBC=1")
+		showVersion               = fs.Bool("version", false, "print the version and exit (reads no config)")
 	)
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
+	}
+	if *showVersion {
+		fmt.Printf("goproxyd %s (%s/%s, %s)\n", Version, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		return nil
 	}
 	applyMemoryTuning(*memLimitFlag)
 
@@ -493,6 +499,8 @@ func run() error {
 	// Cache-bust the embedded web assets with the build version so a rebuilt
 	// binary invalidates the browser's cached styles/scripts.
 	web.Version = Version
+	// The proxy's /healthz reports the same version as the admin API.
+	proxy.Version = Version
 	// Remote PCs (SSH). The key comment names this host so that the PC's
 	// authorized_keys shows where the key came from.
 	hostname, _ := os.Hostname()

@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"log"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -44,6 +45,9 @@ import (
 	"github.com/goproxy/goproxy-core/internal/stt/settings"
 	"github.com/goproxy/goproxy-core/internal/trayclient"
 )
+
+// Version is stamped at build time by scripts/version.sh (-X main.Version=...).
+var Version = "dev"
 
 //go:embed icon.png
 var clockPNG []byte
@@ -57,7 +61,12 @@ func main() {
 	baseURL := flag.String("url", "http://localhost:4881", "GoProxy admin URL (web UI and API)")
 	tokenFile := flag.String("token-file", "", "file (mode 0600) holding a device token; enables desktop notifications")
 	adminPort := flag.Int("admin-port", 0, "alias for --url http://localhost:PORT (kept for old scripts)")
+	showVersion := flag.Bool("version", false, "print the version and exit (reads no config)")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("goproxy-tray %s (%s/%s, %s)\n", Version, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		return
+	}
 
 	base := *baseURL
 	urlSet, portSet := false, false

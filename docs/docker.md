@@ -93,6 +93,15 @@ docker/goproxy-docker.sh up         # recreates the container with the new image
 
 Your data stays in `docker/data`. Check the new version with `logs`.
 
+### Version in the image
+
+`docker/goproxy-docker.sh build` and `export` pass `--build-arg VERSION=` from
+`scripts/version.sh`, so the image reports `1.0.0` on the tag and
+`1.0.0-dev+<commit>` elsewhere. A plain `docker build` (or `docker compose build`)
+without the argument uses the root `VERSION` file, which gives `1.0.0` with no commit
+suffix. Check it with `docker run --rm goproxy:local --version` (the entrypoint is
+`goproxyd`, so `--version` prints `goproxyd <version> (linux/<arch>, go...)` and exits).
+
 ## Backup
 
 Stop the container for a consistent copy, then archive the folder:

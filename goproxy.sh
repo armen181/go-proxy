@@ -28,6 +28,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CORE_DIR="$ROOT_DIR/core"
 BIN_PATH="$CORE_DIR/goproxyd"
+# A release archive or the .deb/AppImage has no source tree: goproxyd (and the
+# tray) sit next to this script. Then `build` is refused, and the binaries
+# found here are used.
+ARCHIVE_MODE=0
+if [[ ! -d "$CORE_DIR" && -f "$ROOT_DIR/goproxyd" ]]; then
+  ARCHIVE_MODE=1
+  BIN_PATH="$ROOT_DIR/goproxyd"
+fi
 GO_BIN_DEFAULT="/home/armen/.local/opt/go/bin"
 if [[ ":$PATH:" != *":$GO_BIN_DEFAULT:"* ]]; then
   export PATH="$GO_BIN_DEFAULT:$PATH"
@@ -43,6 +51,7 @@ OD_CONTROL_KEY_FILE="$DEF_DATA_DIR/open-design-control-key"
 # The tray is its own program. It talks to any GoProxy over HTTP and reads a
 # device token (mode 0600) for desktop notifications, if the file exists.
 TRAY_BIN="$CORE_DIR/goproxy-tray"
+if [[ "$ARCHIVE_MODE" == 1 ]]; then TRAY_BIN="$ROOT_DIR/goproxy-tray"; fi
 TRAY_PID_FILE="$DEF_DATA_DIR/goproxy-tray.pid"
 TRAY_LOG_FILE="$DEF_DATA_DIR/goproxy-tray.log"
 TRAY_URL="${GOPROXY_TRAY_URL:-http://localhost:4881}"
@@ -207,18 +216,26 @@ needs_rebuild() {
 }
 
 cmd_build() {
+  if [[ "$ARCHIVE_MODE" == 1 ]]; then
+    die "[goproxy] this is a release archive (no source tree at $CORE_DIR): build needs the source. Clone the repository and run ./goproxy.sh build there."
+  fi
   ensure_ayatana_shim
-  echo "[goproxy] building goproxyd..."
+  # The version comes from the VERSION file (scripts/version.sh), the same for
+  # every build path.
+  local ver ldflags
+  ver="$("$ROOT_DIR/scripts/version.sh")"
+  ldflags="-s -w -X main.Version=$ver"
+  echo "[goproxy] building goproxyd $ver..."
   if [[ "${GOPROXY_SKIP_VET:-0}" != "1" ]]; then
     ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$TRAY_PKG_CONFIG_PATH${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
       CGO_CFLAGS="$TRAY_CGO_CFLAGS" go vet ./... )
   fi
-  ( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$BIN_PATH" ./cmd/goproxyd )
-  echo "[goproxy] built $BIN_PATH"
+  ( cd "$CORE_DIR" && go build -trimpath -ldflags "$ldflags" -o "$CORE_DIR/goproxyd" ./cmd/goproxyd )
+  echo "[goproxy] built $CORE_DIR/goproxyd"
   if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0; then
     echo "[goproxy] building tray program (goproxy-tray)..."
     if ( cd "$CORE_DIR" && PKG_CONFIG_PATH="$TRAY_PKG_CONFIG_PATH${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-         CGO_CFLAGS="$TRAY_CGO_CFLAGS" go build -trimpath -ldflags '-s -w' -o "$TRAY_BIN" ./cmd/goproxy-tray ) 2>&1; then
+         CGO_CFLAGS="$TRAY_CGO_CFLAGS" go build -trimpath -ldflags "$ldflags" -o "$TRAY_BIN" ./cmd/goproxy-tray ) 2>&1; then
       echo "[goproxy] built $TRAY_BIN"
     else
       echo "[goproxy] tray build skipped (no tray deps; the daemon does not need it)"

@@ -21,7 +21,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CORE_DIR="$REPO_ROOT/core"
 CACHE_DIR="$SCRIPT_DIR/.cache"
 OUTPUT_DIR="${GOPROXY_OUT_DIR:-$SCRIPT_DIR/out}"
-APPIMAGE_NAME="GoProxy-x86_64.AppImage"
+VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
+BIN_VERSION="$("$REPO_ROOT/scripts/version.sh")"
+APPIMAGE_NAME="GoProxy-${VERSION}-x86_64.AppImage"
 APPIMAGE_TOOL_VERSION="${APPIMAGE_TOOL_VERSION:-continuous}"
 APPIMAGE_TOOL_URL="${APPIMAGE_TOOL_URL:-https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage}"
 
@@ -60,7 +62,7 @@ done
 find_appimagetool
 
 log "building core (goproxyd, web UI embedded)..."
-( cd "$CORE_DIR" && go build -trimpath -ldflags '-s -w' -o "$CACHE_DIR/goproxyd" ./cmd/goproxyd )
+( cd "$CORE_DIR" && go build -trimpath -ldflags "-s -w -X main.Version=$BIN_VERSION" -o "$CACHE_DIR/goproxyd" ./cmd/goproxyd )
 
 # Optional tray program (cgo). Without gtk+-3.0 and an appindicator the AppImage
 # still ships the daemon.
@@ -71,7 +73,7 @@ if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0; then
   if ! pkg-config --exists ayatana-appindicator3-0.1; then
     tray_env=(PKG_CONFIG_PATH="$TRAY_SHIM/pkgconfig" CGO_CFLAGS="-I$TRAY_SHIM/include")
   fi
-  if ( cd "$CORE_DIR" && env "${tray_env[@]}" go build -trimpath -ldflags '-s -w' -o "$CACHE_DIR/goproxy-tray" ./cmd/goproxy-tray ); then
+  if ( cd "$CORE_DIR" && env "${tray_env[@]}" go build -trimpath -ldflags "-s -w -X main.Version=$BIN_VERSION" -o "$CACHE_DIR/goproxy-tray" ./cmd/goproxy-tray ); then
     HAVE_TRAY=1
   else
     warn "tray build skipped (no tray deps); the AppImage has the daemon only"

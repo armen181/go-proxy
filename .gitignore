@@ -5,6 +5,9 @@ core/*.test
 core/*.out
 core/*.pid
 
+# --- release files (scripts/release.sh) ---
+dist/
+
 # --- packaging ---
 packaging/linux/out/
 packaging/linux/stage/
