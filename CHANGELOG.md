@@ -116,7 +116,7 @@ Commit subjects are the detailed record: `git log --oneline`.
   Update, Connect (signs the PC in to GoProxy and approves only its own sign-in
   code), Disconnect (signs out and revokes GoProxy's tokens for it).
 - Connect removes the old hand-made `goproxy` provider block from the PC's
-  `.json` config files after writing a backup. `.jsonc` files are never edited;
+  `.json` config files after writing a backup. `.jsonc` files with comments are never edited;
   GoProxy names the lines to remove.
 - opencode's web UI on a PC can be turned on for the local network with a
   generated or chosen password. The password is kept in `config.json` and is

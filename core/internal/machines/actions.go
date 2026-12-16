@@ -10,6 +10,7 @@ import (
 	"net"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -303,19 +304,68 @@ func streamTo(emit func(string)) func(bool, string) {
 	return func(_ bool, line string) { emit(line) }
 }
 
-// requireOpencode fails with errNotInstall when the PC has no opencode.
-func requireOpencode(ctx context.Context, c *sshx.Client) error {
-	res, err := c.Run(ctx, findOpencodeSh+"exit 0\n")
+// installOpencode2Sh downloads and runs the OpenCode 2 installer. The plain
+// opencode.ai/install only installs OpenCode 1. The script is downloaded
+// first: in "curl | bash" a failed download looks like a success.
+const installOpencode2Sh = `GP_INST=$(mktemp) || exit 1
+curl -fsSL https://opencode.ai/v2/install -o "$GP_INST" || { rm -f "$GP_INST"; exit 1; }
+bash "$GP_INST" </dev/null; GP_RC=$?
+rm -f "$GP_INST"
+exit $GP_RC
+`
+
+// keepOldOpencodeSh copies the installed OpenCode 1 program aside, so it can
+// be put back. GP_OLD is its version.
+const keepOldOpencodeSh = `GP_BIN="$HOME/.opencode/bin/opencode"
+if [ -x "$GP_BIN" ]; then cp -p "$GP_BIN" "$GP_BIN-$GP_OLD.bak" || exit 1; fi
+`
+
+var opencodeVersionRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$`)
+
+// installedOpencode returns the version of the PC's opencode ("" when it does
+// not say).
+func installedOpencode(ctx context.Context, c *sshx.Client) (string, error) {
+	res, err := c.Run(ctx, findOpencodeSh+"\"$GP_OC\" --version </dev/null 2>/dev/null\nexit 0\n")
 	if err != nil {
-		return errors.New(failureText(ctx, err, "check failed"))
+		return "", errors.New(failureText(ctx, err, "check failed"))
 	}
 	switch res.Exit {
 	case 0:
-		return nil
 	case exitNotInstalled:
-		return errNotInstall
+		return "", errNotInstall
+	default:
+		return "", errors.New("check failed")
 	}
-	return errors.New("check failed")
+	line, _, _ := strings.Cut(strings.TrimSpace(string(res.Stdout)), "\n")
+	v := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(line), "opencode "), "v")
+	if !opencodeVersionRe.MatchString(v) {
+		return "", nil
+	}
+	return v, nil
+}
+
+// opencodeTooOld reports OpenCode 1 and older: they cannot sign in to
+// GoProxy. OpenCode 2 betas are numbered 0.0.0-beta-N.
+func opencodeTooOld(version string) bool {
+	if strings.HasPrefix(version, "0.0.0-") {
+		return false
+	}
+	major, _, _ := strings.Cut(version, ".")
+	n, err := strconv.Atoi(major)
+	return err == nil && n < 2
+}
+
+// requireOpencode2 fails unless the PC has an opencode that can work with
+// GoProxy.
+func requireOpencode2(ctx context.Context, c *sshx.Client) error {
+	v, err := installedOpencode(ctx, c)
+	if err != nil {
+		return err
+	}
+	if opencodeTooOld(v) {
+		return fmt.Errorf("opencode %s on this PC is too old: GoProxy needs OpenCode 2. Use Update first", v)
+	}
+	return nil
 }
 
 // readOpencodeFiles returns the named files of the PC's opencode config dir.
@@ -353,14 +403,21 @@ func (s *Service) installOrUpdate(ctx context.Context, m config.Machine, a Actio
 	}
 	defer func() { _ = c.Close() }()
 
-	script := "curl -fsSL https://opencode.ai/install | bash\n"
+	script := installOpencode2Sh
 	failText := "opencode install failed"
 	if a == ActionUpdate {
-		if err := requireOpencode(ctx, c); err != nil {
+		failText = "opencode update failed"
+		version, err := installedOpencode(ctx, c)
+		if err != nil {
 			return err
 		}
-		script = findOpencodeSh + "\"$GP_OC\" upgrade </dev/null\n"
-		failText = "opencode update failed"
+		if opencodeTooOld(version) {
+			// "opencode upgrade" on OpenCode 1 stays on OpenCode 1.
+			emit("Replacing opencode " + version + " with OpenCode 2; the old program is kept as opencode-" + version + ".bak in ~/.opencode/bin")
+			script = "GP_OLD='" + version + "'\n" + keepOldOpencodeSh + installOpencode2Sh
+		} else {
+			script = findOpencodeSh + "\"$GP_OC\" upgrade </dev/null\n"
+		}
 	}
 	res, err := c.RunStream(ctx, script, streamTo(emit))
 	if err != nil {
@@ -400,7 +457,7 @@ func (s *Service) connectPC(ctx context.Context, m config.Machine, emit func(str
 		return err
 	}
 	defer func() { _ = c.Close() }()
-	if err := requireOpencode(ctx, c); err != nil {
+	if err := requireOpencode2(ctx, c); err != nil {
 		return err
 	}
 	files, err := readOpencodeFiles(ctx, c, opencodeConfigNames...)
@@ -513,7 +570,8 @@ func isPending(d *console.DeviceStore, code string) bool {
 }
 
 // removeGoproxyBlocks removes provider.goproxy from the JSON config files. A
-// backup is written before the first change. A .jsonc file is never edited.
+// backup is written before the first change. A .jsonc file with comments is
+// never edited; one without them is plain JSON.
 func (s *Service) removeGoproxyBlocks(ctx context.Context, c *sshx.Client, emit func(string)) error {
 	files, err := readOpencodeFiles(ctx, c, opencodeConfigNames...)
 	if err != nil {
@@ -525,7 +583,7 @@ func (s *Service) removeGoproxyBlocks(ctx context.Context, c *sshx.Client, emit 
 		if !ok {
 			continue
 		}
-		if strings.HasSuffix(name, ".jsonc") {
+		if strings.HasSuffix(name, ".jsonc") && !json.Valid(raw) {
 			if bytes.Contains(raw, []byte(`"goproxy"`)) {
 				emit(fmt.Sprintf(`Remove the "goproxy" provider block from opencode/%s by hand (the file has comments).`, name))
 			}
@@ -571,7 +629,7 @@ func (s *Service) disconnectPC(ctx context.Context, m config.Machine, emit func(
 		return err
 	}
 	defer func() { _ = c.Close() }()
-	if err := requireOpencode(ctx, c); err != nil {
+	if err := requireOpencode2(ctx, c); err != nil {
 		return err
 	}
 	ws := d.Workspace()
@@ -648,7 +706,7 @@ func (s *Service) setWebUI(ctx context.Context, m config.Machine, p WebUIParams,
 		return err
 	}
 	defer func() { _ = c.Close() }()
-	if err := requireOpencode(ctx, c); err != nil {
+	if err := requireOpencode2(ctx, c); err != nil {
 		return err
 	}
 	files, err := readOpencodeFiles(ctx, c, "service.json")

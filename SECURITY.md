@@ -162,8 +162,8 @@ Device tokens have the same access as a web session, except:
   the password run commands on that PC as the user that runs opencode. Keep it off
   unless needed, and rotate the password when it is no longer needed.
 - **Connect edits the PC's opencode files.** It approves only the sign-in code
-  its own command printed, removes only the `goproxy` provider block from `.json`
-  files after a backup, and never edits `.jsonc` files.
+  its own command printed, removes only the `goproxy` provider block from its
+  config files after a backup, and never edits a file that has comments.
 - To revoke GoProxy's access to a PC, remove its line from `authorized_keys`
   (or use **Remove** with the key option in the web UI).
 - **When a login ends:** logging out, or changing the admin password, closes

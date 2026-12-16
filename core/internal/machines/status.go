@@ -66,6 +66,7 @@ func ParseStatus(stdout []byte) Status {
 		}
 	}
 	st.OpencodeUntested = st.OpencodeVersion != "" && !strings.HasPrefix(st.OpencodeVersion, "2.5.")
+	st.OpencodeTooOld = opencodeTooOld(st.OpencodeVersion)
 	if st.WebUIPort <= 0 {
 		st.WebUIPort = defaultWebUIPort
 	}

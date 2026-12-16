@@ -270,11 +270,14 @@ Only a web login can start an action; phone (device) tokens get 403. One action
 runs at a time per PC. A second one is refused with "another action is running
 on this PC" until the first ends. Actions on different PCs run in parallel.
 
-**Install.** Runs `curl -fsSL https://opencode.ai/install | bash` on the PC
-(time limit 5 minutes), then checks the PC and shows the opencode version.
+**Install.** Downloads and runs the OpenCode 2 installer,
+`https://opencode.ai/v2/install`, on the PC (it needs `curl` there). The plain
+`opencode.ai/install` only installs OpenCode 1, which cannot work with GoProxy.
 
-**Update.** Runs `opencode upgrade` on the PC (time limit 5 minutes). It needs
-opencode to be installed already.
+**Update.** On OpenCode 2 it runs `opencode upgrade` (time limit 5 minutes). On
+OpenCode 1 it asks first, then installs OpenCode 2 and keeps the old program as
+`~/.opencode/bin/opencode-<version>.bak`. Connect, Disconnect and Web UI need
+OpenCode 2 and say so on an older one.
 
 **Connect.** Signs opencode on the PC in to GoProxy, so the PC uses GoProxy
 without a copied key (time limit 2 minutes). GoProxy:
@@ -303,7 +306,7 @@ opencode.
 - It runs the opencode sign-in command above. This writes opencode's own sign-in
   credential on the PC. Disconnect removes it.
 - In `${XDG_CONFIG_HOME:-~/.config}/opencode/`, it looks at `opencode.json`,
-  `opencode.jsonc` and `config.json`. For each `.json` file that has a
+  `opencode.jsonc` and `config.json`. For each file that has a
   `provider.goproxy` block, it:
   - writes a backup next to it, named `<file>.bak-goproxy-<YYYYMMDD-HHMMSS>`
     (mode 600), before any change;
@@ -314,9 +317,9 @@ opencode.
 - The model ids of the old `goproxy` block are copied into GoProxy's
   **Show in opencode** list, but only while that list has never been set. Later
   changes to the list in GoProxy are not overwritten.
-- It never edits a `.jsonc` file, because removing a block safely would mean
-  rewriting its comments. If a `.jsonc` file still has a `goproxy` block, the job
-  log names the file and asks you to remove the block by hand.
+- A `.jsonc` file without comments is edited like a `.json` file. One with
+  comments is left alone, because removing a block would mean rewriting them;
+  the job then tells you which block to remove by hand.
 
 **Web UI.** opencode can serve its web UI from a background service on the PC.
 The **Web UI** section of a PC turns it on or off:
@@ -370,8 +373,10 @@ changes nothing.
 - **"sign-in did not print a code".** opencode did not start a sign-in. Run
   `opencode auth login opencode --method device` on the PC yourself and read its
   output.
-- **A `.jsonc` file still has the goproxy block.** GoProxy does not edit `.jsonc`
-  files. Open the file named in the job log and delete the `goproxy` block by hand.
+- **"opencode 1.x on this PC is too old".** Press **Update to OpenCode 2** on the
+  PC's page first.
+- **A `.jsonc` file still has the goproxy block.** The file has comments, so
+  GoProxy left it alone. Remove the block by hand.
 - **Job log lines are missing.** GoProxy hides any line that looks like it
   contains a password, token or secret. Only the last 100 lines are kept.
 - **The job is still running.** Install and Update can take up to 5 minutes. The

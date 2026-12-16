@@ -47,6 +47,7 @@ type statusJSON struct {
 	OpencodePath     string     `json:"opencodePath,omitempty"`
 	OpencodeVersion  string     `json:"opencodeVersion,omitempty"`
 	OpencodeUntested bool       `json:"opencodeUntested"`
+	OpencodeTooOld   bool       `json:"opencodeTooOld"`
 	Connected        bool       `json:"connected"`
 	LastUsed         *time.Time `json:"lastUsed,omitempty"`
 	WebUIHost        string     `json:"webUIHost,omitempty"`
@@ -79,7 +80,8 @@ func statusOf(st machines.Status) statusJSON {
 		Online: st.Online, Error: st.Error, OS: st.OS, Arch: st.Arch,
 		OSVersion: st.OSVersion, OpencodePath: st.OpencodePath,
 		OpencodeVersion: st.OpencodeVersion, OpencodeUntested: st.OpencodeUntested,
-		Connected: st.Connected, WebUIHost: st.WebUIHost, WebUIPort: st.WebUIPort, WebUIOn: st.WebUIOn,
+		OpencodeTooOld: st.OpencodeTooOld,
+		Connected:      st.Connected, WebUIHost: st.WebUIHost, WebUIPort: st.WebUIPort, WebUIOn: st.WebUIOn,
 	}
 	if !st.LastUsed.IsZero() {
 		u := st.LastUsed

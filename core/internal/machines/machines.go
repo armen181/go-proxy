@@ -41,6 +41,7 @@ type Status struct {
 	OpencodePath     string
 	OpencodeVersion  string
 	OpencodeUntested bool // installed and version not 2.5.x
+	OpencodeTooOld   bool // OpenCode 1: cannot work with GoProxy
 
 	// Connected is true while the PC's GoProxy user holds a sign-in; LastUsed
 	// is when that user last made a request. Both come from the users registry.

@@ -2160,7 +2160,8 @@
     if (!st.online) return '<span class="muted">—</span>';
     if (!st.opencodeVersion) return '<span class="muted">not installed</span>';
     var h = '<span class="mono">' + escapeHtml(st.opencodeVersion) + '</span>';
-    if (st.opencodeUntested) h += ' <span class="badge badge-amber">untested version</span>';
+    if (st.opencodeTooOld) h += ' <span class="badge badge-amber">too old</span>';
+    else if (st.opencodeUntested) h += ' <span class="badge badge-amber">untested version</span>';
     return h;
   }
 
@@ -2637,6 +2638,7 @@
     var st = v.status || {};
     if (!st.online) return st.checked ? 'The PC is offline, so its opencode state is unknown.' : 'Not checked yet.';
     if (!st.opencodePath) return 'Not installed';
+    if (st.opencodeTooOld) return 'Installed ' + st.opencodeVersion + '. That is OpenCode 1, which cannot work with GoProxy. Update to OpenCode 2 first.';
     if (st.connected) return 'Connected to GoProxy · ' + (st.lastUsed ? 'last used ' + agoText(st.lastUsed) : 'not used yet');
     return st.opencodeVersion ? 'Installed ' + st.opencodeVersion : 'Installed';
   }
@@ -2652,12 +2654,12 @@
         (on ? '' : ' disabled' + (why ? ' title="' + escapeHtml(why) + '"' : '')) + '>' + escapeHtml(label) + '</button>';
     }
     var btns = btn('mach-oc-install', 'Install', up && !installed) +
-      btn('mach-oc-update', 'Update', up && installed) +
-      btn('mach-oc-connect', 'Connect to GoProxy', up && installed && !conn, 'btn-primary') +
+      btn('mach-oc-update', st.opencodeTooOld ? 'Update to OpenCode 2' : 'Update', up && installed, st.opencodeTooOld ? 'btn-primary' : '') +
+      btn('mach-oc-connect', 'Connect to GoProxy', up && installed && !conn && !st.opencodeTooOld, st.opencodeTooOld ? '' : 'btn-primary') +
       btn('mach-oc-disconnect', 'Disconnect', up && conn);
     return '<section class="card machine-section" id="mach-oc"><div class="card-header"><h3>opencode</h3></div>' +
       '<p class="machine-state">' + escapeHtml(machOpencodeLine(v)) +
-      (st.opencodeUntested ? ' <span class="badge badge-amber">untested version</span>' : '') + '</p>' +
+      (st.opencodeUntested && !st.opencodeTooOld ? ' <span class="badge badge-amber">untested version</span>' : '') + '</p>' +
       '<div class="machine-btns">' + btns + '</div></section>';
   }
 
@@ -2669,6 +2671,22 @@
       confirmLabel: 'Connect'
     }).then(function (ok) {
       if (ok) startMachineJob(v, '/actions/connect', {}, 'Connect to GoProxy');
+    });
+  }
+
+  // confirmUpdate asks before the step from OpenCode 1 to 2; a normal update
+  // runs at once.
+  function confirmUpdate(v) {
+    var st = v.status || {};
+    if (!st.opencodeTooOld) {
+      startMachineJob(v, '/actions/update', {}, 'Update opencode');
+      return;
+    }
+    confirmDialog('This replaces opencode ' + st.opencodeVersion + ' on ' + v.name + ' with OpenCode 2, a new major version. Close opencode on that PC first. The old program is kept as opencode-' + st.opencodeVersion + '.bak in ~/.opencode/bin; OpenCode 2 reads your existing settings and imports your session history the first time it starts.', {
+      title: 'Update to OpenCode 2',
+      confirmLabel: 'Update'
+    }).then(function (ok) {
+      if (ok) startMachineJob(v, '/actions/update', {}, 'Update to OpenCode 2');
     });
   }
 
@@ -2699,7 +2717,7 @@
     var lan = st.webUIHost === '0.0.0.0';
     var port = st.webUIPort || MACHINE_WEBUI_PORT;
     var up = !!st.online && !machineNeedsKey(v) && !machineBusy(v);
-    var dis = up ? '' : ' disabled';
+    var dis = up && !(v.status || {}).opencodeTooOld ? '' : ' disabled'; // OpenCode 1 has no such web UI service
     var open = lan && st.webUIOn ?
       '<a class="btn btn-ghost btn-sm" href="http://' + escapeHtml(machineHostPart(v)) + ':' + port +
       '" target="_blank" rel="noopener">Open</a>' : '';
@@ -2890,7 +2908,7 @@
       if (b) b.addEventListener('click', fn);
     }
     on('mach-oc-install', function () { startMachineJob(v, '/actions/install', {}, 'Install opencode'); });
-    on('mach-oc-update', function () { startMachineJob(v, '/actions/update', {}, 'Update opencode'); });
+    on('mach-oc-update', function () { confirmUpdate(v); });
     on('mach-oc-connect', function () { confirmConnect(v); });
     on('mach-oc-disconnect', function () { confirmDisconnect(v); });
     on('mach-web-apply', function () { applyWebUI(v, false); });
