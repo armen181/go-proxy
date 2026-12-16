@@ -270,6 +270,7 @@ p { margin: 0; }
   animation: modalIn 160ms var(--ease) both;
   overflow: hidden;
 }
+.modal-close[hidden] { display: none; } /* .icon-btn sets display, which beats [hidden] */
 .modal-header {
   display: flex;
   align-items: center;
@@ -2531,3 +2532,6 @@ input[type="range"].range::-moz-range-thumb {
   .machine-section .card-header { flex-wrap: wrap; gap: 8px; }
   .machine-section .card-header > :not(h3) { flex: 1 1 100%; margin: 0; }
 }
+
+label[for="mcp-client"] { margin-top: 14px; }
+.mcp-snippet { margin-top: 10px; }
