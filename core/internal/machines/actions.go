@@ -33,6 +33,9 @@ const (
 	ActionWebUI      Action = "webui"
 	ActionSetup      Action = "setup"  // all of it in one go (setup.go)
 	ActionModels     Action = "models" // writes the default model (models.go)
+	// ActionHeaderTimeout restarts opencode with the saved wait for the first
+	// answer (header_timeout.go).
+	ActionHeaderTimeout Action = "headertimeout"
 )
 
 const (
@@ -107,6 +110,9 @@ type OpencodeDeps struct {
 	// Offered lists the model ids GoProxy sends to opencode for a user, to
 	// check that a PC really has them (nil: no check).
 	Offered func(ctx context.Context, userID string) []string
+	// HeaderTimeout is the seconds the sign-in config gives opencode for a
+	// user, to check the live wait (nil: no check).
+	HeaderTimeout func(userID string) int
 }
 
 // actions holds the job table and the per-PC busy marks.
@@ -144,7 +150,7 @@ func (s *Service) Start(id string, a Action, p ActionParams) (string, error) {
 		return "", ErrNotFound
 	}
 	switch a {
-	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup, ActionModels:
+	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup, ActionModels, ActionHeaderTimeout:
 	default:
 		return "", errors.New("unknown action")
 	}
@@ -251,7 +257,7 @@ func timeoutOf(a Action) time.Duration {
 		return signInTimeout
 	case ActionSetup:
 		return longActionTimeout + signInTimeout + modelsActionTimeout + 3*shortActionTimeout
-	case ActionModels:
+	case ActionModels, ActionHeaderTimeout:
 		return modelsActionTimeout
 	default:
 		return shortActionTimeout
@@ -327,6 +333,8 @@ func (s *Service) execute(ctx context.Context, m config.Machine, job *Job, p Act
 		return s.setupPC(ctx, m, p, emit)
 	case ActionModels:
 		return s.applyModels(ctx, m, emit)
+	case ActionHeaderTimeout:
+		return s.applyHeaderTimeout(ctx, m, emit)
 	}
 	return errors.New("unknown action")
 }

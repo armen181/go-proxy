@@ -2510,6 +2510,11 @@ input[type="range"].range::-moz-range-thumb {
 .mm-result[hidden] { display: none; }
 .mm-result.mm-ok { color: var(--green); }
 .mm-result.mm-bad { color: var(--red); }
+/* Wait for the first answer (opencode section of a PC, and Settings). */
+.mach-wait { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.mach-wait .setting-label { margin-bottom: 6px; }
+.wait-select { min-width: 220px; max-width: 100%; }
+.mw-note { font-size: 12.5px; color: var(--muted); }
 .machine-more { margin-top: 14px; }
 .machine-more summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
 .setup-steps { margin: 0 0 14px; padding-left: 20px; font-size: 13.5px; line-height: 1.6; }

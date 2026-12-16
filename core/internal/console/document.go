@@ -42,8 +42,9 @@ func FilterModels(s config.OpencodeSettings, all []Model) []Model {
 
 // ConfigDocument is the provider config opencode receives at /api/v2/config.
 // Its provider points at GoProxy's /v1 and removes opencode's own Zen
-// providers, so the sign-in token never goes to opencode.ai.
-func ConfigDocument(s config.OpencodeSettings, baseURL string, models []Model) map[string]any {
+// providers, so the sign-in token never goes to opencode.ai. headerTimeoutSec
+// is how long opencode waits for the first answer (settings.headerTimeout, ms).
+func ConfigDocument(s config.OpencodeSettings, baseURL string, models []Model, headerTimeoutSec int) map[string]any {
 	s = s.Resolved()
 	ms := make(map[string]any, len(models))
 	for _, m := range models {
@@ -52,10 +53,13 @@ func ConfigDocument(s config.OpencodeSettings, baseURL string, models []Model) m
 	return map[string]any{
 		"providers": map[string]any{
 			s.ProviderID: map[string]any{
-				"name":     s.WorkspaceName,
-				"package":  "@ai-sdk/openai-compatible",
-				"settings": map[string]any{"baseURL": strings.TrimSuffix(baseURL, "/") + "/v1"},
-				"models":   ms,
+				"name":    s.WorkspaceName,
+				"package": "@ai-sdk/openai-compatible",
+				"settings": map[string]any{
+					"baseURL":       strings.TrimSuffix(baseURL, "/") + "/v1",
+					"headerTimeout": headerTimeoutSec * 1000,
+				},
+				"models": ms,
 			},
 		},
 		"policies": []map[string]string{

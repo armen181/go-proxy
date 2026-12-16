@@ -32,6 +32,56 @@ type OpencodeSettings struct {
 	Models []string `json:"models,omitempty"`
 	// ModelsSet is true once Models was chosen (even when empty).
 	ModelsSet bool `json:"modelsSet,omitempty"`
+	// HeaderTimeoutSec is how long opencode waits for the first answer
+	// (response headers) before it gives up. 0 means DefaultHeaderTimeoutSec.
+	HeaderTimeoutSec int `json:"headerTimeoutSec,omitempty"`
+}
+
+const (
+	// DefaultHeaderTimeoutSec is the wait for the first answer when nothing
+	// is chosen.
+	DefaultHeaderTimeoutSec = 600
+	// MinHeaderTimeoutSec and MaxHeaderTimeoutSec bound a non-zero wait.
+	MinHeaderTimeoutSec = 60
+	MaxHeaderTimeoutSec = 3600
+)
+
+// EffectiveHeaderTimeoutSec is the general wait in seconds (0 = the default).
+func (o OpencodeSettings) EffectiveHeaderTimeoutSec() int {
+	if o.HeaderTimeoutSec == 0 {
+		return DefaultHeaderTimeoutSec
+	}
+	return o.HeaderTimeoutSec
+}
+
+// PCHeaderTimeoutSec is the wait in seconds for opencode on one PC: its own
+// value, or the general one when the PC has none (0).
+func PCHeaderTimeoutSec(general OpencodeSettings, m Machine) int {
+	if m.HeaderTimeoutSec != 0 {
+		return m.HeaderTimeoutSec
+	}
+	return general.EffectiveHeaderTimeoutSec()
+}
+
+// UserHeaderTimeoutSec is the wait in seconds for opencode when it signs in as
+// userID: the value of the PC whose console user it is, else the general one.
+func UserHeaderTimeoutSec(general OpencodeSettings, machines []Machine, userID string) int {
+	if userID != "" {
+		for _, m := range machines {
+			if m.ConsoleUserID == userID {
+				return PCHeaderTimeoutSec(general, m)
+			}
+		}
+	}
+	return general.EffectiveHeaderTimeoutSec()
+}
+
+// validHeaderTimeout accepts 0 (the general value) or a wait within the bounds.
+func validHeaderTimeout(sec int) error {
+	if sec != 0 && (sec < MinHeaderTimeoutSec || sec > MaxHeaderTimeoutSec) {
+		return fmt.Errorf("headerTimeoutSec %d must be 0 (the default) or %d to %d", sec, MinHeaderTimeoutSec, MaxHeaderTimeoutSec)
+	}
+	return nil
 }
 
 const (
@@ -85,6 +135,9 @@ func (o OpencodeSettings) validate() error {
 	}
 	if len(o.Models) > maxOpencodeModels {
 		return fmt.Errorf("opencode.models has more than %d ids", maxOpencodeModels)
+	}
+	if err := validHeaderTimeout(o.HeaderTimeoutSec); err != nil {
+		return fmt.Errorf("opencode.%w", err)
 	}
 	return nil
 }

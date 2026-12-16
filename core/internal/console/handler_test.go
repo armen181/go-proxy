@@ -41,6 +41,7 @@ type fixture struct {
 	cands    map[string][]string
 	h        http.Handler
 	pcModels map[string][]string // user id -> the PC's own list
+	machines []config.Machine    // Remote PCs, for the wait-for-first-answer value
 }
 
 func must(t *testing.T, err error) {
@@ -90,6 +91,9 @@ func newFixture(t *testing.T) *fixture {
 
 	f.h = NewHandler(Deps{
 		PCModels: func(uid string) ([]string, bool) { ids, ok := f.pcModels[uid]; return ids, ok },
+		HeaderTimeout: func(uid string) int {
+			return config.UserHeaderTimeoutSec(f.settings.Resolved(), f.machines, uid)
+		},
 		Users:    f.users,
 		Devices:  f.devices,
 		Settings: func() config.OpencodeSettings { return f.settings.Resolved() },
@@ -576,5 +580,46 @@ func TestPCModelListWinsOverGeneralList(t *testing.T) {
 	decodeBody(t, rec, &items)
 	if len(items) != 1 || items[0].RuleID != "goproxy:model-b" {
 		t.Fatalf("budgets = %+v", items)
+	}
+}
+
+func TestConfigHeaderTimeoutFollowsPCAndGeneral(t *testing.T) {
+	f := newFixture(t)
+	f.settings.HeaderTimeoutSec = 300
+	f.machines = []config.Machine{{ID: "m1", ConsoleUserID: f.userID, HeaderTimeoutSec: 1200}}
+
+	timeoutFor := func(token string) float64 {
+		t.Helper()
+		rec := f.do("GET", "/console/api/v2/config", "", bearer(token))
+		expectStatus(t, rec, http.StatusOK)
+		var doc struct {
+			Providers map[string]struct {
+				Settings struct {
+					HeaderTimeout float64 `json:"headerTimeout"`
+				} `json:"settings"`
+			} `json:"providers"`
+		}
+		decodeBody(t, rec, &doc)
+		return doc.Providers["goproxy"].Settings.HeaderTimeout
+	}
+
+	access, _ := f.signIn()
+	if got := timeoutFor(access); got != 1200000 {
+		t.Fatalf("PC with its own value: headerTimeout = %v, want 1200000", got)
+	}
+
+	// A user that belongs to no PC gets the general value.
+	other, _, err := f.users.Create("Bob Laptop", true, 0, 0, 0, nil, nil)
+	must(t, err)
+	otherTok, _, err := f.users.AddConsoleToken(other.ID, "laptop")
+	must(t, err)
+	if got := timeoutFor(otherTok); got != 300000 {
+		t.Fatalf("user of no PC: headerTimeout = %v, want the general 300000", got)
+	}
+
+	// The PC without its own value follows the general value too.
+	f.machines[0].HeaderTimeoutSec = 0
+	if got := timeoutFor(access); got != 300000 {
+		t.Fatalf("PC without its own value: headerTimeout = %v, want 300000", got)
 	}
 }

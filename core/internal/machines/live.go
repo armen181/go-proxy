@@ -37,16 +37,40 @@ func (s *Service) applyModels(ctx context.Context, m config.Machine, emit func(s
 		return err
 	}
 	defer func() { _ = c.Close() }()
+	if err := restartWithNotice(ctx, c, emit); err != nil {
+		return err
+	}
+	return s.confirmLive(ctx, c, m, emit)
+}
+
+// restartWithNotice tells how many sessions a restart stops, then restarts
+// opencode. Used by every action that makes a new setting live.
+func restartWithNotice(ctx context.Context, c *sshx.Client, emit func(string)) error {
 	if n := workingSessions(ctx, c); n == 1 {
 		emit("1 session was working in opencode. The restart stops it; tell it to continue.")
 	} else if n > 1 {
 		emit(fmt.Sprintf("%d sessions were working in opencode. The restart stops them; tell them to continue.", n))
 	}
 	emit("Restarting opencode")
-	if err := restartOpencode(ctx, c, emit); err != nil {
-		return err
+	return restartOpencode(ctx, c, emit)
+}
+
+// pollLive calls check until it reports true or liveWait is over, and returns
+// the last result. A restarted opencode has nothing for a moment, so one look
+// is not enough.
+func (s *Service) pollLive(ctx context.Context, check func(context.Context) (bool, error)) (bool, error) {
+	deadline := time.Now().Add(s.liveWait)
+	for {
+		ok, err := check(ctx)
+		if ok || !time.Now().Before(deadline) || ctx.Err() != nil {
+			return ok, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(min(time.Second, s.liveWait/10)):
+		}
 	}
-	return s.confirmLive(ctx, c, m, emit)
 }
 
 // restartOpencode restarts opencode's background service, which every open
@@ -76,8 +100,7 @@ func workingSessions(ctx context.Context, c *sshx.Client) int {
 }
 
 // confirmLive asks the running opencode for its models and its default until
-// both are what GoProxy offers this PC. Right after a restart opencode has no
-// models at all for a moment, so one look is not enough.
+// both are what GoProxy offers this PC.
 func (s *Service) confirmLive(ctx context.Context, c *sshx.Client, m config.Machine, emit func(string)) error {
 	d := s.opencodeDeps()
 	if d.Offered == nil || m.DefaultModel == "" {
@@ -87,34 +110,31 @@ func (s *Service) confirmLive(ctx context.Context, c *sshx.Client, m config.Mach
 	provider := s.providerID()
 	want := uniqueSorted(d.Offered(ctx, m.ConsoleUserID))
 	wantDef := provider + "/" + m.DefaultModel
-	deadline := time.Now().Add(s.liveWait)
-	for {
-		got, err := listedModels(ctx, c, provider)
-		def := ""
+	var got []string
+	var def string
+	var err error
+	ok, err := s.pollLive(ctx, func(ctx context.Context) (bool, error) {
+		got, err = listedModels(ctx, c, provider)
+		def = ""
 		if err == nil {
 			def, err = defaultModel(ctx, c)
 		}
-		if err == nil && slices.Equal(got, want) && def == wantDef {
-			emit(fmt.Sprintf("Live: opencode lists %s and starts with %s.", countOf(len(got), "model"), def))
-			return nil
-		}
-		if !time.Now().Before(deadline) {
-			switch {
-			case err != nil:
-				return errors.New("opencode restarted, but does not answer: " + failureText(ctx, err, "no model list"))
-			case !slices.Equal(got, want):
-				return fmt.Errorf("opencode restarted, but still shows another model list (%d instead of %d); save again in a minute", len(got), len(want))
-			case def == "":
-				return errors.New("opencode restarted, but has no default model")
-			}
-			return fmt.Errorf("the models are live, but opencode starts with %s instead of %s; another opencode config file on this PC sets it", def, wantDef)
-		}
-		select {
-		case <-ctx.Done():
-			return errors.New(failureText(ctx, ctx.Err(), "stopped while checking opencode"))
-		case <-time.After(min(time.Second, s.liveWait/10)):
-		}
+		return err == nil && slices.Equal(got, want) && def == wantDef, err
+	})
+	switch {
+	case ok:
+		emit(fmt.Sprintf("Live: opencode lists %s and starts with %s.", countOf(len(got), "model"), def))
+		return nil
+	case ctx.Err() != nil:
+		return errors.New(failureText(ctx, ctx.Err(), "stopped while checking opencode"))
+	case err != nil:
+		return errors.New("opencode restarted, but does not answer: " + failureText(ctx, err, "no model list"))
+	case !slices.Equal(got, want):
+		return fmt.Errorf("opencode restarted, but still shows another model list (%d instead of %d); save again in a minute", len(got), len(want))
+	case def == "":
+		return errors.New("opencode restarted, but has no default model")
 	}
+	return fmt.Errorf("the models are live, but opencode starts with %s instead of %s; another opencode config file on this PC sets it", def, wantDef)
 }
 
 // listedModels is what "opencode models" shows for one provider, sorted.

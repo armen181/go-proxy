@@ -132,6 +132,7 @@ device token gets 403 `{"error":"web login required"}`.
 | `/api/machines/{id}/terminal?ticket=…` | GET (websocket) | ticket only | the PC's login shell; the ticket is the only credential |
 | `/api/machines/{id}/models` | GET | read | every model GoProxy offers, which ones are on for this PC, and its default |
 | `/api/machines/{id}/models` | PUT | 403 | `{models, default}`: choose them; answers 202 `{"jobId"}` for the job that restarts opencode on the PC and checks that the choice is live |
+| `/api/machines/{id}/header-timeout` | PUT | 403 | `{headerTimeoutSec}`: how long opencode on this PC waits for the first answer (0 or null = the general value, else 60 to 3600 s); answers 202 `{"jobId"}` for the job that restarts opencode there and checks that the running opencode has the value. An offline PC or one without opencode keeps the value, which applies at its next start. The PC detail has `headerTimeoutSec` (its own value) and `headerTimeoutEffectiveSec` |
 | `/api/machines/{id}/actions/setup` | POST | 403 | `{password, port, defaultModel}`: install or update opencode, connect it, set its default model and turn on its web UI with that password, as one job. Empty password keeps the current one |
 | `/api/machines/{id}/actions/{install\|update\|connect\|disconnect}` | POST | 403 | start an opencode action as a job; answers 202 `{"jobId"}`, or 409 when another action is running on that PC |
 | `/api/machines/{id}/webui` | POST | 403 | start a job that turns the PC's opencode web UI on the local network on or off: `{"lan", "port"?, "rotatePassword"?}`; answers 202 `{"jobId"}` |
@@ -222,6 +223,14 @@ cannot list, approve, deny or revoke sign-ins.
 | `/api/opencode/signins/deny` | POST | deny a pending sign-in: `{"userCode"}` |
 | `/api/opencode/connect` | GET | the server address and the one command for opencode |
 | `/api/users/{id}/console-revoke` | POST | revoke all opencode sign-in tokens of the user |
+
+The sign-in config (`GET /console/api/v2/config`) carries how long opencode waits
+for the first answer: `settings.headerTimeout` in the provider's settings, in
+milliseconds. It is the PC's own value when the user signs in from a Remote PC
+that has one, else the general value `settings.opencode.headerTimeoutSec`
+(`PUT /api/settings`, 0 or null = 600 s, else 60 to 3600). opencode reads it when
+it starts. `GET /api/state` shows `settings.opencode.headerTimeoutSec` and
+`headerTimeoutEffectiveSec`.
 
 ## 4. Live updates (SSE)
 

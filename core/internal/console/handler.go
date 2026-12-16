@@ -35,16 +35,19 @@ const (
 type Deps struct {
 	// PCModels is the model list chosen for the PC that signs in as a user
 	// (Remote PCs → Models); set is false when it follows the general list.
-	PCModels   func(userID string) (models []string, set bool) // may be nil
-	Users      *users.Registry
-	Devices    *DeviceStore
-	Settings   func() config.OpencodeSettings    // already Resolved()
-	Models     func(ctx context.Context) []Model // full list; the handler applies the Show-in-opencode filter
-	Accounts   func() []accounts.Account
-	Candidates func(model string) []string  // router.Candidates: account IDs
-	AdminURL   func(r *http.Request) string // e.g. "http://192.168.5.144:4881"
-	Now        func() time.Time
-	Log        func(format string, args ...any) // may be nil
+	PCModels func(userID string) (models []string, set bool) // may be nil
+	// HeaderTimeout is the seconds opencode waits for the first answer when it
+	// signs in as userID (config.UserHeaderTimeoutSec); nil: the general value.
+	HeaderTimeout func(userID string) int
+	Users         *users.Registry
+	Devices       *DeviceStore
+	Settings      func() config.OpencodeSettings    // already Resolved()
+	Models        func(ctx context.Context) []Model // full list; the handler applies the Show-in-opencode filter
+	Accounts      func() []accounts.Account
+	Candidates    func(model string) []string  // router.Candidates: account IDs
+	AdminURL      func(r *http.Request) string // e.g. "http://192.168.5.144:4881"
+	Now           func() time.Time
+	Log           func(format string, args ...any) // may be nil
 }
 
 type handler struct {
@@ -204,7 +207,7 @@ func (h *handler) config(w http.ResponseWriter, r *http.Request) {
 		base = "http://" + r.Host
 	}
 	models := h.d.ModelsFor(r.Context(), uid, s)
-	writeJSON(w, http.StatusOK, ConfigDocument(s, base, models))
+	writeJSON(w, http.StatusOK, ConfigDocument(s, base, models, h.headerTimeout(uid, s)))
 }
 
 // budgets returns one dollar limit per priced model that has candidate
@@ -306,6 +309,14 @@ func (d Deps) ModelsFor(ctx context.Context, userID string, s config.OpencodeSet
 		}
 	}
 	return FilterModels(s, d.Models(ctx))
+}
+
+// headerTimeout is the wait in seconds for opencode signed in as uid.
+func (h *handler) headerTimeout(uid string, s config.OpencodeSettings) int {
+	if h.d.HeaderTimeout != nil {
+		return h.d.HeaderTimeout(uid)
+	}
+	return s.EffectiveHeaderTimeoutSec()
 }
 
 func (h *handler) settings() config.OpencodeSettings {

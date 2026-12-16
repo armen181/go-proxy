@@ -454,7 +454,14 @@ func run() error {
 	// opencode sign-in and usage routes, served on the proxy listener. The
 	// model list is built from the same catalogs as /v1/models.
 	var machineSvc *machines.Service // set below; opencode only signs in after start
+	// headerTimeout is the wait for the first answer opencode gets when it
+	// signs in as userID: its PC's own value, else the general one.
+	headerTimeout := func(userID string) int {
+		c := live.Get()
+		return config.UserHeaderTimeoutSec(c.Settings.Opencode, c.Machines, userID)
+	}
 	consoleDeps := console.Deps{
+		HeaderTimeout: headerTimeout,
 		PCModels: func(userID string) ([]string, bool) {
 			if machineSvc == nil {
 				return nil, false
@@ -495,11 +502,12 @@ func run() error {
 		Comment: "goproxy@" + hostname,
 	})
 	machineSvc.SetOpencodeDeps(machines.OpencodeDeps{
-		Users:      userReg,
-		Devices:    devices,
-		Server:     func(pc net.IP) string { return machineOpencodeServer(live.Get().Settings, pc) },
-		Workspace:  func() string { return live.Get().Settings.Opencode.Resolved().WorkspaceName },
-		ProviderID: func() string { return live.Get().Settings.Opencode.Resolved().ProviderID },
+		Users:         userReg,
+		Devices:       devices,
+		Server:        func(pc net.IP) string { return machineOpencodeServer(live.Get().Settings, pc) },
+		Workspace:     func() string { return live.Get().Settings.Opencode.Resolved().WorkspaceName },
+		ProviderID:    func() string { return live.Get().Settings.Opencode.Resolved().ProviderID },
+		HeaderTimeout: headerTimeout,
 		Offered: func(ctx context.Context, userID string) []string {
 			var ids []string
 			for _, m := range consoleDeps.ModelsFor(ctx, userID, live.Get().Settings.Opencode.Resolved()) {

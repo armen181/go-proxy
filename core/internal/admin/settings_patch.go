@@ -34,6 +34,13 @@ func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (
 	if err != nil {
 		return cur, nil, err
 	}
+	if raw, ok := patch["opencode"]; ok && !isJSONNull(raw) {
+		merged, err := keepHeaderTimeout(cur.Opencode, raw)
+		if err != nil {
+			return cur, nil, fmt.Errorf("opencode must be an object")
+		}
+		patch = withPatchKey(patch, "opencode", merged)
+	}
 	if raw, ok := patch["lowWrite"]; ok && !isJSONNull(raw) {
 		merged, err := mergeLowWritePatch(cur.LowWrite, raw)
 		if err != nil {
@@ -160,6 +167,24 @@ func effectivePort(p, def int) int {
 		return def
 	}
 	return p
+}
+
+// keepHeaderTimeout keeps the stored general wait for an opencode object that
+// leaves headerTimeoutSec out. The rest of the object is replaced as before;
+// null or 0 in the patch resets the wait to the default.
+func keepHeaderTimeout(cur config.OpencodeSettings, raw json.RawMessage) (json.RawMessage, error) {
+	var over map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &over); err != nil {
+		return nil, err
+	}
+	if _, ok := over["headerTimeoutSec"]; !ok {
+		v, err := json.Marshal(cur.HeaderTimeoutSec)
+		if err != nil {
+			return nil, err
+		}
+		over["headerTimeoutSec"] = v
+	}
+	return json.Marshal(over)
 }
 
 // mergeLowWritePatch overlays the keys of a partial lowWrite object on the
