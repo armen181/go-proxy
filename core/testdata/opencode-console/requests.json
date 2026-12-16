@@ -1,0 +1,10 @@
+[
+  {"method": "POST", "path": "/console/auth/device/code", "headers": {}, "body": {"client_id": "opencode-cli", "supports_org_scope": true}},
+  {"method": "POST", "path": "/console/auth/device/token", "headers": {}, "body": {"grant_type": "urn:ietf:params:oauth:grant-type:device_code", "device_code": "<device_code>", "client_id": "opencode-cli"}},
+  {"method": "GET", "path": "/console/api/user", "headers": {"authorization": "Bearer <access_token>"}},
+  {"method": "GET", "path": "/console/api/orgs", "headers": {"authorization": "Bearer <access_token>"}},
+  {"method": "GET", "path": "/console/api/v2/config", "headers": {"authorization": "Bearer <access_token>", "x-org-id": "<org_id>"}},
+  {"method": "GET", "path": "/console/api/policies/current-budgets", "headers": {"authorization": "Bearer <access_token>", "x-org-id": "<org_id>"}},
+  {"method": "GET", "path": "/zen/go/v1/usage", "headers": {"authorization": "Bearer <access_token>", "x-opencode-org-id": "<org_id>"}},
+  {"method": "POST", "path": "/v1/chat/completions", "headers": {"authorization": "Bearer <access_token>"}, "note": "inference through the provider pushed in /api/v2/config uses the sign-in access token"}
+]
