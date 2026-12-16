@@ -365,7 +365,7 @@ func responsesToChat(body []byte) ([]byte, bool) {
 			messages = append(messages, map[string]any{
 				"role":         "tool",
 				"tool_call_id": callID,
-				"content":      stringifyToolOutput(mm["output"]),
+				"content":      functionOutputContent(mm["output"]),
 			})
 			continue
 		}
@@ -559,6 +559,53 @@ func normalizeChatArgs(v any) string {
 		}
 		return "{}"
 	}
+}
+
+// functionOutputContent is the chat content of a function_call_output. An
+// output list that holds an input_image becomes a chat parts array, so the
+// sanitizer can move the picture out of the tool message; any other output
+// stays the string it always was.
+func functionOutputContent(v any) any {
+	parts, ok := v.([]any)
+	if !ok {
+		return stringifyToolOutput(v)
+	}
+	hasImage := false
+	for _, p := range parts {
+		if pm, ok := p.(map[string]any); ok && strAny(pm["type"]) == "input_image" {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		return stringifyToolOutput(v)
+	}
+	out := make([]any, 0, len(parts))
+	for _, p := range parts {
+		pm, ok := p.(map[string]any)
+		if !ok {
+			out = append(out, map[string]any{"type": "text", "text": stringifyToolOutput(p)})
+			continue
+		}
+		switch {
+		case strAny(pm["type"]) == "input_image":
+			if u := responsesImageURLOf(pm); u != "" {
+				out = append(out, map[string]any{"type": "image_url", "image_url": map[string]any{"url": u}})
+			}
+		case pm["text"] != nil || pm["input_text"] != nil || pm["output_text"] != nil:
+			t := strAny(pm["text"])
+			if t == "" {
+				t = strAny(pm["input_text"])
+			}
+			if t == "" {
+				t = strAny(pm["output_text"])
+			}
+			out = append(out, map[string]any{"type": "text", "text": t})
+		default:
+			out = append(out, pm)
+		}
+	}
+	return out
 }
 
 // stringifyToolOutput coerces a function_call_output output into the string

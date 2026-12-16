@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"log"
+	"strings"
 )
 
 // sanitizeChatBody repairs a chat.completions body so every assistant
@@ -164,6 +165,66 @@ func synthesizedToolResult(id, name string) map[string]any {
 	return tm
 }
 
+// mediaCarrierHeader opens the user message that carries the pictures of a
+// tool turn (opencode does the same: the tool message keeps the text, the
+// pictures go to a user message right after the turn).
+const mediaCarrierHeader = "Attached media from tool result:"
+
+// mediaPlaceholder is the tool message text of a picture-only result.
+const mediaPlaceholder = "Media attached in the following user message."
+
+// isImagePart reports whether a content part is a chat image part.
+func isImagePart(p any) bool {
+	pm, ok := p.(map[string]any)
+	return ok && strAny(pm["type"]) == "image_url"
+}
+
+// hasImagePart reports whether a tool content array carries any picture.
+func hasImagePart(parts []any) bool {
+	for _, p := range parts {
+		if isImagePart(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitToolMedia turns a tool content array that holds pictures into the
+// tool message text and the picture parts (kept unchanged, in order). Text
+// parts join with newlines; a part that is neither text nor picture keeps
+// its JSON as one line, as the whole array was rendered before.
+func splitToolMedia(parts []any) (text string, media []any) {
+	var lines []string
+	for _, p := range parts {
+		pm, ok := p.(map[string]any)
+		switch {
+		case ok && isImagePart(p):
+			media = append(media, p)
+		case ok && strAny(pm["type"]) == "text":
+			if t, isStr := pm["text"].(string); isStr {
+				lines = append(lines, t)
+				continue
+			}
+			lines = append(lines, stringifyToolOutput(p))
+		default:
+			lines = append(lines, stringifyToolOutput(p))
+		}
+	}
+	text = strings.Join(lines, "\n")
+	if strings.TrimSpace(text) == "" {
+		text = mediaPlaceholder
+	}
+	return text, media
+}
+
+// mediaCarrier builds the user message that holds a tool turn's pictures.
+func mediaCarrier(media []any) map[string]any {
+	content := make([]any, 0, len(media)+1)
+	content = append(content, map[string]any{"type": "text", "text": mediaCarrierHeader})
+	content = append(content, media...)
+	return map[string]any{"role": "user", "content": content}
+}
+
 // sanitizeChatMessages enforces the upstream tool-flow invariant over a chat
 // message list:
 //
@@ -214,8 +275,19 @@ func sanitizeChatMessages(msgs []any, model string) (out []any, changed bool) {
 	openIdx := -1
 	synthesized := 0
 	orphanTools := 0
+	// turnMedia collects the pictures of the open turn's tool messages; they
+	// go to one carrier after the turn's last tool message.
+	var turnMedia []any
+	emitCarrier := func() {
+		if len(turnMedia) > 0 {
+			out = append(out, mediaCarrier(turnMedia))
+			turnMedia = nil
+			changed = true
+		}
+	}
 	flushOpen := func() {
 		if openIdx < 0 {
+			emitCarrier()
 			return
 		}
 		// Matched results already sit directly after the assistant message;
@@ -231,6 +303,7 @@ func sanitizeChatMessages(msgs []any, model string) (out []any, changed bool) {
 		openIdx = -1
 		pendingOrder = pendingOrder[:0]
 		pendingNames = map[string]string{}
+		emitCarrier()
 	}
 	for _, m := range merged {
 		mm, ok := m.(map[string]any)
@@ -269,7 +342,17 @@ func sanitizeChatMessages(msgs []any, model string) (out []any, changed bool) {
 			if openIdx >= 0 && id != "" {
 				if _, ok := pendingNames[id]; ok {
 					delete(pendingNames, id)
-					// Normalize tool content to a string (never null).
+					// Normalize tool content to a string (never null). A
+					// picture-carrying array keeps its text here and its
+					// pictures move to the turn's carrier.
+					if parts, isArr := mm["content"].([]any); isArr && hasImagePart(parts) {
+						text, media := splitToolMedia(parts)
+						mm["content"] = text
+						turnMedia = append(turnMedia, media...)
+						changed = true
+						out = append(out, mm)
+						continue
+					}
 					switch mm["content"].(type) {
 					case string:
 					case nil:
@@ -297,10 +380,18 @@ func sanitizeChatMessages(msgs []any, model string) (out []any, changed bool) {
 			if name := strAny(mm["name"]); name != "" {
 				label = name + " (" + label + ")"
 			}
+			body := stringifyToolOutput(mm["content"])
+			var orphanMedia []any
+			if parts, isArr := mm["content"].([]any); isArr && hasImagePart(parts) {
+				body, orphanMedia = splitToolMedia(parts)
+			}
 			out = append(out, map[string]any{
 				"role":    "user",
-				"content": "[tool result without adjacent tool call: " + label + "]\n" + stringifyToolOutput(mm["content"]),
+				"content": "[tool result without adjacent tool call: " + label + "]\n" + body,
 			})
+			if len(orphanMedia) > 0 {
+				out = append(out, mediaCarrier(orphanMedia))
+			}
 		default:
 			// Any other message (user/system/plain assistant) closes an
 			// open tool turn; uncovered calls get synthesized results.

@@ -297,6 +297,20 @@ type chatUnit struct {
 	tokens int
 }
 
+// isMediaCarrier reports whether m is the user message the sanitizer built
+// for a tool turn's pictures (its first part is the carrier header).
+func isMediaCarrier(m map[string]any) bool {
+	if strAny(m["role"]) != "user" {
+		return false
+	}
+	parts, ok := m["content"].([]any)
+	if !ok || len(parts) == 0 {
+		return false
+	}
+	first, ok := parts[0].(map[string]any)
+	return ok && strAny(first["type"]) == "text" && strAny(first["text"]) == mediaCarrierHeader
+}
+
 // groupChatUnits splits messages (already sanitized) into pinned system
 // prefix + atomic units. Tool outputs always join their assistant's unit;
 // stray tools with no open turn join the previous tool unit when adjacent,
@@ -337,6 +351,11 @@ func groupChatUnits(msgs []any) (pinned []any, units []chatUnit) {
 			flush()
 			cur = &chatUnit{msgs: []any{m}, tokens: estimateJSONTokens(m)}
 		case strAny(mm["role"]) == "tool" && cur != nil:
+			cur.msgs = append(cur.msgs, m)
+			cur.tokens += estimateJSONTokens(m)
+		case cur != nil && isMediaCarrier(mm):
+			// The pictures of the open tool turn (sanitizeChatMessages puts
+			// them right after its last tool message): one unit with it.
 			cur.msgs = append(cur.msgs, m)
 			cur.tokens += estimateJSONTokens(m)
 		case strAny(mm["role"]) == "tool" && len(units) > 0:
