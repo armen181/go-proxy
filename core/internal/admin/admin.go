@@ -19,6 +19,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/aging"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/console"
 	"github.com/goproxy/goproxy-core/internal/netguard"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
@@ -48,10 +49,13 @@ type Options struct {
 	OpenDesign *upstream.OpenDesignClient
 	// Users is the API user registry (may be nil when user management is
 	// disabled).
-	Users  *users.Registry
-	Store  *store.Store
-	Bus    *proxy.EventBus
-	Poller *quota.Poller
+	Users *users.Registry
+	// Devices holds the pending opencode sign-ins (nil: sign-in disabled, the
+	// sign-in routes then 503).
+	Devices *console.DeviceStore
+	Store   *store.Store
+	Bus     *proxy.EventBus
+	Poller  *quota.Poller
 	// CacheWatch is the prompt-cache guard (nil: feature off; the cache
 	// guard endpoints then report it disabled).
 	CacheWatch *cachewatch.Watcher
@@ -143,6 +147,17 @@ func New(opts Options) *Server {
 		s.opts.WebhookNotifier = notify.New(
 			s.opts.Bus, opts.WebhookURL, opts.WebhookSecret, opts.WebhookEvents, s.log)
 	}
+	// A new opencode sign-in is announced on the event bus (SSE) so the admin
+	// UI can offer to approve it.
+	if s.opts.Devices != nil && s.opts.Bus != nil {
+		s.opts.Devices.OnStart(func(p console.Pending) {
+			s.opts.Bus.Publish(proxy.Event{
+				Type:     proxy.EventOpencodeSigninPending,
+				UserCode: p.UserCode,
+				IP:       p.IP,
+			})
+		})
+	}
 	return s
 }
 
@@ -187,6 +202,13 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/requests/", s.auth(s.handleRequestItem))
 	mux.HandleFunc("/api/users", s.auth(s.handleUsers))
 	mux.HandleFunc("/api/users/", s.auth(s.handleUserItem))
+	// opencode sign-in approval. Web login or the operator token only: a
+	// device (phone) token cannot list, approve, deny or revoke sign-ins.
+	mux.HandleFunc("/api/opencode/signins", s.authWeb(s.handleOpencodeSignins))
+	mux.HandleFunc("/api/opencode/signins/approve", s.authWeb(s.handleOpencodeApprove))
+	mux.HandleFunc("/api/opencode/signins/deny", s.authWeb(s.handleOpencodeDeny))
+	mux.HandleFunc("/api/opencode/connect", s.authWeb(s.handleOpencodeConnect))
+	mux.HandleFunc("/api/users/{id}/console-revoke", s.authWeb(s.handleConsoleRevoke))
 	mux.HandleFunc("/api/stats", s.auth(s.handleStats))
 	mux.HandleFunc("/api/stats/timeseries", s.auth(s.handleStatsTimeseries))
 	mux.HandleFunc("/api/stats/series", s.auth(s.handleStatsSeries))
@@ -252,6 +274,36 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 					}
 				}
 				next(w, r)
+				return
+			}
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": map[string]any{"type": "AuthError", "message": "Invalid admin token."},
+		})
+	}
+}
+
+// authWeb is auth for the routes a device token must not reach: the operator
+// admin token or a web session (with the same must-change-password check).
+// A device token gets 403 "web login required".
+func (s *Server) authWeb(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tok := bearer(r.Header.Get("Authorization"))
+		if s.opts.Token != "" && equal(tok, s.opts.Token) {
+			next(w, r)
+			return
+		}
+		if info, ok := s.sessions.lookup(tok); ok {
+			if info.mustChange {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "password change required"})
+				return
+			}
+			next(w, r)
+			return
+		}
+		if s.opts.Live != nil {
+			if _, ok := s.opts.Live.MatchAPIToken(tok); ok {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "web login required"})
 				return
 			}
 		}

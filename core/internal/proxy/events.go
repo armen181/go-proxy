@@ -26,6 +26,9 @@ const (
 	// EventCacheBlocked fires when the cache guard blocks a session whose
 	// prompt cache keeps missing (Message names the session).
 	EventCacheBlocked = "cache.blocked"
+	// EventOpencodeSigninPending fires when opencode starts a device sign-in
+	// that waits for approval in the admin UI (UserCode and IP are set).
+	EventOpencodeSigninPending = "opencode.signin.pending"
 )
 
 // Event is one bus event. Payload is kept small and JSON-friendly.
@@ -37,6 +40,9 @@ type Event struct {
 	PrevState string               `json:"prevState,omitempty"`
 	Request   *store.RequestRecord `json:"request,omitempty"`
 	Message   string               `json:"message,omitempty"`
+	// UserCode and IP are set on opencode.signin.pending events.
+	UserCode string `json:"userCode,omitempty"`
+	IP       string `json:"ip,omitempty"`
 }
 
 // EventBus is a small fan-out broadcaster for SSE subscribers. Subscribers

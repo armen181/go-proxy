@@ -43,6 +43,9 @@ type userView struct {
 	AllowedModels []string `json:"allowedModels,omitempty"`
 	// DeniedModels blocks these models regardless of AllowedModels.
 	DeniedModels []string `json:"deniedModels,omitempty"`
+	// ConsoleSignins counts the opencode sign-ins (credential pairs) the user
+	// holds.
+	ConsoleSignins int `json:"consoleSignins"`
 }
 
 func (s *Server) userView(u users.User, withToken string) userView {
@@ -57,6 +60,9 @@ func (s *Server) userView(u users.User, withToken string) userView {
 	}
 	if withToken != "" {
 		v.Token = withToken
+	}
+	if s.opts.Users != nil {
+		v.ConsoleSignins = s.opts.Users.ConsoleTokenCount(u.ID)
 	}
 	return v
 }

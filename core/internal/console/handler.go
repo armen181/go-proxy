@@ -403,3 +403,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
+
+// RequestHostName returns the host part of the request's Host header, without
+// the port and brackets (IPv6). It is "" when the header is empty.
+func RequestHostName(r *http.Request) string {
+	h := r.Host
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return host
+	}
+	return strings.Trim(h, "[]")
+}
