@@ -475,6 +475,8 @@ type commandCodeBackend struct{}
 
 func (commandCodeBackend) Kind() config.ProviderKind { return config.ProviderCommandCode }
 
+func (commandCodeBackend) Prefix() string { return "commandcode/" }
+
 func (commandCodeBackend) Classify(resp *http.Response, errBody []byte) *upstream.Error {
 	return upstream.ParseCommandError(resp, errBody)
 }

@@ -299,7 +299,7 @@ func (s *Server) forwardToAccount(ctx context.Context, acct *accounts.Account, b
 	copyForwardHeaders(req.Header, s.lastIncomingHeaders(ctx, path))
 	applyAuth(req, acct.Key, style)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "opencode/1.18.29")
+	req.Header.Set("User-Agent", openCodeUserAgent)
 	applyOpenCodeIdentity(req, body)
 	resp, err := s.send(req, acct)
 	if err != nil {

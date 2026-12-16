@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -47,26 +46,17 @@ type attemptVerdict struct {
 // caller still owns the side effects (the Command Code entitlement memory,
 // benching, invalidation, events).
 func classifyAttempt(kind config.ProviderKind, resp *http.Response, errBody []byte) (attemptVerdict, *upstream.Error) {
-	var uerr *upstream.Error
-	switch kind {
-	case config.ProviderCommandCode:
-		uerr = upstream.ParseCommandError(resp, errBody)
-	case config.ProviderOpenDesign:
-		uerr = upstream.ParseOpenDesignError(resp, errBody)
-	default:
-		uerr = upstream.ParseError(resp, errBody)
-	}
-	v := attemptVerdict{
-		PlanGatedOD:   kind == config.ProviderOpenDesign && uerr.Cause == "plan_gated",
-		Limit:         upstream.ClassifyLimit(uerr),
-		ModelNotFound: upstream.IsModelNotFound(uerr),
-		Auth:          uerr.IsAuthError(),
-		ServerError:   resp.StatusCode >= http.StatusInternalServerError,
-	}
-	if kind == config.ProviderCommandCode {
-		v.CommandPlanGated = upstream.IsPlanGatedError(uerr)
-	}
-	return v, uerr
+	b := backendFor(kind)
+	uerr := b.Classify(resp, errBody)
+	gate := b.PlanGate(uerr)
+	return attemptVerdict{
+		PlanGatedOD:      gate == gateOpenDesignModel,
+		Limit:            upstream.ClassifyLimit(uerr),
+		ModelNotFound:    upstream.IsModelNotFound(uerr),
+		Auth:             uerr.IsAuthError(),
+		CommandPlanGated: gate == gateCommandEntitlement,
+		ServerError:      resp.StatusCode >= http.StatusInternalServerError,
+	}, uerr
 }
 
 // retryClassMax is the max extra attempts per request for the generic
@@ -96,7 +86,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// accounts convert directly; Command Code accounts go through the
 		// gateway first and then back to responses (pipeCommandAsResponses).
 		if translatedToChat {
-			if acct.Provider == config.ProviderCommandCode {
+			if backendFor(acct.Provider).GatewayReply() {
 				tokens := s.pipeCommandAsResponses(w, resp, requestIsStreaming(body), model)
 				return resp.StatusCode, acctID, nil, tokens
 			}
@@ -108,7 +98,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// in the gateway shape, so they are rendered as responses first
 		// (buffered) and then re-read as chat.
 		if translatedToResponses {
-			if acct.Provider == config.ProviderCommandCode {
+			if backendFor(acct.Provider).GatewayReply() {
 				buf := &bufferedResponse{}
 				s.pipeCommandAsResponses(buf, resp, requestIsStreaming(body), model)
 				status := buf.status
@@ -129,11 +119,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// A responses-protocol model served by the Command Code gateway: the
 		// request was translated to the chat envelope per account, so the
 		// NDJSON reply must come back in the responses shape.
-		if path == "/v1/responses" && acct.Provider == config.ProviderCommandCode {
+		if path == "/v1/responses" && backendFor(acct.Provider).GatewayReply() {
 			tokens := s.pipeCommandAsResponses(w, resp, requestIsStreaming(body), model)
 			return resp.StatusCode, acctID, nil, tokens
 		}
-		tokens, copyErr := s.pipeResponse(w, resp, acct.Provider == config.ProviderCommandCode, requestIsStreaming(body), model)
+		tokens, copyErr := s.pipeResponse(w, resp, backendFor(acct.Provider).GatewayReply(), requestIsStreaming(body), model)
 		return resp.StatusCode, acctID, copyErr, tokens
 	}
 
@@ -161,7 +151,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// converter speaks OpenAI chat only, so an Anthropic /v1/messages request
 	// never goes to it unless the client pinned Command Code itself.
 	canServe := func(a accounts.Account) bool {
-		if path == "/v1/messages" && a.Provider == config.ProviderCommandCode && home != config.ProviderCommandCode {
+		if !backendFor(a.Provider).Accepts(path, home == a.Provider) {
 			return false
 		}
 		// A provider whose catalog says the model is not served over this
@@ -229,23 +219,16 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// vendor-prefixed Command Code slug ("deepseek/deepseek-v4.1-flash")
 		// falling back to them is sent under its bare name. Command Code maps
 		// bare ids to its slugs itself (mapModelToCommandSlug).
-		if acct.Provider != config.ProviderCommandCode {
-			sendBody = bareModelBody(sendBody)
-		}
-		if acct.Provider == config.ProviderOpenDesign {
-			if nb, action := normalizeOpenDesignReasoningEffort(model, sendBody); action != "" {
-				s.logf("open-design reasoning effort for %s: %s", model, action)
-				sendBody = nb
-			}
+		sendBody = backendFor(acct.Provider).WireBody(sendBody)
+		if nb, action := backendFor(acct.Provider).Normalize(model, sendBody); action != "" {
+			s.logf("open-design reasoning effort for %s: %s", model, action)
+			sendBody = nb
 		}
 		// OpenCode's Anthropic endpoint authenticates with x-api-key +
 		// anthropic-version, whatever route the request came in on (an
 		// /open-design/v1/messages request falling back to OpenCode arrives
 		// with the Bearer style).
-		acctStyle := style
-		if acct.Provider == config.ProviderOpenCode && path == "/v1/messages" {
-			acctStyle = upstream.AuthXAPIKey
-		}
+		acctStyle := backendFor(acct.Provider).StyleFor(path, style)
 		resp, err := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
 		if err != nil {
 			// A canceled client is not an account failure: no failover, no
@@ -293,9 +276,8 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// enumerating the accepted set; rewrite the effort (alias xhigh→max
 		// when possible, else drop it) and retry the SAME account once.
 		// Bounded: at most one repair per candidate.
-		if acct.Provider == config.ProviderOpenDesign &&
-			(resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
-			if repaired, action, ok := repairOpenDesignReasoningEffort(sendBody, errBody); ok {
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
+			if repaired, action, ok := backendFor(acct.Provider).Repair(sendBody, errBody); ok {
 				s.logf("open-design reasoning effort repair for %s: %s (retrying once)", model, action)
 				if resp2, err2 := s.forwardWithTransportRetry(ctx, &acct, repaired, path, method, style); err2 == nil {
 					resp = resp2
@@ -508,53 +490,10 @@ func (s *Server) forwardWithTransportRetry(ctx context.Context, acct *accounts.A
 // doForwardMethod is doForward with an explicit method (replays reuse the
 // captured method).
 func (s *Server) doForwardMethod(ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle) (*http.Response, error) {
-	if acct.Provider == config.ProviderCommandCode {
-		if s.opts.Command == nil {
-			return nil, fmt.Errorf("commandcode provider not configured")
-		}
-		// A responses-protocol model (gpt-5.6-luna, grok-4.5, muse …) can be
-		// routed to a Command Code account. The gateway envelope speaks the
-		// chat message list only, so translate per account; the NDJSON reply
-		// is converted back to responses in forwardWithRetryMethod.
-		ccInput, err := translateCCResponsesBody(path, body)
-		if err != nil {
-			return nil, err
-		}
-		// Map a bare opencode model id ("deepseek-v4-flash") to the Command
-		// Code gateway slug ("deepseek/deepseek-v4-flash") so the gateway
-		// recognizes the model. Models already scoped to commandcode keep
-		// their slug.
-		ccBody, err := mapModelToCommandSlug(s.opts.Command, ccInput)
-		if err != nil {
-			return nil, err
-		}
-		req, err := s.opts.Command.NewGenerateRequest(ctx, ccBody, acct.Key)
-		if err != nil {
-			return nil, err
-		}
-		return s.send(req, acct)
-	}
-	if acct.Provider == config.ProviderOpenDesign {
-		req, err := s.openDesignRequest(ctx, acct, body, path, method)
-		if err != nil {
-			return nil, err
-		}
-		return s.send(req, acct)
-	}
-	req, err := s.opts.Client.NewInferenceRequest(ctx, method, path, bytes.NewReader(body), acct.Key, style)
+	req, err := backendFor(acct.Provider).NewRequest(s, ctx, acct, body, path, method, style)
 	if err != nil {
 		return nil, err
 	}
-	copyForwardHeaders(req.Header, s.lastIncomingHeaders(ctx, path))
-	applyAuth(req, acct.Key, style)
-	req.Header.Set("Content-Type", "application/json")
-	// The Zen edge WAF (Cloudflare) filters on request fingerprint and 1010s
-	// non-allowlisted User-Agents (verified: identical key+body gets 200 with
-	// an opencode UA, 1010 with Python-urllib/Codex UAs). Act on behalf of
-	// opencode clients with its UA instead of forwarding arbitrary client
-	// signatures. Keep in sync with the installed opencode when it changes.
-	req.Header.Set("User-Agent", "opencode/1.18.29")
-	applyOpenCodeIdentity(req, body)
 	return s.send(req, acct)
 }
 

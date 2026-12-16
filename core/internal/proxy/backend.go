@@ -109,6 +109,9 @@ const (
 // behaviour the provider switch had before the split.
 type Backend interface {
 	Kind() config.ProviderKind
+	// Prefix is the model-id prefix that pins a request to this provider
+	// ("" when the provider has none).
+	Prefix() string
 	// Classify parses a pre-stream error body with the provider's vocabulary.
 	Classify(resp *http.Response, errBody []byte) *upstream.Error
 	// PlanGate reports the provider's plan-gate answer for a parsed error.
@@ -141,11 +144,23 @@ var backends = map[config.ProviderKind]Backend{
 	config.ProviderOpenDesign:  openDesignBackend{},
 }
 
-// backendFor returns the Backend for a provider. Unknown kinds use the
-// OpenCode (generic) behaviour, as the switches did before.
+// unclassifiedBackend serves an account whose provider is unset or unknown.
+// It behaves as OpenCode (the generic path) except for the auth style: the
+// provider switches never applied the OpenCode /v1/messages style to these.
+type unclassifiedBackend struct{ openCodeBackend }
+
+func (unclassifiedBackend) Kind() config.ProviderKind { return "" }
+
+func (unclassifiedBackend) Prefix() string { return "" }
+
+func (unclassifiedBackend) StyleFor(_ string, style upstream.AuthStyle) upstream.AuthStyle {
+	return style
+}
+
+// backendFor returns the Backend for a provider.
 func backendFor(kind config.ProviderKind) Backend {
 	if b, ok := backends[kind]; ok {
 		return b
 	}
-	return backends[config.ProviderOpenCode]
+	return unclassifiedBackend{}
 }

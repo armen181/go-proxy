@@ -592,15 +592,13 @@ func (s *Server) styleForPath(path string) upstream.AuthStyle {
 }
 
 // pinnedProvider reports the provider a scoped model id pins
-// ("open-design/…", "opencode-go/…", "commandcode/…"); "" for bare ids.
+// ("open-design/…", "opencode-go/…", "commandcode/…"); "" for bare ids. The
+// prefixes are disjoint, so the order of the backend table does not matter.
 func pinnedProvider(routeModel string) config.ProviderKind {
-	switch {
-	case strings.HasPrefix(routeModel, "commandcode/"):
-		return config.ProviderCommandCode
-	case strings.HasPrefix(routeModel, "opencode-go/"):
-		return config.ProviderOpenCode
-	case strings.HasPrefix(routeModel, "open-design/"):
-		return config.ProviderOpenDesign
+	for kind, b := range backends {
+		if p := b.Prefix(); p != "" && strings.HasPrefix(routeModel, p) {
+			return kind
+		}
 	}
 	return ""
 }

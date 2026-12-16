@@ -179,6 +179,8 @@ type openDesignBackend struct{}
 
 func (openDesignBackend) Kind() config.ProviderKind { return config.ProviderOpenDesign }
 
+func (openDesignBackend) Prefix() string { return "open-design/" }
+
 func (openDesignBackend) Classify(resp *http.Response, errBody []byte) *upstream.Error {
 	return upstream.ParseOpenDesignError(resp, errBody)
 }

@@ -93,6 +93,8 @@ type openCodeBackend struct{}
 
 func (openCodeBackend) Kind() config.ProviderKind { return config.ProviderOpenCode }
 
+func (openCodeBackend) Prefix() string { return "opencode-go/" }
+
 func (openCodeBackend) Classify(resp *http.Response, errBody []byte) *upstream.Error {
 	return upstream.ParseError(resp, errBody)
 }
