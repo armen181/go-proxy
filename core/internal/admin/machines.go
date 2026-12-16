@@ -2,6 +2,7 @@ package admin
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -336,4 +337,150 @@ func (s *Server) handleMachineCheck(w http.ResponseWriter, r *http.Request) {
 	st := s.opts.Machines.Check(r.Context(), id)
 	s.publishMachine(id)
 	writeJSON(w, http.StatusOK, map[string]any{"status": statusOf(st)})
+}
+
+// jobJSON is a PC job as the API shows it: its output lines, never a secret.
+type jobJSON struct {
+	ID        string     `json:"id"`
+	MachineID string     `json:"machineId"`
+	Action    string     `json:"action"`
+	Started   time.Time  `json:"started"`
+	Finished  *time.Time `json:"finished,omitempty"`
+	Done      bool       `json:"done"`
+	OK        bool       `json:"ok"`
+	Error     string     `json:"error,omitempty"`
+	Lines     []string   `json:"lines"`
+}
+
+// publishMachineJob tells SSE clients about one output line of a job, or the
+// end of the job (done, ok). The line text stays out of the event.
+func (s *Server) publishMachineJob(machineID, jobID string, done, ok bool) {
+	if s.opts.Bus == nil {
+		return
+	}
+	s.opts.Bus.Publish(proxy.Event{
+		Type: proxy.EventMachineJob, MachineID: machineID, JobID: jobID, Done: done, OK: ok,
+	})
+}
+
+// handleMachineAction implements POST /api/machines/{id}/actions/{action}
+// for install, update, connect and disconnect. It answers 202 with the job id.
+func (s *Server) handleMachineAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	a := machines.Action(r.PathValue("action"))
+	switch a {
+	case machines.ActionInstall, machines.ActionUpdate, machines.ActionConnect, machines.ActionDisconnect:
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "unknown action"})
+		return
+	}
+	s.startMachineJob(w, r.PathValue("id"), a, machines.WebUIParams{})
+}
+
+// handleMachineWebUI implements POST {lan, port, rotatePassword}: it changes
+// the PC's opencode web UI settings as a job and answers 202 with the job id.
+func (s *Server) handleMachineWebUI(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	var body struct {
+		LAN            bool `json:"lan"`
+		Port           int  `json:"port"`
+		RotatePassword bool `json:"rotatePassword"`
+	}
+	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	s.startMachineJob(w, r.PathValue("id"), machines.ActionWebUI, machines.WebUIParams{
+		LAN: body.LAN, Port: body.Port, RotatePassword: body.RotatePassword,
+	})
+}
+
+// startMachineJob starts an action and writes its 202 answer or the failure.
+func (s *Server) startMachineJob(w http.ResponseWriter, id string, a machines.Action, p machines.WebUIParams) {
+	jobID, err := s.opts.Machines.Start(id, a, p)
+	switch {
+	case errors.Is(err, machines.ErrBusy):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": machines.ErrBusy.Error()})
+		return
+	case err != nil:
+		machineErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"jobId": jobID})
+}
+
+// handleMachineJob implements GET /api/machines/{id}/jobs/{jobId}.
+func (s *Server) handleMachineJob(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	j, ok := s.opts.Machines.Job(r.PathValue("id"), r.PathValue("jobId"))
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "job not found"})
+		return
+	}
+	out := jobJSON{
+		ID: j.ID, MachineID: j.MachineID, Action: string(j.Action), Started: j.Started,
+		Done: j.Done, OK: j.OK, Error: j.Error, Lines: j.Lines,
+	}
+	if out.Lines == nil {
+		out.Lines = []string{}
+	}
+	if !j.Finished.IsZero() {
+		f := j.Finished
+		out.Finished = &f
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": out})
+}
+
+// handleMachineWebUIPassword implements POST {password?}: the web UI password
+// GoProxy set on the PC. It needs the same recent-password re-check as the
+// terminal; the operator token needs none.
+func (s *Server) handleMachineWebUIPassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	id := r.PathValue("id")
+	if _, ok := s.opts.Machines.Get(id); !ok {
+		machineErr(w, machines.ErrNotFound)
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	password := body.Password
+	body.Password = ""
+	if !s.requireRecentPassword(w, r, password) {
+		return
+	}
+	pw, ok := s.opts.Machines.WebUIPassword(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no web UI password is set on this PC"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"password": pw})
 }

@@ -120,26 +120,8 @@ func (s *Server) handleTerminalTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	password := body.Password
 	body.Password = ""
-
-	tok := bearer(r.Header.Get("Authorization"))
-	if s.opts.Token == "" || !equal(tok, s.opts.Token) {
-		// Not the operator: authWeb has already accepted a live web session.
-		info, ok := s.sessions.lookup(tok)
-		if !ok {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "web login required"})
-			return
-		}
-		fresh := !info.passwordAt.IsZero() && s.sessions.now().Sub(info.passwordAt) <= terminalPasswordAge
-		switch {
-		case password != "":
-			if !s.checkTerminalPassword(w, r, password) {
-				return
-			}
-			s.sessions.markPassword(tok)
-		case !fresh:
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "password required"})
-			return
-		}
+	if !s.requireRecentPassword(w, r, password) {
+		return
 	}
 
 	cols, rows := clampTermSize(body.Cols, body.Rows)
@@ -149,6 +131,37 @@ func (s *Server) handleTerminalTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ticket": ticket, "expiresIn": int(terminalTicketTTL.Seconds())})
+}
+
+// requireRecentPassword is the password re-check for sensitive routes (the
+// terminal ticket and the web UI password). The operator token passes. A web
+// session passes when its password was entered within terminalPasswordAge,
+// or when this request carries the right password, which then refreshes the
+// session. Otherwise it writes the failure answer and returns false.
+func (s *Server) requireRecentPassword(w http.ResponseWriter, r *http.Request, password string) bool {
+	tok := bearer(r.Header.Get("Authorization"))
+	if s.opts.Token != "" && equal(tok, s.opts.Token) {
+		return true
+	}
+	// Not the operator: authWeb has already accepted a live web session.
+	info, ok := s.sessions.lookup(tok)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "web login required"})
+		return false
+	}
+	fresh := !info.passwordAt.IsZero() && s.sessions.now().Sub(info.passwordAt) <= terminalPasswordAge
+	switch {
+	case password != "":
+		if !s.checkTerminalPassword(w, r, password) {
+			return false
+		}
+		s.sessions.markPassword(tok)
+		return true
+	case !fresh:
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "password required"})
+		return false
+	}
+	return true
 }
 
 // checkTerminalPassword re-checks the admin password for a terminal ticket. A

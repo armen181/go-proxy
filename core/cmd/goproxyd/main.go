@@ -457,6 +457,32 @@ func run() error {
 		Save:    saveConfig,
 		Comment: "goproxy@" + hostname,
 	})
+	machineSvc.SetOpencodeDeps(machines.OpencodeDeps{
+		Users:     userReg,
+		Devices:   devices,
+		Server:    func() string { return machineOpencodeServer(live.Get().Settings) },
+		Workspace: func() string { return live.Get().Settings.Opencode.Resolved().WorkspaceName },
+		SeedModels: func(ids []string) {
+			changed := false
+			if _, err := live.Update(func(c *config.Config) error {
+				if c.Settings.Opencode.ModelsSet {
+					return nil
+				}
+				c.Settings.Opencode.Models = ids
+				c.Settings.Opencode.ModelsSet = true
+				changed = true
+				return nil
+			}); err != nil {
+				log.Printf("machines: could not seed the opencode model list: %v", err)
+				return
+			}
+			if changed {
+				if err := saveConfig(); err != nil {
+					log.Printf("machines: save config: %v", err)
+				}
+			}
+		},
+	})
 	adminSrv := admin.New(admin.Options{
 		ODControl:    openDesignControlClient,
 		Machines:     machineSvc,
@@ -780,6 +806,52 @@ func consoleAdminURL(s config.Settings, r *http.Request) string {
 		port = config.DefaultAdminPort
 	}
 	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// machineOpencodeServer is the sign-in address opencode on a remote PC uses:
+// settings.opencode.publicURL when set, else this host's LAN address with the
+// proxy port (the proxy bind when it is a concrete address and no LAN address
+// is found), plus /console. It is empty when no address is known.
+func machineOpencodeServer(s config.Settings) string {
+	base := s.Opencode.Resolved().PublicURL
+	if base == "" {
+		host := lanIPv4()
+		if host == "" {
+			if ip := net.ParseIP(s.ProxyBind); ip != nil && !ip.IsUnspecified() {
+				host = ip.String()
+			}
+		}
+		if host == "" {
+			return ""
+		}
+		port := s.ProxyPort
+		if port <= 0 {
+			port = config.DefaultProxyPort
+		}
+		base = "http://" + net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	return base + "/console"
+}
+
+// lanIPv4 returns the first non-loopback, non-link-local IPv4 address of this
+// host, or "" when there is none.
+func lanIPv4() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip4 := ipn.IP.To4()
+		if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+			continue
+		}
+		return ip4.String()
+	}
+	return ""
 }
 
 func restoreAccountState(reg *accounts.Registry, snap store.StateSnapshot) {

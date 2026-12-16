@@ -166,6 +166,10 @@ func New(opts Options) *Server {
 			})
 		})
 	}
+	// PC job output and job ends are announced as machine.job (SSE).
+	if s.opts.Machines != nil {
+		s.opts.Machines.SetJobHook(s.publishMachineJob)
+	}
 	return s
 }
 
@@ -224,6 +228,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/machines/{id}/hostkey", s.authWeb(s.handleMachineHostKey))
 	mux.HandleFunc("/api/machines/{id}/install-key", s.authWeb(s.handleMachineInstallKey))
 	mux.HandleFunc("/api/machines/{id}/check", s.authWeb(s.handleMachineCheck))
+	// PC setup: jobs (install, update, connect, disconnect, web UI). Every
+	// route here needs a web login or the operator token.
+	mux.HandleFunc("/api/machines/{id}/actions/{action}", s.authWeb(s.handleMachineAction))
+	mux.HandleFunc("/api/machines/{id}/webui", s.authWeb(s.handleMachineWebUI))
+	mux.HandleFunc("/api/machines/{id}/webui/password", s.authWeb(s.handleMachineWebUIPassword))
+	mux.HandleFunc("/api/machines/{id}/jobs/{jobId}", s.authWeb(s.handleMachineJob))
 	// Terminal: the ticket is issued after a password re-check (web login or
 	// operator token). The websocket takes only the one-time ticket.
 	mux.HandleFunc("/api/machines/{id}/terminal-ticket", s.authWeb(s.handleTerminalTicket))

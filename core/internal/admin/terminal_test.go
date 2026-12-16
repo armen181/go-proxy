@@ -50,6 +50,7 @@ type termFixture struct {
 	ssh   *sshtest.Server
 	svc   *machines.Service
 	clock *fakeClock
+	bus   *proxy.EventBus
 }
 
 func newTermFixture(t *testing.T) *termFixture {
@@ -72,6 +73,7 @@ func newTermFixture(t *testing.T) *termFixture {
 		ssh:   sshtest.Start(t, sshtest.Options{Password: testMachinePassword}),
 		svc:   ms,
 		clock: clk,
+		bus:   bus,
 	}
 }
 

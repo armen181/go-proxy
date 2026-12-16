@@ -103,6 +103,7 @@ type actions struct {
 	busy map[string]string // machine id -> running job id
 	jobs map[string]*Job   // job id -> job
 	deps OpencodeDeps
+	hook func(machineID, jobID string, done, ok bool)
 }
 
 func newActions() *actions {
@@ -156,6 +157,15 @@ func (s *Service) Start(id string, a Action, p WebUIParams) (string, error) {
 
 	go s.runJob(m, job, p)
 	return jobID, nil
+}
+
+// SetJobHook registers fn to run after each output line a job keeps and once
+// when the job ends (done is set, ok says how it ended). It runs without the
+// service lock held. Pass nil to remove it.
+func (s *Service) SetJobHook(fn func(machineID, jobID string, done, ok bool)) {
+	s.act.mu.Lock()
+	defer s.act.mu.Unlock()
+	s.act.hook = fn
 }
 
 // Job returns a copy of a job of the PC.
@@ -240,7 +250,6 @@ func actionTitle(a Action) string {
 func (s *Service) finishJob(job *Job, err error) {
 	s.record(job.MachineID, actionTitle(job.Action), resultOf(err), "")
 	s.act.mu.Lock()
-	defer s.act.mu.Unlock()
 	job.Done = true
 	job.OK = err == nil
 	job.Finished = s.now()
@@ -248,6 +257,11 @@ func (s *Service) finishJob(job *Job, err error) {
 		job.Error = err.Error()
 	}
 	delete(s.act.busy, job.MachineID)
+	hook := s.act.hook
+	s.act.mu.Unlock()
+	if hook != nil {
+		hook(job.MachineID, job.ID, true, job.OK)
+	}
 }
 
 // addLine appends an output line to the job, dropping lines that look like
@@ -257,10 +271,14 @@ func (s *Service) addLine(job *Job, line string) {
 		return
 	}
 	s.act.mu.Lock()
-	defer s.act.mu.Unlock()
 	job.Lines = append(job.Lines, line)
 	if n := len(job.Lines); n > jobLineKeep {
 		job.Lines = append([]string(nil), job.Lines[n-jobLineKeep:]...)
+	}
+	hook := s.act.hook
+	s.act.mu.Unlock()
+	if hook != nil {
+		hook(job.MachineID, job.ID, false, false)
 	}
 }
 

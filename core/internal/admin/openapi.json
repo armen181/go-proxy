@@ -7633,6 +7633,377 @@
         }
       }
     },
+    "/api/machines/{id}/actions/{action}": {
+      "post": {
+        "summary": "Start a setup action on a remote PC",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_actions_action",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Starts install, update, connect or disconnect as a background job on this PC and answers 202 with its jobId. One action runs per PC at a time (409 otherwise). Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "action",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "install",
+                "update",
+                "connect",
+                "disconnect"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Job started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "jobId": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown PC or unknown action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another action is running on this PC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/webui": {
+      "post": {
+        "summary": "Change the opencode web UI of a remote PC",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_webui",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Starts a job that writes the PC's opencode service.json (listen on the local network or this PC only, port, password) and restarts the web UI service. The password is kept by GoProxy and is never returned by the PC list; read it with POST /api/machines/{id}/webui/password. Answers 202 with jobId. Web login or operator token only.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "lan": {
+                    "type": "boolean",
+                    "description": "Listen on the local network instead of this PC only"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535,
+                    "description": "0 keeps the current port"
+                  },
+                  "rotatePassword": {
+                    "type": "boolean",
+                    "description": "Generate a new password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Job started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "jobId": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body or port",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another action is running on this PC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/webui/password": {
+      "post": {
+        "summary": "Read the web UI password of a remote PC",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_webui_password",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Returns the web UI password GoProxy set on this PC. A web session whose admin password was entered more than 10 minutes ago must send password in the body (the same re-check as the terminal ticket). The operator token needs none. Device tokens get 403. The password is never logged.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "description": "Admin password (web session re-check)"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The web UI password",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "password": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Password required or wrong password",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No web UI password is set on this PC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/jobs/{jobId}": {
+      "get": {
+        "summary": "Read a PC job",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get_api_machines_id_jobs_jobId",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Returns one job of this PC: its state and its last 100 output lines. Lines with anything that looks like a token, password or secret are removed. Web login or operator token only.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "job": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "machineId": {
+                          "type": "string"
+                        },
+                        "action": {
+                          "type": "string"
+                        },
+                        "started": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "finished": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "done": {
+                          "type": "boolean"
+                        },
+                        "ok": {
+                          "type": "boolean"
+                        },
+                        "error": {
+                          "type": "string"
+                        },
+                        "lines": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown PC or job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/machines/{id}/terminal-ticket": {
       "post": {
         "summary": "Get a terminal ticket for a remote PC",
