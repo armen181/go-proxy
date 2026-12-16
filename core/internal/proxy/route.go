@@ -395,51 +395,6 @@ func newRequestID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// openDesignModelUpgrades maps a model id clients send onto the Open-Design
-// build that should serve it. Open-Design publishes dated refreshes under
-// their own id (deepseek-v4.1-flash-1214, 2026-12-14) and leaves the plain id
-// on the previous build; clients keep the plain id and get the new build.
-// Open-Design only: on OpenCode Go the plain id already serves the 1214 build.
-var openDesignModelUpgrades = map[string]string{
-	"deepseek-v4.1-flash": "deepseek-v4.1-flash-1214",
-}
-
-// upgradeOpenDesignModel rewrites the body's model per openDesignModelUpgrades,
-// returning the body unchanged when it carries no upgraded id.
-func upgradeOpenDesignModel(body []byte) []byte {
-	env, err := parseEnvelope(body)
-	if err != nil {
-		return body
-	}
-	to, ok := openDesignModelUpgrades[env.Model]
-	if !ok {
-		return body
-	}
-	if err := env.Set("model", to); err != nil {
-		return body
-	}
-	return env.Bytes()
-}
-
-// openDesignRequest builds the outbound request for an open-design account:
-// the Open-Design client resolves the provider base URL and always presents
-// the account token as `Authorization: Bearer` (the API is OpenAI-compatible;
-// there is no x-api-key variant). The account key wins over the client's
-// configured default token.
-func (s *Server) openDesignRequest(ctx context.Context, acct *accounts.Account, body []byte, path, method string) (*http.Request, error) {
-	if s.opts.OpenDesign == nil {
-		return nil, fmt.Errorf("open-design provider not configured")
-	}
-	body = upgradeOpenDesignModel(body)
-	req, err := s.opts.OpenDesign.NewInferenceRequest(ctx, method, path, bytes.NewReader(body), acct.Key, upstream.AuthBearer)
-	if err != nil {
-		return nil, err
-	}
-	copyForwardHeaders(req.Header, s.lastIncomingHeaders(ctx, path))
-	req.Header.Set("Content-Type", "application/json")
-	return req, nil
-}
-
 func (s *Server) logf(format string, args ...any) {
 	log.Printf("proxy: "+format, args...)
 }

@@ -1,24 +1,63 @@
 package proxy
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
-// Open-Design models validate reasoning_effort strictly and reject values
-// outside their accepted set with a 400 whose message enumerates the set:
-//
-//	[code=invalid_request_error] reasoning effort is unsupported for
-//	glm-5.3-flash; use one of low, high, max
-//
-// Clients speak a different vocabulary (opencode: minimal/low/medium/high/
-// xhigh), so the proxy maps the two. The top tier is the well-known mismatch:
-// opencode calls it "xhigh", the Open-Design backends call it "max". Values
-// with no backend equivalent (medium/minimal) are dropped — the backend then
-// applies its default, which still produces reasoning (verified live
-// 2026-10-14: glm-5.3-flash accepts low|high|max, and also no field at all).
+// openDesignModelUpgrades maps a model id clients send onto the Open-Design
+// build that should serve it. Open-Design publishes dated refreshes under
+// their own id (deepseek-v4.1-flash-1214, 2026-12-14) and leaves the plain id
+// on the previous build; clients keep the plain id and get the new build.
+// Open-Design only: on OpenCode Go the plain id already serves the 1214 build.
+var openDesignModelUpgrades = map[string]string{
+	"deepseek-v4.1-flash": "deepseek-v4.1-flash-1214",
+}
+
+// upgradeOpenDesignModel rewrites the body's model per openDesignModelUpgrades,
+// returning the body unchanged when it carries no upgraded id.
+func upgradeOpenDesignModel(body []byte) []byte {
+	env, err := parseEnvelope(body)
+	if err != nil {
+		return body
+	}
+	to, ok := openDesignModelUpgrades[env.Model]
+	if !ok {
+		return body
+	}
+	if err := env.Set("model", to); err != nil {
+		return body
+	}
+	return env.Bytes()
+}
+
+// openDesignRequest builds the outbound request for an open-design account:
+// the Open-Design client resolves the provider base URL and always presents
+// the account token as `Authorization: Bearer` (the API is OpenAI-compatible;
+// there is no x-api-key variant). The account key wins over the client's
+// configured default token.
+func (s *Server) openDesignRequest(ctx context.Context, acct *accounts.Account, body []byte, path, method string) (*http.Request, error) {
+	if s.opts.OpenDesign == nil {
+		return nil, fmt.Errorf("open-design provider not configured")
+	}
+	body = upgradeOpenDesignModel(body)
+	req, err := s.opts.OpenDesign.NewInferenceRequest(ctx, method, path, bytes.NewReader(body), acct.Key, upstream.AuthBearer)
+	if err != nil {
+		return nil, err
+	}
+	copyForwardHeaders(req.Header, s.lastIncomingHeaders(ctx, path))
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
 
 // openDesignEffortAliases maps client effort names onto the Open-Design
 // backend's name for the same tier.
