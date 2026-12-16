@@ -206,12 +206,6 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 				"redactPatterns":       cfg.Settings.RedactPatterns,
 				"redactReplacement":    cfg.Settings.RedactReplacement,
 				"adminUsername":        cfg.AdminAuthUsername(),
-				"opencode": map[string]any{
-					// headerTimeoutSec is the stored general wait (0 = default);
-					// the effective one is what the sign-in config carries.
-					"headerTimeoutSec":          cfg.Settings.Opencode.HeaderTimeoutSec,
-					"headerTimeoutEffectiveSec": cfg.Settings.Opencode.EffectiveHeaderTimeoutSec(),
-				},
 			}
 			if cfg.Settings.GlobalVPN != nil {
 				m["globalVpn"] = map[string]any{

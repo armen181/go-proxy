@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/sshx"
@@ -72,32 +73,32 @@ func (s *Service) applyHeaderTimeout(ctx context.Context, m config.Machine, emit
 }
 
 // liveHeaderTimeoutMs is the provider's headerTimeout (milliseconds) in the
-// config the running opencode uses.
+// config the running opencode uses. opencode answers with a list of its config
+// sources, the sign-in document among them; a later one that sets the value
+// wins. ("opencode debug config" does not show what comes from the sign-in.)
 func liveHeaderTimeoutMs(ctx context.Context, c *sshx.Client, provider string) (int, error) {
-	res, err := c.Run(ctx, findOpencodeSh+"\"$GP_OC\" debug config </dev/null\n")
+	res, err := c.Run(ctx, findOpencodeSh+"\"$GP_OC\" api GET /api/config </dev/null\n")
 	if err != nil {
 		return 0, err
 	}
-	if res.Exit != 0 {
-		return 0, errors.New("opencode debug config failed")
+	var sources []struct {
+		Info struct {
+			Providers map[string]struct {
+				Settings struct {
+					HeaderTimeout *float64 `json:"headerTimeout"`
+				} `json:"settings"`
+			} `json:"providers"`
+		} `json:"info"`
 	}
-	var doc struct {
-		Provider map[string]struct {
-			Settings map[string]any `json:"settings"`
-		} `json:"provider"`
-	}
-	if err := json.Unmarshal(res.Stdout, &doc); err != nil {
+	if res.Exit != 0 || json.Unmarshal(res.Stdout, &sources) != nil {
 		return 0, errors.New("opencode did not print its config")
 	}
-	p, ok := doc.Provider[provider]
-	if !ok {
-		return 0, fmt.Errorf("opencode has no %s provider", provider)
+	for _, src := range slices.Backward(sources) {
+		if v := src.Info.Providers[provider].Settings.HeaderTimeout; v != nil {
+			return int(*v), nil
+		}
 	}
-	v, ok := p.Settings["headerTimeout"].(float64)
-	if !ok {
-		return 0, errors.New("opencode has no headerTimeout")
-	}
-	return int(v), nil
+	return 0, fmt.Errorf("opencode has no wait time for the %s provider", provider)
 }
 
 // durationText says a wait in words: "10 minutes", "1 minute", "90 seconds".

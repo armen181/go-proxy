@@ -103,23 +103,24 @@ func TestSettingsPatchKeepsHeaderTimeout(t *testing.T) {
 	}
 }
 
-// GET /api/state shows the stored general wait and the one that applies.
-func TestAdminStateShowsHeaderTimeout(t *testing.T) {
+// GET /api/settings shows the general wait (0 = the default of 600 s).
+func TestAdminSettingsHeaderTimeout(t *testing.T) {
 	srv, _, _, _, _, _ := buildAdmin(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	get := func() map[string]any {
 		t.Helper()
-		resp := authReq(t, http.MethodGet, ts.URL+"/api/state", testToken, nil)
+		resp := authReq(t, http.MethodGet, ts.URL+"/api/settings", testToken, nil)
 		defer resp.Body.Close()
 		var st map[string]any
 		if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
 			t.Fatal(err)
 		}
-		return st["settings"].(map[string]any)["opencode"].(map[string]any)
+		o, _ := st["opencode"].(map[string]any)
+		return o
 	}
-	if o := get(); o["headerTimeoutSec"] != float64(0) || o["headerTimeoutEffectiveSec"] != float64(600) {
-		t.Fatalf("default = %v, want 0 and effective 600", o)
+	if o := get(); o["headerTimeoutSec"] != nil {
+		t.Fatalf("default = %v, want it left out", o)
 	}
 	if resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{"opencode": map[string]any{"headerTimeoutSec": 59}}); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("PUT general 59 = %d, want 400", resp.StatusCode)
@@ -127,7 +128,7 @@ func TestAdminStateShowsHeaderTimeout(t *testing.T) {
 	if resp := authReq(t, http.MethodPut, ts.URL+"/api/settings", testToken, map[string]any{"opencode": map[string]any{"headerTimeoutSec": 1800}}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT general 1800 = %d", resp.StatusCode)
 	}
-	if o := get(); o["headerTimeoutSec"] != float64(1800) || o["headerTimeoutEffectiveSec"] != float64(1800) {
+	if o := get(); o["headerTimeoutSec"] != float64(1800) {
 		t.Fatalf("after 1800 = %v", o)
 	}
 }

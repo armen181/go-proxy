@@ -18,7 +18,7 @@ Commit subjects are the detailed record: `git log --oneline`.
   opencode on the PC and checks the running opencode's value. Offline PCs keep
   the value until opencode next starts.
 - The PC detail shows `headerTimeoutSec` and `headerTimeoutEffectiveSec`;
-  GET /api/state shows the general value under `settings.opencode`.
+  `GET /api/settings` shows the general value.
 
 ### Web UI: aligned account cards and Remote PC checks
 

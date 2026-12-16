@@ -229,8 +229,7 @@ for the first answer: `settings.headerTimeout` in the provider's settings, in
 milliseconds. It is the PC's own value when the user signs in from a Remote PC
 that has one, else the general value `settings.opencode.headerTimeoutSec`
 (`PUT /api/settings`, 0 or null = 600 s, else 60 to 3600). opencode reads it when
-it starts. `GET /api/state` shows `settings.opencode.headerTimeoutSec` and
-`headerTimeoutEffectiveSec`.
+it starts. `GET /api/settings` shows the stored general value.
 
 ## 4. Live updates (SSE)
 
