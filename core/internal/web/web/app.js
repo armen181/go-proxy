@@ -2623,6 +2623,7 @@
     if (ck) ck.addEventListener('click', function () { confirmMachineKey(v, ck); });
     var to = $('#mach-term-open', el);
     if (to) to.addEventListener('click', function () { termOpen(v); });
+    discloseSections(el, 'pc', {});
     wireMachineSections(v, el);
     if (!mach.usage || mach.usage.machineId !== v.id) loadMachineUsage(v);
   }
@@ -2983,6 +2984,7 @@
       paintMachModels(mm);
     }).catch(function (e) {
       mm.node.innerHTML = '<div class="card-header"><h3>Models</h3></div><p class="machine-state">' + escapeHtml(machineErrText(e, 'Could not load the models.')) + '</p>';
+      discloseSections(mm.node, 'pc', {});
     });
   }
 
@@ -3024,6 +3026,7 @@
       if (again) again.focus();
     });
     paintMachModelRows(mm);
+    discloseSections(mm.node, 'pc', {});
   }
 
   function paintMachModelRows(mm) {
@@ -4027,6 +4030,7 @@
       el.replaceWith(fresh);
       bindRowDrag(fresh, list);
     });
+    syncMoveButtons(list);
     return true;
   }
 
@@ -4110,7 +4114,7 @@
       '<span class="groups-title-icon">' + icon('layers', 18) + '</span>' +
       '<div>' +
       '<h3>Provider groups</h3>' +
-      '<p class="groups-sub">Group accounts into one provider \u2014 when one account nears its limit, the next serves automatically. A group serves only its allowed models.</p>' +
+      '<p class="groups-sub">Group accounts into one provider \u2014 when one account nears its limit, the next serves automatically.<span class="groups-more"> A group serves only its allowed models.</span></p>' +
       '</div>' +
       '</div>' +
       '<button class="btn btn-secondary" id="grp-add"><span>' + icon('plus', 15) + '</span> New group</button>' +
@@ -4568,30 +4572,30 @@
   function accountRow(a, i, preferredId) {
     var chips = '';
     if (a.provider === 'commandcode') {
-      chips += '<span class="chip chip-indigo">command</span>';
+      chips += '<span class="chip chip-indigo chip-badge">command</span>';
     } else if (a.provider === 'open-design') {
-      chips += '<span class="chip chip-grey">open-design</span>';
+      chips += '<span class="chip chip-grey chip-badge">open-design</span>';
       if (a.quotaAdvisory && a.quota && !a.quota.unsupported) {
-        chips += '<span class="chip chip-amber" title="Quota read on the control plane with the control key \u2014 display-only, never used for routing">control quota</span>';
+        chips += '<span class="chip chip-amber chip-badge" title="Quota read on the control plane with the control key \u2014 display-only, never used for routing">control quota</span>';
       }
     }
     if (preferredId && preferredId === a.id) {
-      chips += '<span class="chip chip-green">preferred</span>';
+      chips += '<span class="chip chip-green chip-state">preferred</span>';
     }
     var st = accountStatus(a);
-    if (st === 'rate-limited') chips += '<span class="chip chip-red">rate-limited</span>';
-    else if (st === 'no api access') chips += '<span class="chip chip-amber">no api access</span>';
+    if (st === 'rate-limited') chips += '<span class="chip chip-red chip-state">rate-limited</span>';
+    else if (st === 'no api access') chips += '<span class="chip chip-amber chip-state">no api access</span>';
     // VPN chip: global mode → all accounts show VPN status; legacy per-account mode → only a.vpn.enabled.
     var gvOn = !!(state.data && state.data.settings && state.data.settings.globalVpn && state.data.settings.globalVpn.enabled);
     if (gvOn || (a.vpn && a.vpn.enabled)) {
       var vs = (state.vpnFor ? state.vpnFor(a.id) : null) || (state.data && state.data.vpn ? state.data.vpn[a.id] : null);
       var egress = vs ? (vs.egressIp || vs.egressIP || '') : '';
       var errMsg = vs ? (vs.error || '') : '';
-      if (errMsg) chips += '<span class="chip chip-red" title="' + escapeHtml(errMsg) + '">VPN: error</span>';
-      else if (egress) chips += '<span class="chip chip-teal" title="' + escapeHtml(egress) + '">VPN: ' + escapeHtml(egress) + '</span>';
-      else if (vs && vs.connected) chips += '<span class="chip chip-green">VPN: connected</span>';
-      else if (vs && vs.enabled) chips += '<span class="chip chip-amber">VPN: connecting\u2026</span>';
-      else chips += '<span class="chip chip-teal">VPN</span>';
+      if (errMsg) chips += '<span class="chip chip-red chip-badge" title="' + escapeHtml(errMsg) + '">VPN: error</span>';
+      else if (egress) chips += '<span class="chip chip-teal chip-badge" title="' + escapeHtml(egress) + '">VPN: ' + escapeHtml(egress) + '</span>';
+      else if (vs && vs.connected) chips += '<span class="chip chip-green chip-badge">VPN: connected</span>';
+      else if (vs && vs.enabled) chips += '<span class="chip chip-amber chip-badge">VPN: connecting\u2026</span>';
+      else chips += '<span class="chip chip-teal chip-badge">VPN</span>';
     }
 
     var labels = '';
@@ -4605,7 +4609,7 @@
     return '<div class="account-row" draggable="true" data-id="' + escapeHtml(a.id) + '" data-i="' + i + '">' +
       '<span class="drag-handle">' + icon('drag', 18) + '</span>' +
       '<div class="ar-main">' +
-      '<div class="ar-title">' + escapeHtml(a.name) + ' ' + chips + '</div>' +
+      '<div class="ar-title"><span class="ar-name">' + escapeHtml(a.name) + '</span> ' + chips + '<span class="ar-break" aria-hidden="true"></span></div>' +
       '<div class="ar-sub"><span class="mono">' + escapeHtml(a.keyMasked || '') + '</span> ' + labels + '</div>' +
       controlPlanLine(a) + localUsageLine(a) + probeLine(a) +
       '</div>' +
@@ -4615,6 +4619,8 @@
       '<div class="kebab-wrap">' +
       '<button class="icon-btn kebab-btn" data-action="kebab" data-id="' + escapeHtml(a.id) + '" aria-label="Account menu">' + icon('dots', 16) + '</button>' +
       '<div class="kebab-menu" hidden>' +
+      '<button class="kebab-item" data-action="move-up" data-id="' + escapeHtml(a.id) + '" title="Move up (higher priority)">' + icon('chevron-up', 14) + ' Move up</button>' +
+      '<button class="kebab-item" data-action="move-down" data-id="' + escapeHtml(a.id) + '" title="Move down (lower priority)">' + icon('chevron-down', 14) + ' Move down</button>' +
       '<button class="kebab-item" data-action="vpn">' + icon('shield', 14) + ' VPN</button>' +
       '<button class="kebab-item" data-action="edit">' + icon('edit', 14) + ' Edit</button>' +
       (a.provider === 'open-design' ? '<button class="kebab-item" data-action="probe">' + icon('bolt', 14) + ' Probe limits</button>' : '') +
@@ -4665,18 +4671,56 @@
       var visible = rows.map(function (r) { return r.getAttribute('data-id'); });
       visible.splice(to, 1);
       visible.splice(from, 0, providerDragId);
-      var inVisible = {};
-      visible.forEach(function (id) { inVisible[id] = true; });
-      var vi = 0;
-      var order = ((state.data && state.data.accounts) || []).map(function (a) {
-        return inVisible[a.id] ? visible[vi++] : a.id;
-      });
-      api.put('/api/accounts/order', { order: order }).then(function () {
-        state.refreshQuiet();
-        toast('Priority order saved', 'success');
-      }).catch(function (e) {
-        toast('Reorder failed: ' + ((e && e.data && e.data.error) || 'error'), 'error');
-      });
+      saveVisibleOrder(visible, 'Priority order saved');
+    });
+  }
+
+  // saveVisibleOrder saves the priority order. visible lists the ungrouped
+  // accounts in their new order; grouped accounts keep their positions.
+  // SetOrder requires every account id exactly once. The list keeps its
+  // scroll position across the redraw.
+  function saveVisibleOrder(visible, okText) {
+    var inVisible = {};
+    visible.forEach(function (id) { inVisible[id] = true; });
+    var vi = 0;
+    var order = ((state.data && state.data.accounts) || []).map(function (a) {
+      return inVisible[a.id] ? visible[vi++] : a.id;
+    });
+    var keep = viewEl.scrollTop;
+    return api.put('/api/accounts/order', { order: order }).then(function () {
+      toast(okText, 'success');
+      return state.refreshQuiet();
+    }, function (e) {
+      toast('Reorder failed: ' + ((e && e.data && e.data.error) || 'error'), 'error');
+    }).then(function () {
+      if (CURRENT_VIEW === 'accounts') viewEl.scrollTop = keep;
+    });
+  }
+
+  // moveAccountRow moves one ungrouped account up (dir -1) or down (dir 1)
+  // by one place. It is the touch way to reorder, next to the drag handle,
+  // and uses the same save as a drop.
+  function moveAccountRow(id, dir) {
+    var list = $('[data-role="account-list"]', viewEl);
+    closeKebabs();
+    if (!list) return;
+    var visible = $$('.account-row', list).map(function (r) { return r.getAttribute('data-id'); });
+    var from = visible.indexOf(id), to = from + dir;
+    if (from < 0 || to < 0 || to >= visible.length) return;
+    visible.splice(from, 1);
+    visible.splice(to, 0, id);
+    saveVisibleOrder(visible, 'Moved to place ' + (to + 1) + ' of ' + visible.length);
+  }
+
+  // syncMoveButtons disables "Move up" on the first row and "Move down" on
+  // the last one. Run after every render or row swap of the providers list.
+  function syncMoveButtons(list) {
+    var rows = $$('.account-row', list);
+    rows.forEach(function (r, i) {
+      var up = r.querySelector('[data-action="move-up"]');
+      var down = r.querySelector('[data-action="move-down"]');
+      if (up) up.disabled = i === 0;
+      if (down) down.disabled = i === rows.length - 1;
     });
   }
 
@@ -4687,6 +4731,7 @@
     var list = $('[data-role="account-list"]');
     if (list) {
       $$('.account-row', list).forEach(function (row) { bindRowDrag(row, list); });
+      syncMoveButtons(list);
     }
 
     // Group row actions (delegated on the groups section — explicit buttons).
@@ -4740,6 +4785,8 @@
       if (action === 'vpn') openAccountVPNConfig(acct);
       else if (action === 'reveal') revealKey(acct);
       else if (action === 'kebab') toggleKebab(btn);
+      else if (action === 'move-up') moveAccountRow(acct.id, -1);
+      else if (action === 'move-down') moveAccountRow(acct.id, 1);
       else if (action === 'edit') openAccountWizard(acct);
       else if (action === 'pause') {
         api.put('/api/accounts', { id: acct.id, enabled: !acct.enabled }).then(function () {
@@ -4764,8 +4811,11 @@
     });
 
     // Kebab menu items are wired separately (they are re-rendered with the row).
+    // The move items are handled by the list's delegated click above.
     $$('.kebab-item', list).forEach(function (item) {
       item.addEventListener('click', function (e) {
+        var mv = item.getAttribute('data-action');
+        if (mv === 'move-up' || mv === 'move-down') return;
         e.stopPropagation();
         var menu = item.closest('.kebab-menu');
         var btn = menu && menu.previousElementSibling;
@@ -5885,6 +5935,7 @@
       '<p class="view-sub">Core daemon configuration \u2014 changes apply immediately (except the proxy port)</p></div></div>';
     html += '<div class="settings-grid">';
 
+html += '<h3 class="set-group" data-grp="conn">Connection</h3>';
     // 1. Proxy
     html += settingsCard('Proxy', 'network', '<div class="setting-row">' +
       '<div class="setting-label">Proxy port' +
@@ -5894,6 +5945,7 @@
       '<div class="mono-hint" id="set-baseurl-hint">&quot;baseURL&quot;: &quot;http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '&quot;' +
       '<button class="icon-btn mono-copy" data-copy="http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '" title="Copy base URL" aria-label="Copy base URL">' + icon('copy', 14) + '</button></div>');
 
+html += '<h3 class="set-group" data-grp="accounts">Accounts and quota</h3>';
     // 1.5 Global VPN
     var gv = (s.globalVpn && typeof s.globalVpn === 'object') ? s.globalVpn : {};
     var gvHasAuth = !!gv.hasAuth;
@@ -5922,12 +5974,14 @@
       '<button class="btn btn-secondary btn-sm" id="set-recheck"><span>' + icon('bolt', 14) + '</span> Re-check quotas</button>' +
       '</div>');
 
+html += '<h3 class="set-group" data-grp="advanced">Advanced</h3>';
     // 3. Startup
     html += settingsCard('Startup', 'power', settingsSwitchRow('set-autostart', 'Launch at login', 'Linux autostart .desktop entry; on the web this still controls the daemon setting.', s.autostart));
 
     // 4. Notifications
     html += settingsCard('Notifications', 'clock', settingsSwitchRow('set-notifications', 'Desktop notifications', 'Web UI shows in-app toasts; this controls the desktop app.', s.notifications));
 
+html += '<h3 class="set-group" data-grp="storage">Storage</h3>';
     // 5. Request capture
     html += settingsCard('Request capture', 'split', settingsSwitchRow('set-capture', 'Capture request bodies', 'Store request bodies locally so they can be replayed. Off keeps the request log content-free.', s.captureBodies) +
       '<div class="setting-row">' +
@@ -6070,6 +6124,7 @@
     // 11d. AI access to Remote PCs (MCP): switch, address, keys. wireMcpCard loads
     // GET /api/mcp and GET /api/machines and fills #set-mcp.
     var mcSec = (typeof s.machineCheckSec === 'number') ? s.machineCheckSec : 60;
+html += '<h3 class="set-group" data-grp="ai">AI access and PCs</h3>';
     html += settingsCard('Remote PCs', 'network', '<div class="setting-row">' +
       '<div class="setting-label">Check Remote PCs' +
       '<span class="setting-sub">How often the open Remote PC pages refresh their status. Checks run only while the tab is visible.</span></div>' +
@@ -6099,6 +6154,18 @@
 
     html += '</div>';
     viewEl.innerHTML = html;
+    discloseSections(viewEl, 'set', {
+      'set:proxy': String(proxyPort),
+      'set:global-vpn': onOff(gv.enabled),
+      'set:switching': pct + '%',
+      'set:startup': onOff(s.autostart),
+      'set:notifications': onOff(s.notifications),
+      'set:request-capture': onOff(s.captureBodies),
+      'set:vision-bridge': onOff(vb.enabled),
+      'set:tool-result-aging': onOff(ta.enabled),
+      'set:low-write-mode-sd-card': onOff(lw.enabled),
+      'set:remote-pcs': machineCheckChoices(mcSec).filter(function (o) { return o.v === mcSec; })[0].label
+    });
     wireSettingsView(d);
     wireApiTokens();
     wireMcpCard();
@@ -6468,6 +6535,8 @@
     }
 
     function render() {
+      var nKeys = (st.keys || []).length;
+      setDiscValue('set:ai-access-to-remote-pcs-mcp', nKeys === 1 ? '1 key' : nKeys + ' keys');
       var html = '<label class="setting-row mcp-switch" for="set-mcp-enabled"><span class="setting-label">Allow AI tools to use Remote PCs' +
         '<span class="setting-sub">When off, keys do not work and running commands end</span></span>' +
         '<span class="setting-control"><span class="switch"><input type="checkbox" id="set-mcp-enabled"' + (st.enabled ? ' checked' : '') + '><span class="track"></span></span></span></label>' +
@@ -6595,9 +6664,8 @@
     }).join('');
   }
 
-  // machineCheckOptions renders the "Check Remote PCs" choices. A value set
-  // through the API that is not in the list is added, so it is still shown.
-  function machineCheckOptions(current) {
+  // machineCheckChoices lists the "Check Remote PCs" choices, with the current value.
+  function machineCheckChoices(current) {
     var choices = [
       { v: 0, label: 'Off (only Check now)' }, { v: 30, label: 'Every 30 seconds' },
       { v: 60, label: 'Every minute' }, { v: 120, label: 'Every 2 minutes' },
@@ -6607,7 +6675,15 @@
       choices.push({ v: current, label: 'Every ' + current + ' seconds' });
       choices.sort(function (a, b) { return a.v - b.v; });
     }
-    return choices.map(function (o) {
+    return choices;
+  }
+
+  function onOff(on) { return on ? 'On' : 'Off'; }
+
+  // machineCheckOptions renders the "Check Remote PCs" choices. A value set
+  // through the API that is not in the list is added, so it is still shown.
+  function machineCheckOptions(current) {
+    return machineCheckChoices(current).map(function (o) {
       return '<option value="' + o.v + '"' + (current === o.v ? ' selected' : '') + '>' + escapeHtml(o.label) + '</option>';
     }).join('');
   }
@@ -8281,6 +8357,90 @@
   var phoneMQ = window.matchMedia ? window.matchMedia('(max-width: 720px), (max-height: 500px) and (pointer: coarse)') : null;
   var cardOpenState = {};
   function isPhone() { return !!(phoneMQ && phoneMQ.matches); }
+
+  // ---- Phone disclosure (M3) ----
+  // On phones the cards of Settings and the Remote PC page open and close on a
+  // tap (discloseSections). On desktop nothing changes: no button, no hidden
+  // part. phoneOpen keeps each section's state by scope and key, so a redraw
+  // or a live update keeps what is open.
+  var phoneOpen = {};
+  var PHONE_OPEN_AT_FIRST = { 'pc:overview': true, 'pc:opencode': true };
+
+  function slugOf(text) {
+    return String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  }
+
+  // discloseSections turns each card (.settings-card, .machine-section) under
+  // root into a section: its header keeps the title and any actions; the rest
+  // moves into .sec-body, hidden while closed. values maps a key to the short
+  // text shown on the closed row. Does nothing on desktop; idempotent.
+  function discloseSections(root, scope, values) {
+    if (!isPhone() || !root) return;
+    var secs = [].slice.call(root.querySelectorAll('.machine-section, .settings-card'));
+    if (root.matches && root.matches('.machine-section, .settings-card')) secs.unshift(root);
+    secs.forEach(function (sec) {
+      if (sec.querySelector(':scope > .sec-body') || sec.querySelector(':scope > .kill-switch')) return;
+      var header = sec.querySelector(':scope > .card-header') || sec.querySelector(':scope > h3');
+      var h3 = header && (header.tagName === 'H3' ? header : header.querySelector('h3'));
+      if (!h3) return;
+      var key = scope + ':' + slugOf(h3.textContent);
+      var open = phoneOpen[key] !== undefined ? !!phoneOpen[key] : !!PHONE_OPEN_AT_FIRST[key];
+      var bodyId = 'sec-' + key.replace(/[^a-zA-Z0-9]+/g, '-');
+      var body = document.createElement('div');
+      body.className = 'sec-body';
+      body.id = bodyId;
+      [].slice.call(sec.childNodes).forEach(function (n) { if (n !== header) body.appendChild(n); });
+      sec.appendChild(body);
+      sec.setAttribute('data-sec', key);
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'disc-btn';
+      btn.setAttribute('data-disc', key);
+      btn.setAttribute('aria-controls', bodyId);
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      while (h3.firstChild) btn.appendChild(h3.firstChild);
+      var val = document.createElement('span');
+      val.className = 'disc-val';
+      val.textContent = (values && values[key]) || '';
+      btn.appendChild(val);
+      var chev = document.createElement('span');
+      chev.className = 'disc-chev';
+      chev.setAttribute('aria-hidden', 'true');
+      chev.innerHTML = icon('chevron-down', 16);
+      btn.appendChild(chev);
+      h3.classList.add('disc-h');
+      h3.appendChild(btn);
+      if (!open) body.hidden = true;
+    });
+  }
+
+  // setDiscValue sets the short text of a closed Settings row (for example
+  // "2 keys" once the MCP keys have loaded).
+  function setDiscValue(key, text) {
+    var v = viewEl.querySelector('.disc-btn[data-disc="' + key + '"] .disc-val');
+    if (v) v.textContent = text;
+  }
+
+  // A tap on a section header opens or closes it (phones only).
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest && e.target.closest('.disc-btn');
+    if (!btn || !isPhone()) return;
+    var key = btn.getAttribute('data-disc');
+    var open = btn.getAttribute('aria-expanded') !== 'true';
+    phoneOpen[key] = open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    var body = document.getElementById(btn.getAttribute('aria-controls'));
+    if (body) body.hidden = !open;
+  });
+
+  // Crossing the breakpoint (rotating a tablet) redraws the pages that differ.
+  if (phoneMQ) {
+    var onPhoneChange = function () {
+      if (CURRENT_VIEW === 'settings' || CURRENT_VIEW === 'machines') renderView(false);
+    };
+    if (phoneMQ.addEventListener) phoneMQ.addEventListener('change', onPhoneChange);
+    else if (phoneMQ.addListener) phoneMQ.addListener(onPhoneChange);
+  }
 
   // cardToggleCell is the Details button of a card (shown on phones only).
   function cardToggleCell(key) {

@@ -331,5 +331,158 @@
 /* ==== end M2 ==== */
 
 /* ==== M3: settings, accounts, Remote PCs ==== */
+/* Desktop: the phone-only markup (section buttons, group headings, the break
+   inside account titles) is built only on phones; these two rules hide it there. */
+.set-group, .ar-break { display: none; }
 
+@media (max-width: 720px), (max-height: 500px) and (pointer: coarse) {
+  /* --- Settings: a list of sections, in five groups (order is set here) --- */
+  .settings-grid { display: flex; flex-direction: column; column-count: auto; gap: 8px; }
+  .settings-card { display: block; width: auto; margin: 0; padding: 0; overflow: hidden; }
+  .settings-card:hover { transform: none; box-shadow: var(--shadow); }
+  .settings-card:has(> .kill-switch) { order: 0; padding: 14px 16px; }
+  .set-group {
+    display: block; margin: 12px 4px 0; font-size: 12px; font-weight: 600; letter-spacing: .04em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .set-group[data-grp="conn"] { order: 10; }
+  .settings-card[data-sec="set:proxy"] { order: 11; }
+  .settings-card[data-sec="set:opencode"] { order: 12; }
+  .settings-card[data-sec="set:api-tokens-phone-app"] { order: 13; }
+  .set-group[data-grp="accounts"] { order: 20; }
+  .settings-card[data-sec="set:switching"] { order: 21; }
+  .settings-card[data-sec="set:global-vpn"] { order: 22; }
+  .set-group[data-grp="ai"] { order: 30; }
+  .settings-card[data-sec="set:remote-pcs"] { order: 31; }
+  .settings-card[data-sec="set:ai-access-to-remote-pcs-mcp"] { order: 32; }
+  .set-group[data-grp="storage"] { order: 40; }
+  .settings-card[data-sec="set:request-capture"] { order: 41; }
+  .settings-card[data-sec="set:low-write-mode-sd-card"] { order: 42; }
+  .settings-card[data-sec="set:backup"] { order: 43; }
+  .settings-card[data-sec="set:log"] { order: 44; }
+  .set-group[data-grp="advanced"] { order: 50; }
+  .settings-card[data-sec="set:startup"] { order: 51; }
+  .settings-card[data-sec="set:notifications"] { order: 52; }
+  .settings-card[data-sec="set:vision-bridge"] { order: 53; }
+  .settings-card[data-sec="set:tool-result-aging"] { order: 54; }
+  .settings-card[data-sec="set:observability"] { order: 55; }
+  .settings-card[data-sec="set:core"] { order: 56; }
+  .settings-card > h3 { margin: 0; }
+  .settings-card > .sec-body { padding: 0 16px 16px; }
+  .settings-card:has(> .kill-switch) .kill-switch { min-height: 44px; }
+  .kill-switch-label { font-size: 15px; }
+
+  /* --- section headers (Settings cards and Remote PC sections) --- */
+  .sec-body[hidden] { display: none !important; }
+  .disc-h { margin: 0; }
+  .disc-btn {
+    display: flex; align-items: center; gap: 10px; width: 100%; min-height: 52px; margin: 0; padding: 8px 16px;
+    background: none; border: 0; border-radius: 12px; color: var(--text); font: inherit; font-size: 15px; font-weight: 600;
+    line-height: 1.3; text-align: left; overflow-wrap: anywhere; cursor: pointer;
+  }
+  .disc-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+  .disc-btn > svg { color: var(--muted); flex: none; }
+  .disc-val { margin-left: auto; padding-left: 8px; font-size: 14px; font-weight: 500; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .disc-val:empty { display: none; }
+  .disc-chev { display: inline-flex; flex: none; color: var(--muted); transition: transform 150ms var(--ease); }
+  .disc-btn[aria-expanded="true"] .disc-chev { transform: rotate(180deg); }
+  .machine-section > .card-header { flex-wrap: wrap; gap: 8px; }
+  .machine-section > .card-header > .disc-h { flex: 1 1 100%; }
+  .machine-section .disc-btn { min-height: 44px; padding: 0; font-size: 16px; }
+  .machine-section .disc-val { display: none; }
+  .machine-section > .card-header .view-actions { width: 100%; flex-wrap: wrap; gap: 8px; }
+  .machine-section > .card-header .view-actions .btn { min-height: 44px; }
+
+  /* --- Settings rows: label and help above a full-width field; switches stay right --- */
+  .setting-row { flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 8px; padding: 12px 0; }
+  .setting-row:has(> .setting-control > .switch) { flex-direction: row; align-items: center; justify-content: space-between; }
+  .setting-row:has(> .setting-control > .switch) .setting-control { width: auto; }
+  .setting-row + .setting-row { border-top: 1px solid var(--border); }
+  .setting-row > .btn { width: 100%; }
+  .setting-label { font-size: 15px; line-height: 1.35; }
+  .setting-label .setting-sub { font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+  .setting-control { width: 100%; min-width: 0; }
+  .setting-control .select-wrap { width: 100%; }
+  .setting-control .field-input, .setting-control .field-select, .setting-control .num-input {
+    width: 100%; min-width: 0; min-height: 44px; padding: 10px 12px; font-size: 16px;
+  }
+  .setting-control .switch { min-width: 52px; min-height: 44px; display: inline-flex; align-items: center; }
+  .setting-note, .mono-hint, .setting-sub { font-size: 13px; overflow-wrap: anywhere; }
+  .mono-hint { line-height: 1.5; }
+  .mono-hint .icon-btn, .setting-row .icon-btn { min-width: 44px; min-height: 44px; }
+  .slider-head .th-label { font-size: 15px; }
+  .slider-head .th-value { font-size: 15px; }
+  .slider-row { padding: 8px 0 4px; }
+  input[type="range"].range { height: 44px; }
+  .setting-row > .setting-sub { font-size: 13px; }
+  .log-card summary, .machine-more > summary { display: flex; align-items: center; min-height: 44px; font-size: 14px; cursor: pointer; }
+  .log-tools .btn { min-height: 44px; }
+  .log-view { font-size: 12px; }
+  .lowwrite-list { font-size: 13px; }
+  .backup-btn { min-height: 52px; }
+  .backup-btn .backup-sub { font-size: 12px; }
+  .dl-row { flex-direction: column; align-items: flex-start; gap: 4px; }
+  .dl-label { font-size: 13px; }
+  .dl-value { text-align: left; overflow-wrap: anywhere; }
+
+  /* --- Accounts: the drag handle is for the mouse; the menu moves a row --- */
+  .drag-handle { display: none; }
+  .account-row { flex-wrap: wrap; align-items: flex-start; gap: 4px 8px; padding: 12px 14px; }
+  .account-row > .ar-main { flex: 1 1 100%; min-width: 0; }
+  .account-row > .ar-actions { flex: 1 1 100%; justify-content: flex-end; gap: 2px; margin-top: 2px; }
+  .ar-title { font-size: 15px; line-height: 1.35; gap: 6px; }
+  .ar-title .ar-name { min-width: 0; overflow-wrap: anywhere; }
+  .ar-title .chip-state { order: 0; }
+  .ar-break { display: block; flex: 0 0 100%; height: 0; order: 1; }
+  .ar-title .chip-badge { order: 2; }
+  .ar-title .chip { font-size: 12px; }
+  .ar-sub, .ar-sub .mono { font-size: 13px; overflow-wrap: anywhere; }
+  .ar-sub .dt-sub { font-size: 12px; }
+  .ar-control, .ar-tracked, .ar-probe { font-size: 12px; }
+  .ar-actions .icon-btn { min-width: 44px; min-height: 44px; }
+  .kebab-menu { min-width: 220px; }
+  .kebab-item { min-height: 44px; font-size: 15px; }
+  .kebab-item:disabled { opacity: .4; cursor: default; }
+  .pane-toggle .pane-btn { min-height: 44px; font-size: 14px; }
+  .groups-more { display: none; }
+  .groups-header { flex-wrap: wrap; gap: 10px; }
+  .groups-header .btn { min-height: 44px; white-space: nowrap; }
+  .groups-sub { font-size: 13px; }
+
+  /* --- Remote PCs list: two buttons in the first row, Check now below --- */
+  .machine-row .machine-label { font-size: 12px; }
+  .machine-head { font-size: 12px; }
+  .machine-row .machine-cell { font-size: 14px; }
+  .machine-err, .machine-addr { font-size: 12px; }
+  .machine-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .machine-actions .btn, .machine-actions .machine-webui { width: 100%; min-height: 44px; white-space: nowrap; justify-content: center; }
+  .machine-actions [data-check] { grid-column: 1 / -1; }
+
+  /* --- Remote PC page --- */
+  .machine-back .btn { min-height: 44px; }
+  .machine-fact { flex-direction: column; align-items: stretch; gap: 2px; font-size: 14px; }
+  .machine-fact > span:last-child { text-align: left; }
+  .machine-btns .btn { min-height: 44px; }
+  .machine-state, .machine-alert, .machine-alert strong { font-size: 14px; overflow-wrap: anywhere; }
+  .machine-activity { font-size: 13px; }
+
+  /* Models: the list scrolls inside the card; the search and Save stay in view. */
+  #mach-models { display: flex; flex-direction: column; max-height: calc(100dvh - 160px); }
+  #mach-models > .sec-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+  #mach-models #mm-q { flex: none; width: 100%; min-height: 44px; font-size: 16px; }
+  #mach-models .setting-note { flex: none; }
+  #mach-models .mm-list { flex: 1 1 auto; min-height: 120px; overflow-y: auto; overscroll-behavior: contain; margin: 8px 0; border: 1px solid var(--border); border-radius: 10px; }
+  #mach-models .machine-btns { flex: none; }
+  #mach-models .mm-result, #mach-models .machine-dlg-err { flex: none; font-size: 14px; }
+  .mm-row { display: flex; align-items: stretch; min-height: 48px; border-bottom: 1px solid var(--border); }
+  .mm-row:last-child { border-bottom: 0; }
+  .mm-main { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 6px 4px 6px 12px; cursor: pointer; }
+  .mm-main input[type="checkbox"] { flex: none; width: 22px; height: 22px; margin: 0; }
+  .mm-main > span:last-child { min-width: 0; }
+  .mm-name { font-size: 15px; overflow-wrap: anywhere; }
+  .mm-sub { font-size: 12px; overflow-wrap: anywhere; }
+  .mm-def { display: flex; align-items: center; justify-content: center; gap: 4px; flex: none; min-width: 44px; min-height: 44px; padding: 0 10px; margin: 2px 0; font-size: 13px; cursor: pointer; }
+  .mm-def input[type="radio"] { width: 20px; height: 20px; margin: 0; }
+  .mm-count { font-size: 13px; }
+}
 /* ==== end M3 ==== */

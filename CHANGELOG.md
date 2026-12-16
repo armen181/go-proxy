@@ -60,6 +60,20 @@ Commit subjects are the detailed record: `git log --oneline`.
   field and a price-list select, and the chart shows a bar's values on tap. Desktop is
   unchanged.
 
+### Phone layout: settings, accounts, Remote PC page
+
+- On phones the Settings cards become a list of sections in five groups (Connection,
+  Accounts and quota, AI access and PCs, Storage, Advanced). Each opens and closes on a
+  tap and shows its current value (On/Off, 98%, Every minute, 2 keys) when closed; the
+  open ones stay open through redraws. "Pause routing" stays visible at the top. Labels
+  stand above full-width fields. Desktop keeps its cards in their order.
+- Accounts on phones: the drag handle is hidden; every account's menu has "Move up"
+  and "Move down" (also on desktop), with the same save as a drop, the list kept in
+  place and a toast with the new place. Badges wrap onto their own line.
+- Remote PCs on phones: the buttons sit two in a row with Check now below; the PC page
+  sections open and close (Overview and opencode open first); the Models list scrolls
+  inside its card, rows are 48 px and "Default" is a 44 px target.
+
 ### AI access to Remote PCs (web UI)
 
 - Settings card "AI access to Remote PCs (MCP)": on/off switch, the MCP address with

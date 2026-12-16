@@ -509,6 +509,57 @@ func TestWebUIMobileM2Markers(t *testing.T) {
 	}
 }
 
+// TestWebUIMobileM3Markers guards the phone layout of settings, accounts and
+// the Remote PC pages (M3): the section headers that open and close, the
+// grouped settings list, the move actions of the account menu and the Models
+// list, all in the M3 section of mobile.css.
+func TestWebUIMobileM3Markers(t *testing.T) {
+	_, ts := buildWebUITestServer(t)
+	resp, css := webUIReq(t, ts, http.MethodGet, "/mobile.css", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mobile.css = %d", resp.StatusCode)
+	}
+	if !strings.Contains(css, "/* ==== M3:") || !strings.Contains(css, "/* ==== end M3 ==== */") {
+		t.Fatalf("mobile.css M3 section markers missing")
+	}
+	for _, m := range []string{
+		".sec-body[hidden] { display: none !important; }", // a closed section stays closed
+		".disc-btn[aria-expanded=\"true\"]",               // the open state shows in the header
+		"data-grp=\"conn\"",                               // the settings groups order the cards
+		"#mach-models .mm-list",                           // the Models list scrolls inside its card
+		".drag-handle { display: none; }",                 // no drag on touch
+	} {
+		if !strings.Contains(css, m) {
+			t.Fatalf("mobile.css missing M3 rule %q", m)
+		}
+	}
+	resp, js := webUIReq(t, ts, http.MethodGet, "/app.js", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("app.js = %d", resp.StatusCode)
+	}
+	for _, m := range []string{
+		"discloseSections", // cards become sections on phones
+		"phoneOpen",        // open sections survive a redraw
+		"aria-controls",    // the header button names the section it opens
+		"set-group",        // Settings group headings
+		"move-up",          // Move up in the account menu
+		"move-down",        // Move down in the account menu
+		"saveVisibleOrder", // the same save as a drop
+		"syncMoveButtons",  // the first row has no Move up
+		"ar-break",         // badges start a second line in an account row
+		"machineCheckChoices",
+	} {
+		if !strings.Contains(js, m) {
+			t.Fatalf("app.js missing M3 marker %q", m)
+		}
+	}
+	for _, bad := range []string{` style="`, ` onclick="`} {
+		if strings.Contains(js, bad) {
+			t.Fatalf("app.js contains inline %q", bad)
+		}
+	}
+}
+
 // TestWebUISSEFirstFrameGuards the SSE first-frame contract independently
 // (the browser EventSource relies on it to skip the initial state fetch).
 func TestWebUISSEFirstFrame(t *testing.T) {
