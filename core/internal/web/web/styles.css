@@ -1533,6 +1533,22 @@ input[type="range"].range::-moz-range-thumb {
   flex: none;
 }
 .setting-note { color: var(--muted); font-size: 12.5px; line-height: 1.5; margin-top: 8px; }
+/* Low-write card: what is saved when, as short lines. */
+.lowwrite-list { margin-top: 10px; color: var(--text); font-size: 12.5px; line-height: 1.5; }
+.lowwrite-list p { margin: 0 0 6px; overflow-wrap: anywhere; }
+.lowwrite-list strong { color: var(--primary); font-weight: 600; }
+/* Daemon log card: a scrollable block, read-only. */
+.log-card summary { cursor: pointer; color: var(--primary); font-size: 13px; }
+.log-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0 6px; }
+.log-view {
+  margin: 0; max-height: 360px; overflow: auto; padding: 10px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+  color: var(--text); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+@media (max-width: 420px) {
+  .log-view { font-size: 11px; max-height: 300px; }
+}
 
 /* webhook event chips */
 .events-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0 2px; }

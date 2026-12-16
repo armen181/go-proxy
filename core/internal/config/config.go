@@ -294,6 +294,63 @@ type Settings struct {
 	// applied to all enabled accounts with distinct egress). Nil/absent =
 	// never configured → OFF. Enabled requires AuthUser/AuthPass.
 	GlobalVPN *GlobalVPNConfig `json:"globalVpn,omitempty"`
+	// LowWrite is the low-write mode for SD cards (Raspberry Pi): writes to
+	// disk are batched and most data is kept in memory. Nil (absent) = off
+	// with the default memory size. See LowWriteSettings.
+	LowWrite *LowWriteSettings `json:"lowWrite,omitempty"`
+}
+
+// LowWriteSettings configures low-write mode. MemoryMB is the total of
+// everything kept in memory while the mode is on (32 to 200 MB; 0 means the
+// default, 200).
+type LowWriteSettings struct {
+	Enabled  bool `json:"enabled"`
+	MemoryMB int  `json:"memoryMB,omitempty"`
+}
+
+const (
+	// DefaultLowWriteMemoryMB is the memory total when none is set.
+	DefaultLowWriteMemoryMB = 200
+	// MinLowWriteMemoryMB and MaxLowWriteMemoryMB bound lowWrite.memoryMB.
+	MinLowWriteMemoryMB = 32
+	MaxLowWriteMemoryMB = 200
+)
+
+// LowWriteOn reports whether low-write mode is switched on.
+func (s Settings) LowWriteOn() bool {
+	return s.LowWrite != nil && s.LowWrite.Enabled
+}
+
+// LowWriteMemoryMB resolves the memory total (the default when unset).
+func (s Settings) LowWriteMemoryMB() int {
+	if s.LowWrite == nil || s.LowWrite.MemoryMB == 0 {
+		return DefaultLowWriteMemoryMB
+	}
+	return s.LowWrite.MemoryMB
+}
+
+// LowWriteBudget is how the memory total is shared between the parts that
+// keep data in memory, in bytes.
+type LowWriteBudget struct {
+	Requests      int64 // request list (at most 8 MB: every state read scans it)
+	ToolResults   int64 // retained tool results (aging)
+	ResponseCache int64 // response cache share (the cache also has its own setting)
+	Log           int64 // daemon log (at most 2 MB)
+	Bodies        int64 // captured request bodies: the rest
+}
+
+// LowWriteBudget splits LowWriteMemoryMB: requests 15% (at most 8 MB), tool
+// results 20%, response cache 15%, log 5% (at most 2 MB), bodies the rest.
+func (s Settings) LowWriteBudget() LowWriteBudget {
+	total := int64(s.LowWriteMemoryMB()) << 20
+	b := LowWriteBudget{
+		Requests:      min(total*15/100, 8<<20),
+		ToolResults:   total * 20 / 100,
+		ResponseCache: total * 15 / 100,
+		Log:           min(total*5/100, 2<<20),
+	}
+	b.Bodies = total - b.Requests - b.ToolResults - b.ResponseCache - b.Log
+	return b
 }
 
 // ToolResultAgingSettings configures tool-result aging. Enabled=false (with
@@ -934,6 +991,9 @@ func ValidateOVPN(cfg string) error {
 }
 
 func (c *Config) Validate() error {
+	if lw := c.Settings.LowWrite; lw != nil && lw.MemoryMB != 0 && (lw.MemoryMB < MinLowWriteMemoryMB || lw.MemoryMB > MaxLowWriteMemoryMB) {
+		return fmt.Errorf("lowWrite.memoryMB %d out of range [%d, %d]", lw.MemoryMB, MinLowWriteMemoryMB, MaxLowWriteMemoryMB)
+	}
 	if c.Settings.SwitchThreshold < MinSwitchThreshold || c.Settings.SwitchThreshold > MaxSwitchThreshold {
 		return fmt.Errorf("switchThreshold %v out of range [%v, %v]", c.Settings.SwitchThreshold, MinSwitchThreshold, MaxSwitchThreshold)
 	}

@@ -788,3 +788,31 @@ func TestWebUIApproveFirstUserNote(t *testing.T) {
 		}
 	}
 }
+
+// TestWebUILowWriteAndLogCards checks the markers of the low-write card and the
+// daemon log card in the Settings page, and the calls they make.
+func TestWebUILowWriteAndLogCards(t *testing.T) {
+	_, ts := buildWebUITestServer(t)
+	_, appJS := webUIReq(t, ts, http.MethodGet, "/app.js", nil, "")
+	for _, want := range []string{
+		"Low-write mode (SD card)",
+		"Memory for data kept in RAM (MB)",
+		"Saved at once:",
+		"Saved every 30 minutes:",
+		"Kept only in memory, lost on restart:",
+		"set-lowwrite-mb",
+		"/api/logs?n=500",
+		"set-log-refresh",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+	if strings.Contains(appJS, "Memory must be 32 to 200 MB") == false {
+		t.Fatal("app.js must check the 32 to 200 MB range before saving")
+	}
+	_, css := webUIReq(t, ts, http.MethodGet, "/styles.css", nil, "")
+	if !strings.Contains(css, ".log-view") || !strings.Contains(css, ".lowwrite-list") {
+		t.Fatal("styles.css missing the low-write or log rules")
+	}
+}

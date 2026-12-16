@@ -198,7 +198,7 @@ clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
 | `/api/accounts`, `/api/accounts/{id}`, `/api/accounts/{id}/…`, `/api/accounts/order` | account CRUD, probes, ordering |
 | `/api/routing` | pins, preferred account |
 | `/api/groups`, `/api/groups/{id}` | provider groups |
-| `/api/settings` | settings (patch semantics) |
+| `/api/settings` | settings (patch semantics; `lowWrite` is section 4b) |
 | `/api/cache-guard`, `/api/cache-guard/{id}` | cache guard |
 | `/api/sessions`, `/api/sessions/defaults`, `/api/sessions/{id}` | sessions, pause defaults, per-session pause |
 | `/api/requests`, `/api/requests/{id}` | request log |
@@ -214,6 +214,7 @@ clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
 | `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/aging/purge` | actions |
 | `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import. Import needs a web login (device tokens get 403). Exports leave out remote PCs, GoProxy's SSH key and opencode sign-ins; an import keeps the ones this GoProxy already has. |
 | `/api/vpn/status`, `/api/metrics` | VPN status, metrics |
+| `/api/logs?n=500` | newest daemon log lines (1 to 5000). Web login or operator token; device tokens get 403 |
 | `/api/openapi.json` | OpenAPI description (no auth) |
 
 The authoritative list is the route table in `core/internal/admin/admin.go`
@@ -469,6 +470,37 @@ page or signing out closes it.
   stored. The terminal runs as the SSH user set for the PC, not as root.
 - **Not recorded anywhere else.** The ticket is not logged. The activity log is in
   memory, like the rest of it.
+
+## 4b. Low-write mode and the daemon log
+
+Low-write mode keeps writes to the disk low, for an SD card (Raspberry Pi) or
+any disk you do not want to wear. It is off by default. Turn it on in
+**Settings → Low-write mode (SD card)**, or with
+`PUT /api/settings {"lowWrite":{"enabled":true}}`. It applies at once, with no
+restart. `memoryMB` (32 to 200, default 200) is the total kept in memory while
+the mode is on; a value outside that range is a 400. A partial body keeps the
+stored `memoryMB`.
+
+| Data | Normal mode | Low-write mode |
+|---|---|---|
+| settings, accounts, Remote PCs, users | at once | at once |
+| usage totals (ledger) and quota state (`state.json`) | every minute at most | every 30 minutes, and at a clean stop |
+| sessions (`sessions.json`) | every 30 s when changed | only at a clean stop |
+| request list, recorded bodies, retained tool results, daemon log | files | memory only, lost on restart |
+
+The memory total is shared: request list 15% (at most 8 MB), retained tool
+results 20%, response cache 15% (the smaller of this and its own setting),
+daemon log 5% (at most 2 MB), captured bodies the rest. The state snapshot
+(`GET /api/state`, `settings.lowWrite`) shows the resolved values.
+
+Turning the mode on loads what the files hold; turning it off writes the memory
+content back. A power cut in low-write mode loses at most 30 minutes of totals
+and state; the configuration is always on disk.
+
+**Daemon log.** The log is kept in memory in both modes and is shown at the
+bottom of Settings (**Log**, loaded when you open it, with Refresh). In
+low-write mode only warnings and errors also go to stderr, so `journalctl` or
+`docker logs` show them and not the rest. The first lines of a start are kept.
 
 ## 5. Smoke test after a deploy
 

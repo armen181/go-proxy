@@ -60,9 +60,11 @@ arm/v7, `armv6l` means arm/v6.
    ```
 4. Use `http://<pi-ip>:4881`.
 
-The SD card wears out with many writes. GoProxy writes its state to
-`docker/data`; keep logs small (Docker's log is capped at 2 files of 1 MB), and
-put `docker/data` on a USB SSD if you can.
+The SD card wears out with many writes. On a Raspberry Pi turn on
+**Settings → Low-write mode (SD card)**: writes then go to the disk every 30
+minutes at most, and the request list and daemon log stay in memory (up to
+200 MB, set there). Docker's own log is capped at 2 files of 1 MB. A USB SSD
+is still the better home for `docker/data`. See `docs/runbook.md` section 4b.
 
 ## Moving an existing setup
 

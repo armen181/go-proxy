@@ -129,3 +129,19 @@ func (b *Buffer) Bytes() int {
 	defer b.mu.Unlock()
 	return b.used
 }
+
+// SetMaxBytes changes the memory cap, dropping the oldest lines when the kept
+// lines no longer fit. A value of zero or less means DefaultMaxBytes.
+func (b *Buffer) SetMaxBytes(maxBytes int) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytes
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.maxBytes = maxBytes
+	for b.used > b.maxBytes && len(b.lines) > 0 {
+		b.used -= len(b.lines[0]) + lineOverhead
+		b.lines[0] = ""
+		b.lines = b.lines[1:]
+	}
+}

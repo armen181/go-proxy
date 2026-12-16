@@ -52,6 +52,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/logbuf"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
@@ -71,9 +72,14 @@ import (
 // Version is stamped at build time.
 var Version = "dev"
 
+// daemonLog keeps the daemon log in memory (served by GET /api/logs) and
+// writes it to stderr. Warnings and errors always reach stderr; in low-write
+// mode the rest stays in memory.
+var daemonLog = logbuf.New(logbuf.DefaultMaxBytes, os.Stderr)
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	log.SetOutput(os.Stderr)
+	log.SetOutput(daemonLog)
 	if err := run(); err != nil {
 		log.Fatalf("goproxyd: %v", err)
 	}
@@ -211,8 +217,9 @@ func run() error {
 	// VPN Docker factory (host untouched, no ip netns/iptables on host).
 	// Legacy per-provider NetNS still exists as fallback but is not used for
 	// new per-account tunnels; Docker is the source of truth.
-	vpnMgr := vpn.NewManager(filepath.Join(*dataDir, "vpn"), nil)
-	dockerMgr := vpn.NewDockerManager(filepath.Join(*dataDir, "vpn"), nil)
+	vpnLog := log.New(daemonLog, "vpn: ", log.LstdFlags)
+	vpnMgr := vpn.NewManager(filepath.Join(*dataDir, "vpn"), vpnLog)
+	dockerMgr := vpn.NewDockerManager(filepath.Join(*dataDir, "vpn"), log.New(daemonLog, "vpn-docker: ", log.LstdFlags))
 	dockerMgr.SetGlobalVPN(cfg.Settings.GlobalVPN)
 	shouldSyncVPN := false
 	if cfg.Settings.GlobalVPN != nil && cfg.Settings.GlobalVPN.Enabled {
@@ -276,8 +283,8 @@ func run() error {
 		rtr.RebuildFull(reg, c.Routing, c.Settings.SwitchThreshold, c.Groups)
 		// Persist the non-secret snapshot on every registry mutation (quota
 		// polls, cooldown marks, CRUD) so the dashboard is correct even before the
-		// next poll.
-		saveState(st, reg, rtr)
+		// next poll. Throttled: low-write mode writes it every 30 minutes.
+		saveStateThrottled(st, reg, rtr)
 	})
 
 	// Restore last-known state so the dashboard is correct before first poll.
@@ -344,8 +351,8 @@ func run() error {
 			bus.Publish(proxy.Event{Type: proxy.EventQuotaUpdated, AccountID: id, State: string(reg.StateFor(id)), Message: "quota polled"})
 			// Persist the snapshot after every successful poll (not just on
 			// state transitions) so the dashboard survives restarts with
-			// fresh data.
-			saveState(st, reg, rtr)
+			// fresh data. Throttled: low-write mode writes it every 30 minutes.
+			saveStateThrottled(st, reg, rtr)
 		},
 		OnStateChange: func(id string, prev, next quota.State) {
 			bus.Publish(proxy.Event{Type: proxy.EventAccountState, AccountID: id, PrevState: string(prev), State: string(next)})
@@ -354,9 +361,6 @@ func run() error {
 			log.Printf("quota poll failed for account %s: %v", id, err)
 		},
 	})
-	poller.Start()
-	defer poller.Stop()
-
 	// Proxy server.
 	// Vision bridge (VISION_BRIDGE_REQUIREMENTS.md): always constructed — when
 	// disabled/unconfigured it STRIPS image parts (placeholder text) so a
@@ -468,6 +472,12 @@ func run() error {
 		Log: log.Printf,
 	}
 	proxySrv.SetConsole(console.NewHandler(consoleDeps))
+	// Storage mode (low-write) before the poller, the listeners and the first
+	// request: the first writes and log lines already follow the settings.
+	stor := &storage{store: st, sessions: sessionReg, aging: agingState, proxy: proxySrv, log: daemonLog}
+	stor.apply(live.Get().Settings)
+	poller.Start()
+	defer poller.Stop()
 
 	// Admin server.
 	// Cache-bust the embedded web assets with the build version so a rebuilt
@@ -555,6 +565,11 @@ func run() error {
 		// assets and the index fallback are served compressed (cached per
 		// path); both live in core/internal/web.
 		WebUI: web.Gzip(web.Handler()),
+		// Low-write mode follows the settings at once (PUT and config import).
+		OnSettingsChanged: func(s config.Settings) { stor.apply(s) },
+		// The owner's preferred account and kill switch live only in state.json.
+		PersistState: func() { saveState(st, reg, rtr) },
+		DaemonLog:    daemonLog,
 	})
 	// Listeners: the proxy binds to ProxyBind and the admin API / web UI to
 	// AdminBind (both default 127.0.0.1; 0.0.0.0/:: for LAN access).
@@ -591,6 +606,9 @@ func run() error {
 	// even when no traffic arrives (the window comes from settings; see
 	// bodiesRetentionHours).
 	st.StartRetention(ctx, time.Hour)
+	// Usage totals and state are written by the flusher (every 30 minutes in
+	// low-write mode); Close writes everything at a clean stop.
+	st.StartFlusher(ctx)
 	// Desktop notification when the cache guard stops a session
 	// (settings.notifications, default on; best effort via notify-send).
 	go notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() }).Watch(ctx, bus)
@@ -925,8 +943,25 @@ func restoreAccountState(reg *accounts.Registry, snap store.StateSnapshot) {
 	reg.RestoreState(restore)
 }
 
-// saveState persists the non-secret snapshot after quota changes.
+// saveState persists the non-secret snapshot at once. Used for changes the
+// owner makes (preferred account, kill switch) and at a clean stop.
 func saveState(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
+	if err := st.SaveState(stateSnapshot(reg, rtr)); err != nil {
+		log.Printf("goproxyd: save state: %v", err)
+	}
+}
+
+// saveStateThrottled records the snapshot for the next state write. Quota
+// polls and registry changes use it: in low-write mode the write waits up to
+// 30 minutes.
+func saveStateThrottled(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
+	if err := st.SaveStateThrottled(stateSnapshot(reg, rtr)); err != nil {
+		log.Printf("goproxyd: save state: %v", err)
+	}
+}
+
+// stateSnapshot builds the non-secret state the store writes.
+func stateSnapshot(reg *accounts.Registry, rtr *router.Router) store.StateSnapshot {
 	rs := rtr.Snapshot()
 	snaps := reg.SnapshotForState()
 	out := store.StateSnapshot{
@@ -943,9 +978,7 @@ func saveState(st *store.Store, reg *accounts.Registry, rtr *router.Router) {
 			CooldownReason: s.CooldownReason, Invalid: s.Invalid, NoApiAccess: s.NoApiAccess,
 		})
 	}
-	if err := st.SaveState(out); err != nil {
-		log.Printf("goproxyd: save state: %v", err)
-	}
+	return out
 }
 
 // visionCapableRoute reports whether a route model accepts image input. The

@@ -121,6 +121,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.rebuildWebhook(cfg)
+		if s.opts.OnSettingsChanged != nil {
+			s.opts.OnSettingsChanged(cfg.Settings)
+		}
 		// Global VPN: update docker factory and async reconcile.
 		if s.opts.DockerVPN != nil {
 			s.opts.DockerVPN.SetGlobalVPN(cfg.Settings.GlobalVPN)

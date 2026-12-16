@@ -34,6 +34,13 @@ func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (
 	if err != nil {
 		return cur, nil, err
 	}
+	if raw, ok := patch["lowWrite"]; ok && !isJSONNull(raw) {
+		merged, err := mergeLowWritePatch(cur.LowWrite, raw)
+		if err != nil {
+			return cur, nil, fmt.Errorf("lowWrite must be an object")
+		}
+		patch = withPatchKey(patch, "lowWrite", merged)
+	}
 	for k, raw := range patch {
 		if k == "confirmLanBind" {
 			continue
@@ -153,4 +160,43 @@ func effectivePort(p, def int) int {
 		return def
 	}
 	return p
+}
+
+// mergeLowWritePatch overlays the keys of a partial lowWrite object on the
+// stored one, so {"enabled":true} keeps the stored memoryMB. A null key
+// resets that key to its default.
+func mergeLowWritePatch(cur *config.LowWriteSettings, raw json.RawMessage) (json.RawMessage, error) {
+	var over map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &over); err != nil {
+		return nil, err
+	}
+	base := map[string]json.RawMessage{}
+	if cur != nil {
+		b, err := json.Marshal(cur)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(b, &base); err != nil {
+			return nil, err
+		}
+	}
+	for k, v := range over {
+		if isJSONNull(v) {
+			delete(base, k)
+			continue
+		}
+		base[k] = v
+	}
+	return json.Marshal(base)
+}
+
+// withPatchKey returns a copy of patch with key set to raw (the caller's map
+// is left as it was).
+func withPatchKey(patch map[string]json.RawMessage, key string, raw json.RawMessage) map[string]json.RawMessage {
+	out := make(map[string]json.RawMessage, len(patch))
+	for k, v := range patch {
+		out[k] = v
+	}
+	out[key] = raw
+	return out
 }

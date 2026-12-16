@@ -97,6 +97,9 @@ type Server struct {
 	// live settings: nil while ResponseCache is off, rebuilt when the size
 	// changes. cacheMu serializes rebuilds; readers never lock.
 	cacheState atomic.Pointer[responseCacheState]
+	// cacheLimit caps the response cache in bytes (low-write mode: its budget
+	// share). 0 means no cap beyond the settings.
+	cacheLimit atomic.Int64
 	cacheMu    sync.Mutex
 	// redactCache caches the M4 Redactor for the current live settings
 	// (redactMu guards concurrent rebuilds).
@@ -193,6 +196,16 @@ type responseCacheState struct {
 	maxBytes int64
 }
 
+// SetResponseCacheLimit caps the response cache at maxBytes (0 removes the
+// cap). The daemon uses it in low-write mode; the cache is rebuilt on the next
+// request when the cap changes.
+func (s *Server) SetResponseCacheLimit(maxBytes int64) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	s.cacheLimit.Store(maxBytes)
+}
+
 // responseCache returns the shared response cache for the settings snapshot
 // snap. It returns nil when ResponseCache is off; turning it off drops the
 // cached entries, and a size change rebuilds the cache.
@@ -206,6 +219,9 @@ func (s *Server) responseCache(snap *config.Config) *ResponseCache {
 		mb = config.DefaultResponseCacheMaxMB
 	}
 	want := int64(mb) << 20
+	if lim := s.cacheLimit.Load(); lim > 0 && lim < want {
+		want = lim
+	}
 	if cur := s.cacheState.Load(); cur != nil && cur.maxBytes == want {
 		return cur.cache
 	}

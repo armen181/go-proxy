@@ -155,6 +155,7 @@ func (s *Server) pause(w http.ResponseWriter, r *http.Request, paused bool) {
 		return
 	}
 	s.opts.Router.SetPaused(paused)
+	s.persistState()
 	msg := "routing paused"
 	if !paused {
 		msg = "routing resumed"

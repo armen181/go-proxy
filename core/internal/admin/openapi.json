@@ -8460,6 +8460,64 @@
           }
         }
       }
+    },
+    "/api/logs": {
+      "get": {
+        "summary": "Newest lines of the daemon log (in memory)",
+        "description": "Up to 5000 lines, oldest first. Web login or operator token only; a device token gets 403. Lines may name accounts and addresses.",
+        "tags": [
+          "export"
+        ],
+        "operationId": "get_api_logs",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "n",
+            "in": "query",
+            "required": false,
+            "description": "Number of lines, 1 to 5000 (default 500).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5000,
+              "default": 500
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The lines.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "lines": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "n is not a number from 1 to 5000."
+          },
+          "401": {
+            "description": "Missing or invalid credential."
+          },
+          "403": {
+            "description": "A device token; web login required."
+          }
+        }
+      }
     }
   },
   "x-sse-events": {

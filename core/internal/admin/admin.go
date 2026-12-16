@@ -21,6 +21,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/logbuf"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/netguard"
 	"github.com/goproxy/goproxy-core/internal/notify"
@@ -114,6 +115,16 @@ type Options struct {
 	// "/" so the /api/* prefixes stay authoritative (the mux picks the most
 	// specific pattern) and everything else falls to the SPA.
 	WebUI http.Handler
+	// OnSettingsChanged runs after a settings PUT or a config import has been
+	// applied to the live config (the daemon uses it to apply low-write mode).
+	OnSettingsChanged func(config.Settings)
+	// PersistState writes the state snapshot at once. The owner's preferred
+	// account and kill switch live only in state.json, so their changes call it
+	// instead of waiting for the throttled write.
+	PersistState func()
+	// DaemonLog is the in-memory daemon log served by GET /api/logs (nil: no
+	// lines).
+	DaemonLog *logbuf.Buffer
 }
 
 // Server is the admin HTTP server.
@@ -256,6 +267,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/export/bodies", s.auth(s.handleExportBodies))
 	mux.HandleFunc("/api/export/stats.json", s.auth(s.handleExportStats))
 	mux.HandleFunc("/api/metrics", s.auth(s.handleMetrics))
+	mux.HandleFunc("/api/logs", s.authWeb(s.handleLogs))
 	mux.HandleFunc("/api/tokens", s.auth(s.handleTokens))
 	mux.HandleFunc("/api/tokens/", s.auth(s.handleTokenItem))
 	// The API description carries no secrets, so it is served without auth.

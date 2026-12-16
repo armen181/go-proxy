@@ -5795,6 +5795,19 @@
       '<span class="kill-switch-label">' + (paused ? 'Routing paused \u2014 proxy rejects all requests' : 'Pause routing (emergency stop)') + '</span>' +
       '<span class="switch"><input type="checkbox" id="set-killswitch"' + (paused ? ' checked' : '') + '><span class="track"></span></span></div>');
 
+    // 9b. Low-write mode (SD card): the switch, the memory total, and what is
+    // saved when. The server resolves lowWrite (absent = off, 200 MB).
+    var lw = (s.lowWrite && typeof s.lowWrite === 'object') ? s.lowWrite : {};
+    html += settingsCard('Low-write mode (SD card)', 'shield',
+      settingsSwitchRow('set-lowwrite', 'Low-write mode', 'Fewer writes to the SD card (Raspberry Pi, Docker). Applies at once.', !!lw.enabled) +
+      '<div class="setting-row"><div class="setting-label">Memory for data kept in RAM (MB)<span class="setting-sub">32 to 200. Only used while low-write mode is on.</span></div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-lowwrite-mb" min="32" max="200" value="' + escapeHtml(String(lw.memoryMB || 200)) + '"></div></div>' +
+      '<div class="lowwrite-list">' +
+      '<p><strong>Saved at once:</strong> your settings, accounts and Remote PCs.</p>' +
+      '<p><strong>Saved every 30 minutes:</strong> usage totals and quota state, and always at a clean stop.</p>' +
+      '<p><strong>Kept only in memory, lost on restart:</strong> the request list, recorded requests and bodies, the daemon log and retained tool results. Sessions are written only at a clean stop.</p>' +
+      '</div>');
+
     // 10. Backup
     html += settingsCard('Backup', 'download', '<div class="backup-list">' +
       backupBtn('set-export-config', 'Export config', 'Accounts, routing, settings, prices (no keys)', 'download') +
@@ -5861,6 +5874,13 @@
       '<span class="dl-label">Data directory</span>' +
       '<span class="dl-value mono break-all" id="set-data-dir">' + escapeHtml(dataDirLabel()) + '</span>' +
       '<button class="icon-btn" data-copy="' + escapeHtml(dataDirLabel()) + '" title="Copy data directory" aria-label="Copy data directory">' + icon('copy', 14) + '</button></div>');
+
+    // 13. Daemon log: loaded only when the card is opened.
+    html += settingsCard('Log', 'menu', '<details class="log-card" id="set-log">' +
+      '<summary>Show the daemon log (newest 500 lines)</summary>' +
+      '<div class="log-tools"><button class="btn btn-secondary btn-sm" id="set-log-refresh">' + icon('refresh', 13) + ' Refresh</button>' +
+      '<span class="setting-sub" id="set-log-status"></span></div>' +
+      '<pre class="log-view" id="set-log-view" tabindex="0">Opening loads the log.</pre></details>');
 
     html += '</div>';
     viewEl.innerHTML = html;
@@ -6133,6 +6153,48 @@
         saveSettings(patch);
       });
     });
+
+    // --- low-write mode: switch and memory total (nested, so not in switchIds) ---
+    var lwSwitch = $('#set-lowwrite');
+    if (lwSwitch) lwSwitch.addEventListener('change', function () {
+      saveSettings({ lowWrite: { enabled: lwSwitch.checked } });
+    });
+    var lwMB = $('#set-lowwrite-mb');
+    if (lwMB) lwMB.addEventListener('change', function () {
+      var v = parseInt(lwMB.value, 10);
+      if (isNaN(v) || v < 32 || v > 200) {
+        toast('Memory must be 32 to 200 MB', 'error');
+        var cur = (state.data && state.data.settings && state.data.settings.lowWrite) || {};
+        lwMB.value = cur.memoryMB || 200;
+        return;
+      }
+      saveSettings({ lowWrite: { memoryMB: v } });
+    });
+
+    // --- daemon log: fetched when the card opens, and on Refresh ---
+    var logCard = $('#set-log');
+    var logView = $('#set-log-view');
+    var logRefresh = $('#set-log-refresh');
+    var logStatus = $('#set-log-status');
+    function loadLog() {
+      if (!logView) return;
+      if (logRefresh) logRefresh.disabled = true;
+      if (logStatus) logStatus.textContent = 'Loading\u2026';
+      api.get('/api/logs?n=500').then(function (res) {
+        var lines = (res && res.lines) || [];
+        logView.textContent = lines.length ? lines.join('\n') : 'The log is empty.';
+        logView.scrollTop = logView.scrollHeight;
+        if (logStatus) logStatus.textContent = lines.length + ' lines';
+      }).catch(function () {
+        if (logStatus) logStatus.textContent = 'Could not load the log.';
+      }).finally(function () {
+        if (logRefresh) logRefresh.disabled = false;
+      });
+    }
+    if (logCard) logCard.addEventListener('toggle', function () {
+      if (logCard.open) loadLog();
+    });
+    if (logRefresh) logRefresh.addEventListener('click', loadLog);
 
     // --- numeric fields (cache MB / bodies MB) ---
     ['set-cache-mb', 'set-bodies-mb'].forEach(function (id) {

@@ -6,6 +6,16 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 ## Unreleased
 
+### Low-write mode and the daemon log
+
+- Low-write mode (Settings → Low-write mode, off by default) keeps SD card
+  writes low: usage totals and quota state are saved every 30 minutes, and the
+  request list, recorded bodies, retained tool results and the daemon log stay
+  in memory (lost on restart) within a memory total of 32 to 200 MB.
+- The daemon log is kept in memory and shown in Settings → Log (newest 500
+  lines, `GET /api/logs`; web login or operator token only).
+- The preferred account and the kill switch are saved at once in both modes.
+
 ### Docker
 
 - GoProxy runs as a container (`docker/goproxy-docker.sh up`): one image for PC

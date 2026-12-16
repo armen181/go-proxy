@@ -86,6 +86,9 @@ settings.autostart
 settings.bodiesRetentionHours
 settings.captureBodies
 settings.captureResponses
+settings.lowWrite
+settings.lowWrite.enabled
+settings.lowWrite.memoryMB
 settings.mirrorAccountId
 settings.mirrorEnabled
 settings.mirrorEndpoint

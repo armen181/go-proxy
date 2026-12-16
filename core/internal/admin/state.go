@@ -228,6 +228,11 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 			if cfg.Settings.ToolResultAging != nil {
 				m["toolResultAging"] = cfg.Settings.ToolResultAging
 			}
+			// The resolved values: enabled, and the memory total (default 200).
+			m["lowWrite"] = map[string]any{
+				"enabled":  cfg.Settings.LowWriteOn(),
+				"memoryMB": cfg.Settings.LowWriteMemoryMB(),
+			}
 			return m
 		}(),
 		"vpn": s.vpnStatus(),

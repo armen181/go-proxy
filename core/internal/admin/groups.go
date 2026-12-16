@@ -43,6 +43,7 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		s.persistState()
 		if err := s.persistConfig(); err != nil {
 			s.log.Printf("admin: persist config: %v", err)
 		}

@@ -11,14 +11,14 @@ import (
 func TestSplitsSeveralLinesAndPartialLines(t *testing.T) {
 	var out bytes.Buffer
 	b := New(1<<20, &out)
-	b.Write([]byte("one\ntwo\nthr"))
-	b.Write([]byte("ee\n"))
-	b.Write([]byte("four"))
+	_, _ = b.Write([]byte("one\ntwo\nthr"))
+	_, _ = b.Write([]byte("ee\n"))
+	_, _ = b.Write([]byte("four"))
 	got := b.Lines(0)
 	if strings.Join(got, "|") != "one|two|three" {
 		t.Fatalf("lines = %q", got)
 	}
-	b.Write([]byte("\n"))
+	_, _ = b.Write([]byte("\n"))
 	if l := b.Lines(1); len(l) != 1 || l[0] != "four" {
 		t.Fatalf("newest line = %q", l)
 	}
@@ -42,7 +42,7 @@ func TestMemoryStaysWithinMaxBytes(t *testing.T) {
 	b := New(1000, nil)
 	line := strings.Repeat("x", 99) + "\n"
 	for i := 0; i < 1000; i++ {
-		b.Write([]byte(line))
+		_, _ = b.Write([]byte(line))
 	}
 	if used := b.Bytes(); used > 1000 {
 		t.Fatalf("used %d bytes, cap 1000", used)
@@ -51,12 +51,12 @@ func TestMemoryStaysWithinMaxBytes(t *testing.T) {
 		t.Fatalf("kept %d lines", n)
 	}
 	// One huge line is cut, never unbounded.
-	b.Write([]byte(strings.Repeat("y", 5000) + "\n"))
+	_, _ = b.Write([]byte(strings.Repeat("y", 5000) + "\n"))
 	if used := b.Bytes(); used > 1000 {
 		t.Fatalf("huge line: used %d bytes, cap 1000", used)
 	}
 	// An unterminated partial line is bounded too.
-	b.Write([]byte(strings.Repeat("z", 5000)))
+	_, _ = b.Write([]byte(strings.Repeat("z", 5000)))
 	if used := b.Bytes(); used > 1000 {
 		t.Fatalf("partial line: used %d bytes, cap 1000", used)
 	}
@@ -66,7 +66,7 @@ func TestQuietPassesOnlyWarningsToOut(t *testing.T) {
 	var out bytes.Buffer
 	b := New(1<<20, &out)
 	b.SetQuiet(true)
-	b.Write([]byte("routine start\nWARN slow upstream\nerror: boom\nFAIL check\npanic now\nFatal exit\nall fine\n"))
+	_, _ = b.Write([]byte("routine start\nWARN slow upstream\nerror: boom\nFAIL check\npanic now\nFatal exit\nall fine\n"))
 	want := "WARN slow upstream\nerror: boom\nFAIL check\npanic now\nFatal exit\n"
 	if out.String() != want {
 		t.Fatalf("quiet out = %q", out.String())
@@ -75,7 +75,7 @@ func TestQuietPassesOnlyWarningsToOut(t *testing.T) {
 		t.Fatalf("every line must be kept in memory, have %d", n)
 	}
 	b.SetQuiet(false)
-	b.Write([]byte("routine again\n"))
+	_, _ = b.Write([]byte("routine again\n"))
 	if !strings.HasSuffix(out.String(), "routine again\n") {
 		t.Fatal("non-quiet must pass every line")
 	}
@@ -108,5 +108,20 @@ func TestEmptyLinesAreBounded(t *testing.T) {
 	}
 	if n := len(b.Lines(0)); n > 100 {
 		t.Errorf("%d empty lines kept, want at most 100", n)
+	}
+}
+
+func TestSetMaxBytesDropsOldestLines(t *testing.T) {
+	b := New(1<<20, nil)
+	for i := 0; i < 50; i++ {
+		_, _ = b.Write([]byte(strings.Repeat("x", 100) + "\n"))
+	}
+	b.SetMaxBytes(1024)
+	if b.Bytes() > 1024 {
+		t.Fatalf("memory %d after SetMaxBytes(1024)", b.Bytes())
+	}
+	lines := b.Lines(0)
+	if len(lines) == 0 || len(lines) >= 50 {
+		t.Fatalf("kept %d lines, want the newest few", len(lines))
 	}
 }
