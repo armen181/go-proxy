@@ -85,6 +85,20 @@ Commit subjects are the detailed record: `git log --oneline`.
   address opencode uses to reach GoProxy.
 - Sign-in tokens are stored as SHA-256 hashes only.
 
+### Remote PCs
+
+- New **Remote PCs** menu: add Linux and macOS computers on the local network
+  over SSH, confirm each PC's host key fingerprint, and check its state (OS,
+  opencode version). Windows is not supported yet.
+- GoProxy installs its own SSH key on a PC with a password that is used once and
+  never stored, or you can add the key by hand with a copied command.
+- Removing a PC can also remove GoProxy's key from it.
+- Admin API: `/api/machines*`. Phone (device) tokens can read PCs; writes need a
+  web login. A `machine.updated` SSE event is sent on each change.
+- Remote PCs in the web UI menu. The opencode, Web UI, Usage and Terminal
+  sections of a PC are placeholders for now.
+- Docs: `docs/runbook.md` section 4a, `docs/API.md`, `SECURITY.md` (Remote PCs).
+
 ### Phase 4: structure and performance
 
 - Requests are parsed once (`core/internal/proxy/envelope.go`): an untouched body

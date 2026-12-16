@@ -97,6 +97,31 @@ Out of scope: a compromised user account on the same machine (it can read
 - Do not commit keys. Do not paste them into issues, chat or shell history.
   Use placeholders in docs.
 
+## Remote PCs (SSH)
+
+- **GoProxy's SSH key.** GoProxy creates one ed25519 key on first use. The
+  private key is stored in `config.json` under `sshIdentity`, the same place and
+  the same protection as account keys: encrypted when GoProxy has a config
+  password, plaintext only in development mode. Its public line goes into the
+  `authorized_keys` of each PC that GoProxy manages. Keep the data directory at
+  mode 0700.
+- **Host-key pinning.** A PC's host key is shown as a SHA256 fingerprint and must
+  be confirmed by a person before GoProxy runs anything on it. GoProxy then
+  refuses any other key for that PC. A changed key fails every action until the
+  new fingerprint is confirmed again.
+- **Password used once.** When GoProxy installs its key with a password, the
+  password is used for that single login, is not stored, logged or returned, and
+  is cleared from the request as soon as it is read. The fallback is to copy the
+  public line onto the PC by hand.
+- **Local network only.** Addresses must be loopback, private or link-local.
+  A hostname that resolves to any other address is refused, and nothing is dialled.
+  Remote scripts run with `sh -s` and never contain user input in the command line.
+- **Device tokens are read-only here.** A phone (device) token can list PCs and
+  read their status and activity. Adding, confirming, installing a key, checking,
+  renaming and removing a PC need a web login.
+- To revoke GoProxy's access to a PC, remove its line from `authorized_keys`
+  (or use **Remove** with the key option in the web UI).
+
 ## Captured prompts, redaction and retention
 
 - Request bodies (prompts) are **not** stored by default. Enable

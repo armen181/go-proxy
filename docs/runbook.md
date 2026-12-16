@@ -185,6 +185,8 @@ clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
 | `/api/users/{id}/console-revoke` | revoke opencode sign-in tokens (web login only) |
 | `/api/opencode/signins`, `/api/opencode/signins/approve`, `/api/opencode/signins/deny`, `/api/opencode/connect` | opencode sign-in approval and connect command (web login only; device tokens get 403, see `docs/API.md`) |
 | `/api/tokens`, `/api/tokens/{id}` | device API tokens (phone app) |
+| `/api/machines`, `/api/machines/{id}`, `/api/machines/ssh-key` | Remote PCs: list and read (device tokens allowed); add, rename, remove (web login only) |
+| `/api/machines/{id}/hostkey`, `/api/machines/{id}/install-key`, `/api/machines/{id}/check` | Remote PCs: confirm host key, install GoProxy's key, check status (web login only) |
 | `/api/stats`, `/api/stats/timeseries`, `/api/stats/series`, `/api/stats/failed`, `/api/stats/providers`, `/api/stats/providers/requests` | statistics |
 | `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/aging/purge` | actions |
 | `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import |
@@ -193,6 +195,70 @@ clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
 
 The authoritative list is the route table in `core/internal/admin/admin.go`
 (`routes`). The phone API walkthrough is in `docs/API.md`.
+
+## 4a. Remote PCs
+
+The **Remote PCs** menu in the web UI adds Linux and macOS computers on your
+local network over SSH, so GoProxy can check them and, later, configure them.
+Only Linux and macOS are supported for now; Windows will follow.
+
+### Requirements on the PC
+
+- The SSH server (`sshd`) is running and reachable from GoProxy's machine.
+- The PC has a loopback, private (LAN) or link-local address. Public addresses
+  are refused. A hostname must resolve only to such addresses.
+- `sh` is present. The remote login shell may be anything (for example fish);
+  GoProxy runs its scripts with `sh -s`.
+- A user account you can log in to, with a home directory where `~/.ssh` can be
+  created.
+
+### Add a PC
+
+1. Remote PCs → **Add PC**. Enter a name, the host (LAN address or hostname),
+   the port (default `22`) and the user.
+2. GoProxy connects only far enough to read the PC's host key and shows its
+   fingerprint, `SHA256:…`. Compare it with the fingerprint the PC shows (for
+   example, `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on Linux, or the
+   same command on macOS) and press **Confirm** only if they match. Nothing else
+   runs on the PC until the key is confirmed.
+3. Choose how GoProxy gets its key onto the PC:
+   - **Use my SSH password once.** Type the password and press **Install**. GoProxy
+     logs in once with that password, appends its public key to
+     `~/.ssh/authorized_keys` and checks that key login works. The password is
+     used for that request only. It is not stored, logged or shown again.
+   - **I'll add GoProxy's key myself.** The dialog shows the command from
+     `GET /api/machines/ssh-key`. Run it on the PC (copy it with the Copy button),
+     then press **Check now**.
+4. The PC shows **Online** when its status check succeeds. A status check reads
+   the OS, the architecture, the OS version and the installed opencode version.
+   A version outside the tested 2.5.x line gets an "untested version" badge.
+
+GoProxy's SSH key is created on first use and stored in `config.json` (see
+`SECURITY.md`). A second install does not add a duplicate line to
+`authorized_keys`.
+
+### Changed host key
+
+If a PC is reinstalled, its host key changes. GoProxy then refuses every action
+on that PC and shows a red banner: "This PC's identity changed. Confirm only if
+you reinstalled it." Compare the new fingerprint, then press **Confirm**. Do not
+confirm a key you did not expect.
+
+### Remove a PC
+
+Open the PC, choose **Remove**. Tick **Also remove GoProxy's key from the PC** to
+delete GoProxy's line from the PC's `authorized_keys` first. If that cannot be
+done, the PC is kept in the list, so nothing is forgotten silently. Without the
+tick, GoProxy only forgets the PC; the key stays on the PC until you remove it.
+
+### Activity and limits
+
+Each PC has an activity log (newest first) with the action, the result and a
+short detail. It never contains passwords, keys or script output. The log is in
+memory and is lost on restart.
+
+The opencode, Web UI, Usage and Terminal sections of a PC are placeholders for
+now and are "Coming in a later update".
 
 ## 5. Smoke test after a deploy
 

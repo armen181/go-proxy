@@ -106,6 +106,43 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/tokens"
 curl -s -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/api/tokens/<token-id>"
 ```
 
+### Remote PCs
+
+Remote PCs (see `docs/runbook.md`, section 4a) are managed over SSH. A device
+token can **read** them; every write needs a web login. A write sent with a
+device token gets 403 `{"error":"web login required"}`.
+
+| Route | Method | Device token | Purpose |
+|---|---|---|---|
+| `/api/machines` | GET | read | list PCs and GoProxy's public key |
+| `/api/machines` | POST | 403 | add a PC: `{"name", "host", "port", "user"}`; stored unconfirmed |
+| `/api/machines/ssh-key` | GET | read | GoProxy's `authorized_keys` line and a shell command to install it by hand |
+| `/api/machines/{id}` | GET | read | one PC and its activity log, newest first |
+| `/api/machines/{id}` | PATCH | 403 | rename: `{"name"}` |
+| `/api/machines/{id}?removeKey=1` | DELETE | 403 | forget the PC; `removeKey=1` first removes GoProxy's line from its `authorized_keys` |
+| `/api/machines/{id}/hostkey` | POST | 403 | pin the host key after the user compared it: `{"fingerprint"}` (also used to re-confirm a changed key) |
+| `/api/machines/{id}/install-key` | POST | 403 | log in once with `{"password"}`, install GoProxy's key, check key login |
+| `/api/machines/{id}/check` | POST | 403 | run the status check now and return the result |
+
+Notes:
+
+- The password in `install-key` is used for that request only. It is never
+  stored, logged or echoed back. Send it in the JSON body, never in the URL.
+- Addresses must be loopback, private (LAN) or link-local. Other addresses get
+  400 and nothing is dialled. A hostname must resolve only to such addresses.
+- A PC whose host key changed fails with a 400 error until its new key is
+  confirmed with `hostkey`.
+- Each change publishes a `machine.updated` SSE event with `machineId`.
+- Remote PCs are Linux and macOS only for now.
+
+```bash
+# list (device token allowed)
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/machines"
+# add (web login; the response has the fingerprint step still to do)
+curl -s -X POST -H "Authorization: Bearer $WEB_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "Office Mac", "host": "192.168.1.20", "port": 22, "user": "<user>"}' "$BASE/api/machines"
+```
+
 ### opencode sign-in and usage
 
 opencode signs in to GoProxy with its device flow (see `docs/runbook.md`,
@@ -147,8 +184,8 @@ curl -N -H "Authorization: Bearer $TOKEN" "$BASE/api/events"
 
 Event types: `state`, `request.done`, `quota.updated`, `account.state`,
 `route.changed`, `config.changed`, `models.refreshed`, `group.changed`,
-`all.limited`, `cache.blocked`. The exact payloads are in `x-sse-events` of the
-OpenAPI document.
+`all.limited`, `cache.blocked`, `machine.updated` (with `machineId`). The exact
+payloads are in `x-sse-events` of the OpenAPI document.
 
 Mobile tips:
 
