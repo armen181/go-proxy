@@ -57,6 +57,19 @@ Out of scope: a compromised user account on the same machine (it can read
 - **Device API tokens** (phone app) have the same access as a session. They can be
   listed and revoked from the web UI or `/api/tokens`. Treat them like a password.
 
+### What phone (device) tokens cannot do
+
+Device tokens have the same access as a web session, except:
+
+- importing a config (a document could carry an SSH key, PCs or an admin login);
+- changing the address opencode uses (`settings.opencode.publicURL`), because
+  every connected opencode sends its key and prompts there; that address must
+  be on the local network;
+- everything that reaches a PC: adding, confirming and removing PCs, installing
+  GoProxy's key, the setup actions, the web UI password and the terminal;
+- approving, denying or revoking opencode sign-ins. They also do not receive
+  the sign-in codes in the event stream.
+
 ### opencode sign-in
 
 - **Approval needs a web login.** A pending opencode sign-in is approved or denied
@@ -153,6 +166,11 @@ Out of scope: a compromised user account on the same machine (it can read
   files after a backup, and never edits `.jsonc` files.
 - To revoke GoProxy's access to a PC, remove its line from `authorized_keys`
   (or use **Remove** with the key option in the web UI).
+- **When a login ends:** logging out, or changing the admin password, closes
+  that login's open terminals and cancels its unused terminal tickets.
+- **Unresponsive or hostile PCs:** a command or terminal ends when its time
+  limit passes even if the PC never answers, and a PC's command output is cut
+  at 4 MiB (8 KiB per line).
 
 ## Captured prompts, redaction and retention
 

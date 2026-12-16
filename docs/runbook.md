@@ -191,7 +191,7 @@ clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
 | `/api/machines/{id}/actions/{action}`, `/api/machines/{id}/webui`, `/api/machines/{id}/webui/password`, `/api/machines/{id}/jobs/{jobId}` | Remote PCs: opencode install, update, connect, disconnect; web UI settings and password; job status (web login only) |
 | `/api/stats`, `/api/stats/timeseries`, `/api/stats/series`, `/api/stats/failed`, `/api/stats/providers`, `/api/stats/providers/requests` | statistics |
 | `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/aging/purge` | actions |
-| `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import |
+| `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import. Import needs a web login (device tokens get 403). Exports leave out remote PCs, GoProxy's SSH key and opencode sign-ins; an import keeps the ones this GoProxy already has. |
 | `/api/vpn/status`, `/api/metrics` | VPN status, metrics |
 | `/api/openapi.json` | OpenAPI description (no auth) |
 

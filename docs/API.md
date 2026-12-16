@@ -34,10 +34,15 @@ Authorization: Bearer gpx_...
 A missing or wrong token returns `401`. Revoke a token in Settings → API tokens
 (the list shows the name, when it was created, when it was last used and its prefix).
 
-> A device token gives **full access**, the same as the admin token and the web
-> login: it can read and change accounts, routing, settings and users, and it
-> can pause routing. Keep it secret, do not put it in screenshots or shared
-> logs, and revoke the token of a lost or retired phone right away.
+> A device token can read and change almost everything the web login can:
+> accounts, routing, settings and users, and it can pause routing. Keep it
+> secret, do not put it in screenshots or shared logs, and revoke the token of
+> a lost or retired phone right away.
+>
+> A few things need a web login and answer a device token with 403
+> `"web login required"`: importing a config, changing the address opencode uses
+> (`settings.opencode.publicURL`), everything that changes or opens a remote PC,
+> and opencode sign-in approvals. See `SECURITY.md`.
 
 Set `BASE=http://192.168.1.20:4881` and `TOKEN=gpx_...` in the examples below.
 

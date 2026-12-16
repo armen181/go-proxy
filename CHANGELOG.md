@@ -6,6 +6,14 @@ Commit subjects are the detailed record: `git log --oneline`.
 
 ## Unreleased
 
+### Changed behaviour to know about
+
+- Importing a config needs a web login; phone (device) tokens get 403.
+- A restore keeps this GoProxy's remote PCs, SSH key and opencode sign-ins.
+  Exports leave them out.
+- The address opencode uses (Settings → opencode) must be on the local network,
+  and only a web login can change it.
+
 ### Phase 0: foundation and the outage
 
 - `make check` (gofmt check, vet, race tests) and hermetic tests: the admin
