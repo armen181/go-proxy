@@ -78,7 +78,8 @@ func renderSkillMain(f skillFacts) string {
 	d.line("## Step 1: choose a model")
 	d.blank()
 	d.line("Fetch ", code(f.Base+"/v1/models"), " for the full, current list. Use the ids exactly as ",
-		"listed. Do not guess ids. Each model appears once: GoProxy picks the provider.")
+		"listed. Do not guess ids. The full list can show one model under several ids, one per provider. ",
+		"Prefer an id from this table: GoProxy then picks the provider, and changes it when one runs out.")
 	d.blank()
 	writeModelTable(&d, f)
 
@@ -105,8 +106,11 @@ func renderSkillMain(f skillFacts) string {
 	d.line(openCodeBlock(f))
 	d.line("```")
 	d.blank()
-	d.line("The provider id is ", code(f.ProviderID), " unless the owner changed it in GoProxy, Settings, ",
-		"OpenCode. Set the provider's API key to the instance key only when auth is needed.")
+	d.line("The provider id is ", code(f.ProviderID), " on this instance.")
+	if f.AuthNeeded {
+		d.line("Set the environment variable ", code("GOPROXY_API_KEY"), " to the key before OpenCode starts. ",
+			"Do not write the key into the file.")
+	}
 	d.blank()
 
 	d.line("### Codex (Responses API)")
@@ -281,7 +285,7 @@ func writeModelTable(d *mdDoc, f skillFacts) {
 	d.blank()
 	if f.ModelTotal > len(f.Models) {
 		d.line("This is the first ", strconv.Itoa(len(f.Models)), " of ", strconv.Itoa(f.ModelTotal),
-			" models. The list at ", code(f.Base+"/v1/models"), " has them all.")
+			" models. ", code(f.Base+"/v1/models"), " has them all.")
 		d.blank()
 	}
 }
@@ -322,13 +326,17 @@ func openCodeBlock(f skillFacts) string {
 	for _, m := range f.Models {
 		models[m.ID] = map[string]any{"name": m.ID}
 	}
+	settings := map[string]any{"baseURL": f.Base + "/v1"}
+	if f.AuthNeeded {
+		settings["apiKey"] = "{env:GOPROXY_API_KEY}"
+	}
 	doc := map[string]any{
 		"model": f.ProviderID + "/" + firstModelID(f),
 		"providers": map[string]any{
 			f.ProviderID: map[string]any{
 				"name":     workspaceName(f),
 				"package":  "@ai-sdk/openai-compatible",
-				"settings": map[string]any{"baseURL": f.Base + "/v1"},
+				"settings": settings,
 				"models":   models,
 			},
 		},

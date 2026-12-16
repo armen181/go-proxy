@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -171,42 +172,33 @@ func (s *Server) skillFactsFor(r *http.Request, base string) skillFacts {
 			Pinned:  base + providerPathPrefix(k) + "/v1",
 		})
 	}
-	f.Models, f.ModelTotal = s.skillModelList(r)
+	f.Models, f.ModelTotal = s.skillModelList(r, f.Providers)
 	return f
 }
 
-// skillModelList is the merged catalog (each model once), with bare ids and
-// the default model first. The returned total is the size of the whole list.
-func (s *Server) skillModelList(r *http.Request) ([]skillModel, int) {
-	ctx := r.Context()
-	all := s.OpencodeModels(ctx)
-	seen := make(map[string]bool, len(all))
-	var rest []skillModel
-	var def *skillModel
-	total := 0
-	for _, m := range all {
-		id := normalizeModel(m.ID)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		total++
-		sm := skillModel{ID: id, Context: m.Context, Efforts: m.Efforts}
-		if id == skillDefaultModel {
-			def = &sm
-			continue
-		}
-		rest = append(rest, sm)
+// skillModelList is what opencode is offered: each model once, under the id
+// that GoProxy routes. Models that only providers without an enabled account
+// serve are left out. The default model comes first; the returned total is the
+// size of the whole list.
+func (s *Server) skillModelList(r *http.Request, providers []skillProvider) ([]skillModel, int) {
+	enabled := map[string]bool{}
+	for _, p := range providers {
+		enabled[p.Title] = p.Enabled
 	}
 	var out []skillModel
-	if def != nil {
-		out = append(out, *def)
+	for _, m := range s.OpencodeModels(r.Context()) {
+		if !slices.ContainsFunc(m.Providers, func(title string) bool { return enabled[title] }) {
+			continue
+		}
+		sm := skillModel{ID: m.ID, Context: m.Context, Efforts: m.Efforts}
+		if m.ID == skillDefaultModel {
+			out = slices.Insert(out, 0, sm)
+		} else {
+			out = append(out, sm)
+		}
 	}
-	out = append(out, rest...)
-	if len(out) > skillModelLimit {
-		out = out[:skillModelLimit]
-	}
-	return out, total
+	total := len(out)
+	return out[:min(total, skillModelLimit)], total
 }
 
 // skillDoc is one published skill: its directory name, description and body.

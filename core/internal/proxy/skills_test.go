@@ -1,15 +1,18 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
 const (
@@ -283,37 +286,54 @@ func TestSkillDocumentsMatchInstance(t *testing.T) {
 // TestSkillModelsAreTheLiveList: the listed models come from the live catalog,
 // each once, with the default first and at most eight rows.
 func TestSkillModelsAreTheLiveList(t *testing.T) {
-	_, ts := startSkillCase(t, skillCase{providers: 1})
-	_, _, body := fetch(t, http.MethodGet, ts.URL+"/skill.md", nil)
+	for _, providers := range []int{1, 3} {
+		srv, ts := startSkillCase(t, skillCase{providers: providers})
+		srv.opts.Command = upstream.NewCommandClientWithClient("http://127.0.0.1:1", &http.Client{}) // its built-in model list
+		_, _, body := fetch(t, http.MethodGet, ts.URL+"/skill.md", nil)
+		// What opencode is offered is what is known to route, so the document
+		// must show those ids unchanged.
+		routable := map[string][]string{}
+		for _, m := range srv.OpencodeModels(context.Background()) {
+			routable[m.ID] = m.Providers
+		}
+		var ids []string
+		for _, line := range strings.Split(body, "\n") {
+			if strings.HasPrefix(line, "| `") {
+				ids = append(ids, strings.Split(line, "`")[1])
+			}
+		}
+		if len(ids) == 0 || len(ids) > skillModelLimit || ids[0] != "deepseek-v4.1-flash" {
+			t.Fatalf("%d providers: listed %v; want 1 to %d, the default first", providers, ids, skillModelLimit)
+		}
+		seen := map[string]bool{}
+		for _, id := range ids {
+			served, ok := routable[id]
+			if !ok {
+				t.Errorf("%d providers: %q is not an id GoProxy routes", providers, id)
+			}
+			if providers == 1 && !slices.Contains(served, "OpenCode Go") {
+				t.Errorf("%q is listed, but only %v serve it and they have no account", id, served)
+			}
+			if seen[id] {
+				t.Errorf("%q listed twice", id)
+			}
+			seen[id] = true
+		}
+		if !strings.Contains(body, "\"model\": \"goproxy/deepseek-v4.1-flash\"") {
+			t.Errorf("manual block does not select the default model")
+		}
+	}
+}
 
-	var rows []string
-	for _, line := range strings.Split(body, "\n") {
-		if strings.HasPrefix(line, "| `") {
-			rows = append(rows, line)
+// The key belongs in the environment, not in the config file, and the block
+// asks for it only when a key is needed.
+func TestSkillManualBlockTakesTheKeyFromTheEnvironment(t *testing.T) {
+	for _, authOn := range []bool{true, false} {
+		_, ts := startSkillCase(t, skillCase{providers: 1, authOn: authOn})
+		_, _, body := fetch(t, http.MethodGet, ts.URL+"/skill.md", nil)
+		if got := strings.Contains(body, `"apiKey": "{env:GOPROXY_API_KEY}"`); got != authOn {
+			t.Errorf("auth %v: block has the key line: %v", authOn, got)
 		}
-	}
-	if len(rows) != skillModelLimit {
-		t.Fatalf("model rows = %d, want %d", len(rows), skillModelLimit)
-	}
-	if !strings.HasPrefix(rows[0], "| `deepseek-v4.1-flash` |") {
-		t.Fatalf("first row = %q, want the default model", rows[0])
-	}
-	seen := map[string]bool{}
-	for _, r := range rows {
-		id := strings.Split(r, "`")[1]
-		if seen[id] {
-			t.Fatalf("model %q listed twice", id)
-		}
-		seen[id] = true
-		if strings.Contains(id, "/") && strings.HasPrefix(id, "opencode-go/") {
-			t.Fatalf("provider prefix in %q; ids are bare", id)
-		}
-	}
-	if !strings.Contains(body, "This is the first 8 of ") {
-		t.Fatalf("total model count line missing")
-	}
-	if !strings.Contains(body, "\"model\": \"goproxy/deepseek-v4.1-flash\"") {
-		t.Fatalf("manual block does not select the default model")
 	}
 }
 
