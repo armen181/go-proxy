@@ -131,7 +131,7 @@ device token gets 403 `{"error":"web login required"}`.
 | `/api/machines/{id}/terminal-ticket` | POST | 403 | get a one-time terminal ticket: `{"password"?, "cols"?, "rows"?}`; the password is needed when the web login's last password entry is over 10 minutes old |
 | `/api/machines/{id}/terminal?ticket=…` | GET (websocket) | ticket only | the PC's login shell; the ticket is the only credential |
 | `/api/machines/{id}/models` | GET | read | every model GoProxy offers, which ones are on for this PC, and its default |
-| `/api/machines/{id}/models` | PUT | 403 | `{models, default}`: choose them; answers 202 `{"jobId"}` for writing the default on the PC |
+| `/api/machines/{id}/models` | PUT | 403 | `{models, default}`: choose them; answers 202 `{"jobId"}` for the job that restarts opencode on the PC and checks that the choice is live |
 | `/api/machines/{id}/actions/setup` | POST | 403 | `{password, port, defaultModel}`: install or update opencode, connect it, set its default model and turn on its web UI with that password, as one job. Empty password keeps the current one |
 | `/api/machines/{id}/actions/{install\|update\|connect\|disconnect}` | POST | 403 | start an opencode action as a job; answers 202 `{"jobId"}`, or 409 when another action is running on that PC |
 | `/api/machines/{id}/webui` | POST | 403 | start a job that turns the PC's opencode web UI on the local network on or off: `{"lan", "port"?, "rotatePassword"?}`; answers 202 `{"jobId"}` |

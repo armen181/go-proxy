@@ -203,7 +203,7 @@ func (h *handler) config(w http.ResponseWriter, r *http.Request) {
 	if base == "" {
 		base = "http://" + r.Host
 	}
-	models := h.modelsFor(r.Context(), uid, s)
+	models := h.d.ModelsFor(r.Context(), uid, s)
 	writeJSON(w, http.StatusOK, ConfigDocument(s, base, models))
 }
 
@@ -220,7 +220,7 @@ func (h *handler) budgets(w http.ResponseWriter, r *http.Request) {
 	all := h.d.Accounts()
 
 	items := []map[string]any{}
-	for _, m := range h.modelsFor(r.Context(), uid, s) {
+	for _, m := range h.d.ModelsFor(r.Context(), uid, s) {
 		if m.InputUSD <= 0 && m.OutputUSD <= 0 {
 			continue
 		}
@@ -297,14 +297,15 @@ func (h *handler) authUser(r *http.Request) (string, bool) {
 	return id, id != ""
 }
 
-// modelsFor is the list opencode gets when it signs in as userID.
-func (h *handler) modelsFor(ctx context.Context, userID string, s config.OpencodeSettings) []Model {
-	if h.d.PCModels != nil {
-		if ids, set := h.d.PCModels(userID); set {
+// ModelsFor is the list opencode gets when it signs in as userID: the PC's
+// own choice when it has one, else the general list in s.
+func (d Deps) ModelsFor(ctx context.Context, userID string, s config.OpencodeSettings) []Model {
+	if d.PCModels != nil {
+		if ids, set := d.PCModels(userID); set {
 			s.Models, s.ModelsSet = ids, true
 		}
 	}
-	return FilterModels(s, h.d.Models(ctx))
+	return FilterModels(s, d.Models(ctx))
 }
 
 func (h *handler) settings() config.OpencodeSettings {

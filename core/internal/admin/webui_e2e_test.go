@@ -703,6 +703,8 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"Press Enter to connect again",
 		"data-job-close",
 		"Search models",
+		"mm-result",
+		"minimumContrastRatio",
 		"Default model",
 		"'/models'",
 		"Setup OpenCode",

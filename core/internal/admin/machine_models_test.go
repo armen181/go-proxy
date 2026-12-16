@@ -5,8 +5,6 @@ package admin
 import (
 	"context"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -15,8 +13,8 @@ import (
 )
 
 // The Models section of a PC: every model once, with who serves it, what is
-// on, and the default; saving stores the choice and writes the default on
-// the PC.
+// on, and the default; saving stores the choice and starts the job that
+// applies it on the PC.
 func TestMachineModels(t *testing.T) {
 	f, id, _ := newActionsFixture(t)
 	f.models = []console.Model{
@@ -69,15 +67,13 @@ func TestMachineModels(t *testing.T) {
 	if code != http.StatusAccepted {
 		t.Fatalf("PUT = %d %v", code, out)
 	}
-	if job := f.waitJob(t, id, out["jobId"].(string)); job["ok"] != true {
+	// This PC is not connected yet, so the job only says when the choice applies.
+	job := f.waitJob(t, id, out["jobId"].(string))
+	if lines, _ := job["lines"].([]any); job["ok"] != true || len(lines) == 0 || !strings.Contains(lines[len(lines)-1].(string), "Setup OpenCode will use this choice") {
 		t.Fatalf("job = %v", job)
 	}
 	if on, def, set := get(testToken); !slices.Equal(on, []string{"deepseek-v4.1-flash", "kimi-k3"}) || def != "deepseek-v4.1-flash" || set != true {
 		t.Fatalf("after saving: on %v, default %q, set %v", on, def, set)
-	}
-	raw, _ := os.ReadFile(filepath.Join(f.ssh.Home, ".config", "opencode", "opencode.json"))
-	if !strings.Contains(string(raw), `"goproxy/deepseek-v4.1-flash"`) {
-		t.Fatalf("opencode.json = %s", raw)
 	}
 	if code, _ := f.call(t, http.MethodPost, "/api/machines/"+id+"/actions/setup", testToken, map[string]any{"password": "long enough 1", "defaultModel": "nope"}); code != http.StatusBadRequest {
 		t.Errorf("setup with an unknown default = %d, want 400", code)

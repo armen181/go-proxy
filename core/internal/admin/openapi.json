@@ -8401,7 +8401,7 @@
         ],
         "summary": "Choose a remote PC's models",
         "operationId": "put_api_machines_id_models",
-        "description": "Stores which models opencode on this PC lists and its default model (one of them). opencode reads the list from GoProxy about every 5 minutes; a job writes the default into opencode's config on the PC. Web login or operator token only; device tokens get 403.",
+        "description": "Stores which models opencode on this PC lists and its default model (one of them). A job then writes the default into opencode's config on the PC, restarts opencode there and ends only when the running opencode has the new list and default; its last line says what is live. Web login or operator token only; device tokens get 403.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8429,7 +8429,7 @@
         },
         "responses": {
           "202": {
-            "description": "List saved; a job writes the default model",
+            "description": "List saved; a job applies it on the PC",
             "content": {
               "application/json": {
                 "schema": {

@@ -432,7 +432,7 @@ func run() error {
 	// opencode sign-in and usage routes, served on the proxy listener. The
 	// model list is built from the same catalogs as /v1/models.
 	var machineSvc *machines.Service // set below; opencode only signs in after start
-	proxySrv.SetConsole(console.NewHandler(console.Deps{
+	consoleDeps := console.Deps{
 		PCModels: func(userID string) ([]string, bool) {
 			if machineSvc == nil {
 				return nil, false
@@ -450,7 +450,8 @@ func run() error {
 		},
 		Now: time.Now,
 		Log: log.Printf,
-	}))
+	}
+	proxySrv.SetConsole(console.NewHandler(consoleDeps))
 
 	// Admin server.
 	// Cache-bust the embedded web assets with the build version so a rebuilt
@@ -470,6 +471,13 @@ func run() error {
 		Server:     func(pc net.IP) string { return machineOpencodeServer(live.Get().Settings, pc) },
 		Workspace:  func() string { return live.Get().Settings.Opencode.Resolved().WorkspaceName },
 		ProviderID: func() string { return live.Get().Settings.Opencode.Resolved().ProviderID },
+		Offered: func(ctx context.Context, userID string) []string {
+			var ids []string
+			for _, m := range consoleDeps.ModelsFor(ctx, userID, live.Get().Settings.Opencode.Resolved()) {
+				ids = append(ids, m.ID)
+			}
+			return ids
+		},
 		SeedModels: func(ids []string) {
 			changed := false
 			if _, err := live.Update(func(c *config.Config) error {

@@ -100,6 +100,8 @@ type Service struct {
 	act *actions
 	// webUIWait is how long setup waits for the web UI to answer.
 	webUIWait time.Duration
+	// liveWait is how long a restarted opencode gets to show the new models.
+	liveWait time.Duration
 }
 
 // New returns a Service over the live config.
@@ -115,6 +117,7 @@ func New(o Options) *Service {
 		activity:  map[string][]Activity{},
 		act:       newActions(),
 		webUIWait: 30 * time.Second,
+		liveWait:  30 * time.Second,
 	}
 	if s.now == nil {
 		s.now = time.Now

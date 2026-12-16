@@ -84,6 +84,14 @@ func (s *Service) chooseSetupModels(m config.Machine, def string) (config.Machin
 	return now, nil
 }
 
+// providerID is the provider name GoProxy has in opencode.
+func (s *Service) providerID() string {
+	if f := s.opencodeDeps().ProviderID; f != nil {
+		return f()
+	}
+	return (config.OpencodeSettings{}).Resolved().ProviderID
+}
+
 // writeDefaultModel makes the PC's chosen default opencode's "model" setting.
 // opencode merges several config files, so every file that sets a model is
 // changed; with none, the first existing file gets it, or a new one. Each
@@ -92,11 +100,7 @@ func (s *Service) writeDefaultModel(ctx context.Context, m config.Machine, emit 
 	if m.DefaultModel == "" {
 		return nil
 	}
-	provider := (config.OpencodeSettings{}).Resolved().ProviderID
-	if f := s.opencodeDeps().ProviderID; f != nil {
-		provider = f()
-	}
-	value := provider + "/" + m.DefaultModel
+	value := s.providerID() + "/" + m.DefaultModel
 	c, err := s.connect(ctx, m)
 	if err != nil {
 		return err

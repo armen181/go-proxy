@@ -27,7 +27,9 @@ const testAuthList = `[{"id":"opencode","name":"OpenCode","connections":[{"type"
 // writeFakeOpencode writes a shell script standing in for opencode 2.5.1. Its control
 // files live in ctl: code (the user code it prints), approved (created by the
 // approval hook), fail (exit before printing a code), slow (restart sleeps),
-// and calls (a log of arguments).
+// and calls (a log of arguments). "models" prints the file served (what GoProxy
+// offers) once a restart has loaded it; stale keeps the old list, late counts
+// the empty answers right after a restart, active is the working sessions.
 func writeFakeOpencode(t *testing.T, bin, ctl, authList string) {
 	t.Helper()
 	script := `#!/bin/sh
@@ -46,7 +48,25 @@ case "$*" in
     exit 0 ;;
   "auth list"*) printf '%s\n' '` + authList + `'; exit 0 ;;
   "auth logout"*) exit 0 ;;
-  "service restart"*) if [ -f "$CTL/slow" ]; then sleep 2; fi; exit 0 ;;
+  "service restart"*)
+    if [ -f "$CTL/slow" ]; then sleep 2; fi
+    if [ ! -f "$CTL/stale" ]; then : > "$CTL/loaded"; fi
+    exit 0 ;;
+  models*)
+    if [ -s "$CTL/late" ]; then
+      n=$(cat "$CTL/late"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$CTL/late"; exit 0; fi
+    fi
+    echo "akna/akna-deep"
+    if [ -f "$CTL/loaded" ]; then cat "$CTL/served"; else echo "goproxy/old-model"; fi
+    exit 0 ;;
+  "api GET /api/model/default"*)
+    if [ -f "$CTL/default" ]; then cat "$CTL/default"; exit 0; fi
+    id=$(cat "$HOME"/.config/opencode/opencode.json* 2>/dev/null | sed -n 's/.*"model": *"goproxy\/\([^"]*\)".*/\1/p' | head -n 1)
+    printf '{"location":{"directory":"/"},"data":{"id":"%s","providerID":"goproxy"}}\n' "$id"
+    exit 0 ;;
+  "api GET /api/session/active"*)
+    if [ -f "$CTL/active" ]; then cat "$CTL/active"; else echo '{"data":{}}'; fi
+    exit 0 ;;
   upgrade*) exit 0 ;;
 esac
 exit 1
@@ -87,6 +107,7 @@ func newActFixture(t *testing.T) *actFixture {
 		}
 		return af.users.AddConsoleToken(uid, label)
 	}, time.Now)
+	f.svc.liveWait = 2 * time.Second
 	f.svc.SetOpencodeDeps(OpencodeDeps{
 		Users:     af.users,
 		Devices:   af.devices,
@@ -94,6 +115,15 @@ func newActFixture(t *testing.T) *actFixture {
 		Workspace: func() string { return "GoProxy" },
 		SeedModels: func(ids []string) {
 			af.seeded = append(af.seeded, ids)
+		},
+		Offered: func(_ context.Context, uid string) []string {
+			ids, _ := f.svc.ModelsForUser(uid)
+			var b strings.Builder
+			for _, id := range ids {
+				b.WriteString("goproxy/" + id + "\n")
+			}
+			af.writeCtl(t, "served", b.String())
+			return ids
 		},
 	})
 	writeFakeOpencode(t, f.srv.Bin, af.ctl, testAuthList)

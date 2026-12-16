@@ -18,6 +18,9 @@ Commit subjects are the detailed record: `git log --oneline`.
 - The log of a finished setup job has a **Close** button.
 - Each remote PC has a **Models** section: which models its opencode lists, and
   its default. Setup OpenCode sets the default and starts with just that model.
+- Saving a PC's models restarts opencode there and checks that the running
+  opencode really has the new list and default; the result shows under **Save**.
+- Terminal colours are readable on the dark background.
 
 ### Setup OpenCode
 

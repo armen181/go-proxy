@@ -2465,6 +2465,10 @@ input[type="range"].range::-moz-range-thumb {
 .mm-sub { display: block; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 .mm-def { flex: none; display: flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
 .mm-count { font-size: 12.5px; color: var(--muted); }
+.mm-result { margin-top: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.mm-result[hidden] { display: none; }
+.mm-result.mm-ok { color: var(--green); }
+.mm-result.mm-bad { color: var(--red); }
 .machine-more { margin-top: 14px; }
 .machine-more summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
 .setup-steps { margin: 0 0 14px; padding-left: 20px; font-size: 13.5px; line-height: 1.6; }

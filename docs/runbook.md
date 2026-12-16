@@ -280,7 +280,7 @@ done:
 3. makes the chosen model opencode's default (`deepseek-v4.1-flash` unless you
    pick another), after backing up the config file it changes;
 4. turns on opencode's web UI on the local network and checks from GoProxy that
-   it opens with that login.
+   it opens with that login and that opencode has the chosen models.
 
 It ends with the address to open. If GoProxy cannot reach the web UI, the PC
 probably has a firewall: allow the port there, for example
@@ -292,9 +292,16 @@ password. The single steps below are under **Single steps**.
 **Models.** The **Models** section of a PC turns models on and off for opencode on
 that PC and sets its default. Every model is listed once, whichever providers
 serve it: GoProxy picks the provider and moves to the next one when it runs
-out. A new setup turns on only the default model. opencode reads the list
-from GoProxy about every 5 minutes; a restart of opencode shows it at once. A PC
-without its own choice follows **Show in opencode** on the Models page.
+out. A new setup turns on only the default model. A PC without its own choice
+follows **Show in opencode** on the Models page.
+
+**Save** applies the choice at once: GoProxy writes the default, restarts
+opencode's background service on the PC, then asks the running opencode for its
+models and default until both match (up to 30 seconds). The line under the button
+says what is live, or what is not and why. Open opencode windows stay open, but a
+prompt that is running stops; tell that session to continue. Save again to repeat
+the check. An opencode started with `--standalone` does not use the background
+service and has to be restarted by hand.
 
 **Install.** Downloads and runs the OpenCode 2 installer,
 `https://opencode.ai/v2/install`, on the PC (it needs `curl` there). The plain

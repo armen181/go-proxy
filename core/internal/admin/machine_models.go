@@ -76,8 +76,8 @@ func (s *Server) handleMachineModels(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleMachineModelsSave implements PUT {models, default}. The list is stored
-// at once and reaches opencode when it next asks GoProxy; a job writes the
-// default model into opencode's config on the PC (202 with its id).
+// at once; a job (202 with its id) applies it on the PC: default model,
+// opencode restart, and a check that the running opencode has both.
 func (s *Server) handleMachineModelsSave(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPut {
 		methodNotAllowed(w, "GET, PUT")

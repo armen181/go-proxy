@@ -44,6 +44,7 @@ const (
 	longActionTimeout   = 5 * time.Minute
 	signInTimeout       = 2 * time.Minute
 	shortActionTimeout  = 30 * time.Second
+	modelsActionTimeout = 2 * time.Minute // a restart, then up to liveWait for the new list
 	signInServerPattern = `^https?://[A-Za-z0-9.:\[\]-]+(:[0-9]+)?/console$`
 	exitNotInstalled    = 3
 	notInstalledText    = "opencode is not installed; use Install first"
@@ -103,6 +104,9 @@ type OpencodeDeps struct {
 	SeedModels func(ids []string)
 	// ProviderID is the provider name GoProxy has in opencode.
 	ProviderID func() string
+	// Offered lists the model ids GoProxy sends to opencode for a user, to
+	// check that a PC really has them (nil: no check).
+	Offered func(ctx context.Context, userID string) []string
 }
 
 // actions holds the job table and the per-PC busy marks.
@@ -246,7 +250,9 @@ func timeoutOf(a Action) time.Duration {
 	case ActionConnect:
 		return signInTimeout
 	case ActionSetup:
-		return longActionTimeout + signInTimeout + 3*shortActionTimeout
+		return longActionTimeout + signInTimeout + modelsActionTimeout + 3*shortActionTimeout
+	case ActionModels:
+		return modelsActionTimeout
 	default:
 		return shortActionTimeout
 	}
@@ -320,7 +326,7 @@ func (s *Service) execute(ctx context.Context, m config.Machine, job *Job, p Act
 	case ActionSetup:
 		return s.setupPC(ctx, m, p, emit)
 	case ActionModels:
-		return s.writeDefaultModel(ctx, m, emit)
+		return s.applyModels(ctx, m, emit)
 	}
 	return errors.New("unknown action")
 }
@@ -820,14 +826,7 @@ func (s *Service) setWebUI(ctx context.Context, m config.Machine, p ActionParams
 		emit("Web UI listens on this PC only.")
 	}
 
-	res, err := c.RunStream(ctx, findOpencodeSh+"\"$GP_OC\" service restart </dev/null\n", streamTo(emit))
-	if err != nil {
-		return errors.New(failureText(ctx, err, "could not restart the web UI service"))
-	}
-	if res.Exit != 0 {
-		return errors.New("could not restart the web UI service")
-	}
-	return nil
+	return restartOpencode(ctx, c, emit)
 }
 
 func portOrDefault(port int) int {

@@ -51,7 +51,8 @@ func setupFirstStep(version string, installed bool) Action {
 
 // setupPC takes a PC from whatever state its opencode is in to a working web
 // UI: install or update, connect to GoProxy, set the default model, turn on
-// the web UI, and check that it answers. Finished steps are skipped, so it can be run again.
+// the web UI, and check that it answers and that opencode has the models.
+// Finished steps are skipped, so it can be run again.
 func (s *Service) setupPC(ctx context.Context, m config.Machine, p ActionParams, emit func(string)) error {
 	version, signedIn, err := s.opencodeState(ctx, m)
 	if err != nil && !errors.Is(err, errNotInstall) {
@@ -100,6 +101,14 @@ func (s *Service) setupPC(ctx context.Context, m config.Machine, p ActionParams,
 	}
 	port := portOrDefault(now.WebUIPort)
 	if err := s.waitForWebUI(ctx, now, port); err != nil {
+		return err
+	}
+	c, err := s.connect(ctx, now)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	if err := s.confirmLive(ctx, c, now, emit); err != nil {
 		return err
 	}
 	s.Check(ctx, m.ID)

@@ -2602,7 +2602,14 @@
     stopJobPoll();
     toast(j.ok ? j.label + ' finished.' : j.label + ' failed' + (j.error ? ': ' + j.error : '.'), j.ok ? 'success' : 'error');
     mach.usage = null;
-    if (mach.models && !mach.models.dirty) mach.models = null; // a setup can change the list
+    if (j.label === MODELS_JOB) {
+      // The last line says what is live; it belongs beside the Save button.
+      if (mach.models && mach.models.machineId === j.machineId) {
+        mach.models.result = { ok: j.ok, text: j.ok ? (j.lines[j.lines.length - 1] || 'Saved.') : 'Saved in GoProxy, but not live: ' + (j.error || 'unknown error') };
+      }
+    } else if (mach.models && !mach.models.dirty) {
+      mach.models = null; // a setup can change the list
+    }
     paintMachinePage();
     var refreshed = (state.refresh ? state.refresh('live') : Promise.resolve());
     Promise.resolve(refreshed).catch(function () {}).then(function () {
@@ -2653,6 +2660,7 @@
     var h = $('#mach-job-holder', viewEl);
     if (!h) return;
     h.innerHTML = machJobHTML();
+    if (mach.models) updateMachModelsBar(mach.models);
     var log = $('.machine-job-log', h);
     if (log) log.scrollTop = log.scrollHeight;
   }
@@ -2735,6 +2743,8 @@
   // attachMachModels puts the Models section back after a repaint. It is its
   // own node, so a live update never throws away unsaved choices or the
   // search text.
+  var MODELS_JOB = 'Save models';
+
   function attachMachModels(v, focused) {
     var slot = $('#mach-models-slot', viewEl);
     if (!slot) return;
@@ -2771,12 +2781,13 @@
 
   function paintMachModels(mm) {
     mm.node.innerHTML = '<div class="card-header"><h3>Models</h3></div>' +
-      '<p class="setting-note">Only these models show up in opencode on this PC. Each is listed once: GoProxy picks the provider and changes it when one runs out. The default is the model opencode starts with.</p>' +
+      '<p class="setting-note">Only these models show up in opencode on this PC. Each is listed once: GoProxy picks the provider and changes it when one runs out. The default is the model opencode starts with. Saving restarts opencode on this PC, so the change is live right away; a prompt that is running there stops.</p>' +
       '<input class="field-input" id="mm-q" type="search" placeholder="Search models" aria-label="Search models" value="' + escapeHtml(mm.q) + '">' +
       '<div class="mm-list" id="mm-list"></div>' +
       '<div class="machine-dlg-err" id="mm-err" hidden></div>' +
       '<div class="machine-btns"><button class="btn btn-primary btn-sm" id="mm-save">Save</button>' +
-      '<button class="btn btn-secondary btn-sm" id="mm-none">Turn all off</button><span class="mm-count" id="mm-count"></span></div>';
+      '<button class="btn btn-secondary btn-sm" id="mm-none">Turn all off</button><span class="mm-count" id="mm-count"></span></div>' +
+      '<div class="mm-result" id="mm-result" role="status" hidden></div>';
     $('#mm-q', mm.node).addEventListener('input', function () { mm.q = this.value; paintMachModelRows(mm); });
     $('#mm-save', mm.node).addEventListener('click', function () { saveMachModels(mm); });
     $('#mm-none', mm.node).addEventListener('click', function () {
@@ -2832,7 +2843,14 @@
     if (!save || !mm.rows) return;
     var v = mm.v, n = Object.keys(mm.on).length;
     var up = !!(v.status || {}).online && !machineNeedsKey(v) && !machineBusy(v);
-    save.disabled = !mm.dirty || !mm.def || !up;
+    save.disabled = !mm.def || !up; // saving again applies and checks again
+    var box = $('#mm-result', mm.node), j = mach.job;
+    var running = !!(j && !j.done && j.label === MODELS_JOB && j.machineId === v.id);
+    var res = mm.dirty ? null : mm.result;
+    box.hidden = !running && !res;
+    box.className = 'mm-result' + (running || !res ? '' : res.ok ? ' mm-ok' : ' mm-bad');
+    box.innerHTML = running ? '<span class="machine-spin" aria-hidden="true"></span> ' + escapeHtml(j.lines[j.lines.length - 1] || 'Saving') + '…' :
+      res ? escapeHtml(res.text) : '';
     count.textContent = n + ' of ' + mm.rows.length + ' on' + (mm.dirty ? (!mm.def ? ' · choose a default' : up ? ' · not saved yet' : ' · not saved yet; the PC must be online and free') : '');
   }
 
@@ -2841,8 +2859,8 @@
     api.put(machinePath(mm.machineId, '/models'), { models: ids, 'default': mm.def }).then(function (res) {
       mm.dirty = false;
       mm.set = true;
-      mach.job = { machineId: mm.machineId, jobId: res.jobId, label: 'Save models', lines: [], done: false, ok: false, error: '' };
-      toast('Models saved. opencode shows the new list within about 5 minutes, or right away after a restart of opencode.', 'success');
+      mm.result = null;
+      mach.job = { machineId: mm.machineId, jobId: res.jobId, label: MODELS_JOB, lines: [], done: false, ok: false, error: '' };
       paintMachinePage();
       startJobPoll();
       followJob();
@@ -3171,6 +3189,13 @@
   var TERM_KEYS = { esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B' };
   // Cursor keys switch to SS3 sequences when the shell asks for application mode.
   var TERM_KEYS_APP = { up: '\x1bOA', down: '\x1bOB' };
+  // Every colour reads well on the dark background. The usual palette does not:
+  // its grey, blue and purple all but vanish on it.
+  var TERM_THEME = {
+    background: '#0F172A', foreground: '#F1F5F9', cursor: '#F1F5F9', cursorAccent: '#0F172A', selectionBackground: '#475569',
+    black: '#1E293B', red: '#F87171', green: '#4ADE80', yellow: '#FACC15', blue: '#60A5FA', magenta: '#E879F9', cyan: '#22D3EE', white: '#E2E8F0',
+    brightBlack: '#A3B1C6', brightRed: '#FCA5A5', brightGreen: '#86EFAC', brightYellow: '#FDE047', brightBlue: '#93C5FD', brightMagenta: '#F0ABFC', brightCyan: '#67E8F9', brightWhite: '#FFFFFF'
+  };
   var term = null;         // the open terminal, or null
   var termPending = false; // a ticket request (or its password dialog) is in flight
 
@@ -3298,7 +3323,9 @@
       fontSize: 13,
       lineHeight: 1.25,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-      theme: { background: '#0F172A' }
+      theme: TERM_THEME,
+      // Programs also pick their own colours; nothing may come out unreadable.
+      minimumContrastRatio: 4.5
     });
     t.fit = new window.FitAddon.FitAddon();
     t.xt.loadAddon(t.fit);

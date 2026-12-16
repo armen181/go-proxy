@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSetJSONString(t *testing.T) {
@@ -127,19 +128,92 @@ func TestSetupKeepsChosenModels(t *testing.T) {
 	}
 }
 
-func TestModelsActionOnlyWritesTheDefault(t *testing.T) {
+// connected returns a fixture whose PC is signed in to GoProxy, with the
+// models a and b chosen and a as the default.
+func connected(t *testing.T) *actFixture {
+	t.Helper()
 	af := newActFixture(t)
-	if err := af.svc.SetModels(af.machineID, []string{"a"}, "a"); err != nil {
+	af.arm(t)
+	if job := af.run(t, ActionConnect, ActionParams{}); !job.OK {
+		t.Fatalf("connect: %s", job.Error)
+	}
+	if err := af.svc.SetModels(af.machineID, []string{"a", "b"}, "a"); err != nil {
 		t.Fatal(err)
 	}
-	if job := af.run(t, ActionModels, ActionParams{}); !job.OK {
-		t.Fatalf("job: %s", job.Error)
+	return af
+}
+
+// Saving the models restarts opencode and ends only when the running opencode
+// has the new list and default, even though it first answers with nothing.
+func TestModelsActionRestartsAndChecks(t *testing.T) {
+	af := connected(t)
+	af.writeCtl(t, "late", "2")
+	af.writeCtl(t, "active", `{"data":{"ses_1":{"type":"running"}}}`)
+	job := af.run(t, ActionModels, ActionParams{})
+	out := strings.Join(job.Lines, "\n")
+	if !job.OK {
+		t.Fatalf("job: %s\n%s", job.Error, out)
 	}
-	if c := strings.TrimSpace(strings.ReplaceAll(af.calls(t), "--version", "")); c != "" {
-		t.Errorf("ran opencode %q", c)
+	if n := strings.Count(af.calls(t), "service restart"); n != 1 {
+		t.Errorf("restarts = %d, want 1", n)
+	}
+	if !strings.Contains(out, "1 session was working") {
+		t.Errorf("no word about the working session:\n%s", out)
+	}
+	if last := job.Lines[len(job.Lines)-1]; last != "Live: opencode lists 2 models and starts with goproxy/a." {
+		t.Errorf("last line = %q", last)
 	}
 	raw, _ := os.ReadFile(filepath.Join(af.configDir(), "opencode.json"))
 	if !strings.Contains(string(raw), `"goproxy/a"`) {
 		t.Errorf("opencode.json = %s", raw)
+	}
+}
+
+// What is not live is an error, with the reason.
+func TestModelsActionFailsWhenNotLive(t *testing.T) {
+	for name, tc := range map[string]struct{ file, content, want string }{
+		"old list":      {"stale", "", "still shows another model list"},
+		"other default": {"default", `{"data":{"id":"akna-deep","providerID":"akna"}}`, "starts with akna/akna-deep"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			af := connected(t)
+			af.svc.liveWait = 300 * time.Millisecond
+			af.writeCtl(t, tc.file, tc.content)
+			job := af.run(t, ActionModels, ActionParams{})
+			if job.OK || !strings.Contains(job.Error, tc.want) {
+				t.Errorf("ok %v, error %q; want %q", job.OK, job.Error, tc.want)
+			}
+		})
+	}
+}
+
+// A PC that is not connected keeps its own config: the choice waits for setup.
+func TestModelsActionBeforeSetup(t *testing.T) {
+	af := newActFixture(t)
+	if err := af.svc.SetModels(af.machineID, []string{"a"}, "a"); err != nil {
+		t.Fatal(err)
+	}
+	job := af.run(t, ActionModels, ActionParams{})
+	if !job.OK || !strings.Contains(strings.Join(job.Lines, "\n"), "Setup OpenCode") {
+		t.Fatalf("job ok %v %q: %v", job.OK, job.Error, job.Lines)
+	}
+	if strings.Contains(af.calls(t), "service restart") {
+		t.Error("restarted an opencode that does not use GoProxy")
+	}
+	if _, err := os.Stat(filepath.Join(af.configDir(), "opencode.json")); !os.IsNotExist(err) {
+		t.Errorf("opencode.json was written (%v)", err)
+	}
+}
+
+// Setup ends with the same check.
+func TestSetupChecksTheModelsAreLive(t *testing.T) {
+	af := newActFixture(t)
+	af.arm(t)
+	port := af.webUI(t)
+	af.svc.liveWait = 300 * time.Millisecond
+	af.writeCtl(t, "stale", "")
+	job := af.run(t, ActionSetup, ActionParams{LAN: true, Port: port, Password: setupPassword})
+	if job.OK || !strings.Contains(job.Error, "still shows another model list") {
+		t.Errorf("ok %v, error %q", job.OK, job.Error)
 	}
 }
