@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -66,26 +65,19 @@ func applyAuth(req *http.Request, key string, style upstream.AuthStyle) {
 // ("deepseek/deepseek-v4.1-flash" → "deepseek-v4.1-flash"); bodies whose model
 // has no "/" are returned unchanged.
 func bareModelBody(body []byte) []byte {
-	var doc struct {
-		Model string `json:"model"`
-	}
-	if json.Unmarshal(body, &doc) != nil {
-		return body
-	}
-	i := strings.LastIndex(doc.Model, "/")
-	if i < 0 {
-		return body
-	}
-	var m map[string]any
-	if json.Unmarshal(body, &m) != nil {
-		return body
-	}
-	m["model"] = doc.Model[i+1:]
-	nb, err := json.Marshal(m)
+	env, err := parseEnvelope(body)
 	if err != nil {
 		return body
 	}
-	return nb
+	i := strings.LastIndex(env.Model, "/")
+	if i < 0 {
+		return body
+	}
+	// Only the model value is re-encoded; every other byte is kept.
+	if env.Set("model", env.Model[i+1:]) != nil {
+		return body
+	}
+	return env.Bytes()
 }
 
 // planGate says which provider plan-gate answer an error is, if any. The two

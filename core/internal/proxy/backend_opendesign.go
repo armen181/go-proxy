@@ -106,19 +106,25 @@ func parseOpenDesignAllowedEfforts(errBody []byte) ([]string, bool) {
 // (xhigh → max), otherwise the field is removed. Reports false when the body
 // carries no effort or already carries an accepted value (nothing to repair).
 func repairReasoningEffort(body []byte, allowed []string) ([]byte, string, bool) {
-	var doc map[string]any
-	if json.Unmarshal(body, &doc) != nil {
+	env, err := parseEnvelope(body)
+	if err != nil {
 		return nil, "", false
 	}
-	// Chat shape: top-level reasoning_effort. Responses shape: reasoning.effort.
-	holder := doc
-	field := "reasoning_effort"
-	if r, ok := doc["reasoning"].(map[string]any); ok {
-		if _, has := r["effort"]; has {
-			holder, field = r, "effort"
+	// Chat shape: top-level reasoning_effort. Responses shape: reasoning.effort,
+	// edited inside its own envelope so only the effort value changes.
+	holder, field := env, "reasoning_effort"
+	var outer *reqEnvelope
+	if raw, ok := env.fields["reasoning"]; ok {
+		if r, err := parseEnvelope(raw); err == nil {
+			if _, has := r.fields["effort"]; has {
+				outer, holder, field = env, r, "effort"
+			}
 		}
 	}
-	cur, _ := holder[field].(string)
+	var cur string
+	if raw, ok := holder.fields[field]; !ok || json.Unmarshal(raw, &cur) != nil {
+		return nil, "", false
+	}
 	cur = strings.ToLower(strings.TrimSpace(cur))
 	if cur == "" {
 		return nil, "", false
@@ -133,15 +139,17 @@ func repairReasoningEffort(body []byte, allowed []string) ([]byte, string, bool)
 		action = "dropped unsupported effort " + cur
 	}
 	if next == "" {
-		delete(holder, field)
-	} else {
-		holder[field] = next
-	}
-	nb, err := json.Marshal(doc)
-	if err != nil {
+		holder.Delete(field)
+	} else if holder.Set(field, next) != nil {
 		return nil, "", false
 	}
-	return nb, action, true
+	if outer != nil {
+		if outer.Set("reasoning", json.RawMessage(holder.Bytes())) != nil {
+			return nil, "", false
+		}
+		return outer.Bytes(), action, true
+	}
+	return holder.Bytes(), action, true
 }
 
 // repairOpenDesignReasoningEffort is the reactive path: parse the accepted set
