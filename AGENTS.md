@@ -35,6 +35,7 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/admin/` | admin REST, SSE, web login, device tokens, OpenAPI |
 | `core/internal/sshx/` | Remote PCs: GoProxy's SSH identity, local-network address check, host-key pinning, `sh -s` runs |
 | `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log |
+| `core/internal/terminal/` | Remote PC terminal: websocket to SSH PTY bridge, limits (4 open, 30 min idle), no keystroke logging |
 | `core/internal/web/web/` | embedded web UI (vanilla JS, no build step) |
 | `core/internal/netguard/` | Host and Origin guard for both listeners |
 | `core/internal/store/` | request log, bodies log (both rings), `state.json` |

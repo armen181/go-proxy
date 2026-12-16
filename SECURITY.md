@@ -119,6 +119,20 @@ Out of scope: a compromised user account on the same machine (it can read
 - **Device tokens are read-only here.** A phone (device) token can list PCs and
   read their status and activity. Adding, confirming, installing a key, checking,
   renaming and removing a PC need a web login.
+- **Terminal access.** A PC's terminal is a full login shell, so it is the
+  most sensitive action here. Only the operator admin token or a web login can
+  open one. A web login must have entered the admin password in the last 10
+  minutes, or send it again; a wrong password counts toward the login lockout.
+  Phone (device) tokens get 403.
+- **Terminal tickets.** A ticket is random, single use, valid for 60 seconds and
+  bound to one PC and one size. It is the only credential on the websocket, since
+  browsers cannot set headers there. The websocket upgrade accepts only the
+  admin page's own origin.
+- **No keystroke logging.** Keystrokes, command text and terminal output are not
+  logged or stored. The activity log records only "Terminal opened" and "Terminal
+  closed" with the session length.
+- **Terminal limits.** At most 4 terminals open at once; a terminal closes after
+  30 minutes with no traffic in either direction.
 - To revoke GoProxy's access to a PC, remove its line from `authorized_keys`
   (or use **Remove** with the key option in the web UI).
 

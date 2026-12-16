@@ -123,6 +123,8 @@ device token gets 403 `{"error":"web login required"}`.
 | `/api/machines/{id}/hostkey` | POST | 403 | pin the host key after the user compared it: `{"fingerprint"}` (also used to re-confirm a changed key) |
 | `/api/machines/{id}/install-key` | POST | 403 | log in once with `{"password"}`, install GoProxy's key, check key login |
 | `/api/machines/{id}/check` | POST | 403 | run the status check now and return the result |
+| `/api/machines/{id}/terminal-ticket` | POST | 403 | get a one-time terminal ticket: `{"password"?, "cols"?, "rows"?}`; the password is needed when the web login's last password entry is over 10 minutes old |
+| `/api/machines/{id}/terminal?ticket=…` | GET (websocket) | ticket only | the PC's login shell; the ticket is the only credential |
 
 Notes:
 

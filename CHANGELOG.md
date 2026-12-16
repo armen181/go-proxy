@@ -95,8 +95,14 @@ Commit subjects are the detailed record: `git log --oneline`.
 - Removing a PC can also remove GoProxy's key from it.
 - Admin API: `/api/machines*`. Phone (device) tokens can read PCs; writes need a
   web login. A `machine.updated` SSE event is sent on each change.
-- Remote PCs in the web UI menu. The opencode, Web UI, Usage and Terminal
-  sections of a PC are placeholders for now.
+- Remote PCs in the web UI menu. The opencode, Web UI and Usage sections of a
+  PC are placeholders for now.
+- Browser terminal on a PC (**Open terminal** on the PC's page): a login shell
+  over SSH with a PTY. A web login re-enters the admin password after 10
+  minutes. Limits: 4 open terminals, 30 minutes idle. Only "opened" and
+  "closed" are logged; keystrokes and output are not.
+- Admin API: `POST /api/machines/{id}/terminal-ticket` (web login only) and the
+  websocket `GET /api/machines/{id}/terminal?ticket=…`.
 - Docs: `docs/runbook.md` section 4a, `docs/API.md`, `SECURITY.md` (Remote PCs).
 
 ### Phase 4: structure and performance
