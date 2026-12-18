@@ -84,6 +84,16 @@ func WriteFileScript(relToConfigDir string, data []byte, mode string) (string, e
 	return b.String(), nil
 }
 
+// RemoveFileScript returns a POSIX script that removes
+// ${XDG_CONFIG_HOME:-$HOME/.config}/<relToConfigDir>. A file that is already
+// gone is not an error.
+func RemoveFileScript(relToConfigDir string) (string, error) {
+	if err := validRelPath(relToConfigDir); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("rm -f -- \"${XDG_CONFIG_HOME:-$HOME/.config}/%s\"\n", relToConfigDir), nil
+}
+
 // ReadConfigFilesScript returns a POSIX script that prints, for each named file
 // that exists in ${XDG_CONFIG_HOME:-$HOME/.config}/opencode/, one line:
 //

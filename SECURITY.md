@@ -191,6 +191,14 @@ password entered in the last 10 minutes. Device (phone) tokens cannot manage key
 the switch, and an MCP key does not work on `/api/*` or `/v1/*`. Keys are never
 exported, and an import neither adds nor changes them.
 
+Keys made by Setup OpenCode ("AI access to Remote PCs" on a PC): the PC's own key is
+stored on that PC, in `goproxy-mcp.key` next to opencode's config (mode 600), which
+opencode reads with `{file:…}`. It is never put in a config file, on a command line
+or in a job line. So anyone who can read that user's files on the PC can use the key
+for the PCs it lists: tick only the PCs that PC's agent needs. Running Setup again
+replaces the key; unticking all PCs deletes it and removes the file. Making it needs
+the same recent password entry as "New key".
+
 Logs: each command and grant is in the PC's activity list with the key's name, the
 exit code and the duration. The first 300 characters of a command are kept in memory
 only; they are never written to the log file, and device tokens do not see them.

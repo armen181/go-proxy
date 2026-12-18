@@ -206,3 +206,33 @@ func TestRunStreamExitCode(t *testing.T) {
 		t.Errorf("exit %d lines %q", res.Exit, lines)
 	}
 }
+
+func TestRemoveFileScript(t *testing.T) {
+	ctx := context.Background()
+	c, s := dialTest(t)
+	target := filepath.Join(s.Home, ".config", "opencode", "goproxy-mcp.key")
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script, err := RemoveFileScript("opencode/goproxy-mcp.key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // a file that is already gone is fine
+		res, err := c.Run(ctx, script)
+		if err != nil || res.Exit != 0 {
+			t.Fatalf("run: %v exit %d", err, res.Exit)
+		}
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Errorf("file still there: %v", err)
+	}
+	for _, rel := range []string{"", "../x", "/etc/passwd", "a;b", "dir/"} {
+		if _, err := RemoveFileScript(rel); err == nil {
+			t.Errorf("RemoveFileScript(%q) accepted", rel)
+		}
+	}
+}

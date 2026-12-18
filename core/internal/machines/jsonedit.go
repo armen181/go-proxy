@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 )
@@ -279,6 +280,89 @@ func SetJSONString(raw []byte, key, value string) (out []byte, changed bool, err
 		line += "\n"
 	}
 	return splice(start+1, start+1, line), true, nil
+}
+
+// SetJSONValue sets the member named by path (objects on the way are created
+// when missing) to the JSON value, in a JSON object with or without comments.
+// Only that value changes, or one member is added at the top of the innermost
+// object that exists; every other byte is kept as it was. changed is false when
+// the member already holds exactly these bytes. A member on the way that is not
+// an object is an error.
+func SetJSONValue(raw, value []byte, path ...string) (out []byte, changed bool, err error) {
+	if len(path) == 0 {
+		return raw, false, errors.New("empty JSON path")
+	}
+	if !json.Valid(value) {
+		return raw, false, errors.New("invalid JSON value")
+	}
+	doc := maskJSONC(raw)
+	if !json.Valid(doc) {
+		return raw, false, errors.New("invalid JSON")
+	}
+	start := bytes.IndexByte(doc, '{')
+	if start < 0 || len(bytes.TrimSpace(doc[:start])) > 0 {
+		return raw, false, errNotObject
+	}
+	splice := func(from, to int, with []byte) []byte {
+		return slices.Concat(raw[:from], with, raw[to:])
+	}
+	for i, key := range path {
+		members, _, err := scanObject(doc, start)
+		if err != nil {
+			return raw, false, err
+		}
+		// The last one wins when a key is repeated, so change that one.
+		idx := -1
+		for j := len(members) - 1; j >= 0; j-- {
+			if members[j].key == key {
+				idx = j
+				break
+			}
+		}
+		if idx < 0 {
+			member, err := nestedMember(path[i:], value)
+			if err != nil {
+				return raw, false, err
+			}
+			line := "\n  " + member
+			if len(members) > 0 {
+				return splice(start+1, start+1, []byte(line+",")), true, nil
+			}
+			if bytes.HasPrefix(bytes.TrimLeft(raw[start+1:], " \t\r"), []byte("}")) {
+				line += "\n"
+			}
+			return splice(start+1, start+1, []byte(line)), true, nil
+		}
+		m := members[idx]
+		if i == len(path)-1 {
+			if bytes.Equal(raw[m.valStart:m.valEnd], value) {
+				return raw, false, nil
+			}
+			return splice(m.valStart, m.valEnd, value), true, nil
+		}
+		if doc[m.valStart] != '{' {
+			return raw, false, fmt.Errorf("%q is not an object", key)
+		}
+		start = m.valStart
+	}
+	return raw, false, nil
+}
+
+// nestedMember renders `"a": {"b": {"c": value}}` for the path a, b, c.
+func nestedMember(path []string, value []byte) (string, error) {
+	inner := string(value)
+	for k := len(path) - 1; k >= 1; k-- {
+		name, err := json.Marshal(path[k])
+		if err != nil {
+			return "", err
+		}
+		inner = "{" + string(name) + ": " + inner + "}"
+	}
+	name, err := json.Marshal(path[0])
+	if err != nil {
+		return "", err
+	}
+	return string(name) + ": " + inner, nil
 }
 
 // hasJSONKey reports whether a JSON object, with or without comments, has the

@@ -2869,11 +2869,38 @@
   function startMachineJob(v, path, body, label) {
     if (machineBusy(v)) { toast('Another action is running on this PC.', 'error'); return Promise.resolve(); }
     return api.post(machinePath(v.id, path), body || {}).then(function (res) {
-      mach.job = { machineId: v.id, jobId: res.jobId, label: label, lines: [], done: false, ok: false, error: '' };
-      paintMachinePage();
-      startJobPoll();
-      followJob();
+      followNewJob(v, res, label);
     }).catch(function (e) {
+      if (e && e.status === 409) toast('Another action is running on this PC.', 'error');
+      else toast(machineErrText(e, 'Could not start this action.'), 'error');
+    });
+  }
+
+  function followNewJob(v, res, label) {
+    mach.job = { machineId: v.id, jobId: res.jobId, label: label, lines: [], done: false, ok: false, error: '' };
+    paintMachinePage();
+    startJobPoll();
+    followJob();
+  }
+
+  // startSetupJob starts Setup OpenCode. With mcpMachines it makes an MCP key,
+  // so the server may want the admin password again (a web login older than
+  // 10 minutes): then it asks and repeats the call with adminPassword (the
+  // body's password is the web UI password).
+  function startSetupJob(v, body) {
+    if (machineBusy(v)) { toast('Another action is running on this PC.', 'error'); return; }
+    var go = function (b) {
+      return api.post(machinePath(v.id, '/actions/setup'), b, { quiet: true }).then(function (res) {
+        followNewJob(v, res, 'Setup OpenCode');
+      });
+    };
+    go(body).catch(function (e) {
+      if (e && e.status === 401 && e.data && e.data.error === 'password required') {
+        machineAskAdminPassword(v, 'Setup OpenCode', function (pw) {
+          return go(Object.assign({}, body, { adminPassword: pw }));
+        });
+        return;
+      }
       if (e && e.status === 409) toast('Another action is running on this PC.', 'error');
       else toast(machineErrText(e, 'Could not start this action.'), 'error');
     });
@@ -3403,14 +3430,28 @@
       '<li>' + (st.connected ? 'Already connected to GoProxy' : 'Connect it to GoProxy; it becomes the active account of that opencode') + '</li>' +
       '<li>Set its default model</li>' +
       '<li>Turn on its web UI on your network and check that it opens</li></ol>';
+    // AI access to Remote PCs: the PCs opencode on this PC may use (MCP).
+    var mcpOn = v.mcpMachines || [];
+    var mcpPCs = (mach.list || []).filter(function (x) { return x.confirmed; });
+    var mcpHTML = mcpPCs.length ? '<div class="field" id="wp-mcp"><div class="field-label">AI access to Remote PCs (MCP)</div>' +
+      mcpPCs.map(function (x) {
+        return '<label class="machine-check"><input type="checkbox" class="wp-mcp-pc" value="' + escapeHtml(x.id) + '"' +
+          (mcpOn.indexOf(x.id) >= 0 ? ' checked' : '') + '> <span>' + escapeHtml(x.name) + '</span></label>';
+      }).join('') +
+      '<p class="setting-note">opencode on ' + escapeHtml(v.name) + ' can list the ticked PCs, run commands on them and get short SSH logins, ' +
+      'with its own key. Needs Settings → AI access to Remote PCs on. Untick all to take the access away.</p></div>' : '';
     var extra = '<div class="field"><label class="field-label" for="wp-model">Default model</label><div class="select-wrap"><select class="field-select" id="wp-model" disabled><option>Loading…</option></select></div>' +
       '<p class="setting-note" id="wp-model-note"></p></div>' +
-      machineField('wp-port', 'Web UI port', 'number', String(v.webUIPort || st.webUIPort || MACHINE_WEBUI_PORT), '');
+      machineField('wp-port', 'Web UI port', 'number', String(v.webUIPort || st.webUIPort || MACHINE_WEBUI_PORT), '') + mcpHTML;
     webPasswordDialog('Setup OpenCode on ' + v.name, intro, keep, 'Set up', extra, function (pw, wrap) {
       var n = parseInt($('#wp-port', wrap).value, 10);
       if (!(n >= 1 && n <= 65535)) { errShow('wp-err', wrap, 'Port must be between 1 and 65535.'); return false; }
       var sel = $('#wp-model', wrap);
-      startMachineJob(v, '/actions/setup', { password: pw, port: n, defaultModel: sel.disabled ? '' : sel.value }, 'Setup OpenCode');
+      var body = { password: pw, port: n, defaultModel: sel.disabled ? '' : sel.value };
+      var ticked = Array.prototype.map.call(wrap.querySelectorAll('.wp-mcp-pc:checked'), function (c) { return c.value; });
+      // A list only when there is something to give or to take away.
+      if (ticked.length || mcpOn.length) body.mcpMachines = ticked;
+      startSetupJob(v, body);
     });
     api.get(machinePath(v.id, '/models'), { quiet: true }).then(function (res) {
       var sel = $('#wp-model');

@@ -1,0 +1,153 @@
+package admin
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+)
+
+func (f *termFixture) setMCP(t *testing.T, on bool) {
+	t.Helper()
+	if _, err := f.live.Update(func(c *config.Config) error {
+		c.Settings.MCP = &config.MCPSettings{Enabled: on}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *termFixture) mcpKeys() []config.MCPKey { return f.live.Get().MCPKeys }
+
+func (f *termFixture) machine(t *testing.T, id string) config.Machine {
+	t.Helper()
+	for _, m := range f.live.Get().Machines {
+		if m.ID == id {
+			return m
+		}
+	}
+	t.Fatalf("machine %s not found", id)
+	return config.Machine{}
+}
+
+// Setup can also give the PC's opencode the Remote PCs (MCP): it makes the
+// PC's own key (replacing an older one), under the same rules as "New key".
+func TestSetupGivesTheRemotePCs(t *testing.T) {
+	f, id, _ := newActionsFixture(t)
+	path := "/api/machines/" + id + "/actions/setup"
+	body := func(extra map[string]any) map[string]any {
+		b := map[string]any{"password": "long enough 1", "port": 49374}
+		for k, v := range extra {
+			b[k] = v
+		}
+		return b
+	}
+	pcs := map[string]any{"mcpMachines": []string{id}}
+
+	// The MCP server must be on.
+	code, out := f.call(t, http.MethodPost, path, testToken, body(pcs))
+	if code != http.StatusBadRequest || !strings.Contains(fmt.Sprint(out["error"]), "MCP") {
+		t.Fatalf("MCP off = %d %v, want 400 about MCP", code, out)
+	}
+	f.setMCP(t, true)
+
+	// A web session older than 10 minutes needs the admin password again.
+	sess := f.passwordLogin(t)
+	f.clock.Advance(11 * time.Minute)
+	code, out = f.call(t, http.MethodPost, path, sess, body(pcs))
+	if code != http.StatusUnauthorized || out["error"] != "password required" {
+		t.Fatalf("stale session = %d %v, want 401 password required", code, out)
+	}
+	if len(f.mcpKeys()) != 0 {
+		t.Fatal("a key was made before the password check")
+	}
+	// Unknown PCs are refused.
+	code, _ = f.call(t, http.MethodPost, path, testToken, body(map[string]any{"mcpMachines": []string{"nope"}}))
+	if code != http.StatusBadRequest {
+		t.Fatalf("unknown PC = %d, want 400", code)
+	}
+
+	extra := map[string]any{"mcpMachines": []string{id}, "adminPassword": testAdminPassword}
+	code, out = f.call(t, http.MethodPost, path, sess, body(extra))
+	if code != http.StatusAccepted {
+		t.Fatalf("setup with MCP = %d %v, want 202", code, out)
+	}
+	f.waitJob(t, id, fmt.Sprint(out["jobId"]))
+	keys := f.mcpKeys()
+	pc := f.machine(t, id)
+	if len(keys) != 1 || keys[0].ID != pc.MCPKeyID || keys[0].Name != "opencode on "+pc.Name ||
+		len(keys[0].Machines) != 1 || keys[0].Machines[0] != id {
+		t.Fatalf("keys = %+v, machine key id %q", keys, pc.MCPKeyID)
+	}
+	first := keys[0].ID
+	// The PC detail says which PCs its opencode may use (ids, never the key).
+	_, detail := f.call(t, http.MethodGet, "/api/machines/"+id, testToken, nil)
+	if got := fmt.Sprint(detail["machine"].(map[string]any)["mcpMachines"]); got != "["+id+"]" {
+		t.Fatalf("detail mcpMachines = %s, want [%s]", got, id)
+	}
+
+	// Setup again replaces the PC's key; it never piles up keys.
+	code, out = f.call(t, http.MethodPost, path, testToken, body(pcs))
+	if code != http.StatusAccepted {
+		t.Fatalf("second setup = %d %v", code, out)
+	}
+	f.waitJob(t, id, fmt.Sprint(out["jobId"]))
+	keys = f.mcpKeys()
+	if len(keys) != 1 || keys[0].ID == first || f.machine(t, id).MCPKeyID != keys[0].ID ||
+		keys[0].Name != "opencode on "+pc.Name {
+		t.Fatalf("after the second setup keys = %+v", keys)
+	}
+
+	// An empty list takes the access away (no password needed, MCP may be off).
+	f.setMCP(t, false)
+	code, out = f.call(t, http.MethodPost, path, testToken, body(map[string]any{"mcpMachines": []string{}}))
+	if code != http.StatusAccepted {
+		t.Fatalf("remove = %d %v", code, out)
+	}
+	f.waitJob(t, id, fmt.Sprint(out["jobId"]))
+	if len(f.mcpKeys()) != 0 || f.machine(t, id).MCPKeyID != "" {
+		t.Fatalf("after remove keys = %+v, machine key id %q", f.mcpKeys(), f.machine(t, id).MCPKeyID)
+	}
+
+	// No answer ever carries a key.
+	_, pcOut := f.call(t, http.MethodGet, "/api/machines/"+id, testToken, nil)
+	if raw, _ := json.Marshal(pcOut); strings.Contains(string(raw), "gpm_") {
+		t.Fatalf("PC detail carries a key: %s", raw)
+	}
+}
+
+// A busy PC (409) keeps its old key and gets no new one.
+func TestSetupMCPBusyKeepsTheOldKey(t *testing.T) {
+	f, id, ctl := newActionsFixture(t)
+	f.setMCP(t, true)
+	path := "/api/machines/" + id + "/actions/setup"
+	b := map[string]any{"password": "long enough 1", "mcpMachines": []string{id}}
+	code, out := f.call(t, http.MethodPost, path, testToken, b)
+	if code != http.StatusAccepted {
+		t.Fatalf("first = %d %v", code, out)
+	}
+	f.waitJob(t, id, fmt.Sprint(out["jobId"]))
+	old := f.machine(t, id).MCPKeyID
+	if old == "" {
+		t.Fatal("first setup stored no key id")
+	}
+
+	if err := os.WriteFile(filepath.Join(ctl, "slow"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	running := f.startJob(t, "/api/machines/"+id+"/webui", map[string]any{"lan": false})
+	code, out = f.call(t, http.MethodPost, path, testToken, b)
+	if code != http.StatusConflict {
+		t.Fatalf("setup on a busy PC = %d %v, want 409", code, out)
+	}
+	if keys := f.mcpKeys(); len(keys) != 1 || keys[0].ID != old || f.machine(t, id).MCPKeyID != old {
+		t.Fatalf("after 409 keys = %+v, machine key %q, want only %s", keys, f.machine(t, id).MCPKeyID, old)
+	}
+	f.waitJob(t, id, running)
+}

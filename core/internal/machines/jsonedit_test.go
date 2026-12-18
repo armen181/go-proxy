@@ -161,3 +161,72 @@ func TestGoproxyModelIDsNilOnProblems(t *testing.T) {
 		t.Errorf("unterminated comment-like text: %v", got)
 	}
 }
+
+func TestSetJSONValueNested(t *testing.T) {
+	server := []byte(`{"type":"remote"}`)
+	for _, tc := range []struct {
+		name, in, want string
+		changed        bool
+	}{
+		{
+			name:    "creates the missing objects at the top, keeps the rest",
+			in:      "{\n  \"model\": \"goproxy/x\"\n}\n",
+			want:    "{\n  \"mcp\": {\"servers\": {\"goproxy-pcs\": {\"type\":\"remote\"}}},\n  \"model\": \"goproxy/x\"\n}\n",
+			changed: true,
+		},
+		{
+			name:    "adds a server next to the owner's own",
+			in:      "{\"mcp\": {\"servers\": {\"mine\": {\"type\": \"local\"}}}}",
+			want:    "{\"mcp\": {\"servers\": {\n  \"goproxy-pcs\": {\"type\":\"remote\"},\"mine\": {\"type\": \"local\"}}}}",
+			changed: true,
+		},
+		{
+			name:    "replaces an older value in place",
+			in:      "{\"mcp\":{\"servers\":{\"goproxy-pcs\":{\"type\":\"old\"},\"b\":1}}}",
+			want:    "{\"mcp\":{\"servers\":{\"goproxy-pcs\":{\"type\":\"remote\"},\"b\":1}}}",
+			changed: true,
+		},
+		{
+			name:    "the same value changes nothing",
+			in:      "{\"mcp\":{\"servers\":{\"goproxy-pcs\":{\"type\":\"remote\"}}}}",
+			want:    "{\"mcp\":{\"servers\":{\"goproxy-pcs\":{\"type\":\"remote\"}}}}",
+			changed: false,
+		},
+		{
+			name:    "an empty document becomes one with the member",
+			in:      "{}",
+			want:    "{\n  \"mcp\": {\"servers\": {\"goproxy-pcs\": {\"type\":\"remote\"}}}\n}",
+			changed: true,
+		},
+		{
+			name:    "comments are kept",
+			in:      "{\n  // my settings\n  \"mcp\": { /* none yet */ },\n}\n",
+			want:    "{\n  // my settings\n  \"mcp\": {\n  \"servers\": {\"goproxy-pcs\": {\"type\":\"remote\"}} /* none yet */ },\n}\n",
+			changed: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, changed, err := SetJSONValue([]byte(tc.in), server, "mcp", "servers", "goproxy-pcs")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(out) != tc.want || changed != tc.changed {
+				t.Errorf("got %q changed=%v\nwant %q changed=%v", out, changed, tc.want, tc.changed)
+			}
+			if !json.Valid(maskJSONC(out)) {
+				t.Errorf("result is not valid JSON(C): %q", out)
+			}
+		})
+	}
+}
+
+func TestSetJSONValueRefusesNonObjects(t *testing.T) {
+	for _, in := range []string{`{"mcp": true}`, `[1]`, `not json`, `{"mcp":{"servers":"x"}}`} {
+		if _, _, err := SetJSONValue([]byte(in), []byte(`1`), "mcp", "servers", "goproxy-pcs"); err == nil {
+			t.Errorf("%s: want an error", in)
+		}
+	}
+	if _, _, err := SetJSONValue([]byte(`{}`), []byte(`{bad`), "a"); err == nil {
+		t.Error("an invalid value must be refused")
+	}
+}

@@ -801,6 +801,11 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"'/models'",
 		"Setup OpenCode",
 		"/actions/setup",
+		// Setup can give the PC's opencode the Remote PCs (MCP).
+		"wp-mcp-pc",
+		"mcpMachines",
+		"adminPassword",
+		"Untick all to take the access away.",
 		"/terminal-ticket",
 		"/terminal",
 		"?ticket=",
