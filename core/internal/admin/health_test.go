@@ -163,3 +163,15 @@ func TestRequestSpeedRules(t *testing.T) {
 		}
 	}
 }
+
+// Time held for a peak pause or a wait for quota is not counted as the
+// provider's first-token time.
+func TestComputeHealthLeavesOutWaiting(t *testing.T) {
+	now := time.Now()
+	recs := []store.RequestRecord{{Time: now.Add(-time.Minute), Status: 200, LatencyMS: 3_602_000, FirstTokenMS: 3_601_000, PausedMS: 3_600_000,
+		Tokens: store.Tokens{Output: 100}}}
+	h := ComputeHealth(recs, "", now)
+	if h.FirstTokenMS != 1000 || h.Level != healthGreen {
+		t.Fatalf("first token %d ms, level %s; want 1000 ms and green", h.FirstTokenMS, h.Level)
+	}
+}

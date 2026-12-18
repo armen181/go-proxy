@@ -1646,10 +1646,12 @@
     if (!h || !h.requests) {
       text = lead + 'no requests in the last 5 minutes';
     } else {
-      text = lead + 'last 5 min \u00b7 ' + h.requests + (h.requests === 1 ? ' request' : ' requests') +
-        ' \u00b7 ' + (h.failed || 0) + ' failed \u00b7 ' +
-        (h.speedSamples > 0 ? h.speedTps + ' tok/s' : '\u2014 tok/s') + ' \u00b7 ' +
-        (h.firstTokenSamples > 0 ? FMT.latency(h.firstTokenMs) + ' first token' : '\u2014 first token');
+      // Speed and first token only when a request had them (a short or failed
+      // answer has no meaningful speed).
+      var parts = ['last 5 min', h.requests + (h.requests === 1 ? ' request' : ' requests'), (h.failed || 0) + ' failed'];
+      if (h.speedSamples > 0) parts.push(h.speedTps + ' tok/s');
+      if (h.firstTokenSamples > 0) parts.push(FMT.latency(h.firstTokenMs) + ' first token');
+      text = lead + parts.join(' \u00b7 ');
     }
     return '<div class="health-line health-' + lvl + '" title="' + escapeHtml(HEALTH_TITLES[lvl] || '') + '">' +
       '<span class="health-dot" aria-hidden="true"></span><span class="health-text">' + escapeHtml(text) + '</span></div>';

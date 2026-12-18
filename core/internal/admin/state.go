@@ -163,10 +163,14 @@ func (s *Server) attachLocalUsage(views []AccountView) {
 	}
 }
 
-// stateRecentMax is how many of the newest request-log records one state
-// snapshot reads. The request list takes the first 50; the health block
-// covers the last 5 minutes from the same read.
-const stateRecentMax = 1000
+// stateRecent and stateRecentMax are how many of the newest request-log
+// records one state snapshot reads: the request list takes the first 50, and
+// the health block the last 5 minutes. Only when the first read does not
+// reach back 5 minutes is the longer one made.
+const (
+	stateRecent    = 200
+	stateRecentMax = 1000
+)
 
 // buildState assembles the full snapshot (Section 5.6 GET /api/state).
 //
@@ -181,8 +185,11 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		accView = append(accView, s.accountView(a, showKeys))
 	}
 	s.attachLocalUsage(accView)
-	recent := s.recentRequests(stateRecentMax)
 	now := time.Now().UTC()
+	recent := s.recentRequests(stateRecent)
+	if n := len(recent); n == stateRecent && !recent[n-1].Time.Before(now.Add(-healthWindow)) {
+		recent = s.recentRequests(stateRecentMax)
+	}
 	for i := range accView {
 		h := ComputeHealth(recent, accView[i].ID, now)
 		accView[i].Health5m = &h

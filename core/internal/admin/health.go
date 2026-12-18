@@ -96,9 +96,11 @@ func ComputeHealth(recs []store.RequestRecord, accountID string, now time.Time) 
 		}
 		if requestWentThrough(r) {
 			okCount++
-			if r.FirstTokenMS > 0 {
+			// Time held for a peak-hour pause or a wait for quota is not the
+			// provider's slowness: it is left out, as in the statistics.
+			if ft := r.FirstTokenMS - r.PausedMS; r.FirstTokenMS > 0 && ft > 0 {
 				h.FirstTokenSamples++
-				firstSum += r.FirstTokenMS
+				firstSum += ft
 			}
 		}
 		if tps, ok := requestSpeed(r); ok {

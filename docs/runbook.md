@@ -552,6 +552,21 @@ a restart keeps them.
 Checks: `POST /mcp` with a wrong key gives 401 (server on or off); a GET gives 405;
 after a key is deleted its requests give 401.
 
+## 4a1. When all accounts are out of quota
+
+GoProxy normally moves to the next account or provider. When none is left, a
+streaming request (opencode's normal replies) waits: GoProxy sends the reply
+headers at once, opencode shows "all accounts are out of quota, the first one is
+back at …", an SSE comment every 15 seconds keeps the connection open, and the
+request is sent when an account can take it again. A request without streaming
+waits up to 280 seconds and then gets `429` with `Retry-After`.
+
+The longest wait is **Settings → Switching → When all accounts are out of quota**
+(`settings.quotaWaitHours`, 1 to 72 hours, default 12; 0 answers at once). A
+limit that resets later than that, for example a weekly window, is answered at
+once with the reset time. The kill switch never waits. The time a request waited
+is left out of the first-token time in Statistics and on the dashboard.
+
 ## 4b. Low-write mode and the daemon log
 
 Low-write mode keeps writes to the disk low, for an SD card or
