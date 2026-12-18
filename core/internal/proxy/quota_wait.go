@@ -29,10 +29,9 @@ import (
 // The wait never goes past settings.quotaWaitHours: a limit that resets in
 // days (a weekly window) still answers at once, with the time it resets.
 var (
-	quotaKeepAlive  = 15 * time.Second  // SSE comment while a stream waits
-	quotaRecheck    = 5 * time.Second   // how often the router is asked again
-	quotaHoldMax    = 280 * time.Second // a request without streaming
-	quotaRetryAfter = 900               // seconds: opencode's cap on Retry-After
+	quotaKeepAlive = 15 * time.Second  // SSE comment while a stream waits
+	quotaRecheck   = 5 * time.Second   // how often the router is asked again
+	quotaHoldMax   = 280 * time.Second // a request without streaming
 )
 
 // errQuotaWait is returned by forwardWithRetryMethod, instead of writing the
