@@ -6,6 +6,14 @@ full record.
 
 ## Unreleased
 
+### New
+- Dashboard: a health line for the last 5 minutes over all providers and on each provider card: requests, failed, average speed and first token, and a green, amber, red or grey dot. Computed by the daemon (`health5m` in `GET /api/state`).
+- Dashboard Live: each finished request shows its speed and time to first token ("68 tok/s · 1.2 s"), when the reply has output and a generation time of at least 200 ms.
+
+### Changed
+- Statistics, Sessions: the default order is Last active, newest first. The card shows the most recently active sessions in that order; other sorts still pick the top sessions by tokens.
+- Provider cards: usage bars show the percent used as the main number. Dollar windows add the amount in small grey text. Open-Design credits are no longer on the card; the exact numbers are in the bar's tooltip.
+
 ## 1.0.0 (2026-12-16)
 
 First release, built with Go 1.27.5.

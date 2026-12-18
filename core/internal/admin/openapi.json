@@ -4479,9 +4479,35 @@
                             "type": "string",
                             "description": "date-time",
                             "format": "date-time"
+                          },
+                          "health5m": {
+                            "type": "object",
+                            "description": "Last 5 minutes of this account (or, at the top level, of all accounts): requests, failed (status 400+ or 0; a 499 cancel is not a failure), speedSamples/speedTps (output tokens per second over generation time, requests with output and generation time >= 200 ms), firstTokenSamples/firstTokenMs (average time to first token of 2xx/3xx requests), level (green | amber | red | none).",
+                            "properties": {
+                              "requests": {"type": "integer"},
+                              "failed": {"type": "integer"},
+                              "speedSamples": {"type": "integer"},
+                              "speedTps": {"type": "integer", "description": "0 when speedSamples is 0"},
+                              "firstTokenSamples": {"type": "integer"},
+                              "firstTokenMs": {"type": "integer", "description": "0 when firstTokenSamples is 0"},
+                              "level": {"type": "string", "enum": ["green", "amber", "red", "none"]}
+                            }
                           }
                         },
                         "description": "One provider account (OpenCode Go, Command Code GOAT, Open-Design)."
+                      }
+                    },
+                    "health5m": {
+                      "type": "object",
+                      "description": "Last 5 minutes over all accounts (same fields as an account's health5m).",
+                      "properties": {
+                        "requests": {"type": "integer"},
+                        "failed": {"type": "integer"},
+                        "speedSamples": {"type": "integer"},
+                        "speedTps": {"type": "integer", "description": "0 when speedSamples is 0"},
+                        "firstTokenSamples": {"type": "integer"},
+                        "firstTokenMs": {"type": "integer", "description": "0 when firstTokenSamples is 0"},
+                        "level": {"type": "string", "enum": ["green", "amber", "red", "none"]}
                       }
                     },
                     "routing": {
