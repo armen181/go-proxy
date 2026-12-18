@@ -21,12 +21,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// DocsURL is the public opencode Go docs page (a var so tests can point it at
+// docsURL is the public opencode Go docs page (a var so tests can point it at
 // an httptest server).
-var DocsURL = "https://opencode.ai/docs/go"
+var docsURL atomic.Pointer[string]
+
+func init() {
+	u := "https://opencode.ai/docs/go"
+	docsURL.Store(&u)
+}
+
+// SetDocsURL points the docs fetch somewhere else (tests). Safe while a
+// background refresh reads it.
+func SetDocsURL(u string) { docsURL.Store(&u) }
+
+// DocsURL is the address the docs page is fetched from.
+func DocsURL() string { return *docsURL.Load() }
 
 // PriceTier is one pricing row for a model (per-1M-token USD). A model with a
 // parenthetical suffix in the docs (e.g. "Peak", "≤ 272K tokens") gets one
@@ -141,7 +154,7 @@ func PeekGoDocs() (*GoDocs, bool) {
 // fetchGoDocs fetches and parses the docs page. Fetches are rate-limited to
 // one in-flight request (a concurrent refresh waits on the in-flight one).
 func fetchGoDocs(ctx context.Context) (*GoDocs, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, DocsURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, DocsURL(), nil)
 	if err != nil {
 		return nil, err
 	}

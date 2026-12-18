@@ -154,9 +154,9 @@ func TestForceGoDocsFromServer(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	old := DocsURL
-	DocsURL = srv.URL
-	defer func() { DocsURL = old }()
+	old := DocsURL()
+	SetDocsURL(srv.URL)
+	defer func() { SetDocsURL(old) }()
 
 	c := New("http://unused")
 	docs, err := c.ForceGoDocs(context.Background())
@@ -215,9 +215,9 @@ func TestDocsServesStaleOnError(t *testing.T) {
 		_, _ = w.Write(docsFixture(t))
 	}))
 	defer srv.Close()
-	old := DocsURL
-	DocsURL = srv.URL
-	defer func() { DocsURL = old }()
+	old := DocsURL()
+	SetDocsURL(srv.URL)
+	defer func() { SetDocsURL(old) }()
 
 	c := New("http://unused")
 	if _, err := c.GoDocs(context.Background()); err != nil {

@@ -51,11 +51,11 @@ func TestStateDoesNotBlockOnUpstream(t *testing.T) {
 	}
 
 	slowDocs := slowUpstream(t, release, "<html></html>")
-	oldDocs := upstream.DocsURL
-	upstream.DocsURL = slowDocs.URL
+	oldDocs := upstream.DocsURL()
+	upstream.SetDocsURL(slowDocs.URL)
 	upstream.ResetGoDocsCacheForTest()
 	t.Cleanup(func() {
-		upstream.DocsURL = oldDocs
+		upstream.SetDocsURL(oldDocs)
 		upstream.ResetGoDocsCacheForTest()
 	})
 

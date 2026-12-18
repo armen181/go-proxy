@@ -841,11 +841,11 @@ func TestAdminStateModelCatalog(t *testing.T) {
 	}))
 	defer srvDocs.Close()
 
-	oldDocs := upstream.DocsURL
-	upstream.DocsURL = srvDocs.URL
+	oldDocs := upstream.DocsURL()
+	upstream.SetDocsURL(srvDocs.URL)
 	upstream.ResetGoDocsCacheForTest()
 	defer func() {
-		upstream.DocsURL = oldDocs
+		upstream.SetDocsURL(oldDocs)
 		upstream.ResetGoDocsCacheForTest()
 	}()
 
@@ -917,11 +917,11 @@ func TestAdminStateModelCatalog(t *testing.T) {
 // fails (offline), /api/state still serves a modelCatalog built from the flat
 // price table — the API never breaks.
 func TestAdminStateModelCatalogOffline(t *testing.T) {
-	oldDocs := upstream.DocsURL
-	upstream.DocsURL = "http://127.0.0.1:1/unreachable"
+	oldDocs := upstream.DocsURL()
+	upstream.SetDocsURL("http://127.0.0.1:1/unreachable")
 	upstream.ResetGoDocsCacheForTest()
 	defer func() {
-		upstream.DocsURL = oldDocs
+		upstream.SetDocsURL(oldDocs)
 		upstream.ResetGoDocsCacheForTest()
 	}()
 
@@ -970,11 +970,11 @@ func TestAdminRefreshCatalog(t *testing.T) {
 	}))
 	defer srvDocs.Close()
 
-	oldDocs := upstream.DocsURL
-	upstream.DocsURL = srvDocs.URL
+	oldDocs := upstream.DocsURL()
+	upstream.SetDocsURL(srvDocs.URL)
 	upstream.ResetGoDocsCacheForTest()
 	defer func() {
-		upstream.DocsURL = oldDocs
+		upstream.SetDocsURL(oldDocs)
 		upstream.ResetGoDocsCacheForTest()
 	}()
 
@@ -1012,11 +1012,11 @@ func TestAdminRefreshCatalog(t *testing.T) {
 // TestAdminRefreshCatalogUpstreamFailure verifies 502 when the docs fetch
 // fails — the /api/state fallback still keeps serving the flat table.
 func TestAdminRefreshCatalogUpstreamFailure(t *testing.T) {
-	oldDocs := upstream.DocsURL
-	upstream.DocsURL = "http://127.0.0.1:1/unreachable"
+	oldDocs := upstream.DocsURL()
+	upstream.SetDocsURL("http://127.0.0.1:1/unreachable")
 	upstream.ResetGoDocsCacheForTest()
 	defer func() {
-		upstream.DocsURL = oldDocs
+		upstream.SetDocsURL(oldDocs)
 		upstream.ResetGoDocsCacheForTest()
 	}()
 
