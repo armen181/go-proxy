@@ -209,7 +209,6 @@
   #view .stats-chart { min-height: 0; width: 100%; }
   #view .stats-chart svg.bars-chart { display: block; width: 100%; height: auto; max-width: 100%; }
   #view .stats-card .chart-legend { font-size: 12px; }
-  #view .kpi-err { display: inline-flex; align-items: center; min-height: 44px; }
   #view .segmented-sm .seg-btn { min-height: 44px; }
   #view .sess-head-right { flex-direction: column; align-items: stretch; gap: 8px; width: 100%; }
   #view .sess-head-right .segmented { display: flex; width: 100%; overflow: visible; }

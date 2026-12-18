@@ -2213,14 +2213,22 @@
         '<span class="today-label">' + escapeHtml(label) + '</span>' +
         '<span class="today-val">' + escapeHtml(value) + '</span></a>';
     };
+    // The Failed tile opens the failed requests of the last 24 h (with Clear
+    // errors) instead of Statistics.
+    var failedTile = function (label, value, bad) {
+      return '<button type="button" class="today-tile today-btn' + (bad ? ' today-bad' : '') + '" data-dash-failed ' +
+        'title="See the failed requests of the last 24 h and clear them">' +
+        '<span class="today-label">' + escapeHtml(label) + '</span>' +
+        '<span class="today-val">' + escapeHtml(value) + '</span></button>';
+    };
     if (!v) {
-      return tile('Requests', '…') + tile('Tokens', '…') + tile('Failed', '…') +
+      return tile('Requests', '…') + tile('Tokens', '…') + failedTile('Failed', '…', false) +
         tile('Speed', '…') + tile('Est. cost', '…');
     }
     var speed = (v.speedSamples > 0 && v.speedTps > 0) ? Math.round(v.speedTps) + ' tok/s' : '—';
     return tile('Requests (24 h)', FMT.compact(v.totalRequests || 0)) +
       tile('Tokens', FMT.compact(v.totalTokens || 0)) +
-      tile(clearedSince(24) ? 'Failed' + clearedSince(24) : 'Failed', FMT.compact(v.errorRequests || 0), (v.errorRequests || 0) > 0 ? 'today-bad' : '') +
+      failedTile('Failed' + clearedSince(24), FMT.compact(v.errorRequests || 0), (v.errorRequests || 0) > 0) +
       tile('Speed', speed) +
       tile('Est. cost', FMT.money(v.estimatedCost || 0));
   }
@@ -8978,15 +8986,17 @@
 
   function statsKpiHTML(s) {
     var measured = s.measuredSince ? 'measured since ' + fmtDay(s.measuredSince) : 'not measured yet (new requests only)';
-    var since = clearedSince(statsState.hours);
-    var errSub = s.errorRequests > 0
-      ? '<button class="btn-link kpi-err" data-stats-kpi="errors">' + s.errorRequests + ' failed' + since + '</button>'
-      : (since ? '<button class="btn-link" data-stats-kpi="errors" title="Errors were cleared">no failures' + since + '</button>' : 'no failures');
+    var since = clearedSince(statsState.hours), nFailed = s.errorRequests || 0;
+    var failedSub = nFailed > 0
+      ? (since ? since.slice(1) + ' \u00b7 ' : '') + 'click to see and clear'
+      : (since ? 'none' + since + ' \u00b7 click to see cleared' : 'none in this period');
     // Same formula as the Sessions/Models/Users tables: cache reads ÷ all input.
     var hit = cachePct(s.cacheReadTokens || 0, s.totalTokensIn || 0);
     return '<div class="kpi-grid">' + [
       kpiCard({ tint: 'kpi-blue', icon: 'bolt', label: 'Requests', value: String(s.totalRequests || 0),
-        sub: errSub, click: 'requests', title: 'Click for the request log' }),
+        sub: 'click for the request log', click: 'requests', title: 'Click for the request log' }),
+      kpiCard({ tint: nFailed > 0 ? 'kpi-red' : 'kpi-teal', icon: 'alert', label: 'Failed', value: String(nFailed),
+        sub: escapeHtml(failedSub), click: 'errors', title: 'Failed requests (status not 2xx/3xx). Click to see them and clear the count.' }),
       kpiCard({ tint: 'kpi-teal', icon: 'chart', label: 'Tokens', value: FMT.compact(s.totalTokens || 0),
         sub: '<span class="kpi-split">' + tokenBarSVG(s.cacheReadTokens || 0, s.freshInputTokens || 0, s.totalTokensOut || 0, 120) +
           '<span>' + escapeHtml('New ' + FMT.compact(s.freshInputTokens || 0) + ' \u00b7 Cached ' + FMT.compact(s.cacheReadTokens || 0) +
@@ -9561,8 +9571,12 @@
   // "Clear errors" marks every failure until now as seen (nothing is
   // deleted); "Show cleared" lists them again and "Undo clear" counts them
   // again.
-  function openFailedDialog(model) {
+  // hours set (the dashboard tile) means that window over all users;
+  // otherwise the Statistics window and user.
+  function openFailedDialog(model, hours) {
     var showCleared = false;
+    var fromStats = hours == null;
+    if (fromStats) hours = statsState.hours;
     var holder = document.createElement('div');
     openModal(model ? 'Failed · ' + state.bareModel(model) : 'Failed requests', holder, { width: '820px' });
     holder.addEventListener('click', function (e) {
@@ -9583,8 +9597,8 @@
     load();
 
     function load() {
-      var q = { hours: statsState.hours, limit: 500 };
-      if (statsState.userId) q.userId = statsState.userId;
+      var q = { hours: hours, limit: 500 };
+      if (fromStats && statsState.userId) q.userId = statsState.userId;
       if (model) q.model = model;
       if (showCleared) q.cleared = 1;
       holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
@@ -9601,7 +9615,7 @@
     // failedHeadHTML is the count line with the clear/show/undo buttons.
     function failedHeadHTML(total, cleared, listed) {
       var at = errorsCleared.at, open = showCleared ? total - cleared : total;
-      var since = clearedSince(statsState.hours);
+      var since = clearedSince(hours);
       var btns = '';
       if (open > 0) {
         btns += '<button class="btn btn-sm" data-fl="clear" title="Mark every failure until now as seen (all models). Nothing is deleted.">' +
@@ -9622,6 +9636,13 @@
         (btns ? '<span class="fl-actions">' + btns + '</span>' : '') + '</div>';
     }
   }
+
+  document.addEventListener('click', function (e) {
+    if (e.target.closest && e.target.closest('[data-dash-failed]')) {
+      e.preventDefault();
+      openFailedDialog('', 24);
+    }
+  });
 
   // failedBodyHTML is the failure groups and the rows (cleared ones dimmed).
   function failedBodyHTML(groups, rows) {
