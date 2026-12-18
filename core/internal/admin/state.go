@@ -78,6 +78,9 @@ type AccountView struct {
 	// QuotaAdvisory is true when Quota is a display-only control-plane
 	// reading (Open-Design). Such a reading never drives routing.
 	QuotaAdvisory bool `json:"quotaAdvisory,omitempty"`
+	// Health5m is the last-5-minutes health of this account (requests,
+	// failures, speed, first token, level). Always present.
+	Health5m *HealthView `json:"health5m,omitempty"`
 }
 
 // accountView renders an account for admin responses. The raw key is included
@@ -160,6 +163,11 @@ func (s *Server) attachLocalUsage(views []AccountView) {
 	}
 }
 
+// stateRecentMax is how many of the newest request-log records one state
+// snapshot reads. The request list takes the first 50; the health block
+// covers the last 5 minutes from the same read.
+const stateRecentMax = 1000
+
 // buildState assembles the full snapshot (Section 5.6 GET /api/state).
 //
 // It never waits on the network: catalogs are read from their caches, and a
@@ -173,6 +181,17 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		accView = append(accView, s.accountView(a, showKeys))
 	}
 	s.attachLocalUsage(accView)
+	recent := s.recentRequests(stateRecentMax)
+	now := time.Now().UTC()
+	for i := range accView {
+		h := ComputeHealth(recent, accView[i].ID, now)
+		accView[i].Health5m = &h
+	}
+	totalHealth := ComputeHealth(recent, "", now)
+	reqList := recent
+	if len(reqList) > 50 {
+		reqList = reqList[:50]
+	}
 	rs := s.opts.Router.Snapshot()
 	warnings := append([]string{}, s.opts.Warnings...)
 	catalogStale := s.kickCatalogRefresh()
@@ -239,7 +258,10 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		},
 		"groups":   rs.Groups,
 		"accounts": accView,
-		"requests": s.recentRequests(50),
+		"requests": reqList,
+		// Last-5-minutes health over all accounts (the per-account blocks are
+		// on each account).
+		"health5m": totalHealth,
 		"models":   s.modelIDs(),
 		// Managed API users (no tokens). Empty list when user management is
 		// disabled.

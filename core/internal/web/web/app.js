@@ -1283,6 +1283,8 @@
         '<p>Add your first OpenCode Go or Command Code key, or a provider group, in the Accounts tab.</p></div>';
     }
 
+    html += '<div class="health-total" id="dash-health">' + healthLineHTML(d && d.health5m, 'All providers') + '</div>';
+
     // Provider group cards: aggregate quota across member accounts.
     var groups = (d && d.groups) || [];
     // Accounts that belong to a group are shown ONLY inside their group —
@@ -1415,10 +1417,27 @@
     if (r.estimatedCost) {
       bits.push('<span class="live-cost">' + escapeHtml(FMT.money(r.estimatedCost)) + '</span>');
     }
+    var speed = liveSpeedText(r);
+    if (speed) bits.push('<span class="live-speed" title="Output tokens per second over the generation time, and the time to first token">' + escapeHtml(speed) + '</span>');
     if (r.replayId) bits.push('<span class="badge badge-teal">replay</span>');
     if (bits.length) line += '<span class="live-meta">' + bits.join(' ') + '</span>';
     if (r.error) line += '<div class="live-err">' + escapeHtml(r.error) + '</div>';
     return '<div class="live-row' + (i === 0 ? ' live-row-enter' : '') + '" data-key="' + escapeHtml(reqKey(r)) + '" data-i="' + i + '">' + line + '</div>';
+  }
+
+  // liveSpeedText is the speed of one finished request in the short style of
+  // the row ("68 tok/s · 1.2 s"): output tokens over the generation time
+  // (latency minus first token), and the time to first token. Empty for failed
+  // requests, requests without output tokens, and generation times under
+  // 200 ms. The rule matches admin/health.go (requestSpeed).
+  function liveSpeedText(r) {
+    var code = Number(r.status) || 0;
+    if (!(code >= 200 && code < 400)) return '';
+    var out = (r.tokens && r.tokens.output) || 0;
+    var first = Number(r.firstTokenMs) || 0;
+    var gen = (Number(r.latencyMs) || 0) - first;
+    if (out <= 0 || first <= 0 || gen < 200) return '';
+    return fmtSpeed(out / (gen / 1000), 1) + ' \u00b7 ' + FMT.latency(first);
   }
 
   // agoText renders an ISO timestamp as a relative age: "12 s ago", "3 min
@@ -1609,12 +1628,42 @@
   // six parts in the same order (head, key, bench, plan, tracked, bars), so
   // the cards of a row share their track heights through subgrid. An empty
   // part stays in place with no text and is hidden from screen readers.
+  // Health levels: the dot colour and what it means (last 5 minutes).
+  var HEALTH_TITLES = {
+    green: 'Healthy: requests go through, failures under 20 %, first token under 30 s',
+    amber: 'Degraded: 20 % to 50 % failed, or the first token takes 30 s or more',
+    red: 'Failing: more than half of the requests failed',
+    none: 'No requests in the last 5 minutes'
+  };
+
+  // healthLineHTML renders the last-5-minutes health (from /api/state
+  // health5m): requests, failed, average speed, average first token, and a
+  // coloured dot. prefix names the scope on the total line.
+  function healthLineHTML(h, prefix) {
+    var lvl = (h && h.level) || 'none';
+    var lead = prefix ? prefix + ' \u00b7 ' : '';
+    var text;
+    if (!h || !h.requests) {
+      text = lead + 'no requests in the last 5 minutes';
+    } else {
+      text = lead + 'last 5 min \u00b7 ' + h.requests + (h.requests === 1 ? ' request' : ' requests') +
+        ' \u00b7 ' + (h.failed || 0) + ' failed \u00b7 ' +
+        (h.speedSamples > 0 ? h.speedTps + ' tok/s' : '\u2014 tok/s') + ' \u00b7 ' +
+        (h.firstTokenSamples > 0 ? FMT.latency(h.firstTokenMs) + ' first token' : '\u2014 first token');
+    }
+    return '<div class="health-line health-' + lvl + '" title="' + escapeHtml(HEALTH_TITLES[lvl] || '') + '">' +
+      '<span class="health-dot" aria-hidden="true"></span><span class="health-text">' + escapeHtml(text) + '</span></div>';
+  }
+
   function accountSlot(cls, inner) {
     return '<div class="account-slot ' + cls + '"' + (inner ? '' : ' aria-hidden="true"') + '>' +
       (inner || '') + '</div>';
   }
 
-  function accountCard(a, d) {
+  // accountCard renders one account card. With healthOff the health slot is
+  // left empty: the live patch fingerprints the card without it, and updates
+  // the health line in place (patchAccountHealth), so the card is not redrawn.
+  function accountCard(a, d, healthOff) {
     var cls = 'account-card';
     var stateName = accountStatus(a);
     if (stateName === 'rate-limited' || stateName === 'benched' || stateName === 'invalid key' || stateName === 'no api access') cls += ' card-red';
@@ -1633,6 +1682,7 @@
     html += ' <span class="badge ' + providerCls + '">' + escapeHtml(providerLabel) + '</span>' + (vpnBadge ? ' ' + vpnBadge : '') + '</div>';
     html += '<span class="badge ' + statusBadgeCls(stateName) + '">' + escapeHtml(stateName) + '</span></div>';
     html += '<div class="account-key">' + escapeHtml(a.keyMasked || '') + '</div>';
+    html += accountSlot('account-health', healthOff ? '' : healthLineHTML(a.health5m));
     html += accountSlot('account-bench', benchLine(a));
     html += accountSlot('account-plan', controlPlanLine(a));
     html += accountSlot('account-tracked', localUsageLine(a));
@@ -1702,10 +1752,18 @@
           escapeHtml(w.label) + '</span><span class="win-val">no reading yet</span></div></div>';
       }
       var pct = Math.max(0, Math.min(100, w.percent));
-      var val;
-      if (w.unit === 'credits') val = FMT.compact(w.used) + ' / ' + FMT.compact(w.limit) + ' credits';
-      else if (w.unit === 'percent') val = Math.round(pct) + '%';
-      else val = usd(w.used) + ' / ' + usd(w.limit);
+      // The main number is the percent used. Dollar windows add the amount as
+      // small grey text; the exact numbers (credits or dollars) are in the
+      // bar's tooltip.
+      var val = Math.round(pct) + ' %';
+      var amt = '';
+      var exact = Math.round(pct) + ' %';
+      if (w.unit === 'credits') {
+        exact = FMT.compact(w.used) + ' of ' + FMT.compact(w.limit) + ' credits (' + Math.round(pct) + ' %)';
+      } else if (w.unit !== 'percent') {
+        amt = ' <span class="win-amt">\u00b7 ' + escapeHtml(usd(w.used) + ' of ' + usd(w.limit)) + '</span>';
+        exact = usd(w.used) + ' of ' + usd(w.limit) + ' (' + Math.round(pct) + ' %)';
+      }
       var lvl = FMT.quotaLevel(pct, w.status);
       var reset = '';
       if (hasResetAt(w.resetsAt)) {
@@ -1713,9 +1771,9 @@
           escapeHtml(new Date(w.resetsAt).toLocaleString()) + '">' + escapeHtml(FMT.countdown(w.resetsAt)) + '</span>';
       }
       return '<div class="win-row"><div class="win-head"><span class="win-label">' + escapeHtml(w.label) +
-        '</span><span class="win-val">' + escapeHtml(val) + '</span></div>' +
-        '<div class="win-bar"><div class="win-fill win-' + lvl + '" data-percent="' + escapeHtml(String(pct)) + '"></div></div>' +
-        '<div class="win-foot">' + reset + '<span class="win-pct">' + Math.round(pct) + '%</span></div></div>';
+        '</span><span class="win-val">' + escapeHtml(val) + amt + '</span></div>' +
+        '<div class="win-bar" title="' + escapeHtml(exact) + '"><div class="win-fill win-' + lvl + '" data-percent="' + escapeHtml(String(pct)) + '"></div></div>' +
+        '<div class="win-foot">' + reset + '</div></div>';
     });
     return '<div class="win-list">' + rows.join('') + '</div>';
   }
@@ -1972,6 +2030,11 @@
       var wh = warningsBannerInner(d);
       if (wb._fp !== wh) { wb._fp = wh; wb.innerHTML = wh; }
     }
+    var dh = $('#dash-health', viewEl);
+    if (dh) {
+      var dhh = healthLineHTML(d && d.health5m, 'All providers');
+      if (dh._fp !== dhh) { dh._fp = dhh; dh.innerHTML = dhh; }
+    }
     var grid = $('.account-grid', viewEl);
     var accs = (d && d.accounts) || [];
     if (!grid) {
@@ -2031,15 +2094,15 @@
       return true;
     }
     ungrouped.forEach(function (a, i) {
-      var html = accountCard(a, d);
       var el = cards[i];
-      if (el._fp === html) return; // unchanged → don't touch the DOM
-      el._fp = html;
+      patchAccountHealth(el, a);
+      var fp = accountCard(a, d, true); // without the health line
+      if (el._fp === fp) return; // unchanged → don't touch the DOM
       var tpl = document.createElement('template');
-      tpl.innerHTML = html.trim();
+      tpl.innerHTML = accountCard(a, d).trim();
       var fresh = tpl.content.firstChild;
       if (!fresh) return;
-      fresh._fp = html;
+      fresh._fp = fp;
       el.replaceWith(fresh);
       $$('.gauge-wrap', fresh).forEach(mountGauge);
       mountBars(fresh);
@@ -2056,6 +2119,14 @@
     }
     patchTodayStrip();
     return true;
+  }
+
+  // patchAccountHealth updates the health line of one account card in place.
+  function patchAccountHealth(card, a) {
+    var slot = card && card.querySelector('.account-health');
+    if (!slot) return;
+    var html = healthLineHTML(a.health5m);
+    if (slot._fp !== html) { slot._fp = html; slot.innerHTML = html; }
   }
 
   // patchLiveRows incrementally updates the live feed: new requests are
@@ -4536,17 +4607,17 @@
       if (c.tier) bits.push('plan ' + c.tier);
       if (c.hasBalance) bits.push('balance ' + FMT.money(c.balanceUsd || 0));
     }
-    // The usage bars already show each window's credits. The numbers are
-    // repeated here only when no bars are drawn (usage unsupported).
-    if (a.quota.unsupported) (c.windows || []).forEach(function (w) {
+    // Credits are not shown on the card; the exact numbers are in the tooltip.
+    var tip = 'Open-Design control plane \u2014 display-only; never used for routing';
+    (c.windows || []).forEach(function (w) {
       if (!w) return;
       var label = w.name || (w.durationSeconds === 18000 ? '5h' : (w.durationSeconds === 604800 ? '7d' : 'window'));
-      bits.push(label + ' ' + FMT.compact(w.usedCredits || 0) + '/' + FMT.compact(w.limitCredits || 0) + ' credits');
+      tip += '\n' + label + ': ' + FMT.compact(w.usedCredits || 0) + ' of ' + FMT.compact(w.limitCredits || 0) + ' credits';
     });
     if (!bits.length && !c.note) return '';
     var label = a.quotaAdvisory ? 'Control' : 'Usage';
     var note = c.note ? '<span class="muted">' + escapeHtml(c.note) + '</span>' : '';
-    return '<div class="ar-sub ar-control" title="Open-Design control plane \u2014 display-only; never used for routing">' +
+    return '<div class="ar-sub ar-control" title="' + escapeHtml(tip) + '">' +
       '<span class="tracked-label">' + label + '</span>' +
       (bits.length ? '<span>' + escapeHtml(bits.join(' \u00b7 ')) + '</span>' : '') +
       note + '</div>';
@@ -8481,7 +8552,8 @@
     hours: 24,
     userId: '',
     metric: 'tokens',
-    sort: { key: 'tokens', dir: -1 },
+    // Last active, newest first, until the user picks another sort.
+    sort: { key: 'lastSeen', dir: -1 },
     data: null,
     series: null,
     error: '',
@@ -9191,7 +9263,11 @@
 
   function statsSessionsHTML(sd) {
     var all = sd ? Object.keys(sd.perSession || {}).map(function (k) { return sd.perSession[k]; }) : [];
-    var top = sortRows(all, 'tokens', -1).slice(0, SESSIONS_SHOWN);
+    // The card shows the top SESSIONS_SHOWN. Sorted by Last active, that is the
+    // most recently active ones; with any other sort it stays the biggest by
+    // tokens, as before.
+    var pickKey = statsState.sort.key === 'lastSeen' ? 'lastSeen' : 'tokens';
+    var top = sortRows(all, pickKey, -1).slice(0, SESSIONS_SHOWN);
     var rows = sortRows(top, statsState.sort.key, statsState.sort.dir);
     var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('users', 16) + ' Sessions</h3>' +
       '<div class="sess-head-right"><span class="stat-count">' + (all.length > SESSIONS_SHOWN ? 'top ' + SESSIONS_SHOWN + ' of ' + all.length : String(all.length)) + '</span>' +
