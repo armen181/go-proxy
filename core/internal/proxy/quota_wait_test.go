@@ -179,7 +179,8 @@ func TestQuotaWaitOffAnswersAtOnce(t *testing.T) {
 // The account runs out during the request: the provider's 402 benches it until
 // its reset, the request waits, and it goes out again when the account is back.
 func TestQuotaWaitAfterProviderSaysExhausted(t *testing.T) {
-	reset := time.Now().Add(1200 * time.Millisecond).UTC()
+	// The fake states the reset in whole seconds: at least 1.5 s ahead.
+	reset := time.Now().Add(2500 * time.Millisecond).UTC().Truncate(time.Second)
 	h, f := quotaHarness(t, -1, func(n int) (int, string) {
 		if n == 1 {
 			return http.StatusPaymentRequired, odInsufficientAt(reset)
@@ -190,7 +191,7 @@ func TestQuotaWaitAfterProviderSaysExhausted(t *testing.T) {
 	if status != 200 || !strings.Contains(body, "out of quota") || !strings.Contains(body, "[DONE]") || strings.Contains(body, "insufficient") {
 		t.Fatalf("status %d: %s", status, body)
 	}
-	if f.count() != 2 || took < 500*time.Millisecond {
+	if f.count() != 2 || took < time.Second {
 		t.Fatalf("%d provider calls after %v, want 2 and a wait", f.count(), took)
 	}
 }
