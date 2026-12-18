@@ -14,9 +14,11 @@ account or provider when one is out of quota.
   to OpenAI chat.
 - **Open-Design** (Coding Plan): an OpenAI-compatible model plane
   (`https://amr-link.open-design.ai/v1`) plus a control plane
-  (`https://amr-api.open-design.ai`) that reports plan limits. The control plane
-  is advisory: it is shown in the UI and never used for routing. Signing in for
-  usage uses a device flow (`core/internal/upstream/open_design_device.go`).
+  (`https://amr-api.open-design.ai`) that reports plan limits. Its reading counts
+  for the switch threshold and the full-limit check like any other (an account
+  without a control key is not judged), but its polls never lift a bench the
+  provider caused. Signing in for usage uses a device flow
+  (`core/internal/upstream/open_design_device.go`).
 
 The daemon `goproxyd` runs the proxy, the quota poller, the admin REST/SSE API
 and the embedded web UI. It is single-user and designed for one machine. LAN

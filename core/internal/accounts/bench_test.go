@@ -180,3 +180,27 @@ func TestRestoreAdvisoryBenchKeepsState(t *testing.T) {
 		t.Fatalf("state=%q until=%v", got.State, got.CooldownUntil)
 	}
 }
+
+// A reading with a full window benches the account until that window resets,
+// for an Open-Design control-plane reading too; a reading that is not full
+// does not.
+func TestFullReadingBenchesUntilReset(t *testing.T) {
+	for _, advisory := range []bool{true, false} {
+		reg := newBenchRegistry()
+		a := reg.AddKnown("acct", "sk-test-a", true, config.ProviderOpenDesign)
+		weekly := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+		reg.ApplyUsage(a.ID, quota.Usage{Rolling: quota.Window{Percent: 99, ResetsAt: time.Now().Add(time.Hour)}, Advisory: advisory})
+		if got, _ := reg.Get(a.ID); !got.CooldownUntil.IsZero() {
+			t.Fatalf("advisory=%v: benched below 100 %%: %v", advisory, got.CooldownUntil)
+		}
+		reg.ApplyUsage(a.ID, quota.Usage{
+			Rolling:  quota.Window{Percent: 20, ResetsAt: time.Now().Add(time.Hour)},
+			Weekly:   quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: weekly},
+			Advisory: advisory,
+		})
+		got, _ := reg.Get(a.ID)
+		if !got.CooldownUntil.Equal(weekly) || got.CooldownReason != "quota full" {
+			t.Fatalf("advisory=%v: until %v reason %q, want the weekly reset and \"quota full\"", advisory, got.CooldownUntil, got.CooldownReason)
+		}
+	}
+}

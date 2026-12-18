@@ -86,7 +86,7 @@ cd core && go build -trimpath -ldflags '-s -w' -o goproxyd ./cmd/goproxyd
 | `--commandcode-upstream` | Command Code gateway base URL (default `https://api.commandcode.ai`) |
 | `--open-design-upstream` | Open-Design AMR link API base URL |
 | `--open-design-api-key-file` | Open-Design model-plane key file. Env `OD_API_TOKEN` also works |
-| `--open-design-control-upstream` | Open-Design control-plane base URL (limits and billing, advisory only) |
+| `--open-design-control-upstream` | Open-Design control-plane base URL (plan limits and billing; they count for the switch threshold) |
 | `--open-design-control-api-key-file` | Open-Design control key (`vela_ctrl_…`) file. Env `OD_CONTROL_TOKEN` also works |
 | `--mem-limit` | soft heap limit, for example `128MiB` |
 

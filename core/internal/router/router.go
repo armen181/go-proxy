@@ -51,10 +51,10 @@ type account struct {
 	quota         quota.Usage
 	state         quota.State
 	provider      config.ProviderKind
-	// quotaAdvisory marks a display-only reading (Open-Design control plane):
-	// its percentages are not evidence about the runtime credential, so the
-	// threshold/hard-limit rules ignore it.
-	quotaAdvisory bool
+	// quotaUnread marks an account whose allowance cannot be read (Open-Design
+	// without a control key): it has no percentages, so the threshold and
+	// full-limit rules have nothing to judge and it stays eligible.
+	quotaUnread bool
 	// stale is true when the cached quota could not be refreshed for several
 	// consecutive polls. A stale account still serves as a last resort but no
 	// longer counts as healthy for the switch-threshold decision.
@@ -121,7 +121,7 @@ func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule,
 			quota:         a.Quota,
 			state:         a.State,
 			provider:      a.Provider,
-			quotaAdvisory: a.QuotaAdvisory || a.Quota.Advisory,
+			quotaUnread:   a.Quota.Unsupported,
 			stale:         a.Stale,
 		}
 	}
@@ -424,9 +424,7 @@ func (r *Router) eligible(s *snapshot, a account) bool {
 	if !a.cooldownUntil.IsZero() && time.Now().Before(a.cooldownUntil) {
 		return false
 	}
-	if a.quotaAdvisory {
-		// A control-plane reading is display-only; it cannot exclude the
-		// runtime credential from routing.
+	if a.quotaUnread {
 		return true
 	}
 	if a.quota.HardLimited() {
@@ -444,7 +442,7 @@ func (r *Router) softEligible(s *snapshot, a account) bool {
 	if !a.cooldownUntil.IsZero() && time.Now().Before(a.cooldownUntil) {
 		return false
 	}
-	if a.quotaAdvisory {
+	if a.quotaUnread {
 		return true
 	}
 	return !a.quota.HardLimited()
@@ -474,8 +472,15 @@ func exhaustedError(s *snapshot, model string, candidates []string) *upstream.Er
 			continue // never comes back on its own
 		}
 		consider(a.cooldownUntil, a.name)
-		if !a.quotaAdvisory && a.quota.HardLimited() {
-			consider(a.quota.EarliestReset(), a.name)
+		if !a.quotaUnread && a.quota.HardLimited() {
+			// Free again when every full window has reset, not at the soonest
+			// reset of any window: a full weekly window is not cured by the
+			// 5-hour window's reset.
+			if t := a.quota.BlockedUntil(); !t.IsZero() {
+				consider(t, a.name)
+			} else {
+				consider(a.quota.EarliestReset(), a.name)
+			}
 		}
 	}
 	msg := fmt.Sprintf("All accounts for %q are out of quota or rate-limited.", model)
@@ -518,11 +523,14 @@ func synthesizedLimit(s *snapshot, candidates []string, message string) *upstrea
 	earliest := time.Time{}
 	for _, id := range candidates {
 		acct := s.accounts[id]
-		if acct.quotaAdvisory {
-			// A display-only reading cannot advertise a recovery time.
+		if acct.quotaUnread {
 			continue
 		}
-		if er := acct.quota.EarliestReset(); !er.IsZero() &&
+		er := acct.quota.BlockedUntil()
+		if er.IsZero() {
+			er = acct.quota.EarliestReset()
+		}
+		if !er.IsZero() &&
 			(earliest.IsZero() || er.Before(earliest)) {
 			earliest = er
 		}

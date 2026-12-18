@@ -12,6 +12,13 @@ full record.
 - Dashboard Live: each finished request shows its speed and time to first token ("68 tok/s · 1.2 s"), when the reply has output and a generation time of at least 200 ms.
 
 ### Changed
+- Open-Design: the usage read with the account's control key counts for the switch threshold and the full-limit check, like the other providers. Before, it was only shown, so an account at 100 % stayed "active" until the provider refused a request, and was then benched for only 1 hour. A poll never lifts a bench the provider itself caused. Accounts without a control key are not judged.
+- An account whose reading shows a full window is benched until that window resets (reason "quota full"), for every provider.
+
+### Fixed
+- "Next available" and the wait for quota use the reset of the full windows. Before, they used the soonest reset of any window: an account with a full weekly window was announced as back when its 5-hour window reset.
+
+### Changed (dashboard)
 - Statistics, Sessions: the default order is Last active, newest first. The card shows the most recently active sessions in that order; other sorts still pick the top sessions by tokens.
 - Provider cards: usage bars show the percent used as the main number. Dollar windows add the amount in small grey text. Open-Design credits are no longer on the card; the exact numbers are in the bar's tooltip.
 

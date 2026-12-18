@@ -567,6 +567,13 @@ func benchUntilUncapped(e *upstream.Error, acct accounts.Account, kind upstream.
 	if e.RetryAfterSecs > 0 {
 		return now.Add(time.Duration(e.RetryAfterSecs) * time.Second)
 	}
+	// The account's own reading knows when its full windows reset (also an
+	// Open-Design control-plane reading of the same plan).
+	if kind == upstream.LimitQuota && acct.Quota.HardLimited() {
+		if t := acct.Quota.BlockedUntil(); t.After(now) {
+			return t
+		}
+	}
 	if kind == upstream.LimitQuota && !acct.QuotaAdvisory && !acct.Quota.Advisory {
 		// A usage-limit error names the window it hit: the bench follows that
 		// window's reset, not the soonest reset of any window.

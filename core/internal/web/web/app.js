@@ -1381,7 +1381,7 @@
     for (var i = 0; i < chain.length && !pick; i++) {
       var a = chain[i];
       if (hardOff(a) || a.state === 'rate-limited') continue;
-      if (a.quotaAdvisory || a.state === 'ok' || a.state === 'unknown' || !a.state) pick = a;
+      if (a.state === 'ok' || a.state === 'unknown' || !a.state) pick = a;
     }
     if (!pick) {
       for (var j = 0; j < chain.length && !pick; j++) {
@@ -4610,7 +4610,7 @@
       if (c.hasBalance) bits.push('balance ' + FMT.money(c.balanceUsd || 0));
     }
     // Credits are not shown on the card; the exact numbers are in the tooltip.
-    var tip = 'Open-Design control plane \u2014 display-only; never used for routing';
+    var tip = 'Open-Design control plane: read with the control key; counts for the switch threshold';
     (c.windows || []).forEach(function (w) {
       if (!w) return;
       var label = w.name || (w.durationSeconds === 18000 ? '5h' : (w.durationSeconds === 604800 ? '7d' : 'window'));
@@ -4771,7 +4771,7 @@
     } else if (a.provider === 'open-design') {
       chips += '<span class="chip chip-grey chip-badge">open-design</span>';
       if (a.quotaAdvisory && a.quota && !a.quota.unsupported) {
-        chips += '<span class="chip chip-amber chip-badge" title="Quota read on the control plane with the control key \u2014 display-only, never used for routing">control quota</span>';
+        chips += '<span class="chip chip-amber chip-badge" title="Quota read on the control plane with the control key; it counts for the switch threshold">control quota</span>';
       }
     }
     if (preferredId && preferredId === a.id) {

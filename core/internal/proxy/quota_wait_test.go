@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
+	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
 // quotaFake is an Open-Design stand-in whose reply is chosen per call: reply(n)
@@ -224,5 +226,21 @@ func TestQuotaNoticeAndHumanWait(t *testing.T) {
 		if got := humanWait(d); got != want {
 			t.Errorf("humanWait(%v) = %q, want %q", d, got, want)
 		}
+	}
+}
+
+// A provider's "out of quota" without a reset time benches the account until
+// its own reading's full windows reset (an Open-Design control-plane reading
+// of the same plan too), not for the 1-hour default.
+func TestBenchFollowsTheFullWindow(t *testing.T) {
+	now := time.Now()
+	acct := accounts.Account{Provider: config.ProviderOpenDesign, QuotaAdvisory: true, Quota: quota.Usage{
+		Rolling:  quota.Window{Percent: 20, ResetsAt: now.Add(2 * time.Hour)},
+		Weekly:   quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: now.Add(48 * time.Hour)},
+		Advisory: true,
+	}}
+	e := &upstream.Error{StatusCode: 402, Message: "Coding Plan quota is exhausted"}
+	if got := benchUntil(e, acct, upstream.LimitQuota, now); got.Sub(now) < 47*time.Hour {
+		t.Fatalf("benched for %v, want until the weekly reset (48h)", got.Sub(now))
 	}
 }

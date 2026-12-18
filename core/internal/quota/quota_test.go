@@ -488,3 +488,23 @@ func TestPollerPassesControlKey(t *testing.T) {
 		t.Fatalf("ref = %+v, want the control key", f.refs[0])
 	}
 }
+
+func TestBlockedUntil(t *testing.T) {
+	now := time.Now()
+	h := func(n int) time.Time { return now.Add(time.Duration(n) * time.Hour) }
+	cases := map[string]struct {
+		u    Usage
+		want time.Time
+	}{
+		"nothing full":        {Usage{Rolling: Window{Percent: 50, ResetsAt: h(1)}}, time.Time{}},
+		"weekly full":         {Usage{Rolling: Window{Percent: 30, ResetsAt: h(2)}, Weekly: Window{Percent: 100, ResetsAt: h(72)}}, h(72)},
+		"two full: the later": {Usage{Rolling: Window{Status: "rate-limited", ResetsAt: h(2)}, Weekly: Window{Percent: 100, ResetsAt: h(30)}}, h(30)},
+		"full, reset unknown": {Usage{Weekly: Window{Percent: 100}}, time.Time{}},
+		"reset already past":  {Usage{Weekly: Window{Percent: 100, ResetsAt: now.Add(-time.Minute)}}, time.Time{}},
+	}
+	for name, c := range cases {
+		if got := c.u.BlockedUntil(); !got.Equal(c.want) {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}

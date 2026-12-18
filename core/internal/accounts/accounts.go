@@ -32,8 +32,8 @@ type Account struct {
 	State      quota.State              `json:"state"`
 	Quota      quota.Usage              `json:"quota"`
 	// QuotaAdvisory records that Quota was read with the control-plane key
-	// (Open-Design), so the router must not treat its percentages as evidence
-	// about the runtime credential. Display-only.
+	// (Open-Design). It counts for the threshold and the full-limit check, but
+	// such a poll never lifts a bench the provider caused (see ApplyUsage).
 	QuotaAdvisory bool             `json:"quotaAdvisory,omitempty"`
 	CooldownUntil time.Time        `json:"cooldownUntil"`
 	CooldownLimit quota.WindowName `json:"cooldownLimit"`
@@ -194,12 +194,31 @@ func (r *Registry) notify() {
 	}
 }
 
+// benchFullReason is the bench reason of an account whose own reading shows a
+// full window.
+const benchFullReason = "quota full"
+
+// benchWhenFull benches an account whose reading shows a full window until
+// that window resets (BlockedUntil), so the dashboard says "benched", the
+// router skips it and a waiting request knows when it is back. A longer bench
+// and one the operator set stay as they are. The caller holds the lock.
+func benchWhenFull(a *Account, u quota.Usage) {
+	if a.CooldownManual || !u.HardLimited() {
+		return
+	}
+	if t := u.BlockedUntil(); t.After(time.Now()) && t.After(a.CooldownUntil) {
+		a.CooldownUntil = t
+		a.CooldownReason = benchFullReason
+		a.CooldownLimit = ""
+	}
+}
+
 // SetThreshold updates the state-classification threshold.
 func (r *Registry) SetThreshold(t float64) {
 	r.lockW()
 	r.threshold = t
 	for _, a := range r.accounts {
-		if a.Invalid || a.QuotaAdvisory || a.Quota.Advisory {
+		if a.Invalid || a.Quota.Unsupported {
 			continue
 		}
 		if a.Quota.HardLimited() {
@@ -414,7 +433,7 @@ func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
 		a.CooldownManual = false
 		a.CooldownReason = ""
 		if !a.Invalid {
-			if a.QuotaAdvisory || a.Quota.Advisory {
+			if a.Quota.Unsupported {
 				a.State = quota.StateOK
 			} else {
 				a.State = quota.Classify(a.Quota, r.threshold)
@@ -618,9 +637,13 @@ func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
 		prev := a.State
 		a.Quota = pr.Usage
 		a.QuotaAdvisory = pr.Usage.Advisory || pr.Usage.Unsupported
-		// An advisory/unsupported reading never classifies the account.
-		if !a.QuotaAdvisory {
+		// An unreadable allowance (no control key) never classifies the account.
+		if !pr.Usage.Unsupported {
 			a.State = quota.Classify(pr.Usage, r.threshold)
+			if pr.Usage.HardLimited() {
+				a.State = quota.StateRateLimited
+			}
+			benchWhenFull(a, pr.Usage)
 		}
 		r.mu.Unlock()
 		if prev != a.State {
@@ -753,10 +776,9 @@ func (r *Registry) ApplyUsage(id string, u quota.Usage) (quota.State, quota.Stat
 	// A successful poll ends the failure streak and clears the stale flag.
 	a.PollFailures = 0
 	a.Stale = false
-	// An advisory (control-plane) reading is display-only: it must never
-	// classify the account, impose a cooldown, or clear one. The runtime
-	// credential's own health is what routing consults.
-	if !u.Advisory && !u.Unsupported {
+	// Every reading classifies the account, an Open-Design control-plane one
+	// too (signed in for the same plan); only an unreadable allowance does not.
+	if !u.Unsupported {
 		if !a.Invalid {
 			a.State = quota.Classify(u, r.threshold)
 		}
@@ -775,11 +797,15 @@ func (r *Registry) ApplyUsage(id string, u quota.Usage) (quota.State, quota.Stat
 		// alone (CooldownManual).
 		// A usage poll says nothing about per-minute rate limits, so a "rate
 		// limited" bench is left to expire on its own.
-		if a.State == quota.StateOK && !a.CooldownUntil.IsZero() && !a.CooldownManual && a.CooldownReason != "rate limited" {
+		// A control-plane reading never does: the provider's own refusal stands
+		// until the bench ends (otherwise an account the plane still shows
+		// below 100 % would be asked again after every poll).
+		if a.State == quota.StateOK && !u.Advisory && !a.CooldownUntil.IsZero() && !a.CooldownManual && a.CooldownReason != "rate limited" {
 			a.CooldownUntil = time.Time{}
 			a.CooldownReason = ""
 			a.CooldownLimit = ""
 		}
+		benchWhenFull(a, u)
 	}
 	next := a.State
 	r.mu.Unlock()
@@ -828,7 +854,7 @@ func (r *Registry) HasHotAccount() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, a := range r.accounts {
-		if !a.Enabled || a.Invalid || a.QuotaAdvisory || a.Quota.Advisory {
+		if !a.Enabled || a.Invalid || a.Quota.Unsupported {
 			continue
 		}
 		if a.State == quota.StateNearLimit || a.State == quota.StateRateLimited {
