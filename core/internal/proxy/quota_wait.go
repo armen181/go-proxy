@@ -1,0 +1,258 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/upstream"
+)
+
+// Waiting for quota: when every account that can serve a model is out of
+// quota or rate-limited, the request waits until the first one is back,
+// instead of failing at once.
+//
+// A 429 with Retry-After was not enough: opencode (v2.5.1) honors Retry-After
+// only up to 15 minutes and gives up after 11 retries, so a wait of a few
+// hours ended in an error and the user had to type "continue". A streaming
+// request (opencode's main requests) is therefore held open like a peak-hour
+// pause: the 200 and SSE headers go out at once, opencode shows a note with
+// the time it continues, an SSE comment keeps the connection alive, and when
+// an account is eligible again the request goes out on the same response. A
+// request without streaming waits up to quotaHoldMax, then gets the 429.
+//
+// The wait never goes past settings.quotaWaitHours: a limit that resets in
+// days (a weekly window) still answers at once, with the time it resets.
+var (
+	quotaKeepAlive  = 15 * time.Second  // SSE comment while a stream waits
+	quotaRecheck    = 5 * time.Second   // how often the router is asked again
+	quotaHoldMax    = 280 * time.Second // a request without streaming
+	quotaRetryAfter = 900               // seconds: opencode's cap on Retry-After
+)
+
+// errQuotaWait is returned by forwardWithRetryMethod, instead of writing the
+// all-accounts-limited reply, when the caller waits for quota (quotaWait in the
+// context). Nothing has been written to the client then.
+var errQuotaWait = errors.New("all accounts limited: waiting for quota")
+
+type quotaWaitKey struct{}
+
+// quotaWait is one request's wait for quota. A nil *quotaWait never waits.
+type quotaWait struct {
+	s                  *Server
+	hw                 *holdableWriter
+	stream, chatClient bool
+	model, routeModel  string
+	until              time.Time // the latest moment the request may still wait
+	waited             time.Duration
+	noticed            bool
+	// pending is the limit error forwardWithRetryMethod did not write.
+	pending *upstream.Error
+}
+
+// newQuotaWait returns the request's quota wait, or nil when waiting is off.
+func (s *Server) newQuotaWait(snap *config.Config, hw *holdableWriter, stream, chatClient bool, model, routeModel string, start time.Time) *quotaWait {
+	if snap == nil {
+		return nil
+	}
+	max := snap.Settings.QuotaWait()
+	if max <= 0 {
+		return nil
+	}
+	return &quotaWait{s: s, hw: hw, stream: stream, chatClient: chatClient, model: model, routeModel: routeModel, until: start.Add(max)}
+}
+
+// waitedMS is the time spent waiting, for the request record (PausedMS, which
+// the statistics leave out of the first-token time).
+func (q *quotaWait) waitedMS() int64 {
+	if q == nil {
+		return 0
+	}
+	ms := q.waited.Milliseconds()
+	q.waited = 0
+	return ms
+}
+
+// publishAllLimited tells the web UI and the desktop notifications that no
+// account could take a request.
+func (s *Server) publishAllLimited(model string, e *upstream.Error) {
+	if s.opts.Bus != nil {
+		s.opts.Bus.Publish(Event{
+			Type:    EventAllLimited,
+			Message: "all accounts limited: " + e.Message,
+			Request: &store.RequestRecord{Model: model},
+		})
+	}
+}
+
+func quotaWaitFrom(ctx context.Context) *quotaWait {
+	q, _ := ctx.Value(quotaWaitKey{}).(*quotaWait)
+	return q
+}
+
+// mayWait reports whether e is a usage limit this request can wait out: some
+// account comes back before the request's wait limit, and routing is not
+// stopped by the kill switch.
+func (q *quotaWait) mayWait(e *upstream.Error) bool {
+	if q == nil || e == nil || e.StatusCode != http.StatusTooManyRequests || e.RetryAfterSecs <= 0 {
+		return false
+	}
+	if q.s.opts.Router == nil || q.s.opts.Router.Snapshot().Paused || len(q.s.opts.Router.Candidates(q.routeModel)) == 0 {
+		return false
+	}
+	return !time.Now().Add(time.Duration(e.RetryAfterSecs) * time.Second).After(q.until)
+}
+
+// wait holds the request until an account for the model can take it again.
+// It returns true when the caller should route the request again, and false
+// when it must answer with e now: the wait would be too long, the client
+// left, or a request without streaming reached quotaHoldMax.
+func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
+	if !q.mayWait(e) {
+		return false
+	}
+	started := time.Now()
+	defer func() { q.waited += time.Since(started) }()
+	back := started.Add(time.Duration(e.RetryAfterSecs) * time.Second)
+	limit := q.until
+	if !q.stream {
+		limit = minTime(limit, started.Add(quotaHoldMax))
+	} else if !q.startStream(back) {
+		return false
+	}
+	recheck := time.NewTicker(quotaRecheck)
+	defer recheck.Stop()
+	lastBeat := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-recheck.C:
+		}
+		now := time.Now()
+		if q.s.opts.Router.Pick(q.routeModel).AccountID != "" {
+			return true
+		}
+		if now.After(limit) {
+			return false
+		}
+		if q.stream && now.Sub(lastBeat) >= quotaKeepAlive {
+			if !q.comment(back) {
+				return false
+			}
+			lastBeat = now
+		}
+	}
+}
+
+// startStream sends the 200 and SSE headers (once) and, for a chat client,
+// the note opencode shows: why the reply waits and when it continues.
+func (q *quotaWait) startStream(back time.Time) bool {
+	w := q.hw.ResponseWriter
+	if !q.hw.held {
+		h := w.Header()
+		h.Set("Content-Type", "text/event-stream")
+		h.Set("Cache-Control", "no-cache")
+		h.Set("X-GoProxy-Quota-Wait", "until "+back.UTC().Format(time.RFC3339))
+		w.WriteHeader(http.StatusOK)
+		q.hw.held = true
+	}
+	if q.chatClient && !q.noticed {
+		b, _ := json.Marshal(map[string]any{
+			"id": "chatcmpl-goproxy-quota-wait", "object": "chat.completion.chunk",
+			"created": time.Now().Unix(), "model": q.model,
+			"choices": []map[string]any{{"index": 0, "finish_reason": nil,
+				"delta": map[string]any{"role": "assistant", "content": quotaNotice(back, time.Now())}}},
+		})
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+			return false
+		}
+		q.noticed = true
+	}
+	return q.comment(back)
+}
+
+// comment writes one SSE comment, which keeps the connection alive and is
+// ignored by every SSE client.
+func (q *quotaWait) comment(back time.Time) bool {
+	w := q.hw.ResponseWriter
+	if _, err := fmt.Fprintf(w, ": goproxy: all accounts out of quota, waiting until %s UTC\n\n", back.UTC().Format("15:04")); err != nil {
+		return false
+	}
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	return true
+}
+
+// quotaNotice is the line opencode shows while the request waits.
+func quotaNotice(back, now time.Time) string {
+	at := back.Local().Format("15:04")
+	if back.Local().Format("2006-01-02") != now.Local().Format("2006-01-02") {
+		at = back.Local().Format("Mon 15:04")
+	}
+	return fmt.Sprintf("\u23f3 GoProxy: all accounts are out of quota. The first one is back at %s (%s UTC, in %s). "+
+		"This reply waits and then continues by itself \u2014 no need to type anything.\n\n",
+		at, back.UTC().Format("15:04"), humanWait(back.Sub(now)))
+}
+
+// humanWait is a wait in words: "58m", "3h 10m", "<1m".
+func humanWait(d time.Duration) string {
+	d = d.Round(time.Minute)
+	switch {
+	case d < time.Minute:
+		return "<1m"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	h, m := int(d.Hours()), int(d.Minutes())%60
+	if m == 0 {
+		return fmt.Sprintf("%dh", h)
+	}
+	return fmt.Sprintf("%dh %dm", h, m)
+}
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+// holdableWriter passes everything through until a wait for quota sends the
+// 200 and SSE headers itself (held). After that, a status cannot be sent any
+// more: an error reply arrives as an SSE error event, and a success reply
+// streams on as usual.
+type holdableWriter struct {
+	http.ResponseWriter
+	held   bool
+	failed bool
+}
+
+func (h *holdableWriter) WriteHeader(code int) {
+	if !h.held {
+		h.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if code >= 400 {
+		h.failed = true
+	}
+}
+
+func (h *holdableWriter) Write(p []byte) (int, error) {
+	if !h.held || !h.failed {
+		return h.ResponseWriter.Write(p)
+	}
+	return (&committedSSE{ResponseWriter: h.ResponseWriter, failed: true}).Write(p)
+}
+
+func (h *holdableWriter) Flush() {
+	if f, ok := h.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}

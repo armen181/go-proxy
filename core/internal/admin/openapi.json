@@ -4289,6 +4289,10 @@
                   "pollIntervalSec": {
                     "type": "integer"
                   },
+                  "quotaWaitHours": {
+                    "type": "integer",
+                    "description": "How long a request may wait when every account for its model is out of quota, in hours: 0 (never wait, answer 429 at once) to 72. Default 12. A streaming request is held open with a note and continues when an account is back; a request without streaming waits up to 280 s. Returned as the effective value."
+                  },
                   "machineCheckSec": {
                     "type": "integer",
                     "description": "How often the web UI re-checks open Remote PCs, in seconds: 0 (never, only Check now) or 15 to 3600. Default 60. Returned as the effective value."

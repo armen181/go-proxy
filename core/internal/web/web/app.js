@@ -6073,6 +6073,11 @@
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-poll-interval">' +
       pollOptions(s.pollIntervalSec || 60) + '</select></div></div></div>' +
       '<div class="setting-row">' +
+      '<div class="setting-label">When all accounts are out of quota' +
+      '<span class="setting-sub">opencode\'s reply waits until the first account is back, shows when, and then continues by itself. Longer waits are answered at once with the reset time.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-quota-wait">' +
+      quotaWaitOptions(typeof s.quotaWaitHours === 'number' ? s.quotaWaitHours : 12) + '</select></div></div></div>' +
+      '<div class="setting-row">' +
       '<div class="setting-label">Refresh account quotas now</div>' +
       '<button class="btn btn-secondary btn-sm" id="set-recheck"><span>' + icon('bolt', 14) + '</span> Re-check quotas</button>' +
       '</div>');
@@ -6783,6 +6788,20 @@
     }).join('');
   }
 
+  // quotaWaitOptions renders the choices of "When all accounts are out of quota"
+  // (settings.quotaWaitHours); a value set through the API is listed as well.
+  function quotaWaitOptions(current) {
+    var hours = [1, 3, 6, 12, 24, 72];
+    if (current > 0 && hours.indexOf(current) < 0) hours.push(current);
+    hours.sort(function (a, b) { return a - b; });
+    var opts = [{ v: 0, label: 'Answer at once (do not wait)' }].concat(hours.map(function (h) {
+      return { v: h, label: 'Wait up to ' + (h === 1 ? '1 hour' : h + ' hours') + (h === 12 ? ' (default)' : '') };
+    }));
+    return opts.map(function (o) {
+      return '<option value="' + o.v + '"' + (o.v === current ? ' selected' : '') + '>' + escapeHtml(o.label) + '</option>';
+    }).join('');
+  }
+
   // machineCheckChoices lists the "Check Remote PCs" choices, with the current value.
   function machineCheckChoices(current) {
     var choices = [
@@ -6908,6 +6927,12 @@
     });
 
     // --- re-check quotas ---
+    var qwSel = $('#set-quota-wait');
+    if (qwSel) qwSel.addEventListener('change', function () {
+      var v = parseInt(qwSel.value, 10);
+      if (!isNaN(v)) saveSettings({ quotaWaitHours: v });
+    });
+
     var recheck = $('#set-recheck');
     if (recheck) recheck.addEventListener('click', function () {
       recheck.classList.add('is-loading');

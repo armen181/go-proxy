@@ -183,15 +183,15 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// raw upstream body) and publishes the same all.limited event the router
 	// path emits. Used when the chain runs out after a limit was seen, even
 	// when the last candidate's own error is a non-limit one (e.g. 401).
+	// When the caller waits for quota (quota_wait.go), nothing is written:
+	// the caller holds the request and routes it again.
 	exhausted := func() (int, string, error, store.Tokens) {
 		e := s.opts.Router.ExhaustedError(model, candidates)
-		if s.opts.Bus != nil {
-			s.opts.Bus.Publish(Event{
-				Type:    EventAllLimited,
-				Message: "all accounts limited: " + e.Message,
-				Request: &store.RequestRecord{Model: model},
-			})
+		if q := quotaWaitFrom(ctx); q.mayWait(e) {
+			q.pending = e
+			return e.StatusCode, lastAcct, errQuotaWait, store.Tokens{}
 		}
+		s.publishAllLimited(model, e)
 		writeSynthesizedLimit(w, e)
 		return e.StatusCode, lastAcct, e, store.Tokens{}
 	}

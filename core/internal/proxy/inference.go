@@ -16,6 +16,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/imageshrink"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/pricing"
+	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
@@ -419,43 +420,17 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
-	// 4. Pick the first candidate.
-	pick := s.opts.Router.Pick(routeModel)
-	if pick.AccountID == "" {
-		if pick.Error != nil {
-			// Synthesized GoUsageLimitError — the router found no eligible
-			// account. Publish an "all-limited" event so the UI/notifications
-			// layer can react (ARCHITECTURE.md §7).
-			if s.opts.Bus != nil {
-				s.opts.Bus.Publish(Event{
-					Type:    EventAllLimited,
-					Message: "all accounts limited: " + pick.Error.Message,
-					Request: &store.RequestRecord{Model: model},
-				})
-			}
-			writeSynthesizedLimit(w, pick.Error)
-			rec.Status = pick.Error.StatusCode
-			rec.Error = pick.Error.Message
-			s.finish(*rec, start)
-		} else {
-			http.Error(w, "no eligible account", http.StatusServiceUnavailable)
-			rec.Status = http.StatusServiceUnavailable
-			s.finish(*rec, start)
-		}
-		return
+	// 4. Route and forward. When every account for the model is out of quota,
+	// the request waits for the first one to come back (quota_wait.go) and is
+	// routed again; nothing has been written to the client before that.
+	_, peakHeld := w.(*committedSSE)
+	hw := &holdableWriter{ResponseWriter: w, held: peakHeld}
+	w = hw
+	qw := s.newQuotaWait(snap, hw, requestIsStreaming(body),
+		(path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat, model, routeModel, start)
+	if qw != nil {
+		ctx = context.WithValue(ctx, quotaWaitKey{}, qw)
 	}
-
-	// 5. Forward with transparent failover. The picked account must be first
-	// in the retry chain (rotate candidates so it leads; the rest of the
-	// chain order is preserved for failover).
-	cands := s.opts.Router.Candidates(routeModel)
-	for i, c := range cands {
-		if c == pick.AccountID {
-			cands = append(append([]string(nil), cands[i:]...), cands[:i]...)
-			break
-		}
-	}
-	rec.BestEffort = pick.BestEffort
 	// Wrap for response capture (Inspect) when enabled — captures the final
 	// bytes sent to the client (including cache hits and streamed responses).
 	var rtw *respTeeWriter
@@ -469,7 +444,61 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		w = tcap
 	}
 	fbw := &firstByteWriter{ResponseWriter: w}
-	status, accountID, finalErr, tokens := s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel))
+	var (
+		pick      router.PickResult
+		status    int
+		accountID string
+		finalErr  error
+		tokens    store.Tokens
+	)
+	for {
+		pick = s.opts.Router.Pick(routeModel)
+		if pick.AccountID == "" {
+			if pick.Error != nil && qw.wait(ctx, pick.Error) {
+				continue
+			}
+			rec.PausedMS += qw.waitedMS()
+			if pick.Error != nil {
+				// Synthesized GoUsageLimitError — the router found no eligible
+				// account. Publish an "all-limited" event so the UI/notifications
+				// layer can react (ARCHITECTURE.md §7).
+				s.publishAllLimited(model, pick.Error)
+				writeSynthesizedLimit(hw, pick.Error)
+				rec.Status = pick.Error.StatusCode
+				rec.Error = pick.Error.Message
+			} else {
+				http.Error(hw, "no eligible account", http.StatusServiceUnavailable)
+				rec.Status = http.StatusServiceUnavailable
+			}
+			s.finish(*rec, start)
+			return
+		}
+		// 5. Forward with transparent failover. The picked account must be first
+		// in the retry chain (rotate candidates so it leads; the rest of the
+		// chain order is preserved for failover).
+		cands := s.opts.Router.Candidates(routeModel)
+		for i, c := range cands {
+			if c == pick.AccountID {
+				cands = append(append([]string(nil), cands[i:]...), cands[:i]...)
+				break
+			}
+		}
+		rec.BestEffort = pick.BestEffort
+		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel))
+		if errors.Is(finalErr, errQuotaWait) {
+			e := qw.pending
+			if qw.wait(ctx, e) {
+				continue
+			}
+			// The wait is over without an account: answer now, as the
+			// failover chain would have.
+			s.publishAllLimited(model, e)
+			writeSynthesizedLimit(hw, e)
+			status, finalErr = e.StatusCode, e
+		}
+		break
+	}
+	rec.PausedMS += qw.waitedMS()
 	if !fbw.first.IsZero() {
 		rec.FirstTokenMS = fbw.first.Sub(start).Milliseconds()
 	}

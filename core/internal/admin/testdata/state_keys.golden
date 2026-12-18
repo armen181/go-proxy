@@ -95,6 +95,7 @@ settings.pollIntervalSec
 settings.proxyBind
 settings.proxyPort
 settings.proxyTokenSet
+settings.quotaWaitHours
 settings.redactEnabled
 settings.redactPatterns
 settings.redactReplacement

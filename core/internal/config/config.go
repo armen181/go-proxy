@@ -45,6 +45,11 @@ const (
 	DefaultPollIntervalSec = 60
 	// DefaultMachineCheckSec is the Remote PC re-check period in seconds.
 	DefaultMachineCheckSec = 60
+	// DefaultQuotaWaitHours is how long a request may wait when every account
+	// for its model is out of quota (settings.quotaWaitHours); 0 turns it off.
+	DefaultQuotaWaitHours = 12
+	// MaxQuotaWaitHours bounds quotaWaitHours (three days).
+	MaxQuotaWaitHours = 72
 	// MinMachineCheckSec and MaxMachineCheckSec bound a non-zero re-check
 	// period (15 s to one hour). 0 turns the periodic check off.
 	MinMachineCheckSec = 15
@@ -191,7 +196,12 @@ type Settings struct {
 	// means the default (60); a pointer keeps 0 apart from "not set".
 	// Allowed values: 0, or MinMachineCheckSec..MaxMachineCheckSec.
 	MachineCheckSec *int `json:"machineCheckSec,omitempty"`
-	Autostart       bool `json:"autostart"`
+	// QuotaWaitHours is how long a request may wait when every account for
+	// its model is out of quota or rate-limited, until the first one is back
+	// (proxy/quota_wait.go). 0 means never wait: answer 429 at once. Nil
+	// means the default (12). Allowed: 0 to MaxQuotaWaitHours.
+	QuotaWaitHours *int `json:"quotaWaitHours,omitempty"`
+	Autostart      bool `json:"autostart"`
 	// Notifications enables desktop notifications for account switch /
 	// all-accounts-limited events (ARCHITECTURE.md §14 Q4; default ON).
 	//
@@ -415,6 +425,15 @@ var ValidVisionEfforts = map[string]bool{
 
 // machineCheckPtr returns a pointer to v (for Settings.MachineCheckSec).
 func machineCheckPtr(v int) *int { return &v }
+
+// QuotaWait is how long a request may wait for quota (0: not at all).
+func (s Settings) QuotaWait() time.Duration {
+	h := DefaultQuotaWaitHours
+	if s.QuotaWaitHours != nil {
+		h = *s.QuotaWaitHours
+	}
+	return time.Duration(h) * time.Hour
+}
 
 // MachineCheckInterval returns the Remote PC re-check period in seconds:
 // the configured value, or DefaultMachineCheckSec when it is not set. 0
@@ -939,6 +958,9 @@ func (c *Config) Validate() error {
 	if c.Settings.PollIntervalSec > MaxPollIntervalSec {
 		return fmt.Errorf("pollIntervalSec %d too large (max %d)", c.Settings.PollIntervalSec, MaxPollIntervalSec)
 	}
+	if qw := c.Settings.QuotaWaitHours; qw != nil && (*qw < 0 || *qw > MaxQuotaWaitHours) {
+		return fmt.Errorf("quotaWaitHours %d must be 0 (never wait) to %d", *qw, MaxQuotaWaitHours)
+	}
 	if mc := c.Settings.MachineCheckSec; mc != nil && *mc != 0 && (*mc < MinMachineCheckSec || *mc > MaxMachineCheckSec) {
 		return fmt.Errorf("machineCheckSec %d must be 0 (never) or %d to %d", *mc, MinMachineCheckSec, MaxMachineCheckSec)
 	}
@@ -1326,6 +1348,10 @@ func cloneConfig(c *Config) *Config {
 	if c.Settings.MachineCheckSec != nil {
 		v := *c.Settings.MachineCheckSec
 		cp.Settings.MachineCheckSec = &v
+	}
+	if c.Settings.QuotaWaitHours != nil {
+		v := *c.Settings.QuotaWaitHours
+		cp.Settings.QuotaWaitHours = &v
 	}
 	cp.Groups = make([]ProviderGroup, len(c.Groups))
 	for i, g := range c.Groups {

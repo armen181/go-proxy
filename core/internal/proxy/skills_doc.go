@@ -167,7 +167,8 @@ func renderSkillMain(f skillFacts) string {
 	d.blank()
 	d.line("- **401**: the key is missing or wrong. Ask the user for the current key. Do not retry in a loop.")
 	d.line("- **429**: all accounts are limited, or a peak-hour pause holds the session. Wait the number of ",
-		"seconds in the ", code("Retry-After"), " header, then retry once.")
+		"seconds in the ", code("Retry-After"), " header, then retry once. A streaming request is usually not ",
+		"answered with 429: it waits for quota and continues by itself (see the SSE comments).")
 	d.line("- **400 ", code("context_length_exceeded"), "**: the request is larger than the model's context. ",
 		"The message gives the size. Shorten or compact the history, or use a model with a larger context.")
 	d.line("- **400 ", code("cache_guard_blocked"), "**: GoProxy stopped this session because its prompt ",

@@ -195,6 +195,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 				"switchThreshold":      cfg.Settings.SwitchThreshold,
 				"pollIntervalSec":      cfg.Settings.PollIntervalSec,
 				"machineCheckSec":      cfg.Settings.MachineCheckInterval(),
+				"quotaWaitHours":       int(cfg.Settings.QuotaWait() / time.Hour),
 				"autostart":            cfg.Settings.Autostart,
 				"notifications":        cfg.Settings.NotificationsEnabled(),
 				"proxyTokenSet":        cfg.Settings.ProxyToken != "",
