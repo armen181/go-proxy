@@ -259,7 +259,7 @@ func (ms *ModelStats) add(rec *RequestRecord) {
 	ms.CacheReadTokens += rec.Tokens.Cached
 	ms.CacheWriteTokens += rec.Tokens.CacheWrite
 	ms.EstimatedCost += rec.EstimatedCost
-	if rec.Status < 200 || rec.Status >= 400 {
+	if rec.Failed() {
 		ms.ErrorRequests += rec.Requests()
 	}
 	ms.sp.add(rec)
@@ -363,7 +363,7 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 			latencySum += rec.LatencyMS
 			latencyN++
 		}
-		if rec.Status < 200 || rec.Status >= 400 {
+		if rec.Failed() {
 			s.ErrorRequests += n
 		}
 		s.sp.add(rec)
@@ -388,7 +388,7 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 			us.CacheReadTokens += rec.Tokens.Cached
 			us.CacheWriteTokens += rec.Tokens.CacheWrite
 			us.EstimatedCost += rec.EstimatedCost
-			if rec.Status < 200 || rec.Status >= 400 {
+			if rec.Failed() {
 				us.ErrorRequests += n
 			}
 			us.sp.add(rec)
@@ -445,7 +445,7 @@ func BuildStatsQuery(recs []RequestRecord, q StatsQuery) *Stats {
 		ss.FreshInput += freshInput(rec.Tokens)
 		ss.CacheReadTokens += rec.Tokens.Cached
 		ss.EstimatedCost += rec.EstimatedCost
-		if rec.Status < 200 || rec.Status >= 400 {
+		if rec.Failed() {
 			ss.ErrorRequests++
 		}
 		ss.sp.add(rec)

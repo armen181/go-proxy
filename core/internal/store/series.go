@@ -167,7 +167,7 @@ func BuildSeries(recs []RequestRecord, q SeriesQuery) *Series {
 		b.Cached += rec.Tokens.Cached
 		b.Output += rec.Tokens.Output
 		b.Requests += rec.Requests()
-		if rec.Status < 200 || rec.Status >= 400 {
+		if rec.Failed() {
 			b.Errors += rec.Requests()
 		}
 		b.sp.add(rec)

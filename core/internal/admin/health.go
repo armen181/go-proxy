@@ -90,6 +90,10 @@ func ComputeHealth(recs []store.RequestRecord, accountID string, now time.Time) 
 		if accountID != "" && r.AccountID != accountID {
 			continue
 		}
+		// A failure the operator cleared is left out entirely.
+		if r.ErrorCleared {
+			continue
+		}
 		h.Requests++
 		if requestFailed(r) {
 			h.Failed++

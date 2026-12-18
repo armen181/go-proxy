@@ -118,6 +118,7 @@ func (s *Store) StartFlusher(ctx context.Context) {
 // identical snapshot (apart from SavedAt) is never written. Otherwise the write
 // waits until the state interval has passed; the flusher or Close writes it.
 func (s *Store) SaveStateThrottled(snap StateSnapshot) error {
+	snap.ErrorsClearedAt = s.ErrorsClearedAt()
 	key := stateKeyOf(snap)
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
@@ -54,6 +55,9 @@ type StateSnapshot struct {
 	Accounts  []StateAccount `json:"accounts"`
 	Preferred string         `json:"preferred,omitempty"`
 	Paused    bool           `json:"paused,omitempty"`
+	// ErrorsClearedAt is the operator's "Clear errors" mark: failures from
+	// before it no longer count. Filled in by SaveState from the store.
+	ErrorsClearedAt time.Time `json:"errorsClearedAt,omitzero"`
 }
 
 // StateAccount is the persisted non-secret view of one account.
@@ -154,11 +158,21 @@ type RequestRecord struct {
 	// Count is how many requests a summary record stands for (hourly
 	// totals, see History). 0 means 1; request-list records never set it.
 	Count int `json:"count,omitempty"`
+	// ErrorCleared marks a failure from before the operator's "Clear errors"
+	// (Store.SetErrorsClearedAt). It is set on the copies the store hands out
+	// and never saved; see Failed.
+	ErrorCleared bool `json:"-"`
 	// hourly marks a summary record built from the hourly totals. It has no
 	// ID, latency or session, and is never stored.
 	hourly bool
 	// hourEnd is the end of the hour a summary record stands for.
 	hourEnd time.Time
+}
+
+// Failed reports a failed request (status not 2xx/3xx) that was not cleared.
+// Totals, series, provider windows and health count only these.
+func (r *RequestRecord) Failed() bool {
+	return !r.ErrorCleared && (r.Status < 200 || r.Status >= 400)
 }
 
 // Requests is the number of requests the record stands for (Count, 0 = 1).
@@ -233,6 +247,8 @@ type Store struct {
 	statePendingKey []byte
 	stateLast       time.Time
 	stateEvery      time.Duration
+	// errorsClearedAt is the "Clear errors" mark in Unix nanoseconds (0 = none).
+	errorsClearedAt atomic.Int64
 }
 
 // DefaultBodiesRetention is how long captured request bodies are kept unless
@@ -443,6 +459,7 @@ func (s *Store) GetBody(id string) (BodyRecord, bool) {
 
 // SaveState writes the snapshot to state.json (atomic rename) at once.
 func (s *Store) SaveState(snap StateSnapshot) error {
+	snap.ErrorsClearedAt = s.ErrorsClearedAt()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap.SavedAt = time.Now().UTC()

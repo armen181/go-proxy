@@ -90,6 +90,21 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   "$BASE/api/stats/providers/requests?account=<account-id>&from=2026-12-16T00:00:00Z&to=2026-12-16T05:00:00Z"
 ```
 
+### Clear errors
+
+Failures until now stop counting: in the totals, the failed list, the series
+and the health line. Nothing is deleted. `GET /api/stats/failed?cleared=1`
+lists the cleared ones too (`"cleared": true`), and its `clearedCount` says how
+many there are in the window.
+
+```bash
+# clear: the reply gives the new mark and the one before it
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/actions/clear-errors"
+# undo: send the previous mark back ("" = no mark)
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"until": ""}' "$BASE/api/actions/clear-errors"
+```
+
 ### Routing pause
 
 ```bash

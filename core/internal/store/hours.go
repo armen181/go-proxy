@@ -488,5 +488,7 @@ func (s *Store) HistorySince(since time.Time) []RequestRecord {
 		}
 		out = append(out, list[i])
 	}
-	return mergeNewestFirst(out, s.Hours.residual(since, held))
+	merged := mergeNewestFirst(out, s.Hours.residual(since, held))
+	s.MarkCleared(merged)
+	return merged
 }

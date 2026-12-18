@@ -73,7 +73,7 @@ func BuildWindowTotals(recs []RequestRecord, accountID, userID string, from, to 
 		}
 		n := rec.Requests()
 		w.Requests += n
-		if rec.Status < 200 || rec.Status >= 400 {
+		if rec.Failed() {
 			w.Errors += n
 		}
 		m := w.Models[rec.Model]

@@ -26,6 +26,11 @@
   // ------------------------------------------------------------------
   // Toasts
   // ------------------------------------------------------------------
+  // errorsCleared is the "Clear errors" mark (RFC3339, '' when none) as the
+  // last stats reply gave it, and the mark before this page's last clear
+  // (null when this page did not clear), which Undo sends back.
+  var errorsCleared = { at: '', previous: null };
+
   function toast(msg, type) {
     var t = type || 'info';
     var el = document.createElement('div');
@@ -2215,7 +2220,7 @@
     var speed = (v.speedSamples > 0 && v.speedTps > 0) ? Math.round(v.speedTps) + ' tok/s' : '—';
     return tile('Requests (24 h)', FMT.compact(v.totalRequests || 0)) +
       tile('Tokens', FMT.compact(v.totalTokens || 0)) +
-      tile('Failed', FMT.compact(v.errorRequests || 0), (v.errorRequests || 0) > 0 ? 'today-bad' : '') +
+      tile(clearedSince(24) ? 'Failed' + clearedSince(24) : 'Failed', FMT.compact(v.errorRequests || 0), (v.errorRequests || 0) > 0 ? 'today-bad' : '') +
       tile('Speed', speed) +
       tile('Est. cost', FMT.money(v.estimatedCost || 0));
   }
@@ -2234,6 +2239,7 @@
     dashToday.at = Date.now();
     var p = api.get('/api/stats', { query: { hours: 24 }, quiet: true }).then(function (r) {
       dashToday.data = (r && r.stats) || dashToday.data;
+      noteErrorsCleared(r);
       if (CURRENT_VIEW === 'dashboard') patchTodayStrip();
     }).catch(function () { /* keep the last values */ }).then(function () {
       dashToday.inflight = null;
@@ -8774,6 +8780,7 @@
     ]).then(function (r) {
       if (!current()) return statsState.data;
       statsState.data = (r[0] && r[0].stats) || null;
+      noteErrorsCleared(r[0]);
       ((statsState.data && statsState.data.users) || []).forEach(function (u) {
         statsState.userNames[u.userId] = u.userName || u.userId;
       });
@@ -8971,9 +8978,10 @@
 
   function statsKpiHTML(s) {
     var measured = s.measuredSince ? 'measured since ' + fmtDay(s.measuredSince) : 'not measured yet (new requests only)';
+    var since = clearedSince(statsState.hours);
     var errSub = s.errorRequests > 0
-      ? '<button class="btn-link kpi-err" data-stats-kpi="errors">' + s.errorRequests + ' failed</button>'
-      : 'no failures';
+      ? '<button class="btn-link kpi-err" data-stats-kpi="errors">' + s.errorRequests + ' failed' + since + '</button>'
+      : (since ? '<button class="btn-link" data-stats-kpi="errors" title="Errors were cleared">no failures' + since + '</button>' : 'no failures');
     // Same formula as the Sessions/Models/Users tables: cache reads ÷ all input.
     var hit = cachePct(s.cacheReadTokens || 0, s.totalTokensIn || 0);
     return '<div class="kpi-grid">' + [
@@ -9517,38 +9525,119 @@
     return { label: '—', cls: 'badge-grey' };
   }
 
+  function noteErrorsCleared(res) {
+    if (res && typeof res.errorsClearedAt === 'string') errorsCleared.at = res.errorsClearedAt;
+  }
+  // clearedClock formats the mark as HH:MM, with the day when not today.
+  function clearedClock(iso) {
+    var d = new Date(iso);
+    if (!isFinite(d.getTime())) return '';
+    var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+    var hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+    return d.toDateString() === new Date().toDateString() ? hm : fmtDay(iso) + ' ' + hm;
+  }
+  // clearedSince is " since HH:MM" when errors were cleared within the last
+  // hours (0 = any time), else ''.
+  function clearedSince(hours) {
+    var t = errorsCleared.at ? new Date(errorsCleared.at).getTime() : NaN;
+    if (!isFinite(t) || (hours > 0 && t < Date.now() - hours * 3600e3)) return '';
+    return ' since ' + clearedClock(errorsCleared.at);
+  }
+  // setErrorsCleared posts the mark (body null = now, {until: ''} = remove)
+  // and refreshes what counts failures.
+  function setErrorsCleared(body) {
+    return api.post('/api/actions/clear-errors', body).then(function (res) {
+      errorsCleared.previous = body ? null : ((res && res.previous) || '');
+      noteErrorsCleared(res);
+      statsState.inflight = null;
+      if (CURRENT_VIEW === 'statistics') refreshStats();
+      fetchToday();
+      return res;
+    });
+  }
+
   // openFailedDialog lists every failed request of the page window (and
   // user), or only one model's, grouped by status and error at the top.
+  // "Clear errors" marks every failure until now as seen (nothing is
+  // deleted); "Show cleared" lists them again and "Undo clear" counts them
+  // again.
   function openFailedDialog(model) {
-    var q = { hours: statsState.hours, limit: 500 };
-    if (statsState.userId) q.userId = statsState.userId;
-    if (model) q.model = model;
+    var showCleared = false;
     var holder = document.createElement('div');
-    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
     openModal(model ? 'Failed · ' + state.bareModel(model) : 'Failed requests', holder, { width: '820px' });
-    api.get('/api/stats/failed', { query: q }).then(function (res) {
-      var rows = (res && res.failed) || [], groups = (res && res.groups) || [], total = (res && res.total) || 0;
-      if (!total) {
-        holder.innerHTML = '<div class="dlg-empty">No failed requests in this period</div>';
-        return;
-      }
-      var html = '<div class="pl-dlg-head"><span>' + total + ' failed' +
-        (rows.length < total ? ' · newest ' + rows.length + ' listed' : '') + '</span></div>';
-      html += '<div class="fl-groups">' + groups.map(function (g) {
-        return '<div class="fl-group"><span class="badge badge-red">' + escapeHtml(String(g.status)) + '</span>' +
-          '<span class="fl-err-text">' + escapeHtml(g.error || '(no message)') + '</span><strong>' + g.count + '</strong></div>';
-      }).join('') + '</div>';
-      html += '<div class="price-table-wrap fl-list"><table class="price-table stats-table"><thead><tr>' +
-        '<th>Time</th><th>Model</th><th>Account</th><th>Status</th><th>Error</th></tr></thead><tbody>' +
-        rows.map(function (r) {
-          return '<tr><td>' + escapeHtml(lastActive(r.time)) + '</td><td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
-            '<td data-label="Account">' + escapeHtml(r.account || '—') + '</td><td class="st-bad" data-label="Status">' + escapeHtml(String(r.status)) + '</td>' +
-            '<td class="fl-err" data-label="Error">' + escapeHtml(r.error || '—') + '</td></tr>';
-        }).join('') + '</tbody></table></div>';
-      holder.innerHTML = html;
-    }).catch(function (e) {
-      holder.innerHTML = '<div class="dlg-empty">Failed to load: ' + escapeHtml((e && e.message) || 'error') + '</div>';
+    holder.addEventListener('click', function (e) {
+      var b = e.target.closest && e.target.closest('[data-fl]');
+      if (!b) return;
+      var act = b.getAttribute('data-fl');
+      if (act === 'show' || act === 'hide') { showCleared = act === 'show'; load(); return; }
+      b.disabled = true;
+      setErrorsCleared(act === 'clear' ? null : { until: errorsCleared.previous || '' }).then(function () {
+        toast(act === 'clear' ? 'Errors cleared' : 'Cleared errors are counted again', 'success');
+        showCleared = false;
+        load();
+      }).catch(function (err) {
+        b.disabled = false;
+        toast('Could not change: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+      });
     });
+    load();
+
+    function load() {
+      var q = { hours: statsState.hours, limit: 500 };
+      if (statsState.userId) q.userId = statsState.userId;
+      if (model) q.model = model;
+      if (showCleared) q.cleared = 1;
+      holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+      api.get('/api/stats/failed', { query: q }).then(function (res) {
+        var rows = (res && res.failed) || [], groups = (res && res.groups) || [], total = (res && res.total) || 0;
+        var cleared = (res && res.clearedCount) || 0;
+        noteErrorsCleared(res);
+        holder.innerHTML = failedHeadHTML(total, cleared, rows.length) + (total ? failedBodyHTML(groups, rows) : '');
+      }).catch(function (e) {
+        holder.innerHTML = '<div class="dlg-empty">Failed to load: ' + escapeHtml((e && e.message) || 'error') + '</div>';
+      });
+    }
+
+    // failedHeadHTML is the count line with the clear/show/undo buttons.
+    function failedHeadHTML(total, cleared, listed) {
+      var at = errorsCleared.at, open = showCleared ? total - cleared : total;
+      var since = clearedSince(statsState.hours);
+      var btns = '';
+      if (open > 0) {
+        btns += '<button class="btn btn-sm" data-fl="clear" title="Mark every failure until now as seen (all models). Nothing is deleted.">' +
+          icon('check', 14) + ' Clear errors</button>';
+      }
+      if (cleared > 0) {
+        btns += showCleared
+          ? '<button class="btn btn-ghost btn-sm" data-fl="hide">Hide cleared</button>'
+          : '<button class="btn btn-ghost btn-sm" data-fl="show">Show cleared (' + cleared + ')</button>';
+      }
+      if (at) btns += '<button class="btn btn-ghost btn-sm" data-fl="undo" title="Count the cleared failures again">Undo clear</button>';
+      var text = open
+        ? open + ' failed' + since
+        : 'No failed requests' + (since || ' in this period');
+      if (showCleared && cleared) text += ' · ' + cleared + ' cleared, shown dimmed';
+      if (listed < total) text += ' · newest ' + listed + ' listed';
+      return '<div class="pl-dlg-head fl-head"><span>' + escapeHtml(text) + '</span>' +
+        (btns ? '<span class="fl-actions">' + btns + '</span>' : '') + '</div>';
+    }
+  }
+
+  // failedBodyHTML is the failure groups and the rows (cleared ones dimmed).
+  function failedBodyHTML(groups, rows) {
+    var html = '<div class="fl-groups">' + groups.map(function (g) {
+      return '<div class="fl-group"><span class="badge badge-red">' + escapeHtml(String(g.status)) + '</span>' +
+        '<span class="fl-err-text">' + escapeHtml(g.error || '(no message)') + '</span><strong>' + g.count + '</strong></div>';
+    }).join('') + '</div>';
+    return html + '<div class="price-table-wrap fl-list"><table class="price-table stats-table"><thead><tr>' +
+      '<th>Time</th><th>Model</th><th>Account</th><th>Status</th><th>Error</th></tr></thead><tbody>' +
+      rows.map(function (r) {
+        return '<tr' + (r.cleared ? ' class="fl-cleared" title="Cleared"' : '') + '><td>' + escapeHtml(lastActive(r.time)) + '</td>' +
+          '<td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
+          '<td data-label="Account">' + escapeHtml(r.account || '—') + '</td>' +
+          '<td class="' + (r.cleared ? '' : 'st-bad') + '" data-label="Status">' + escapeHtml(String(r.status)) + '</td>' +
+          '<td class="fl-err" data-label="Error">' + escapeHtml(r.error || '—') + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
   }
 
   // openRequestLog fetches the last 200 requests and renders them in a dialog,

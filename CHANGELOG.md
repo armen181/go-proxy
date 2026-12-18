@@ -9,6 +9,7 @@ full record.
 ### New
 - When every account for a model is out of quota, opencode's reply waits until the first one is back instead of failing. opencode shows the time it continues, and the answer follows by itself, with nothing to type. Before, GoProxy answered 429 at once; opencode waits at most 15 minutes per retry and gives up after 11 retries, so longer waits ended in an error. Settings → Switching → "When all accounts are out of quota" (`settings.quotaWaitHours`, default 12 hours, 0 = answer at once). A limit that resets later, such as a weekly window, is still answered at once with the reset time. Requests without streaming wait up to 280 seconds.
 - Dashboard: a health line for the last 5 minutes over all providers and on each provider card: requests, failed, average speed and first token, and a green, amber, red or grey dot. Computed by the daemon (`health5m` in `GET /api/state`).
+- Statistics → Failed requests: "Clear errors" marks every failure until now as seen. The failed counts, the dashboard tile and the health line then count only newer failures ("Failed since 12:34"). Nothing is deleted: "Show cleared" lists them again, dimmed, and "Undo clear" counts them again. The mark is kept across restarts. API: `POST /api/actions/clear-errors`, `GET /api/stats/failed?cleared=1`.
 - Dashboard Live: each finished request shows its speed and time to first token ("68 tok/s · 1.2 s"), when the reply has output and a generation time of at least 200 ms.
 
 ### Changed

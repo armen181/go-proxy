@@ -297,6 +297,7 @@ func run() error {
 	// Restore last-known state so the dashboard is correct before first poll.
 	if snap, err := st.LoadState(); err == nil {
 		restoreAccountState(reg, snap)
+		st.SetErrorsClearedAt(snap.ErrorsClearedAt)
 	}
 
 	bus := proxy.NewEventBus()

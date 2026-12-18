@@ -73,7 +73,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"stats": stats})
+	writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "errorsClearedAt": clearMark(s.opts.Store.ErrorsClearedAt())})
 }
 
 // handleStatsTimeseries implements GET /api/stats/timeseries — per-user token
@@ -133,7 +133,7 @@ func (s *Server) handleExportStats(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"stats": stats})
+	writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "errorsClearedAt": clearMark(s.opts.Store.ErrorsClearedAt())})
 }
 
 // --- helpers ---

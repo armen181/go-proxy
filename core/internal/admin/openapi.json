@@ -1435,6 +1435,65 @@
         }
       }
     },
+    "/api/actions/clear-errors": {
+      "post": {
+        "summary": "Clear errors: failures until now stop counting (nothing is deleted)",
+        "tags": [
+          "actions"
+        ],
+        "operationId": "post_api_actions_clear_errors",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "until": {
+                    "type": "string",
+                    "description": "Set the mark to this RFC3339 time; empty removes it (undo with the returned previous). Without a body the mark is now."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The new mark and the one before it (empty when none).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "errorsClearedAt": {
+                      "type": "string"
+                    },
+                    "previous": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "until is not an RFC3339 time or is in the future"
+          },
+          "401": {
+            "description": "Missing or invalid credential"
+          }
+        }
+      }
+    },
     "/api/actions/pause": {
       "post": {
         "summary": "Pause routing (requests fail fast)",
@@ -4875,6 +4934,18 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "cleared",
+            "in": "query",
+            "description": "1 = include the failures cleared with POST /api/actions/clear-errors (rows carry cleared: true)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
           }
         ],
         "security": [
@@ -4900,7 +4971,15 @@
                     "total": {
                       "type": "integer"
                     },
-                    "requests": {
+                    "clearedCount": {
+                      "type": "integer",
+                      "description": "Failures in the window cleared with Clear errors"
+                    },
+                    "errorsClearedAt": {
+                      "type": "string",
+                      "description": "The Clear errors mark (RFC3339), empty when none"
+                    },
+                    "failed": {
                       "type": "array",
                       "items": {
                         "type": "object",

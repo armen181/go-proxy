@@ -1892,6 +1892,9 @@ input[type="range"].range::-moz-range-thumb {
 .pl-table td { vertical-align: middle; }
 .pl-foot { font-size: 12px; margin: 10px 0 0; }
 .pl-dlg-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; font-size: 13px; }
+.fl-head { flex-wrap: wrap; }
+.fl-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.fl-cleared td { opacity: .55; }
 .pl-dlg-table { max-height: 60vh; overflow: auto; }
 .pl-period { white-space: nowrap; }
 .pl-table td, .pl-table th { padding-left: 10px; padding-right: 10px; }

@@ -20,6 +20,7 @@ func (s *Server) recentRequests(n int) []store.RequestRecord {
 		s.log.Printf("admin: read request log: %v", err)
 		return nil
 	}
+	s.opts.Store.MarkCleared(recs)
 	return recs
 }
 

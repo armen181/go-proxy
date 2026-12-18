@@ -250,6 +250,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/actions/refresh-models", s.auth(s.handleRefreshModels))
 	mux.HandleFunc("/api/actions/refresh-catalog", s.auth(s.handleRefreshCatalog))
 	mux.HandleFunc("/api/actions/pause", s.auth(s.handlePause))
+	mux.HandleFunc("/api/actions/clear-errors", s.auth(s.handleClearErrors))
 	mux.HandleFunc("/api/actions/resume", s.auth(s.handleResume))
 	mux.HandleFunc("/api/actions/aging/purge", s.auth(s.handleAgingPurge))
 	mux.HandleFunc("/api/export/config", s.auth(s.handleExportConfig))
