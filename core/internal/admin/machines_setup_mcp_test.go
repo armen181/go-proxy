@@ -151,3 +151,63 @@ func TestSetupMCPBusyKeepsTheOldKey(t *testing.T) {
 	}
 	f.waitJob(t, id, running)
 }
+
+// Set up DSH gives dsh on the PC its own MCP key ("dsh on <PC>") under the
+// same rules, next to opencode's; Disconnect and removing the PC delete it.
+func TestDSHSetupGivesTheRemotePCs(t *testing.T) {
+	f, id, _ := newActionsFixture(t)
+	// No network in tests: the fake PC has no dsh, and its curl fails, so the
+	// install step ends at once. This test is about GoProxy's keys.
+	if err := os.WriteFile(filepath.Join(f.ssh.Bin, "curl"), []byte("#!/bin/sh\nexit 7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/machines/" + id + "/actions/dsh-setup"
+	pcs := map[string]any{"mcpMachines": []string{id}}
+	if code, out := f.call(t, http.MethodPost, path, testToken, pcs); code != http.StatusBadRequest || !strings.Contains(fmt.Sprint(out["error"]), "MCP") {
+		t.Fatalf("MCP off = %d %v, want 400 about MCP", code, out)
+	}
+	f.setMCP(t, true)
+	sess := f.passwordLogin(t)
+	f.clock.Advance(11 * time.Minute)
+	if code, out := f.call(t, http.MethodPost, path, sess, pcs); code != http.StatusUnauthorized || out["error"] != "password required" {
+		t.Fatalf("stale session = %d %v", code, out)
+	}
+	code, out := f.call(t, http.MethodPost, path, sess, map[string]any{"mcpMachines": []string{id}, "adminPassword": testAdminPassword})
+	if code != http.StatusAccepted {
+		t.Fatalf("dsh-setup with MCP = %d %v", code, out)
+	}
+	f.waitJob(t, id, fmt.Sprint(out["jobId"]))
+	pc := f.machine(t, id)
+	keys := f.mcpKeys()
+	if len(keys) != 1 || keys[0].ID != pc.DSHMCPKeyID || keys[0].Name != "dsh on "+pc.Name || pc.MCPKeyID != "" {
+		t.Fatalf("keys %+v, dsh key %q, opencode key %q", keys, pc.DSHMCPKeyID, pc.MCPKeyID)
+	}
+	_, detail := f.call(t, http.MethodGet, "/api/machines/"+id, testToken, nil)
+	if got := fmt.Sprint(detail["machine"].(map[string]any)["dshMCPMachines"]); got != "["+id+"]" {
+		t.Fatalf("detail dshMCPMachines = %s", got)
+	}
+	code, out = f.call(t, http.MethodPost, "/api/machines/"+id+"/actions/dsh-disconnect", testToken, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("dsh-disconnect = %d %v", code, out)
+	}
+	f.waitJob(t, id, fmt.Sprint(out["jobId"]))
+	if len(f.mcpKeys()) != 0 || f.machine(t, id).DSHMCPKeyID != "" {
+		t.Fatalf("after disconnect keys %+v", f.mcpKeys())
+	}
+
+	// Removing the PC deletes its own keys.
+	code, out = f.call(t, http.MethodPost, path, testToken, pcs)
+	if code != http.StatusAccepted {
+		t.Fatalf("dsh-setup again = %d %v", code, out)
+	}
+	f.waitJob(t, id, fmt.Sprint(out["jobId"]))
+	if len(f.mcpKeys()) != 1 {
+		t.Fatalf("keys %+v", f.mcpKeys())
+	}
+	if code, _ := f.call(t, http.MethodDelete, "/api/machines/"+id, testToken, nil); code != http.StatusNoContent {
+		t.Fatalf("remove = %d", code)
+	}
+	if len(f.mcpKeys()) != 0 {
+		t.Fatalf("the removed PC's key stayed: %+v", f.mcpKeys())
+	}
+}

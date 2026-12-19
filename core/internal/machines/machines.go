@@ -65,7 +65,9 @@ type Status struct {
 	DSHListen    string
 	DSHWebOn     bool
 	DSHConnected bool
-	dshKeySHA    string
+	// DSHLastUsed is when dsh's GoProxy user last made a request.
+	DSHLastUsed time.Time
+	dshKeySHA   string
 }
 
 // Activity is one line of a PC's log. Detail never includes secrets.
@@ -503,6 +505,7 @@ func (s *Service) dshStatus(ctx context.Context, m config.Machine, st Status) St
 	if reg := s.opencodeDeps().Users; reg != nil && m.DSHUserID != "" && st.dshKeySHA != "" {
 		if u, ok := reg.Get(m.DSHUserID); ok && u.TokenHash == st.dshKeySHA {
 			st.DSHConnected = true
+			st.DSHLastUsed = u.LastSeen
 		}
 	}
 	st.dshKeySHA = ""

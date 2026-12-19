@@ -140,19 +140,19 @@ else
 fi
 `
 
-// dshEnvSh replaces the GOPROXY_API_KEY line of ~/.dsh/.env, keeping the
-// other lines, which GoProxy never reads. GP_KEY empty removes the line.
+// dshEnvSh replaces the $GP_VAR line of ~/.dsh/.env, keeping the other
+// lines, which GoProxy never reads. GP_KEY empty removes the line.
 const dshEnvSh = `umask 077
 mkdir -p "$HOME/.dsh" || exit 1
 GP_F="$HOME/.dsh/.env"
 GP_T="$GP_F.goproxy-tmp"
 if [ -f "$GP_F" ]; then
-  grep -v '^GOPROXY_API_KEY=' "$GP_F" > "$GP_T"
+  grep -v "^$GP_VAR=" "$GP_F" > "$GP_T"
   [ $? -le 1 ] || { rm -f "$GP_T"; exit 1; }
 else
   : > "$GP_T" || exit 1
 fi
-if [ -n "$GP_KEY" ]; then printf 'GOPROXY_API_KEY=%s\n' "$GP_KEY" >> "$GP_T" || { rm -f "$GP_T"; exit 1; }; fi
+if [ -n "$GP_KEY" ]; then printf '%s=%s\n' "$GP_VAR" "$GP_KEY" >> "$GP_T" || { rm -f "$GP_T"; exit 1; }; fi
 GP_KEY=
 chmod 600 "$GP_T" && mv -f "$GP_T" "$GP_F" || { rm -f "$GP_T"; exit 1; }
 `
@@ -272,15 +272,74 @@ func xmlText(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
 }
 
-// dshKeyScript sets the key line of ~/.dsh/.env ("" removes it). The key is
-// hex (users.GenerateToken), so it cannot break the quoting.
-func dshKeyScript(key string) (string, error) {
-	for _, r := range key {
-		if !strings.ContainsRune("0123456789abcdefABCDEF", r) {
-			return "", errors.New("invalid key")
+// dshKeyScript sets the API key line of ~/.dsh/.env ("" removes it).
+func dshKeyScript(key string) (string, error) { return dshEnvScript(dshKeyEnv, key) }
+
+var dshEnvValueRe = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
+
+// dshEnvScript sets the name= line of ~/.dsh/.env ("" removes it). Keys are
+// hex (users.GenerateToken) or base64url (MCP keys), so they cannot break the
+// quoting; anything else is refused.
+func dshEnvScript(name, value string) (string, error) {
+	if name != dshKeyEnv && name != dshMCPKeyEnv {
+		return "", errors.New("invalid name")
+	}
+	if !dshEnvValueRe.MatchString(value) {
+		return "", errors.New("invalid key")
+	}
+	return "GP_VAR='" + name + "'\nGP_KEY='" + value + "'\n" + dshEnvSh, nil
+}
+
+// dshWriteMCP gives dsh on the PC GoProxy's Remote PCs MCP server with its
+// own key (p.MCPKey), or takes it away (p.MCPRemove). The key goes only into
+// ~/.dsh/.env, never into a settings file, command line or job line.
+func (s *Service) dshWriteMCP(ctx context.Context, c *sshx.Client, pcIP net.IP, p ActionParams, emit func(string)) error {
+	if p.MCPKey == "" && !p.MCPRemove {
+		return nil
+	}
+	var srv *dshMCPServer
+	if p.MCPKey != "" {
+		d := s.opencodeDeps()
+		server := ""
+		if d.Server != nil {
+			server = d.Server(pcIP)
+		}
+		if !serverRe.MatchString(server) {
+			return errors.New(invalidServerText)
+		}
+		v := newDSHMCPServer(strings.TrimSuffix(server, "/console") + "/mcp")
+		srv = &v
+	}
+	script, err := dshEnvScript(dshMCPKeyEnv, p.MCPKey)
+	if err != nil {
+		return err
+	}
+	if err := runOK(ctx, c, script, "could not write the MCP key to ~/.dsh/.env"); err != nil {
+		return err
+	}
+	files, err := readHomeFiles(ctx, c, ".dsh", "cordis.patch.yml")
+	if err != nil {
+		return err
+	}
+	out, changed, err := editDSHMCP(files["cordis.patch.yml"], srv)
+	if err != nil {
+		return err
+	}
+	if changed {
+		w, err := sshx.WriteHomeFileScript(".dsh/cordis.patch.yml", out, "600")
+		if err != nil {
+			return errors.New("could not write ~/.dsh/cordis.patch.yml")
+		}
+		if err := runOK(ctx, c, w, "could not write ~/.dsh/cordis.patch.yml"); err != nil {
+			return err
 		}
 	}
-	return "GP_KEY='" + key + "'\n" + dshEnvSh, nil
+	if srv != nil {
+		emit("DSH can use the Remote PCs (MCP server " + dshMCPServerID + ", its own key)")
+	} else {
+		emit("Took DSH's access to the Remote PCs away")
+	}
+	return nil
 }
 
 // dshProviderFor builds GoProxy's provider route for dsh from the models
@@ -453,6 +512,10 @@ func (s *Service) dshSetup(ctx context.Context, m config.Machine, p ActionParams
 
 	emit("Step 2 of 4: connecting DeepSeek Harness to GoProxy")
 	if m, err = s.dshConnect(ctx, c, m, pcIP, p.DefaultModel, emit); err != nil {
+		return err
+	}
+
+	if err := s.dshWriteMCP(ctx, c, pcIP, p, emit); err != nil {
 		return err
 	}
 
@@ -796,11 +859,13 @@ func (s *Service) dshDisconnect(ctx context.Context, m config.Machine, emit func
 	}
 	s.CloseDSHTunnel(m.ID)
 	emit("Stopped the web UI service")
-	script, _ := dshKeyScript("")
-	if err := runOK(ctx, c, script, "could not remove the key from ~/.dsh/.env"); err != nil {
-		return err
+	for _, name := range []string{dshKeyEnv, dshMCPKeyEnv} {
+		script, _ := dshEnvScript(name, "")
+		if err := runOK(ctx, c, script, "could not remove the key from ~/.dsh/.env"); err != nil {
+			return err
+		}
 	}
-	emit("Removed the key from ~/.dsh/.env")
+	emit("Removed the keys from ~/.dsh/.env")
 	files, err := readHomeFiles(ctx, c, ".dsh", "cordis.patch.yml")
 	if err != nil {
 		return err

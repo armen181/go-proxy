@@ -7880,7 +7880,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "Setup only. Give opencode on this PC AI access to these Remote PCs (MCP server goproxy-pcs): the PC gets its own MCP key (named opencode on <PC>), replacing an older one, stored in a mode-600 file next to opencode's config. Needs the MCP server on and the same password re-check as a new MCP key (adminPassword). An empty list takes the access away; leaving it out changes nothing."
+                    "description": "setup and dsh-setup. Give opencode (setup) or dsh (dsh-setup) on this PC AI access to these Remote PCs (MCP server goproxy-pcs): the PC gets its own MCP key (named opencode on <PC> or dsh on <PC>), replacing an older one, stored in a mode-600 file (opencode: next to its config; dsh: ~/.dsh/.env). Needs the MCP server on and the same password re-check as a new MCP key (adminPassword). An empty list takes the access away; leaving it out changes nothing."
                   },
                   "adminPassword": {
                     "type": "string",
@@ -7960,6 +7960,73 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "Unknown PC"
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/dsh/open": {
+      "post": {
+        "summary": "DeepSeek Harness on a remote PC: open its web UI through GoProxy",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_dsh_open",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "A one-time link (60 s) to /pc/{id}/dsh/ on GoProxy's admin address. Opening it gives a GoProxy cookie for that path (HttpOnly, SameSite=Strict, ends with the web login) and shows the PC's DSH web UI, reached over GoProxy's SSH connection; GoProxy signs in to DSH itself, so DSH's token never reaches the browser. When the web login's last password entry is over 10 minutes old the body must carry the admin password (401 {\"error\":\"password required\"} otherwise). Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The one-time link (a path on GoProxy's admin address).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    },
+                    "expiresIn": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The admin password is needed again"
           },
           "404": {
             "description": "Unknown PC"

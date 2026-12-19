@@ -657,3 +657,55 @@ func TestDSHFollowsHeaderTimeout(t *testing.T) {
 		t.Fatalf("patch:\n%s", patch)
 	}
 }
+
+// With an MCP key, setup gives dsh GoProxy's Remote PCs server: the key only
+// in ~/.dsh/.env, the server in dsh's MCP manager with a credential
+// reference. An empty choice takes both away; Disconnect too.
+func TestDSHSetupGivesMCPAccess(t *testing.T) {
+	af := newDSHFixture(t)
+	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
+	const key = "gpm_TESTkey-0123456789abcdefABCDEF_xyz"
+	job := af.run(t, ActionDSHSetup, ActionParams{MCPKey: key})
+	if !job.OK {
+		t.Fatalf("setup: %s\n%s", job.Error, strings.Join(job.Lines, "\n"))
+	}
+	if strings.Contains(strings.Join(job.Lines, "\n"), key) {
+		t.Fatal("the MCP key reached the job lines")
+	}
+	env := af.readHome(t, ".dsh/.env")
+	if !strings.Contains(env, "GOPROXY_MCP_KEY="+key+"\n") || !envKeyRe.MatchString(env) {
+		t.Fatalf(".env:\n%s", env)
+	}
+	patch := af.readHome(t, ".dsh/cordis.patch.yml")
+	for _, want := range []string{"id: mcp-manager", "goproxy-pcs:", "url: http://192.168.1.10:4880/mcp", "Authorization: Bearer ${credential:GOPROXY_MCP_KEY}", "enabled: true"} {
+		if !strings.Contains(patch, want) {
+			t.Fatalf("patch misses %q:\n%s", want, patch)
+		}
+	}
+	if strings.Contains(patch, key) {
+		t.Fatal("the MCP key is in the settings file")
+	}
+
+	if job := af.run(t, ActionDSHSetup, ActionParams{MCPRemove: true}); !job.OK {
+		t.Fatalf("setup without MCP: %s", job.Error)
+	}
+	if env := af.readHome(t, ".dsh/.env"); strings.Contains(env, "GOPROXY_MCP_KEY") {
+		t.Fatalf("MCP key left:\n%s", env)
+	}
+	if patch := af.readHome(t, ".dsh/cordis.patch.yml"); strings.Contains(patch, "goproxy-pcs") {
+		t.Fatalf("MCP server left:\n%s", patch)
+	}
+
+	if job := af.run(t, ActionDSHSetup, ActionParams{MCPKey: key}); !job.OK {
+		t.Fatalf("setup again: %s", job.Error)
+	}
+	if job := af.run(t, ActionDSHDisconnect, ActionParams{}); !job.OK {
+		t.Fatalf("disconnect: %s", job.Error)
+	}
+	if env := af.readHome(t, ".dsh/.env"); strings.Contains(env, "GOPROXY_") {
+		t.Fatalf("keys left after disconnect:\n%s", env)
+	}
+	if patch := af.readHome(t, ".dsh/cordis.patch.yml"); strings.Contains(patch, "goproxy") {
+		t.Fatalf("GoProxy entries left after disconnect:\n%s", patch)
+	}
+}

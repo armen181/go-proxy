@@ -16,7 +16,78 @@ const (
 	dshKeyEnv       = "GOPROXY_API_KEY" // the key's name in ~/.dsh/.env
 	dshLLMEntry     = "llm-pi-ai"
 	dshDefaultEntry = "agent-default-model"
+	// dshMCPEntry is the web profile's MCP manager, the list dsh's MCP
+	// settings edit; GoProxy's Remote PCs server is servers.<dshMCPServerID>.
+	dshMCPEntry    = "mcp-manager"
+	dshMCPServerID = "goproxy-pcs"
+	dshMCPKeyEnv   = "GOPROXY_MCP_KEY"
 )
+
+// dshMCPServer is GoProxy's Remote PCs MCP server in dsh's MCP manager. The
+// manager's entries are flat: every field is written. The key comes from
+// ~/.dsh/.env through dsh's credential template.
+type dshMCPServer struct {
+	Transport         string            `yaml:"transport"`
+	Command           string            `yaml:"command"`
+	Args              []string          `yaml:"args"`
+	Env               map[string]string `yaml:"env"`
+	Cwd               string            `yaml:"cwd"`
+	URL               string            `yaml:"url"`
+	Headers           map[string]string `yaml:"headers"`
+	Enabled           bool              `yaml:"enabled"`
+	ToolCallTimeoutMs int               `yaml:"toolCallTimeoutMs"`
+	StartupTimeoutMs  int               `yaml:"startupTimeoutMs"`
+	ToolLoading       string            `yaml:"toolLoading"`
+}
+
+func newDSHMCPServer(url string) dshMCPServer {
+	return dshMCPServer{
+		Transport: "streamable-http", Args: []string{}, Env: map[string]string{}, URL: url,
+		Headers:           map[string]string{"Authorization": "Bearer ${credential:" + dshMCPKeyEnv + "}"},
+		Enabled:           true,
+		ToolCallTimeoutMs: mcpExecTimeoutMS, StartupTimeoutMs: 30000, ToolLoading: "eager",
+	}
+}
+
+// editDSHMCP sets GoProxy's MCP server in the home patch, or (srv nil) takes
+// it out. changed is false when there was nothing to take out.
+func editDSHMCP(src []byte, srv *dshMCPServer) (out []byte, changed bool, err error) {
+	patch, err := parseDSHPatch(src)
+	if err != nil {
+		return nil, false, err
+	}
+	if srv == nil {
+		e := lastEntry(patch.list, dshMCPEntry)
+		if e == nil {
+			return src, false, nil
+		}
+		cfg := mapValue(e, "config")
+		servers := (*yaml.Node)(nil)
+		if cfg != nil && cfg.Kind == yaml.MappingNode {
+			servers = mapValue(cfg, "servers")
+		}
+		if servers == nil || servers.Kind != yaml.MappingNode || !deleteMapKey(servers, dshMCPServerID) {
+			return src, false, nil
+		}
+		out, err = patch.encode()
+		return out, err == nil, err
+	}
+	cfg, err := childMap(entry(patch.list, dshMCPEntry), "config", dshMCPEntry)
+	if err != nil {
+		return nil, false, err
+	}
+	servers, err := childMap(cfg, "servers", dshMCPEntry+".config")
+	if err != nil {
+		return nil, false, err
+	}
+	n, err := toNode(*srv)
+	if err != nil {
+		return nil, false, err
+	}
+	setMapValue(servers, dshMCPServerID, n)
+	out, err = patch.encode()
+	return out, err == nil, err
+}
 
 // dshProvider is GoProxy's provider route in the llm-pi-ai entry. Field order
 // is the order written.
@@ -261,6 +332,10 @@ func removeDSHPatch(src []byte) (out []byte, changed bool, err error) {
 		switch id.Value {
 		case dshLLMEntry:
 			if prov := mapValue(cfg, "providers"); prov != nil && prov.Kind == yaml.MappingNode && deleteMapKey(prov, dshProviderID) {
+				changed = true
+			}
+		case dshMCPEntry:
+			if srv := mapValue(cfg, "servers"); srv != nil && srv.Kind == yaml.MappingNode && deleteMapKey(srv, dshMCPServerID) {
 				changed = true
 			}
 		case dshDefaultEntry:

@@ -3136,7 +3136,7 @@
     if (!st.online) return st.checked ? 'The PC is offline, so its DSH state is unknown.' : 'Not checked yet.';
     if (!st.dshVersion) return 'Not installed';
     var parts = ['Installed ' + st.dshVersion + (st.dshNode ? ' (Node ' + st.dshNode + ')' : '')];
-    parts.push(st.dshConnected ? 'connected to GoProxy' : 'not connected to GoProxy');
+    parts.push(st.dshConnected ? 'connected to GoProxy, ' + (st.dshLastUsed ? 'last used ' + agoText(st.dshLastUsed) : 'not used yet') : 'not connected to GoProxy');
     if (st.dshService === 'active') parts.push('web UI running on ' + (st.dshListen || 'port ' + (v.dshPort || DSH_PORT)));
     else if (st.dshService === 'failed') parts.push('the web UI failed to start');
     else if (st.dshService) parts.push('web UI stopped');
@@ -3163,6 +3163,7 @@
       (v.dshLocalOnly ? '' : ' checked') + dis + ' aria-label="Web UI reachable from the local network"><span class="track"></span></span>' +
       '<span>Web UI reachable from the local network</span></label>' +
       machineField('mach-dsh-port', 'Web UI port', 'number', String(v.dshPort || DSH_PORT), '') +
+      dshMCPHTML(v) +
       '<div class="machine-dlg-err" id="mach-dsh-err" hidden></div>' +
       '<div class="machine-btns">' + btn('mach-dsh-setup', 'Set up DSH', up, ready ? '' : 'btn-primary') +
       machOpenDSHHTML(v, 'btn btn-sm') + '</div>' +
@@ -3173,6 +3174,42 @@
       btn('mach-dsh-disconnect', 'Disconnect', up && installed && (st.dshConnected || !!st.dshService)) +
       '</div></details>' +
       '<p class="setting-note">Open DSH shows its web UI through GoProxy, signed in, so it also works with the web UI on that PC only. Copy login link is for a browser on your network without GoProxy: anyone with that link can run commands on ' + escapeHtml(v.name) + ', and it changes each time the web UI starts.</p></section>';
+  }
+
+  // dshMCPHTML is the "AI access to Remote PCs" list of the DSH section: the
+  // PCs DSH on this PC may use through GoProxy's MCP server, with its own key.
+  function dshMCPHTML(v) {
+    var on = v.dshMCPMachines || [];
+    var pcs = (mach.list || []).filter(function (x) { return x.confirmed; });
+    if (!pcs.length) return '';
+    return '<div class="field"><div class="field-label">AI access to Remote PCs (MCP)</div>' +
+      pcs.map(function (x) {
+        return '<label class="machine-check"><input type="checkbox" class="dsh-mcp-pc" value="' + escapeHtml(x.id) + '"' +
+          (on.indexOf(x.id) >= 0 ? ' checked' : '') + '> <span>' + escapeHtml(x.name) + '</span></label>';
+      }).join('') +
+      '<p class="setting-note">DSH on ' + escapeHtml(v.name) + ' can list the ticked PCs, run commands on them and get short SSH logins, ' +
+      'with its own key; it shows in DSH under its MCP servers as goproxy-pcs. Needs Settings → AI access to Remote PCs on. Untick all and set up again to take the access away.</p></div>';
+  }
+
+  // startDSHSetupJob starts Set up DSH; with mcpMachines it makes an MCP key,
+  // so the admin password may be asked for again (as Setup OpenCode).
+  function startDSHSetupJob(v, body) {
+    if (machineBusy(v)) { toast('Another action is running on this PC.', 'error'); return; }
+    var go = function (b) {
+      return api.post(machinePath(v.id, '/actions/dsh-setup'), b, { quiet: true }).then(function (res) {
+        followNewJob(v, res, 'Set up DSH');
+      });
+    };
+    go(body).catch(function (e) {
+      if (e && e.status === 401 && e.data && e.data.error === 'password required') {
+        machineAskAdminPassword(v, 'Set up DSH', function (pw) {
+          return go(Object.assign({}, body, { adminPassword: pw }));
+        });
+        return;
+      }
+      if (e && e.status === 409) toast('Another action is running on this PC.', 'error');
+      else toast(machineErrText(e, 'Could not start this action.'), 'error');
+    });
   }
 
   // dshParams reads the web UI switch and port of the DSH section.
@@ -3751,7 +3788,11 @@
     });
     on('mach-dsh-setup', function () {
       var p = dshParams(v);
-      if (p) startMachineJob(v, '/actions/dsh-setup', p, 'Set up DSH');
+      if (!p) return;
+      var ticked = Array.prototype.map.call(el.querySelectorAll('.dsh-mcp-pc:checked'), function (c) { return c.value; });
+      // A list only when there is something to give or to take away.
+      if (ticked.length || (v.dshMCPMachines || []).length) p.mcpMachines = ticked;
+      startDSHSetupJob(v, p);
     });
     on('mach-dsh-restart', function () {
       var p = dshParams(v);

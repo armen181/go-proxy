@@ -503,13 +503,37 @@ section next to opencode.
    after a reboot without a login; otherwise the job says the one command to run.
 4. Waits for DSH's login line and checks that the web UI answers.
 
-**Open DSH** (on the PC page and in the PC list) asks GoProxy for the login link
-and opens it in a new tab. DSH's sign-in cookie is `SameSite=Strict`, so a tab
-opened from GoProxy's page may ask "Connect to this Host": press Reload (F5)
-there once and DSH is signed in (the browser then stays signed in for 30 days).
-**Copy login link** (single steps) is for a browser on another device: a link
-typed or pasted into the address bar signs in at once, and so does a link an app
-opens directly. The link holds a
+**Open DSH** (on the PC page and in the PC list) shows DSH's web UI through
+GoProxy, at `/pc/<id>/dsh/` on GoProxy's admin address, signed in. GoProxy
+reaches the web UI over its SSH connection to the PC, reads DSH's login token
+there and signs in itself; the browser gets only a GoProxy cookie for that
+path, in exchange for a one-time link (`POST /api/machines/{id}/dsh/open`, the
+admin password again after 10 minutes). It works with the web UI on the PC
+only, from any device that reaches GoProxy, and ends with the GoProxy login
+(logout also closes open DSH connections). **Copy login link** (single steps)
+gives DSH's own link, for a browser on your network without GoProxy; a link
+opened from another site's page needs one reload there (DSH's cookie is
+`SameSite=Strict`).
+
+**AI access to Remote PCs:** tick PCs in the DSH section and press Set up DSH:
+DSH on that PC gets its own MCP key ("dsh on <PC>", in Settings → MCP keys)
+for those PCs and GoProxy's MCP server as `goproxy-pcs` in its MCP servers
+(the list DSH's settings show). The key is only in `~/.dsh/.env`
+(`GOPROXY_MCP_KEY`). Same rules as Setup OpenCode: MCP on, admin password
+again after 10 minutes; untick all to take it away. Disconnect and removing
+the PC delete the key (removing a PC also deletes opencode's key of that PC).
+
+**What GoProxy sends DSH:** the PC's Models list (or all models) with each
+model's context size, real output limit (without it DSH asks for 128000
+tokens on every request), image input and reasoning levels; `store` off; the
+PC's wait for the first answer as the request timeout (saving it on the PC
+page updates DSH).
+
+**Sessions:** DSH sends no session id (measured with 0.3.0), so GoProxy shows
+all DSH traffic of one PC as one session, "DeepSeek Harness on <PC>", with its
+statistics and Pause in peak hours. Single DSH chats are not told apart, and
+the cache guard does not see DSH. DSH has no place to show GoProxy's quota;
+the GoProxy dashboard shows it. The link holds a
 token that DSH makes new at each start of the web UI. It is read from the PC on
 each click, never stored, logged or shown, and needs the admin password again
 after 10 minutes, as the terminal does.

@@ -170,8 +170,20 @@ Device tokens have the same access as a web session, except:
   prints only that hash. DSH's web UI listens on the PC's local-network address
   (or 127.0.0.1) and is protected by DSH's own token: anyone with the login link
   can run commands on the PC as that user. GoProxy reads the link from the PC
-  only when asked (`POST /api/machines/{id}/dsh/login`, web login and the admin
-  password re-check), never stores or logs it. Disconnect revokes the key.
+  only when asked (`POST /api/machines/{id}/dsh/login` or `/dsh/open`, web
+  login and the admin password re-check), never stores or logs it. Disconnect
+  revokes the key.
+- **DSH through GoProxy.** `/pc/{id}/dsh/` on the admin listener forwards to the
+  PC's DSH web UI over GoProxy's SSH connection. It needs GoProxy's own cookie
+  (`gp_dsh`, HttpOnly, SameSite=Strict, path `/pc/{id}/dsh/`, 12 hours at most),
+  given once per one-time ticket from `/dsh/open`, and it ends with the web
+  login that asked for it. GoProxy signs in to DSH with the token it reads on
+  the PC and keeps DSH's cookie: the browser never gets DSH's token or cookie,
+  and DSH never gets the browser's cookies or GoProxy credentials. The Host
+  and Origin guard covers the path like the rest of the admin listener.
+- **DSH's MCP key.** With PCs ticked, Set up DSH makes an MCP key for dsh on
+  that PC, under the same rules as Setup OpenCode's. It is written only to
+  `~/.dsh/.env` (mode 600); DSH's settings refer to it by name.
 - **Connect edits the PC's opencode files.** It approves only the sign-in code
   its own command printed, removes only the `goproxy` provider block from its
   config files after a backup, and never edits a file that has comments.

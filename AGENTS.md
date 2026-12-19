@@ -90,7 +90,9 @@ Model ids may carry a provider prefix (`opencode-go/`, `commandcode/`,
 `open-design/`). The prefix pins the provider and is stripped before the
 upstream call.
 
-Admin listener and web UI (default `127.0.0.1:4881`): `/` (the UI), `/api/*`.
+Admin listener and web UI (default `127.0.0.1:4881`): `/` (the UI), `/api/*`,
+and `/pc/{id}/dsh/` (a PC's DeepSeek Harness web UI through GoProxy, with its
+own cookie from a one-time ticket; `core/internal/admin/dshproxy.go`).
 The route table is in `core/internal/admin/admin.go`. The groups are:
 `/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/routing`,
 `/api/groups*`, `/api/settings`, `/api/sessions*`, `/api/cache-guard*`,
