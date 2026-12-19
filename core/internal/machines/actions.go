@@ -83,6 +83,7 @@ type ActionParams struct {
 	RotatePassword bool
 	Password       string // the owner's own choice; "" keeps or creates one
 	DefaultModel   string // setup only; "" keeps the PC's choice
+	LocalOnly      bool   // dsh-setup, dsh-restart: web UI on 127.0.0.1 only
 }
 
 // Job is one action run on a PC. Lines holds the last 100 output lines with
@@ -113,6 +114,9 @@ type OpencodeDeps struct {
 	// HeaderTimeout is the seconds the sign-in config gives opencode for a
 	// user, to check the live wait (nil: no check).
 	HeaderTimeout func(userID string) int
+	// DSHModels lists the models GoProxy offers dsh on a PC, signed in as
+	// userID (nil: dsh cannot be connected).
+	DSHModels func(ctx context.Context, userID string) []console.Model
 }
 
 // actions holds the job table and the per-PC busy marks.
@@ -150,7 +154,8 @@ func (s *Service) Start(id string, a Action, p ActionParams) (string, error) {
 		return "", ErrNotFound
 	}
 	switch a {
-	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup, ActionModels, ActionHeaderTimeout:
+	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup, ActionModels, ActionHeaderTimeout,
+		ActionDSHSetup, ActionDSHUpdate, ActionDSHRestart, ActionDSHDisconnect:
 	default:
 		return "", errors.New("unknown action")
 	}
@@ -259,6 +264,10 @@ func timeoutOf(a Action) time.Duration {
 		return longActionTimeout + signInTimeout + modelsActionTimeout + 3*shortActionTimeout
 	case ActionModels, ActionHeaderTimeout:
 		return modelsActionTimeout
+	case ActionDSHSetup, ActionDSHUpdate:
+		return dshInstallTimeout + 2*dshLoginWait + 3*shortActionTimeout
+	case ActionDSHRestart:
+		return dshLoginWait + 2*shortActionTimeout
 	default:
 		return shortActionTimeout
 	}
@@ -278,6 +287,14 @@ func actionTitle(a Action) string {
 		return "Set up OpenCode"
 	case ActionModels:
 		return "Models changed"
+	case ActionDSHSetup:
+		return "Set up DSH"
+	case ActionDSHUpdate:
+		return "Updated DSH"
+	case ActionDSHRestart:
+		return "Restarted the DSH web UI"
+	case ActionDSHDisconnect:
+		return "Disconnected DSH"
 	default:
 		return "Web UI changed"
 	}
@@ -320,6 +337,9 @@ func (s *Service) addLine(job *Job, line string) {
 
 func (s *Service) execute(ctx context.Context, m config.Machine, job *Job, p ActionParams) error {
 	emit := func(line string) { s.addLine(job, line) }
+	if IsDSHAction(job.Action) {
+		return s.executeDSH(ctx, m, job.Action, p, emit)
+	}
 	switch job.Action {
 	case ActionInstall, ActionUpdate:
 		return s.installOrUpdate(ctx, m, job.Action, emit)
@@ -367,6 +387,11 @@ const minInstallFreeMB = 1024
 // requireFreeSpace fails when the PC's home disk is too full to install
 // opencode: running out half way would leave a broken program.
 func requireFreeSpace(ctx context.Context, c *sshx.Client) error {
+	return requireFreeSpaceMB(ctx, c, minInstallFreeMB, "opencode")
+}
+
+// requireFreeSpaceMB fails when the PC's home disk has less than need MB free.
+func requireFreeSpaceMB(ctx context.Context, c *sshx.Client, need int64, what string) error {
 	res, err := c.Run(ctx, "df -Pk \"$HOME\" | awk 'NR==2 {print $4}'\n")
 	if err != nil {
 		return errors.New(failureText(ctx, err, "check failed"))
@@ -375,8 +400,8 @@ func requireFreeSpace(ctx context.Context, c *sshx.Client) error {
 	if err != nil {
 		return nil // unknown: let the installer decide
 	}
-	if mb := kb / 1024; mb < minInstallFreeMB {
-		return fmt.Errorf("only %d MB free on this PC's disk; opencode needs about %d MB to install", mb, minInstallFreeMB)
+	if mb := kb / 1024; mb < need {
+		return fmt.Errorf("only %d MB free on this PC's disk; %s needs about %d MB to install", mb, what, need)
 	}
 	return nil
 }

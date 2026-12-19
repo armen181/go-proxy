@@ -1,0 +1,426 @@
+package machines
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/users"
+)
+
+const testDSHLink = "http://127.0.0.1:3080/?token=tok-TEST-0123456789"
+
+// writeFakeDSHTools puts fake systemctl and loginctl on the PC. The fake
+// systemctl "starts" the web UI by printing dsh's login line for the address
+// in the unit file, as dsh does.
+func writeFakeDSHTools(t *testing.T, bin string) {
+	t.Helper()
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("systemctl", `#!/bin/sh
+U="$HOME/.config/systemd/user/goproxy-dsh.service"
+M="$HOME/.dsh-test-active"
+echo "systemctl $*" >> "$HOME/.dsh-test-calls"
+case "$*" in
+  *restart*)
+    L=$(sed -n 's/.*goproxy-dsh-listen: \([^ ]*\).*/\1/p' "$U")
+    mkdir -p "$HOME/.local/share/goproxy/dsh"
+    printf 'dsh web: listening\ndsh web: http://%s/?token=tok-TEST-0123456789\n' "$L" > "$HOME/.local/share/goproxy/dsh/web.log"
+    : > "$M" ;;
+  *is-active*) if [ -f "$M" ]; then echo active; else echo inactive; exit 3; fi ;;
+  *disable*) rm -f "$M" ;;
+esac
+exit 0
+`)
+	write("loginctl", "#!/bin/sh\necho yes\n")
+}
+
+// writeFakeDSHInstall makes the PC look like GoProxy's dsh copy is there.
+func writeFakeDSHInstall(t *testing.T, home, version string) {
+	t.Helper()
+	d := filepath.Join(home, ".local/share/goproxy/dsh")
+	pkg := filepath.Join(d, "npm/lib/node_modules/@deepseek-ai/dsh")
+	for _, dir := range []string{filepath.Join(d, "npm/bin"), filepath.Join(d, "node/bin"), pkg} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		filepath.Join(d, "npm/bin/dsh"):   "#!/bin/sh\nexit 0\n",
+		filepath.Join(d, "node/bin/node"): "#!/bin/sh\necho v24.24.0\n",
+		filepath.Join(pkg, "package.json"): `{
+  "name": "@deepseek-ai/dsh",
+  "version": "` + version + `"
+}
+`,
+	}
+	for p, body := range files {
+		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// newDSHFixture is the action fixture with dsh's GoProxy side wired.
+func newDSHFixture(t *testing.T) *actFixture {
+	t.Helper()
+	af := newActFixture(t)
+	d := af.svc.opencodeDeps()
+	d.DSHModels = func(context.Context, string) []console.Model {
+		return []console.Model{
+			{ID: "deepseek-v4.1-flash", Name: "DeepSeek V4.1 Flash", Context: 1000000, Vision: true, Efforts: []string{"high", "max"}},
+			{ID: "glm-5.1", Name: "GLM 5.1", Context: 200000},
+		}
+	}
+	af.svc.SetOpencodeDeps(d)
+	writeFakeDSHTools(t, af.srv.Bin)
+	old := dshLoginWait
+	dshLoginWait = 5 * time.Second
+	t.Cleanup(func() { dshLoginWait = old })
+	return af
+}
+
+func (af *actFixture) home(rel string) string { return filepath.Join(af.srv.Home, rel) }
+
+func (af *actFixture) readHome(t *testing.T, rel string) string {
+	t.Helper()
+	b, err := os.ReadFile(af.home(rel))
+	if err != nil {
+		t.Fatalf("read %s: %v", rel, err)
+	}
+	return string(b)
+}
+
+func (af *actFixture) dshUser(t *testing.T) users.User {
+	t.Helper()
+	m, _ := af.svc.find(af.machineID)
+	u, ok := af.users.Get(m.DSHUserID)
+	if !ok {
+		t.Fatalf("no dsh user (DSHUserID %q)", m.DSHUserID)
+	}
+	return u
+}
+
+var envKeyRe = regexp.MustCompile(`(?m)^GOPROXY_API_KEY=([0-9a-f]+)$`)
+
+// Setup on a PC that has dsh: the key goes to ~/.dsh/.env (other lines kept),
+// GoProxy's provider and default to the home patch (the owner's entries
+// kept), the web UI service starts, and the PC counts as connected.
+func TestDSHSetupConnectsAndStartsWebUI(t *testing.T) {
+	af := newDSHFixture(t)
+	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
+	if err := os.MkdirAll(af.home(".dsh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(af.home(".dsh/.env"), []byte("OTHER_KEY=keep-me\nGOPROXY_API_KEY=old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(af.home(".dsh/cordis.patch.yml"), []byte("- id: ui-theme\n  config:\n    theme: dark\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	job := af.run(t, ActionDSHSetup, ActionParams{})
+	if !job.OK {
+		t.Fatalf("setup failed: %s\n%s", job.Error, strings.Join(job.Lines, "\n"))
+	}
+	out := strings.Join(job.Lines, "\n")
+	for _, want := range []string{"Step 1 of 4: DeepSeek Harness 0.3.0-rc.4 is already installed", "Step 4 of 4", "Ready"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("job lines miss %q:\n%s", want, out)
+		}
+	}
+
+	env := af.readHome(t, ".dsh/.env")
+	if !strings.Contains(env, "OTHER_KEY=keep-me\n") {
+		t.Fatalf("owner's .env line lost:\n%s", env)
+	}
+	keys := envKeyRe.FindAllStringSubmatch(env, -1)
+	if len(keys) != 1 {
+		t.Fatalf("want one GoProxy key line:\n%s", env)
+	}
+	u := af.dshUser(t)
+	sum := sha256.Sum256([]byte(keys[0][1]))
+	if hex.EncodeToString(sum[:]) != u.TokenHash || u.Name != "dsh on "+testMachineName(af) {
+		t.Fatalf("the key is not the dsh user's (user %q)", u.Name)
+	}
+	if strings.Contains(out, keys[0][1]) || strings.Contains(out, "tok-TEST") {
+		t.Fatal("a key or the login token reached the job lines")
+	}
+	if fi, _ := os.Stat(af.home(".dsh/.env")); fi.Mode().Perm() != 0o600 {
+		t.Fatalf(".env mode %v", fi.Mode().Perm())
+	}
+
+	patch := af.readHome(t, ".dsh/cordis.patch.yml")
+	for _, want := range []string{"theme: dark", "baseURL: http://192.168.1.10:4880/v1", "apiKeyEnv: GOPROXY_API_KEY",
+		"provider: goproxy", "model: deepseek-v4.1-flash", "reasoningEffort: max", "- image"} {
+		if !strings.Contains(patch, want) {
+			t.Fatalf("patch misses %q:\n%s", want, patch)
+		}
+	}
+	unit := af.readHome(t, ".config/systemd/user/goproxy-dsh.service")
+	if !strings.Contains(unit, "--profile web --no-open --host 127.0.0.1 --port 3080") || !strings.Contains(unit, "goproxy-dsh-listen: 127.0.0.1:3080") {
+		t.Fatalf("unit:\n%s", unit)
+	}
+
+	st := af.svc.Check(context.Background(), af.machineID)
+	if !st.DSHConnected || st.DSHVersion != "0.3.0-rc.4" || st.DSHNode != "24.24.0" || st.DSHService != "active" || st.DSHListen != "127.0.0.1:3080" {
+		t.Fatalf("status: %+v", st)
+	}
+
+	// Again: the key that works is kept.
+	job = af.run(t, ActionDSHSetup, ActionParams{})
+	if !job.OK || !strings.Contains(strings.Join(job.Lines, "\n"), "DSH already has its GoProxy key") {
+		t.Fatalf("second setup: ok=%v %s\n%s", job.OK, job.Error, strings.Join(job.Lines, "\n"))
+	}
+	if af.dshUser(t).TokenHash != u.TokenHash {
+		t.Fatal("a working key was replaced")
+	}
+
+	link, err := af.svc.DSHLoginLink(context.Background(), af.machineID)
+	if err != nil || link != testDSHLink {
+		t.Fatalf("login link %q, %v", link, err)
+	}
+}
+
+func testMachineName(af *actFixture) string {
+	m, _ := af.svc.find(af.machineID)
+	return m.Name
+}
+
+// Disconnect takes out only GoProxy's parts and revokes the key.
+func TestDSHDisconnect(t *testing.T) {
+	af := newDSHFixture(t)
+	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
+	if err := os.MkdirAll(af.home(".dsh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(af.home(".dsh/.env"), []byte("OTHER_KEY=keep-me\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(af.home(".dsh/cordis.patch.yml"), []byte("- id: ui-theme\n  config:\n    theme: dark\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if job := af.run(t, ActionDSHSetup, ActionParams{}); !job.OK {
+		t.Fatalf("setup: %s", job.Error)
+	}
+	before := af.dshUser(t).TokenHash
+
+	job := af.run(t, ActionDSHDisconnect, ActionParams{})
+	if !job.OK {
+		t.Fatalf("disconnect: %s\n%s", job.Error, strings.Join(job.Lines, "\n"))
+	}
+	env := af.readHome(t, ".dsh/.env")
+	if env != "OTHER_KEY=keep-me\n" {
+		t.Fatalf(".env after disconnect:\n%s", env)
+	}
+	patch := af.readHome(t, ".dsh/cordis.patch.yml")
+	if strings.Contains(patch, "goproxy") || !strings.Contains(patch, "theme: dark") {
+		t.Fatalf("patch after disconnect:\n%s", patch)
+	}
+	if _, err := os.Stat(af.home(".config/systemd/user/goproxy-dsh.service")); !os.IsNotExist(err) {
+		t.Fatalf("unit still there: %v", err)
+	}
+	if af.dshUser(t).TokenHash == before {
+		t.Fatal("the old key still works")
+	}
+	if _, err := af.svc.DSHLoginLink(context.Background(), af.machineID); err == nil {
+		t.Fatal("a login link without a running web UI")
+	}
+}
+
+// Restart applies a new port and "this PC only".
+func TestDSHRestartAppliesPort(t *testing.T) {
+	af := newDSHFixture(t)
+	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
+	job := af.run(t, ActionDSHRestart, ActionParams{Port: 3999, LocalOnly: true})
+	if !job.OK {
+		t.Fatalf("restart: %s\n%s", job.Error, strings.Join(job.Lines, "\n"))
+	}
+	if unit := af.readHome(t, ".config/systemd/user/goproxy-dsh.service"); !strings.Contains(unit, "--host 127.0.0.1 --port 3999") {
+		t.Fatalf("unit:\n%s", unit)
+	}
+	if m, _ := af.svc.find(af.machineID); m.DSHPort != 3999 || !m.DSHLocalOnly {
+		t.Fatalf("stored: port %d localOnly %v", m.DSHPort, m.DSHLocalOnly)
+	}
+}
+
+// Without dsh, Restart and Update say so instead of failing somewhere else.
+func TestDSHActionsNeedInstall(t *testing.T) {
+	af := newDSHFixture(t)
+	for _, a := range []Action{ActionDSHRestart, ActionDSHUpdate} {
+		if job := af.run(t, a, ActionParams{}); job.OK || job.Error != dshMissingText {
+			t.Fatalf("%s: ok=%v error %q", a, job.OK, job.Error)
+		}
+	}
+}
+
+// buildFakeNodeTarball returns a node-vX-linux-x64.tar.gz whose npm "installs"
+// dsh into the --prefix it is given.
+func buildFakeNodeTarball(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	add := func(name, body string, mode int64) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("node-v24.99.0-linux-x64/bin/node", "#!/bin/sh\necho v24.99.0\n", 0o755)
+	add("node-v24.99.0-linux-x64/bin/npm", `#!/bin/sh
+P=
+while [ $# -gt 0 ]; do [ "$1" = --prefix ] && P=$2; shift; done
+mkdir -p "$P/bin" "$P/lib/node_modules/@deepseek-ai/dsh"
+printf '#!/bin/sh\nexit 0\n' > "$P/bin/dsh"; chmod 755 "$P/bin/dsh"
+printf '{\n  "version": "0.3.1"\n}\n' > "$P/lib/node_modules/@deepseek-ai/dsh/package.json"
+`, 0o755)
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// writeFakeCurl serves nodejs.org's SHASUMS256.txt and the tarball. sum is
+// the checksum it advertises.
+func writeFakeCurl(t *testing.T, bin, files, sum string) {
+	t.Helper()
+	sums := sum + "  node-v24.99.0-linux-x64.tar.gz\n" + strings.Repeat("0", 64) + "  node-v24.99.0-darwin-arm64.tar.gz\n"
+	if err := os.WriteFile(filepath.Join(files, "SHASUMS256.txt"), []byte(sums), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+F='` + files + `'
+O=; U=
+while [ $# -gt 0 ]; do case "$1" in -o) O=$2; shift;; http*) U=$1;; esac; shift; done
+case "$U" in
+  */SHASUMS256.txt) cat "$F/SHASUMS256.txt" ;;
+  */node-v24.99.0-linux-x64.tar.gz) cp "$F/node.tar.gz" "$O" ;;
+  *) exit 22 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "curl"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Setup on a PC without dsh installs Node (checksum checked) and dsh, and
+// writes the ~/.local/bin/dsh wrapper. A wrong checksum stops before anything
+// is unpacked.
+func TestDSHSetupInstalls(t *testing.T) {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		t.Skip("the fake nodejs.org serves linux-x64 only")
+	}
+	af := newDSHFixture(t)
+	files := t.TempDir()
+	tarball := buildFakeNodeTarball(t)
+	if err := os.WriteFile(filepath.Join(files, "node.tar.gz"), tarball, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFakeCurl(t, af.srv.Bin, files, strings.Repeat("f", 64))
+	job := af.run(t, ActionDSHSetup, ActionParams{})
+	if job.OK || !strings.Contains(strings.Join(job.Lines, "\n"), "does not match the checksum") {
+		t.Fatalf("a bad checksum was accepted: ok=%v\n%s", job.OK, strings.Join(job.Lines, "\n"))
+	}
+	if _, err := os.Stat(af.home(".local/share/goproxy/dsh/node")); !os.IsNotExist(err) {
+		t.Fatal("Node was unpacked despite the bad checksum")
+	}
+
+	sum := sha256.Sum256(tarball)
+	writeFakeCurl(t, af.srv.Bin, files, hex.EncodeToString(sum[:]))
+	job = af.run(t, ActionDSHSetup, ActionParams{})
+	if !job.OK {
+		t.Fatalf("setup: %s\n%s", job.Error, strings.Join(job.Lines, "\n"))
+	}
+	out := strings.Join(job.Lines, "\n")
+	for _, want := range []string{"Step 1 of 4: installing Node 24", "Downloading Node 24.99.0", "DeepSeek Harness 0.3.1 is installed", "Ready"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("job lines miss %q:\n%s", want, out)
+		}
+	}
+	if w := af.readHome(t, ".local/bin/dsh"); !strings.Contains(w, "Written by GoProxy (Remote PCs)") {
+		t.Fatalf("wrapper:\n%s", w)
+	}
+
+	// The owner's own ~/.local/bin/dsh is left alone.
+	if err := os.WriteFile(af.home(".local/bin/dsh"), []byte("#!/bin/sh\necho mine\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	job = af.run(t, ActionDSHUpdate, ActionParams{})
+	if !job.OK || !strings.Contains(strings.Join(job.Lines, "\n"), "is your own program") {
+		t.Fatalf("update: ok=%v %s\n%s", job.OK, job.Error, strings.Join(job.Lines, "\n"))
+	}
+	if w := af.readHome(t, ".local/bin/dsh"); !strings.Contains(w, "echo mine") {
+		t.Fatal("the owner's dsh was overwritten")
+	}
+}
+
+func TestDSHStatusParse(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	st := ParseStatus([]byte("dsh_version=0.3.0-rc.4\ndsh_node=24.24.0\ndsh_service=active\ndsh_listen=192.168.5.137:3080\ndsh_key_sha=" + sha + "\n"))
+	if st.DSHVersion != "0.3.0-rc.4" || st.DSHNode != "24.24.0" || st.DSHService != "active" || st.DSHListen != "192.168.5.137:3080" || st.dshKeySHA != sha {
+		t.Fatalf("%+v", st)
+	}
+	bad := ParseStatus([]byte("dsh_version=$(rm -rf)\ndsh_service=weird\ndsh_listen=nope\ndsh_key_sha=short\n"))
+	if bad.DSHVersion != "" || bad.DSHService != "inactive" || bad.DSHListen != "" || bad.dshKeySHA != "" {
+		t.Fatalf("unchecked values kept: %+v", bad)
+	}
+}
+
+// The service file only takes checked values.
+func TestDSHServiceScriptRefusesBadInput(t *testing.T) {
+	if _, err := dshServiceScript(dshListen{Host: "0.0.0.0; rm -rf ~", Port: 3080}, ""); err == nil {
+		t.Fatal("a non-IP host was accepted")
+	}
+	if _, err := dshServiceScript(dshListen{Host: "192.168.5.137", Port: 3080}, "pc'name"); err == nil {
+		t.Fatal("a bad host name was accepted")
+	}
+	s, err := dshServiceScript(dshListen{Host: "192.168.5.137", Port: 3080}, "i5.local")
+	if err != nil || !strings.Contains(s, "--trusted-host i5.local") || !strings.Contains(s, "2&gt;&amp;1") {
+		t.Fatalf("err %v; script misses the trusted host or the escaped plist command", err)
+	}
+	if _, err := dshKeyScript("abc'; rm -rf ~"); err == nil {
+		t.Fatal("a non-hex key was accepted")
+	}
+}
+
+func TestDSHProviderAndDefault(t *testing.T) {
+	models := []console.Model{
+		{ID: "glm-5.1", Context: 200000},
+		{ID: "deepseek-v4.1-flash", Name: "DeepSeek V4.1 Flash", Context: 1000000, Vision: true, Efforts: []string{"high"}},
+	}
+	p := dshProviderFor("http://h:4880/v1", models)
+	if p.Models[0].ReasoningEfforts != nil || p.Models[1].ReasoningEfforts["high"] != "high" || len(p.Models[1].Input) != 2 ||
+		p.Compat.SupportsReasoningEffort == nil || *p.Compat.SupportsDeveloperRole {
+		t.Fatalf("%+v", p)
+	}
+	if d := dshDefaultFor("", models); d.Model != DefaultOpencodeModel || d.ReasoningEffort != "high" {
+		t.Fatalf("default %+v", d)
+	}
+	if d := dshDefaultFor("glm-5.1", models); d.Model != "glm-5.1" || d.ReasoningEffort != "" {
+		t.Fatalf("chosen default %+v", d)
+	}
+	if d := dshDefaultFor("gone", models[:1]); d.Model != "glm-5.1" {
+		t.Fatalf("fallback default %+v", d)
+	}
+}

@@ -33,7 +33,7 @@ fi
 GP_SJ="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/service.json"
 echo "webui_hostname=$(sed -n 's/.*"hostname"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$GP_SJ" 2>/dev/null | head -n 1)"
 echo "webui_port=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$GP_SJ" 2>/dev/null | head -n 1)"
-`
+` + dshStatusSh
 
 // ParseStatus reads the output of StatusScript. Unknown keys are ignored.
 // OpencodeUntested is set when a version is present and is not 2.5.x. The
@@ -62,6 +62,25 @@ func ParseStatus(stdout []byte) Status {
 		case "webui_port":
 			if n, err := strconv.Atoi(value); err == nil {
 				st.WebUIPort = n
+			}
+		case "dsh_version":
+			st.DSHVersion = dshVersionOK(value)
+		case "dsh_node":
+			st.DSHNode = dshVersionOK(value)
+		case "dsh_service":
+			switch value {
+			case "active", "inactive", "failed", "activating", "deactivating":
+				st.DSHService = value
+			default:
+				st.DSHService = "inactive"
+			}
+		case "dsh_listen":
+			if _, _, err := net.SplitHostPort(value); err == nil {
+				st.DSHListen = value
+			}
+		case "dsh_key_sha":
+			if len(value) == 64 {
+				st.dshKeySHA = value
 			}
 		}
 	}

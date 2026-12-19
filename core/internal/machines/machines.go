@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +53,19 @@ type Status struct {
 	WebUIHost string
 	WebUIPort int
 	WebUIOn   bool
+
+	// DeepSeek Harness: GoProxy's dsh copy and its Node ("" = none), the web
+	// UI service state ("active", "inactive", "failed", "" = no service) and
+	// address, whether its port answers GoProxy, and whether the PC's key is
+	// this PC's dsh user's (DSHConnected; the status script prints only the
+	// key's hash, dshKeySHA).
+	DSHVersion   string
+	DSHNode      string
+	DSHService   string
+	DSHListen    string
+	DSHWebOn     bool
+	DSHConnected bool
+	dshKeySHA    string
 }
 
 // Activity is one line of a PC's log. Detail never includes secrets.
@@ -475,6 +489,25 @@ func (s *Service) statusOf(ctx context.Context, m config.Machine) Status {
 	st.Online = true
 	if st.WebUIHost == "0.0.0.0" {
 		st.WebUIOn = s.webUIOn(ctx, m, st.WebUIPort)
+	}
+	return s.dshStatus(ctx, m, st)
+}
+
+// dshStatus fills the dsh fields the status script cannot know: whether the
+// PC's key belongs to its dsh user, and whether a LAN web UI answers.
+func (s *Service) dshStatus(ctx context.Context, m config.Machine, st Status) Status {
+	if reg := s.opencodeDeps().Users; reg != nil && m.DSHUserID != "" && st.dshKeySHA != "" {
+		if u, ok := reg.Get(m.DSHUserID); ok && u.TokenHash == st.dshKeySHA {
+			st.DSHConnected = true
+		}
+	}
+	st.dshKeySHA = ""
+	if st.DSHService == "active" && st.DSHListen != "" {
+		if host, port, err := net.SplitHostPort(st.DSHListen); err == nil && host != "127.0.0.1" {
+			if n, err := strconv.Atoi(port); err == nil {
+				st.DSHWebOn = s.webUIOn(ctx, m, n)
+			}
+		}
 	}
 	return st
 }
