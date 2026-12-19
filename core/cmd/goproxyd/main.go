@@ -517,6 +517,9 @@ func run() error {
 		Workspace:     func() string { return live.Get().Settings.Opencode.Resolved().WorkspaceName },
 		ProviderID:    func() string { return live.Get().Settings.Opencode.Resolved().ProviderID },
 		HeaderTimeout: headerTimeout,
+		DSHModels: func(ctx context.Context, userID string) []console.Model {
+			return consoleDeps.ModelsFor(ctx, userID, live.Get().Settings.Opencode.Resolved())
+		},
 		Offered: func(ctx context.Context, userID string) []string {
 			var ids []string
 			for _, m := range consoleDeps.ModelsFor(ctx, userID, live.Get().Settings.Opencode.Resolved()) {

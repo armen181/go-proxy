@@ -34,9 +34,14 @@ type machineJSON struct {
 	// HeaderTimeoutSec is the PC's own wait for the first answer (0 = the
 	// general value). HeaderTimeoutEffectiveSec, set in the detail only, is
 	// the wait that applies.
-	HeaderTimeoutSec          int        `json:"headerTimeoutSec"`
-	HeaderTimeoutEffectiveSec int        `json:"headerTimeoutEffectiveSec,omitempty"`
-	Status                    statusJSON `json:"status"`
+	HeaderTimeoutSec          int `json:"headerTimeoutSec"`
+	HeaderTimeoutEffectiveSec int `json:"headerTimeoutEffectiveSec,omitempty"`
+	// DeepSeek Harness: the GoProxy user dsh uses, and its web UI settings
+	// (dshPort 0 = 3080; dshLocalOnly = 127.0.0.1 only).
+	DSHUserID    string     `json:"dshUserID,omitempty"`
+	DSHPort      int        `json:"dshPort"`
+	DSHLocalOnly bool       `json:"dshLocalOnly"`
+	Status       statusJSON `json:"status"`
 }
 
 type pendingKeyJSON struct {
@@ -60,6 +65,16 @@ type statusJSON struct {
 	WebUIHost        string     `json:"webUIHost,omitempty"`
 	WebUIPort        int        `json:"webUIPort,omitempty"`
 	WebUIOn          bool       `json:"webUIOn"`
+	// DeepSeek Harness (dsh): GoProxy's copy and its Node ("" = not
+	// installed), the web UI service ("active", "inactive", "failed", "" = none)
+	// and address, whether it answers GoProxy, and whether the PC's key is
+	// its dsh user's.
+	DSHVersion   string `json:"dshVersion,omitempty"`
+	DSHNode      string `json:"dshNode,omitempty"`
+	DSHService   string `json:"dshService,omitempty"`
+	DSHListen    string `json:"dshListen,omitempty"`
+	DSHWebOn     bool   `json:"dshWebOn"`
+	DSHConnected bool   `json:"dshConnected"`
 }
 
 type activityJSON struct {
@@ -75,6 +90,10 @@ func machineView(v machines.View) machineJSON {
 		AddedAt: v.AddedAt, Confirmed: v.Confirmed, Fingerprint: v.Fingerprint,
 		ConsoleUserID: v.ConsoleUserID, WebUILAN: v.WebUILAN, WebUIPort: v.WebUIPort,
 		HeaderTimeoutSec: v.HeaderTimeoutSec, Status: statusOf(v.Status),
+		DSHUserID: v.DSHUserID, DSHPort: v.DSHPort, DSHLocalOnly: v.DSHLocalOnly,
+	}
+	if m.DSHPort == 0 {
+		m.DSHPort = machines.DSHDefaultPort
 	}
 	if v.PendingKey != nil {
 		m.PendingKey = &pendingKeyJSON{Fingerprint: v.PendingKey.Fingerprint, Changed: v.PendingKey.Changed}
@@ -89,6 +108,8 @@ func statusOf(st machines.Status) statusJSON {
 		OpencodeVersion: st.OpencodeVersion, OpencodeUntested: st.OpencodeUntested,
 		OpencodeTooOld: st.OpencodeTooOld,
 		Connected:      st.Connected, WebUIHost: st.WebUIHost, WebUIPort: st.WebUIPort, WebUIOn: st.WebUIOn,
+		DSHVersion: st.DSHVersion, DSHNode: st.DSHNode, DSHService: st.DSHService, DSHListen: st.DSHListen,
+		DSHWebOn: st.DSHWebOn, DSHConnected: st.DSHConnected,
 	}
 	if !st.LastUsed.IsZero() {
 		u := st.LastUsed
@@ -447,6 +468,10 @@ func (s *Server) handleMachineAction(w http.ResponseWriter, r *http.Request) {
 		s.handleMachineSetup(w, r)
 		return
 	}
+	if machines.IsDSHAction(a) {
+		s.handleMachineDSHAction(w, r, a)
+		return
+	}
 	switch a {
 	case machines.ActionInstall, machines.ActionUpdate, machines.ActionConnect, machines.ActionDisconnect:
 	default:
@@ -454,6 +479,67 @@ func (s *Server) handleMachineAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.startMachineJob(w, r.PathValue("id"), a, machines.ActionParams{})
+}
+
+// handleMachineDSHAction implements POST /actions/dsh-setup|dsh-update|
+// dsh-restart|dsh-disconnect. Setup and restart take {port, localOnly};
+// setup also {defaultModel}.
+func (s *Server) handleMachineDSHAction(w http.ResponseWriter, r *http.Request, a machines.Action) {
+	var body struct {
+		Port         int    `json:"port"`
+		LocalOnly    bool   `json:"localOnly"`
+		DefaultModel string `json:"defaultModel"`
+	}
+	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	if body.DefaultModel != "" {
+		id, ok := knownModel(s.opencodeModels(r), body.DefaultModel)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "GoProxy does not offer the model " + body.DefaultModel})
+			return
+		}
+		body.DefaultModel = id
+	}
+	p := machines.ActionParams{Port: body.Port, LocalOnly: body.LocalOnly, DefaultModel: body.DefaultModel}
+	if a != machines.ActionDSHSetup && a != machines.ActionDSHRestart {
+		p = machines.ActionParams{}
+	}
+	s.startMachineJob(w, r.PathValue("id"), a, p)
+}
+
+// handleMachineDSH implements GET /api/machines/{id}/dsh: the PC's dsh status
+// (as last checked) and the login link of its running web UI, read from the
+// PC now. The link holds dsh's token, so this needs a web login.
+func (s *Server) handleMachineDSH(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	id := r.PathValue("id")
+	v, ok := s.opts.Machines.Get(id)
+	if !ok {
+		machineErr(w, machines.ErrNotFound)
+		return
+	}
+	mv := machineView(v)
+	out := map[string]any{
+		"installed": mv.Status.DSHVersion != "", "version": mv.Status.DSHVersion, "node": mv.Status.DSHNode,
+		"connected": mv.Status.DSHConnected, "service": mv.Status.DSHService, "listen": mv.Status.DSHListen,
+		"webOn": mv.Status.DSHWebOn, "port": mv.DSHPort, "localOnly": mv.DSHLocalOnly, "url": "",
+	}
+	link, err := s.opts.Machines.DSHLoginLink(r.Context(), id)
+	if err != nil {
+		out["urlError"] = err.Error()
+	} else {
+		out["url"] = link
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleMachineSetup implements POST /actions/setup {password, port, defaultModel}: the one

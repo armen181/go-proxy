@@ -177,6 +177,11 @@ func TestMachinesAPIDeviceTokenReadOnly(t *testing.T) {
 		{http.MethodPost, "/api/machines/" + id + "/check", nil},
 		{http.MethodPatch, "/api/machines/" + id, map[string]any{"name": "y"}},
 		{http.MethodDelete, "/api/machines/" + id + "?removeKey=1", nil},
+		// DeepSeek Harness: the login link carries dsh's token, and the
+		// actions change the PC.
+		{http.MethodGet, "/api/machines/" + id + "/dsh", nil},
+		{http.MethodPost, "/api/machines/" + id + "/actions/dsh-setup", nil},
+		{http.MethodPost, "/api/machines/" + id + "/actions/dsh-disconnect", nil},
 	}
 	for _, w := range writes {
 		code, out := f.call(t, w.method, w.path, devTok, w.body)
@@ -186,6 +191,15 @@ func TestMachinesAPIDeviceTokenReadOnly(t *testing.T) {
 	}
 	if n := len(f.live.Get().Machines); n != 1 {
 		t.Fatalf("machines = %d after device-token writes, want 1", n)
+	}
+	// With the web login: a PC never set up has no dsh and says why there is
+	// no link.
+	code, out = f.call(t, http.MethodGet, "/api/machines/"+id+"/dsh", testToken, nil)
+	if code != http.StatusOK || out["installed"] != false || out["url"] != "" || out["urlError"] == "" || out["port"] != float64(3080) {
+		t.Fatalf("GET dsh = %d %v", code, out)
+	}
+	if code, _ := f.call(t, http.MethodGet, "/api/machines/nope/dsh", testToken, nil); code != http.StatusNotFound {
+		t.Fatalf("GET dsh of an unknown PC = %d, want 404", code)
 	}
 }
 

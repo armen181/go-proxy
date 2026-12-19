@@ -7773,7 +7773,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Starts install, update, connect, disconnect or setup as a background job on this PC and answers 202 with its jobId. setup does everything in one go: it installs OpenCode 2 or updates to it, connects opencode to GoProxy, and turns on its web UI on the local network with the given password (empty keeps the current one; 8 to 128 printable ASCII characters otherwise). One action runs per PC at a time (409 otherwise). Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
+        "description": "Starts install, update, connect, disconnect or setup (opencode), or dsh-setup, dsh-update, dsh-restart or dsh-disconnect (DeepSeek Harness), as a background job on this PC and answers 202 with its jobId. dsh-setup installs a private Node 24 and DeepSeek Harness under ~/.local/share/goproxy/dsh when missing (about 1.1 GB), gives dsh its own GoProxy user and key (~/.dsh/.env), adds GoProxy's provider and default model to ~/.dsh/cordis.patch.yml, and runs the dsh web UI as a user service on the PC's address (localOnly: 127.0.0.1). dsh-restart applies port and localOnly. dsh-disconnect stops the web UI, removes GoProxy's provider, default and key, and revokes the key; dsh itself stays. setup does everything in one go: it installs OpenCode 2 or updates to it, connects opencode to GoProxy, and turns on its web UI on the local network with the given password (empty keeps the current one; 8 to 128 printable ASCII characters otherwise). One action runs per PC at a time (409 otherwise). Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
         "parameters": [
           {
             "name": "id",
@@ -7794,7 +7794,11 @@
                 "update",
                 "connect",
                 "disconnect",
-                "setup"
+                "setup",
+                "dsh-setup",
+                "dsh-update",
+                "dsh-restart",
+                "dsh-disconnect"
               ]
             }
           }
@@ -7848,12 +7852,16 @@
         },
         "requestBody": {
           "required": false,
-          "description": "Only for setup.",
+          "description": "Only for setup, dsh-setup and dsh-restart.",
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
                 "properties": {
+                  "localOnly": {
+                    "type": "boolean",
+                    "description": "dsh-setup, dsh-restart: the dsh web UI listens on 127.0.0.1 only (default: the PC's local-network address)."
+                  },
                   "password": {
                     "type": "string",
                     "format": "password",
@@ -7861,7 +7869,7 @@
                   },
                   "port": {
                     "type": "integer",
-                    "description": "Web UI port (default 49374)."
+                    "description": "Web UI port (opencode default 49374, dsh default 3080; 0 keeps the current one)."
                   },
                   "defaultModel": {
                     "type": "string",
@@ -7870,6 +7878,86 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/dsh": {
+      "get": {
+        "summary": "DeepSeek Harness on a remote PC: status and login link",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get_api_machines_id_dsh",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "The PC's dsh status as last checked, and the login link of its running web UI, read from the PC now. The link carries dsh's token (new at every start of the web UI); opening it signs the browser in for 30 days. Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Status; url is empty and urlError says why when there is no link.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "installed": {
+                      "type": "boolean"
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "node": {
+                      "type": "string"
+                    },
+                    "connected": {
+                      "type": "boolean",
+                      "description": "The PC's key belongs to its GoProxy user dsh on <PC>."
+                    },
+                    "service": {
+                      "type": "string",
+                      "description": "active, inactive, failed, or empty when there is no service."
+                    },
+                    "listen": {
+                      "type": "string",
+                      "description": "host:port of the web UI."
+                    },
+                    "webOn": {
+                      "type": "boolean",
+                      "description": "The web UI answers GoProxy over the network."
+                    },
+                    "port": {
+                      "type": "integer"
+                    },
+                    "localOnly": {
+                      "type": "boolean"
+                    },
+                    "url": {
+                      "type": "string",
+                      "description": "Login link; holds a token: show it to the owner only."
+                    },
+                    "urlError": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown PC"
           }
         }
       }
