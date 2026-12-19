@@ -26,22 +26,26 @@ type dshProvider struct {
 	BaseURL             string     `yaml:"baseURL"`
 	APIKeyEnv           string     `yaml:"apiKeyEnv"`
 	Compat              *dshCompat `yaml:"compat,omitempty"`
+	TimeoutMs           int        `yaml:"timeoutMs,omitempty"`
 	StreamIdleTimeoutMs int        `yaml:"streamIdleTimeoutMs,omitempty"`
 	Models              []dshModel `yaml:"models"`
 }
 
 // dshCompat are the wire switches dsh cannot detect for a private gateway.
 type dshCompat struct {
+	SupportsStore           *bool `yaml:"supportsStore,omitempty"`
 	SupportsDeveloperRole   *bool `yaml:"supportsDeveloperRole,omitempty"`
 	SupportsReasoningEffort *bool `yaml:"supportsReasoningEffort,omitempty"`
 }
 
-// dshModel is one model of GoProxy's route. maxTokens is never written: dsh
-// would send it as the cap of every request.
+// dshModel is one model of GoProxy's route. maxTokens is the model's real
+// output limit from GoProxy's model facts: dsh sends it with every request,
+// and without it sends 128000 for every model (measured).
 type dshModel struct {
 	ID               string            `yaml:"id"`
 	Name             string            `yaml:"name,omitempty"`
 	ContextWindow    int               `yaml:"contextWindow,omitempty"`
+	MaxTokens        int               `yaml:"maxTokens,omitempty"`
 	Input            []string          `yaml:"input,omitempty"`
 	ReasoningEfforts map[string]string `yaml:"reasoningEfforts,omitempty"`
 }

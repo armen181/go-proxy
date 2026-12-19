@@ -154,6 +154,16 @@ func (s *sessionStore) lookup(token string) (sessionInfo, bool) {
 	return info, true
 }
 
+// alive reports whether token is a live session without counting it as use
+// (for watchers that must not keep a login from going idle).
+func (s *sessionStore) alive(token string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, ok := s.sessions[token]
+	now := s.now()
+	return ok && !now.After(info.exp) && now.Sub(info.lastSeen) <= sessionIdle
+}
+
 // valid reports whether token is a live session.
 func (s *sessionStore) valid(token string) bool {
 	_, ok := s.lookup(token)
@@ -526,6 +536,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if tok := bearer(r.Header.Get("Authorization")); tok != "" {
 		s.sessions.destroy(tok)
+		s.endDSHSessions(tok)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -39,14 +39,24 @@ type sessionCtx struct {
 }
 
 // newSessionCtx reads the opencode session headers; nil when the request
-// carries none (other clients are not listed as sessions).
-func (s *Server) newSessionCtx(r *http.Request, body []byte) *sessionCtx {
+// carries none (other clients are not listed as sessions). DeepSeek Harness
+// sends no session id (measured with 0.3.0): all of its traffic from one
+// GoProxy user (one PC) is one session, named after it, so it gets the
+// Sessions page, its statistics and "Pause in peak hours".
+func (s *Server) newSessionCtx(r *http.Request, body []byte, userID, userName string) *sessionCtx {
 	if s.opts.Sessions == nil || r == nil {
 		return nil
 	}
 	id := strings.TrimSpace(r.Header.Get("x-opencode-session-id"))
 	if id == "" {
 		id = strings.TrimSpace(r.Header.Get("X-Session-Id"))
+	}
+	if id == "" && isDSHClient(r) {
+		id, title := dshSession(userID, userName)
+		if !s.opts.Sessions.Known(id) {
+			s.opts.Sessions.SetTitle(id, title)
+		}
+		return &sessionCtx{id: id}
 	}
 	if id == "" || len(id) > 128 {
 		return nil
@@ -57,6 +67,23 @@ func (s *Server) newSessionCtx(r *http.Request, body []byte) *sessionCtx {
 		sc.firstPrompt = firstUserText(body)
 	}
 	return sc
+}
+
+// isDSHClient recognises DeepSeek Harness by its User-Agent
+// ("deepseek-harness/<version> (+https://github.com/deepseek-ai/…)").
+func isDSHClient(r *http.Request) bool {
+	return strings.HasPrefix(r.Header.Get("User-Agent"), "deepseek-harness/")
+}
+
+// dshSession is the session id and title of a GoProxy user's DSH traffic.
+func dshSession(userID, userName string) (id, title string) {
+	if userID == "" || len(userID) > 100 {
+		return "dsh", "DeepSeek Harness"
+	}
+	if pc, ok := strings.CutPrefix(userName, "dsh on "); ok && pc != "" {
+		return "dsh-" + userID, "DeepSeek Harness on " + pc
+	}
+	return "dsh-" + userID, "DeepSeek Harness (" + userName + ")"
 }
 
 type promptShape struct {

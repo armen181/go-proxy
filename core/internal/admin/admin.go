@@ -131,6 +131,11 @@ type Server struct {
 	opts    Options
 	handler http.Handler
 	log     *log.Logger
+	// dshProxy holds the DSH web UI tickets and proxy sessions (dshproxy.go);
+	// dshTestBackend replaces the Remote PCs in tests.
+	dshOnce        sync.Once
+	dshProxy       *dshProxyState
+	dshTestBackend dshBackend
 	// sseSlots is the SSE subscriber semaphore (created on first use).
 	sseOnce  sync.Once
 	sseSlots chan struct{}
@@ -236,6 +241,11 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/machines/{id}/webui", s.authWeb(s.handleMachineWebUI))
 	mux.HandleFunc("/api/machines/{id}/dsh", s.auth(s.handleMachineDSH))
 	mux.HandleFunc("/api/machines/{id}/dsh/login", s.authWeb(s.handleMachineDSHLogin))
+	mux.HandleFunc("/api/machines/{id}/dsh/open", s.authWeb(s.handleMachineDSHOpen))
+	// The DSH web UI through GoProxy: its own cookie, given for a ticket from
+	// /dsh/open (dshproxy.go).
+	mux.HandleFunc("/pc/{id}/dsh", s.handleDSHProxy)
+	mux.HandleFunc("/pc/{id}/dsh/", s.handleDSHProxy)
 	mux.HandleFunc("/api/machines/{id}/webui/password", s.authWeb(s.handleMachineWebUIPassword))
 	mux.HandleFunc("/api/machines/{id}/jobs/{jobId}", s.authWeb(s.handleMachineJob))
 	// Terminal: the ticket is issued after a password re-check (web login or

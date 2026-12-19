@@ -68,7 +68,7 @@ func PCHeaderTimeoutSec(general OpencodeSettings, m Machine) int {
 func UserHeaderTimeoutSec(general OpencodeSettings, machines []Machine, userID string) int {
 	if userID != "" {
 		for _, m := range machines {
-			if m.ConsoleUserID == userID {
+			if m.ConsoleUserID == userID || m.DSHUserID == userID {
 				return PCHeaderTimeoutSec(general, m)
 			}
 		}

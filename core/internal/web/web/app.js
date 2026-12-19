@@ -3092,8 +3092,6 @@
     if (machineNeedsKey(v)) return 'Confirm this PC first';
     if (!st.online) return 'The PC is offline';
     if (st.dshService !== 'active') return 'The DSH web UI is not running: use Set up DSH or Restart web UI';
-    if (st.dshListen && st.dshListen.indexOf('127.0.0.1:') === 0) return 'The DSH web UI listens on that PC only';
-    if (!st.dshWebOn) return 'The DSH web UI is not reachable from the network';
     return '';
   }
 
@@ -3106,21 +3104,19 @@
       (why ? ' disabled title="' + escapeHtml(why) + '"' : ' title="Open DeepSeek Harness on this PC, signed in"') + '>Open DSH</button>';
   }
 
-  // openDSH asks GoProxy for the login link (the admin password again after
-  // 10 minutes) and opens it in a new tab. The link is never shown or kept.
-  // DSH's sign-in cookie is SameSite=Strict: a browser keeps it from a tab
-  // opened by another site but sends it only from the next load, so DSH may
-  // ask to connect until that tab is reloaded once.
+  // openDSH opens the PC's DSH web UI through GoProxy (/pc/{id}/dsh/, over
+  // GoProxy's SSH connection), signed in: GoProxy gives a one-time link (the
+  // admin password again after 10 minutes) and signs in to DSH itself, so the
+  // browser never sees DSH's token. Server: core/internal/admin/dshproxy.go.
   function openDSH(v) {
-    machineRecheck(v, '/dsh/login', 'Open DSH on ' + v.name, function (res) {
+    machineRecheck(v, '/dsh/open', 'Open DSH on ' + v.name, function (res) {
       if (!res || !res.url) return;
       var w = window.open(res.url, '_blank');
       if (!w) {
         toast('Your browser blocked the new tab. Allow pop-ups for GoProxy, then click Open DSH again.', 'error');
         return;
       }
-      try { w.opener = null; } catch (e) { /* other origin */ }
-      toast('DSH opened in a new tab. If it asks you to connect, press Reload (F5) there once.', 'info');
+      try { w.opener = null; } catch (e) { /* closed already */ }
     });
   }
 
@@ -3176,7 +3172,7 @@
       btn('mach-dsh-update', 'Update DSH', up && installed) +
       btn('mach-dsh-disconnect', 'Disconnect', up && installed && (st.dshConnected || !!st.dshService)) +
       '</div></details>' +
-      '<p class="setting-note">Anyone with the DSH login link can run commands on ' + escapeHtml(v.name) + '. GoProxy opens it for you; it changes each time the web UI starts.</p></section>';
+      '<p class="setting-note">Open DSH shows its web UI through GoProxy, signed in, so it also works with the web UI on that PC only. Copy login link is for a browser on your network without GoProxy: anyone with that link can run commands on ' + escapeHtml(v.name) + ', and it changes each time the web UI starts.</p></section>';
   }
 
   // dshParams reads the web UI switch and port of the DSH section.

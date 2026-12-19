@@ -28,6 +28,10 @@ func (s *Service) SetHeaderTimeout(id string, sec int) error {
 func (s *Service) applyHeaderTimeout(ctx context.Context, m config.Machine, emit func(string)) error {
 	sec := config.PCHeaderTimeoutSec(s.live.Get().Settings.Opencode, m)
 	emit("Saved in GoProxy: " + durationText(sec) + " for the first answer.")
+	// DSH on the PC gets it too (no restart needed).
+	if err := s.dshApplyModels(ctx, m, emit); err != nil {
+		emit("DSH: " + err.Error())
+	}
 	const later = " The value applies at the next start of opencode."
 	version, signedIn, err := s.opencodeState(ctx, m)
 	switch {

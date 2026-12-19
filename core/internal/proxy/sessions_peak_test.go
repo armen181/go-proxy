@@ -345,3 +345,45 @@ func TestAlwaysPeakCoversWholeDay(t *testing.T) {
 		}
 	}
 }
+
+// DeepSeek Harness sends no session id: its traffic is one session per
+// GoProxy user (one per PC), named after it, and "Pause in peak hours" works
+// for it.
+func TestDSHTrafficIsOneSession(t *testing.T) {
+	h, reg, f := peakHarness(t, alwaysPeak(t))
+	post := func() int {
+		req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/open-design/v1/chat/completions",
+			strings.NewReader(chatWith("deepseek-v4.1-flash", "You are DeepSeek Harness.", "work", false)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "deepseek-harness/0.3.0-rc.4 (+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/web")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for i := 0; i < 2; i++ {
+		if code := post(); code != 200 {
+			t.Fatalf("request %d: %d", i, code)
+		}
+	}
+	if v := reg.Get("dsh"); v.Requests != 2 || v.Name != "DeepSeek Harness" {
+		t.Fatalf("session: %+v", v)
+	}
+	reg.SetPausePeak("dsh", true)
+	before := f.count()
+	if code := post(); code != 429 || f.count() != before {
+		t.Fatalf("paused DSH: %d, provider calls %d → %d", code, before, f.count())
+	}
+}
+
+func TestDSHSessionNames(t *testing.T) {
+	if id, title := dshSession("user-1", "dsh on i5"); id != "dsh-user-1" || title != "DeepSeek Harness on i5" {
+		t.Fatalf("%q %q", id, title)
+	}
+	if id, title := dshSession("user-2", "laptop key"); id != "dsh-user-2" || title != "DeepSeek Harness (laptop key)" {
+		t.Fatalf("%q %q", id, title)
+	}
+}

@@ -97,7 +97,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// opencode session (Sessions page, peak-hour pause, title capture).
 	var sc *sessionCtx
 	if rec.ReplayID == "" {
-		sc = s.newSessionCtx(r, body)
+		sc = s.newSessionCtx(r, body, rec.UserID, rec.UserName)
 	}
 	// Session attribution and the stream flag are set before any early return
 	// below, so rejected requests (context overflow, proxy token, cache guard)

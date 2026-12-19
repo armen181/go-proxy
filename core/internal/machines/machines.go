@@ -119,6 +119,10 @@ type Service struct {
 
 	// grants is the temporary SSH access given to MCP keys.
 	grants *grantStore
+
+	// tunnels are the SSH connections used for dsh web UIs (dshtunnel.go),
+	// guarded by mu.
+	tunnels map[string]*dshTunnel
 }
 
 // New returns a Service over the live config.
@@ -512,6 +516,14 @@ func (s *Service) dshStatus(ctx context.Context, m config.Machine, st Status) St
 	return st
 }
 
+// lastStatus is the stored status of a PC (from its last check).
+func (s *Service) lastStatus(id string) (Status, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.status[id]
+	return st, ok
+}
+
 // Rename changes the display name.
 func (s *Service) Rename(id, name string) error {
 	name = strings.TrimSpace(name)
@@ -549,6 +561,7 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 	if err := s.dshRevoke(m); err != nil {
 		return err
 	}
+	s.CloseDSHTunnel(id)
 	if _, err := s.live.Update(func(c *config.Config) error {
 		kept := c.Machines[:0]
 		for _, x := range c.Machines {

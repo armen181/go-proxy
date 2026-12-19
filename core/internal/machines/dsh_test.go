@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -416,10 +418,15 @@ func TestDSHProviderAndDefault(t *testing.T) {
 		{ID: "glm-5.1", Context: 200000},
 		{ID: "deepseek-v4.1-flash", Name: "DeepSeek V4.1 Flash", Context: 1000000, Vision: true, Efforts: []string{"high"}},
 	}
-	p := dshProviderFor("http://h:4880/v1", models)
+	models[1].Output = 65536
+	p := dshProviderFor("http://h:4880/v1", models, 600)
 	if p.Models[0].ReasoningEfforts != nil || p.Models[1].ReasoningEfforts["high"] != "high" || len(p.Models[1].Input) != 2 ||
-		p.Compat.SupportsReasoningEffort == nil || *p.Compat.SupportsDeveloperRole {
+		p.Compat.SupportsReasoningEffort == nil || *p.Compat.SupportsDeveloperRole || *p.Compat.SupportsStore {
 		t.Fatalf("%+v", p)
+	}
+	// The real output limit, and the PC's wait for the first answer.
+	if p.Models[1].MaxTokens != 65536 || p.Models[0].MaxTokens != 0 || p.TimeoutMs != 600000 {
+		t.Fatalf("maxTokens %d/%d, timeoutMs %d", p.Models[0].MaxTokens, p.Models[1].MaxTokens, p.TimeoutMs)
 	}
 	if d := dshDefaultFor("", models); d.Model != DefaultOpencodeModel || d.ReasoningEffort != "high" {
 		t.Fatalf("default %+v", d)
@@ -590,5 +597,63 @@ func TestDSHServiceScriptWaitsForLaunchdBootout(t *testing.T) {
 	boot, wait, load := strings.Index(s, "launchctl bootout"), strings.Index(s, "while launchctl print"), strings.Index(s, "launchctl bootstrap")
 	if boot < 0 || wait < boot || load < wait {
 		t.Fatal("no wait between bootout and bootstrap")
+	}
+}
+
+// GoProxy reaches the web UI over its SSH connection to the PC (Open DSH
+// through GoProxy), at the address the PC's status names.
+func TestDSHDialThroughSSH(t *testing.T) {
+	af := newDSHFixture(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("hello from the web UI"))
+			_ = c.Close()
+		}
+	}()
+	af.svc.mu.Lock()
+	af.svc.status[af.machineID] = Status{Online: true, DSHListen: ln.Addr().String()}
+	af.svc.mu.Unlock()
+	target, err := af.svc.DSHTarget(context.Background(), af.machineID)
+	if err != nil || target != ln.Addr().String() {
+		t.Fatalf("target %q, %v", target, err)
+	}
+	for i := 0; i < 2; i++ { // the second dial reuses the SSH connection
+		conn, err := af.svc.DSHDial(context.Background(), af.machineID, target)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		b, _ := io.ReadAll(conn)
+		_ = conn.Close()
+		if string(b) != "hello from the web UI" {
+			t.Fatalf("read %q", b)
+		}
+	}
+	af.svc.CloseDSHTunnel(af.machineID)
+	if _, err := af.svc.DSHDial(context.Background(), af.machineID, target); err != nil {
+		t.Fatalf("dial after close: %v", err)
+	}
+}
+
+// Saving the PC's wait for the first answer reaches a connected dsh.
+func TestDSHFollowsHeaderTimeout(t *testing.T) {
+	af := newDSHFixture(t)
+	setUpDSH(t, af)
+	if err := af.svc.updateMachine(af.machineID, func(m *config.Machine) { m.HeaderTimeoutSec = 900 }); err != nil {
+		t.Fatal(err)
+	}
+	if job := af.run(t, ActionHeaderTimeout, ActionParams{}); !job.OK {
+		t.Fatalf("header timeout: %s\n%s", job.Error, strings.Join(job.Lines, "\n"))
+	}
+	if patch := af.readHome(t, ".dsh/cordis.patch.yml"); !strings.Contains(patch, "timeoutMs: 900000") || !strings.Contains(patch, "supportsStore: false") {
+		t.Fatalf("patch:\n%s", patch)
 	}
 }

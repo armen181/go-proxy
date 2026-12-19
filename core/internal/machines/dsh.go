@@ -284,19 +284,23 @@ func dshKeyScript(key string) (string, error) {
 }
 
 // dshProviderFor builds GoProxy's provider route for dsh from the models
-// GoProxy offers the PC.
-func dshProviderFor(baseURL string, models []console.Model) dshProvider {
+// GoProxy offers the PC. headerTimeoutSec is the PC's wait for the first
+// answer (the opencode setting; 0 leaves dsh's own).
+func dshProviderFor(baseURL string, models []console.Model, headerTimeoutSec int) dshProvider {
 	no, yes := false, true
 	p := dshProvider{
-		DisplayName:         "GoProxy",
-		API:                 "openai-completions",
-		BaseURL:             baseURL,
-		APIKeyEnv:           dshKeyEnv,
-		Compat:              &dshCompat{SupportsDeveloperRole: &no},
+		DisplayName: "GoProxy",
+		API:         "openai-completions",
+		BaseURL:     baseURL,
+		APIKeyEnv:   dshKeyEnv,
+		// GoProxy's providers do not keep OpenAI "store" requests, and the
+		// system prompt goes as "system".
+		Compat:              &dshCompat{SupportsStore: &no, SupportsDeveloperRole: &no},
+		TimeoutMs:           headerTimeoutSec * 1000,
 		StreamIdleTimeoutMs: dshStreamIdleMs,
 	}
 	for _, m := range models {
-		dm := dshModel{ID: m.ID, ContextWindow: m.Context, Input: []string{"text"}}
+		dm := dshModel{ID: m.ID, ContextWindow: m.Context, MaxTokens: m.Output, Input: []string{"text"}}
 		if m.Name != "" && m.Name != m.ID {
 			dm.Name = m.Name
 		}
@@ -536,7 +540,8 @@ func (s *Service) dshWritePatch(ctx context.Context, c *sshx.Client, m config.Ma
 		return err
 	}
 	def := dshDefaultFor(wantDefault, models)
-	patch, err := editDSHPatch(files["cordis.patch.yml"], dshProviderFor(strings.TrimSuffix(server, "/console")+"/v1", models), def)
+	wait := config.PCHeaderTimeoutSec(s.live.Get().Settings.Opencode, m)
+	patch, err := editDSHPatch(files["cordis.patch.yml"], dshProviderFor(strings.TrimSuffix(server, "/console")+"/v1", models, wait), def)
 	if err != nil {
 		return err
 	}
@@ -635,6 +640,7 @@ func (s *Service) dshUserTaken(uid, self string) bool {
 
 // dshStartService writes and restarts the web UI service.
 func (s *Service) dshStartService(ctx context.Context, c *sshx.Client, m config.Machine, l dshListen, emit func(string)) error {
+	s.CloseDSHTunnel(m.ID)
 	script, err := dshServiceScript(l, dshTrustedHost(m))
 	if err != nil {
 		return err
@@ -788,6 +794,7 @@ func (s *Service) dshDisconnect(ctx context.Context, m config.Machine, emit func
 	if err := runOK(ctx, c, dshStopSh, "could not stop the web UI"); err != nil {
 		return err
 	}
+	s.CloseDSHTunnel(m.ID)
 	emit("Stopped the web UI service")
 	script, _ := dshKeyScript("")
 	if err := runOK(ctx, c, script, "could not remove the key from ~/.dsh/.env"); err != nil {
