@@ -386,8 +386,8 @@ func TestDSHSetupInstalls(t *testing.T) {
 
 func TestDSHStatusParse(t *testing.T) {
 	sha := strings.Repeat("a", 64)
-	st := ParseStatus([]byte("dsh_version=0.3.0-rc.4\ndsh_node=24.24.0\ndsh_service=active\ndsh_listen=192.168.5.137:3080\ndsh_key_sha=" + sha + "\n"))
-	if st.DSHVersion != "0.3.0-rc.4" || st.DSHNode != "24.24.0" || st.DSHService != "active" || st.DSHListen != "192.168.5.137:3080" || st.dshKeySHA != sha {
+	st := ParseStatus([]byte("dsh_version=0.3.0-rc.4\ndsh_node=24.24.0\ndsh_service=active\ndsh_listen=10.20.30.40:3080\ndsh_key_sha=" + sha + "\n"))
+	if st.DSHVersion != "0.3.0-rc.4" || st.DSHNode != "24.24.0" || st.DSHService != "active" || st.DSHListen != "10.20.30.40:3080" || st.dshKeySHA != sha {
 		t.Fatalf("%+v", st)
 	}
 	bad := ParseStatus([]byte("dsh_version=$(rm -rf)\ndsh_service=weird\ndsh_listen=nope\ndsh_key_sha=short\n"))
@@ -401,11 +401,11 @@ func TestDSHServiceScriptRefusesBadInput(t *testing.T) {
 	if _, err := dshServiceScript(dshListen{Host: "0.0.0.0; rm -rf ~", Port: 3080}, ""); err == nil {
 		t.Fatal("a non-IP host was accepted")
 	}
-	if _, err := dshServiceScript(dshListen{Host: "192.168.5.137", Port: 3080}, "pc'name"); err == nil {
+	if _, err := dshServiceScript(dshListen{Host: "10.20.30.40", Port: 3080}, "pc'name"); err == nil {
 		t.Fatal("a bad host name was accepted")
 	}
-	s, err := dshServiceScript(dshListen{Host: "192.168.5.137", Port: 3080}, "i5.local")
-	if err != nil || !strings.Contains(s, "--trusted-host i5.local") || !strings.Contains(s, "2&gt;&amp;1") {
+	s, err := dshServiceScript(dshListen{Host: "10.20.30.40", Port: 3080}, "pc1.local")
+	if err != nil || !strings.Contains(s, "--trusted-host pc1.local") || !strings.Contains(s, "2&gt;&amp;1") {
 		t.Fatalf("err %v; script misses the trusted host or the escaped plist command", err)
 	}
 	if _, err := dshKeyScript("abc'; rm -rf ~"); err == nil {
@@ -590,7 +590,7 @@ func TestDSHLoginLinkMustMatchListen(t *testing.T) {
 
 // Review 7: on macOS the old agent must be gone before it is loaded again.
 func TestDSHServiceScriptWaitsForLaunchdBootout(t *testing.T) {
-	s, err := dshServiceScript(dshListen{Host: "192.168.5.137", Port: 3080}, "")
+	s, err := dshServiceScript(dshListen{Host: "10.20.30.40", Port: 3080}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
