@@ -757,3 +757,29 @@ func TestDSHTunnelClosesWhenIdle(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// Setup writes GoProxy's quota plugin to the PC and turns it on with the
+// absolute path of its index.js; Disconnect takes both away.
+func TestDSHSetupInstallsQuotaPlugin(t *testing.T) {
+	af := newDSHFixture(t)
+	setUpDSH(t, af)
+	for _, name := range dshPluginFiles {
+		want, _ := dshPluginFS.ReadFile("dshplugin/" + name)
+		if got := af.readHome(t, dshPluginDir+"/"+name); got != string(want) {
+			t.Fatalf("%s on the PC differs from GoProxy's", name)
+		}
+	}
+	patch := af.readHome(t, ".dsh/cordis.patch.yml")
+	if !strings.Contains(patch, "id: goproxy-dsh-quota") || !strings.Contains(patch, "name: "+af.srv.Home+"/"+dshPluginDir+"/index.js") {
+		t.Fatalf("plugin row:\n%s", patch)
+	}
+	if job := af.run(t, ActionDSHDisconnect, ActionParams{}); !job.OK {
+		t.Fatalf("disconnect: %s", job.Error)
+	}
+	if patch := af.readHome(t, ".dsh/cordis.patch.yml"); strings.Contains(patch, "goproxy-dsh-quota") {
+		t.Fatalf("plugin row left:\n%s", patch)
+	}
+	if _, err := os.Stat(af.home(dshPluginDir)); !os.IsNotExist(err) {
+		t.Fatalf("plugin folder left: %v", err)
+	}
+}

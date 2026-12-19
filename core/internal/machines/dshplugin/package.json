@@ -1,0 +1,17 @@
+{
+  "name": "goproxy-dsh-quota",
+  "version": "1.0.0",
+  "description": "GoProxy's quota in DeepSeek Harness's composer bar. Written by GoProxy (Remote PCs); GoProxy rewrites this folder.",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-renderer"]
+    }
+  }
+}

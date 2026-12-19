@@ -518,6 +518,9 @@ func (s *Service) dshSetup(ctx context.Context, m config.Machine, p ActionParams
 	if err := s.dshWriteMCP(ctx, c, pcIP, p, emit); err != nil {
 		return err
 	}
+	if err := s.dshInstallPlugin(ctx, c, emit); err != nil {
+		return err
+	}
 
 	emit("Step 3 of 4: starting the web UI")
 	l := dshListenFor(m, pcIP)
@@ -797,9 +800,20 @@ func (s *Service) dshUpdate(ctx context.Context, m config.Machine, emit func(str
 		return err
 	}
 	st, err := s.readStatus(ctx, c)
-	if err != nil || st.DSHListen == "" {
-		s.Check(ctx, m.ID)
+	if err != nil {
 		return err
+	}
+	if reg := s.opencodeDeps().Users; reg != nil && m.DSHUserID != "" && st.dshKeySHA != "" {
+		if u, ok := reg.Get(m.DSHUserID); ok && u.TokenHash == st.dshKeySHA {
+			// This GoProxy's plugin, for this GoProxy's gateway.
+			if err := s.dshInstallPlugin(ctx, c, emit); err != nil {
+				return err
+			}
+		}
+	}
+	if st.DSHListen == "" {
+		s.Check(ctx, m.ID)
+		return nil
 	}
 	emit("Restarting the web UI")
 	return s.dshRestartOn(ctx, c, m, emit)
@@ -859,6 +873,9 @@ func (s *Service) dshDisconnect(ctx context.Context, m config.Machine, emit func
 	}
 	s.CloseDSHTunnel(m.ID)
 	emit("Stopped the web UI service")
+	if err := runOK(ctx, c, dshRemovePluginSh, "could not remove GoProxy's DSH plugin"); err != nil {
+		return err
+	}
 	for _, name := range []string{dshKeyEnv, dshMCPKeyEnv} {
 		script, _ := dshEnvScript(name, "")
 		if err := runOK(ctx, c, script, "could not remove the key from ~/.dsh/.env"); err != nil {

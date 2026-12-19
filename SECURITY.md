@@ -188,6 +188,12 @@ Device tokens have the same access as a web session, except:
   and keeps DSH's cookies: the browser gets neither, and DSH gets no browser
   cookie or Authorization header. Service-Worker-Allowed and Clear-Site-Data
   from the PC are dropped. The Host and Origin guard covers the gateway too.
+- **DSH's quota plugin.** Set up DSH writes GoProxy's plugin to
+  `~/.local/share/goproxy/dsh/plugin` and loads it with an `insert` row; it runs
+  in DSH's page and only reads `goproxy/quota.json` from the DSH gateway (pool
+  percentages, reset times, account names, states and bench times; no key, no
+  provider reading). GoProxy answers that path itself, behind the gateway
+  cookie; it never reaches the PC.
 - **DSH's MCP key.** With PCs ticked, Set up DSH makes an MCP key for dsh on
   that PC, under the same rules as Setup OpenCode's. It is written only to
   `~/.dsh/.env` (mode 600); DSH's settings refer to it by name.

@@ -21,7 +21,76 @@ const (
 	dshMCPEntry    = "mcp-manager"
 	dshMCPServerID = "goproxy-pcs"
 	dshMCPKeyEnv   = "GOPROXY_MCP_KEY"
+	// dshPluginID is the insert row of GoProxy's quota plugin (dshplugin/).
+	dshPluginID = "goproxy-dsh-quota"
 )
+
+// pluginRows returns the list entry's insert rows when it is an insert entry.
+func pluginRows(e *yaml.Node) *yaml.Node {
+	if e.Kind != yaml.MappingNode {
+		return nil
+	}
+	rows := mapValue(e, "insert")
+	if rows == nil || rows.Kind != yaml.SequenceNode {
+		return nil
+	}
+	return rows
+}
+
+// dropPluginRow removes GoProxy's plugin row from the list (and an insert
+// entry it leaves empty); it reports whether there was one.
+func dropPluginRow(list *yaml.Node) bool {
+	found := false
+	kept := list.Content[:0]
+	for _, e := range list.Content {
+		if rows := pluginRows(e); rows != nil {
+			others := rows.Content[:0]
+			for _, r := range rows.Content {
+				if r.Kind == yaml.MappingNode {
+					if id := mapValue(r, "id"); id != nil && id.Value == dshPluginID {
+						found = true
+						continue
+					}
+				}
+				others = append(others, r)
+			}
+			rows.Content = others
+			if len(rows.Content) == 0 && len(e.Content) == 2 {
+				continue // the insert entry held only GoProxy's row
+			}
+		}
+		kept = append(kept, e)
+	}
+	list.Content = kept
+	return found
+}
+
+// editDSHPlugin turns GoProxy's quota plugin on (index is the absolute path
+// of its index.js on the PC) or, with index "", off. Other insert rows, the
+// owner's plugins, stay.
+func editDSHPlugin(src []byte, index string) (out []byte, changed bool, err error) {
+	patch, err := parseDSHPatch(src)
+	if err != nil {
+		return nil, false, err
+	}
+	had := dropPluginRow(patch.list)
+	if index == "" {
+		if !had {
+			return src, false, nil
+		}
+		out, err = patch.encode()
+		return out, err == nil, err
+	}
+	str := func(s string) *yaml.Node { return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: s} }
+	row := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapValue(row, "id", str(dshPluginID))
+	setMapValue(row, "name", str(index))
+	e := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapValue(e, "insert", &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{row}})
+	patch.list.Content = append(patch.list.Content, e)
+	out, err = patch.encode()
+	return out, err == nil, err
+}
 
 // dshMCPServer is GoProxy's Remote PCs MCP server in dsh's MCP manager. The
 // manager's entries are flat: every field is written. The key comes from
@@ -317,6 +386,9 @@ func removeDSHPatch(src []byte) (out []byte, changed bool, err error) {
 		return nil, false, err
 	}
 	list := patch.list
+	if dropPluginRow(list) {
+		changed = true
+	}
 	for _, e := range list.Content {
 		if e.Kind != yaml.MappingNode {
 			continue

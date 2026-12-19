@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,10 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/quota"
+	"github.com/goproxy/goproxy-core/internal/upstream"
 
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/machines"
@@ -111,7 +116,22 @@ func newDSHProxyFixture(t *testing.T) *dshProxyFixture {
 	cfg.Machines = []config.Machine{{ID: "pc1", Name: "i5", Host: "127.0.0.1", Port: 22, User: "u"}, {ID: "pc2", Name: "other", Host: "127.0.0.1", Port: 22, User: "u"}}
 	live := config.NewLiveConfig(cfg)
 	ms := machines.New(machines.Options{Live: live, Comment: "goproxy@test"})
-	srv := New(Options{Token: testToken, Live: live, Machines: ms, Version: "test"})
+	cfg.Accounts = []config.Account{
+		{ID: "a1", Name: "Work", Key: "sk-test-a1", Enabled: true, Provider: config.ProviderOpenCode},
+		{ID: "a2", Name: "akna", Key: "sk-test-a2", Enabled: true, Provider: config.ProviderOpenCode},
+	}
+	reg := accounts.NewRegistry(upstream.New("http://127.0.0.1:1"), nil)
+	reg.ApplyConfig(cfg)
+	soon := time.Now().Add(2 * time.Hour)
+	reg.ApplyUsage("a1", quota.Usage{
+		Rolling: quota.Window{Status: "ok", Percent: 40, ResetsAt: soon},
+		Weekly:  quota.Window{Status: "ok", Percent: 60, ResetsAt: soon.Add(48 * time.Hour)},
+	})
+	reg.ApplyUsage("a2", quota.Usage{
+		Rolling: quota.Window{Status: "ok", Percent: 20, ResetsAt: soon},
+		Weekly:  quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: soon.Add(72 * time.Hour)},
+	})
+	srv := New(Options{Token: testToken, Live: live, Machines: ms, Registry: reg, Version: "test"})
 	clk := &fakeClock{t: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)}
 	srv.sessions.clock = clk.Now
 	f := &dshProxyFixture{termFixture: &termFixture{live: live, clock: clk, svc: ms}, srv: srv, dsh: newFakeDSH(t)}
@@ -350,5 +370,53 @@ func TestDSHProxyDoesNotKeepLoginAlive(t *testing.T) {
 	f.clock.Advance(2 * time.Minute) // idle since the last GoProxy use
 	if code, _ := get(t, b, f.gw.URL+"/pc/pc1/dsh/"); code != http.StatusUnauthorized {
 		t.Fatalf("after the login went idle = %d, want 401", code)
+	}
+}
+
+// GoProxy's DSH plugin reads the quota from the gateway, behind the same
+// cookie; GoProxy answers it itself (the PC never sees the path).
+func TestDSHProxyServesQuota(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	session := f.passwordLogin(t)
+	b := browser(t)
+	if code, _ := get(t, b, f.open(t, "pc1", session)); code != http.StatusOK {
+		t.Fatalf("open = %d", code)
+	}
+	before := len(f.dsh.seen)
+	resp, err := b.Get(f.gw.URL + "/pc/pc1/dsh/goproxy/quota.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var q struct {
+		Pool map[string]struct {
+			Percent  float64 `json:"percent"`
+			Limited  bool    `json:"limited"`
+			ResetsAt string  `json:"resetsAt"`
+		} `json:"pool"`
+		Accounts []struct {
+			Name, State, BenchedUntil string
+		} `json:"accounts"`
+		Dashboard string `json:"dashboard"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&q) != nil {
+		t.Fatalf("quota = %d", resp.StatusCode)
+	}
+	if len(f.dsh.seen) != before {
+		t.Fatal("the quota request went to the PC")
+	}
+	// akna's 7-day window is full, so it is benched: none of its windows can
+	// be used, and the pool counts them as used (as opencode's usage does).
+	if r := q.Pool["rolling"]; r.Percent != 70 || r.Limited || r.ResetsAt == "" {
+		t.Fatalf("rolling %+v, want 70%% (40 and a benched 100)", r)
+	}
+	if w := q.Pool["weekly"]; w.Percent != 80 || w.Limited {
+		t.Fatalf("weekly %+v, want 80%%, not full (one account left)", w)
+	}
+	if len(q.Accounts) != 2 || !strings.HasSuffix(q.Dashboard, "/#/dashboard") {
+		t.Fatalf("accounts %+v dashboard %q", q.Accounts, q.Dashboard)
+	}
+	if code, _ := get(t, browser(t), f.gw.URL+"/pc/pc1/dsh/goproxy/quota.json"); code != http.StatusUnauthorized {
+		t.Fatalf("without GoProxy's cookie = %d, want 401", code)
 	}
 }

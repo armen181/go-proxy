@@ -3091,7 +3091,7 @@
     var st = v.status || {};
     if (machineNeedsKey(v)) return 'Confirm this PC first';
     if (!st.online) return 'The PC is offline';
-    if (st.dshService !== 'active') return 'The DSH web UI is not running: use Set up DSH or Restart web UI';
+    if (st.dshService !== 'active') return st.dshConnected ? 'The DSH web UI is not running: use Set up DSH' : 'DSH is not connected to GoProxy yet: use Connect to GoProxy';
     return '';
   }
 
@@ -3109,6 +3109,16 @@
   // admin password again after 10 minutes) and signs in to DSH itself, so the
   // browser never sees DSH's token. Server: core/internal/admin/dshproxy.go.
   function openDSH(v) {
+    var st = v.status || {};
+    if (st.dshVersion && !st.dshConnected) {
+      confirmDialog('DSH on ' + v.name + ' is not connected to GoProxy: it has no GoProxy models, no GoProxy key and no GoProxy quota. Connect it now? This takes a few seconds; then press Open DSH again.', {
+        title: 'Connect DSH to GoProxy',
+        confirmLabel: 'Connect to GoProxy'
+      }).then(function (ok) {
+        if (ok) startDSHSetupJob(v, ($('#mach-dsh-port', viewEl) && dshParams(v)) || {});
+      });
+      return;
+    }
     machineRecheck(v, '/dsh/open', 'Open DSH on ' + v.name, function (res) {
       if (!res || !res.url) return;
       var w = window.open(res.url, '_blank');
@@ -3155,17 +3165,23 @@
     }
     var ready = installed && st.dshConnected && st.dshService === 'active';
     var dis = up ? '' : ' disabled';
+    // Installed but not connected (for example after Disconnect, or a
+    // Restart without setup): the main button says what it does.
+    var needsConnect = installed && !st.dshConnected && !!st.online;
+    var mainLabel = needsConnect ? 'Connect to GoProxy' : 'Set up DSH';
+    var warn = needsConnect ? '<div class="machine-alert"><strong>DSH is not connected to GoProxy.</strong>' +
+      '<div>It has no GoProxy models, key or quota. Connect to GoProxy gives it all three and restarts its web UI.</div></div>' : '';
     return '<section class="card machine-section" id="mach-dsh"><div class="card-header"><h3>DeepSeek Harness (DSH) ' +
       '<span class="badge badge-amber" title="DeepSeek says its settings may change between versions">preview</span></h3></div>' +
-      '<p class="machine-state">' + escapeHtml(machDSHLine(v)) + '</p>' +
-      '<p class="setting-note">Set up DSH installs DeepSeek Harness with its own Node in your user folder on the PC (about 1.1 GB; no sudo, other programs stay as they are), connects it to GoProxy with its own key, makes a GoProxy model its default (the Models list above applies to it too) and runs its web UI, also after a reboot.</p>' +
+      '<p class="machine-state">' + escapeHtml(machDSHLine(v)) + '</p>' + warn +
+      '<p class="setting-note">Set up DSH installs DeepSeek Harness with its own Node in your user folder on the PC (about 1.1 GB; no sudo, other programs stay as they are), connects it to GoProxy with its own key, makes a GoProxy model its default (the Models list above applies to it too), adds GoProxy\'s quota to DSH\'s composer bar and runs its web UI, also after a reboot.</p>' +
       '<label class="sess-switch machine-switch"><span class="switch"><input type="checkbox" id="mach-dsh-lan"' +
       (v.dshLocalOnly ? '' : ' checked') + dis + ' aria-label="Web UI reachable from the local network"><span class="track"></span></span>' +
       '<span>Web UI reachable from the local network</span></label>' +
       machineField('mach-dsh-port', 'Web UI port', 'number', String(v.dshPort || DSH_PORT), '') +
       dshMCPHTML(v) +
       '<div class="machine-dlg-err" id="mach-dsh-err" hidden></div>' +
-      '<div class="machine-btns">' + btn('mach-dsh-setup', 'Set up DSH', up, ready ? '' : 'btn-primary') +
+      '<div class="machine-btns">' + btn('mach-dsh-setup', mainLabel, up, ready ? '' : 'btn-primary') +
       machOpenDSHHTML(v, 'btn btn-sm') + '</div>' +
       '<details class="machine-more"' + (mach.dshMoreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' +
       btn('mach-dsh-copy', 'Copy login link', !!st.online && !machineNeedsKey(v) && st.dshService === 'active') +

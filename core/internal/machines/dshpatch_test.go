@@ -198,3 +198,40 @@ func TestDSHPatchKeepsCommentOnlyFileAndRefusesDocuments(t *testing.T) {
 		t.Fatal("a file with two documents was accepted")
 	}
 }
+
+// The quota plugin is one insert row of the home patch; the owner's own
+// insert rows (other plugins) stay, also in the same insert entry.
+func TestDSHPatchPluginRow(t *testing.T) {
+	src := []byte("- insert:\n    - id: web-search-acme\n      name: '@example/dsh-web-search-acme'\n- id: ui-theme\n  config:\n    theme: dark\n")
+	out, changed, err := editDSHPlugin(src, "/home/u/.local/share/goproxy/dsh/plugin/index.js")
+	if err != nil || !changed {
+		t.Fatalf("add: changed=%v err=%v", changed, err)
+	}
+	s := string(out)
+	for _, want := range []string{"id: goproxy-dsh-quota", "name: /home/u/.local/share/goproxy/dsh/plugin/index.js", "web-search-acme", "theme: dark"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("after add, %q missing:\n%s", want, s)
+		}
+	}
+	// Again with another path: replaced, not added twice.
+	out, _, err = editDSHPlugin(out, "/home/v/.local/share/goproxy/dsh/plugin/index.js")
+	if err != nil || strings.Count(string(out), "goproxy-dsh-quota") != 1 || !strings.Contains(string(out), "/home/v/") {
+		t.Fatalf("replace: %v\n%s", err, out)
+	}
+	// Removed: the owner's rows stay.
+	out, changed, err = editDSHPlugin(out, "")
+	if err != nil || !changed || strings.Contains(string(out), "goproxy-dsh-quota") || !strings.Contains(string(out), "web-search-acme") || !strings.Contains(string(out), "theme: dark") {
+		t.Fatalf("remove: changed=%v err=%v\n%s", changed, err, out)
+	}
+	// Our row alone in its insert entry: the entry goes with it.
+	only, _, _ := editDSHPlugin(nil, "/p/index.js")
+	gone, _, _ := editDSHPlugin(only, "")
+	if strings.Contains(string(gone), "insert") {
+		t.Fatalf("empty insert entry left:\n%s", gone)
+	}
+	// removeDSHPatch (Disconnect) takes it out too.
+	out, changed, err = removeDSHPatch(only)
+	if err != nil || !changed || strings.Contains(string(out), "goproxy-dsh-quota") {
+		t.Fatalf("disconnect: changed=%v err=%v\n%s", changed, err, out)
+	}
+}

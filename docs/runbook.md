@@ -527,6 +527,21 @@ for those PCs and GoProxy's MCP server as `goproxy-pcs` in its MCP servers
 again after 10 minutes; untick all to take it away. Disconnect and removing
 the PC delete the key (removing a PC also deletes opencode's key of that PC).
 
+**GoProxy's quota in DSH:** Set up DSH also installs a small plugin
+(`~/.local/share/goproxy/dsh/plugin`, an `insert` row in
+`~/.dsh/cordis.patch.yml`) that puts **GoProxy · 5h …% · 7d …%** into DSH's
+composer bar, next to DSH's own activity and usage (they show once a chat has a
+turn). Clicking it shows each window with its reset time, the accounts (benched
+ones with the time they are back) and a link to the GoProxy dashboard. The
+numbers are GoProxy's pool meters, the same as opencode gets; a benched account
+counts as used. They come from `goproxy/quota.json` on the DSH gateway, so the
+plugin shows them when DSH is opened with Open DSH; opened directly it shows
+"GoProxy" only. Disconnect removes the plugin; Update DSH rewrites it.
+
+**Not connected:** when DSH is installed but not connected (after Disconnect,
+or after Restart web UI without setup), the main button reads **Connect to
+GoProxy** and a warning says what is missing; Open DSH offers to connect first.
+
 **What GoProxy sends DSH:** the PC's Models list (or all models) with each
 model's context size, real output limit (without it DSH asks for 128000
 tokens on every request), image input and reasoning levels; `store` off; the

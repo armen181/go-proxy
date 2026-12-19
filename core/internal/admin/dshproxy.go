@@ -26,6 +26,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/netguard"
+	"github.com/goproxy/goproxy-core/internal/usagepool"
 )
 
 const (
@@ -232,6 +233,11 @@ func (s *Server) handleDSHProxy(w http.ResponseWriter, r *http.Request) {
 			"This page needs a fresh start from GoProxy: open the PC's page there and press Open DSH.", id)
 		return
 	}
+	// GoProxy's own answer for its DSH plugin; never sent to the PC.
+	if strings.TrimPrefix(r.URL.Path, prefix) == dshQuotaPath {
+		s.serveDSHQuota(w, r)
+		return
+	}
 	ps.mu.Lock()
 	rp := ps.rp
 	ps.mu.Unlock()
@@ -259,6 +265,70 @@ func (s *Server) handleDSHProxy(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	rp.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// dshQuotaPath is where GoProxy's DSH plugin reads the quota, under the PC's
+// gateway path (core/internal/machines/dshplugin/client.js).
+const dshQuotaPath = "/goproxy/quota.json"
+
+// serveDSHQuota answers the quota plugin: the pool meters of the enabled
+// accounts (as for opencode's usage), each account's state and bench, and a
+// link to the dashboard. No key or reading of a provider goes out.
+func (s *Server) serveDSHQuota(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	now := time.Now()
+	var windows []usagepool.AccountWindows
+	accts := []map[string]any{}
+	if s.opts.Registry != nil {
+		for _, a := range s.opts.Registry.List() {
+			if !a.Enabled {
+				continue
+			}
+			windows = append(windows, usagepool.FromAccount(a, now))
+			row := map[string]any{"name": a.Name, "provider": string(a.Provider), "state": string(a.State)}
+			if a.CooldownUntil.After(now) {
+				row["benchedUntil"] = a.CooldownUntil.UTC().Format(time.RFC3339)
+				if a.CooldownReason != "" {
+					row["reason"] = a.CooldownReason
+				}
+			}
+			accts = append(accts, row)
+		}
+	}
+	m := usagepool.Pool(windows, now)
+	pool := map[string]any{}
+	for _, x := range []struct {
+		key string
+		m   usagepool.Meter
+	}{{"rolling", m.Rolling}, {"weekly", m.Weekly}, {"monthly", m.Monthly}} {
+		if !x.m.Present {
+			continue
+		}
+		e := map[string]any{"percent": x.m.Percent, "limited": x.m.Limited}
+		if !x.m.ResetsAt.IsZero() {
+			e["resetsAt"] = x.m.ResetsAt.UTC().Format(time.RFC3339)
+		}
+		pool[x.key] = e
+	}
+	out := map[string]any{"pool": pool, "accounts": accts, "updated": now.UTC().Format(time.RFC3339)}
+	if s.opts.Live != nil {
+		if port := s.opts.Live.Get().Settings.AdminPort; port > 0 {
+			host := r.Host
+			if h, _, err := net.SplitHostPort(r.Host); err == nil {
+				host = h
+			}
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			out["dashboard"] = scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/#/dashboard"
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, out)
 }
 
 // dshLoginWatch is how often an open websocket checks its GoProxy login.
