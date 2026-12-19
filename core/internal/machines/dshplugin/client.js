@@ -41,7 +41,7 @@ function meters(d){
   ["rolling","weekly","monthly"].forEach(function(k){var m=pool[k];if(m&&typeof m==="object")out.push({key:k,m:m})});
   return out;
 }
-var pillBase={display:"inline-flex",alignItems:"center",gap:"4px",fontSize:"12px",lineHeight:"18px",padding:"0 8px",borderRadius:"999px",border:"none",cursor:"pointer",font:"inherit",whiteSpace:"nowrap"};
+var pillBase={display:"inline-flex",alignItems:"center",gap:"4px",fontFamily:"inherit",fontSize:"12px",lineHeight:"18px",padding:"0 8px",borderRadius:"999px",border:"none",cursor:"pointer",whiteSpace:"nowrap"};
 function Bar(p){
   return h("span",{style:{display:"block",height:"4px",borderRadius:"2px",background:"rgba(127,127,127,.25)",overflow:"hidden",margin:"3px 0 2px"}},
     h("span",{style:{display:"block",height:"100%",width:Math.max(0,Math.min(100,num(p.percent)))+"%",background:color(num(p.percent),p.limited)}}));
