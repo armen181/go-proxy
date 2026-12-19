@@ -550,6 +550,13 @@ type Machine struct {
 	// HeaderTimeoutSec is how long opencode on this PC waits for the first
 	// answer; 0 follows the general setting (see PCHeaderTimeoutSec).
 	HeaderTimeoutSec int `json:"headerTimeoutSec,omitempty"`
+	// DSHUserID is the GoProxy user that DeepSeek Harness (dsh) on this PC
+	// uses; its key is written to the PC's ~/.dsh/.env.
+	DSHUserID string `json:"dshUserID,omitempty"`
+	// DSHPort is the port of dsh's web UI (0 = 3080). DSHLocalOnly binds it to
+	// 127.0.0.1 instead of the PC's local-network address.
+	DSHPort      int  `json:"dshPort,omitempty"`
+	DSHLocalOnly bool `json:"dshLocalOnly,omitempty"`
 }
 
 // SSHIdentity is GoProxy's own SSH key, used to log in to remote PCs.
