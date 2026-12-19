@@ -484,7 +484,12 @@ section next to opencode.
 4. Waits for DSH's login line and checks that the web UI answers.
 
 **Open DSH** (on the PC page and in the PC list) asks GoProxy for the login link
-and opens it; the browser then stays signed in for 30 days. The link holds a
+and opens it in a new tab. DSH's sign-in cookie is `SameSite=Strict`, so a tab
+opened from GoProxy's page may ask "Connect to this Host": press Reload (F5)
+there once and DSH is signed in (the browser then stays signed in for 30 days).
+**Copy login link** (single steps) is for a browser on another device: a link
+typed or pasted into the address bar signs in at once, and so does a link an app
+opens directly. The link holds a
 token that DSH makes new at each start of the web UI. It is read from the PC on
 each click, never stored, logged or shown, and needs the admin password again
 after 10 minutes, as the terminal does.

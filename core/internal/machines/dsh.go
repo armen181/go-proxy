@@ -120,7 +120,12 @@ fi
 echo "Installing DeepSeek Harness with npm (this takes a few minutes)"
 PATH="$GP_D/node/bin:$PATH" "$GP_D/node/bin/npm" install -g --prefix "$GP_D/npm" "@deepseek-ai/dsh@latest" --no-fund --no-audit --loglevel=error </dev/null || { echo "npm could not install DeepSeek Harness" >&2; exit 1; }
 [ -x "$GP_D/npm/bin/dsh" ] || { echo "npm did not install the dsh program" >&2; exit 1; }
-GP_W="$HOME/.local/bin/dsh"
+` + dshWrapperSh + `echo "DeepSeek Harness $(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$GP_D/npm/lib/node_modules/@deepseek-ai/dsh/package.json" | head -n 1) is installed"
+`
+
+// dshWrapperSh writes ~/.local/bin/dsh, which runs GoProxy's dsh copy with
+// its own Node, unless the owner has a dsh of their own there.
+const dshWrapperSh = `GP_W="$HOME/.local/bin/dsh"
 if [ ! -e "$GP_W" ] || grep -q 'Written by GoProxy (Remote PCs)' "$GP_W" 2>/dev/null; then
   mkdir -p "$HOME/.local/bin" || exit 1
   cat > "$GP_W.goproxy-tmp" <<'GP_WRAPPER'
@@ -133,7 +138,6 @@ GP_WRAPPER
 else
   echo "~/.local/bin/dsh is your own program; GoProxy left it as it is"
 fi
-echo "DeepSeek Harness $(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$GP_D/npm/lib/node_modules/@deepseek-ai/dsh/package.json" | head -n 1) is installed"
 `
 
 // dshEnvSh replaces the GOPROXY_API_KEY line of ~/.dsh/.env, keeping the
@@ -440,6 +444,10 @@ func (s *Service) dshSetup(ctx context.Context, m config.Machine, p ActionParams
 		return err
 	default:
 		emit("Step 1 of 4: DeepSeek Harness " + version + " is already installed")
+		res, err := c.RunStream(ctx, dshWrapperSh, streamTo(emit))
+		if err != nil || res.Exit != 0 {
+			return errors.New(failureText(ctx, err, "could not write ~/.local/bin/dsh"))
+		}
 	}
 
 	emit("Step 2 of 4: connecting DeepSeek Harness to GoProxy")

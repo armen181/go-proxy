@@ -172,6 +172,11 @@ func TestDSHSetupConnectsAndStartsWebUI(t *testing.T) {
 			t.Fatalf("patch misses %q:\n%s", want, patch)
 		}
 	}
+	// dsh was installed without GoProxy's wrapper (by hand, or an older
+	// GoProxy): setup adds it, so "dsh" works in a terminal.
+	if w := af.readHome(t, ".local/bin/dsh"); !strings.Contains(w, "Written by GoProxy (Remote PCs)") {
+		t.Fatalf("wrapper:\n%s", w)
+	}
 	unit := af.readHome(t, ".config/systemd/user/goproxy-dsh.service")
 	if !strings.Contains(unit, "--profile web --no-open --host 127.0.0.1 --port 3080") || !strings.Contains(unit, "goproxy-dsh-listen: 127.0.0.1:3080") {
 		t.Fatalf("unit:\n%s", unit)

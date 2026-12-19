@@ -3081,6 +3081,9 @@
 
   // openDSH asks GoProxy for the login link (the admin password again after
   // 10 minutes) and opens it in a new tab. The link is never shown or kept.
+  // DSH's sign-in cookie is SameSite=Strict: a browser keeps it from a tab
+  // opened by another site but sends it only from the next load, so DSH may
+  // ask to connect until that tab is reloaded once.
   function openDSH(v) {
     machineRecheck(v, '/dsh/login', 'Open DSH on ' + v.name, function (res) {
       if (!res || !res.url) return;
@@ -3090,6 +3093,18 @@
         return;
       }
       try { w.opener = null; } catch (e) { /* other origin */ }
+      toast('DSH opened in a new tab. If it asks you to connect, press Reload (F5) there once.', 'info');
+    });
+  }
+
+  // copyDSHLink copies the login link, for a browser on another device: one
+  // typed or pasted into the address bar signs in at once.
+  function copyDSHLink(v) {
+    machineRecheck(v, '/dsh/login', 'Copy the DSH login link', function (res) {
+      if (!res || !res.url) return;
+      copyText(res.url).then(function () {
+        toast('Login link copied. Paste it into the address bar of a browser on your network; it works until the DSH web UI restarts.', 'success');
+      }).catch(function () { toast('Copy failed', 'error'); });
     });
   }
 
@@ -3117,8 +3132,8 @@
     }
     var ready = installed && st.dshConnected && st.dshService === 'active';
     var dis = up ? '' : ' disabled';
-    return '<section class="card machine-section" id="mach-dsh"><div class="card-header"><h3>DeepSeek Harness (DSH)</h3>' +
-      '<span class="badge badge-amber" title="DeepSeek says its settings may change between versions">preview</span></div>' +
+    return '<section class="card machine-section" id="mach-dsh"><div class="card-header"><h3>DeepSeek Harness (DSH) ' +
+      '<span class="badge badge-amber" title="DeepSeek says its settings may change between versions">preview</span></h3></div>' +
       '<p class="machine-state">' + escapeHtml(machDSHLine(v)) + '</p>' +
       '<p class="setting-note">Set up DSH installs DeepSeek Harness with its own Node in your user folder on the PC (about 1.1 GB; no sudo, other programs stay as they are), connects it to GoProxy with its own key, makes a GoProxy model its default (the Models list above applies to it too) and runs its web UI, also after a reboot.</p>' +
       '<label class="sess-switch machine-switch"><span class="switch"><input type="checkbox" id="mach-dsh-lan"' +
@@ -3129,6 +3144,7 @@
       '<div class="machine-btns">' + btn('mach-dsh-setup', 'Set up DSH', up, ready ? '' : 'btn-primary') +
       machOpenDSHHTML(v, 'btn btn-sm') + '</div>' +
       '<details class="machine-more"' + (mach.dshMoreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' +
+      btn('mach-dsh-copy', 'Copy login link', !!st.online && !machineNeedsKey(v) && st.dshService === 'active') +
       btn('mach-dsh-restart', 'Restart web UI', up && installed) +
       btn('mach-dsh-update', 'Update DSH', up && installed) +
       btn('mach-dsh-disconnect', 'Disconnect', up && installed && (st.dshConnected || !!st.dshService)) +
@@ -3705,6 +3721,7 @@
       if (p) startMachineJob(v, '/actions/dsh-restart', p, 'Restart the DSH web UI');
     });
     on('mach-dsh-update', function () { startMachineJob(v, '/actions/dsh-update', {}, 'Update DSH'); });
+    on('mach-dsh-copy', function () { copyDSHLink(v); });
     on('mach-dsh-disconnect', function () { confirmDSHDisconnect(v); });
     var dshMore = $('#mach-dsh .machine-more', el);
     if (dshMore) dshMore.addEventListener('toggle', function () { mach.dshMoreOpen = dshMore.open; });
