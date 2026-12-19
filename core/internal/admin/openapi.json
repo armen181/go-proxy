@@ -7860,7 +7860,7 @@
                 "properties": {
                   "localOnly": {
                     "type": "boolean",
-                    "description": "dsh-setup, dsh-restart: the dsh web UI listens on 127.0.0.1 only (default: the PC's local-network address)."
+                    "description": "dsh-setup, dsh-restart: the dsh web UI listens on 127.0.0.1 only; false = the PC's local-network address; absent keeps the PC's setting."
                   },
                   "password": {
                     "type": "string",

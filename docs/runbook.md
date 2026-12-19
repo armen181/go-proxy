@@ -504,7 +504,14 @@ its next request, without a restart.
 
 The PC's status shows DSH's version, its Node, whether it is connected (the key
 in `~/.dsh/.env` is its user's; the PC sends GoProxy only the key's hash) and
-whether the web UI runs and answers.
+whether the web UI runs and answers. A `GOPROXY_API_KEY` saved in DSH's own
+settings, set in the environment DSH starts in, or in a project's `.env` wins
+over `~/.dsh/.env`; GoProxy does not see those.
+
+Disconnect revokes the key on GoProxy's side first, so it stops working even
+when the PC is offline or its files cannot be edited; removing a PC from
+GoProxy revokes it too. Two PCs never share a DSH user, even with the same
+name.
 
 API: `POST /api/machines/{id}/actions/dsh-setup` (`{port, localOnly,
 defaultModel}`), `dsh-update`, `dsh-restart` (`{port, localOnly}`),

@@ -173,3 +173,28 @@ func TestDSHPatchRefusesOtherShapes(t *testing.T) {
 		t.Fatalf("empty list: %v\n%s", err, out)
 	}
 }
+
+// Review 4: Disconnect takes only GoProxy's fields out of the default entry.
+func TestDSHPatchRemoveKeepsOwnerDefaultFields(t *testing.T) {
+	src := []byte("- id: agent-default-model\n  config:\n    provider: goproxy\n    model: glm-5.1\n    extra: keep\n")
+	out, changed, err := removeDSHPatch(src)
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	def := entryByID(patchEntries(t, out), "agent-default-model")
+	if def == nil || dig(def, "config", "extra") != "keep" || dig(def, "config", "provider") != nil || dig(def, "config", "model") != nil {
+		t.Fatalf("default after remove:\n%s", out)
+	}
+}
+
+// Review 5: comments in a file without entries stay, and a file with several
+// YAML documents is refused rather than cut to the first.
+func TestDSHPatchKeepsCommentOnlyFileAndRefusesDocuments(t *testing.T) {
+	out, err := editDSHPatch([]byte("# my notes\n# - id: ui-theme\n"), testDSHProvider(), nil)
+	if err != nil || !strings.Contains(string(out), "# my notes") || entryByID(patchEntries(t, out), "llm-pi-ai") == nil {
+		t.Fatalf("err %v:\n%s", err, out)
+	}
+	if _, err := editDSHPatch([]byte("- id: a\n---\n- id: b\n"), testDSHProvider(), nil); err == nil {
+		t.Fatal("a file with two documents was accepted")
+	}
+}

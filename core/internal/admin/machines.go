@@ -487,7 +487,7 @@ func (s *Server) handleMachineAction(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMachineDSHAction(w http.ResponseWriter, r *http.Request, a machines.Action) {
 	var body struct {
 		Port         int    `json:"port"`
-		LocalOnly    bool   `json:"localOnly"`
+		LocalOnly    *bool  `json:"localOnly"`
 		DefaultModel string `json:"defaultModel"`
 	}
 	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {

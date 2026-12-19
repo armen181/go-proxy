@@ -129,8 +129,12 @@ func readFilesScriptAt(dir string, names []string) string {
 	}
 	b.WriteString("; do\n")
 	b.WriteString("  if [ -f \"$GP_DIR/$GP_N\" ]; then\n")
+	// A file that exists but cannot be read must not look empty: the caller
+	// would write a new one over it.
+	b.WriteString("    [ -r \"$GP_DIR/$GP_N\" ] || { echo \"cannot read $GP_N\" >&2; exit 1; }\n")
+	b.WriteString("    GP_B64=$(base64 < \"$GP_DIR/$GP_N\") || exit 1\n")
 	b.WriteString("    printf '@@FILE %s ' \"$GP_N\"\n")
-	b.WriteString("    base64 < \"$GP_DIR/$GP_N\" | tr -d '\\n'\n")
+	b.WriteString("    printf '%s' \"$GP_B64\" | tr -d '\\n'\n")
 	b.WriteString("    printf '\\n'\n")
 	b.WriteString("  fi\n")
 	b.WriteString("done\n")

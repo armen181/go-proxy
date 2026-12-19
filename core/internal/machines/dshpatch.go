@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 
 	"gopkg.in/yaml.v3"
 )
@@ -53,25 +54,52 @@ type dshDefault struct {
 
 var errDSHPatchShape = errors.New("~/.dsh/cordis.patch.yml is not a YAML list; fix or move it, then try again")
 
+// dshPatch is a parsed home patch. keep is text kept in front of the
+// written list: a file of comments only parses to nothing, and its comments
+// would be lost otherwise.
+type dshPatch struct {
+	doc, list *yaml.Node
+	keep      []byte
+}
+
 // parseDSHPatch returns the document and its top-level list. An empty file is
-// an empty list.
-func parseDSHPatch(src []byte) (*yaml.Node, *yaml.Node, error) {
-	doc := &yaml.Node{Kind: yaml.DocumentNode}
+// an empty list. More than one YAML document is refused: writing the file back
+// would keep only the first.
+func parseDSHPatch(src []byte) (*dshPatch, error) {
+	p := &dshPatch{doc: &yaml.Node{Kind: yaml.DocumentNode}}
 	if len(bytes.TrimSpace(src)) > 0 {
-		if err := yaml.Unmarshal(src, doc); err != nil {
-			return nil, nil, errDSHPatchShape
+		dec := yaml.NewDecoder(bytes.NewReader(src))
+		if err := dec.Decode(p.doc); err != nil && !errors.Is(err, io.EOF) {
+			return nil, errDSHPatchShape
+		}
+		var next yaml.Node
+		if err := dec.Decode(&next); !errors.Is(err, io.EOF) {
+			return nil, errors.New("~/.dsh/cordis.patch.yml holds more than one YAML document; GoProxy does not edit it")
 		}
 	}
-	if len(doc.Content) == 0 {
-		doc.Content = []*yaml.Node{{Kind: yaml.SequenceNode, Tag: "!!seq"}}
+	if p.doc.Kind != yaml.DocumentNode || len(p.doc.Content) == 0 {
+		if len(bytes.TrimSpace(src)) > 0 {
+			p.keep = append(append([]byte(nil), bytes.TrimRight(src, "\n")...), '\n')
+		}
+		p.doc = &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.SequenceNode, Tag: "!!seq"}}}
 	}
-	list := doc.Content[0]
+	list := p.doc.Content[0]
 	if list.Kind != yaml.SequenceNode {
-		return nil, nil, errDSHPatchShape
+		return nil, errDSHPatchShape
 	}
 	// "[]" parses as a flow list; written back in block style.
 	list.Style = 0
-	return doc, list, nil
+	p.list = list
+	return p, nil
+}
+
+// encode writes the patch back, after the kept comments.
+func (p *dshPatch) encode() ([]byte, error) {
+	out, err := encodePatch(p.doc)
+	if err != nil {
+		return nil, err
+	}
+	return append(append([]byte(nil), p.keep...), out...), nil
 }
 
 // lastEntry returns the last list entry whose id is id (the one that wins).
@@ -168,10 +196,11 @@ func encodePatch(doc *yaml.Node) ([]byte, error) {
 // editDSHPatch sets GoProxy's provider route in the home patch and, when def
 // is not nil, the default model. Everything else in the file is kept.
 func editDSHPatch(src []byte, p dshProvider, def *dshDefault) ([]byte, error) {
-	doc, list, err := parseDSHPatch(src)
+	patch, err := parseDSHPatch(src)
 	if err != nil {
 		return nil, err
 	}
+	list := patch.list
 	cfg, err := childMap(entry(list, dshLLMEntry), "config", dshLLMEntry)
 	if err != nil {
 		return nil, err
@@ -200,17 +229,19 @@ func editDSHPatch(src []byte, p dshProvider, def *dshDefault) ([]byte, error) {
 			deleteMapKey(dcfg, "reasoningEffort")
 		}
 	}
-	return encodePatch(doc)
+	return patch.encode()
 }
 
 // removeDSHPatch takes GoProxy's provider out of the home patch, and the
-// default-model entry when it still points at GoProxy. changed is false when
-// there was nothing of GoProxy's; src is then returned unchanged.
+// default model's provider, model and reasoning level when they still point
+// at GoProxy (an entry left empty goes). changed is false when there was
+// nothing of GoProxy's; src is then returned unchanged.
 func removeDSHPatch(src []byte) (out []byte, changed bool, err error) {
-	doc, list, err := parseDSHPatch(src)
+	patch, err := parseDSHPatch(src)
 	if err != nil {
 		return nil, false, err
 	}
+	list := patch.list
 	for _, e := range list.Content {
 		if e.Kind != yaml.MappingNode {
 			continue
@@ -230,7 +261,12 @@ func removeDSHPatch(src []byte) (out []byte, changed bool, err error) {
 			}
 		case dshDefaultEntry:
 			if v := mapValue(cfg, "provider"); v != nil && v.Value == dshProviderID {
-				e.Content = nil // emptied, dropped below
+				for _, k := range []string{"provider", "model", "reasoningEffort"} {
+					deleteMapKey(cfg, k)
+				}
+				if len(cfg.Content) == 0 {
+					e.Content = nil // emptied, dropped below
+				}
 				changed = true
 			}
 		}
@@ -246,6 +282,6 @@ func removeDSHPatch(src []byte) (out []byte, changed bool, err error) {
 		kept = append(kept, e)
 	}
 	list.Content = kept
-	out, err = encodePatch(doc)
+	out, err = patch.encode()
 	return out, err == nil, err
 }

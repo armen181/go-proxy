@@ -235,6 +235,8 @@ GP_PLIST_EOF
 `)
 	b.WriteString("  mv -f \"$GP_P.goproxy-tmp\" \"$GP_P\" || exit 1\n")
 	b.WriteString("  launchctl bootout \"gui/$(id -u)/ai.goproxy.dsh\" >/dev/null 2>&1\n")
+	// bootout returns before the agent is gone; bootstrap fails until it is.
+	b.WriteString("  GP_I=0; while launchctl print \"gui/$(id -u)/ai.goproxy.dsh\" >/dev/null 2>&1 && [ \"$GP_I\" -lt 20 ]; do sleep 0.5; GP_I=$((GP_I+1)); done\n")
 	b.WriteString("  launchctl bootstrap \"gui/$(id -u)\" \"$GP_P\" || { echo \"could not start the web UI service; on macOS someone must be logged in on the PC\" >&2; exit 1; }\n")
 	b.WriteString("else\n")
 	b.WriteString("  export XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\"\n")
@@ -414,13 +416,8 @@ func (s *Service) dshSetup(ctx context.Context, m config.Machine, p ActionParams
 	if err != nil {
 		return err
 	}
-	if p.Port > 0 || p.LocalOnly != m.DSHLocalOnly {
-		if err := s.updateMachine(m.ID, func(x *config.Machine) {
-			if p.Port > 0 {
-				x.DSHPort = p.Port
-			}
-			x.DSHLocalOnly = p.LocalOnly
-		}); err != nil {
+	if p.Port > 0 || p.LocalOnly != nil {
+		if err := s.updateMachine(m.ID, func(x *config.Machine) { applyDSHParams(x, p) }); err != nil {
 			return err
 		}
 		if m, err = s.findOrErr(m.ID); err != nil {
@@ -584,6 +581,17 @@ func (s *Service) dshApplyModels(ctx context.Context, m config.Machine, emit fun
 	return s.dshWritePatch(ctx, c, m, pcIP, m.DSHUserID, m.DefaultModel, emit)
 }
 
+// applyDSHParams stores the web UI settings an action was given; what was
+// not given stays.
+func applyDSHParams(x *config.Machine, p ActionParams) {
+	if p.Port > 0 {
+		x.DSHPort = p.Port
+	}
+	if p.LocalOnly != nil {
+		x.DSHLocalOnly = *p.LocalOnly
+	}
+}
+
 // dshUser returns the PC's dsh user, creating "dsh on <PC>" when needed.
 func (s *Service) dshUser(m config.Machine) (string, error) {
 	reg := s.opencodeDeps().Users
@@ -592,11 +600,17 @@ func (s *Service) dshUser(m config.Machine) (string, error) {
 			return m.DSHUserID, nil
 		}
 	}
+	// A user found by name is taken over only when no other PC uses it: PC
+	// names need not be unique, and user names do not follow renames.
 	name := "dsh on " + m.Name
 	id := ""
-	if u, ok := reg.FindByName(name); ok {
+	if u, ok := reg.FindByName(name); ok && !s.dshUserTaken(u.ID, m.ID) {
 		id = u.ID
 	} else {
+		for n := 2; ok; n++ {
+			name = fmt.Sprintf("dsh on %s (%d)", m.Name, n)
+			_, ok = reg.FindByName(name)
+		}
 		u, _, err := reg.Create(name, true, 0, 0, 0, nil, nil)
 		if err != nil {
 			return "", errors.New("could not create the GoProxy user for DSH")
@@ -607,6 +621,16 @@ func (s *Service) dshUser(m config.Machine) (string, error) {
 		return "", err
 	}
 	return id, nil
+}
+
+// dshUserTaken reports whether a PC other than self has uid as its dsh user.
+func (s *Service) dshUserTaken(uid, self string) bool {
+	for _, x := range s.live.Get().Machines {
+		if x.ID != self && x.DSHUserID == uid {
+			return true
+		}
+	}
+	return false
 }
 
 // dshStartService writes and restarts the web UI service.
@@ -714,12 +738,7 @@ func (s *Service) dshUpdate(ctx context.Context, m config.Machine, emit func(str
 
 // dshRestart applies the web UI settings (port, this PC only) and restarts it.
 func (s *Service) dshRestart(ctx context.Context, m config.Machine, p ActionParams, emit func(string)) error {
-	if err := s.updateMachine(m.ID, func(x *config.Machine) {
-		if p.Port > 0 {
-			x.DSHPort = p.Port
-		}
-		x.DSHLocalOnly = p.LocalOnly
-	}); err != nil {
+	if err := s.updateMachine(m.ID, func(x *config.Machine) { applyDSHParams(x, p) }); err != nil {
 		return err
 	}
 	m, err := s.findOrErr(m.ID)
@@ -755,6 +774,12 @@ func (s *Service) dshRestartOn(ctx context.Context, c *sshx.Client, m config.Mac
 // default, the key line, the web UI service. The old key stops working. dsh
 // itself, its sessions and the owner's own settings stay.
 func (s *Service) dshDisconnect(ctx context.Context, m config.Machine, emit func(string)) error {
+	// GoProxy's side first: the key stops working even when the PC cannot be
+	// cleaned up (offline, or a settings file GoProxy cannot edit).
+	if err := s.dshRevoke(m); err != nil {
+		return err
+	}
+	emit("Revoked DSH's GoProxy key; it no longer works")
 	c, err := s.connect(ctx, m)
 	if err != nil {
 		return err
@@ -764,6 +789,11 @@ func (s *Service) dshDisconnect(ctx context.Context, m config.Machine, emit func
 		return err
 	}
 	emit("Stopped the web UI service")
+	script, _ := dshKeyScript("")
+	if err := runOK(ctx, c, script, "could not remove the key from ~/.dsh/.env"); err != nil {
+		return err
+	}
+	emit("Removed the key from ~/.dsh/.env")
 	files, err := readHomeFiles(ctx, c, ".dsh", "cordis.patch.yml")
 	if err != nil {
 		return err
@@ -784,19 +814,23 @@ func (s *Service) dshDisconnect(ctx context.Context, m config.Machine, emit func
 			emit("Removed GoProxy from DSH's models")
 		}
 	}
-	script, _ := dshKeyScript("")
-	if err := runOK(ctx, c, script, "could not remove the key from ~/.dsh/.env"); err != nil {
-		return err
-	}
-	if reg := s.opencodeDeps().Users; reg != nil && m.DSHUserID != "" {
-		if _, ok := reg.Get(m.DSHUserID); ok {
-			if _, err := reg.RegenerateToken(m.DSHUserID); err != nil {
-				return errors.New("could not revoke the old key")
-			}
-		}
-	}
-	emit("Removed the key; the old one no longer works")
 	s.Check(ctx, m.ID)
+	return nil
+}
+
+// dshRevoke makes the key of the PC's dsh user stop working (a new one that
+// nobody has). A PC without a dsh user has nothing to revoke.
+func (s *Service) dshRevoke(m config.Machine) error {
+	reg := s.opencodeDeps().Users
+	if reg == nil || m.DSHUserID == "" {
+		return nil
+	}
+	if _, ok := reg.Get(m.DSHUserID); !ok {
+		return nil
+	}
+	if _, err := reg.RegenerateToken(m.DSHUserID); err != nil {
+		return errors.New("could not revoke DSH's GoProxy key")
+	}
 	return nil
 }
 
@@ -828,6 +862,10 @@ func (s *Service) DSHLoginLink(ctx context.Context, id string) (string, error) {
 	}
 	if link == "" {
 		return "", errors.New("the DSH web UI has not printed its login link yet; try again in a few seconds")
+	}
+	// Only a link to the address GoProxy set up is passed on.
+	if u, err := url.Parse(link); err != nil || st.DSHListen == "" || u.Host != st.DSHListen {
+		return "", errors.New("the DSH web UI's login link does not match its address; use Restart web UI")
 	}
 	return link, nil
 }

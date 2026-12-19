@@ -252,7 +252,8 @@ func TestDSHDisconnect(t *testing.T) {
 func TestDSHRestartAppliesPort(t *testing.T) {
 	af := newDSHFixture(t)
 	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
-	job := af.run(t, ActionDSHRestart, ActionParams{Port: 3999, LocalOnly: true})
+	on := true
+	job := af.run(t, ActionDSHRestart, ActionParams{Port: 3999, LocalOnly: &on})
 	if !job.OK {
 		t.Fatalf("restart: %s\n%s", job.Error, strings.Join(job.Lines, "\n"))
 	}
@@ -450,5 +451,144 @@ func TestDSHFollowsSavedModels(t *testing.T) {
 	}
 	if patch := af.readHome(t, ".dsh/cordis.patch.yml"); !strings.Contains(patch, "model: glm-5.1") {
 		t.Fatalf("dsh default not changed:\n%s", patch)
+	}
+}
+
+// setUpDSH runs a working setup on the fixture's PC.
+func setUpDSH(t *testing.T, af *actFixture) users.User {
+	t.Helper()
+	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
+	if job := af.run(t, ActionDSHSetup, ActionParams{}); !job.OK {
+		t.Fatalf("setup: %s\n%s", job.Error, strings.Join(job.Lines, "\n"))
+	}
+	return af.dshUser(t)
+}
+
+// Review 1: the key stops working even when the PC's files cannot be
+// cleaned up, and when the PC is removed from GoProxy.
+func TestDSHDisconnectRevokesEvenWhenThePCFails(t *testing.T) {
+	af := newDSHFixture(t)
+	before := setUpDSH(t, af).TokenHash
+	if err := os.WriteFile(af.home(".dsh/cordis.patch.yml"), []byte("theme: dark\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if job := af.run(t, ActionDSHDisconnect, ActionParams{}); job.OK {
+		t.Fatal("disconnect with a broken settings file reported success")
+	}
+	if af.dshUser(t).TokenHash == before {
+		t.Fatal("the key still works after a failed disconnect")
+	}
+}
+
+func TestDSHRemovePCRevokesKey(t *testing.T) {
+	af := newDSHFixture(t)
+	u := setUpDSH(t, af)
+	if err := af.svc.Remove(context.Background(), af.machineID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := af.users.Get(u.ID); got.TokenHash == u.TokenHash {
+		t.Fatal("removing the PC left its DSH key working")
+	}
+}
+
+// Review 2: a user another PC uses is never taken over, even when the names
+// match (PC names need not be unique, and user names do not follow renames).
+func TestDSHUserNotSharedBetweenPCs(t *testing.T) {
+	af := newDSHFixture(t)
+	name := testMachineName(af)
+	other, _, err := af.users.Create("dsh on "+name, true, 0, 0, 0, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := af.svc.live.Update(func(c *config.Config) error {
+		c.Machines = append(c.Machines, config.Machine{ID: "other-pc", Name: name, Host: "192.168.1.99", Port: 22, User: "x", DSHUserID: other.ID})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	u := setUpDSH(t, af)
+	if u.ID == other.ID {
+		t.Fatal("setup took over the other PC's DSH user")
+	}
+	if got, _ := af.users.Get(other.ID); got.TokenHash != other.TokenHash {
+		t.Fatal("setup changed the other PC's key")
+	}
+}
+
+// Review 3: a restart without localOnly keeps "this PC only".
+func TestDSHRestartKeepsLocalOnly(t *testing.T) {
+	af := newDSHFixture(t)
+	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
+	if err := af.svc.updateMachine(af.machineID, func(m *config.Machine) { m.DSHLocalOnly = true }); err != nil {
+		t.Fatal(err)
+	}
+	if job := af.run(t, ActionDSHRestart, ActionParams{}); !job.OK {
+		t.Fatalf("restart: %s", job.Error)
+	}
+	if m, _ := af.svc.find(af.machineID); !m.DSHLocalOnly {
+		t.Fatal("a restart without localOnly moved the web UI to the network")
+	}
+}
+
+// Review 5: an unreadable settings file stops setup instead of being
+// replaced by a new one.
+func TestDSHSetupRefusesUnreadablePatch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	af := newDSHFixture(t)
+	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
+	if err := os.MkdirAll(af.home(".dsh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := af.home(".dsh/cordis.patch.yml")
+	if err := os.WriteFile(p, []byte("- id: ui-theme\n"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
+	if job := af.run(t, ActionDSHSetup, ActionParams{}); job.OK {
+		t.Fatal("setup replaced a settings file it could not read")
+	}
+	_ = os.Chmod(p, 0o600)
+	if b, _ := os.ReadFile(p); string(b) != "- id: ui-theme\n" {
+		t.Fatalf("the owner's file changed:\n%s", b)
+	}
+}
+
+// Review 6: a broken DSH settings file does not stop the Models save for
+// opencode; it is reported in the job.
+func TestDSHBrokenPatchDoesNotBlockModels(t *testing.T) {
+	af := newDSHFixture(t)
+	setUpDSH(t, af)
+	if err := os.WriteFile(af.home(".dsh/cordis.patch.yml"), []byte("theme: dark\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	job := af.run(t, ActionModels, ActionParams{})
+	if !job.OK || !strings.Contains(strings.Join(job.Lines, "\n"), "DSH:") {
+		t.Fatalf("models: ok=%v %s\n%s", job.OK, job.Error, strings.Join(job.Lines, "\n"))
+	}
+}
+
+// Review 8: a login link for another address than the web UI's is refused.
+func TestDSHLoginLinkMustMatchListen(t *testing.T) {
+	af := newDSHFixture(t)
+	setUpDSH(t, af)
+	if err := os.WriteFile(af.home(".local/share/goproxy/dsh/web.log"), []byte("dsh web: http://10.9.9.9:3080/?token=abc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if link, err := af.svc.DSHLoginLink(context.Background(), af.machineID); err == nil {
+		t.Fatalf("accepted %q", link)
+	}
+}
+
+// Review 7: on macOS the old agent must be gone before it is loaded again.
+func TestDSHServiceScriptWaitsForLaunchdBootout(t *testing.T) {
+	s, err := dshServiceScript(dshListen{Host: "192.168.5.137", Port: 3080}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, wait, load := strings.Index(s, "launchctl bootout"), strings.Index(s, "while launchctl print"), strings.Index(s, "launchctl bootstrap")
+	if boot < 0 || wait < boot || load < wait {
+		t.Fatal("no wait between bootout and bootstrap")
 	}
 }

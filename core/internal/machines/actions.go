@@ -83,7 +83,7 @@ type ActionParams struct {
 	RotatePassword bool
 	Password       string // the owner's own choice; "" keeps or creates one
 	DefaultModel   string // setup only; "" keeps the PC's choice
-	LocalOnly      bool   // dsh-setup, dsh-restart: web UI on 127.0.0.1 only
+	LocalOnly      *bool  // dsh-setup, dsh-restart: web UI on 127.0.0.1 only (nil keeps the PC's setting)
 }
 
 // Job is one action run on a PC. Lines holds the last 100 output lines with
