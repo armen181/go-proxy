@@ -629,9 +629,26 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
 	go func() { errCh <- adminHTTP.Serve(adminLn) }()
+	// The DSH gateway: the Remote PCs' DeepSeek Harness web UIs (Open DSH) on
+	// their own port, so a PC's page never shares an origin with the admin UI.
+	// A busy port turns only Open DSH off.
+	var dshHTTP *http.Server
+	if gw := cfg.Settings.EffectiveDSHGatewayPort(); gw > 0 {
+		if ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", adminBind, gw)); err != nil {
+			log.Printf("WARN DSH gateway %s:%d: %v (Open DSH is off; set settings.dshGatewayPort)", adminBind, gw, err)
+		} else {
+			dshHTTP = &http.Server{
+				Handler:           adminSrv.DSHGatewayHandler(),
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       120 * time.Second,
+			}
+			go func() { errCh <- dshHTTP.Serve(ln) }()
+			adminSrv.SetDSHGateway(gw)
+		}
+	}
 	log.Printf("goproxyd %s: proxy on %s:%d, admin on %s:%d, accounts=%d, poll=%ds",
 		Version, proxyBind, cfg.Settings.ProxyPort, adminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec)
 
@@ -661,6 +678,9 @@ func run() error {
 	defer cancel()
 	_ = proxyHTTP.Shutdown(shutdownCtx)
 	_ = adminHTTP.Shutdown(shutdownCtx)
+	if dshHTTP != nil {
+		_ = dshHTTP.Shutdown(shutdownCtx)
+	}
 	_ = proxyLn.Close()
 	_ = adminLn.Close()
 	saveState(st, reg, rtr)

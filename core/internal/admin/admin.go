@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
@@ -136,6 +137,8 @@ type Server struct {
 	dshOnce        sync.Once
 	dshProxy       *dshProxyState
 	dshTestBackend dshBackend
+	// dshGatewayPort is the port of the DSH gateway listener (0 = none).
+	dshGatewayPort atomic.Int32
 	// sseSlots is the SSE subscriber semaphore (created on first use).
 	sseOnce  sync.Once
 	sseSlots chan struct{}
@@ -242,10 +245,6 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/machines/{id}/dsh", s.auth(s.handleMachineDSH))
 	mux.HandleFunc("/api/machines/{id}/dsh/login", s.authWeb(s.handleMachineDSHLogin))
 	mux.HandleFunc("/api/machines/{id}/dsh/open", s.authWeb(s.handleMachineDSHOpen))
-	// The DSH web UI through GoProxy: its own cookie, given for a ticket from
-	// /dsh/open (dshproxy.go).
-	mux.HandleFunc("/pc/{id}/dsh", s.handleDSHProxy)
-	mux.HandleFunc("/pc/{id}/dsh/", s.handleDSHProxy)
 	mux.HandleFunc("/api/machines/{id}/webui/password", s.authWeb(s.handleMachineWebUIPassword))
 	mux.HandleFunc("/api/machines/{id}/jobs/{jobId}", s.authWeb(s.handleMachineJob))
 	// Terminal: the ticket is issued after a password re-check (web login or

@@ -62,7 +62,7 @@ ENV GOPROXY_CONTAINER=1 \
 USER 1000:1000
 WORKDIR /data
 VOLUME /data
-EXPOSE 4880 4881
+EXPOSE 4880 4881 4882
 ENTRYPOINT ["/usr/local/bin/goproxyd", "--config", "/data/config.json", "--data-dir", "/data"]
 
 # Optional: the VPN variant. The docker CLI lets the daemon start per-account

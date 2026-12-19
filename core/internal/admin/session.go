@@ -648,6 +648,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.sessions.destroyAllExcept(tok)
+	s.endDSHSessionsExcept(tok)
 	s.sessions.clearMustChange(tok)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

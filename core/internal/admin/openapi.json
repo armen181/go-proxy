@@ -7979,7 +7979,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "A one-time link (60 s) to /pc/{id}/dsh/ on GoProxy's admin address. Opening it gives a GoProxy cookie for that path (HttpOnly, SameSite=Strict, ends with the web login) and shows the PC's DSH web UI, reached over GoProxy's SSH connection; GoProxy signs in to DSH itself, so DSH's token never reaches the browser. When the web login's last password entry is over 10 minutes old the body must carry the admin password (401 {\"error\":\"password required\"} otherwise). Web login or operator token only; device tokens get 403.",
+        "description": "A one-time link (60 s) to /pc/{id}/dsh/ on GoProxy's DSH gateway: the host of this request at settings.dshGatewayPort (default admin port + 1), its own origin, so the PC's pages never share one with the admin UI. 503 when the gateway is not running. Opening it gives a GoProxy cookie for that path (HttpOnly, SameSite=Strict, ends with the web login) and shows the PC's DSH web UI, reached over GoProxy's SSH connection; GoProxy signs in to DSH itself, so DSH's token never reaches the browser. When the web login's last password entry is over 10 minutes old the body must carry the admin password (401 {\"error\":\"password required\"} otherwise). Web login or operator token only; device tokens get 403.",
         "parameters": [
           {
             "name": "id",

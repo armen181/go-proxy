@@ -504,7 +504,11 @@ section next to opencode.
 4. Waits for DSH's login line and checks that the web UI answers.
 
 **Open DSH** (on the PC page and in the PC list) shows DSH's web UI through
-GoProxy, at `/pc/<id>/dsh/` on GoProxy's admin address, signed in. GoProxy
+GoProxy, at `/pc/<id>/dsh/` on GoProxy's DSH gateway: the admin address at its
+own port (`settings.dshGatewayPort`, default admin port + 1, so 4882; set in
+`config.json`, applies after a restart; a busy port turns only Open DSH off and
+the log says so). The separate port keeps a PC's pages away from the admin UI's
+login. GoProxy
 reaches the web UI over its SSH connection to the PC, reads DSH's login token
 there and signs in itself; the browser gets only a GoProxy cookie for that
 path, in exchange for a one-time link (`POST /api/machines/{id}/dsh/open`, the

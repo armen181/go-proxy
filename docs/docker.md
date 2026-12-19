@@ -154,7 +154,8 @@ tells it to Remote PCs. The VPN variant needs it too. With a bridge network
 (Docker Desktop on Mac or Windows, for example) you set that address yourself:
 
 1. In `docker/compose.yaml`, replace `network_mode: host` with
-   `ports: ["4880:4880", "4881:4881"]`.
+   `ports: ["4880:4880", "4881:4881", "4882:4882"]` (4882 is the DSH gateway for
+   Open DSH on Remote PCs; leave it out if you do not use it).
 2. In **Settings**, set the opencode address to
    `http://<LAN address of this machine>:4880`. Without it GoProxy would give
    Remote PCs the container's inner address, which they cannot reach.

@@ -53,9 +53,7 @@ func (s *Server) newSessionCtx(r *http.Request, body []byte, userID, userName st
 	}
 	if id == "" && isDSHClient(r) {
 		id, title := dshSession(userID, userName)
-		if !s.opts.Sessions.Known(id) {
-			s.opts.Sessions.SetTitle(id, title)
-		}
+		s.opts.Sessions.EnsureRoot(id, title)
 		return &sessionCtx{id: id}
 	}
 	if id == "" || len(id) > 128 {

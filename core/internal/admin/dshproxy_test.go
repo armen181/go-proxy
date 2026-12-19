@@ -8,6 +8,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -100,6 +101,7 @@ type dshProxyFixture struct {
 	*termFixture
 	srv *Server
 	dsh *fakeDSH
+	gw  *httptest.Server // the DSH gateway listener
 }
 
 func newDSHProxyFixture(t *testing.T) *dshProxyFixture {
@@ -116,6 +118,11 @@ func newDSHProxyFixture(t *testing.T) *dshProxyFixture {
 	srv.dshTestBackend = f.dsh
 	f.ts = httptest.NewServer(srv.Handler())
 	t.Cleanup(f.ts.Close)
+	f.gw = httptest.NewServer(srv.DSHGatewayHandler())
+	t.Cleanup(f.gw.Close)
+	_, port, _ := net.SplitHostPort(f.gw.Listener.Addr().String())
+	n, _ := strconv.Atoi(port)
+	srv.SetDSHGateway(n)
 	return f
 }
 
@@ -127,8 +134,8 @@ func (f *dshProxyFixture) open(t *testing.T, id, session string) string {
 		t.Fatalf("dsh/open = %d %v", code, out)
 	}
 	u, _ := out["url"].(string)
-	if !strings.HasPrefix(u, "/pc/"+id+"/dsh/?gp_ticket=") {
-		t.Fatalf("url %q", u)
+	if !strings.HasPrefix(u, f.gw.URL+"/pc/"+id+"/dsh/?gp_ticket=") {
+		t.Fatalf("url %q, want the gateway %s", u, f.gw.URL)
 	}
 	return u
 }
@@ -158,23 +165,23 @@ func TestDSHProxyOpensSignedIn(t *testing.T) {
 	f := newDSHProxyFixture(t)
 	session := f.passwordLogin(t)
 	b := browser(t)
-	code, body := get(t, b, f.ts.URL+f.open(t, "pc1", session))
+	code, body := get(t, b, f.open(t, "pc1", session))
 	if code != http.StatusOK || !strings.Contains(body, "DeepSeek Harness") {
 		t.Fatalf("page = %d %q", code, body)
 	}
-	base, _ := url.Parse(f.ts.URL + "/pc/pc1/dsh/")
+	base, _ := url.Parse(f.gw.URL + "/pc/pc1/dsh/")
 	cookies := b.Jar.Cookies(base)
 	if len(cookies) != 1 || cookies[0].Name != dshProxyCookie {
 		t.Fatalf("browser cookies %v, want only GoProxy's", cookies)
 	}
 	// The renewed dsh cookie stays with GoProxy and is the one sent next.
-	if code, _ := get(t, b, f.ts.URL+"/pc/pc1/dsh/"); code != http.StatusOK || len(b.Jar.Cookies(base)) != 1 {
+	if code, _ := get(t, b, f.gw.URL+"/pc/pc1/dsh/"); code != http.StatusOK || len(b.Jar.Cookies(base)) != 1 {
 		t.Fatalf("second page = %d, browser cookies %v", code, b.Jar.Cookies(base))
 	}
 	if got := f.dsh.lastHeader().Get("Cookie"); !strings.Contains(got, "dsh-auth-x=v2") {
 		t.Fatalf("renewed dsh cookie not used: %q", got)
 	}
-	if other, _ := url.Parse(f.ts.URL + "/api/state"); len(b.Jar.Cookies(other)) != 0 {
+	if other, _ := url.Parse(f.gw.URL + "/api/state"); len(b.Jar.Cookies(other)) != 0 {
 		t.Fatal("GoProxy's DSH cookie is sent outside the PC's path")
 	}
 	h := f.dsh.lastHeader()
@@ -187,7 +194,7 @@ func TestDSHProxyOpensSignedIn(t *testing.T) {
 
 	// Redirects to an absolute path stay under GoProxy's path.
 	nr := &http.Client{Jar: b.Jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := nr.Get(f.ts.URL + "/pc/pc1/dsh/redirect-abs")
+	resp, err := nr.Get(f.gw.URL + "/pc/pc1/dsh/redirect-abs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,13 +204,13 @@ func TestDSHProxyOpensSignedIn(t *testing.T) {
 	}
 
 	// dsh's live connection works through GoProxy, Origin rewritten.
-	hdr := http.Header{"Origin": {f.ts.URL}}
+	hdr := http.Header{"Origin": {f.gw.URL}}
 	for _, c := range cookies {
 		hdr.Add("Cookie", c.Name+"="+c.Value)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(f.ts.URL, "http")+"/pc/pc1/dsh/api/remote.mux", &websocket.DialOptions{HTTPHeader: hdr})
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(f.gw.URL, "http")+"/pc/pc1/dsh/api/remote.mux", &websocket.DialOptions{HTTPHeader: hdr})
 	if err != nil {
 		t.Fatalf("websocket: %v", err)
 	}
@@ -224,7 +231,7 @@ func TestDSHProxyOpensSignedIn(t *testing.T) {
 	if _, _, err := ws.Read(rctx); err == nil || rctx.Err() != nil {
 		t.Fatalf("the websocket stayed open after logout (err %v)", err)
 	}
-	if code, _ := get(t, b, f.ts.URL+"/pc/pc1/dsh/"); code != http.StatusUnauthorized {
+	if code, _ := get(t, b, f.gw.URL+"/pc/pc1/dsh/"); code != http.StatusUnauthorized {
 		t.Fatalf("after logout = %d, want 401", code)
 	}
 }
@@ -234,19 +241,19 @@ func TestDSHProxyOpensSignedIn(t *testing.T) {
 func TestDSHProxyTicketRules(t *testing.T) {
 	f := newDSHProxyFixture(t)
 	session := f.passwordLogin(t)
-	if code, _ := get(t, browser(t), f.ts.URL+"/pc/pc1/dsh/"); code != http.StatusUnauthorized {
+	if code, _ := get(t, browser(t), f.gw.URL+"/pc/pc1/dsh/"); code != http.StatusUnauthorized {
 		t.Fatalf("no cookie = %d, want 401", code)
 	}
 	u := f.open(t, "pc1", session)
-	if code, _ := get(t, browser(t), f.ts.URL+strings.Replace(u, "/pc/pc1/", "/pc/pc2/", 1)); code != http.StatusUnauthorized {
+	if code, _ := get(t, browser(t), strings.Replace(u, "/pc/pc1/", "/pc/pc2/", 1)); code != http.StatusUnauthorized {
 		t.Fatalf("ticket used for another PC = %d, want 401", code)
 	}
-	if code, _ := get(t, browser(t), f.ts.URL+u); code != http.StatusUnauthorized {
+	if code, _ := get(t, browser(t), u); code != http.StatusUnauthorized {
 		t.Fatalf("ticket used twice = %d, want 401", code)
 	}
 	u = f.open(t, "pc1", session)
 	f.clock.Advance(dshTicketTTL + time.Second)
-	if code, _ := get(t, browser(t), f.ts.URL+u); code != http.StatusUnauthorized {
+	if code, _ := get(t, browser(t), u); code != http.StatusUnauthorized {
 		t.Fatalf("old ticket = %d, want 401", code)
 	}
 }
@@ -284,5 +291,64 @@ func TestDSHRewriteLocation(t *testing.T) {
 		if got := dshRewriteLocation(in, "10.0.0.5:3080", "/pc/a/dsh"); got != want {
 			t.Errorf("%q → %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Review: DSH's pages never run on the admin UI's origin (whose localStorage
+// holds the GoProxy login): the admin listener does not serve them, and the
+// one-time link points at the gateway's own port.
+func TestDSHProxyOnlyOnTheGateway(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	session := f.passwordLogin(t)
+	u := f.open(t, "pc1", session)
+	adminURL := strings.Replace(u, f.gw.URL, f.ts.URL, 1)
+	if code, body := get(t, browser(t), adminURL); strings.Contains(body, "DeepSeek Harness") || code == http.StatusOK && strings.Contains(body, "<base") {
+		t.Fatalf("the admin listener served DSH (%d)", code)
+	}
+	f.srv.SetDSHGateway(0)
+	if code, _ := f.call(t, http.MethodPost, "/api/machines/pc1/dsh/open", session, nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("open without a gateway = %d, want 503", code)
+	}
+}
+
+// Review: another page (another port of the same host, for one) cannot use
+// the gateway with the browser's cookie: its Origin is refused.
+func TestDSHProxyRefusesOtherOrigins(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	session := f.passwordLogin(t)
+	b := browser(t)
+	if code, _ := get(t, b, f.open(t, "pc1", session)); code != http.StatusOK {
+		t.Fatalf("open = %d", code)
+	}
+	base, _ := url.Parse(f.gw.URL + "/pc/pc1/dsh/")
+	hdr := http.Header{"Origin": {f.ts.URL}} // the admin UI's origin: another port
+	for _, c := range b.Jar.Cookies(base) {
+		hdr.Add("Cookie", c.Name+"="+c.Value)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if ws, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(f.gw.URL, "http")+"/pc/pc1/dsh/api/remote.mux", &websocket.DialOptions{HTTPHeader: hdr}); err == nil {
+		ws.CloseNow()
+		t.Fatal("a websocket from another origin was let through")
+	} else if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("other origin: %v", err)
+	}
+}
+
+// Review: using DSH does not keep an idle GoProxy login going.
+func TestDSHProxyDoesNotKeepLoginAlive(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	session := f.passwordLogin(t)
+	b := browser(t)
+	if code, _ := get(t, b, f.open(t, "pc1", session)); code != http.StatusOK {
+		t.Fatalf("open = %d", code)
+	}
+	f.clock.Advance(sessionIdle - time.Minute)
+	if code, _ := get(t, b, f.gw.URL+"/pc/pc1/dsh/"); code != http.StatusOK {
+		t.Fatalf("within the idle time = %d", code)
+	}
+	f.clock.Advance(2 * time.Minute) // idle since the last GoProxy use
+	if code, _ := get(t, b, f.gw.URL+"/pc/pc1/dsh/"); code != http.StatusUnauthorized {
+		t.Fatalf("after the login went idle = %d, want 401", code)
 	}
 }

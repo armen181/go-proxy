@@ -387,3 +387,23 @@ func TestDSHSessionNames(t *testing.T) {
 		t.Fatalf("%q %q", id, title)
 	}
 }
+
+// Review: with "pause new sessions in peak hours" on, a PC's DSH session
+// starts paused like any new session.
+func TestDSHSessionGetsDefaultPause(t *testing.T) {
+	h, reg, f := peakHarness(t, alwaysPeak(t))
+	reg.SetDefaultPause(func() bool { return true })
+	req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/open-design/v1/chat/completions",
+		strings.NewReader(chatWith("deepseek-v4.1-flash", "You are DeepSeek Harness.", "work", false)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "deepseek-harness/0.3.0-rc.4 (+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/web")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 429 || f.count() != 0 {
+		t.Fatalf("new DSH session in peak hours: %d, provider calls %d", resp.StatusCode, f.count())
+	}
+}

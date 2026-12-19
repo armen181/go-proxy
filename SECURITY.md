@@ -173,14 +173,21 @@ Device tokens have the same access as a web session, except:
   only when asked (`POST /api/machines/{id}/dsh/login` or `/dsh/open`, web
   login and the admin password re-check), never stores or logs it. Disconnect
   revokes the key.
-- **DSH through GoProxy.** `/pc/{id}/dsh/` on the admin listener forwards to the
-  PC's DSH web UI over GoProxy's SSH connection. It needs GoProxy's own cookie
-  (`gp_dsh`, HttpOnly, SameSite=Strict, path `/pc/{id}/dsh/`, 12 hours at most),
-  given once per one-time ticket from `/dsh/open`, and it ends with the web
-  login that asked for it. GoProxy signs in to DSH with the token it reads on
-  the PC and keeps DSH's cookie: the browser never gets DSH's token or cookie,
-  and DSH never gets the browser's cookies or GoProxy credentials. The Host
-  and Origin guard covers the path like the rest of the admin listener.
+- **DSH through GoProxy.** `/pc/{id}/dsh/` is served on its own listener, the
+  DSH gateway (admin bind address, `settings.dshGatewayPort`, default admin
+  port + 1), never on the admin listener: a PC's DSH pages run its own scripts,
+  and on the admin UI's origin they could read the web login from
+  localStorage. The gateway serves nothing else. It forwards to the PC's DSH web
+  UI over GoProxy's SSH connection and needs GoProxy's own cookie (`gp_dsh`,
+  HttpOnly, SameSite=Strict, path `/pc/{id}/dsh/`, 12 hours at most), given
+  once per one-time ticket from `/dsh/open`; it ends with the web login that
+  asked for it (logout, password change, idle timeout; using DSH does not keep
+  the login going), and a ticket made with the operator token lasts its 12
+  hours. Requests from another origin are refused before DSH's own Origin
+  check is answered. GoProxy signs in to DSH with the token it reads on the PC
+  and keeps DSH's cookies: the browser gets neither, and DSH gets no browser
+  cookie or Authorization header. Service-Worker-Allowed and Clear-Site-Data
+  from the PC are dropped. The Host and Origin guard covers the gateway too.
 - **DSH's MCP key.** With PCs ticked, Set up DSH makes an MCP key for dsh on
   that PC, under the same rules as Setup OpenCode's. It is written only to
   `~/.dsh/.env` (mode 600); DSH's settings refer to it by name.

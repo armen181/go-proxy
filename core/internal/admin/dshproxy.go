@@ -1,8 +1,9 @@
 package admin
 
-// DeepSeek Harness (dsh) web UI through GoProxy: /pc/{id}/dsh/ serves the PC's
-// dsh web UI on GoProxy's own address, over GoProxy's SSH connection to the
-// PC. GoProxy signs in to dsh itself (the token from the PC, dsh's cookie kept
+// DeepSeek Harness (dsh) web UI through GoProxy: /pc/{id}/dsh/ on the DSH
+// gateway listener (its own port, so its own origin: a page of a PC can never
+// read the admin UI's login in localStorage) serves the PC's dsh web UI over
+// GoProxy's SSH connection to the PC. GoProxy signs in to dsh itself (the token from the PC, dsh's cookie kept
 // here), so the browser holds only GoProxy's cookie for that path, given in
 // exchange for a one-time ticket from POST /api/machines/{id}/dsh/open. That
 // path is the same site as GoProxy's page, so dsh's SameSite=Strict cookie
@@ -18,11 +19,13 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/machines"
+	"github.com/goproxy/goproxy-core/internal/netguard"
 )
 
 const (
@@ -46,6 +49,7 @@ type dshTicket struct {
 
 // dshProxySession is one browser's way into one PC's dsh web UI.
 type dshProxySession struct {
+	transport           *http.Transport
 	webSession, machine string
 	exp                 time.Time
 
@@ -84,6 +88,27 @@ func (s *Server) dshBackend() dshBackend {
 
 func dshPrefix(id string) string { return "/pc/" + url.PathEscape(id) + "/dsh" }
 
+// SetDSHGateway records the port the DSH gateway listens on (0 = none).
+func (s *Server) SetDSHGateway(port int) { s.dshGatewayPort.Store(int32(port)) }
+
+// DSHGatewayHandler serves the DSH gateway listener: only /pc/{id}/dsh/, behind
+// the same Host and Origin guard as the admin listener.
+func (s *Server) DSHGatewayHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/pc/{id}/dsh", s.handleDSHProxy)
+	mux.HandleFunc("/pc/{id}/dsh/", s.handleDSHProxy)
+	mux.HandleFunc("/", http.NotFound)
+	return netguard.Guard(mux, netguard.AllowLocal(s.allowedHosts))
+}
+
+// end stops the session: its open connections close, idle ones too.
+func (ps *dshProxySession) end() {
+	ps.cancel()
+	if ps.transport != nil {
+		ps.transport.CloseIdleConnections()
+	}
+}
+
 // handleMachineDSHOpen implements POST /api/machines/{id}/dsh/open
 // {password?}: a one-time URL on GoProxy (valid dshTicketTTL) that opens the
 // PC's dsh web UI signed in. The admin password re-check is the terminal's.
@@ -116,6 +141,11 @@ func (s *Server) handleMachineDSHOpen(w http.ResponseWriter, r *http.Request) {
 	if !s.requireRecentPassword(w, r, password) {
 		return
 	}
+	port := int(s.dshGatewayPort.Load())
+	if port == 0 {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "the DSH gateway is not running (settings.dshGatewayPort); see GoProxy's log"})
+		return
+	}
 	session := bearer(r.Header.Get("Authorization"))
 	if callerOf(r) == callerOperator {
 		session = ""
@@ -135,9 +165,18 @@ func (s *Server) handleMachineDSHOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	st.tickets[tok] = dshTicket{session: session, machine: id, exp: now.Add(dshTicketTTL)}
 	st.mu.Unlock()
+	// The gateway is on the host the caller used for GoProxy, at its port.
+	host := r.Host
+	if h, _, err := net.SplitHostPort(r.Host); err == nil {
+		host = h
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"url":       dshPrefix(id) + "/?gp_ticket=" + url.QueryEscape(tok),
+		"url":       scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port)) + dshPrefix(id) + "/?gp_ticket=" + url.QueryEscape(tok),
 		"expiresIn": int(dshTicketTTL.Seconds()),
 	})
 }
@@ -171,6 +210,18 @@ func (s *Server) handleDSHProxy(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, prefix+"/", http.StatusMovedPermanently)
 		return
 	}
+	// Only this origin's own pages: dsh's Origin check is answered for it
+	// below, so another page must not get that far.
+	if o := r.Header.Get("Origin"); o != "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		if o != scheme+"://"+r.Host {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+	}
 	if tok := r.URL.Query().Get("gp_ticket"); tok != "" {
 		s.dshStartSession(w, r, b, id, tok)
 		return
@@ -188,8 +239,9 @@ func (s *Server) handleDSHProxy(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(ps.ctx, cancel)
 	defer stop()
-	if r.Header.Get("Upgrade") != "" && ps.webSession != "" {
-		// A websocket outlives the request checks: watch the login.
+	if (r.Header.Get("Upgrade") != "" || strings.Contains(r.Header.Get("Accept"), "text/event-stream")) && ps.webSession != "" {
+		// A websocket or event stream outlives the request checks: watch the
+		// login.
 		go func() {
 			t := time.NewTicker(dshLoginWatch)
 			defer t.Stop()
@@ -229,9 +281,10 @@ func (s *Server) dshStartSession(w http.ResponseWriter, r *http.Request, b dshBa
 	ps := &dshProxySession{webSession: webSession, machine: id, exp: s.sessions.now().Add(dshProxySessionTTL),
 		listen: listen, cookies: map[string]*http.Cookie{}}
 	ps.ctx, ps.cancel = context.WithCancel(context.Background())
+	ps.transport = dshTransport(b, ps)
 	ps.rp = s.dshReverseProxy(b, ps)
 	if err := s.dshSignIn(r.Context(), b, ps); err != nil {
-		ps.cancel()
+		ps.end()
 		dshPage(w, http.StatusBadGateway, "Could not sign in to DSH", err.Error(), id)
 		return
 	}
@@ -245,7 +298,7 @@ func (s *Server) dshStartSession(w http.ResponseWriter, r *http.Request, b dshBa
 	st.mu.Lock()
 	for k, old := range st.sessions {
 		if now.After(old.exp) {
-			old.cancel()
+			old.end()
 			delete(st.sessions, k)
 		}
 	}
@@ -256,7 +309,7 @@ func (s *Server) dshStartSession(w http.ResponseWriter, r *http.Request, b dshBa
 				oldest = k
 			}
 		}
-		st.sessions[oldest].cancel()
+		st.sessions[oldest].end()
 		delete(st.sessions, oldest)
 	}
 	st.sessions[sid] = ps
@@ -282,7 +335,7 @@ func (s *Server) dshSessionFrom(r *http.Request, id string) *dshProxySession {
 	ps := st.sessions[c.Value]
 	if ps != nil && (ps.machine != id || s.sessions.now().After(ps.exp)) {
 		if ps.machine == id {
-			ps.cancel()
+			ps.end()
 			delete(st.sessions, c.Value)
 		}
 		ps = nil
@@ -291,8 +344,9 @@ func (s *Server) dshSessionFrom(r *http.Request, id string) *dshProxySession {
 	if ps == nil {
 		return nil
 	}
-	if ps.webSession != "" && !s.sessions.valid(ps.webSession) {
-		ps.cancel()
+	// alive, not valid: using DSH must not keep an idle GoProxy login going.
+	if ps.webSession != "" && !s.sessions.alive(ps.webSession) {
+		ps.end()
 		st.mu.Lock()
 		delete(st.sessions, c.Value)
 		st.mu.Unlock()
@@ -303,14 +357,27 @@ func (s *Server) dshSessionFrom(r *http.Request, id string) *dshProxySession {
 
 // endDSHSessions ends the proxy sessions of a GoProxy login (logout).
 func (s *Server) endDSHSessions(webSession string) {
-	if webSession == "" || s.dshProxy == nil {
+	if webSession == "" {
+		return
+	}
+	s.endDSHWhere(func(ps *dshProxySession) bool { return ps.webSession == webSession })
+}
+
+// endDSHSessionsExcept ends every proxy session of another login than keep
+// (the admin password was changed).
+func (s *Server) endDSHSessionsExcept(keep string) {
+	s.endDSHWhere(func(ps *dshProxySession) bool { return ps.webSession != keep })
+}
+
+func (s *Server) endDSHWhere(match func(*dshProxySession) bool) {
+	if s.dshProxy == nil {
 		return
 	}
 	st := s.dshProxy
 	st.mu.Lock()
 	for k, ps := range st.sessions {
-		if ps.webSession == webSession {
-			ps.cancel()
+		if match(ps) {
+			ps.end()
 			delete(st.sessions, k)
 		}
 	}
@@ -341,9 +408,14 @@ func (s *Server) dshSignIn(ctx context.Context, b dshBackend, ps *dshProxySessio
 		return err
 	}
 	u, err := url.Parse(link)
-	if err != nil || u.Query().Get("token") == "" {
+	if err != nil || u.Query().Get("token") == "" || u.Host == "" {
 		return errors.New("the DSH login link is not usable")
 	}
+	// The link's address was checked against the PC's current status: use
+	// it, not an older one.
+	ps.mu.Lock()
+	ps.listen = u.Host
+	ps.mu.Unlock()
 	client := &http.Client{
 		Transport:     dshTransport(b, ps),
 		Timeout:       20 * time.Second,
@@ -413,21 +485,25 @@ func (s *Server) dshReverseProxy(b dshBackend, ps *dshProxySession) *httputil.Re
 				pr.Out.Header.Set("Origin", "http://"+listen)
 			}
 		},
-		Transport:     dshTransport(b, ps),
+		Transport:     ps.transport,
 		FlushInterval: -1,
 		ModifyResponse: func(resp *http.Response) error {
-			if got := resp.Cookies(); len(got) > 0 {
-				ps.mu.Lock()
-				for _, c := range got {
-					if c.MaxAge < 0 {
-						delete(ps.cookies, c.Name)
-					} else {
-						ps.cookies[c.Name] = c
-					}
+			now := time.Now()
+			ps.mu.Lock()
+			for _, c := range resp.Cookies() {
+				if c.MaxAge < 0 || (!c.Expires.IsZero() && c.Expires.Before(now)) {
+					delete(ps.cookies, c.Name)
+				} else {
+					ps.cookies[c.Name] = c
 				}
-				ps.mu.Unlock()
-				resp.Header.Del("Set-Cookie")
 			}
+			ps.mu.Unlock()
+			// dsh's cookies stay with GoProxy, even lines that do not parse;
+			// a page of the PC may not claim the gateway's origin for a
+			// service worker or clear its data.
+			resp.Header.Del("Set-Cookie")
+			resp.Header.Del("Service-Worker-Allowed")
+			resp.Header.Del("Clear-Site-Data")
 			if loc := resp.Header.Get("Location"); loc != "" {
 				resp.Header.Set("Location", dshRewriteLocation(loc, ps.listen, prefix))
 			}

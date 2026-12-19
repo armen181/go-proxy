@@ -709,3 +709,51 @@ func TestDSHSetupGivesMCPAccess(t *testing.T) {
 		t.Fatalf("GoProxy entries left after disconnect:\n%s", patch)
 	}
 }
+
+// An unused tunnel closes by itself; one with an open connection stays.
+func TestDSHTunnelClosesWhenIdle(t *testing.T) {
+	af := newDSHFixture(t)
+	oldIdle, oldSweep := dshTunnelIdle, dshTunnelSweep
+	dshTunnelIdle, dshTunnelSweep = 50*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { dshTunnelIdle, dshTunnelSweep = oldIdle, oldSweep })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(io.Discard, c) }()
+		}
+	}()
+	conn, err := af.svc.DSHDial(context.Background(), af.machineID, ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tun := af.svc.tunnel(af.machineID)
+	time.Sleep(200 * time.Millisecond)
+	tun.mu.Lock()
+	open := tun.c != nil
+	tun.mu.Unlock()
+	if !open {
+		t.Fatal("the tunnel closed under an open connection")
+	}
+	_ = conn.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		tun.mu.Lock()
+		closed := tun.c == nil
+		tun.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the idle tunnel stayed open")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

@@ -199,6 +199,28 @@ func (r *Registry) Known(id string) bool {
 	return r.sessions[id] != nil
 }
 
+// EnsureRoot creates a top-level session with a title when it is unknown,
+// with the default "Pause in peak hours" (as Observe gives a new one). For
+// clients that send no session id (DeepSeek Harness).
+func (r *Registry) EnsureRoot(id, title string) {
+	title = cleanTitle(title)
+	if id == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sessions[id] != nil {
+		return
+	}
+	now := time.Now()
+	s := &session{View: View{ID: id, FirstSeen: now, LastSeen: now, Title: title}}
+	if r.defaultPause != nil && r.defaultPause() {
+		s.PausePeak = true
+	}
+	r.sessions[id] = s
+	r.dirty = true
+}
+
 // SetTitle stores opencode's generated title for a session.
 func (r *Registry) SetTitle(id, title string) {
 	title = cleanTitle(title)

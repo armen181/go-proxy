@@ -180,6 +180,10 @@ type ProviderGroup struct {
 type Settings struct {
 	ProxyPort int `json:"proxyPort"`
 	AdminPort int `json:"adminPort"`
+	// DSHGatewayPort is where GoProxy shows the Remote PCs' DeepSeek Harness
+	// web UIs (Open DSH), on the admin bind address: its own origin, so a
+	// page of a PC can never read the admin UI's login. 0 = adminPort + 1.
+	DSHGatewayPort int `json:"dshGatewayPort,omitempty"`
 	// ProxyBind is the IP the proxy listener binds to. Default 127.0.0.1
 	// (loopback); setting 0.0.0.0 or :: binds all interfaces (LAN access to
 	// the proxy).
@@ -955,6 +959,9 @@ func (c *Config) Validate() error {
 	if c.Settings.AdminPort < 1 || c.Settings.AdminPort > 65535 {
 		return fmt.Errorf("adminPort %d out of range", c.Settings.AdminPort)
 	}
+	if p := c.Settings.DSHGatewayPort; p != 0 && (p < 1 || p > 65535 || p == c.Settings.AdminPort || p == c.Settings.ProxyPort) {
+		return fmt.Errorf("dshGatewayPort %d must be 1 to 65535 and differ from the proxy and admin ports", p)
+	}
 	// ProxyBind must be an IP literal (hostnames and IPv6-with-zone are
 	// rejected for simplicity). Normalize has already defaulted the empty
 	// case to 127.0.0.1, so a non-empty value here must parse.
@@ -1461,4 +1468,16 @@ func derivedAccountID(a Account, oldID string) string {
 		return "acct-" + hashID("account-id|"+oldID)
 	}
 	return "acct-" + hashID("account|"+string(a.Provider)+"|"+a.Name+"|"+a.Key)
+}
+
+// EffectiveDSHGatewayPort is DSHGatewayPort, or the admin port + 1 (0 when
+// that is not a port).
+func (s Settings) EffectiveDSHGatewayPort() int {
+	if s.DSHGatewayPort != 0 {
+		return s.DSHGatewayPort
+	}
+	if p := s.AdminPort + 1; p > 1 && p <= 65535 && p != s.ProxyPort {
+		return p
+	}
+	return 0
 }
