@@ -28,10 +28,21 @@ jobs:
         with:
           fetch-depth: 0 # gitleaks scans history
 
+      # setup-go reads only go.mod's go line (1.26.0), but the build uses its
+      # toolchain line (go1.27.5). govulncheck loads Go's own source and fails
+      # when the go on PATH is older than that toolchain, so install the
+      # toolchain's version itself.
+      - name: Read the Go toolchain version
+        id: gover
+        run: |
+          v=$(sed -n 's/^toolchain go//p' core/go.mod)
+          [ -n "$v" ] || v=$(sed -n 's/^go //p' core/go.mod)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: core/go.mod
+          go-version: ${{ steps.gover.outputs.version }}
           cache-dependency-path: core/go.sum
 
       - name: Install tray build dependencies
@@ -58,9 +69,6 @@ jobs:
             CGO_ENABLED=0 GOOS=$os go build -o /dev/null ./cmd/goproxyd
           done
 
-      # Installed in core, so it is built with the toolchain core/go.mod asks
-      # for (go1.27.5). setup-go installs the go line's version (1.26), and a
-      # govulncheck built with that cannot read Go 1.27's standard library.
       - name: govulncheck
         working-directory: core
         run: |
