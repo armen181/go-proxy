@@ -3196,15 +3196,18 @@
   // PCs DSH on this PC may use through GoProxy's MCP server, with its own key.
   function dshMCPHTML(v) {
     var on = v.dshMCPMachines || [];
+    var all = !!v.dshMCPAllMachines;
     var pcs = (mach.list || []).filter(function (x) { return x.confirmed; });
     if (!pcs.length) return '';
-    return '<div class="field"><div class="field-label">AI access to Remote PCs (MCP)</div>' +
+    return '<div class="field mcp-all-scope"><div class="field-label">AI access to Remote PCs (MCP)</div>' +
+      mcpAllHTML('dsh-mcp-all', 'machine-check', all) + mcpListOpen(all) +
       pcs.map(function (x) {
         return '<label class="machine-check"><input type="checkbox" class="dsh-mcp-pc" value="' + escapeHtml(x.id) + '"' +
           (on.indexOf(x.id) >= 0 ? ' checked' : '') + '> <span>' + escapeHtml(x.name) + '</span></label>';
-      }).join('') +
-      '<p class="setting-note">DSH on ' + escapeHtml(v.name) + ' can list the ticked PCs, run commands on them and get short SSH logins, ' +
-      'with its own key; it shows in DSH under its MCP servers as goproxy-pcs. Needs Settings → AI access to Remote PCs on. Untick all and set up again to take the access away.</p></div>';
+      }).join('') + '</div>' +
+      '<p class="setting-note">DSH on ' + escapeHtml(v.name) + ' can list the chosen PCs, run commands on them and get short SSH logins, ' +
+      'with its own key; it shows in DSH under its MCP servers as goproxy-pcs. All PCs also covers PCs you add later, once their host key is confirmed. ' +
+      'Needs Settings → AI access to Remote PCs on. Untick everything and set up again to take the access away.</p></div>';
   }
 
   // startDSHSetupJob starts Set up DSH; with mcpMachines it makes an MCP key,
@@ -3611,14 +3614,17 @@
       '<li>Turn on its web UI on your network and check that it opens</li></ol>';
     // AI access to Remote PCs: the PCs opencode on this PC may use (MCP).
     var mcpOn = v.mcpMachines || [];
+    var mcpAll = !!v.mcpAllMachines;
     var mcpPCs = (mach.list || []).filter(function (x) { return x.confirmed; });
-    var mcpHTML = mcpPCs.length ? '<div class="field" id="wp-mcp"><div class="field-label">AI access to Remote PCs (MCP)</div>' +
+    var mcpHTML = mcpPCs.length ? '<div class="field mcp-all-scope" id="wp-mcp"><div class="field-label">AI access to Remote PCs (MCP)</div>' +
+      mcpAllHTML('wp-mcp-all', 'machine-check', mcpAll) + mcpListOpen(mcpAll) +
       mcpPCs.map(function (x) {
         return '<label class="machine-check"><input type="checkbox" class="wp-mcp-pc" value="' + escapeHtml(x.id) + '"' +
           (mcpOn.indexOf(x.id) >= 0 ? ' checked' : '') + '> <span>' + escapeHtml(x.name) + '</span></label>';
-      }).join('') +
-      '<p class="setting-note">opencode on ' + escapeHtml(v.name) + ' can list the ticked PCs, run commands on them and get short SSH logins, ' +
-      'with its own key. Needs Settings → AI access to Remote PCs on. Untick all to take the access away.</p></div>' : '';
+      }).join('') + '</div>' +
+      '<p class="setting-note">opencode on ' + escapeHtml(v.name) + ' can list the chosen PCs, run commands on them and get short SSH logins, ' +
+      'with its own key. All PCs also covers PCs you add later, once their host key is confirmed. ' +
+      'Needs Settings → AI access to Remote PCs on. Untick everything to take the access away.</p></div>' : '';
     var extra = '<div class="field"><label class="field-label" for="wp-model">Default model</label><div class="select-wrap"><select class="field-select" id="wp-model" disabled><option>Loading…</option></select></div>' +
       '<p class="setting-note" id="wp-model-note"></p></div>' +
       machineField('wp-port', 'Web UI port', 'number', String(v.webUIPort || st.webUIPort || MACHINE_WEBUI_PORT), '') + mcpHTML;
@@ -3627,9 +3633,13 @@
       if (!(n >= 1 && n <= 65535)) { errShow('wp-err', wrap, 'Port must be between 1 and 65535.'); return false; }
       var sel = $('#wp-model', wrap);
       var body = { password: pw, port: n, defaultModel: sel.disabled ? '' : sel.value };
-      var ticked = Array.prototype.map.call(wrap.querySelectorAll('.wp-mcp-pc:checked'), function (c) { return c.value; });
-      // A list only when there is something to give or to take away.
-      if (ticked.length || mcpOn.length) body.mcpMachines = ticked;
+      if (mcpAllOn(wrap, 'wp-mcp-all')) {
+        body.mcpAllMachines = true;
+      } else {
+        var ticked = Array.prototype.map.call(wrap.querySelectorAll('.wp-mcp-pc:checked'), function (c) { return c.value; });
+        // A list only when there is something to give or to take away.
+        if (ticked.length || mcpOn.length || mcpAll) body.mcpMachines = ticked;
+      }
       startSetupJob(v, body);
     });
     api.get(machinePath(v.id, '/models'), { quiet: true }).then(function (res) {
@@ -3805,9 +3815,13 @@
     on('mach-dsh-setup', function () {
       var p = dshParams(v);
       if (!p) return;
-      var ticked = Array.prototype.map.call(el.querySelectorAll('.dsh-mcp-pc:checked'), function (c) { return c.value; });
-      // A list only when there is something to give or to take away.
-      if (ticked.length || (v.dshMCPMachines || []).length) p.mcpMachines = ticked;
+      if (mcpAllOn(el, 'dsh-mcp-all')) {
+        p.mcpAllMachines = true;
+      } else {
+        var ticked = Array.prototype.map.call(el.querySelectorAll('.dsh-mcp-pc:checked'), function (c) { return c.value; });
+        // A list only when there is something to give or to take away.
+        if (ticked.length || (v.dshMCPMachines || []).length || v.dshMCPAllMachines) p.mcpMachines = ticked;
+      }
       startDSHSetupJob(v, p);
     });
     on('mach-dsh-restart', function () {
@@ -6763,6 +6777,29 @@
     });
   }
 
+  // mcpAllHTML is the "All PCs, also ones added later" switch over a list of
+  // PC ticks. The list sits in a .mcp-pc-list inside the same .mcp-all-scope;
+  // while the switch is on the list is hidden (the change listener below).
+  function mcpAllHTML(inputCls, labelCls, on) {
+    return '<label class="' + labelCls + '"><input type="checkbox" class="' + inputCls + ' mcp-all-toggle"' + (on ? ' checked' : '') +
+      '> <span><strong>All PCs, also ones added later</strong></span></label>';
+  }
+  function mcpListOpen(on) {
+    return '<div class="mcp-pc-list"' + (on ? ' hidden' : '') + '>';
+  }
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t || !t.classList || !t.classList.contains('mcp-all-toggle')) return;
+    var scope = t.closest('.mcp-all-scope');
+    var list = scope && scope.querySelector('.mcp-pc-list');
+    if (list) list.hidden = t.checked;
+  });
+  // mcpAllOn reports whether the "All PCs" switch in root is on.
+  function mcpAllOn(root, inputCls) {
+    var c = root.querySelector('.' + inputCls);
+    return !!(c && c.checked);
+  }
+
   // mcpChecked lists the PC ids ticked in a key form.
   function mcpChecked(root) {
     return Array.prototype.map.call(root.querySelectorAll('.mcp-pc-in:checked'), function (c) {
@@ -6771,14 +6808,15 @@
   }
 
   // mcpFormHTML is the name and PC checkboxes of the create and edit dialogs.
-  function mcpFormHTML(name, selected, machines) {
+  function mcpFormHTML(name, selected, machines, all) {
     var pcs = machines.length ? machines.map(function (m) {
       return '<label class="mcp-pc"><input type="checkbox" class="mcp-pc-in" value="' + escapeHtml(m.id) + '"' +
         (selected.indexOf(m.id) >= 0 ? ' checked' : '') + '><span>' + escapeHtml(m.name || m.id) + '</span></label>';
     }).join('') : '<p class="setting-note">No Remote PCs yet.</p>';
     return '<div class="field"><label class="field-label" for="mcp-name">Name</label>' +
       '<input type="text" class="field-input" id="mcp-name" maxlength="64" placeholder="e.g. Laptop AI tool" value="' + escapeHtml(name) + '"></div>' +
-      '<fieldset class="mcp-pcs"><legend class="field-label">PCs this key may use</legend>' + pcs + '</fieldset>' +
+      '<fieldset class="mcp-pcs mcp-all-scope"><legend class="field-label">PCs this key may use</legend>' +
+      mcpAllHTML('mcp-all-in', 'mcp-pc', all) + mcpListOpen(all) + pcs + '</div></fieldset>' +
       '<div class="machine-dlg-err" id="mcp-form-err" hidden></div>';
   }
 
@@ -6887,7 +6925,7 @@
   // refreshes the card behind it.
   function openNewMcpKey(machines, url, reload) {
     var holder = document.createElement('div');
-    holder.innerHTML = mcpFormHTML('', [], machines);
+    holder.innerHTML = mcpFormHTML('', [], machines, false);
     var dlg = openModal('New AI key', holder, {
       width: '480px',
       actions: [
@@ -6898,7 +6936,8 @@
           onClick: function () {
             var name = $('#mcp-name', holder).value.trim();
             if (!name) { errShow('mcp-form-err', holder, 'Enter a name for the key.'); return false; }
-            mcpSend('post', '/api/mcp/keys', { name: name, machines: mcpChecked(holder) }, 'Create key',
+            var all = mcpAllOn(holder, 'mcp-all-in');
+            mcpSend('post', '/api/mcp/keys', { name: name, allMachines: all, machines: all ? [] : mcpChecked(holder) }, 'Create key',
               'Creating a key needs the admin password.').then(function (res) {
               reload();
               showMcpKeyView(dlg, res, url);
@@ -6918,7 +6957,7 @@
   function openEditMcpKey(k, machines, reload) {
     var holder = document.createElement('div');
     holder.innerHTML = '<p class="setting-note">The key itself cannot be shown again. If you lost it, delete this key and make a new one.</p>' +
-      mcpFormHTML(k.name || '', k.machines || [], machines);
+      mcpFormHTML(k.name || '', k.machines || [], machines, !!k.allMachines);
     var dlg = openModal('Edit key', holder, {
       width: '480px',
       actions: [
@@ -6929,8 +6968,9 @@
           onClick: function () {
             var name = $('#mcp-name', holder).value.trim();
             if (!name) { errShow('mcp-form-err', holder, 'Enter a name for the key.'); return false; }
-            mcpSend('patch', '/api/mcp/keys/' + encodeURIComponent(k.id), { name: name, machines: mcpChecked(holder) }, 'Add a PC to the key',
-              'Adding a PC to a key needs the admin password.').then(function () {
+            var all = mcpAllOn(holder, 'mcp-all-in');
+            mcpSend('patch', '/api/mcp/keys/' + encodeURIComponent(k.id), { name: name, allMachines: all, machines: all ? [] : mcpChecked(holder) }, 'Give the key more PCs',
+              'Giving a key more PCs needs the admin password.').then(function () {
               dlg.close();
               toast('Key saved', 'success');
               reload();
@@ -6970,6 +7010,7 @@
     }
 
     function keyPCs(k) {
+      if (k.allMachines) return 'All PCs';
       var names = (k.machines || []).map(machineName).filter(Boolean);
       return names.length ? names.join(', ') : 'no PCs';
     }
@@ -7072,7 +7113,7 @@
       var box = viewEl.querySelector('#mach-mcp-access');
       if (!box || CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id) return;
       var names = ((st && st.keys) || []).filter(function (k) {
-        return (k.machines || []).indexOf(id) >= 0;
+        return k.allMachines || (k.machines || []).indexOf(id) >= 0;
       }).map(function (k) { return k.name || ''; });
       if (!names.length) return;
       box.innerHTML = '<p class="mcp-access"><strong>AI access:</strong> ' + escapeHtml(names.join(', ')) +

@@ -40,7 +40,12 @@ type Caller struct {
 	KeyID    string
 	Name     string
 	Machines []string
+	// AllMachines is a key for every Remote PC, PCs added later included.
+	AllMachines bool
 }
+
+// may reports whether the caller's key may use the PC with this id.
+func (c Caller) may(id string) bool { return c.AllMachines || contains(c.Machines, id) }
 
 // Deps connects the handler to the config and the Remote PCs.
 type Deps struct {
@@ -354,7 +359,7 @@ func decodeArgs(raw json.RawMessage, dst any) error {
 func (h *Handler) allowedPC(caller Caller, pc string) (machines.View, bool) {
 	var byName []machines.View
 	for _, v := range h.d.Machines.List() {
-		if !contains(caller.Machines, v.ID) {
+		if !caller.may(v.ID) {
 			continue
 		}
 		if v.ID == pc {
@@ -383,7 +388,7 @@ func (h *Handler) refreshStatus(ctx context.Context, caller Caller) {
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, v := range h.d.Machines.List() {
-		if !contains(caller.Machines, v.ID) || !v.Confirmed || time.Since(v.Status.Checked) < statusAge {
+		if !caller.may(v.ID) || !v.Confirmed || time.Since(v.Status.Checked) < statusAge {
 			continue
 		}
 		wg.Add(1)
@@ -412,7 +417,7 @@ func (h *Handler) listPCs(ctx context.Context, caller Caller, raw json.RawMessag
 	pcs := []pcJSON{}
 	var lines []string
 	for _, v := range h.d.Machines.List() {
-		if !contains(caller.Machines, v.ID) {
+		if !caller.may(v.ID) {
 			continue
 		}
 		system := ""

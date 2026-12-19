@@ -805,7 +805,16 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"wp-mcp-pc",
 		"mcpMachines",
 		"adminPassword",
-		"Untick all to take the access away.",
+		"Untick everything to take the access away.",
+		// A key for all PCs, also ones added later: the switch in the key
+		// dialog, Setup OpenCode and the DSH section, and the key list.
+		"All PCs, also ones added later",
+		"mcp-all-toggle",
+		"mcpAllMachines",
+		"dshMCPAllMachines",
+		"allMachines: all",
+		"return 'All PCs'",
+		"k.allMachines ||",
 		"/terminal-ticket",
 		"/terminal",
 		"?ticket=",

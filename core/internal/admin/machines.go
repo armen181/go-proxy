@@ -50,6 +50,10 @@ type machineJSON struct {
 	// DSHMCPMachines are the Remote PCs dsh on this PC may use through its
 	// own MCP key (Set up DSH); ids only.
 	DSHMCPMachines []string `json:"dshMCPMachines,omitempty"`
+	// MCPAllMachines / DSHMCPAllMachines: that key is for all PCs, PCs added
+	// later included (its list is then empty).
+	MCPAllMachines    bool `json:"mcpAllMachines,omitempty"`
+	DSHMCPAllMachines bool `json:"dshMCPAllMachines,omitempty"`
 }
 
 type pendingKeyJSON struct {
@@ -100,9 +104,11 @@ func (s *Server) machineJSONOf(v machines.View) machineJSON {
 	for _, k := range s.opts.Live.Get().MCPKeys {
 		if v.MCPKeyID != "" && k.ID == v.MCPKeyID {
 			m.MCPMachines = slices.Clone(k.Machines)
+			m.MCPAllMachines = k.AllMachines
 		}
 		if v.DSHMCPKeyID != "" && k.ID == v.DSHMCPKeyID {
 			m.DSHMCPMachines = slices.Clone(k.Machines)
+			m.DSHMCPAllMachines = k.AllMachines
 		}
 	}
 	return m
@@ -525,11 +531,12 @@ func (s *Server) handleMachineAction(w http.ResponseWriter, r *http.Request) {
 // setup also {defaultModel}.
 func (s *Server) handleMachineDSHAction(w http.ResponseWriter, r *http.Request, a machines.Action) {
 	var body struct {
-		Port          int       `json:"port"`
-		LocalOnly     *bool     `json:"localOnly"`
-		DefaultModel  string    `json:"defaultModel"`
-		MCPMachines   *[]string `json:"mcpMachines"`
-		AdminPassword string    `json:"adminPassword"`
+		Port           int       `json:"port"`
+		LocalOnly      *bool     `json:"localOnly"`
+		DefaultModel   string    `json:"defaultModel"`
+		MCPMachines    *[]string `json:"mcpMachines"`
+		MCPAllMachines bool      `json:"mcpAllMachines"`
+		AdminPassword  string    `json:"adminPassword"`
 	}
 	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
@@ -537,6 +544,10 @@ func (s *Server) handleMachineDSHAction(w http.ResponseWriter, r *http.Request, 
 	}
 	adminPassword := body.AdminPassword
 	body.AdminPassword = ""
+	if a == machines.ActionDSHSetup && body.MCPAllMachines && body.MCPMachines != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": errAllAndListSetup})
+		return
+	}
 	if body.DefaultModel != "" {
 		id, ok := knownModel(s.opencodeModels(r), body.DefaultModel)
 		if !ok {
@@ -561,18 +572,19 @@ func (s *Server) handleMachineDSHAction(w http.ResponseWriter, r *http.Request, 
 		s.swapDSHKey(id, "")
 		writeJSON(w, http.StatusAccepted, map[string]any{"jobId": jobID})
 		return
-	case a != machines.ActionDSHSetup || body.MCPMachines == nil:
+	case a != machines.ActionDSHSetup || (body.MCPMachines == nil && !body.MCPAllMachines):
 		s.startMachineJob(w, id, a, p)
 		return
 	}
-	// Set up DSH with mcpMachines: dsh on the PC gets its own MCP key for
-	// those PCs (an empty list takes that access away), as Setup OpenCode.
+	// Set up DSH with mcpMachines or mcpAllMachines: dsh on the PC gets its own
+	// MCP key for those PCs or for all (an empty list takes that access away),
+	// as Setup OpenCode.
 	pc, ok := s.machineByID(id)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "machine not found"})
 		return
 	}
-	if len(*body.MCPMachines) == 0 {
+	if !body.MCPAllMachines && len(*body.MCPMachines) == 0 {
 		p.MCPRemove = true
 		jobID, err := s.opts.Machines.Start(id, a, p)
 		if err != nil {
@@ -583,7 +595,7 @@ func (s *Server) handleMachineDSHAction(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusAccepted, map[string]any{"jobId": jobID})
 		return
 	}
-	keyID, key, ok := s.newPCKey(w, r, pc, *body.MCPMachines, adminPassword, dshKeyName)
+	keyID, key, ok := s.newPCKey(w, r, pc, listOf(body.MCPMachines), body.MCPAllMachines, adminPassword, dshKeyName)
 	if !ok {
 		return
 	}
@@ -669,13 +681,16 @@ func (s *Server) handleMachineDSHLogin(w http.ResponseWriter, r *http.Request) {
 // the PC gets its own MCP key for those PCs, replacing an older one, under
 // the rules of "New key" (MCP on, password re-check with adminPassword). An
 // empty list takes that access away; a missing one leaves it as it is.
+// mcpAllMachines instead of a list makes that key one for all PCs, PCs added
+// later included.
 func (s *Server) handleMachineSetup(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Password      string    `json:"password"`
-		Port          int       `json:"port"`
-		DefaultModel  string    `json:"defaultModel"`
-		MCPMachines   *[]string `json:"mcpMachines"`
-		AdminPassword string    `json:"adminPassword"`
+		Password       string    `json:"password"`
+		Port           int       `json:"port"`
+		DefaultModel   string    `json:"defaultModel"`
+		MCPMachines    *[]string `json:"mcpMachines"`
+		MCPAllMachines bool      `json:"mcpAllMachines"`
+		AdminPassword  string    `json:"adminPassword"`
 	}
 	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
@@ -683,6 +698,10 @@ func (s *Server) handleMachineSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	adminPassword := body.AdminPassword
 	body.AdminPassword = ""
+	if body.MCPAllMachines && body.MCPMachines != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": errAllAndListSetup})
+		return
+	}
 	if body.DefaultModel != "" {
 		id, ok := knownModel(s.opencodeModels(r), body.DefaultModel)
 		if !ok {
@@ -695,7 +714,7 @@ func (s *Server) handleMachineSetup(w http.ResponseWriter, r *http.Request) {
 	params := machines.ActionParams{
 		LAN: true, Port: body.Port, Password: body.Password, DefaultModel: body.DefaultModel,
 	}
-	if body.MCPMachines == nil {
+	if body.MCPMachines == nil && !body.MCPAllMachines {
 		s.startMachineJob(w, id, machines.ActionSetup, params)
 		return
 	}
@@ -704,7 +723,7 @@ func (s *Server) handleMachineSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "machine not found"})
 		return
 	}
-	if len(*body.MCPMachines) == 0 {
+	if !body.MCPAllMachines && len(*body.MCPMachines) == 0 {
 		params.MCPRemove = true
 		jobID, err := s.opts.Machines.Start(id, machines.ActionSetup, params)
 		if err != nil {
@@ -715,7 +734,7 @@ func (s *Server) handleMachineSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]any{"jobId": jobID})
 		return
 	}
-	keyID, key, ok := s.newPCKey(w, r, pc, *body.MCPMachines, adminPassword, pcKeyName)
+	keyID, key, ok := s.newPCKey(w, r, pc, listOf(body.MCPMachines), body.MCPAllMachines, adminPassword, pcKeyName)
 	if !ok {
 		return
 	}
@@ -730,11 +749,12 @@ func (s *Server) handleMachineSetup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"jobId": jobID})
 }
 
-// newPCKey makes a PC's own MCP key for the PCs in list, under the rules of
-// "New key": MCP on, admin password re-check. The new key exists before the
-// job starts; the old one is retired only once the job runs, so a busy PC
-// keeps working with its old key. ok false means w has the answer.
-func (s *Server) newPCKey(w http.ResponseWriter, r *http.Request, pc config.Machine, list []string, adminPassword string, name func(config.Machine) string) (keyID, key string, ok bool) {
+// newPCKey makes a PC's own MCP key for the PCs in list (or for all PCs),
+// under the rules of "New key": MCP on, admin password re-check. The new key
+// exists before the job starts; the old one is retired only once the job
+// runs, so a busy PC keeps working with its old key. ok false means w has the
+// answer.
+func (s *Server) newPCKey(w http.ResponseWriter, r *http.Request, pc config.Machine, list []string, all bool, adminPassword string, name func(config.Machine) string) (keyID, key string, ok bool) {
 	if s.mcpDisabled(w) {
 		return "", "", false
 	}
@@ -763,6 +783,7 @@ func (s *Server) newPCKey(w http.ResponseWriter, r *http.Request, pc config.Mach
 		c.MCPKeys = append(c.MCPKeys, config.MCPKey{
 			ID: keyID, Name: freeKeyName(c.MCPKeys, name(pc)), Hash: config.HashMCPKey(key),
 			CreatedAt: time.Now().UTC().Format(time.RFC3339), Machines: uniqueList(list),
+			AllMachines: all,
 		})
 		return nil
 	}); err != nil {
@@ -774,6 +795,17 @@ func (s *Server) newPCKey(w http.ResponseWriter, r *http.Request, pc config.Mach
 		return "", "", false
 	}
 	return keyID, key, true
+}
+
+// errAllAndListSetup refuses a setup that asks for both kinds of PC access.
+const errAllAndListSetup = "give either mcpAllMachines or mcpMachines, not both"
+
+// listOf is the list a setup request gave, or none.
+func listOf(l *[]string) []string {
+	if l == nil {
+		return nil
+	}
+	return *l
 }
 
 // dshKeyName is the name of dsh's MCP key on a PC: "dsh on <PC>".

@@ -219,10 +219,15 @@ An MCP key is a credential like a password for each PC it lists:
   client sends. The line is `restrict,pty` with an `expiry-time`, so sshd refuses it
   after that time even when GoProxy is off. It lasts 1 to 480 minutes.
 - A key sees only its own PCs. A PC it may not use looks the same as an unknown PC.
+- A key for **All PCs** (`allMachines`) has no list: it reaches every Remote PC there
+  is, and a PC you add later as soon as its host key is confirmed, with nothing more
+  to approve. Adding a PC to GoProxy therefore gives every such key access to it.
+  Use a list when an agent should not reach every PC you will ever add.
 
 Controls: keys are random 32-byte secrets, stored as SHA-256 and shown once. Creating
-a key, adding a PC to it and switching the server on need a web login with the
-password entered in the last 10 minutes. Device (phone) tokens cannot manage keys or
+a key, adding a PC to it, turning on All PCs and switching the server on need a web
+login with the password entered in the last 10 minutes. Going back from All PCs to a
+list ends the key's commands and SSH logins on every PC the list leaves out. Device (phone) tokens cannot manage keys or
 the switch, and an MCP key does not work on `/api/*` or `/v1/*`. Keys are never
 exported, and an import neither adds nor changes them.
 
@@ -230,7 +235,8 @@ Keys made by Setup OpenCode ("AI access to Remote PCs" on a PC): the PC's own ke
 stored on that PC, in `goproxy-mcp.key` next to opencode's config (mode 600), which
 opencode reads with `{file:…}`. It is never put in a config file, on a command line
 or in a job line. So anyone who can read that user's files on the PC can use the key
-for the PCs it lists: tick only the PCs that PC's agent needs. Running Setup again
+for the PCs it lists (with All PCs: every PC, also ones added later; the same holds
+for DSH's key in `~/.dsh/.env`): tick only the PCs that PC's agent needs. Running Setup again
 replaces the key; unticking all PCs deletes it and removes the file. Making it needs
 the same recent password entry as "New key".
 

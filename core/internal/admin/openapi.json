@@ -7011,7 +7011,7 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
+                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
                       }
                     },
                     "publicKey": {
@@ -7079,7 +7079,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
                     }
                   }
                 }
@@ -7208,7 +7208,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
                     },
                     "activity": {
                       "type": "array",
@@ -7306,7 +7306,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
                     }
                   }
                 }
@@ -7502,7 +7502,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
                     }
                   }
                 }
@@ -7612,7 +7612,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
                     }
                   }
                 }
@@ -7882,10 +7882,14 @@
                     },
                     "description": "setup and dsh-setup. Give opencode (setup) or dsh (dsh-setup) on this PC AI access to these Remote PCs (MCP server goproxy-pcs): the PC gets its own MCP key (named opencode on <PC> or dsh on <PC>), replacing an older one, stored in a mode-600 file (opencode: next to its config; dsh: ~/.dsh/.env). Needs the MCP server on and the same password re-check as a new MCP key (adminPassword). An empty list takes the access away; leaving it out changes nothing."
                   },
+                  "mcpAllMachines": {
+                    "type": "boolean",
+                    "description": "setup and dsh-setup. Instead of mcpMachines (both = 400): the PC's own MCP key is for all Remote PCs, PCs added later included, so a PC added later needs no new setup. Same rules as mcpMachines (MCP server on, password re-check)."
+                  },
                   "adminPassword": {
                     "type": "string",
                     "format": "password",
-                    "description": "The admin password, for the re-check that mcpMachines needs when the web login's last password entry is over 10 minutes old."
+                    "description": "The admin password, for the re-check that mcpMachines or mcpAllMachines needs when the web login's last password entry is over 10 minutes old."
                   }
                 }
               }
@@ -8995,6 +8999,10 @@
                               "type": "string"
                             }
                           },
+                          "allMachines": {
+                            "type": "boolean",
+                            "description": "The key is for all PCs, PCs added later included."
+                          },
                           "createdAt": {
                             "type": "string"
                           },
@@ -9088,6 +9096,10 @@
                               "type": "string"
                             }
                           },
+                          "allMachines": {
+                            "type": "boolean",
+                            "description": "The key is for all PCs, PCs added later included."
+                          },
                           "createdAt": {
                             "type": "string"
                           },
@@ -9154,6 +9166,10 @@
                     },
                     "description": "Remote PC ids this key may use (no duplicates)"
                   },
+                  "allMachines": {
+                    "type": "boolean",
+                    "description": "Every Remote PC there is at the time of a call, PCs added later included; machines stays empty. Not together with a non-empty machines list (400)."
+                  },
                   "password": {
                     "type": "string",
                     "description": "Admin password. Needed when the web login's last password entry is older than 10 minutes (the operator token needs none)."
@@ -9185,6 +9201,9 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "allMachines": {
+                      "type": "boolean"
                     },
                     "key": {
                       "type": "string",
@@ -9246,6 +9265,10 @@
                       "type": "string"
                     }
                   },
+                  "allMachines": {
+                    "type": "boolean",
+                    "description": "true: the key is for all PCs, PCs added later included (needs the password re-check; machines empty or left out). false: back to a list (machines, or no PC when left out); running calls end and SSH access is revoked on every PC the new list leaves out. A non-empty machines list on an all-PCs key without allMachines false is refused (400)."
+                  },
                   "password": {
                     "type": "string",
                     "description": "Admin password. Needed when the web login's last password entry is older than 10 minutes (the operator token needs none)."
@@ -9274,6 +9297,9 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "allMachines": {
+                      "type": "boolean"
                     }
                   }
                 }

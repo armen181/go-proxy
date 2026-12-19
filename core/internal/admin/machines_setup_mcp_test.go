@@ -211,3 +211,69 @@ func TestDSHSetupGivesTheRemotePCs(t *testing.T) {
 		t.Fatalf("the removed PC's key stayed: %+v", f.mcpKeys())
 	}
 }
+
+// Setup OpenCode and Set up DSH can give the PC a key for all PCs
+// (mcpAllMachines), shown in the PC JSON; never together with mcpMachines.
+func TestSetupAllMachines(t *testing.T) {
+	f, id, _ := newActionsFixture(t)
+	if err := os.WriteFile(filepath.Join(f.ssh.Bin, "curl"), []byte("#!/bin/sh\nexit 7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.setMCP(t, true)
+	setup := "/api/machines/" + id + "/actions/setup"
+	dsh := "/api/machines/" + id + "/actions/dsh-setup"
+	for _, p := range []string{setup, dsh} {
+		code, out := f.call(t, http.MethodPost, p, testToken, map[string]any{"password": "long enough 1", "mcpAllMachines": true, "mcpMachines": []string{id}})
+		if code != http.StatusBadRequest {
+			t.Fatalf("%s with both = %d %v, want 400", p, code, out)
+		}
+	}
+	if len(f.mcpKeys()) != 0 {
+		t.Fatal("a key was made for a refused request")
+	}
+	sess := f.passwordLogin(t)
+	f.clock.Advance(11 * time.Minute)
+	if code, out := f.call(t, http.MethodPost, setup, sess, map[string]any{"password": "long enough 1", "mcpAllMachines": true}); code != http.StatusUnauthorized {
+		t.Fatalf("stale session = %d %v, want 401", code, out)
+	}
+
+	code, out := f.call(t, http.MethodPost, setup, testToken, map[string]any{"password": "long enough 1", "port": 49374, "mcpAllMachines": true})
+	if code != http.StatusAccepted {
+		t.Fatalf("setup = %d %v", code, out)
+	}
+	f.waitJob(t, id, fmt.Sprint(out["jobId"]))
+	code, out = f.call(t, http.MethodPost, dsh, testToken, map[string]any{"mcpAllMachines": true})
+	if code != http.StatusAccepted {
+		t.Fatalf("dsh-setup = %d %v", code, out)
+	}
+	f.waitJob(t, id, fmt.Sprint(out["jobId"]))
+	pc := f.machine(t, id)
+	for _, k := range f.mcpKeys() {
+		if (k.ID == pc.MCPKeyID || k.ID == pc.DSHMCPKeyID) && (!k.AllMachines || len(k.Machines) != 0) {
+			t.Fatalf("key %+v is not an all-PCs key", k)
+		}
+	}
+	if len(f.mcpKeys()) != 2 || pc.MCPKeyID == "" || pc.DSHMCPKeyID == "" {
+		t.Fatalf("keys %+v, machine %q %q", f.mcpKeys(), pc.MCPKeyID, pc.DSHMCPKeyID)
+	}
+	_, detail := f.call(t, http.MethodGet, "/api/machines/"+id, testToken, nil)
+	m := detail["machine"].(map[string]any)
+	if m["mcpAllMachines"] != true || m["dshMCPAllMachines"] != true || m["mcpMachines"] != nil || m["dshMCPMachines"] != nil {
+		t.Fatalf("PC JSON: mcpAllMachines=%v dshMCPAllMachines=%v mcpMachines=%v dshMCPMachines=%v",
+			m["mcpAllMachines"], m["dshMCPAllMachines"], m["mcpMachines"], m["dshMCPMachines"])
+	}
+	_, list := f.call(t, http.MethodGet, "/api/machines", testToken, nil)
+	if ms, _ := list["machines"].([]any); len(ms) != 1 || ms[0].(map[string]any)["mcpAllMachines"] != true {
+		t.Fatalf("GET /api/machines = %v", list["machines"])
+	}
+
+	// mcpMachines: [] still takes the access away.
+	code, out = f.call(t, http.MethodPost, setup, testToken, map[string]any{"password": "long enough 1", "mcpMachines": []string{}})
+	if code != http.StatusAccepted {
+		t.Fatalf("remove = %d %v", code, out)
+	}
+	f.waitJob(t, id, fmt.Sprint(out["jobId"]))
+	if f.machine(t, id).MCPKeyID != "" || len(f.mcpKeys()) != 1 {
+		t.Fatalf("after remove keys %+v", f.mcpKeys())
+	}
+}

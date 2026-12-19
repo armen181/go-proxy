@@ -335,8 +335,10 @@ commands on them and get short SSH logins (see "MCP server" below). Tick the PCs
 it may use; with any ticked, Setup has a fifth step before the web UI:
 
 - it makes the PC's own MCP key, named "opencode on <PC name>", for exactly the
-  ticked PCs. Running Setup again replaces the key: the old one is deleted, its
-  running calls end and its SSH logins are taken back;
+  ticked PCs, or for **All PCs, also ones added later** (then the single ticks are
+  hidden, and a PC you add later is reachable without running Setup again, once
+  its host key is confirmed). Running Setup again replaces the key: the old one is
+  deleted, its running calls end and its SSH logins are taken back;
 - it writes the key to `goproxy-mcp.key` next to opencode's config (mode 600)
   and adds the server `goproxy-pcs` under `mcp.servers` in the config, which
   reads the key with `{file:<absolute path>}`. A backup is written first, and
@@ -347,7 +349,8 @@ It needs the MCP server on (Settings → AI access to Remote PCs) and the admin
 password when your last entry is over 10 minutes old, like **New key**. Ticking
 no PCs (API: `"mcpMachines": []`) takes the access away again: the key is
 deleted, and the server and the key file are removed from the PC. API: the
-`mcpMachines` and `adminPassword` fields of `POST /api/machines/{id}/actions/setup`.
+`mcpMachines` (or `"mcpAllMachines": true`) and `adminPassword` fields of
+`POST /api/machines/{id}/actions/setup`.
 
 **Models.** The **Models** section of a PC turns models on and off for opencode on
 that PC and sets its default. Every model is listed once, whichever providers
@@ -519,9 +522,10 @@ gives DSH's own link, for a browser on your network without GoProxy; a link
 opened from another site's page needs one reload there (DSH's cookie is
 `SameSite=Strict`).
 
-**AI access to Remote PCs:** tick PCs in the DSH section and press Set up DSH:
-DSH on that PC gets its own MCP key ("dsh on <PC>", in Settings → MCP keys)
-for those PCs and GoProxy's MCP server as `goproxy-pcs` in its MCP servers
+**AI access to Remote PCs:** tick PCs in the DSH section (or **All PCs, also
+ones added later**) and press Set up DSH: DSH on that PC gets its own MCP key
+("dsh on <PC>", in Settings → MCP keys) for those PCs, or for every PC now and
+later (API: `"mcpAllMachines": true`), and GoProxy's MCP server as `goproxy-pcs` in its MCP servers
 (the list DSH's settings show). The key is only in `~/.dsh/.env`
 (`GOPROXY_MCP_KEY`). Same rules as Setup OpenCode: MCP on, admin password
 again after 10 minutes; untick all to take it away. Disconnect and removing
@@ -644,7 +648,9 @@ short SSH login for its own key. See SECURITY.md before you turn it on.
    the address to give the client, with a copy button. API: `PUT /api/mcp` with
    `{"enabled": true, "password": "<admin password>"}`.
 2. Create a key with "New key": give it a name and tick the PCs it may use (none is
-   ticked by default). The key is shown once, with a copy button and setup text for
+   ticked by default), or tick **All PCs, also ones added later**: the key then
+   reaches every Remote PC, also one you add later as soon as its host key is
+   confirmed, and the key list shows "All PCs". The key is shown once, with a copy button and setup text for
    opencode, Claude Code and Codex. Store it in the client's own secret store. The
    setup text reads it from the environment variable `GOPROXY_MCP_KEY`; set it with
    `export GOPROXY_MCP_KEY=<key>` in the shell (or the service) that starts the client.
@@ -655,7 +661,9 @@ short SSH login for its own key. See SECURITY.md before you turn it on.
    - Claude Code: `claude mcp add --transport http goproxy-pcs <address> --header "Authorization: Bearer $GOPROXY_MCP_KEY"`.
    - Codex (`~/.codex/config.toml`): `[mcp_servers.goproxy-pcs]`, `url = "<address>"`,
      `bearer_token_env_var = "GOPROXY_MCP_KEY"`, `tool_timeout_sec = 620`.
-4. Change a key with "Edit" (name, PCs; adding a PC may ask for the admin password).
+4. Change a key with "Edit" (name, PCs; adding a PC or turning on All PCs may ask
+   for the admin password; going back from All PCs to a list ends the key's
+   commands and SSH logins on the PCs the list leaves out).
    The key itself cannot be shown again: make a new key if it is lost.
 
 To take access away: "Delete" the key (its running commands end and its temporary

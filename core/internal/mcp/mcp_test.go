@@ -56,7 +56,7 @@ func newEnv(t *testing.T) *env {
 		Enabled: e.enabled.Load,
 		Lookup: func(tok string) (Caller, bool) {
 			k, ok := e.live.MatchMCPKey(tok)
-			return Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines}, ok
+			return Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines, AllMachines: k.AllMachines}, ok
 		},
 		Machines: e.svc,
 		Version:  "test",
@@ -661,5 +661,59 @@ func waitRunning(t *testing.T, e *env, keyID string) {
 			t.Fatal("call did not start")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// An all-PCs key reaches every PC, also one added after the key was made, and
+// a PC whose host key is not confirmed is still refused.
+func TestAllMachinesKey(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	allTok := "gpm_" + strings.Repeat("b", 43)
+	if _, err := e.live.Update(func(c *config.Config) error {
+		c.MCPKeys = append(c.MCPKeys, config.MCPKey{ID: "k-all", Name: "everywhere", Hash: config.HashMCPKey(allTok),
+			CreatedAt: time.Now().UTC().Format(time.RFC3339), AllMachines: true})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.token = allTok
+	later := e.addPC(ctx, "Added Later")
+	text := func(res map[string]any) string {
+		c, _ := res["content"].([]any)
+		if len(c) == 0 {
+			return ""
+		}
+		m, _ := c[0].(map[string]any)
+		s, _ := m["text"].(string)
+		return s
+	}
+	list := text(e.call("list_pcs", map[string]any{}))
+	for _, id := range []string{e.pc, e.other, later} {
+		if !strings.Contains(list, id) {
+			t.Fatalf("list_pcs misses %s:\n%s", id, list)
+		}
+	}
+	if res := e.call("run_command", map[string]any{"pc": later, "command": "echo hi"}); res["isError"] == true || !strings.Contains(text(res), "hi") {
+		t.Fatalf("PC added later: %v", res)
+	}
+
+	// A PC whose host key nobody confirmed: listed like any PC, but no command
+	// runs on it.
+	srv := sshtest.Start(t, sshtest.Options{Password: testPW})
+	host, portStr, _ := net.SplitHostPort(srv.Addr)
+	port, _ := strconv.Atoi(portStr)
+	v, err := e.svc.Add(ctx, "Unconfirmed", host, port, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := e.call("run_command", map[string]any{"pc": v.ID, "command": "echo hi"}); res["isError"] != true || strings.Contains(text(res), "hi\n") {
+		t.Fatalf("unconfirmed PC ran a command: %v", res)
+	}
+
+	// The list key of newEnv still reaches only its PC.
+	e.token = "gpm_" + strings.Repeat("a", 43)
+	if list := text(e.call("list_pcs", map[string]any{})); strings.Contains(list, later) || strings.Contains(list, e.other) {
+		t.Fatalf("list key sees other PCs:\n%s", list)
 	}
 }

@@ -71,7 +71,7 @@ func newTermFixture(t *testing.T) *termFixture {
 		Enabled: func() bool { m := live.Get().Settings.MCP; return m != nil && m.Enabled },
 		Lookup: func(tok string) (mcp.Caller, bool) {
 			k, ok := live.MatchMCPKey(tok)
-			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines}, ok
+			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines, AllMachines: k.AllMachines}, ok
 		},
 		Machines: ms,
 	})

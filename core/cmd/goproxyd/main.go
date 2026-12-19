@@ -558,7 +558,7 @@ func run() error {
 		},
 		Lookup: func(tok string) (mcp.Caller, bool) {
 			k, ok := live.MatchMCPKey(tok)
-			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines}, ok
+			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines, AllMachines: k.AllMachines}, ok
 		},
 		Machines: machineSvc,
 		Version:  Version,
