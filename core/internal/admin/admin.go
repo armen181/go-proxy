@@ -234,7 +234,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/machines/{id}/models", s.machinesRoute(s.handleMachineModels, s.handleMachineModelsSave))
 	mux.HandleFunc("/api/machines/{id}/header-timeout", s.authWeb(s.handleMachineHeaderTimeout))
 	mux.HandleFunc("/api/machines/{id}/webui", s.authWeb(s.handleMachineWebUI))
-	mux.HandleFunc("/api/machines/{id}/dsh", s.authWeb(s.handleMachineDSH))
+	mux.HandleFunc("/api/machines/{id}/dsh", s.auth(s.handleMachineDSH))
+	mux.HandleFunc("/api/machines/{id}/dsh/login", s.authWeb(s.handleMachineDSHLogin))
 	mux.HandleFunc("/api/machines/{id}/webui/password", s.authWeb(s.handleMachineWebUIPassword))
 	mux.HandleFunc("/api/machines/{id}/jobs/{jobId}", s.authWeb(s.handleMachineJob))
 	// Terminal: the ticket is issued after a password re-check (web login or

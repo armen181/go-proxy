@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
 	"github.com/goproxy/goproxy-core/internal/users"
 )
@@ -422,5 +423,27 @@ func TestDSHProviderAndDefault(t *testing.T) {
 	}
 	if d := dshDefaultFor("gone", models[:1]); d.Model != "glm-5.1" {
 		t.Fatalf("fallback default %+v", d)
+	}
+}
+
+// Saving the PC's Models (list and default) also updates a connected dsh,
+// without a restart: dsh reads its home patch on the next request.
+func TestDSHFollowsSavedModels(t *testing.T) {
+	af := newDSHFixture(t)
+	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
+	if job := af.run(t, ActionDSHSetup, ActionParams{}); !job.OK {
+		t.Fatalf("setup: %s", job.Error)
+	}
+	if err := af.svc.updateMachine(af.machineID, func(m *config.Machine) {
+		m.Models, m.ModelsSet, m.DefaultModel = []string{"glm-5.1"}, true, "glm-5.1"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job := af.run(t, ActionModels, ActionParams{})
+	if !job.OK || !strings.Contains(strings.Join(job.Lines, "\n"), "the default is glm-5.1") {
+		t.Fatalf("models: ok=%v %s\n%s", job.OK, job.Error, strings.Join(job.Lines, "\n"))
+	}
+	if patch := af.readHome(t, ".dsh/cordis.patch.yml"); !strings.Contains(patch, "model: glm-5.1") {
+		t.Fatalf("dsh default not changed:\n%s", patch)
 	}
 }

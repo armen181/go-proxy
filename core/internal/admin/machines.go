@@ -510,8 +510,7 @@ func (s *Server) handleMachineDSHAction(w http.ResponseWriter, r *http.Request, 
 }
 
 // handleMachineDSH implements GET /api/machines/{id}/dsh: the PC's dsh status
-// (as last checked) and the login link of its running web UI, read from the
-// PC now. The link holds dsh's token, so this needs a web login.
+// as last checked.
 func (s *Server) handleMachineDSH(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w, http.MethodGet)
@@ -520,26 +519,56 @@ func (s *Server) handleMachineDSH(w http.ResponseWriter, r *http.Request) {
 	if s.machinesDisabled(w) {
 		return
 	}
-	id := r.PathValue("id")
-	v, ok := s.opts.Machines.Get(id)
+	v, ok := s.opts.Machines.Get(r.PathValue("id"))
 	if !ok {
 		machineErr(w, machines.ErrNotFound)
 		return
 	}
 	mv := machineView(v)
-	out := map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"installed": mv.Status.DSHVersion != "", "version": mv.Status.DSHVersion, "node": mv.Status.DSHNode,
 		"connected": mv.Status.DSHConnected, "service": mv.Status.DSHService, "listen": mv.Status.DSHListen,
-		"webOn": mv.Status.DSHWebOn, "port": mv.DSHPort, "localOnly": mv.DSHLocalOnly, "url": "",
+		"webOn": mv.Status.DSHWebOn, "port": mv.DSHPort, "localOnly": mv.DSHLocalOnly,
+	})
+}
+
+// handleMachineDSHLogin implements POST /api/machines/{id}/dsh/login
+// {password}: the login link of the PC's running dsh web UI, read from the PC
+// now. It holds dsh's token and gives the power to run commands on the PC, so
+// it needs the admin password again after 10 minutes, as the opencode web UI
+// password does.
+func (s *Server) handleMachineDSHLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if s.machinesDisabled(w) {
+		return
+	}
+	id := r.PathValue("id")
+	if _, ok := s.opts.Machines.Get(id); !ok {
+		machineErr(w, machines.ErrNotFound)
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	password := body.Password
+	body.Password = ""
+	if !s.requireRecentPassword(w, r, password) {
+		return
 	}
 	link, err := s.opts.Machines.DSHLoginLink(r.Context(), id)
 	if err != nil {
-		out["urlError"] = err.Error()
-	} else {
-		out["url"] = link
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, map[string]any{"url": link})
 }
 
 // handleMachineSetup implements POST /actions/setup {password, port, defaultModel}: the one

@@ -473,11 +473,9 @@ func (s *Service) dshConnect(ctx context.Context, c *sshx.Client, m config.Machi
 	if d.Users == nil || d.Server == nil || d.DSHModels == nil {
 		return m, errors.New("DeepSeek Harness setup is not available")
 	}
-	server := d.Server(pcIP)
-	if !serverRe.MatchString(server) {
+	if !serverRe.MatchString(d.Server(pcIP)) {
 		return m, errors.New(invalidServerText)
 	}
-	baseURL := strings.TrimSuffix(server, "/console") + "/v1"
 
 	uid, err := s.dshUser(m)
 	if err != nil {
@@ -486,11 +484,6 @@ func (s *Service) dshConnect(ctx context.Context, c *sshx.Client, m config.Machi
 	if m, err = s.findOrErr(m.ID); err != nil {
 		return m, err
 	}
-	models := d.DSHModels(ctx, uid)
-	if len(models) == 0 {
-		return m, errors.New("GoProxy offers no models to this PC; check Settings → opencode → models")
-	}
-
 	// The key: kept when the PC's key is this user's, else a new one.
 	st, err := s.readStatus(ctx, c)
 	if err != nil {
@@ -514,24 +507,73 @@ func (s *Service) dshConnect(ctx context.Context, c *sshx.Client, m config.Machi
 		emit("DSH already has its GoProxy key")
 	}
 
+	if wantDefault == "" {
+		wantDefault = m.DefaultModel
+	}
+	return m, s.dshWritePatch(ctx, c, m, pcIP, uid, wantDefault, emit)
+}
+
+// dshWritePatch writes GoProxy's provider, with the models GoProxy offers
+// the PC's dsh user, and the default model into the PC's home patch. dsh
+// reads the change on its next request.
+func (s *Service) dshWritePatch(ctx context.Context, c *sshx.Client, m config.Machine, pcIP net.IP, uid, wantDefault string, emit func(string)) error {
+	d := s.opencodeDeps()
+	server := d.Server(pcIP)
+	if !serverRe.MatchString(server) {
+		return errors.New(invalidServerText)
+	}
+	models := d.DSHModels(ctx, uid)
+	if len(models) == 0 {
+		return errors.New("GoProxy offers no models to this PC; choose some in its Models list")
+	}
 	files, err := readHomeFiles(ctx, c, ".dsh", "cordis.patch.yml")
 	if err != nil {
-		return m, err
+		return err
 	}
 	def := dshDefaultFor(wantDefault, models)
-	patch, err := editDSHPatch(files["cordis.patch.yml"], dshProviderFor(baseURL, models), def)
+	patch, err := editDSHPatch(files["cordis.patch.yml"], dshProviderFor(strings.TrimSuffix(server, "/console")+"/v1", models), def)
 	if err != nil {
-		return m, err
+		return err
 	}
 	script, err := sshx.WriteHomeFileScript(".dsh/cordis.patch.yml", patch, "600")
 	if err != nil {
-		return m, errors.New("could not write ~/.dsh/cordis.patch.yml")
+		return errors.New("could not write ~/.dsh/cordis.patch.yml")
 	}
 	if err := runOK(ctx, c, script, "could not write ~/.dsh/cordis.patch.yml"); err != nil {
-		return m, err
+		return err
 	}
-	emit(fmt.Sprintf("DSH lists %d GoProxy models; the default is %s", len(models), def.Model))
-	return m, nil
+	emit(fmt.Sprintf("DSH lists %s; the default is %s", countOf(len(models), "GoProxy model"), def.Model))
+	return nil
+}
+
+// dshApplyModels gives a connected dsh the PC's saved model list and default
+// (Models section). A PC whose dsh is not set up is left alone.
+func (s *Service) dshApplyModels(ctx context.Context, m config.Machine, emit func(string)) error {
+	reg := s.opencodeDeps().Users
+	if m.DSHUserID == "" || reg == nil {
+		return nil
+	}
+	u, ok := reg.Get(m.DSHUserID)
+	if !ok {
+		return nil
+	}
+	c, err := s.connect(ctx, m)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	st, err := s.readStatus(ctx, c)
+	if err != nil {
+		return err
+	}
+	if st.DSHVersion == "" || st.dshKeySHA != u.TokenHash {
+		return nil
+	}
+	pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	if err != nil {
+		return err
+	}
+	return s.dshWritePatch(ctx, c, m, pcIP, m.DSHUserID, m.DefaultModel, emit)
 }
 
 // dshUser returns the PC's dsh user, creating "dsh on <PC>" when needed.

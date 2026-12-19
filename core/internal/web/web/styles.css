@@ -2262,6 +2262,8 @@ input[type="range"].range::-moz-range-thumb {
 /* Looks like a terminal, so it stands out from the plain buttons beside it. */
 .btn-term { background: #0F172A; color: #fff; border-color: #0F172A; }
 .btn-term:hover { background: #1E293B; }
+.btn-dsh { background: #4D6BFE; color: #fff; border-color: #4D6BFE; }
+.btn-dsh:hover { background: #3A56E0; }
 .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
 .machine-head, .machine-row {
   display: grid;

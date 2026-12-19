@@ -457,6 +457,55 @@ changes nothing.
   **Close**. A second action on the same PC is refused
   with 409 until then.
 
+### Set up DeepSeek Harness (DSH) on a PC
+
+DeepSeek Harness (`@deepseek-ai/dsh`, a developer preview by DeepSeek) is a
+coding agent with a web UI. A PC's page has a **DeepSeek Harness (DSH)**
+section next to opencode.
+
+**Set up DSH** does everything in one job and skips finished steps:
+
+1. Installs Node 24 (from nodejs.org, checked against its `SHASUMS256.txt`) and
+   DSH (npm) under `~/.local/share/goproxy/dsh`, about 1.1 GB, and writes
+   `~/.local/bin/dsh` so `dsh` works in a terminal (an existing `dsh` of your
+   own there is left alone). No sudo; nvm or the system's Node are not touched.
+   It needs `curl` and 1.5 GB free in the home folder.
+2. Creates the GoProxy user **dsh on <PC>** and writes its key to
+   `~/.dsh/.env` as `GOPROXY_API_KEY` (mode 600; other lines stay). GoProxy keeps
+   only the key's hash, as for every user. Adds GoProxy's provider (OpenAI chat,
+   `http://<GoProxy>:4880/v1`, the PC's Models list with context size, image
+   input and reasoning levels) and the default model to `~/.dsh/cordis.patch.yml`,
+   the file DSH's own Settings write; your other entries and comments stay.
+3. Runs the web UI as the user service `goproxy-dsh.service` (systemd; on macOS
+   the LaunchAgent `ai.goproxy.dsh`, untested) on the PC's local-network address,
+   port 3080 by default, or on 127.0.0.1 with "reachable from the local network"
+   off. It turns on lingering when the PC allows it, so the web UI also runs
+   after a reboot without a login; otherwise the job says the one command to run.
+4. Waits for DSH's login line and checks that the web UI answers.
+
+**Open DSH** (on the PC page and in the PC list) asks GoProxy for the login link
+and opens it; the browser then stays signed in for 30 days. The link holds a
+token that DSH makes new at each start of the web UI. It is read from the PC on
+each click, never stored, logged or shown, and needs the admin password again
+after 10 minutes, as the terminal does.
+
+**Single steps:** *Restart web UI* applies a new port or the local-network
+switch. *Update DSH* updates Node 24 and DSH and restarts the web UI.
+*Disconnect* stops the web UI, removes GoProxy's provider, default and key, and
+revokes the key; DSH, its sessions and your own settings stay.
+
+Saving the PC's **Models** also updates a connected DSH; it reads the change on
+its next request, without a restart.
+
+The PC's status shows DSH's version, its Node, whether it is connected (the key
+in `~/.dsh/.env` is its user's; the PC sends GoProxy only the key's hash) and
+whether the web UI runs and answers.
+
+API: `POST /api/machines/{id}/actions/dsh-setup` (`{port, localOnly,
+defaultModel}`), `dsh-update`, `dsh-restart` (`{port, localOnly}`),
+`dsh-disconnect`; `GET /api/machines/{id}/dsh` (status);
+`POST /api/machines/{id}/dsh/login` (`{password?}`, the link). See `docs/API.md`.
+
 ### Wait for the first answer
 
 opencode gives up on a request whose reply has not started after a set time.

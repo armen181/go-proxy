@@ -162,6 +162,16 @@ Device tokens have the same access as a web session, except:
 - **Web UI on the local network.** Turning it on lets anyone on the LAN who has
   the password run commands on that PC as the user that runs opencode. Keep it off
   unless needed, and rotate the password when it is no longer needed.
+- **DeepSeek Harness (DSH) on a PC.** Set up DSH installs Node and DSH under
+  `~/.local/share/goproxy/dsh` without sudo, after checking Node against
+  nodejs.org's checksums. DSH gets its own GoProxy user; the key is written only
+  as file content (`~/.dsh/.env`, mode 600) through the SSH session's script,
+  never on a command line, and GoProxy keeps only its hash. The status check
+  prints only that hash. DSH's web UI listens on the PC's local-network address
+  (or 127.0.0.1) and is protected by DSH's own token: anyone with the login link
+  can run commands on the PC as that user. GoProxy reads the link from the PC
+  only when asked (`POST /api/machines/{id}/dsh/login`, web login and the admin
+  password re-check), never stores or logs it. Disconnect revokes the key.
 - **Connect edits the PC's opencode files.** It approves only the sign-in code
   its own command printed, removes only the `goproxy` provider block from its
   config files after a backup, and never edits a file that has comments.

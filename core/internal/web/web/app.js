@@ -2438,6 +2438,7 @@
       '<div class="machine-cell machine-checked"><span class="machine-label">Last checked</span>' + escapeHtml(machineCheckedText(st)) + '</div>' +
       '<div class="machine-cell machine-actions"><button class="btn btn-term btn-sm" data-term="' + escapeHtml(v.id) + '"' +
         (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+        machOpenDSHHTML(v, 'btn btn-sm') +
         machOpenWebHTML(v, 'btn btn-primary btn-sm') +
         '<button class="btn btn-secondary btn-sm" data-check="' + escapeHtml(v.id) + '"' +
         (needs ? ' disabled title="Confirm this PC first"' : '') + '>Check now</button></div>' +
@@ -2470,6 +2471,13 @@
       btn.addEventListener('click', function (e) {
         e.stopPropagation();
         checkNow(btn.getAttribute('data-check'), btn);
+      });
+    });
+    $$('[data-dsh-open]', viewEl).forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var v = (mach.list || []).filter(function (x) { return x.id === btn.getAttribute('data-dsh-open'); })[0];
+        if (v) openDSH(v);
       });
     });
     // The web UI button never opens the PC page (the row click does that).
@@ -2652,6 +2660,7 @@
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Overview</h3>' +
       '<div class="view-actions"><button class="btn btn-term btn-sm" id="mach-term-open"' + (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+      machOpenDSHHTML(v, 'btn btn-sm') +
       '<span id="mach-webui-slot">' + machOpenWebHTML(v, 'btn btn-primary btn-sm') + '</span>' +
       '<button class="btn btn-secondary btn-sm" id="mach-check"' + (needs ? ' disabled' : '') + '>Check now</button>' +
       '<button class="btn btn-secondary btn-sm" id="mach-rename">Rename</button></div></div>' +
@@ -2663,6 +2672,7 @@
     html += machOCSectionHTML(v);
     html += '<div id="mach-models-slot"></div>';
     html += machWebSectionHTML(v);
+    html += machDSHSectionHTML(v);
     html += machUsageSectionHTML(v);
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Activity</h3></div>' +
@@ -3041,6 +3051,110 @@
       danger: true
     }).then(function (ok) {
       if (ok) startMachineJob(v, '/actions/disconnect', {}, 'Disconnect from GoProxy');
+    });
+  }
+
+  // ---- DeepSeek Harness (dsh) ----
+  // Server: core/internal/machines/dsh.go. GoProxy installs its own copy with
+  // its own Node, connects it with a key of its own and runs its web UI as a
+  // user service. Its login link carries a token that changes at every start.
+  var DSH_PORT = 3080;
+
+  function machDSHReason(v) {
+    var st = v.status || {};
+    if (machineNeedsKey(v)) return 'Confirm this PC first';
+    if (!st.online) return 'The PC is offline';
+    if (st.dshService !== 'active') return 'The DSH web UI is not running: use Set up DSH or Restart web UI';
+    if (st.dshListen && st.dshListen.indexOf('127.0.0.1:') === 0) return 'The DSH web UI listens on that PC only';
+    if (!st.dshWebOn) return 'The DSH web UI is not reachable from the network';
+    return '';
+  }
+
+  // machOpenDSHHTML is the "Open DSH" button, shown once dsh is installed.
+  function machOpenDSHHTML(v, cls) {
+    var st = v.status || {};
+    if (!st.dshVersion) return '';
+    var why = machDSHReason(v);
+    return '<button class="' + cls + ' btn-dsh" data-dsh-open="' + escapeHtml(v.id) + '"' +
+      (why ? ' disabled title="' + escapeHtml(why) + '"' : ' title="Open DeepSeek Harness on this PC, signed in"') + '>Open DSH</button>';
+  }
+
+  // openDSH asks GoProxy for the login link (the admin password again after
+  // 10 minutes) and opens it in a new tab. The link is never shown or kept.
+  function openDSH(v) {
+    machineRecheck(v, '/dsh/login', 'Open DSH on ' + v.name, function (res) {
+      if (!res || !res.url) return;
+      var w = window.open(res.url, '_blank');
+      if (!w) {
+        toast('Your browser blocked the new tab. Allow pop-ups for GoProxy, then click Open DSH again.', 'error');
+        return;
+      }
+      try { w.opener = null; } catch (e) { /* other origin */ }
+    });
+  }
+
+  function machDSHLine(v) {
+    var st = v.status || {};
+    if (!st.online) return st.checked ? 'The PC is offline, so its DSH state is unknown.' : 'Not checked yet.';
+    if (!st.dshVersion) return 'Not installed';
+    var parts = ['Installed ' + st.dshVersion + (st.dshNode ? ' (Node ' + st.dshNode + ')' : '')];
+    parts.push(st.dshConnected ? 'connected to GoProxy' : 'not connected to GoProxy');
+    if (st.dshService === 'active') parts.push('web UI running on ' + (st.dshListen || 'port ' + (v.dshPort || DSH_PORT)));
+    else if (st.dshService === 'failed') parts.push('the web UI failed to start');
+    else if (st.dshService) parts.push('web UI stopped');
+    else parts.push('no web UI yet');
+    return parts.join(' \u00b7 ');
+  }
+
+  function machDSHSectionHTML(v) {
+    var st = v.status || {};
+    var installed = !!st.dshVersion;
+    var up = !!st.online && !machineNeedsKey(v) && !machineBusy(v);
+    var why = machineNeedsKey(v) ? 'Confirm this PC first' : (machineBusy(v) ? 'Wait for the running job' : '');
+    function btn(id, label, on, variant) {
+      return '<button class="btn ' + (variant || 'btn-secondary') + ' btn-sm" id="' + id + '"' +
+        (on ? '' : ' disabled' + (why ? ' title="' + escapeHtml(why) + '"' : '')) + '>' + escapeHtml(label) + '</button>';
+    }
+    var ready = installed && st.dshConnected && st.dshService === 'active';
+    var dis = up ? '' : ' disabled';
+    return '<section class="card machine-section" id="mach-dsh"><div class="card-header"><h3>DeepSeek Harness (DSH)</h3>' +
+      '<span class="badge badge-amber" title="DeepSeek says its settings may change between versions">preview</span></div>' +
+      '<p class="machine-state">' + escapeHtml(machDSHLine(v)) + '</p>' +
+      '<p class="setting-note">Set up DSH installs DeepSeek Harness with its own Node in your user folder on the PC (about 1.1 GB; no sudo, other programs stay as they are), connects it to GoProxy with its own key, makes a GoProxy model its default (the Models list above applies to it too) and runs its web UI, also after a reboot.</p>' +
+      '<label class="sess-switch machine-switch"><span class="switch"><input type="checkbox" id="mach-dsh-lan"' +
+      (v.dshLocalOnly ? '' : ' checked') + dis + ' aria-label="Web UI reachable from the local network"><span class="track"></span></span>' +
+      '<span>Web UI reachable from the local network</span></label>' +
+      machineField('mach-dsh-port', 'Web UI port', 'number', String(v.dshPort || DSH_PORT), '') +
+      '<div class="machine-dlg-err" id="mach-dsh-err" hidden></div>' +
+      '<div class="machine-btns">' + btn('mach-dsh-setup', 'Set up DSH', up, ready ? '' : 'btn-primary') +
+      machOpenDSHHTML(v, 'btn btn-sm') + '</div>' +
+      '<details class="machine-more"' + (mach.dshMoreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' +
+      btn('mach-dsh-restart', 'Restart web UI', up && installed) +
+      btn('mach-dsh-update', 'Update DSH', up && installed) +
+      btn('mach-dsh-disconnect', 'Disconnect', up && installed && (st.dshConnected || !!st.dshService)) +
+      '</div></details>' +
+      '<p class="setting-note">Anyone with the DSH login link can run commands on ' + escapeHtml(v.name) + '. GoProxy opens it for you; it changes each time the web UI starts.</p></section>';
+  }
+
+  // dshParams reads the web UI switch and port of the DSH section.
+  function dshParams(v) {
+    var portEl = $('#mach-dsh-port', viewEl);
+    var port = parseInt(portEl ? portEl.value : '', 10);
+    if (!(port >= 1 && port <= 65535)) {
+      errShow('mach-dsh-err', viewEl, 'The port must be a number from 1 to 65535.');
+      return null;
+    }
+    var lan = $('#mach-dsh-lan', viewEl);
+    return { port: port, localOnly: !!(lan && !lan.checked) };
+  }
+
+  function confirmDSHDisconnect(v) {
+    confirmDialog('This stops the DSH web UI on ' + v.name + ', removes GoProxy from its models and its GoProxy key, and the old key stops working at once. DeepSeek Harness, its sessions and your own settings stay.', {
+      title: 'Disconnect DSH',
+      confirmLabel: 'Disconnect',
+      danger: true
+    }).then(function (ok) {
+      if (ok) startMachineJob(v, '/actions/dsh-disconnect', {}, 'Disconnect DSH');
     });
   }
 
@@ -3581,6 +3695,21 @@
         mach.revealed = { machineId: v.id, password: res.password };
         paintRevealed();
       });
+    });
+    on('mach-dsh-setup', function () {
+      var p = dshParams(v);
+      if (p) startMachineJob(v, '/actions/dsh-setup', p, 'Set up DSH');
+    });
+    on('mach-dsh-restart', function () {
+      var p = dshParams(v);
+      if (p) startMachineJob(v, '/actions/dsh-restart', p, 'Restart the DSH web UI');
+    });
+    on('mach-dsh-update', function () { startMachineJob(v, '/actions/dsh-update', {}, 'Update DSH'); });
+    on('mach-dsh-disconnect', function () { confirmDSHDisconnect(v); });
+    var dshMore = $('#mach-dsh .machine-more', el);
+    if (dshMore) dshMore.addEventListener('toggle', function () { mach.dshMoreOpen = dshMore.open; });
+    $$('[data-dsh-open]', el).forEach(function (b) {
+      b.addEventListener('click', function () { openDSH(v); });
     });
     on('mach-usage-revoke', function () { revokeMachineSignin(v); });
     on('mach-usage-reconnect', function () { confirmConnect(v); });

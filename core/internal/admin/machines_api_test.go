@@ -162,7 +162,7 @@ func TestMachinesAPIDeviceTokenReadOnly(t *testing.T) {
 	id := out["machine"].(map[string]any)["id"].(string)
 	_, devTok := createAPIToken(t, f.ts.URL, "phone")
 
-	for _, path := range []string{"/api/machines", "/api/machines/" + id, "/api/machines/ssh-key"} {
+	for _, path := range []string{"/api/machines", "/api/machines/" + id, "/api/machines/ssh-key", "/api/machines/" + id + "/dsh"} {
 		if code, out := f.call(t, http.MethodGet, path, devTok, nil); code != http.StatusOK {
 			t.Fatalf("GET %s with device token = %d %v, want 200", path, code, out)
 		}
@@ -179,7 +179,7 @@ func TestMachinesAPIDeviceTokenReadOnly(t *testing.T) {
 		{http.MethodDelete, "/api/machines/" + id + "?removeKey=1", nil},
 		// DeepSeek Harness: the login link carries dsh's token, and the
 		// actions change the PC.
-		{http.MethodGet, "/api/machines/" + id + "/dsh", nil},
+		{http.MethodPost, "/api/machines/" + id + "/dsh/login", nil},
 		{http.MethodPost, "/api/machines/" + id + "/actions/dsh-setup", nil},
 		{http.MethodPost, "/api/machines/" + id + "/actions/dsh-disconnect", nil},
 	}
@@ -195,8 +195,14 @@ func TestMachinesAPIDeviceTokenReadOnly(t *testing.T) {
 	// With the web login: a PC never set up has no dsh and says why there is
 	// no link.
 	code, out = f.call(t, http.MethodGet, "/api/machines/"+id+"/dsh", testToken, nil)
-	if code != http.StatusOK || out["installed"] != false || out["url"] != "" || out["urlError"] == "" || out["port"] != float64(3080) {
+	if code != http.StatusOK || out["installed"] != false || out["port"] != float64(3080) {
 		t.Fatalf("GET dsh = %d %v", code, out)
+	}
+	if _, has := out["url"]; has {
+		t.Fatal("the status must not carry the login link")
+	}
+	if code, out := f.call(t, http.MethodPost, "/api/machines/"+id+"/dsh/login", testToken, nil); code != http.StatusConflict || out["error"] == "" {
+		t.Fatalf("login link without dsh = %d %v, want 409 with the reason", code, out)
 	}
 	if code, _ := f.call(t, http.MethodGet, "/api/machines/nope/dsh", testToken, nil); code != http.StatusNotFound {
 		t.Fatalf("GET dsh of an unknown PC = %d, want 404", code)

@@ -37,7 +37,7 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/config/` | `Config`, `Settings`, validation, encrypted save/load, price and model facts |
 | `core/internal/admin/` | admin REST, SSE, web login, device tokens, OpenAPI |
 | `core/internal/sshx/` | Remote PCs: GoProxy's SSH identity, local-network address check, host-key pinning, `sh -s` runs |
-| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log, MCP command runs and temporary SSH grants (`mcp.go`) |
+| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log, opencode setup, DeepSeek Harness setup (`dsh.go`, `dshpatch.go`), MCP command runs and temporary SSH grants (`mcp.go`) |
 | `core/internal/mcp/` | MCP server for Remote PCs on `/mcp`: stateless JSON-RPC, MCP keys, tools `list_pcs`, `run_command`, `get_ssh_access`; 4 commands at a time |
 | `core/internal/terminal/` | Remote PC terminal: websocket to SSH PTY bridge, limits (4 open, 30 min idle), no keystroke logging |
 | `core/internal/web/web/` | embedded web UI (vanilla JS, no build step) |

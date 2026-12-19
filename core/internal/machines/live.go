@@ -18,6 +18,9 @@ import (
 // both. A PC that is not set up yet is left alone; setup uses the choice.
 func (s *Service) applyModels(ctx context.Context, m config.Machine, emit func(string)) error {
 	emit(fmt.Sprintf("Saved in GoProxy: %s, default %s.", countOf(len(m.Models), "model"), m.DefaultModel))
+	if err := s.dshApplyModels(ctx, m, emit); err != nil {
+		return err
+	}
 	version, signedIn, err := s.opencodeState(ctx, m)
 	switch {
 	case errors.Is(err, errNotInstall):

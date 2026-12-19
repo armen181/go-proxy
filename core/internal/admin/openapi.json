@@ -7884,7 +7884,7 @@
     },
     "/api/machines/{id}/dsh": {
       "get": {
-        "summary": "DeepSeek Harness on a remote PC: status and login link",
+        "summary": "DeepSeek Harness on a remote PC: status",
         "tags": [
           "machines"
         ],
@@ -7894,7 +7894,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "The PC's dsh status as last checked, and the login link of its running web UI, read from the PC now. The link carries dsh's token (new at every start of the web UI); opening it signs the browser in for 30 days. Web login or operator token only; device tokens get 403.",
+        "description": "The PC's dsh status as last checked (POST /api/machines/{id}/check reads it again). Device tokens may read it.",
         "parameters": [
           {
             "name": "id",
@@ -7907,7 +7907,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Status; url is empty and urlError says why when there is no link.",
+            "description": "Status.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7943,13 +7943,6 @@
                     },
                     "localOnly": {
                       "type": "boolean"
-                    },
-                    "url": {
-                      "type": "string",
-                      "description": "Login link; holds a token: show it to the owner only."
-                    },
-                    "urlError": {
-                      "type": "string"
                     }
                   }
                 }
@@ -7958,6 +7951,73 @@
           },
           "404": {
             "description": "Unknown PC"
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/dsh/login": {
+      "post": {
+        "summary": "DeepSeek Harness on a remote PC: login link",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_dsh_login",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "The login link of the PC's running dsh web UI, read from the PC now. It carries dsh's token (new at every start of the web UI); opening it signs the browser in for 30 days. When the web login's last password entry is over 10 minutes old the body must carry the admin password (401 {\"error\":\"password required\"} otherwise). Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The link; it holds a token: show it to the owner only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The admin password is needed again"
+          },
+          "404": {
+            "description": "Unknown PC"
+          },
+          "409": {
+            "description": "dsh is not installed or its web UI is not running; error says which"
           }
         }
       }
