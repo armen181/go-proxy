@@ -329,6 +329,26 @@ free disk space; with less, it says how much is free and changes nothing.
 Pressing it again later is safe; leave the field empty to keep the current
 password. The single steps below are under **Single steps**.
 
+**AI access to Remote PCs from this PC's opencode.** Setup can also add GoProxy's
+MCP server to opencode on the PC, so an agent there can list the Remote PCs, run
+commands on them and get short SSH logins (see "MCP server" below). Tick the PCs
+it may use; with any ticked, Setup has a fifth step before the web UI:
+
+- it makes the PC's own MCP key, named "opencode on <PC name>", for exactly the
+  ticked PCs. Running Setup again replaces the key: the old one is deleted, its
+  running calls end and its SSH logins are taken back;
+- it writes the key to `goproxy-mcp.key` next to opencode's config (mode 600)
+  and adds the server `goproxy-pcs` under `mcp.servers` in the config, which
+  reads the key with `{file:<absolute path>}`. A backup is written first, and
+  every other byte of the config is kept;
+- the web UI step restarts opencode's service, which loads the server.
+
+It needs the MCP server on (Settings → AI access to Remote PCs) and the admin
+password when your last entry is over 10 minutes old, like **New key**. Ticking
+no PCs (API: `"mcpMachines": []`) takes the access away again: the key is
+deleted, and the server and the key file are removed from the PC. API: the
+`mcpMachines` and `adminPassword` fields of `POST /api/machines/{id}/actions/setup`.
+
 **Models.** The **Models** section of a PC turns models on and off for opencode on
 that PC and sets its default. Every model is listed once, whichever providers
 serve it: GoProxy picks the provider and moves to the next one when it runs

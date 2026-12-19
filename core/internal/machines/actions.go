@@ -84,6 +84,12 @@ type ActionParams struct {
 	Password       string // the owner's own choice; "" keeps or creates one
 	DefaultModel   string // setup only; "" keeps the PC's choice
 	LocalOnly      *bool  // dsh-setup, dsh-restart: web UI on 127.0.0.1 only (nil keeps the PC's setting)
+	// MCPKey (setup only) is the MCP key opencode on the PC uses to reach
+	// the Remote PCs (AI access). It goes into a mode-600 file and is never
+	// logged. "" leaves opencode's MCP settings alone.
+	MCPKey string
+	// MCPRemove (setup only) takes that access away again.
+	MCPRemove bool
 }
 
 // Job is one action run on a PC. Lines holds the last 100 output lines with

@@ -557,6 +557,9 @@ type Machine struct {
 	// 127.0.0.1 instead of the PC's local-network address.
 	DSHPort      int  `json:"dshPort,omitempty"`
 	DSHLocalOnly bool `json:"dshLocalOnly,omitempty"`
+	// MCPKeyID is the MCP key Setup made for opencode on this PC (AI access
+	// to the Remote PCs); "" when it has none.
+	MCPKeyID string `json:"mcpKeyID,omitempty"`
 }
 
 // SSHIdentity is GoProxy's own SSH key, used to log in to remote PCs.

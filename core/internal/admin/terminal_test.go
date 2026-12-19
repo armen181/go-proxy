@@ -21,6 +21,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
 	"github.com/goproxy/goproxy-core/internal/machines"
+	"github.com/goproxy/goproxy-core/internal/mcp"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/sshx/sshtest"
 	"github.com/goproxy/goproxy-core/internal/terminal"
@@ -65,9 +66,18 @@ func newTermFixture(t *testing.T) *termFixture {
 	bus := proxy.NewEventBus()
 	ms := machines.New(machines.Options{Live: live, Comment: "goproxy@test"})
 	f := &termFixture{live: live}
+	// The MCP server is wired but off (settings.mcp), as in a fresh install.
+	h := mcp.NewHandler(mcp.Deps{
+		Enabled: func() bool { m := live.Get().Settings.MCP; return m != nil && m.Enabled },
+		Lookup: func(tok string) (mcp.Caller, bool) {
+			k, ok := live.MatchMCPKey(tok)
+			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines}, ok
+		},
+		Machines: ms,
+	})
 	srv := New(Options{
 		OpencodeModels: f.listModels,
-		Token:          testToken, Live: live, Bus: bus, Machines: ms, Version: "test",
+		Token:          testToken, Live: live, Bus: bus, Machines: ms, MCP: h, Version: "test",
 		Terminals: terminal.NewManager(4, 30*time.Minute),
 	})
 	clk := &fakeClock{t: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}

@@ -7011,7 +7011,7 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
                       }
                     },
                     "publicKey": {
@@ -7079,7 +7079,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
                     }
                   }
                 }
@@ -7208,7 +7208,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
                     },
                     "activity": {
                       "type": "array",
@@ -7306,7 +7306,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
                     }
                   }
                 }
@@ -7502,7 +7502,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
                     }
                   }
                 }
@@ -7612,7 +7612,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key)."
                     }
                   }
                 }
@@ -7874,6 +7874,18 @@
                   "defaultModel": {
                     "type": "string",
                     "description": "opencode's default model; empty keeps the PC's choice, or deepseek-v4.1-flash on a new PC."
+                  },
+                  "mcpMachines": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Setup only. Give opencode on this PC AI access to these Remote PCs (MCP server goproxy-pcs): the PC gets its own MCP key (named opencode on <PC>), replacing an older one, stored in a mode-600 file next to opencode's config. Needs the MCP server on and the same password re-check as a new MCP key (adminPassword). An empty list takes the access away; leaving it out changes nothing."
+                  },
+                  "adminPassword": {
+                    "type": "string",
+                    "format": "password",
+                    "description": "The admin password, for the re-check that mcpMachines needs when the web login's last password entry is over 10 minutes old."
                   }
                 }
               }

@@ -63,35 +63,48 @@ func (s *Service) setupPC(ctx context.Context, m config.Machine, p ActionParams,
 	if m, err = s.chooseSetupModels(m, p.DefaultModel); err != nil {
 		return err
 	}
-	switch step := setupFirstStep(version, installed); step {
+	// The MCP step comes before the web UI, whose service restart loads it.
+	total := 4
+	if p.MCPKey != "" || p.MCPRemove {
+		total = 5
+	}
+	step := func(n int, what string) { emit(fmt.Sprintf("Step %d of %d: %s", n, total, what)) }
+	switch first := setupFirstStep(version, installed); first {
 	case ActionInstall, ActionUpdate:
-		if step == ActionInstall {
-			emit("Step 1 of 4: installing OpenCode 2")
+		if first == ActionInstall {
+			step(1, "installing OpenCode 2")
 		} else {
-			emit("Step 1 of 4: updating opencode " + version + " to OpenCode 2")
+			step(1, "updating opencode "+version+" to OpenCode 2")
 		}
-		if err := s.installOrUpdate(ctx, m, step, emit); err != nil {
+		if err := s.installOrUpdate(ctx, m, first, emit); err != nil {
 			return err
 		}
 	default:
-		emit("Step 1 of 4: opencode " + version + " is already installed")
+		step(1, "opencode "+version+" is already installed")
 	}
 
 	if signedIn {
-		emit("Step 2 of 4: already connected to GoProxy")
+		step(2, "already connected to GoProxy")
 	} else {
-		emit("Step 2 of 4: connecting opencode to GoProxy")
+		step(2, "connecting opencode to GoProxy")
 		if err := s.connectPC(ctx, m, emit); err != nil {
 			return err
 		}
 	}
 
-	emit("Step 3 of 4: setting the default model")
+	step(3, "setting the default model")
 	if err := s.writeDefaultModel(ctx, m, emit); err != nil {
 		return err
 	}
 
-	emit("Step 4 of 4: turning on the web UI")
+	if total == 5 {
+		step(4, "AI access to Remote PCs")
+		if err := s.writeMCPAccess(ctx, m, p, emit); err != nil {
+			return err
+		}
+	}
+
+	step(total, "turning on the web UI")
 	if err := s.setWebUI(ctx, m, p, emit); err != nil {
 		return err
 	}

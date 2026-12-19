@@ -3,8 +3,10 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,6 +44,9 @@ type machineJSON struct {
 	DSHPort      int        `json:"dshPort"`
 	DSHLocalOnly bool       `json:"dshLocalOnly"`
 	Status       statusJSON `json:"status"`
+	// MCPMachines are the Remote PCs this PC's opencode may use through its
+	// own MCP key (Setup OpenCode); ids only, never the key.
+	MCPMachines []string `json:"mcpMachines,omitempty"`
 }
 
 type pendingKeyJSON struct {
@@ -82,6 +87,20 @@ type activityJSON struct {
 	Action string    `json:"action"`
 	Result string    `json:"result"`
 	Detail string    `json:"detail,omitempty"`
+}
+
+// machineJSONOf is machineView plus what lives elsewhere in the config: the
+// PCs of the PC's own MCP key.
+func (s *Server) machineJSONOf(v machines.View) machineJSON {
+	m := machineView(v)
+	if v.MCPKeyID != "" {
+		for _, k := range s.opts.Live.Get().MCPKeys {
+			if k.ID == v.MCPKeyID {
+				m.MCPMachines = slices.Clone(k.Machines)
+			}
+		}
+	}
+	return m
 }
 
 func machineView(v machines.View) machineJSON {
@@ -180,7 +199,7 @@ func (s *Server) handleMachinesList(w http.ResponseWriter, r *http.Request) {
 	list := s.opts.Machines.List()
 	out := make([]machineJSON, 0, len(list))
 	for _, v := range list {
-		out = append(out, machineView(v))
+		out = append(out, s.machineJSONOf(v))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"machines": out, "publicKey": key})
 }
@@ -210,7 +229,7 @@ func (s *Server) handleMachineAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publishMachine(v.ID)
-	writeJSON(w, http.StatusCreated, map[string]any{"machine": machineView(v)})
+	writeJSON(w, http.StatusCreated, map[string]any{"machine": s.machineJSONOf(v)})
 }
 
 // handleMachinesSSHKey implements GET: the authorized_keys line and a shell
@@ -261,7 +280,7 @@ func (s *Server) handleMachineGet(w http.ResponseWriter, r *http.Request) {
 		}
 		log = append(log, activityJSON{Time: a.Time, Action: a.Action, Result: a.Result, Detail: detail})
 	}
-	detail := machineView(v)
+	detail := s.machineJSONOf(v)
 	detail.HeaderTimeoutEffectiveSec = config.PCHeaderTimeoutSec(s.opts.Live.Get().Settings.Opencode, v.Machine)
 	writeJSON(w, http.StatusOK, map[string]any{"machine": detail, "activity": log})
 }
@@ -297,7 +316,7 @@ func (s *Server) handleMachineRename(w http.ResponseWriter, r *http.Request) {
 	}
 	s.publishMachine(id)
 	v, _ := s.opts.Machines.Get(id)
-	writeJSON(w, http.StatusOK, map[string]any{"machine": machineView(v)})
+	writeJSON(w, http.StatusOK, map[string]any{"machine": s.machineJSONOf(v)})
 }
 
 // handleMachineRemove implements DELETE ?removeKey=1. With removeKey GoProxy's
@@ -346,7 +365,7 @@ func (s *Server) handleMachineHostKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, _ := s.opts.Machines.Get(id)
-	writeJSON(w, http.StatusOK, map[string]any{"machine": machineView(v)})
+	writeJSON(w, http.StatusOK, map[string]any{"machine": s.machineJSONOf(v)})
 }
 
 // handleMachineInstallKey implements POST {password}. The password is read
@@ -376,7 +395,7 @@ func (s *Server) handleMachineInstallKey(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	v, _ := s.opts.Machines.Get(id)
-	writeJSON(w, http.StatusOK, map[string]any{"machine": machineView(v)})
+	writeJSON(w, http.StatusOK, map[string]any{"machine": s.machineJSONOf(v)})
 }
 
 // statusFacts is a status without its times, which change all the time.
@@ -571,20 +590,29 @@ func (s *Server) handleMachineDSHLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"url": link})
 }
 
-// handleMachineSetup implements POST /actions/setup {password, port, defaultModel}: the one
-// button that installs or updates opencode, connects it and opens its web UI
-// on the local network with the owner's password. An empty password keeps the
-// current one.
+// handleMachineSetup implements POST /actions/setup {password, port, defaultModel,
+// mcpMachines?, adminPassword?}: the one button that installs or updates
+// opencode, connects it and opens its web UI on the local network with the
+// owner's password. An empty password keeps the current one.
+//
+// mcpMachines also gives opencode on the PC the Remote PCs (AI access, MCP):
+// the PC gets its own MCP key for those PCs, replacing an older one, under
+// the rules of "New key" (MCP on, password re-check with adminPassword). An
+// empty list takes that access away; a missing one leaves it as it is.
 func (s *Server) handleMachineSetup(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Password     string `json:"password"`
-		Port         int    `json:"port"`
-		DefaultModel string `json:"defaultModel"`
+		Password      string    `json:"password"`
+		Port          int       `json:"port"`
+		DefaultModel  string    `json:"defaultModel"`
+		MCPMachines   *[]string `json:"mcpMachines"`
+		AdminPassword string    `json:"adminPassword"`
 	}
 	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 		return
 	}
+	adminPassword := body.AdminPassword
+	body.AdminPassword = ""
 	if body.DefaultModel != "" {
 		id, ok := knownModel(s.opencodeModels(r), body.DefaultModel)
 		if !ok {
@@ -593,9 +621,164 @@ func (s *Server) handleMachineSetup(w http.ResponseWriter, r *http.Request) {
 		}
 		body.DefaultModel = id
 	}
-	s.startMachineJob(w, r.PathValue("id"), machines.ActionSetup, machines.ActionParams{
+	id := r.PathValue("id")
+	params := machines.ActionParams{
 		LAN: true, Port: body.Port, Password: body.Password, DefaultModel: body.DefaultModel,
-	})
+	}
+	if body.MCPMachines == nil {
+		s.startMachineJob(w, id, machines.ActionSetup, params)
+		return
+	}
+	pc, ok := s.machineByID(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "machine not found"})
+		return
+	}
+	if len(*body.MCPMachines) == 0 {
+		params.MCPRemove = true
+		jobID, err := s.opts.Machines.Start(id, machines.ActionSetup, params)
+		if err != nil {
+			writeJobStartErr(w, err)
+			return
+		}
+		s.swapPCKey(id, "")
+		writeJSON(w, http.StatusAccepted, map[string]any{"jobId": jobID})
+		return
+	}
+	if s.mcpDisabled(w) {
+		return
+	}
+	if m := s.opts.Live.Get().Settings.MCP; m == nil || !m.Enabled {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "turn on AI access to Remote PCs (MCP) in Settings first"})
+		return
+	}
+	if !s.requireRecentPassword(w, r, adminPassword) {
+		return
+	}
+	if !s.machinesExist(*body.MCPMachines) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "machine not found"})
+		return
+	}
+	keyID, err := newAPITokenID()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not create key"})
+		return
+	}
+	key, err := newMCPKey()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not create key"})
+		return
+	}
+	// The new key exists before the job starts; the old one is retired only
+	// once the job runs, so a busy PC keeps working with its old key.
+	if _, err := s.opts.Live.Update(func(c *config.Config) error {
+		c.MCPKeys = append(c.MCPKeys, config.MCPKey{
+			ID: keyID, Name: freeKeyName(c.MCPKeys, pcKeyName(pc)), Hash: config.HashMCPKey(key),
+			CreatedAt: time.Now().UTC().Format(time.RFC3339), Machines: uniqueList(*body.MCPMachines),
+		})
+		return nil
+	}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not create key"})
+		return
+	}
+	if err := s.persistConfig(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not save config"})
+		return
+	}
+	params.MCPKey = key
+	jobID, err := s.opts.Machines.Start(id, machines.ActionSetup, params)
+	if err != nil {
+		s.dropMCPKey(keyID)
+		writeJobStartErr(w, err)
+		return
+	}
+	s.swapPCKey(id, keyID)
+	writeJSON(w, http.StatusAccepted, map[string]any{"jobId": jobID})
+}
+
+// machineByID returns the stored PC.
+func (s *Server) machineByID(id string) (config.Machine, bool) {
+	for _, m := range s.opts.Live.Get().Machines {
+		if m.ID == id {
+			return m, true
+		}
+	}
+	return config.Machine{}, false
+}
+
+// pcKeyName is the name of a PC's own MCP key: "opencode on <PC>".
+func pcKeyName(pc config.Machine) string {
+	return clipKeyName("opencode on "+pc.Name, "")
+}
+
+// clipKeyName cuts name so that name+suffix fits an MCP key name.
+func clipKeyName(name, suffix string) string {
+	r := []rune(name)
+	if limit := config.MaxMCPKeyNameLen - len([]rune(suffix)); len(r) > limit {
+		r = r[:limit]
+	}
+	return string(r) + suffix
+}
+
+// freeKeyName returns name, or name with " (2)", " (3)" … when a key has it
+// (key names are unique).
+func freeKeyName(keys []config.MCPKey, name string) string {
+	taken := func(n string) bool {
+		return slices.ContainsFunc(keys, func(k config.MCPKey) bool { return k.Name == n })
+	}
+	if !taken(name) {
+		return name
+	}
+	for i := 2; ; i++ {
+		if n := clipKeyName(name, fmt.Sprintf(" (%d)", i)); !taken(n) {
+			return n
+		}
+	}
+}
+
+// swapPCKey makes keyID ("" = none) the PC's MCP key and deletes the one it
+// had: its running calls end and its temporary SSH logins are taken back,
+// as when the key is deleted in Settings.
+func (s *Server) swapPCKey(machineID, keyID string) {
+	old := ""
+	if _, err := s.opts.Live.Update(func(c *config.Config) error {
+		var pc config.Machine
+		for i := range c.Machines {
+			if c.Machines[i].ID == machineID {
+				old = c.Machines[i].MCPKeyID
+				c.Machines[i].MCPKeyID = keyID
+				pc = c.Machines[i]
+			}
+		}
+		if old != "" && old != keyID {
+			c.MCPKeys = slices.DeleteFunc(c.MCPKeys, func(k config.MCPKey) bool { return k.ID == old })
+		}
+		// The new key had to wait for the old one's name ("… (2)").
+		if i := slices.IndexFunc(c.MCPKeys, func(k config.MCPKey) bool { return k.ID == keyID }); i >= 0 {
+			others := slices.Delete(slices.Clone(c.MCPKeys), i, i+1)
+			c.MCPKeys[i].Name = freeKeyName(others, pcKeyName(pc))
+		}
+		return nil
+	}); err != nil {
+		return
+	}
+	_ = s.persistConfig()
+	if old != "" && old != keyID {
+		if s.opts.MCP != nil {
+			s.opts.MCP.EndCalls(old)
+		}
+		s.opts.Machines.RevokeAccess(old)
+	}
+}
+
+// dropMCPKey deletes a key that was never handed out.
+func (s *Server) dropMCPKey(keyID string) {
+	if _, err := s.opts.Live.Update(func(c *config.Config) error {
+		c.MCPKeys = slices.DeleteFunc(c.MCPKeys, func(k config.MCPKey) bool { return k.ID == keyID })
+		return nil
+	}); err == nil {
+		_ = s.persistConfig()
+	}
 }
 
 // handleMachineWebUI implements POST {lan, port, rotatePassword, password}: it changes
@@ -626,15 +809,21 @@ func (s *Server) handleMachineWebUI(w http.ResponseWriter, r *http.Request) {
 // startMachineJob starts an action and writes its 202 answer or the failure.
 func (s *Server) startMachineJob(w http.ResponseWriter, id string, a machines.Action, p machines.ActionParams) {
 	jobID, err := s.opts.Machines.Start(id, a, p)
-	switch {
-	case errors.Is(err, machines.ErrBusy):
-		writeJSON(w, http.StatusConflict, map[string]any{"error": machines.ErrBusy.Error()})
-		return
-	case err != nil:
-		machineErr(w, err)
+	if err != nil {
+		writeJobStartErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"jobId": jobID})
+}
+
+// writeJobStartErr answers a job that could not start: 409 when the PC is
+// busy.
+func writeJobStartErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, machines.ErrBusy) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": machines.ErrBusy.Error()})
+		return
+	}
+	machineErr(w, err)
 }
 
 // handleMachineJob implements GET /api/machines/{id}/jobs/{jobId}.
