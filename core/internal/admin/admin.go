@@ -389,6 +389,7 @@ const backgroundRefreshTimeout = 10 * time.Second
 type bgRefresh struct {
 	mu      sync.Mutex
 	running map[string]bool
+	wg      sync.WaitGroup
 }
 
 func (b *bgRefresh) start(key string, fn func()) {
@@ -401,8 +402,10 @@ func (b *bgRefresh) start(key string, fn func()) {
 		b.running = make(map[string]bool)
 	}
 	b.running[key] = true
+	b.wg.Add(1)
 	b.mu.Unlock()
 	go func() {
+		defer b.wg.Done()
 		defer func() {
 			b.mu.Lock()
 			delete(b.running, key)
@@ -411,6 +414,11 @@ func (b *bgRefresh) start(key string, fn func()) {
 		fn()
 	}()
 }
+
+// wait blocks until every background run has ended. Tests call it before
+// their data folder is removed: a refresh may still be writing a catalog file
+// into it.
+func (b *bgRefresh) wait() { b.wg.Wait() }
 
 // handleEvents serves the SSE stream (quota.updated, account.state,
 // request.done, route.changed, config.changed). A snapshot "state" event is

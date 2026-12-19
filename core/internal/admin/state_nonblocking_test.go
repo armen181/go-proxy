@@ -43,6 +43,16 @@ func TestStateDoesNotBlockOnUpstream(t *testing.T) {
 
 	// Stale boot catalog: the persisted copy the daemon loads at startup.
 	dataDir := t.TempDir()
+	// The request starts a background catalog refresh that writes into
+	// dataDir once the slow upstream answers, at cleanup. Wait for it before
+	// dataDir is removed (cleanups run last in, first out), or the removal
+	// races with the write ("directory not empty").
+	var srv *Server
+	t.Cleanup(func() {
+		if srv != nil {
+			srv.refresh.wait()
+		}
+	})
 	if err := os.MkdirAll(filepath.Join(dataDir, "catalog"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +73,7 @@ func TestStateDoesNotBlockOnUpstream(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	client := upstream.NewWithClient(zen.URL, &http.Client{})
 	client.SetCatalogDir(dataDir)
-	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
+	srv, _, _, _, _, _ = buildAdminWithClient(t, client)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -84,6 +94,16 @@ func TestStateDoesNotBlockOnUpstream(t *testing.T) {
 // the response says so with catalogStale=true, so the UI can mark it.
 func TestStateServesStaleWithFlag(t *testing.T) {
 	dataDir := t.TempDir()
+	// The request starts a background catalog refresh that writes into
+	// dataDir once the slow upstream answers, at cleanup. Wait for it before
+	// dataDir is removed (cleanups run last in, first out), or the removal
+	// races with the write ("directory not empty").
+	var srv *Server
+	t.Cleanup(func() {
+		if srv != nil {
+			srv.refresh.wait()
+		}
+	})
 	if err := os.MkdirAll(filepath.Join(dataDir, "catalog"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +115,7 @@ func TestStateServesStaleWithFlag(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	client := upstream.NewWithClient(zen.URL, &http.Client{})
 	client.SetCatalogDir(dataDir)
-	srv, _, _, _, _, _ := buildAdminWithClient(t, client)
+	srv, _, _, _, _, _ = buildAdminWithClient(t, client)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
