@@ -185,6 +185,16 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// when the last candidate's own error is a non-limit one (e.g. 401).
 	// When the caller waits for quota (quota_wait.go), nothing is written:
 	// the caller holds the request and routes it again.
+	// fallbackAfterLimit: the account that just failed is a fallback to
+	// another provider, tried because the pinned provider's accounts hit
+	// their limits. Its own error (say a 401) is then not the story: the
+	// client gets the clear all-limited reply. Any other account's failure is
+	// reported as itself; calling it "out of quota" hid real errors and, with a
+	// far reset time, made clients stop retrying.
+	fallbackAfterLimit := func(a accounts.Account) bool {
+		return sawLimit && home != "" && a.Provider != home
+	}
+
 	exhausted := func() (int, string, error, store.Tokens) {
 		e := s.opts.Router.ExhaustedError(model, candidates)
 		if q := quotaWaitFrom(ctx); q.mayWait(e) {
@@ -263,6 +273,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				return http.StatusBadGateway, acctID, err, store.Tokens{}
 			}
 			// Network-level failure: treat like 5xx.
+			s.logf("account %s request failed: %s", acctID, clipLog(err.Error()))
 			lastErr = err
 			classFails[acct.Provider]++
 			if hasMore(i) {
@@ -355,6 +366,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			continue
 		}
 
+		s.logf("account %s failed (HTTP %d): %s", acctID, resp.StatusCode, clipLog(uerr.Error()))
 		switch {
 		case v.Auth:
 			s.opts.Accounts.MarkInvalid(acctID, uerr.Message)
@@ -367,7 +379,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if hasMore(i) {
 				continue
 			}
-			if sawLimit {
+			if fallbackAfterLimit(acct) {
 				return exhausted()
 			}
 			writeUpstreamError(w, resp, uerr, errBody)
@@ -381,7 +393,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if hasMore(i) {
 				continue
 			}
-			if sawLimit {
+			if fallbackAfterLimit(acct) {
 				return exhausted()
 			}
 			writeUpstreamError(w, resp, uerr, errBody)
@@ -396,7 +408,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 					continue
 				}
 			}
-			if sawLimit {
+			if fallbackAfterLimit(acct) {
 				return exhausted()
 			}
 			writeUpstreamError(w, resp, uerr, errBody)
@@ -589,4 +601,14 @@ func benchUntilUncapped(e *upstream.Error, acct accounts.Account, kind upstream.
 		return now.Add(time.Hour)
 	}
 	return now.Add(60 * time.Second)
+}
+
+// clipLog keeps a logged upstream error short (it never carries a prompt; the
+// cap keeps an unexpected body from filling the log).
+func clipLog(s string) string {
+	const max = 300
+	if len(s) > max {
+		return s[:max] + "…"
+	}
+	return s
 }
