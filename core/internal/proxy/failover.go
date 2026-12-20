@@ -55,7 +55,7 @@ func classifyAttempt(kind config.ProviderKind, resp *http.Response, errBody []by
 		ModelNotFound:    upstream.IsModelNotFound(uerr),
 		Auth:             uerr.IsAuthError(),
 		CommandPlanGated: gate == gateCommandEntitlement,
-		ServerError:      resp.StatusCode >= http.StatusInternalServerError,
+		ServerError:      resp.StatusCode >= http.StatusInternalServerError || upstream.IsTransientUpstream(uerr),
 	}, uerr
 }
 
@@ -309,6 +309,25 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			}
 		}
 		v, uerr := classifyAttempt(acct.Provider, resp, errBody)
+		// A temporary provider failure on the last account still in play: try
+		// the same account once more (other accounts are tried instead below).
+		// Only the last account gets here, so this happens once per request.
+		if upstream.IsTransientUpstream(uerr) && !hasMore(i) {
+			s.logf("account %s: temporary provider error (HTTP %d), retrying once", acctID, resp.StatusCode)
+			resp2, err2 := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
+			if err2 != nil && ctx.Err() != nil {
+				return clientCanceled(acctID)
+			}
+			if err2 == nil {
+				if resp2.StatusCode < 400 {
+					return finishSuccess(resp2, acctID, &acct)
+				}
+				errBody, _ = io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
+				_ = resp2.Body.Close()
+				resp = resp2
+				v, uerr = classifyAttempt(acct.Provider, resp, errBody)
+			}
+		}
 		// A 403 with the plan-gate shape ("upgrade_required" / "Your Go
 		// plan doesn't include API access") is the gateway's honest
 		// entitlement answer: remember it so the UI surfaces the account
@@ -410,6 +429,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			}
 			if fallbackAfterLimit(acct) {
 				return exhausted()
+			}
+			// A temporary provider failure goes out as a 502: clients retry a
+			// 5xx by themselves, while a 400 makes them stop.
+			if upstream.IsTransientUpstream(uerr) {
+				resp.StatusCode = http.StatusBadGateway
 			}
 			writeUpstreamError(w, resp, uerr, errBody)
 			return resp.StatusCode, acctID, uerr, store.Tokens{}

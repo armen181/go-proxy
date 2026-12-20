@@ -42,5 +42,19 @@ func ParseOpenDesignError(resp *http.Response, body []byte) *Error {
 	if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest) && IsModelNotFound(e) {
 		e.Cause = "model_not_found"
 	}
+	// [code=upstream_error] "The request could not be completed.": Open-Design's
+	// backend failed. Live it came after ~25 s, 4 in 4000 requests, each with
+	// successes of the same size right before and after: not the request's
+	// fault, so it is retried like a server error.
+	if code, _ := openDesignErrorParts(body); code == "upstream_error" {
+		e.Cause = causeTransient
+	}
 	return e
 }
+
+// causeTransient marks a provider failure that is not the request's fault.
+const causeTransient = "upstream_transient"
+
+// IsTransientUpstream reports whether e is a provider failure worth one retry
+// (Open-Design's upstream_error), whatever its HTTP status.
+func IsTransientUpstream(e *Error) bool { return e != nil && e.Cause == causeTransient }
