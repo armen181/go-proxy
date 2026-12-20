@@ -53,6 +53,8 @@ type DockerManager struct {
 	container bool
 	// execFn allows tests to stub docker invocations (nil = real exec).
 	execFn func(ctx context.Context, args ...string) ([]byte, error)
+	// imgMu serializes the image check and build (ensureImage).
+	imgMu sync.Mutex
 }
 
 // Overridable Nord fetchers (tests stub these).
@@ -126,10 +128,18 @@ func (m *DockerManager) GlobalVPNEnabled() bool {
 }
 
 func (m *DockerManager) dockerExec(ctx context.Context, args ...string) ([]byte, error) {
+	return m.dockerExecIn(ctx, nil, args...)
+}
+
+// dockerExecIn runs docker with stdin (nil = none).
+func (m *DockerManager) dockerExecIn(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
 	if m.execFn != nil {
 		return m.execFn(ctx, args...)
 	}
 	cmd := exec.CommandContext(ctx, "docker", args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -201,11 +211,20 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 		errMax = fmt.Errorf("at most 3 account VPNs may be active simultaneously (got %d)", len(candidates)+len(overflow))
 	}
 
+	// The image is checked, and built when it is missing or old, outside the
+	// lock: a first build takes about a minute.
+	var imageErr error
+	if len(candidates) > 0 {
+		if imageErr = m.ensureImage(context.Background()); imageErr != nil {
+			m.logger.Printf("vpn-docker: %v", imageErr)
+		}
+	}
+
 	// Global mode: fetch distinct hostnames + ovpns OUTSIDE lock.
 	hostMap := map[string]string{}
 	ovpnMap := map[string]string{} // accountID -> ovpn content
 	effectiveHost := map[string]string{}
-	if globalEnabled && len(candidates) > 0 {
+	if globalEnabled && len(candidates) > 0 && imageErr == nil {
 		hosts, err := GetRecommendedHostsFunc(context.Background(), len(candidates))
 		if err != nil {
 			m.logger.Printf("vpn-docker: GetRecommendedHostnames: %v (using fallback)", err)
@@ -296,6 +315,16 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 	// next, with a 35s timeout (entrypoint waits up to 30s for tun0).
 	// Gap is 1.5s to avoid burst AUTH.
 	for idx, c := range candidates {
+		if imageErr != nil {
+			st := m.getOrCreateLocked(c.ID)
+			st.AccountID = c.ID
+			st.Provider = string(c.Provider)
+			st.Enabled = true
+			st.Connected = false
+			st.Error = imageErr.Error()
+			st.UpdatedAt = time.Now()
+			continue
+		}
 		if globalEnabled {
 			ovpn, ok := ovpnMap[c.ID]
 			if !ok {
@@ -367,6 +396,9 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 			_ = m.removeContainerLocked(context.Background(), id)
 			delete(m.status, id)
 		}
+	}
+	if imageErr != nil {
+		return imageErr
 	}
 	return errMax
 }

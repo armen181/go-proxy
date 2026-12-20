@@ -134,9 +134,10 @@ The same log is kept in memory and shown in the web UI. Docker keeps at most two
 Per-account VPN tunnels run as extra containers started by GoProxy. The
 container then needs the Docker socket of the host:
 
-1. Build both images on the host, from the repository:
-   `docker build -t goproxy-vpn core/internal/vpn` and
-   `docker/goproxy-docker.sh build --vpn`
+1. Build the GoProxy image with VPN support on the host, from the repository:
+   `docker/goproxy-docker.sh build --vpn`. GoProxy builds the tunnel image
+   `goproxy-vpn` itself the first time a VPN starts (it needs the internet;
+   about a minute), and again after an update that changes it.
 2. Find the group of the socket: `stat -c %g /var/run/docker.sock`, and put it
    in `docker/.env` as `DOCKER_SOCK_GID`.
 3. Start with `docker/goproxy-docker.sh up --vpn` (stop with `down --vpn`).
