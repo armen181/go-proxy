@@ -150,7 +150,9 @@ type Client struct {
 	baseURL   string
 	transport *http.Transport
 	http      *http.Client
-	catalog   *CatalogStore
+	// infer sends inference requests, each on its own connection.
+	infer   *http.Client
+	catalog *CatalogStore
 }
 
 // Transport returns the underlying http.Transport (for VPN per-provider cloning).
@@ -184,13 +186,13 @@ func NewWithDialContext(baseURL string, dialFn func(ctx context.Context, network
 	if dialFn != nil {
 		tr.DialContext = dialFn
 	}
+	hc := &http.Client{Transport: tr}
 	return &Client{
 		baseURL:   baseURL,
 		transport: tr,
-		http: &http.Client{
-			Transport: tr,
-		},
-		catalog: NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, "", nil),
+		http:      hc,
+		infer:     inferenceClient(hc, tr),
+		catalog:   NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, "", nil),
 	}
 }
 
@@ -352,7 +354,7 @@ func (c *Client) NewInferenceRequest(ctx context.Context, method, path string, b
 
 // Do executes a prepared request (used by the proxy's inference path).
 func (c *Client) Do(req *http.Request) (*http.Response, error) {
-	return c.http.Do(req)
+	return inferenceDo(c.infer, c.http, req)
 }
 
 // URL joins a path onto the base URL (for pass-through routing).
@@ -374,6 +376,7 @@ func NewWithClient(baseURL string, hc *http.Client) *Client {
 		baseURL:   baseURL,
 		transport: tr,
 		http:      hc,
+		infer:     inferenceClient(hc, tr),
 		catalog:   NewCatalogStore(config.ProviderOpenCode, modelsCacheTTL, "", nil),
 	}
 }

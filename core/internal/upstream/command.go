@@ -39,6 +39,8 @@ type CommandClient struct {
 	baseURL   string
 	transport *http.Transport
 	http      *http.Client
+	// infer sends inference requests, each on its own connection.
+	infer *http.Client
 	// modelsMu guards modelsByKey: probed catalogs keyed by key fingerprint
 	// (never the key itself). Empty results are never stored.
 	modelsMu    sync.RWMutex
@@ -65,13 +67,13 @@ func NewCommandClientWithDialContext(baseURL string, dialFn func(ctx context.Con
 	if dialFn != nil {
 		tr.DialContext = dialFn
 	}
+	hc := &http.Client{Transport: tr}
 	return &CommandClient{
 		baseURL:   baseURL,
 		transport: tr,
-		http: &http.Client{
-			Transport: tr,
-		},
-		plan: newPlanCache(),
+		http:      hc,
+		infer:     inferenceClient(hc, tr),
+		plan:      newPlanCache(),
 	}
 }
 
@@ -676,7 +678,7 @@ func ToolNameRestore(req *http.Request) map[string]string {
 
 // Do executes a prepared request (used by the proxy's inference path).
 func (c *CommandClient) Do(req *http.Request) (*http.Response, error) {
-	return c.http.Do(req)
+	return inferenceDo(c.infer, c.http, req)
 }
 
 // MaxStreamLine caps one NDJSON line of a gateway stream. The cap is per line,
@@ -756,5 +758,5 @@ func NewCommandClientWithClient(baseURL string, hc *http.Client) *CommandClient 
 	if ht, ok := hc.Transport.(*http.Transport); ok {
 		tr = ht
 	}
-	return &CommandClient{baseURL: baseURL, transport: tr, http: hc, plan: newPlanCache()}
+	return &CommandClient{baseURL: baseURL, transport: tr, http: hc, infer: inferenceClient(hc, tr), plan: newPlanCache()}
 }

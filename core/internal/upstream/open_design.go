@@ -52,7 +52,9 @@ type OpenDesignClient struct {
 	control   *OpenDesignControlClient
 	transport *http.Transport
 	http      *http.Client
-	catalog   *CatalogStore
+	// infer sends inference requests, each on its own connection.
+	infer   *http.Client
+	catalog *CatalogStore
 	// validMu guards valid: key fingerprint -> time the key last passed a
 	// live check. Per key, so one account's catalog never vouches for another.
 	validMu sync.Mutex
@@ -82,14 +84,14 @@ func NewOpenDesignClientWithDialContext(baseURL, defaultKey string, dialFn func(
 	if dialFn != nil {
 		tr.DialContext = dialFn
 	}
+	hc := &http.Client{Transport: tr}
 	return &OpenDesignClient{
 		baseURL:    baseURL,
 		defaultKey: strings.TrimSpace(defaultKey),
 		transport:  tr,
-		http: &http.Client{
-			Transport: tr,
-		},
-		catalog: newOpenDesignCatalog(),
+		http:       hc,
+		infer:      inferenceClient(hc, tr),
+		catalog:    newOpenDesignCatalog(),
 	}
 }
 
@@ -281,7 +283,7 @@ func (c *OpenDesignClient) NewInferenceRequest(ctx context.Context, method, path
 
 // Do executes a prepared request (used by the proxy's inference path).
 func (c *OpenDesignClient) Do(req *http.Request) (*http.Response, error) {
-	return c.http.Do(req)
+	return inferenceDo(c.infer, c.http, req)
 }
 
 // NewOpenDesignClientWithClient builds a client with a custom *http.Client
@@ -295,5 +297,5 @@ func NewOpenDesignClientWithClient(baseURL, defaultKey string, hc *http.Client) 
 	if ht, ok := hc.Transport.(*http.Transport); ok {
 		tr = ht
 	}
-	return &OpenDesignClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc, catalog: newOpenDesignCatalog()}
+	return &OpenDesignClient{baseURL: baseURL, defaultKey: strings.TrimSpace(defaultKey), transport: tr, http: hc, infer: inferenceClient(hc, tr), catalog: newOpenDesignCatalog()}
 }
