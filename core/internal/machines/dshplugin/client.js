@@ -76,14 +76,18 @@ function GoProxyQuota(){
     return h("span",{"data-composer-stat":"goproxy",title:q.error?"Open DSH from GoProxy (Open DSH) to see GoProxy's quota":"Loading GoProxy's quota",style:Object.assign({},pillBase,{cursor:"default",background:"rgba(127,127,127,.12)",opacity:.8})},"GoProxy");
   }
   var ms=meters(q.data).filter(function(x){return x.key!=="monthly"||meters(q.data).length===1});
-  // Each window's percentage in its own colour; the rest of the text neutral.
-  var parts=["GoProxy"];
-  ms.forEach(function(x){
-    parts.push(" · "+NAMES[x.key]+" ");
-    parts.push(h("span",{"data-goproxy-window":x.key,style:{color:color(num(x.m.percent),x.m.limited),fontWeight:600}},x.m.limited?"full":pct(x.m.percent)));
+  // Only the numbers, to save space (the owner's choice): each window's
+  // percentage in its own colour; the title says which window is which.
+  var label=function(x){return x.m.limited?"full":pct(x.m.percent)};
+  var parts=[];
+  ms.forEach(function(x,i){
+    if(i)parts.push(" · ");
+    parts.push(h("span",{"data-goproxy-window":x.key,style:{color:color(num(x.m.percent),x.m.limited),fontWeight:600}},label(x)));
   });
+  if(!parts.length)parts.push("GoProxy");
+  var title="GoProxy quota"+(ms.length?": "+ms.map(function(x){return NAMES[x.key]+" "+label(x)}).join(", "):"")+" (click for details)";
   return h("span",{ref:ref,style:{position:"relative",display:"inline-flex"}},
-    h.apply(null,["button",{type:"button","data-composer-stat":"goproxy","aria-expanded":open,title:"GoProxy quota",onClick:function(){setOpen(!open)},style:Object.assign({},pillBase,{background:"rgba(127,127,127,.12)",color:"inherit"})}].concat(parts)),
+    h.apply(null,["button",{type:"button","data-composer-stat":"goproxy","aria-expanded":open,"aria-label":title,title:title,onClick:function(){setOpen(!open)},style:Object.assign({},pillBase,{background:"rgba(127,127,127,.12)",color:"inherit"})}].concat(parts)),
     open?h(Panel,{data:q.data}):null);
 }
 module.exports={name:"goproxy-dsh-quota",inject:["slots"],apply:function(ctx){

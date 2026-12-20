@@ -533,10 +533,11 @@ the PC delete the key (removing a PC also deletes opencode's key of that PC).
 
 **GoProxy's quota in DSH:** Set up DSH also installs a small plugin
 (`~/.local/share/goproxy/dsh/plugin`, an `insert` row in
-`~/.dsh/cordis.patch.yml`) that puts **GoProxy · 5h …% · 7d …%** into DSH's
-composer bar, next to DSH's own activity and usage (they show once a chat has a
-turn). Each percentage has its own colour: green under 50%, amber 50 to 68%,
-red from 69% or when the window is full. Clicking it shows each window with its reset time, the accounts (benched
+`~/.dsh/cordis.patch.yml`) that puts GoProxy's quota into DSH's composer bar as
+two numbers, **5-hour · 7-day** (for example `51% · 69%`), next to DSH's own
+activity and usage (they show once a chat has a turn); hovering names them.
+Each percentage has its own colour: green under 50%, amber 50 to 68%, red from
+69% or when the window is full. Clicking it shows each window with its reset time, the accounts (benched
 ones with the time they are back) and a link to the GoProxy dashboard. The
 numbers are GoProxy's pool meters, the same as opencode gets; a benched account
 counts as used. They come from `goproxy/quota.json` on the DSH gateway, so the
