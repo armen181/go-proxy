@@ -5301,6 +5301,32 @@
     else menu.scrollIntoView({ block: 'nearest' }); // no room above either (small phones)
   }
 
+  // vpnCountries is NordVPN's country list ([{code, name, servers}]), loaded
+  // once from /api/vpn/countries for the Global VPN's exit country.
+  var vpnCountries = null;
+  var vpnCountriesLoading = false;
+
+  // vpnCountryOptions is the <option>s of the exit country: Any, then the
+  // list (or just the saved code while it loads).
+  function vpnCountryOptions(sel) {
+    var html = '<option value=""' + (sel ? '' : ' selected') + '>Any (NordVPN recommends)</option>';
+    var seen = false;
+    (vpnCountries || []).forEach(function (c) {
+      if (c.code === sel) seen = true;
+      html += '<option value="' + escapeHtml(c.code) + '"' + (c.code === sel ? ' selected' : '') + '>' +
+        escapeHtml(c.name) + ' (' + Number(c.servers || 0) + ' servers)</option>';
+    });
+    if (sel && !seen) html += '<option value="' + escapeHtml(sel) + '" selected>' + escapeHtml(sel) + '</option>';
+    return html;
+  }
+
+  // vpnCountryName is the name of a saved exit country ("any country" for "").
+  function vpnCountryName(code) {
+    if (!code) return 'any country';
+    for (var i = 0; i < (vpnCountries || []).length; i++) if (vpnCountries[i].code === code) return vpnCountries[i].name;
+    return code;
+  }
+
   // ------------------------------------------------------------------
   // Per-account VPN config modal (T6 — file picker via FileReader).
   // Global VPN mode hijacks this: when globalVpn.enabled, the modal is
@@ -5311,7 +5337,7 @@
     if (gv && gv.enabled) {
       var note = document.createElement('div');
       note.innerHTML = '<p class="confirm-text">VPN is managed globally. Disable Global VPN in Settings to configure per-account VPN.</p>' +
-        '<div class="setting-note muted mt-8">Global: ' + escapeHtml(gv.authUser || '') + ' \u00b7 ' + (gv.hasAuth ? 'credentials saved' : 'no credentials') + '</div>' +
+        '<div class="setting-note muted mt-8">Global: ' + escapeHtml(gv.authUser || '') + ' \u00b7 exit in ' + escapeHtml(vpnCountryName(gv.country || '')) + ' \u00b7 ' + (gv.hasAuth ? 'credentials saved' : 'no credentials') + '</div>' +
         (function () {
           var vs2 = (state.vpnFor ? state.vpnFor(acct.id) : null) || (state.data && state.data.vpn ? state.data.vpn[acct.id] : null);
           if (!vs2) return '';
@@ -6399,6 +6425,8 @@
       '<div class="setting-control"><input type="text" class="field-input" id="set-globalvpn-user" placeholder="service username" value="' + escapeHtml(gv.authUser || '') + '" autocomplete="off"></div></div>' +
       '<div class="setting-row"><div class="setting-label">Nord service password<span class="setting-sub">' + (gvHasAuth ? 'Leave blank to keep saved password' : 'Service password') + '</span></div>' +
       '<div class="setting-control"><input type="password" class="field-input" id="set-globalvpn-pass" autocomplete="new-password" placeholder="' + (gvHasAuth ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved)' : '') + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Exit country<span class="setting-sub">Where the accounts\' traffic leaves NordVPN. Any uses NordVPN\'s recommended servers.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-globalvpn-country">' + vpnCountryOptions(gv.country || '') + '</select></div></div></div>' +
       '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-globalvpn-save">' + icon('check', 13) + ' Save VPN</button><span class="setting-sub ml-8" id="set-globalvpn-hint">' + (gvHasAuth ? 'Credentials saved' : 'Enter service credentials and enable') + '</span></div>');
 
     // 2. Switching
@@ -7407,6 +7435,31 @@
       var pass = $('#set-globalvpn-pass');
       var save = $('#set-globalvpn-save');
       var hint = $('#set-globalvpn-hint');
+      var country = $('#set-globalvpn-country');
+      // Fill the country list once; a later render uses the loaded copy.
+      if (country && !vpnCountries && !vpnCountriesLoading) {
+        vpnCountriesLoading = true;
+        api.get('/api/vpn/countries', { quiet: true }).then(function (res) {
+          vpnCountries = (res && res.countries) || [];
+          var sel = $('#set-globalvpn-country');
+          if (sel) sel.innerHTML = vpnCountryOptions(sel.value);
+        }, function () {
+          var h = $('#set-globalvpn-hint');
+          if (h) h.textContent = 'Could not load NordVPN\'s country list; Any still works.';
+        }).then(function () { vpnCountriesLoading = false; });
+      }
+      // A new country is saved at once when the credentials are saved; the
+      // VPNs then reconnect through that country.
+      if (country) country.addEventListener('change', function () {
+        var cur = (state.data && state.data.settings && state.data.settings.globalVpn) || {};
+        if (!cur.hasAuth || !cur.authUser) {
+          if (hint) hint.textContent = 'Press Save VPN to keep the country';
+          return;
+        }
+        var value = country.value;
+        try { country.blur(); } catch (_) {}
+        saveSettings({ globalVpn: { enabled: !!cur.enabled, authUser: cur.authUser, country: value } });
+      });
       if (save) save.addEventListener('click', function () {
         var enabled = en ? !!en.checked : false;
         var u = user ? user.value.trim() : '';
@@ -7415,7 +7468,7 @@
         var hasAuth = !!cur.hasAuth;
         if (enabled && !u) { toast('Nord service username is required', 'error'); return; }
         if (enabled && !p && !hasAuth) { toast('Nord service password is required', 'error'); return; }
-        var gv = { enabled: enabled };
+        var gv = { enabled: enabled, country: country ? country.value : (cur.country || '') };
         if (u) gv.authUser = u;
         else if (cur.authUser) gv.authUser = cur.authUser;
         if (p) gv.authPass = p;

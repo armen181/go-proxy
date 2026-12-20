@@ -6584,6 +6584,58 @@
         }
       }
     },
+    "/api/vpn/countries": {
+      "get": {
+        "summary": "Countries NordVPN has servers in, for the Global VPN's exit country (settings.globalVpn.country)",
+        "tags": [
+          "state"
+        ],
+        "operationId": "get_api_vpn_countries",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The countries, sorted by name. Kept for a day; an older copy is used when NordVPN cannot be reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "countries": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "type": "string",
+                            "description": "Two-letter code, the value of settings.globalVpn.country"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "servers": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credential"
+          },
+          "502": {
+            "description": "NordVPN's country list could not be loaded and no copy is kept"
+          }
+        }
+      }
+    },
     "/api/opencode/connect": {
       "get": {
         "summary": "Server address and command for opencode",

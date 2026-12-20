@@ -78,10 +78,12 @@ func NewDockerManager(dir string, logger *log.Logger) *DockerManager {
 // docker output (the container id). Outside the GoProxy image the account dir
 // is bind-mounted read-only at /ovpn. Inside it the files are copied with
 // docker cp before start, straight from the account dir (no temp file).
-func (m *DockerManager) startContainerLocked(ctx context.Context, name, vpnDir string) ([]byte, error) {
+func (m *DockerManager) startContainerLocked(ctx context.Context, name, vpnDir, country string) ([]byte, error) {
+	label := countryLabel + "=" + country
 	if !m.container {
 		return m.dockerExec(ctx, "run", "-d",
 			"--name", name,
+			"--label", label,
 			"--cap-add=NET_ADMIN",
 			"--device", "/dev/net/tun",
 			"-p", "127.0.0.1:0:1080",
@@ -90,6 +92,7 @@ func (m *DockerManager) startContainerLocked(ctx context.Context, name, vpnDir s
 	}
 	out, err := m.dockerExec(ctx, "create",
 		"--name", name,
+		"--label", label,
 		"--cap-add=NET_ADMIN",
 		"--device", "/dev/net/tun",
 		"-p", "127.0.0.1:0:1080",
@@ -169,10 +172,11 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 	// Snapshot global state quickly, then release lock for network I/O.
 	m.mu.Lock()
 	globalEnabled := m.globalVPN != nil && m.globalVPN.Enabled
-	globalUser, globalPass := "", ""
+	globalUser, globalPass, globalCountry := "", "", ""
 	if globalEnabled {
 		globalUser = m.globalVPN.AuthUser
 		globalPass = m.globalVPN.AuthPass
+		globalCountry = strings.ToUpper(strings.TrimSpace(m.globalVPN.Country))
 	}
 	m.mu.Unlock()
 
@@ -224,16 +228,39 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 	hostMap := map[string]string{}
 	ovpnMap := map[string]string{} // accountID -> ovpn content
 	effectiveHost := map[string]string{}
+	// With a chosen country every exit comes from it: no fallback to the
+	// built-in (US/UK) servers, and an error when it has none.
+	var countryErr error
+	retryPool := nordFallbackHosts
 	if globalEnabled && len(candidates) > 0 && imageErr == nil {
-		hosts, err := GetRecommendedHostsFunc(context.Background(), len(candidates))
-		if err != nil {
-			m.logger.Printf("vpn-docker: GetRecommendedHostnames: %v (using fallback)", err)
-			if len(hosts) == 0 {
-				hosts = append([]string(nil), nordFallbackHosts...)
-				if len(hosts) > len(candidates) {
-					hosts = hosts[:len(candidates)]
+		var hosts []string
+		if globalCountry != "" {
+			var err error
+			// Two spares, for when a server's ovpn cannot be fetched.
+			hosts, err = CountryHostsFunc(context.Background(), globalCountry, len(candidates)+2)
+			if err == nil && len(hosts) == 0 {
+				err = fmt.Errorf("NordVPN lists no servers in %s", globalCountry)
+			}
+			if err != nil {
+				countryErr = fmt.Errorf("no NordVPN exit in %s: %v", globalCountry, err)
+				m.logger.Printf("vpn-docker: %v", countryErr)
+			}
+			retryPool = hosts
+		} else {
+			var err error
+			hosts, err = GetRecommendedHostsFunc(context.Background(), len(candidates))
+			if err != nil {
+				m.logger.Printf("vpn-docker: GetRecommendedHostnames: %v (using fallback)", err)
+				if len(hosts) == 0 {
+					hosts = append([]string(nil), nordFallbackHosts...)
+					if len(hosts) > len(candidates) {
+						hosts = hosts[:len(candidates)]
+					}
 				}
 			}
+		}
+		if countryErr != nil {
+			hosts = nil
 		}
 		sort.Strings(hosts)
 		for i, c := range candidates {
@@ -245,6 +272,9 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 		}
 		// Pre-fetch ovpns without holding mu.
 		for idx, c := range candidates {
+			if countryErr != nil {
+				break
+			}
 			hostname := hostMap[c.ID]
 			if hostname == "" {
 				hostname = nordFallbackHosts[idx%len(nordFallbackHosts)]
@@ -259,7 +289,7 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 					_ = ov
 				}
 				retryHost := ""
-				for _, h := range nordFallbackHosts {
+				for _, h := range retryPool {
 					if !used[h] {
 						retryHost = h
 						break
@@ -314,14 +344,18 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 	// previous container to reach healthy (tun0 up) before starting the
 	// next, with a 35s timeout (entrypoint waits up to 30s for tun0).
 	// Gap is 1.5s to avoid burst AUTH.
+	blockErr := imageErr
+	if blockErr == nil {
+		blockErr = countryErr
+	}
 	for idx, c := range candidates {
-		if imageErr != nil {
+		if blockErr != nil {
 			st := m.getOrCreateLocked(c.ID)
 			st.AccountID = c.ID
 			st.Provider = string(c.Provider)
 			st.Enabled = true
 			st.Connected = false
-			st.Error = imageErr.Error()
+			st.Error = blockErr.Error()
 			st.UpdatedAt = time.Now()
 			continue
 		}
@@ -345,6 +379,7 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 				continue
 			}
 			c.VPN = &config.AccountVPNConfig{Enabled: true, OVPN: ovpn, AuthUser: globalUser, AuthPass: globalPass}
+			c.country = globalCountry
 		}
 		if err := m.ensureDockerContainerLocked(context.Background(), c); err != nil {
 			m.logger.Printf("vpn-docker: ensure %s: %v", c.ID, err)
@@ -397,8 +432,8 @@ func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
 			delete(m.status, id)
 		}
 	}
-	if imageErr != nil {
-		return imageErr
+	if blockErr != nil {
+		return blockErr
 	}
 	return errMax
 }
@@ -453,15 +488,17 @@ func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPN
 	}
 
 	name := containerNameFor(ref.ID)
-	// A running container is reused only if it was created with authentication.
-	// One created before the secret existed runs an open proxy and is replaced.
-	if hadSecret && m.containerRunningLocked(ctx, name) {
+	// A running container is reused only if it was created with authentication
+	// (one created before the secret existed runs an open proxy) and for the
+	// country asked for now; otherwise it is replaced.
+	if hadSecret && m.containerRunningLocked(ctx, name) && m.containerCountryLocked(ctx, name) == ref.country {
 		st := m.getOrCreateLocked(ref.ID)
 		st.AccountID = ref.ID
 		st.Provider = string(ref.Provider)
 		st.Enabled = true
 		st.Connected = true
 		st.Error = ""
+		st.Country = ref.country
 		st.UpdatedAt = time.Now()
 		if st.ProxyPort == 0 {
 			if port, err := m.inspectHostPortLocked(ctx, name); err == nil && port != 0 {
@@ -474,7 +511,7 @@ func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPN
 	}
 	_ = m.removeContainerLocked(ctx, ref.ID)
 
-	out, err := m.startContainerLocked(ctx, name, vpnDir)
+	out, err := m.startContainerLocked(ctx, name, vpnDir, ref.country)
 	if err != nil {
 		return fmt.Errorf("docker run %s: %s: %w", name, strings.TrimSpace(string(out)), err)
 	}
@@ -492,6 +529,7 @@ func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPN
 	st.Enabled = true
 	st.Connected = true
 	st.ContainerID = containerID
+	st.Country = ref.country
 	if hostPort != 0 {
 		st.ProxyPort = hostPort
 		st.ProxyURL = fmt.Sprintf("http://127.0.0.1:%d", hostPort)
@@ -522,7 +560,7 @@ func (m *DockerManager) ensureDockerContainerLocked(ctx context.Context, ref VPN
 				m.logger.Printf("vpn-docker: %s AUTH_FAILED detected (%s), retrying once after 3.5s", name, tmp.Error)
 				_ = m.removeContainerLocked(ctx, ref.ID)
 				time.Sleep(3500 * time.Millisecond)
-				retryOut, retryErr := m.startContainerLocked(ctx, name, vpnDir)
+				retryOut, retryErr := m.startContainerLocked(ctx, name, vpnDir, ref.country)
 				if retryErr == nil {
 					cid2 := strings.TrimSpace(string(retryOut))
 					if cid2 == "" {
@@ -586,6 +624,19 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// containerCountryLocked is the country label of a container ("" when none).
+func (m *DockerManager) containerCountryLocked(ctx context.Context, name string) string {
+	out, err := m.dockerExec(ctx, "inspect", "--format", `{{index .Config.Labels "`+countryLabel+`"}}`, name)
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(out))
+	if s == "<no value>" {
+		return ""
+	}
+	return s
 }
 
 func (m *DockerManager) containerRunningLocked(ctx context.Context, name string) bool {

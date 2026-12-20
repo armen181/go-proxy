@@ -6,6 +6,9 @@ full record.
 
 ## Unreleased
 
+### New
+- Global VPN: choose the exit country in Settings → Global VPN → Exit country (NordVPN's list, with server counts; Any keeps NordVPN's recommendation). Every exit is then in that country; if NordVPN has no server there, the VPN shows an error instead of using another country. Changing it reconnects the running VPNs through the new country. API: `GET /api/vpn/countries`, `settings.globalVpn.country`.
+
 ### Fixed
 - Turning on a VPN failed with "Unable to find image 'goproxy-vpn:latest'": nothing built the tunnel image unless it was built by hand. GoProxy now carries the image's files and builds `goproxy-vpn` the first time a VPN starts (needs the internet; about a minute), and again when an update changes them. A failed build shows on the VPN with Docker's last output.
 

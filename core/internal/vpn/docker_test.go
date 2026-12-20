@@ -24,6 +24,9 @@ func fakeExecOK(t *testing.T, overrides map[string]func(args ...string) ([]byte,
 		case "run":
 			return []byte("abc123containerid1234567890"), nil
 		case "inspect":
+			if strings.Contains(key, countryLabel) {
+				return []byte("\n"), nil
+			}
 			// Handle HostPort query.
 			if strings.Contains(key, "HostPort") {
 				return []byte(" 32768\n"), nil

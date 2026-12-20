@@ -199,6 +199,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/auth/change-password", s.handleChangePassword)
 	mux.HandleFunc("/api/auth/sse-ticket", s.auth(s.handleSSETicket))
 	mux.HandleFunc("/api/vpn/status", s.auth(s.handleVPNStatus))
+	mux.HandleFunc("/api/vpn/countries", s.auth(s.handleVPNCountries))
 	mux.HandleFunc("/api/state", s.auth(s.handleState))
 	mux.HandleFunc("/api/cache-guard", s.auth(s.handleCacheGuard))
 	mux.HandleFunc("/api/sessions", s.auth(s.handleSessions))

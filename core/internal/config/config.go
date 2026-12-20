@@ -417,6 +417,9 @@ type GlobalVPNConfig struct {
 	Enabled  bool   `json:"enabled"`
 	AuthUser string `json:"authUser,omitempty"`
 	AuthPass string `json:"authPass,omitempty"`
+	// Country is the NordVPN country of the exits, as a two-letter code (DE,
+	// US); "" lets NordVPN recommend servers.
+	Country string `json:"country,omitempty"`
 }
 
 // ValidVisionEfforts is the fixed allow-list of effort values ("" = default).
@@ -788,6 +791,7 @@ func (c *Config) Normalize() *Config {
 	if c.Settings.GlobalVPN != nil {
 		c.Settings.GlobalVPN.AuthUser = strings.TrimSpace(c.Settings.GlobalVPN.AuthUser)
 		c.Settings.GlobalVPN.AuthPass = strings.TrimSpace(c.Settings.GlobalVPN.AuthPass)
+		c.Settings.GlobalVPN.Country = strings.ToUpper(strings.TrimSpace(c.Settings.GlobalVPN.Country))
 		// Credentials are kept even when the global VPN is disabled; no validation.
 	}
 	// Users: an id-less user gets a stable id derived from its token hash.
@@ -1072,6 +1076,9 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(gv.AuthPass) == "" {
 			return fmt.Errorf("globalVpn enabled but authPass is empty")
 		}
+	}
+	if gv := c.Settings.GlobalVPN; gv != nil && gv.Country != "" && !isCountryCode(gv.Country) {
+		return fmt.Errorf("globalVpn.country must be a two-letter country code such as DE")
 	}
 	ids := map[string]bool{}
 	enabledAccountVPNs := 0
@@ -1480,4 +1487,9 @@ func (s Settings) EffectiveDSHGatewayPort() int {
 		return p
 	}
 	return 0
+}
+
+// isCountryCode reports whether s is two capital letters (ISO 3166-1 alpha-2).
+func isCountryCode(s string) bool {
+	return len(s) == 2 && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' && s[1] <= 'Z'
 }

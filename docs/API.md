@@ -114,6 +114,22 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/actions/pause"
 curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/actions/resume"
 ```
 
+### Global VPN exit country
+
+```bash
+# the countries NordVPN has servers in: {"countries": [{"code": "DE", "name": "Germany", "servers": 281}, ...]}
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/vpn/countries"
+# exits in Germany ("" = NordVPN's recommended servers); a save without
+# "country" keeps the saved one. Running VPNs reconnect through the new country.
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"globalVpn": {"enabled": true, "authUser": "<service user>", "country": "DE"}}' "$BASE/api/settings"
+```
+
+`GET /api/state` shows the saved code in `settings.globalVpn.country`, and each
+tunnel in `vpn` shows its `country`. With a country chosen, every exit is in it:
+when NordVPN has no server there, the VPN shows an error instead of using
+another country.
+
 ### Device tokens
 
 ```bash

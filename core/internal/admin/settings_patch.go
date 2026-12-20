@@ -81,6 +81,13 @@ func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (
 		if next.GlobalVPN.AuthUser == "" {
 			next.GlobalVPN.AuthUser = cur.GlobalVPN.AuthUser
 		}
+		// A save without "country" (the on/off switch) keeps the country.
+		var keys map[string]json.RawMessage
+		if json.Unmarshal(patch["globalVpn"], &keys) == nil {
+			if _, ok := keys["country"]; !ok {
+				next.GlobalVPN.Country = cur.GlobalVPN.Country
+			}
+		}
 	}
 
 	// The MCP switch changes only through PUT /api/mcp (see handleMCP).

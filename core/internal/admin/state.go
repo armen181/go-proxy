@@ -240,6 +240,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 					"enabled":  cfg.Settings.GlobalVPN.Enabled,
 					"authUser": cfg.Settings.GlobalVPN.AuthUser,
 					"hasAuth":  cfg.Settings.GlobalVPN.AuthPass != "",
+					"country":  cfg.Settings.GlobalVPN.Country,
 				}
 			}
 			if cfg.Settings.VisionBridge != nil {

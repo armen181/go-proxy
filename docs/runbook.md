@@ -219,7 +219,7 @@ clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
 | `/api/stats`, `/api/stats/timeseries`, `/api/stats/series`, `/api/stats/failed`, `/api/stats/providers`, `/api/stats/providers/requests` | statistics |
 | `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/clear-errors`, `/api/actions/aging/purge` | actions |
 | `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import. Import needs a web login (device tokens get 403). Exports leave out remote PCs, GoProxy's SSH key and opencode sign-ins; an import keeps the ones this GoProxy already has. |
-| `/api/vpn/status`, `/api/metrics` | VPN status, metrics |
+| `/api/vpn/status`, `/api/vpn/countries`, `/api/metrics` | VPN status, NordVPN's countries (the Global VPN's exit country), metrics |
 | `/api/logs?n=500` | newest daemon log lines (1 to 5000). Web login or operator token; device tokens get 403 |
 | `/api/openapi.json` | OpenAPI description (no auth) |
 
