@@ -78,6 +78,8 @@ func ParseStatus(stdout []byte) Status {
 			if _, _, err := net.SplitHostPort(value); err == nil {
 				st.DSHListen = value
 			}
+		case "dsh_override":
+			st.DSHOverridden = value == "1"
 		case "dsh_key_sha":
 			if len(value) == 64 {
 				st.dshKeySHA = value

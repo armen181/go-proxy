@@ -542,6 +542,14 @@ counts as used. They come from `goproxy/quota.json` on the DSH gateway, so the
 plugin shows them when DSH is opened with Open DSH; opened directly it shows
 "GoProxy" only. Disconnect removes the plugin; Update DSH rewrites it.
 
+**DSH's own settings win:** DSH applies its web-profile file
+`~/.dsh/profiles/web/cordis.patch.yml` after GoProxy's `~/.dsh/cordis.patch.yml`.
+If that file defines a provider named `goproxy` (an older manual setup may), it
+replaces GoProxy's, and DSH never reaches GoProxy: the model does not answer
+and GoProxy records no request from the PC's dsh user. The PC check notices it
+and the DSH section shows a warning; rename or remove that provider in the
+file (GoProxy does not change it), then use Restart web UI.
+
 **Not connected:** when DSH is installed but not connected (after Disconnect,
 or after Restart web UI without setup), the main button reads **Connect to
 GoProxy** and a warning says what is missing; Open DSH offers to connect first.

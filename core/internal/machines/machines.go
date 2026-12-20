@@ -65,6 +65,9 @@ type Status struct {
 	DSHListen    string
 	DSHWebOn     bool
 	DSHConnected bool
+	// DSHOverridden: DSH's own web-profile patch defines a provider named
+	// goproxy, which replaces GoProxy's (dshOverrideSh).
+	DSHOverridden bool
 	// DSHLastUsed is when dsh's GoProxy user last made a request.
 	DSHLastUsed time.Time
 	dshKeySHA   string

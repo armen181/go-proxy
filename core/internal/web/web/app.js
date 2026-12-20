@@ -3171,6 +3171,13 @@
     var mainLabel = needsConnect ? 'Connect to GoProxy' : 'Set up DSH';
     var warn = needsConnect ? '<div class="machine-alert"><strong>DSH is not connected to GoProxy.</strong>' +
       '<div>It has no GoProxy models, key or quota. Connect to GoProxy gives it all three and restarts its web UI.</div></div>' : '';
+    // DSH's own web settings replace GoProxy's provider: DSH then cannot use
+    // GoProxy at all, though GoProxy's part is in place.
+    if (installed && st.dshOverridden) {
+      warn += '<div class="machine-alert"><strong>DSH\'s own web settings replace GoProxy\'s provider.</strong>' +
+        '<div>~/.dsh/profiles/web/cordis.patch.yml on ' + escapeHtml(v.name) + ' defines a provider named goproxy, so DSH cannot use GoProxy. ' +
+        'Rename or remove that provider there (GoProxy does not change that file), then use Restart web UI.</div></div>';
+    }
     return '<section class="card machine-section" id="mach-dsh"><div class="card-header"><h3>DeepSeek Harness (DSH) ' +
       '<span class="badge badge-amber" title="DeepSeek says its settings may change between versions">preview</span></h3></div>' +
       '<p class="machine-state">' + escapeHtml(machDSHLine(v)) + '</p>' + warn +

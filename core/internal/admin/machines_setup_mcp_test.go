@@ -277,3 +277,28 @@ func TestSetupAllMachines(t *testing.T) {
 		t.Fatalf("after remove keys %+v", f.mcpKeys())
 	}
 }
+
+// A PC whose DSH web settings replace GoProxy's provider says so in the PC
+// JSON and in GET /dsh after a check.
+func TestDSHOverriddenInAPI(t *testing.T) {
+	f, id, _ := newActionsFixture(t)
+	dir := filepath.Join(f.ssh.Home, ".dsh", "profiles", "web")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	patch := "- id: llm-pi-ai\n  config:\n    providers:\n      goproxy:\n        api: anthropic-messages\n"
+	if err := os.WriteFile(filepath.Join(dir, "cordis.patch.yml"), []byte(patch), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := f.call(t, http.MethodPost, "/api/machines/"+id+"/check", testToken, nil); code != http.StatusOK {
+		t.Fatalf("check = %d %v", code, out)
+	}
+	_, detail := f.call(t, http.MethodGet, "/api/machines/"+id, testToken, nil)
+	st := detail["machine"].(map[string]any)["status"].(map[string]any)
+	if st["dshOverridden"] != true {
+		t.Fatalf("status = %v", st)
+	}
+	if _, d := f.call(t, http.MethodGet, "/api/machines/"+id+"/dsh", testToken, nil); d["overridden"] != true {
+		t.Fatalf("GET /dsh = %v", d)
+	}
+}

@@ -81,13 +81,16 @@ type statusJSON struct {
 	// installed), the web UI service ("active", "inactive", "failed", "" = none)
 	// and address, whether it answers GoProxy, and whether the PC's key is
 	// its dsh user's.
-	DSHVersion   string     `json:"dshVersion,omitempty"`
-	DSHNode      string     `json:"dshNode,omitempty"`
-	DSHService   string     `json:"dshService,omitempty"`
-	DSHListen    string     `json:"dshListen,omitempty"`
-	DSHWebOn     bool       `json:"dshWebOn"`
-	DSHConnected bool       `json:"dshConnected"`
-	DSHLastUsed  *time.Time `json:"dshLastUsed,omitempty"`
+	DSHVersion   string `json:"dshVersion,omitempty"`
+	DSHNode      string `json:"dshNode,omitempty"`
+	DSHService   string `json:"dshService,omitempty"`
+	DSHListen    string `json:"dshListen,omitempty"`
+	DSHWebOn     bool   `json:"dshWebOn"`
+	DSHConnected bool   `json:"dshConnected"`
+	// DSHOverridden: DSH's own web settings define a provider named goproxy
+	// that replaces GoProxy's, so DSH cannot use GoProxy.
+	DSHOverridden bool       `json:"dshOverridden,omitempty"`
+	DSHLastUsed   *time.Time `json:"dshLastUsed,omitempty"`
 }
 
 type activityJSON struct {
@@ -139,7 +142,7 @@ func statusOf(st machines.Status) statusJSON {
 		OpencodeTooOld: st.OpencodeTooOld,
 		Connected:      st.Connected, WebUIHost: st.WebUIHost, WebUIPort: st.WebUIPort, WebUIOn: st.WebUIOn,
 		DSHVersion: st.DSHVersion, DSHNode: st.DSHNode, DSHService: st.DSHService, DSHListen: st.DSHListen,
-		DSHWebOn: st.DSHWebOn, DSHConnected: st.DSHConnected,
+		DSHWebOn: st.DSHWebOn, DSHConnected: st.DSHConnected, DSHOverridden: st.DSHOverridden,
 	}
 	if !st.LastUsed.IsZero() {
 		u := st.LastUsed
@@ -630,6 +633,7 @@ func (s *Server) handleMachineDSH(w http.ResponseWriter, r *http.Request) {
 		"installed": mv.Status.DSHVersion != "", "version": mv.Status.DSHVersion, "node": mv.Status.DSHNode,
 		"connected": mv.Status.DSHConnected, "service": mv.Status.DSHService, "listen": mv.Status.DSHListen,
 		"webOn": mv.Status.DSHWebOn, "port": mv.DSHPort, "localOnly": mv.DSHLocalOnly,
+		"overridden": mv.Status.DSHOverridden,
 	})
 }
 

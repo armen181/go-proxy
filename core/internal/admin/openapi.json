@@ -7063,7 +7063,7 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
+                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                       }
                     },
                     "publicKey": {
@@ -7131,7 +7131,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }
@@ -7260,7 +7260,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     },
                     "activity": {
                       "type": "array",
@@ -7358,7 +7358,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }
@@ -7554,7 +7554,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }
@@ -7664,7 +7664,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }

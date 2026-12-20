@@ -783,3 +783,53 @@ func TestDSHSetupInstallsQuotaPlugin(t *testing.T) {
 		t.Fatalf("plugin folder left: %v", err)
 	}
 }
+
+// DSH's own web-profile patch is applied after GoProxy's home patch: a
+// provider named goproxy there replaces GoProxy's, and DSH then never reaches
+// GoProxy (found on the owner's PC: an older Anthropic-wire provider read its
+// key from a variable the service does not have). The check and Set up DSH
+// say so; GoProxy never edits that file.
+func TestDSHWebProfileOverride(t *testing.T) {
+	af := newDSHFixture(t)
+	setUpDSH(t, af)
+	profile := af.home(".dsh/profiles/web/cordis.patch.yml")
+	if err := os.MkdirAll(filepath.Dir(profile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(profile, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func() bool {
+		t.Helper()
+		return af.svc.Check(context.Background(), af.machineID).DSHOverridden
+	}
+	if check() {
+		t.Fatal("overridden without a profile patch")
+	}
+	override := "# old test setup\n- id: llm-pi-ai\n  config:\n    providers:\n      # same name as GoProxy's\n      goproxy:\n        api: anthropic-messages\n        apiKeyEnv: OTHER_KEY\n      iris:\n        api: openai-completions\n"
+	write(override)
+	if !check() {
+		t.Fatal("a goproxy provider in the web profile was not noticed")
+	}
+	job := af.run(t, ActionDSHSetup, ActionParams{})
+	if !job.OK || !strings.Contains(strings.Join(job.Lines, "\n"), "profiles/web/cordis.patch.yml") {
+		t.Fatalf("setup did not warn:\n%s", strings.Join(job.Lines, "\n"))
+	}
+	if got := af.readHome(t, ".dsh/profiles/web/cordis.patch.yml"); got != override {
+		t.Fatal("GoProxy changed the owner's profile patch")
+	}
+	for name, s := range map[string]string{
+		"renamed":         strings.Replace(override, "      goproxy:\n", "      goproxy-messages:\n", 1),
+		"mcp server":      "- id: mcp-manager\n  config:\n    servers:\n      goproxy-pcs:\n        url: http://h/mcp\n",
+		"other section":   "- id: something\n  config:\n    models:\n      goproxy:\n        x: 1\n",
+		"after providers": "- id: llm-pi-ai\n  config:\n    providers:\n      iris:\n        api: x\n- id: mcp-manager\n  config:\n    servers:\n      goproxy:\n        url: http://h/mcp\n",
+	} {
+		write(s)
+		if check() {
+			t.Errorf("%s: reported as overriding GoProxy's provider", name)
+		}
+	}
+}

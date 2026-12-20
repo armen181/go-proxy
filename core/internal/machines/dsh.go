@@ -66,9 +66,31 @@ const findDSHSh = `GP_D="$HOME/.local/share/goproxy/dsh"
 if [ ! -x "$GP_D/npm/bin/dsh" ]; then echo "DeepSeek Harness is not installed" >&2; exit 3; fi
 `
 
+// dshOverrideSh prints dsh_override=1 when DSH's own web-profile patch
+// (~/.dsh/profiles/web/cordis.patch.yml) defines a provider named goproxy: it
+// is applied after GoProxy's home patch and replaces GoProxy's provider, so
+// DSH never reaches GoProxy. It looks for a goproxy: key directly under a
+// providers: key; awk with POSIX features only.
+const dshOverrideSh = `GP_W="$HOME/.dsh/profiles/web/cordis.patch.yml"
+if [ -f "$GP_W" ] && awk '
+BEGIN { p = -1; c = -1 }
+/^[ \t]*(#|$)/ { next }
+{ match($0, /^ */); i = RLENGTH }
+p >= 0 && i <= p { p = -1; c = -1 }
+p >= 0 && c < 0 { c = i }
+p >= 0 && i == c && $0 ~ /^ *goproxy:[ \t]*(#.*)?$/ { found = 1 }
+$0 ~ /^ *providers:[ \t]*(#.*)?$/ { p = i; c = -1 }
+END { exit !found }
+' "$GP_W"; then echo "dsh_override=1"; fi
+GP_W=
+`
+
+// dshOverrideWarning is Set up DSH's line when dshOverrideSh finds one.
+const dshOverrideWarning = "Warning: DSH's own web settings (~/.dsh/profiles/web/cordis.patch.yml) define a provider named goproxy, which replaces GoProxy's, so DSH cannot use GoProxy. Rename or remove that provider there; GoProxy does not change that file."
+
 // dshStatusSh is the dsh part of StatusScript. It prints the hash of the
 // key in ~/.dsh/.env, never the key.
-const dshStatusSh = `GP_D="$HOME/.local/share/goproxy/dsh"
+const dshStatusSh = dshOverrideSh + `GP_D="$HOME/.local/share/goproxy/dsh"
 if [ -f "$GP_D/npm/lib/node_modules/@deepseek-ai/dsh/package.json" ]; then
   echo "dsh_version=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$GP_D/npm/lib/node_modules/@deepseek-ai/dsh/package.json" | head -n 1)"
   echo "dsh_node=$("$GP_D/node/bin/node" -v 2>/dev/null | sed 's/^v//')"
@@ -532,7 +554,9 @@ func (s *Service) dshSetup(ctx context.Context, m config.Machine, p ActionParams
 	if err := s.dshWaitReady(ctx, c, l); err != nil {
 		return err
 	}
-	s.Check(ctx, m.ID)
+	if st := s.Check(ctx, m.ID); st.DSHOverridden {
+		emit(dshOverrideWarning)
+	}
 	if l.Host == "127.0.0.1" {
 		emit("Ready. The web UI listens on this PC only, port " + strconv.Itoa(l.Port) + ". Open DSH from GoProxy for the login link.")
 	} else {

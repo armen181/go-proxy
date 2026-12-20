@@ -806,6 +806,9 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"mcpMachines",
 		"adminPassword",
 		"Untick everything to take the access away.",
+		// DSH's own web settings replacing GoProxy's provider.
+		"st.dshOverridden",
+		"replace GoProxy\\'s provider.",
 		// A key for all PCs, also ones added later: the switch in the key
 		// dialog, Setup OpenCode and the DSH section, and the key list.
 		"All PCs, also ones added later",
