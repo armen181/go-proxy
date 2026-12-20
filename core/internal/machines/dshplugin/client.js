@@ -28,7 +28,9 @@ function useQuota(){
 }
 function num(v){return typeof v==="number"&&isFinite(v)?v:0}
 function pct(v){return Math.round(num(v))+"%"}
-function color(p,limited){if(limited||p>=95)return"#d32f2f";if(p>=80)return"#b26a00";return"#2e7d32"}
+// Quota colours (the owner's choice): green under 50%, amber 50-68%, red from
+// 69% or when the window is full.
+function color(p,limited){if(limited||p>=69)return"#d32f2f";if(p>=50)return"#b26a00";return"#2e7d32"}
 function when(iso){
   var t=Date.parse(iso||"");if(!isFinite(t))return"";
   var m=Math.round((t-Date.now())/60000);if(m<=0)return"now";
@@ -74,11 +76,14 @@ function GoProxyQuota(){
     return h("span",{"data-composer-stat":"goproxy",title:q.error?"Open DSH from GoProxy (Open DSH) to see GoProxy's quota":"Loading GoProxy's quota",style:Object.assign({},pillBase,{cursor:"default",background:"rgba(127,127,127,.12)",opacity:.8})},"GoProxy");
   }
   var ms=meters(q.data).filter(function(x){return x.key!=="monthly"||meters(q.data).length===1});
-  var worst=0,limited=false;meters(q.data).forEach(function(x){worst=Math.max(worst,num(x.m.percent));limited=limited||!!x.m.limited});
-  var text=ms.length?"GoProxy · "+ms.map(function(x){return NAMES[x.key]+" "+(x.m.limited?"full":pct(x.m.percent))}).join(" · "):"GoProxy";
-  var c=color(worst,limited);
+  // Each window's percentage in its own colour; the rest of the text neutral.
+  var parts=["GoProxy"];
+  ms.forEach(function(x){
+    parts.push(" · "+NAMES[x.key]+" ");
+    parts.push(h("span",{"data-goproxy-window":x.key,style:{color:color(num(x.m.percent),x.m.limited),fontWeight:600}},x.m.limited?"full":pct(x.m.percent)));
+  });
   return h("span",{ref:ref,style:{position:"relative",display:"inline-flex"}},
-    h("button",{type:"button","data-composer-stat":"goproxy","aria-expanded":open,title:"GoProxy quota",onClick:function(){setOpen(!open)},style:Object.assign({},pillBase,{background:c+"1f",color:c})},text),
+    h.apply(null,["button",{type:"button","data-composer-stat":"goproxy","aria-expanded":open,title:"GoProxy quota",onClick:function(){setOpen(!open)},style:Object.assign({},pillBase,{background:"rgba(127,127,127,.12)",color:"inherit"})}].concat(parts)),
     open?h(Panel,{data:q.data}):null);
 }
 module.exports={name:"goproxy-dsh-quota",inject:["slots"],apply:function(ctx){
