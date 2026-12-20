@@ -72,6 +72,16 @@ func Start(t *testing.T, o Options) *Server {
 	if err := os.WriteFile(filepath.Join(bin, "df"), []byte(df), 0o755); err != nil { //nolint:gosec // a test script must be executable
 		t.Fatal(err)
 	}
+	// Service managers stay on the fake PC: scripts run as the user running
+	// the tests, so a real systemctl --user (with the XDG_RUNTIME_DIR the
+	// scripts default to) would start, stop or disable that user's real
+	// services. A test that needs more installs its own fake over these.
+	stub := "#!/bin/sh\necho \"$(basename \"$0\") $*\" >> \"$HOME/.service-manager-calls\"\ncase \"$*\" in *is-active*) echo inactive; exit 3 ;; esac\nexit 0\n"
+	for _, name := range []string{"systemctl", "launchctl", "loginctl"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(stub), 0o755); err != nil { //nolint:gosec // a test script must be executable
+			t.Fatal(err)
+		}
+	}
 	if err := os.Mkdir(filepath.Join(home, ".ssh"), 0o700); err != nil {
 		t.Fatal(err)
 	}
