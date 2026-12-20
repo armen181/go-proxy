@@ -1,8 +1,11 @@
 package proxy
 
 import (
+	"bytes"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -96,5 +99,40 @@ func TestOrdinary400NotRetried(t *testing.T) {
 	status, _, _ := h.post(t, "/open-design/v1/chat/completions", chatReq)
 	if status != 400 || hits("sk-test-od1") != 1 {
 		t.Fatalf("status=%d hits=%d; want the 400 passed through once", status, hits("sk-test-od1"))
+	}
+}
+
+// A failed try is logged with the provider's request ids, the time it took
+// and the request's shape (counts and sizes, never its text), so a failure
+// can be reported to the provider and compared with the ones that work.
+func TestFailedTryLogsIDsAndShape(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", "req-test-0001")
+		w.Header().Set("Cf-Ray", "ray-test-FRA")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(odUpstreamErr))
+	}))
+	t.Cleanup(srv.Close)
+	h := newFailoverHarness(t, []config.Account{odAccount("od1")}, odWire(srv.URL))
+	req := `{"model":"deepseek-v4.1-flash","stream":true,"max_tokens":32000,"reasoning_effort":"high",
+"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"bash"}}],
+"messages":[{"role":"system","content":"SECRET-SYSTEM-TEXT"},{"role":"user","content":[{"type":"text","text":"SECRET-PROMPT-TEXT"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]},
+{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]},
+{"role":"tool","tool_call_id":"c1","content":"SECRET-FILE-CONTENT"},{"role":"user","content":"next"}]}`
+	h.post(t, "/open-design/v1/chat/completions", req)
+	got := logs.String()
+	for _, want := range []string{"request-id req-test-0001", "cf-ray ray-test-FRA", "after ", "5 messages", "1 tool results", "1 images", "2 tools", "max_tokens 32000", "effort high", "stream true", "est ~"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("log lacks %q:\n%s", want, got)
+		}
+	}
+	for _, secret := range []string{"SECRET-SYSTEM-TEXT", "SECRET-PROMPT-TEXT", "SECRET-FILE-CONTENT", "AAAA"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("the log carries request text %q:\n%s", secret, got)
+		}
 	}
 }

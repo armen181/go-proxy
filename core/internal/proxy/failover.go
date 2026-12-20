@@ -247,6 +247,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// /open-design/v1/messages request falling back to OpenCode arrives
 		// with the Bearer style).
 		acctStyle := backendFor(acct.Provider).StyleFor(path, style)
+		sent := time.Now()
 		resp, err := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
 		if err != nil {
 			// A canceled client is not an account failure: no failover, no
@@ -313,7 +314,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// the same account once more (other accounts are tried instead below).
 		// Only the last account gets here, so this happens once per request.
 		if upstream.IsTransientUpstream(uerr) && !hasMore(i) {
-			s.logf("account %s: temporary provider error (HTTP %d), retrying once", acctID, resp.StatusCode)
+			s.logf("account %s: temporary provider error (HTTP %d) [%s; after %.1f s; %s], retrying once",
+				acctID, resp.StatusCode, responseIDs(resp), time.Since(sent).Seconds(), requestShape(sendBody))
+			sent = time.Now()
 			resp2, err2 := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
 			if err2 != nil && ctx.Err() != nil {
 				return clientCanceled(acctID)
@@ -385,7 +388,8 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			continue
 		}
 
-		s.logf("account %s failed (HTTP %d): %s", acctID, resp.StatusCode, clipLog(uerr.Error()))
+		s.logf("account %s failed (HTTP %d): %s [%s; after %.1f s; %s]", acctID, resp.StatusCode, clipLog(uerr.Error()),
+			responseIDs(resp), time.Since(sent).Seconds(), requestShape(sendBody))
 		switch {
 		case v.Auth:
 			s.opts.Accounts.MarkInvalid(acctID, uerr.Message)
