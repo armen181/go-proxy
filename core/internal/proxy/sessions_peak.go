@@ -26,9 +26,11 @@ var (
 	// Streaming requests (opencode's main requests) are instead held open:
 	// headers go out at once and an SSE comment every peakKeepAlive keeps
 	// the connection alive (verified: opencode waits with no timeout and no
-	// retry). peakStreamHoldMax is a safety cap beyond any peak window.
+	// retry). peakStreamHoldMax is a safety cap beyond any peak window; the
+	// owner wants a paused DSH or opencode turn to wait at least 10 hours
+	// (DSH's idle limit from Set up DSH, machines.dshStreamIdleMs, is longer).
 	peakKeepAlive     = 15 * time.Second
-	peakStreamHoldMax = 5 * time.Hour
+	peakStreamHoldMax = 12 * time.Hour
 )
 
 // sessionCtx is one request's opencode session identity.

@@ -49,9 +49,13 @@ const (
 	dshMinFreeMB = 1536
 	// dshInstallTimeout covers the Node download and the npm install.
 	dshInstallTimeout = 15 * time.Minute
-	// dshStreamIdleMs is how long dsh waits for the next bytes of a reply.
-	// GoProxy's wait for quota sends a comment every 15 s.
-	dshStreamIdleMs = 900000
+	// dshStreamIdleMs is how long dsh waits for the next bytes of a reply. It
+	// must outlast GoProxy's holds: a peak-hour pause (up to 12 h,
+	// proxy.peakStreamHoldMax) and the wait for quota send only SSE comments,
+	// which dsh's reader skips, so with 15 minutes a paused turn failed with
+	// "pi-ai stream idle timeout after 900000ms". The owner wants at least 10
+	// hours: 12 h 30 min, so GoProxy's own clearer message comes first.
+	dshStreamIdleMs = 45000000
 	exitDSHMissing  = 3
 	dshMissingText  = "DeepSeek Harness is not installed on this PC; use Set up DSH first"
 	dshNotRunning   = "the DSH web UI is not running on this PC; use Restart"
@@ -669,11 +673,7 @@ func (s *Service) dshApplyModels(ctx context.Context, m config.Machine, emit fun
 	if st.DSHVersion == "" || st.dshKeySHA != u.TokenHash {
 		return nil
 	}
-	pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
-	if err != nil {
-		return err
-	}
-	return s.dshWritePatch(ctx, c, m, pcIP, m.DSHUserID, m.DefaultModel, emit)
+	return s.dshRefresh(ctx, c, m, st, emit)
 }
 
 // applyDSHParams stores the web UI settings an action was given; what was
@@ -827,13 +827,8 @@ func (s *Service) dshUpdate(ctx context.Context, m config.Machine, emit func(str
 	if err != nil {
 		return err
 	}
-	if reg := s.opencodeDeps().Users; reg != nil && m.DSHUserID != "" && st.dshKeySHA != "" {
-		if u, ok := reg.Get(m.DSHUserID); ok && u.TokenHash == st.dshKeySHA {
-			// This GoProxy's plugin, for this GoProxy's gateway.
-			if err := s.dshInstallPlugin(ctx, c, emit); err != nil {
-				return err
-			}
-		}
+	if err := s.dshRefresh(ctx, c, m, st, emit); err != nil {
+		return err
 	}
 	if st.DSHListen == "" {
 		s.Check(ctx, m.ID)
@@ -857,7 +852,37 @@ func (s *Service) dshRestart(ctx context.Context, m config.Machine, p ActionPara
 		return err
 	}
 	defer func() { _ = c.Close() }()
+	st, err := s.readStatus(ctx, c)
+	if err != nil {
+		return err
+	}
+	if err := s.dshRefresh(ctx, c, m, st, emit); err != nil {
+		return err
+	}
 	return s.dshRestartOn(ctx, c, m, emit)
+}
+
+// dshRefresh brings GoProxy's part of a connected dsh up to date: the
+// provider settings in the home patch (models, limits, the idle wait) and
+// the quota plugin. Every GoProxy action on dsh runs it, so a new GoProxy
+// reaches dsh without a manual edit. A dsh connected to another GoProxy (or
+// none) is left alone.
+func (s *Service) dshRefresh(ctx context.Context, c *sshx.Client, m config.Machine, st Status, emit func(string)) error {
+	reg := s.opencodeDeps().Users
+	if reg == nil || m.DSHUserID == "" || st.dshKeySHA == "" || st.DSHVersion == "" {
+		return nil
+	}
+	if u, ok := reg.Get(m.DSHUserID); !ok || u.TokenHash != st.dshKeySHA {
+		return nil
+	}
+	pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	if err != nil {
+		return err
+	}
+	if err := s.dshWritePatch(ctx, c, m, pcIP, m.DSHUserID, m.DefaultModel, emit); err != nil {
+		return err
+	}
+	return s.dshInstallPlugin(ctx, c, emit)
 }
 
 func (s *Service) dshRestartOn(ctx context.Context, c *sshx.Client, m config.Machine, emit func(string)) error {

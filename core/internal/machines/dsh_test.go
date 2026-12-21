@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -830,6 +831,62 @@ func TestDSHWebProfileOverride(t *testing.T) {
 		write(s)
 		if check() {
 			t.Errorf("%s: reported as overriding GoProxy's provider", name)
+		}
+	}
+}
+
+// DSH must outlast GoProxy's holds (peak pause up to 12 h, the wait for
+// quota): they send only SSE comments, which dsh's reader skips. With the old
+// 15 minutes a paused turn failed with "pi-ai stream idle timeout after
+// 900000ms". The owner wants at least 10 hours.
+func TestDSHWaitsThroughGoProxyHolds(t *testing.T) {
+	p := dshProviderFor("http://h:4880/v1", nil, 600)
+	if p.StreamIdleTimeoutMs < 12*60*60*1000 {
+		t.Fatalf("streamIdleTimeoutMs %d, want more than GoProxy's 12 h hold", p.StreamIdleTimeoutMs)
+	}
+	// DSH's limit for a timer (2^31-1 ms).
+	if p.StreamIdleTimeoutMs > 2147483647 {
+		t.Fatalf("streamIdleTimeoutMs %d is above what DSH accepts", p.StreamIdleTimeoutMs)
+	}
+}
+
+// Every GoProxy action on a connected DSH brings GoProxy's part up to date:
+// the provider settings (here the idle limit of an older GoProxy) and the
+// plugin, so no step needs a manual edit.
+func TestDSHActionsRefreshGoProxysPart(t *testing.T) {
+	af := newDSHFixture(t)
+	setUpDSH(t, af)
+	actions := []Action{ActionDSHRestart, ActionModels, ActionHeaderTimeout}
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		// Update DSH reinstalls Node: a fake nodejs.org (linux-x64 only).
+		files := t.TempDir()
+		tarball := buildFakeNodeTarball(t)
+		if err := os.WriteFile(filepath.Join(files, "node.tar.gz"), tarball, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(tarball)
+		writeFakeCurl(t, af.srv.Bin, files, hex.EncodeToString(sum[:]))
+		actions = append(actions, ActionDSHUpdate)
+	}
+	want := fmt.Sprintf("streamIdleTimeoutMs: %d", dshStreamIdleMs)
+	for _, a := range actions {
+		patchPath := af.home(".dsh/cordis.patch.yml")
+		old := strings.Replace(af.readHome(t, ".dsh/cordis.patch.yml"), want, "streamIdleTimeoutMs: 900000", 1)
+		if err := os.WriteFile(patchPath, []byte(old), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(af.home(dshPluginDir+"/client.js"), []byte("// an older plugin\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if job := af.run(t, a, ActionParams{}); !job.OK {
+			t.Fatalf("%s: %s\n%s", a, job.Error, strings.Join(job.Lines, "\n"))
+		}
+		if got := af.readHome(t, ".dsh/cordis.patch.yml"); !strings.Contains(got, want) {
+			t.Errorf("%s left the old idle limit:\n%s", a, got)
+		}
+		cur, _ := dshPluginFS.ReadFile("dshplugin/client.js")
+		if got := af.readHome(t, dshPluginDir+"/client.js"); got != string(cur) {
+			t.Errorf("%s left the old plugin", a)
 		}
 	}
 }

@@ -560,7 +560,15 @@ GoProxy** and a warning says what is missing; Open DSH offers to connect first.
 model's context size, real output limit (without it DSH asks for 128000
 tokens on every request), image input and reasoning levels; `store` off; the
 PC's wait for the first answer as the request timeout (saving it on the PC
-page updates DSH).
+page updates DSH); and a wait of 12 h 30 min between two parts of a reply
+(`streamIdleTimeoutMs`), so a turn held by Pause in peak hours (GoProxy holds
+a paused streaming request up to 12 hours) or by the wait for quota is not
+ended by DSH.
+
+**Keeping DSH up to date:** Set up DSH (Connect to GoProxy), Update DSH,
+Restart web UI and saving the PC's Models or wait all write GoProxy's current
+DSH settings and quota plugin when DSH is connected to this GoProxy, so a new
+GoProxy reaches DSH through any of them, with no manual edit.
 
 **Sessions:** DSH sends no session id (measured with 0.3.0), so GoProxy shows
 all DSH traffic of one PC as one session, "DeepSeek Harness on <PC>", with its

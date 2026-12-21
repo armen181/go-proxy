@@ -407,3 +407,11 @@ func TestDSHSessionGetsDefaultPause(t *testing.T) {
 		t.Fatalf("new DSH session in peak hours: %d, provider calls %d", resp.StatusCode, f.count())
 	}
 }
+
+// A paused streaming turn (DSH, opencode) is held at least 10 hours, as the
+// owner wants; DSH's idle limit from Set up DSH is set above this cap.
+func TestPeakStreamHoldAtLeastTenHours(t *testing.T) {
+	if peakStreamHoldMax < 10*time.Hour {
+		t.Fatalf("peakStreamHoldMax = %v, want at least 10h", peakStreamHoldMax)
+	}
+}
