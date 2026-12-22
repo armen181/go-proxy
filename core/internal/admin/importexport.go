@@ -55,6 +55,9 @@ func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	includeKeys := r.URL.Query().Get("keys") == "1"
+	if includeKeys && !s.requireKeyAccess(w, r) {
+		return
+	}
 	cfg := s.opts.Live.Get()
 
 	view := exportConfigView{

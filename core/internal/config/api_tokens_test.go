@@ -76,3 +76,36 @@ func TestAPITokensSurviveSaveLoad(t *testing.T) {
 		t.Fatalf("reloaded config does not match token")
 	}
 }
+
+// A device token unused for more than 90 days stops matching; using it keeps
+// it alive, and a brand-new unused token ages from CreatedAt.
+func TestAPITokenExpiresAfterIdle90Days(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	tok := "gpx_idle-test"
+	cfg := New()
+	cfg.APITokens = []APIToken{{
+		ID: "t1", Name: "phone", Hash: HashAPIToken(tok),
+		CreatedAt: now.Add(-91 * 24 * time.Hour),
+	}}
+	live := NewLiveConfig(cfg)
+	if _, ok := live.MatchAPITokenAt(tok, now); ok {
+		t.Fatal("token unused for 91 days still matched")
+	}
+	// Used 89 days ago: still valid (and CreatedAt is older).
+	cfg = New()
+	cfg.APITokens = []APIToken{{
+		ID: "t1", Name: "phone", Hash: HashAPIToken(tok),
+		CreatedAt:  now.Add(-200 * 24 * time.Hour),
+		LastUsedAt: now.Add(-89 * 24 * time.Hour),
+	}}
+	live = NewLiveConfig(cfg)
+	if id, ok := live.MatchAPITokenAt(tok, now); !ok || id != "t1" {
+		t.Fatalf("token used 89 days ago = %q,%v; want t1,true", id, ok)
+	}
+	// Last use 91 days ago: expired.
+	cfg.APITokens[0].LastUsedAt = now.Add(-91 * 24 * time.Hour)
+	live = NewLiveConfig(cfg)
+	if _, ok := live.MatchAPITokenAt(tok, now); ok {
+		t.Fatal("token last used 91 days ago still matched")
+	}
+}

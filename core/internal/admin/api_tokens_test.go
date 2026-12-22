@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
 )
@@ -199,5 +200,118 @@ func TestAPITokenSurvivesConfigImport(t *testing.T) {
 	ok.Body.Close()
 	if ok.StatusCode != http.StatusOK {
 		t.Fatalf("device token after import = %d, want 200 (import revoked it)", ok.StatusCode)
+	}
+}
+
+// Device tokens are read-only: reads and the SSE ticket work, changes get 403.
+func TestDeviceTokenReadOnly(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	_, token := createAPIToken(t, ts.URL, "phone")
+
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", token, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/state = %d, want 200", resp.StatusCode)
+	}
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/auth/sse-ticket", token, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/auth/sse-ticket = %d, want 200 (needed for EventSource)", resp.StatusCode)
+	}
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPut, "/api/settings", map[string]any{"opencode": map[string]any{"workspaceName": "X"}}},
+		{http.MethodPost, "/api/actions/pause", nil},
+		{http.MethodPost, "/api/actions/resume", nil},
+		{http.MethodPut, "/api/sessions/some", map[string]any{"pausePeak": true}},
+	} {
+		resp := authReq(t, c.method, ts.URL+c.path, token, c.body)
+		body := bodyOf(t, resp)
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "read-only") {
+			t.Fatalf("%s %s with device token = %d %s, want 403 read-only", c.method, c.path, resp.StatusCode, body)
+		}
+	}
+}
+
+// Raw keys need a web login whose admin password was entered in the last 10
+// minutes; a device token never gets them, and verify-password refreshes the
+// check after the window.
+func TestProviderKeysNeedRecentWebPassword(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	clk := &fakeClock{t: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	srv.sessions.clock = clk.Now
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	_, device := createAPIToken(t, ts.URL, "phone")
+	for _, path := range []string{"/api/state?showKeys=1", "/api/export/config?keys=1"} {
+		resp := authReq(t, http.MethodGet, ts.URL+path, device, nil)
+		body := bodyOf(t, resp)
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "web login required") {
+			t.Fatalf("%s with device token = %d %s, want 403 web login required", path, resp.StatusCode, body)
+		}
+		resp = authReq(t, http.MethodGet, ts.URL+path, testToken, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s with operator token = %d, want 200", path, resp.StatusCode)
+		}
+	}
+
+	sess := srv.sessions.createSession(false)
+	srv.sessions.markPassword(sess)
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state?showKeys=1", sess, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fresh web session showKeys = %d, want 200", resp.StatusCode)
+	}
+	clk.Advance(11 * time.Minute)
+	for _, path := range []string{"/api/state?showKeys=1", "/api/export/config?keys=1"} {
+		resp = authReq(t, http.MethodGet, ts.URL+path, sess, nil)
+		body := bodyOf(t, resp)
+		if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(body, "password required") {
+			t.Fatalf("stale web session %s = %d %s, want 401 password required", path, resp.StatusCode, body)
+		}
+	}
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/auth/verify-password", sess, map[string]any{"password": "wrong"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong verify password = %d, want 401", resp.StatusCode)
+	}
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/auth/verify-password", sess, map[string]any{"password": testAdminPassword})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("verify password = %d, want 200", resp.StatusCode)
+	}
+	for _, path := range []string{"/api/state?showKeys=1", "/api/export/config?keys=1"} {
+		resp = authReq(t, http.MethodGet, ts.URL+path, sess, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s after verify = %d, want 200", path, resp.StatusCode)
+		}
+	}
+}
+
+// An expired device token (90 unused days) gets 401 like a revoked one.
+func TestDeviceTokenExpiresAfter90IdleDays(t *testing.T) {
+	srv, _, _, _, _, live := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	_, token := createAPIToken(t, ts.URL, "phone")
+	if _, err := live.Update(func(c *config.Config) error {
+		for i := range c.APITokens {
+			c.APITokens[i].CreatedAt = time.Now().Add(-100 * 24 * time.Hour)
+			c.APITokens[i].LastUsedAt = time.Time{}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", token, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired device token = %d, want 401", resp.StatusCode)
 	}
 }

@@ -572,6 +572,31 @@ func (s *Server) handleSSETicket(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ticket": tok, "expiresIn": int(ticketTTL.Seconds())})
 }
 
+// handleVerifyPassword implements POST /api/auth/verify-password
+// {password}: a web session re-enters the admin password so that the
+// recent-password checks (raw keys, export with keys, terminal, PC actions)
+// accept it for the next 10 minutes. The operator token needs no password.
+func (s *Server) handleVerifyPassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	password := body.Password
+	body.Password = ""
+	if !s.requireRecentPassword(w, r, password) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 // handleChangePassword implements POST /api/auth/change-password. The caller
 // must present a valid session (Authorization: Bearer). Body:
 // {currentPassword, newPassword}. On success the credentials file and the

@@ -123,7 +123,7 @@
           {
             "name": "showKeys",
             "in": "query",
-            "description": "1 to include raw keys",
+            "description": "1 to include raw keys (not for device tokens; a web session needs its admin password entered in the last 10 minutes)",
             "required": false,
             "schema": {
               "type": "string"
@@ -1894,6 +1894,73 @@
         }
       }
     },
+    "/api/auth/verify-password": {
+      "post": {
+        "summary": "Re-enter the admin password for sensitive routes",
+        "description": "Refreshes the web session's recent-password check for 10 minutes (raw provider keys, config export with keys, terminals and PC web UI passwords). The operator token passes without a password; a device token gets 403.",
+        "tags": [
+          "auth"
+        ],
+        "operationId": "post_api_auth_verify_password",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                },
+                "required": [
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Password accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body."
+          },
+          "401": {
+            "description": "Wrong password or password required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Device token (read-only): web login required."
+          }
+        }
+      }
+    },
     "/api/auth/sse-ticket": {
       "post": {
         "summary": "Mint a single-use ticket for the live event stream",
@@ -2407,7 +2474,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Config JSON attachment. Includes groups and a redacted VPN block per account; accounts keep their keys only with keys=1.",
+            "description": "Config JSON attachment. Includes groups and a redacted VPN block per account; accounts keep their keys only with keys=1 (web login with a recent admin password or the operator token; device tokens get 403).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4477,7 +4544,7 @@
           {
             "name": "showKeys",
             "in": "query",
-            "description": "1 to include raw account keys (default masked)",
+            "description": "1 to include raw account keys (default masked). Not for device tokens; a web session needs its admin password entered in the last 10 minutes.",
             "required": false,
             "schema": {
               "type": "string"
@@ -5657,7 +5724,7 @@
           "tokens"
         ],
         "operationId": "post_api_tokens",
-        "description": "Device tokens have the same full access as the admin token. Keep them secret; revoke a lost phone with DELETE.",
+        "description": "Device tokens are read-only (reads and the SSE ticket work; changes need a web login) and expire after 90 days without use. Raw keys need a web login with a recent admin password. Keep them secret; revoke a lost phone with DELETE.",
         "requestBody": {
           "required": true,
           "content": {

@@ -54,21 +54,26 @@ Out of scope: a compromised user account on the same machine (it can read
     default, must be changed at the next login.
   - Sessions expire after 24 hours, or after 2 hours without use.
   - Live updates (SSE) use a one-time ticket that expires after 60 seconds.
-- **Device API tokens** (phone app) have the same access as a session. They can be
-  listed and revoked from the web UI or `/api/tokens`. Treat them like a password.
+- **Device API tokens** (phone app) are **read-only**: they can read the API
+  and open the event stream, but every change needs a web session or the
+  operator token. They expire after 90 days without use. They can be listed and
+  revoked from the web UI or `/api/tokens`. Treat them like a password.
 
 ### What phone (device) tokens cannot do
 
-Device tokens have the same access as a web session, except:
+Device tokens are read-only and expire after 90 days without use. They cannot:
 
-- importing a config (a document could carry an SSH key, PCs or an admin login);
-- changing the address opencode uses (`settings.opencode.publicURL`), because
-  every connected opencode sends its key and prompts there; that address must
-  be on the local network;
-- everything that reaches a PC: adding, confirming and removing PCs, installing
-  GoProxy's key, the setup actions, the web UI password and the terminal;
-- approving, denying or revoking opencode sign-ins. They also do not receive
-  the sign-in codes in the event stream.
+- change anything (`POST`/`PUT`/`PATCH`/`DELETE`, except the one-time SSE
+  ticket), including accounts, routing, settings, users and routing pause;
+- read raw provider keys (`/api/state?showKeys=1`, `/api/export/config?keys=1`
+  need a web login whose admin password was entered in the last 10 minutes,
+  or the operator token);
+- import a config or change the address opencode uses (`settings.opencode.publicURL`);
+- do anything that reaches a PC: adding, confirming and removing PCs,
+  installing GoProxy's key, the setup actions, the web UI password and the
+  terminal;
+- approve, deny or revoke opencode sign-ins, open the daemon log, or receive the
+  sign-in codes in the event stream.
 
 ### opencode sign-in
 
@@ -105,8 +110,9 @@ Device tokens have the same access as a web session, except:
   The daemon sets the data directory to mode 0700 at start. It warns about files
   in that directory that other users can read, and it does not change those files.
 - Provider keys are never returned in full by the API. Masked forms such as
-  `sk-…abcd` are shown unless `showKeys=1` is requested from an authenticated
-  session.
+  `sk-…abcd` are shown unless `showKeys=1` is requested from a web session whose
+  admin password was entered in the last 10 minutes (or the operator token).
+  Device tokens get 403.
 - Keys, tokens, passwords, prompts and responses are not written to logs.
 - Do not commit keys. Do not paste them into issues, chat or shell history.
   Use placeholders in docs.

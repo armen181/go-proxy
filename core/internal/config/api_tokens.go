@@ -11,6 +11,10 @@ import (
 // written to disk. The in-memory value is always current.
 const APITokenPersistInterval = 10 * time.Minute
 
+// APITokenMaxIdle is how long a device token may go unused before it expires:
+// a phone lost or left in a drawer stops working after 90 idle days.
+const APITokenMaxIdle = 90 * 24 * time.Hour
+
 // APIToken is a per-device admin API credential (e.g. the phone app). Only a
 // SHA-256 hash of the secret is stored; the plaintext is shown once at
 // creation. Prefix is the first 8 characters of the token and is safe to show.
@@ -29,9 +33,25 @@ func HashAPIToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// MatchAPIToken reports the ID of the device token equal to token. The
-// comparison runs on the hashes in constant time.
+// Expired reports whether the token has been unused longer than
+// APITokenMaxIdle (a never-used token ages from CreatedAt).
+func (t APIToken) Expired(now time.Time) bool {
+	last := t.LastUsedAt
+	if last.IsZero() {
+		last = t.CreatedAt
+	}
+	return !last.IsZero() && now.Sub(last) > APITokenMaxIdle
+}
+
+// MatchAPIToken reports the ID of the device token equal to token, ignoring
+// tokens that have expired after APITokenMaxIdle without use. The comparison
+// runs on the hashes in constant time.
 func (l *LiveConfig) MatchAPIToken(token string) (string, bool) {
+	return l.MatchAPITokenAt(token, time.Now().UTC())
+}
+
+// MatchAPITokenAt is MatchAPIToken with an explicit clock (tests).
+func (l *LiveConfig) MatchAPITokenAt(token string, now time.Time) (string, bool) {
 	if token == "" {
 		return "", false
 	}
@@ -41,6 +61,9 @@ func (l *LiveConfig) MatchAPIToken(token string) (string, bool) {
 	match := ""
 	found := false
 	for _, t := range l.cfg.APITokens {
+		if t.Expired(now) {
+			continue
+		}
 		if subtle.ConstantTimeCompare(want, []byte(t.Hash)) == 1 {
 			match = t.ID
 			found = true

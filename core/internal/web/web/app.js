@@ -5488,31 +5488,46 @@
   }
 
   // revealKey shows the raw key (GET /api/state?showKeys=1) or the masked form.
+  // The server asks for the admin password again when the last entry is over
+  // 10 minutes old; verify-password refreshes that check, then it retries.
   function revealKey(acct) {
     var holder = document.createElement('div');
     holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
     openModal('API key \u2014 ' + acct.name, holder, { width: '480px' });
-    api.get('/api/state', { query: { showKeys: 1 } }).then(function (snap) {
-      var found = null;
-      (snap && snap.accounts || []).forEach(function (a) {
-        if (a.id === acct.id) found = a;
-      });
-      var key = (found && found.key) ? found.key : acct.keyMasked;
-      holder.innerHTML = '<div class="token-dialog"><div class="token-value mono">' +
-        escapeHtml(key) + '</div>' +
-        '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
-      var copyBtn = $('.token-copy', holder);
-      if (copyBtn) copyBtn.addEventListener('click', function () {
-        navigator.clipboard.writeText(key).then(function () {
-          toast('Copied', 'success');
-        }).catch(function () {
-          toast('Copy failed', 'error');
+    var load = function () {
+      api.get('/api/state', { query: { showKeys: 1 }, quiet: true }).then(function (snap) {
+        var found = null;
+        (snap && snap.accounts || []).forEach(function (a) {
+          if (a.id === acct.id) found = a;
         });
+        var key = (found && found.key) ? found.key : acct.keyMasked;
+        holder.innerHTML = '<div class="token-dialog"><div class="token-value mono">' +
+          escapeHtml(key) + '</div>' +
+          '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
+        var copyBtn = $('.token-copy', holder);
+        if (copyBtn) copyBtn.addEventListener('click', function () {
+          navigator.clipboard.writeText(key).then(function () {
+            toast('Copied', 'success');
+          }).catch(function () {
+            toast('Copy failed', 'error');
+          });
+        });
+      }).catch(function (err) {
+        if (err && err.status === 401 && err.data && err.data.error === 'password required') {
+          mcpAskPassword('Show API key', 'Enter the admin password to show ' + acct.name + '\u2019s key.', function (pw) {
+            return api.post('/api/auth/verify-password', { password: pw }, { quiet: true });
+          }).then(function () {
+            load();
+          }).catch(function () {
+            holder.innerHTML = '<div class="dlg-empty">Cancelled.</div>';
+          });
+          return;
+        }
+        var msg = (err && err.data && err.data.error) || (err && err.message) || 'error';
+        holder.innerHTML = '<div class="dlg-empty">Failed to load key: ' + escapeHtml(msg) + '</div>';
       });
-    }).catch(function (err) {
-      holder.innerHTML = '<div class="dlg-empty">Failed to load key: ' +
-        escapeHtml((err && err.message) || 'error') + '</div>';
-    });
+    };
+    load();
   }
 
   // ------------------------------------------------------------------
@@ -6611,7 +6626,7 @@
 
     // 11b. API tokens (phone app) — list/create/revoke via /api/tokens.
     html += settingsCard('API tokens (phone app)', 'network', '<div class="setting-note">' +
-      'A token gives full access to this API, the same as the admin token. Keep it secret; revoke a lost phone.</div>' +
+      'A token can read this API and open the live event stream; changes need a web login. It expires after 90 days without use. Keep it secret; revoke a lost phone.</div>' +
       '<div id="set-api-tokens" class="api-token-list"><div class="setting-sub">Loading…</div></div>' +
       '<div class="api-token-actions">' +
       '<button class="btn btn-primary btn-sm" id="set-api-token-create">' + icon('plus', 13) + ' Create token</button>' +
@@ -6776,7 +6791,7 @@
     var holder = document.createElement('div');
     holder.innerHTML = '<p class="wiz-hint">' + (name ? 'Device: ' + escapeHtml(name) + '<br>' : '') +
       '<strong>This token will not be shown again.</strong> Enter it in the phone app. ' +
-      'It gives full access to this API; revoke it here if the phone is lost.</p>' +
+      'It is read-only and expires after 90 days without use; revoke it here if the phone is lost.</p>' +
       '<div class="token-dialog"><div class="token-value mono">' + escapeHtml(token || '') + '</div>' +
       '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
     openModal('API token created', holder, { width: '480px', dismissible: false });
@@ -7699,7 +7714,7 @@
     });
     var expConfigKeys = $('#set-export-config-keys');
     if (expConfigKeys) expConfigKeys.addEventListener('click', function () {
-      exportDownload('/api/export/config?keys=1', 'goproxy-config-' + Date.now() + '.json', expConfigKeys);
+      exportDownload('/api/export/config?keys=1', 'goproxy-config-' + Date.now() + '.json', expConfigKeys, true);
     });
 
     // --- backup: import config ---
@@ -7749,15 +7764,33 @@
   }
 
   // exportDownload fetches an admin export and triggers a Blob download.
-  function exportDownload(url, filename, btn) {
+  // With secrets=true (config export with keys) the server may ask for the
+  // admin password again; a password dialog refreshes that check and retries.
+  function exportDownload(url, filename, btn, secrets) {
     btn.classList.add('is-loading');
     btn.disabled = true;
-    fetch(url, {
-      headers: { Authorization: 'Bearer ' + api.getSession() }
-    }).then(function (res) {
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.blob();
-    }).then(function (blob) {
+    var finish = function () {
+      btn.classList.remove('is-loading');
+      btn.disabled = false;
+    };
+    var go = function () {
+      return fetch(url, {
+        headers: { Authorization: 'Bearer ' + api.getSession() }
+      }).then(function (res) {
+        if (!res.ok) {
+          return res.text().then(function (text) {
+            var data = null;
+            try { data = JSON.parse(text); } catch (e) { data = text; }
+            var err = new Error('HTTP ' + res.status);
+            err.status = res.status;
+            err.data = data;
+            throw err;
+          });
+        }
+        return res.blob();
+      });
+    };
+    var download = function (blob) {
       var a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = filename;
@@ -7765,11 +7798,24 @@
       a.click();
       setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
       toast('Downloaded ' + filename, 'success');
-    }).catch(function () {
-      toast('Export failed', 'error');
-    }).finally(function () {
-      btn.classList.remove('is-loading');
-      btn.disabled = false;
+      finish();
+    };
+    var fail = function (err) {
+      var msg = (err && err.data && (typeof err.data.error === 'string' ? err.data.error : (err.data.error.message || ''))) ||
+        (err && err.message) || 'error';
+      toast('Export failed: ' + msg, 'error');
+      finish();
+    };
+    go().then(download).catch(function (err) {
+      if (secrets && err && err.status === 401 && err.data && err.data.error === 'password required') {
+        mcpAskPassword('Export config with keys', 'Enter the admin password to export account keys.', function (pw) {
+          return api.post('/api/auth/verify-password', { password: pw }, { quiet: true });
+        }).then(function () {
+          return go();
+        }).then(download).catch(fail);
+        return;
+      }
+      fail(err);
     });
   }
 

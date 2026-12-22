@@ -192,13 +192,15 @@ delete the profile directory.
 ## 4. Admin API
 
 All routes are under the admin listener. Send `Authorization: Bearer <admin-token>`,
-a web session token (from `POST /api/auth/login`), or a device API token. SSE
-clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
-`?ticket=`. Tokens in the URL are not accepted.
+a web session token (from `POST /api/auth/login`), or a device API token. A
+device token is read-only (reads and the SSE ticket only) and expires after 90
+days without use; changes and raw provider keys need a web session or the
+operator token. SSE clients get a one-time ticket from `POST /api/auth/sse-ticket`
+and connect with `?ticket=`. Tokens in the URL are not accepted.
 
 | Path | Purpose |
 |---|---|
-| `/api/auth/login`, `/api/auth/logout`, `/api/auth/session`, `/api/auth/change-password`, `/api/auth/sse-ticket` | web login (lockout after 5 failures within 15 min), session, must-change, SSE ticket |
+| `/api/auth/login`, `/api/auth/logout`, `/api/auth/session`, `/api/auth/change-password`, `/api/auth/verify-password`, `/api/auth/sse-ticket` | web login (lockout after 5 failures within 15 min), session, must-change, recent-password re-check, SSE ticket |
 | `/api/state` | snapshot: settings, routing, accounts with quota and cooldowns, `warnings` |
 | `/api/events` | SSE stream (ticket or Authorization header) |
 | `/api/accounts`, `/api/accounts/{id}`, `/api/accounts/{id}/…`, `/api/accounts/order` | account CRUD, probes, ordering |
@@ -218,7 +220,7 @@ clients get a one-time ticket from `POST /api/auth/sse-ticket` and connect with
 | `/api/machines/{id}/actions/{action}`, `/api/machines/{id}/webui`, `/api/machines/{id}/webui/password`, `/api/machines/{id}/jobs/{jobId}` | Remote PCs: opencode install, update, connect, disconnect; web UI settings and password; job status (web login only) |
 | `/api/stats`, `/api/stats/timeseries`, `/api/stats/series`, `/api/stats/failed`, `/api/stats/providers`, `/api/stats/providers/requests` | statistics |
 | `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/clear-errors`, `/api/actions/aging/purge` | actions |
-| `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import. Import needs a web login (device tokens get 403). Exports leave out remote PCs, GoProxy's SSH key and opencode sign-ins; an import keeps the ones this GoProxy already has. |
+| `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import. Import needs a web login (device tokens get 403); `export/config?keys=1` and `state?showKeys=1` need a web login with the admin password entered in the last 10 minutes (or the operator token). Exports leave out remote PCs, GoProxy's SSH key and opencode sign-ins; an import keeps the ones this GoProxy already has. |
 | `/api/vpn/status`, `/api/vpn/countries`, `/api/metrics` | VPN status, NordVPN's countries (the Global VPN's exit country), metrics |
 | `/api/logs?n=500` | newest daemon log lines (1 to 5000). Web login or operator token; device tokens get 403 |
 | `/api/openapi.json` | OpenAPI description (no auth) |

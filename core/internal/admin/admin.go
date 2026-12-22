@@ -197,6 +197,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/auth/logout", s.handleLogout)
 	mux.HandleFunc("/api/auth/session", s.handleSession)
 	mux.HandleFunc("/api/auth/change-password", s.handleChangePassword)
+	mux.HandleFunc("/api/auth/verify-password", s.authWeb(s.handleVerifyPassword))
 	mux.HandleFunc("/api/auth/sse-ticket", s.auth(s.handleSSETicket))
 	mux.HandleFunc("/api/vpn/status", s.auth(s.handleVPNStatus))
 	mux.HandleFunc("/api/vpn/countries", s.auth(s.handleVPNCountries))
@@ -312,9 +313,17 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			next(w, withCaller(r, callerSession))
 			return
 		}
-		// Device tokens (phone app) get the same full access as a session.
+		// Device tokens (phone app) are read-only: reads and the SSE ticket
+		// (a non-mutating POST EventSource needs) work, changes need a web
+		// login or the operator token.
 		if s.opts.Live != nil {
 			if id, ok := s.opts.Live.MatchAPIToken(tok); ok {
+				readOnly := r.Method == http.MethodGet || r.Method == http.MethodHead ||
+					(r.Method == http.MethodPost && r.URL.Path == "/api/auth/sse-ticket")
+				if !readOnly {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "device tokens are read-only; web login required"})
+					return
+				}
 				if s.opts.Live.TouchAPIToken(id, time.Now().UTC()) {
 					if err := s.persistConfig(); err != nil {
 						s.log.Printf("admin: persist config: %v", err)
@@ -358,6 +367,38 @@ func (s *Server) authWeb(next http.HandlerFunc) http.HandlerFunc {
 			"error": map[string]any{"type": "AuthError", "message": "Invalid admin token."},
 		})
 	}
+}
+
+// requireKeyAccess guards responses that contain raw provider keys
+// (?showKeys=1 on /api/state, ?keys=1 on /api/export/config). The operator
+// token passes; a web session must have entered the admin password in the
+// last terminalPasswordAge seconds; a device token is refused.
+func (s *Server) requireKeyAccess(w http.ResponseWriter, r *http.Request) bool {
+	tok := bearer(r.Header.Get("Authorization"))
+	if s.opts.Token != "" && equal(tok, s.opts.Token) {
+		return true
+	}
+	info, ok := s.sessions.lookup(tok)
+	if !ok {
+		if s.opts.Live != nil {
+			if _, ok := s.opts.Live.MatchAPIToken(tok); ok {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "web login required"})
+				return false
+			}
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"type": "AuthError", "message": "Invalid admin token."}})
+		return false
+	}
+	if info.mustChange {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "password change required"})
+		return false
+	}
+	fresh := !info.passwordAt.IsZero() && s.sessions.now().Sub(info.passwordAt) <= terminalPasswordAge
+	if !fresh {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "password required"})
+		return false
+	}
+	return true
 }
 
 // authStream guards GET /api/events. EventSource cannot send headers, so a

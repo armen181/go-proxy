@@ -14,6 +14,9 @@ import (
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	showKeys := r.URL.Query().Get("showKeys") == "1"
+	if showKeys && !s.requireKeyAccess(w, r) {
+		return
+	}
 	state := s.buildState(showKeys)
 	writeJSON(w, http.StatusOK, state)
 }
