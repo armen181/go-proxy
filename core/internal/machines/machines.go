@@ -446,16 +446,18 @@ func (s *Service) refreshPending(ctx context.Context, m config.Machine, ip net.I
 	if err != nil {
 		return
 	}
+	// The status check comes here every minute while the PC waits for the
+	// user: save only a key that is new.
+	changed := false
 	if _, err := s.live.Update(func(c *config.Config) error {
 		for i := range c.Machines {
-			if c.Machines[i].ID == m.ID {
-				c.Machines[i].PendingHostKey = line
-				c.Machines[i].PendingHostKeyChanged = true
-				return nil
+			if x := &c.Machines[i]; x.ID == m.ID && (x.PendingHostKey != line || !x.PendingHostKeyChanged) {
+				x.PendingHostKey, x.PendingHostKeyChanged = line, true
+				changed = true
 			}
 		}
 		return nil
-	}); err != nil {
+	}); err != nil || !changed {
 		return
 	}
 	_ = s.save()
@@ -611,14 +613,14 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 		return ErrNotFound
 	}
 	if removeKey && m.HostKey != "" {
+		// This takes the temporary logins too. GoProxy cannot log in afterwards.
 		if err := s.removeKey(ctx, m); err != nil {
 			s.record(id, "Removed", resultOf(err), "")
-		// This takes the temporary logins too. GoProxy cannot log in afterwards.
 			return err
 		}
-	}
 	} else {
 		s.RevokeAccess("", id)
+	}
 	if err := s.dshRevoke(m); err != nil {
 		return err
 	}
