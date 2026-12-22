@@ -254,6 +254,9 @@ type Settings struct {
 	// means the default (60); a pointer keeps 0 apart from "not set".
 	// Allowed values: 0, or MinMachineCheckSec..MaxMachineCheckSec.
 	MachineCheckSec *int `json:"machineCheckSec,omitempty"`
+	// MachineAlertMinutes is how long a Remote PC may be offline before the
+	// monitor raises an alert (0 = default 5; negative turns offline alerts off).
+	MachineAlertMinutes *int `json:"machineAlertMinutes,omitempty"`
 	// QuotaWaitHours is how long a request may wait when every account for
 	// its model is out of quota or rate-limited, until the first one is back
 	// (proxy/quota_wait.go). 0 means never wait: answer 429 at once. Nil
@@ -504,6 +507,26 @@ func (s Settings) MachineCheckInterval() int {
 		return DefaultMachineCheckSec
 	}
 	return *s.MachineCheckSec
+}
+
+// MachineAlertDelay is how long a Remote PC may be offline before an alert.
+// Default 5 minutes; a negative value disables offline alerts.
+func (s Settings) MachineAlertDelay() time.Duration {
+	if s.MachineAlertMinutes == nil {
+		return 5 * time.Minute
+	}
+	if *s.MachineAlertMinutes < 0 {
+		return 0
+	}
+	if *s.MachineAlertMinutes == 0 {
+		return 5 * time.Minute
+	}
+	return time.Duration(*s.MachineAlertMinutes) * time.Minute
+}
+
+// MachineDiskAlertPercent is the disk-use threshold (default 90%).
+func (s Settings) MachineDiskAlertPercent() int {
+	return 90
 }
 
 // MaxPollIntervalSec bounds the quota poll period (one day).

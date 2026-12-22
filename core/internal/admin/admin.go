@@ -141,6 +141,8 @@ type Options struct {
 	EncryptConfig   func() (string, error)
 	// Notifications is the bell's history ring (nil: empty).
 	Notifications *notify.History
+	// MachineMonitor is the core-side periodic PC checker (nil: not running).
+	MachineMonitor *machines.Monitor
 }
 
 // Server is the admin HTTP server.

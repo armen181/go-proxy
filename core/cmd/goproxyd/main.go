@@ -627,6 +627,18 @@ func run() error {
 	})
 	proxySrv.SetMCP(mcpHandler)
 	notifHistory := notify.NewHistory(50)
+	// Core-side Remote PC monitor: checks every PC on the configured interval
+	// even when no browser is open, updates the snapshot and raises alerts.
+	pcMonitor := machines.NewMonitor(machineSvc,
+		func() time.Duration { return time.Duration(live.Get().Settings.MachineCheckInterval()) * time.Second },
+		func() time.Duration { return live.Get().Settings.MachineAlertDelay() },
+		func() int { return live.Get().Settings.MachineDiskAlertPercent() },
+		func(id string, before, after machines.Status) {
+			bus.Publish(proxy.Event{Type: proxy.EventMachineUpdated, MachineID: id})
+		},
+		func(id, kind, msg string) {
+			bus.Publish(proxy.Event{Type: proxy.EventMachineAlert, MachineID: id, Message: msg, Severity: "error"})
+		})
 	adminSrv := admin.New(admin.Options{
 		ODControl:       openDesignControlClient,
 		Machines:        machineSvc,
@@ -657,6 +669,7 @@ func run() error {
 		ConfigEncrypted: func() bool { return currentConfigPassword() != "" },
 		EncryptConfig:   encryptConfig,
 		Notifications:   notifHistory,
+		MachineMonitor:  pcMonitor,
 		VPN:             vpnMgr,
 		DockerVPN:       dockerMgr,
 		Version:         Version,
@@ -729,6 +742,7 @@ func run() error {
 	// (settings.notifications, default on; best effort via notify-send).
 	go notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() }).Watch(ctx, bus)
 	// Push notifications (ntfy/Gotify/webhook) and the bell's event history.
+	go pcMonitor.Run(ctx)
 	pusher := notify.NewPusher(func() config.Settings { return live.Get().Settings }, notifHistory, func(id string) bool {
 		if machineSvc == nil {
 			return true

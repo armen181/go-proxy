@@ -33,6 +33,7 @@ fi
 GP_SJ="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/service.json"
 echo "webui_hostname=$(sed -n 's/.*"hostname"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$GP_SJ" 2>/dev/null | head -n 1)"
 echo "webui_port=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$GP_SJ" 2>/dev/null | head -n 1)"
+df -P "$HOME" 2>/dev/null | awk 'NR==2 { gsub("%","",$5); print "disk_used_percent=" $5; print "disk_free_kb=" $4 }'
 ` + dshStatusSh
 
 // ParseStatus reads the output of StatusScript. Unknown keys are ignored.
@@ -52,6 +53,14 @@ func ParseStatus(stdout []byte) Status {
 			st.Arch = value
 		case "osversion":
 			st.OSVersion = value
+		case "disk_used_percent":
+			if n, err := strconv.Atoi(value); err == nil && n >= 0 && n <= 100 {
+				st.DiskUsedPercent = n
+			}
+		case "disk_free_kb":
+			if n, err := strconv.ParseInt(value, 10, 64); err == nil && n >= 0 {
+				st.DiskFreeBytes = n * 1024
+			}
 		case "opencode":
 			st.OpencodePath = value
 		case "opencode_version":

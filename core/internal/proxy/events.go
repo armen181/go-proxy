@@ -42,6 +42,9 @@ const (
 	// EventSessionWaiting fires when a session starts waiting for peak hours;
 	// the notification watcher raises "waiting > N min" from it.
 	EventSessionWaiting = "session.waiting"
+	// EventMachineAlert is published by the core-side PC monitor for offline,
+	// disk-full and failed-DSH alerts.
+	EventMachineAlert = "machine.alert"
 	// EventNotification announces a new entry in the notification history
 	// (Title and Severity are set; the web bell updates from it).
 	EventNotification = "notification"

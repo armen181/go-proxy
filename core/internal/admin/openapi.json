@@ -9711,6 +9711,11 @@
         "when": "A session starts waiting for peak hours; after the configured wait a session.waiting notification is recorded"
       },
       {
+        "type": "machine.alert",
+        "payload": "{type, time, machineId, message, severity}",
+        "when": "The core-side PC monitor raises an offline, disk-full or failed-DSH alert"
+      },
+      {
         "type": "notification",
         "payload": "{type, time, title, message, severity, accountId?, machineId?, sessionId?}",
         "when": "A new notification entry was added (also in GET /api/events/history)"

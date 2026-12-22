@@ -94,6 +94,8 @@ func (p *Pusher) Handle(ev proxy.Event) {
 			sev = "error"
 		}
 		p.emit(Entry{Type: ev.Type, Title: title, Message: "machine " + ev.MachineID + " job " + ev.JobID, Severity: sev, MachineID: ev.MachineID})
+	case proxy.EventMachineAlert:
+		p.emit(Entry{Type: ev.Type, Title: "Remote PC alert", Message: ev.Message, Severity: "error", MachineID: ev.MachineID})
 	case proxy.EventMachineUpdated:
 		if p.online == nil || ev.MachineID == "" {
 			return

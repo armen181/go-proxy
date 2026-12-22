@@ -34,11 +34,15 @@ var ErrNotFound = errors.New("machine not found")
 
 // Status is the last known state of a PC, from Check.
 type Status struct {
-	Online           bool
-	Checked          time.Time
-	Error            string
-	OS, Arch         string
-	OSVersion        string
+	Online    bool
+	Checked   time.Time
+	Error     string
+	OS, Arch  string
+	OSVersion string
+	// DiskUsedPercent is the disk usage of the PC's home filesystem (0 when
+	// unknown); DiskFreeBytes is what is left.
+	DiskUsedPercent  int
+	DiskFreeBytes    int64
 	OpencodePath     string
 	OpencodeVersion  string
 	OpencodeUntested bool // installed and version not 2.5.x

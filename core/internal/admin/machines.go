@@ -68,6 +68,8 @@ type statusJSON struct {
 	OS               string     `json:"os,omitempty"`
 	Arch             string     `json:"arch,omitempty"`
 	OSVersion        string     `json:"osVersion,omitempty"`
+	DiskUsedPercent  int        `json:"diskUsedPercent,omitempty"`
+	DiskFreeBytes    int64      `json:"diskFreeBytes,omitempty"`
 	OpencodePath     string     `json:"opencodePath,omitempty"`
 	OpencodeVersion  string     `json:"opencodeVersion,omitempty"`
 	OpencodeUntested bool       `json:"opencodeUntested"`
@@ -137,7 +139,8 @@ func machineView(v machines.View) machineJSON {
 func statusOf(st machines.Status) statusJSON {
 	out := statusJSON{
 		Online: st.Online, Error: st.Error, OS: st.OS, Arch: st.Arch,
-		OSVersion: st.OSVersion, OpencodePath: st.OpencodePath,
+		OSVersion: st.OSVersion, DiskUsedPercent: st.DiskUsedPercent, DiskFreeBytes: st.DiskFreeBytes,
+		OpencodePath:    st.OpencodePath,
 		OpencodeVersion: st.OpencodeVersion, OpencodeUntested: st.OpencodeUntested,
 		OpencodeTooOld: st.OpencodeTooOld,
 		Connected:      st.Connected, WebUIHost: st.WebUIHost, WebUIPort: st.WebUIPort, WebUIOn: st.WebUIOn,
@@ -219,7 +222,17 @@ func (s *Server) handleMachinesList(w http.ResponseWriter, r *http.Request) {
 	for _, v := range list {
 		out = append(out, s.machineJSONOf(v))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"machines": out, "publicKey": key})
+	var checkedAt, nextCheckAt any
+	if m := s.opts.MachineMonitor; m != nil {
+		if t := m.LastCheckedAt(); !t.IsZero() {
+			checkedAt = t.UTC().Format(time.RFC3339)
+		}
+		if t := m.NextCheckAt(); !t.IsZero() {
+			nextCheckAt = t.UTC().Format(time.RFC3339)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"machines": out, "publicKey": key,
+		"checkedAt": checkedAt, "nextCheckAt": nextCheckAt})
 }
 
 // handleMachineAdd implements POST {name, host, port, user}.
