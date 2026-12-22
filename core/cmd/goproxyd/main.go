@@ -752,6 +752,15 @@ func run() error {
 		return v.Status.Online
 	})
 	go pusher.Watch(ctx, bus)
+	// Open-Design's public price list (no key is sent), for exact plan credits.
+	go openDesignClient.WatchPrices(ctx, time.Hour, func() bool {
+		for _, a := range live.Get().Accounts {
+			if a.Provider == config.ProviderOpenDesign && a.Enabled {
+				return true
+			}
+		}
+		return false
+	})
 	defer stop()
 	select {
 	case <-ctx.Done():

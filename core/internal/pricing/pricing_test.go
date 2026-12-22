@@ -22,20 +22,6 @@ func near(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
 func pricer() Pricer { return Pricer{Prices: config.DefaultPriceTable(), Peak: peak.DeepSeek()} }
 
-// Calibrated on 2026-12-15 against three Open-Design Go windows: used
-// credits = GoProxy's list price × 10,000 (±3%), so V4.1 Flash is charged at
-// its list price (no 0.5× in effect for these accounts).
-func TestV41FlashOnOpenDesignIsChargedAtListPrice(t *testing.T) {
-	list, charged, known := pricer().Cost(config.ProviderOpenDesign, "deepseek-v4.1-flash", tok, offPeakTime)
-	// fresh 200K × $0.15 + cached 800K × $0.003 + output 100K × $0.60 per 1M
-	if !known || !near(list, 0.0924) || !near(charged, 0.0924) {
-		t.Fatalf("list %v charged %v known %v; want 0.0924 / 0.0924", list, charged, known)
-	}
-	if got := Credits(config.ProviderOpenDesign, 0.0924); !near(got, 924) {
-		t.Fatalf("credits = %v, want 924 (10,000 per list dollar)", got)
-	}
-}
-
 func TestPeakHoursDoubleDeepSeekOnOpenCode(t *testing.T) {
 	list, charged, _ := pricer().Cost(config.ProviderOpenCode, "deepseek-v4.1-flash", tok, peakTime)
 	// fresh 200K × $0.30 + cached 800K × $0.003 + output 100K × $1.20
@@ -49,9 +35,11 @@ func TestPeakHoursDoubleDeepSeekOnOpenCode(t *testing.T) {
 }
 
 func TestOpenDesignHasNoPeakDoubling(t *testing.T) {
-	list, _, _ := pricer().Cost(config.ProviderOpenDesign, "deepseek-v4.1-flash", tok, peakTime)
-	if !near(list, 0.0924) {
-		t.Fatalf("open-design list at peak %v; want the off-peak 0.0924", list)
+	at, _, _ := pricer().Cost(config.ProviderOpenDesign, "deepseek-v4.1-flash", tok, peakTime)
+	off, _, _ := pricer().Cost(config.ProviderOpenDesign, "deepseek-v4.1-flash", tok, offPeakTime)
+	// fresh 200K × $0.30 + cached 800K × $0.006 + output 100K × $1.20 per 1M
+	if !near(at, 0.1848) || at != off {
+		t.Fatalf("open-design list at peak %v, off-peak %v; want 0.1848 for both", at, off)
 	}
 }
 
@@ -62,14 +50,7 @@ func TestUnknownModelIsNotGuessed(t *testing.T) {
 	}
 }
 
-func TestOpenDesignMultipliers(t *testing.T) {
-	for model, want := range map[string]float64{
-		"deepseek-v4.1-flash-1214": 1, "deepseek-v4.1-flash": 1, "deepseek-v4-flash": 1, "deepseek-v4-pro": 1,
-	} {
-		if got := Multiplier(config.ProviderOpenDesign, model); got != want {
-			t.Errorf("multiplier(%s) = %v, want %v", model, got, want)
-		}
-	}
+func TestMultiplierOnlyOnOpenDesign(t *testing.T) {
 	if got := Multiplier(config.ProviderOpenCode, "deepseek-v4.1-flash"); got != 1 {
 		t.Errorf("opencode multiplier = %v, want 1", got)
 	}
@@ -84,8 +65,10 @@ func TestOpenDesignPlanTable(t *testing.T) {
 		inPlan  bool
 		display string
 	}{
-		{"deepseek-v4.1-flash-1214", 1, true, "DeepSeek V4.1 Flash"},
-		{"deepseek-v4.1-flash", 1, true, "DeepSeek V4.1 Flash"},
+		{"deepseek-v4.1-flash-1214", 0.42, true, "DeepSeek V4.1 Flash"},
+		{"deepseek-v4.1-flash", 0.42, true, "DeepSeek V4.1 Flash"},
+		{"deepseek-v4.1-flash-eco-1214", 0.27, true, "DeepSeek V4.1 Flash Eco"},
+		{"kimi-k3.2-flash", 0.75, true, "Kimi K3.2 Flash"},
 		{"DeepSeek V4.1 Flash Eco", 0.27, true, "DeepSeek V4.1 Flash Eco"},
 		{"open-design/deepseek-v4-flash", 1, true, "DeepSeek V4 Flash"},
 		{"deepseek-v4-flash-vision-exp", 1, true, "DeepSeek V4 Flash Vision Exp"},
@@ -112,11 +95,5 @@ func TestOpenDesignPlanTable(t *testing.T) {
 		if got := OpenDesignDisplayName(c.id); c.inPlan && got != c.display {
 			t.Errorf("OpenDesignDisplayName(%s) = %q, want %q", c.id, got, c.display)
 		}
-	}
-	if pub, ok := OpenDesignPublishedMultiplier("deepseek-v4.1-flash"); !ok || pub != 0.5 {
-		t.Errorf("published multiplier = %v/%v, want 0.5 (calibrated to 1)", pub, ok)
-	}
-	if _, ok := OpenDesignPublishedMultiplier("deepseek-v4-pro"); ok {
-		t.Errorf("deepseek-v4-pro has no published/calibrated difference")
 	}
 }

@@ -79,7 +79,7 @@ func (s *Server) pricer() pricing.Pricer {
 func (s *Server) costFunc() store.CostFunc {
 	p := s.pricer()
 	return func(rec *store.RequestRecord) (float64, float64, bool) {
-		return p.Cost(config.ProviderKind(rec.Provider), rec.Model, rec.Tokens, rec.Time)
+		return p.CostOf(config.ProviderKind(rec.Provider), rec.Model, rec.Tokens, rec.Requests(), rec.Time)
 	}
 }
 
@@ -260,6 +260,8 @@ func (s *Server) handleStatsProviderRequests(w http.ResponseWriter, r *http.Requ
 		LatencyMS    int64     `json:"latencyMs"`
 		FirstTokenMS int64     `json:"firstTokenMs,omitempty"`
 		Error        string    `json:"error,omitempty"`
+		// Credits is Charged in Open-Design plan credits.
+		Credits float64 `json:"credits,omitempty"`
 	}
 	rows := make([]row, 0, len(recs))
 	for i := range recs {
@@ -270,7 +272,8 @@ func (s *Server) handleStatsProviderRequests(w http.ResponseWriter, r *http.Requ
 			fresh = 0
 		}
 		rows = append(rows, row{rec.Time, rec.Model, rec.Status, store.SessionKey(rec), rec.Tokens.Input, rec.Tokens.Cached,
-			fresh, rec.Tokens.Output, list, charged, known, rec.LatencyMS, rec.FirstTokenMS, rec.Error})
+			fresh, rec.Tokens.Output, list, charged, known, rec.LatencyMS, rec.FirstTokenMS, rec.Error,
+			pricing.Credits(config.ProviderKind(rec.Provider), charged)})
 	}
 	if q.Get("format") != "csv" {
 		writeJSON(w, http.StatusOK, map[string]any{"requests": rows})
@@ -280,13 +283,13 @@ func (s *Server) handleStatsProviderRequests(w http.ResponseWriter, r *http.Requ
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="goproxy-%s-%s.csv"`, id, from.UTC().Format("20060102-1504")))
 	cw := csv.NewWriter(w)
 	_ = cw.Write([]string{"time", "model", "status", "session", "input", "cached", "fresh_input", "output",
-		"list_usd", "charged", "priced", "latency_ms", "first_token_ms", "error"})
+		"list_usd", "charged", "priced", "latency_ms", "first_token_ms", "error", "credits"})
 	f := func(v float64) string { return strconv.FormatFloat(v, 'f', 6, 64) }
 	for _, x := range rows {
 		_ = cw.Write([]string{x.Time.UTC().Format(time.RFC3339), x.Model, strconv.Itoa(x.Status), x.Session,
 			strconv.Itoa(x.Input), strconv.Itoa(x.Cached), strconv.Itoa(x.FreshInput), strconv.Itoa(x.Output),
 			f(x.ListUSD), f(x.Charged), strconv.FormatBool(x.Priced), strconv.FormatInt(x.LatencyMS, 10),
-			strconv.FormatInt(x.FirstTokenMS, 10), x.Error})
+			strconv.FormatInt(x.FirstTokenMS, 10), x.Error, strconv.FormatFloat(x.Credits, 'f', -1, 64)})
 	}
 	cw.Flush()
 }

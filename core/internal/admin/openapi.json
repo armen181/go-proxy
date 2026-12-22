@@ -4768,7 +4768,11 @@
                                 "limit": {"type": "number"},
                                 "resetsAt": {"type": "string", "format": "date-time"},
                                 "known": {"type": "boolean"},
-                                "status": {"type": "string"}
+                                "status": {"type": "string"},
+                                "fullAt": {"type": "string", "format": "date-time", "description": "When the window reaches 100 % at the pace so far; absent when it does not before its reset"},
+                                "ratePerHour": {"type": "number", "description": "Percent used per hour so far"},
+                                "goproxyCredits": {"type": "number", "description": "Open-Design: plan credits of the requests GoProxy sent in this window (its own count, at most a minute old)"},
+                                "goproxyListUsd": {"type": "number", "description": "Open-Design: their list price in USD"}
                               }
                             }
                           },

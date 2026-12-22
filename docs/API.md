@@ -68,7 +68,10 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/state"
 Each account carries a normalized `windows[]` array ready to render (no
 client-side derivation): `name` (`rolling`/`weekly`/`monthly`), `label`
 (`5-hour`/`Weekly`/`Monthly`), `unit` (`usd`/`credits`/`percent`), `percent`,
-`used`, `limit`, `resetsAt`, `known`, `status`. `GET /api/routing` and
+`used`, `limit`, `resetsAt`, `known`, `status`. Open-Design windows also carry
+`goproxyCredits` and `goproxyListUsd`: the plan credits and the list price of
+the requests GoProxy itself sent in the window (`used` is Open-Design's own
+figure). `GET /api/routing` and
 `/api/state` also include `routing.next`: the account expected to serve the
 next un-pinned request (`accountId`, `accountName`, `provider`, `groupId`,
 `bestEffort`) or a `note` when it depends on the model or routing is paused.

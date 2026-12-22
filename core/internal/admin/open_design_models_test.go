@@ -94,8 +94,7 @@ func stateOf(t *testing.T, ts *httptest.Server) (string, map[string]any) {
 }
 
 // TestAdminStateOpenDesignModels checks the openDesignModels mapping: plan
-// membership, calibrated multiplier with the published value, price matching
-// from the price table, null prices for unpriced ids, and no key leakage.
+// membership, the published multiplier and prices, null prices for unpriced ids, and no key leakage.
 func TestAdminStateOpenDesignModels(t *testing.T) {
 	var hits int32
 	link := fakeODCatalog(t, &hits)
@@ -132,14 +131,15 @@ func TestAdminStateOpenDesignModels(t *testing.T) {
 	if flash == nil {
 		t.Fatalf("deepseek-v4.1-flash missing: %v", byID)
 	}
-	if flash["inGoPlan"] != true || flash["multiplier"] != float64(1) || flash["publishedMultiplier"] != 0.5 {
+	if _, old := flash["publishedMultiplier"]; old || flash["inGoPlan"] != true || flash["multiplier"] != 0.42 {
 		t.Errorf("v4.1 flash plan fields = %v", flash)
+	}
+	// The provider's published prices, not another provider's table row.
+	if flash["priceIn"] != 0.3 || flash["priceOut"] != 1.2 || flash["priceCacheRead"] != 0.006 {
+		t.Errorf("v4.1 flash prices = %v / %v / %v, want 0.3 / 1.2 / 0.006", flash["priceIn"], flash["priceOut"], flash["priceCacheRead"])
 	}
 	if flash["name"] != "DeepSeek V4.1 Flash" {
 		t.Errorf("v4.1 flash name = %v", flash["name"])
-	}
-	if flash["priceIn"] != 0.15 || flash["priceOut"] != 0.60 || flash["priceCacheRead"] != 0.003 {
-		t.Errorf("v4.1 flash prices = %v", flash)
 	}
 
 	haiku := byID["open-design/claude-haiku-5.5"]
@@ -149,13 +149,16 @@ func TestAdminStateOpenDesignModels(t *testing.T) {
 	if haiku["inGoPlan"] != true || haiku["multiplier"] != float64(4) {
 		t.Errorf("haiku plan fields = %v", haiku)
 	}
-	if v, present := haiku["priceIn"]; present && v != nil {
-		t.Errorf("unpriced haiku has priceIn = %v, want null", v)
+	if haiku["priceIn"] != 0.1 || haiku["priceOut"] != 0.5 {
+		t.Errorf("haiku prices = %v / %v, want the published 0.1 / 0.5", haiku["priceIn"], haiku["priceOut"])
 	}
 
 	unlisted := byID["some-unlisted-model"]
 	if unlisted == nil || unlisted["inGoPlan"] != false {
 		t.Errorf("unlisted model = %v, want inGoPlan false", unlisted)
+	}
+	if v, present := unlisted["priceIn"]; !present || v != nil {
+		t.Errorf("unpriced model has priceIn = %v, want null", v)
 	}
 
 	// The catalog is cached: a second state read does not hit Open-Design.

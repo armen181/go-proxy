@@ -1903,7 +1903,8 @@
           name: w.name, label: w.label, unit: w.unit, percent: w.percent,
           used: w.used, limit: w.limit, resetsAt: w.resetsAt || '',
           known: !!w.known, status: w.status, fullAt: w.fullAt || '',
-          ratePerHour: w.ratePerHour || 0
+          ratePerHour: w.ratePerHour || 0,
+          gpCredits: w.goproxyCredits || 0, gpList: w.goproxyListUsd || 0
         };
       });
     }
@@ -1983,7 +1984,10 @@
       return '<div class="win-row"><div class="win-head"><span class="win-label">' + escapeHtml(w.label) +
         '</span><span class="win-val">' + escapeHtml(val) + amt + '</span></div>' +
         '<div class="win-bar" title="' + escapeHtml(exact) + '"><div class="win-fill win-' + lvl + '" data-percent="' + escapeHtml(String(pct)) + '"></div></div>' +
-        '<div class="win-foot">' + reset + '</div></div>';
+        '<div class="win-foot">' + reset + '</div>' +
+        (w.gpList > 0 ? '<div class="win-count" title="GoProxy\u2019s own count of the requests it sent in this window: Open-Design\u2019s list price, and the plan credits they use">GoProxy sent ' +
+          escapeHtml(plCredits(w.gpCredits)) + ' credits \u00b7 list price ' + escapeHtml(plMoney(w.gpList)) + '</div>' : '') +
+        '</div>';
     });
     return '<div class="win-list">' + rows.join('') + '</div>';
   }
@@ -8582,7 +8586,7 @@
     if (prov === 'od' && metric === 'u') {
       var e = mem.entry;
       var mult = e ? e.multiplier : 1;
-      return '<span title="Open-Design Go-plan credit multiplier">×' + escapeHtml(String(mult)) + ' credits</span>';
+      return '<span title="Share of the list price that counts against your Open-Design plan">×' + escapeHtml(String(mult)) + ' credits</span>';
     }
     var why = prov === 'od' ? 'GoProxy has no price for this model yet' : 'No public price for this model';
     if (!mem.price) return noPriceHtml(why);
@@ -8729,7 +8733,7 @@
       '<th class="num">Input $/1M</th>' +
       '<th class="num">Output $/1M</th>' +
       '<th class="num">Cache $/1M</th>' +
-      '<th class="num">Credits</th>' +
+      '<th class="num" title="Share of the list price that counts against your plan">Plan share</th>' +
       '<th class="oc-col">Show in opencode</th>' +
       '<th class="m-toggle-cell"><span class="sr-only">Details</span></th>' +
       '</tr></thead><tbody>';
@@ -8741,11 +8745,6 @@
         ? '<span class="tier-chip plan-badge">In your Go plan</span>'
         : '<span class="tier-chip chip-muted" title="Not in the Coding Plan list">not in Go plan</span>';
       var mult = '×' + (e.multiplier || 1);
-      var pub = e.publishedMultiplier
-        ? ' <span class="np" title="Published by Open-Design as ×' + escapeHtml(String(e.publishedMultiplier)) +
-          '; GoProxy charges ×' + escapeHtml(String(e.multiplier)) + ' (calibrated on your own windows)">published ×' +
-          escapeHtml(String(e.publishedMultiplier)) + '</span>'
-        : '';
       var why = 'GoProxy has no price for this model yet';
       var cell = function (k) { return p ? priceHtml(p[k], why) : noPriceHtml(why); };
       var key = 'md|od|' + row.key;
@@ -8756,7 +8755,7 @@
         '<td class="num" data-label="Input $/1M" data-prio="1">' + cell('input') + '</td>' +
         '<td class="num" data-label="Output $/1M" data-prio="2">' + cell('output') + '</td>' +
         '<td class="num" data-label="Cache $/1M" data-prio="3">' + cell('cacheRead') + '</td>' +
-        '<td class="num" data-label="Credits" data-prio="more">' + escapeHtml(mult) + pub + '</td>' +
+        '<td class="num" data-label="Plan share" data-prio="more">' + escapeHtml(mult) + '</td>' +
         ocCellHtml(row) + cardToggleCell(key) +
         '</tr>';
     });
@@ -9906,7 +9905,7 @@
             '<div class="pl-tok-grid">' + plTokCell('Input', g.freshInput) + plTokCell('Cache read', g.cached) +
             plTokCell('Cache write', g.cacheWrite) + plTokCell('Output', g.output) + '</div></div></td>' +
           '<td data-label="GoProxy usage" data-prio="more">' + plUsageHTML(isOD, w, g) +
-            (Math.abs((g.listUsd || 0) - (g.charged || 0)) > 0.005 ? '<div class="st-sub">list ' + escapeHtml(plMoney(g.listUsd)) + '</div>' : '') +
+            ((isOD && g.listUsd > 0) || Math.abs((g.listUsd || 0) - (g.charged || 0)) > 0.005 ? '<div class="st-sub">list price ' + escapeHtml(plMoney(g.listUsd)) + '</div>' : '') +
             (g.unpriced ? '<div class="st-sub">+' + g.unpriced + ' without a price</div>' : '') + '</td>' +
           '<td data-label="Provider reports" data-prio="1">' + plProvider(w.provider) + '</td>' +
           '<td data-prio="more"><button class="btn btn-secondary btn-sm" data-pl-acct="' + escapeHtml(a.id) + '" data-pl-from="' +
@@ -9915,7 +9914,7 @@
       });
       html += '</tbody></table></div></div>';
     });
-    return html + '<p class="muted pl-foot">Open-Design credits: 1 credit = $0.0001 of list price (calibrated from your own windows, \u00b13%). ' +
+    return html + '<p class="muted pl-foot">Open-Design: 1 credit = $0.0001. Plan credits = list price \u00d7 the model\u2019s plan share, with Open-Design\u2019s published prices, rounded up per request as Open-Design does. ' +
       'DeepSeek peak hours double OpenCode Go and Command Code prices. Prices are GoProxy’s estimate.</p></div>';
   }
 
@@ -9931,11 +9930,12 @@
     api.get('/api/stats/providers/requests' + q).then(function (res) {
       var rows = (res && res.requests) || [];
       var sum = rows.reduce(function (s, r) {
-        s.charged += r.charged || 0; s.list += r.listUsd || 0; s.fresh += r.freshInput || 0; s.cached += r.cached || 0; s.out += r.output || 0;
+        s.charged += r.charged || 0; s.credits += r.credits || 0; s.list += r.listUsd || 0; s.fresh += r.freshInput || 0; s.cached += r.cached || 0; s.out += r.output || 0;
         return s;
-      }, { charged: 0, list: 0, fresh: 0, cached: 0, out: 0 });
+      }, { charged: 0, credits: 0, list: 0, fresh: 0, cached: 0, out: 0 });
+      var charge = function (r) { return r.credits ? plCredits(r.credits) + ' credits' : plMoney(r.charged); };
       var shown = rows.slice(0, 500);
-      var html = '<div class="pl-dlg-head"><span>' + rows.length + ' requests · charged <strong>' + escapeHtml(plMoney(sum.charged)) +
+      var html = '<div class="pl-dlg-head"><span>' + rows.length + ' requests · charged <strong>' + escapeHtml(charge(sum)) +
         '</strong> · list ' + escapeHtml(plMoney(sum.list)) + ' · new ' + escapeHtml(FMT.compact(sum.fresh)) +
         ' · cached ' + escapeHtml(FMT.compact(sum.cached)) + ' · output ' + escapeHtml(FMT.compact(sum.out)) +
         '</span><button class="btn btn-primary btn-sm" data-pl-csv>Download CSV</button></div>';
@@ -9943,12 +9943,13 @@
         holder.innerHTML = html + '<div class="dlg-empty">No requests in this window</div>';
       } else {
         html += '<div class="price-table-wrap pl-dlg-table"><table class="price-table stats-table"><thead><tr><th>Time</th><th>Model</th><th>Session</th>' +
-          '<th class="num">New in</th><th class="num">Cached</th><th class="num">Output</th><th class="num">Charged</th><th class="num">Status</th></tr></thead><tbody>' +
+          '<th class="num">New in</th><th class="num">Cached</th><th class="num">Output</th><th class="num">List price</th><th class="num">Charged</th><th class="num">Status</th></tr></thead><tbody>' +
           shown.map(function (r) {
             return '<tr><td>' + escapeHtml(plWhen(r.time)) + '</td><td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
               '<td class="mono" data-label="Session">' + escapeHtml(r.session ? '…' + r.session.slice(-6) : '—') + '</td>' +
               '<td class="num" data-label="New in">' + escapeHtml(FMT.compact(r.freshInput || 0)) + '</td><td class="num" data-label="Cached">' + escapeHtml(FMT.compact(r.cached || 0)) + '</td>' +
-              '<td class="num" data-label="Output">' + escapeHtml(FMT.compact(r.output || 0)) + '</td><td class="num" data-label="Charged">' + escapeHtml(r.priced ? plMoney(r.charged) : 'no price') + '</td>' +
+              '<td class="num" data-label="Output">' + escapeHtml(FMT.compact(r.output || 0)) + '</td><td class="num" data-label="List price">' + escapeHtml(r.priced ? plMoney(r.listUsd) : '—') + '</td>' +
+              '<td class="num" data-label="Charged">' + escapeHtml(r.priced ? charge(r) : 'no price') + '</td>' +
               '<td class="num' + (r.status >= 400 || r.status < 200 ? ' st-bad' : '') + '" data-label="Status">' + r.status + '</td></tr>';
           }).join('') + '</tbody></table></div>' +
           (rows.length > shown.length ? '<p class="muted">Showing the newest ' + shown.length + '; the CSV has all ' + rows.length + '.</p>' : '');

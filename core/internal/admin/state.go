@@ -89,6 +89,11 @@ type QuotaWindowView struct {
 	Status      string  `json:"status,omitempty"`
 	FullAt      string  `json:"fullAt,omitempty"`
 	RatePerHour float64 `json:"ratePerHour,omitempty"`
+	// GoProxyCredits and GoProxyListUSD are GoProxy's own count of the
+	// window's requests (Open-Design only): plan credits, and the list price
+	// they stand for.
+	GoProxyCredits float64 `json:"goproxyCredits,omitempty"`
+	GoProxyListUSD float64 `json:"goproxyListUsd,omitempty"`
 }
 
 func windowLabel(name string) string {
@@ -262,6 +267,7 @@ func (s *Server) accountView(a accounts.Account, showKeys bool) AccountView {
 		Windows:        accountWindows(a),
 	}
 	if a.Provider == config.ProviderOpenDesign {
+		s.odCounts.attach(a.ID, v.Windows)
 		controlKey := a.ControlKey
 		source := ""
 		if controlKey != "" {
@@ -339,6 +345,7 @@ const (
 func (s *Server) buildState(showKeys bool) map[string]any {
 	cfg := s.opts.Live.Get()
 	accts := s.opts.Registry.List()
+	s.refreshOpenDesignCounts(accts)
 	accView := make([]AccountView, 0, len(accts))
 	for _, a := range accts {
 		accView = append(accView, s.accountView(a, showKeys))

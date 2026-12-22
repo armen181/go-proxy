@@ -134,7 +134,8 @@ The phone API is `docs/API.md`.
   peak hours" is per session. `settings.peakHours.pauseNewSessions` sets the
   default for new sessions. The peak windows are in `peak/`.
 - **Pricing:** `core/internal/pricing` computes cost per request (input, cached
-  input, output) and Open-Design credit usage (calibrated multipliers).
+  input, output) and Open-Design plan credits: its public price list (read without
+  a key) × the published plan share, rounded up per request (`open_design.go`).
 - **Catalogs and facts:** provider catalogs are fetched live and cached with
   stale-on-error. `config/model_facts.go` keys model facts by the bare model
   name (vendor prefix dropped, lowercased).

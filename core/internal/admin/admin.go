@@ -172,6 +172,8 @@ type Server struct {
 	od     *odLogins
 	// odCatalog caches the Open-Design model list for /api/state (hourly).
 	odCatalog openDesignCatalog
+	// odCounts is GoProxy's own credit count per Open-Design window.
+	odCounts openDesignCounts
 	// refresh runs the background catalog and VPN refreshes that /api/state
 	// starts instead of waiting on them (at most one per key).
 	refresh bgRefresh
