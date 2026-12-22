@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -615,9 +616,15 @@ func (s *Service) dshConnect(ctx context.Context, c *sshx.Client, m config.Machi
 	return m, s.dshWritePatch(ctx, c, m, pcIP, uid, wantDefault, emit)
 }
 
+// dshRetainShare is the part of the threshold dsh keeps as it is after
+// compacting, by default: 0.16 of the window with a threshold of 0.8.
+const dshRetainShare = 0.2
+
 // dshCompactionPolicies turns the earlier-compaction thresholds into DSH
-// per-model thresholdRatio overrides. Only thresholds earlier than DSH's
-// default trigger matter; later ones are left to the default.
+// per-model overrides. Only thresholds earlier than DSH's default trigger
+// matter; later ones are left to the default. The kept part is always written:
+// dsh refuses the whole plugin when it is not below the threshold, which its
+// default of 0.16 is not for early ones.
 func dshCompactionPolicies(settings config.Settings, m config.Machine, models []console.Model) []dshCompactionPolicy {
 	var out []dshCompactionPolicy
 	for _, model := range models {
@@ -639,7 +646,10 @@ func dshCompactionPolicies(settings config.Settings, m config.Machine, models []
 		if ratio > 0.99 {
 			ratio = 0.99
 		}
-		out = append(out, dshCompactionPolicy{Provider: dshProviderID, Model: model.ID, ThresholdRatio: ratio})
+		out = append(out, dshCompactionPolicy{
+			Provider: dshProviderID, Model: model.ID, ThresholdRatio: ratio,
+			RetainRatio: math.Round(ratio*dshRetainShare*1e6) / 1e6,
+		})
 	}
 	return out
 }

@@ -411,9 +411,20 @@ owner explicitly does **not** accept "we just retry" as the solution.
 One opencode session reached ~1.04M estimated tokens; the context guard cut
 each request to ~670k. Measured directly on Open-Design (no GoProxy):
 first token after ~13–14 s per 100k input tokens (78 s at 590k), and a full
-cache hit saves cost but **not** time. Proposed, not built: a GoProxy
-setting that gives opencode a smaller context limit so it auto-compacts
-earlier (e.g. 150–200k), trading early history for speed and cost.
+cache hit saves cost but **not** time. `settings.compactAtTokens` starts the
+clients' own compaction earlier (e.g. 150–200k), trading early history for
+speed and cost:
+
+- **opencode** gets a smaller `limit.input` (`console/document.go`). opencode
+  2.5.1 keeps 15% of that window free, and at least 16000 tokens when it is
+  32000 or larger.
+- **DSH** gets one policy per model in the home patch, row `compaction-basic`,
+  marked `# set by GoProxy`. Each has a `retainRatio` too: DSH refuses the
+  whole plugin when a threshold is not above it. The owner's own policies stay
+  and win. **This does not reach the DSH web UI:** its agent presets
+  (`preset-standard` …) bring their own compaction plugin, which no home patch
+  row can address without copying the whole preset (checked with DSH
+  0.2.2-rc.1's own patch code). It works for profiles that use DSH's base row.
 
 ### 8.3 Smaller items
 

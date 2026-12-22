@@ -23,10 +23,12 @@ const (
 	dshMCPKeyEnv   = "GOPROXY_MCP_KEY"
 	// dshPluginID is the insert row of GoProxy's quota plugin (dshplugin/).
 	dshPluginID = "goproxy-dsh-quota"
-	// dshCompactionEntry is the automatic-compaction plugin. GoProxy writes
-	// its per-model earlier thresholds into modelPolicies and leaves the
-	// owner's other policies alone.
-	dshCompactionEntry = "@deepseek-ai/dsh-compaction-basic"
+	// dshCompactionEntry is the automatic-compaction plugin's row in dsh's base
+	// profile (its id; the package name matches no row). GoProxy writes its
+	// per-model earlier thresholds into modelPolicies. dshCompactionMark is the
+	// comment that tells them from the owner's, which stay as they are.
+	dshCompactionEntry = "compaction-basic"
+	dshCompactionMark  = "# set by GoProxy"
 )
 
 // pluginRows returns the list entry's insert rows when it is an insert entry.
@@ -380,8 +382,8 @@ func editDSHPatch(src []byte, p dshProvider, def *dshDefault) ([]byte, error) {
 	return patch.encode()
 }
 
-// removeDSHPatch takes GoProxy's provider out of the home patch, and the
-// default model's provider, model and reasoning level when they still point
+// removeDSHPatch takes GoProxy's provider and compaction policies out of the
+// home patch, and the default model's provider, model and reasoning level when they still point
 // at GoProxy (an entry left empty goes). changed is false when there was
 // nothing of GoProxy's; src is then returned unchanged.
 func removeDSHPatch(src []byte) (out []byte, changed bool, err error) {
@@ -391,6 +393,9 @@ func removeDSHPatch(src []byte) (out []byte, changed bool, err error) {
 	}
 	list := patch.list
 	if dropPluginRow(list) {
+		changed = true
+	}
+	if dropDSHCompaction(list) {
 		changed = true
 	}
 	for _, e := range list.Content {
@@ -442,92 +447,118 @@ func removeDSHPatch(src []byte) (out []byte, changed bool, err error) {
 }
 
 // dshCompactionPolicy is one provider/model override in the compaction
-// plugin: compaction starts at thresholdRatio of the model's window.
+// plugin: compaction starts at thresholdRatio of the model's window and keeps
+// the newest retainRatio of it as it is.
 type dshCompactionPolicy struct {
 	Provider       string  `yaml:"provider"`
 	Model          string  `yaml:"model"`
 	ThresholdRatio float64 `yaml:"thresholdRatio"`
+	RetainRatio    float64 `yaml:"retainRatio"`
 }
 
-// editDSHCompaction sets GoProxy's per-model earlier-compaction policies in
-// the home patch. Policies for other providers are preserved; an empty
-// slice removes GoProxy's policies (and the entry when nothing else is in
-// its config).
+// dropDSHCompaction removes GoProxy's compaction policies from the list, and
+// what they leave empty; it reports whether there were any.
+func dropDSHCompaction(list *yaml.Node) bool {
+	found := false
+	entries := list.Content[:0]
+	for _, e := range list.Content {
+		if dropMarkedPolicies(e) {
+			found = true
+			if len(e.Content) == 2 {
+				continue // only the id is left
+			}
+		}
+		entries = append(entries, e)
+	}
+	list.Content = entries
+	return found
+}
+
+// dropMarkedPolicies does the work of dropDSHCompaction for one list entry.
+func dropMarkedPolicies(e *yaml.Node) bool {
+	if e.Kind != yaml.MappingNode {
+		return false
+	}
+	id, cfg := mapValue(e, "id"), mapValue(e, "config")
+	if id == nil || id.Value != dshCompactionEntry || cfg == nil || cfg.Kind != yaml.MappingNode {
+		return false
+	}
+	mp := mapValue(cfg, "modelPolicies")
+	if mp == nil || mp.Kind != yaml.SequenceNode {
+		return false
+	}
+	kept := make([]*yaml.Node, 0, len(mp.Content))
+	for _, it := range mp.Content {
+		if prov := mapValue(it, "provider"); prov == nil || prov.LineComment != dshCompactionMark {
+			kept = append(kept, it)
+		}
+	}
+	if len(kept) == len(mp.Content) {
+		return false
+	}
+	mp.Content = kept
+	if len(kept) == 0 {
+		deleteMapKey(cfg, "modelPolicies")
+	}
+	if len(cfg.Content) == 0 {
+		deleteMapKey(e, "config")
+	}
+	return true
+}
+
+// editDSHCompaction replaces GoProxy's per-model compaction policies in the
+// home patch (none removes them). The owner's policies stay, and win: dsh
+// refuses two policies for one model.
 func editDSHCompaction(src []byte, policies []dshCompactionPolicy) ([]byte, error) {
 	patch, err := parseDSHPatch(src)
 	if err != nil {
 		return nil, err
 	}
-	list := patch.list
-	e := lastEntry(list, dshCompactionEntry)
-	if len(policies) == 0 {
-		if e == nil {
-			return src, nil
+	changed := dropDSHCompaction(patch.list)
+	var mp *yaml.Node
+	if e := lastEntry(patch.list, dshCompactionEntry); e != nil {
+		if cfg := mapValue(e, "config"); cfg != nil {
+			mp = mapValue(cfg, "modelPolicies")
 		}
-		cfg := mapValue(e, "config")
-		if cfg == nil || cfg.Kind != yaml.MappingNode {
-			return src, nil
-		}
-		mp := mapValue(cfg, "modelPolicies")
-		if mp == nil || mp.Kind != yaml.SequenceNode {
-			return src, nil
-		}
-		kept := mp.Content[:0]
-		changed := false
+	}
+	if mp != nil && mp.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("~/.dsh/cordis.patch.yml: %s.config.modelPolicies is not a list", dshCompactionEntry)
+	}
+	own := map[string]bool{}
+	if mp != nil {
 		for _, it := range mp.Content {
-			if prov := mapValue(it, "provider"); prov != nil && prov.Value == dshProviderID {
-				changed = true
-				continue
+			prov, model := mapValue(it, "provider"), mapValue(it, "model")
+			if prov != nil && model != nil && prov.Value == dshProviderID {
+				own[model.Value] = true
 			}
-			kept = append(kept, it)
-		}
-		if !changed {
-			return src, nil
-		}
-		mp.Content = kept
-		if len(kept) == 0 {
-			deleteMapKey(cfg, "modelPolicies")
-		}
-		if len(cfg.Content) == 0 {
-			deleteMapKey(e, "config")
-		}
-		if len(e.Content) == 0 {
-			keptList := list.Content[:0]
-			for _, x := range list.Content {
-				if x != e {
-					keptList = append(keptList, x)
-				}
-			}
-			list.Content = keptList
-		}
-		out, err := patch.encode()
-		return out, err
-	}
-	if e == nil {
-		e = entry(list, dshCompactionEntry)
-	}
-	cfg, err := childMap(e, "config", dshCompactionEntry)
-	if err != nil {
-		return nil, err
-	}
-	mp := mapValue(cfg, "modelPolicies")
-	var kept []*yaml.Node
-	if mp != nil && mp.Kind == yaml.SequenceNode {
-		for _, it := range mp.Content {
-			if prov := mapValue(it, "provider"); prov != nil && prov.Value == dshProviderID {
-				continue
-			}
-			kept = append(kept, it)
 		}
 	}
-	nodes, err := toNode(policies)
-	if err != nil {
-		return nil, err
+	var add []*yaml.Node
+	for _, p := range policies {
+		if own[p.Model] {
+			continue
+		}
+		n, err := toNode(p)
+		if err != nil {
+			return nil, err
+		}
+		mapValue(n, "provider").LineComment = dshCompactionMark
+		add = append(add, n)
 	}
-	if nodes.Kind == yaml.SequenceNode {
-		kept = append(kept, nodes.Content...)
+	if len(add) == 0 && !changed {
+		return src, nil
 	}
-	setMapValue(cfg, "modelPolicies", &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: kept})
-	out, err := patch.encode()
-	return out, err
+	if len(add) > 0 {
+		cfg, err := childMap(entry(patch.list, dshCompactionEntry), "config", dshCompactionEntry)
+		if err != nil {
+			return nil, err
+		}
+		if mp == nil {
+			mp = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+			setMapValue(cfg, "modelPolicies", mp)
+		}
+		mp.Style = 0 // "[]" is a flow list
+		mp.Content = append(mp.Content, add...)
+	}
+	return patch.encode()
 }
