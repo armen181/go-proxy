@@ -40,16 +40,16 @@ const (
 
 // Event is one bus event. Payload is kept small and JSON-friendly.
 type Event struct {
-	Type      string               `json:"type"`
-	Time      time.Time            `json:"time"`
-	AccountID string               `json:"accountId,omitempty"`
-	State     string               `json:"state,omitempty"`
-	PrevState string               `json:"prevState,omitempty"`
+	Type      string    `json:"type"`
+	Time      time.Time `json:"time"`
+	AccountID string    `json:"accountId,omitempty"`
+	State     string    `json:"state,omitempty"`
+	PrevState string    `json:"prevState,omitempty"`
 	// Until is set on account.state events when the account is benched until
 	// a known reset time (a quota window or rate-limit reset).
-	Until     time.Time            `json:"until,omitempty"`
-	Request   *store.RequestRecord `json:"request,omitempty"`
-	Message   string               `json:"message,omitempty"`
+	Until   time.Time            `json:"until,omitempty"`
+	Request *store.RequestRecord `json:"request,omitempty"`
+	Message string               `json:"message,omitempty"`
 	// UserCode and IP are set on opencode.signin.pending events.
 	UserCode string `json:"userCode,omitempty"`
 	IP       string `json:"ip,omitempty"`
