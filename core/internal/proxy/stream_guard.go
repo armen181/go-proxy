@@ -222,3 +222,40 @@ func writeHoldKeepAlive(w io.Writer, protocol, model string, now time.Time) erro
 func isSSEResponse(resp *http.Response) bool {
 	return strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 }
+
+// writeShutdownStreamError tells a client whose stream is already committed
+// that GoProxy is restarting, in its protocol's error event, so it retries.
+func writeShutdownStreamError(w http.ResponseWriter, protocol string) {
+	msg := "GoProxy is restarting; retry the request."
+	var frame []byte
+	switch protocol {
+	case "messages":
+		b, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]any{"type": "overloaded_error", "message": msg}})
+		frame = append([]byte("event: error\ndata: "), b...)
+		frame = append(frame, "\n\n"...)
+	case "responses":
+		b, _ := json.Marshal(map[string]any{"type": "error", "code": "server_error", "message": msg})
+		frame = append([]byte("event: error\ndata: "), b...)
+		frame = append(frame, "\n\n"...)
+	default:
+		b, _ := json.Marshal(map[string]any{"error": map[string]any{"type": "server_error", "code": "goproxy_restarting", "message": msg}})
+		frame = append([]byte("data: "), b...)
+		frame = append(frame, "\n\n"...)
+	}
+	_, _ = w.Write(frame)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// writeShutdownRetry answers a request whose hold was interrupted before any
+// response headers were sent with a retryable 503.
+func writeShutdownRetry(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", "5")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{"type": "server_error", "code": "goproxy_restarting",
+			"message": "GoProxy is restarting; retry the request."},
+	})
+}

@@ -122,6 +122,10 @@ type Server struct {
 	// mistaken for a quota limit).
 	odSlotsMu sync.Mutex
 	odSlots   map[string]chan struct{}
+	// shutdownCh is closed by BeginShutdown so held streams can end with a
+	// retryable error during graceful shutdown.
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
 }
 
 // shrinkCacheBytes is the memory limit of the screenshot shrink cache.
@@ -130,13 +134,43 @@ const shrinkCacheBytes = 32 << 20
 // New builds the proxy server and its request handler.
 func New(opts Options) *Server {
 	s := &Server{opts: opts, started: time.Now(), Responses: NewResponseCapture(),
-		shrink: imageshrink.NewCache(shrinkCacheBytes, 0)}
+		shrink: imageshrink.NewCache(shrinkCacheBytes, 0), shutdownCh: make(chan struct{})}
 	if opts.Console != nil {
 		s.SetConsole(opts.Console)
 	}
 	s.handler = netguard.Guard(s.routes(), netguard.AllowLocal(s.allowedHosts))
 	return s
 }
+
+// BeginShutdown tells held peak-hour and quota-wait streams to end with a
+// retryable error instead of being cut silently when the process exits.
+func (s *Server) BeginShutdown() {
+	s.shutdownOnce.Do(func() {
+		if s.shutdownCh == nil {
+			s.shutdownCh = make(chan struct{})
+		}
+		close(s.shutdownCh)
+	})
+}
+
+// ShutdownCh is closed once BeginShutdown was called.
+func (s *Server) ShutdownCh() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.shutdownCh
+}
+
+func (s *Server) shuttingDown() bool {
+	select {
+	case <-s.ShutdownCh():
+		return true
+	default:
+		return false
+	}
+}
+
+// flushWriter for shutdown paths below reuses writeStreamErrorEvent's style.
 
 // SetConsole installs the opencode sign-in and usage handler. It may be called
 // after New; requests before the call see 404.

@@ -216,7 +216,7 @@ func (s *Server) peakPaused(sc *sessionCtx, model string, now time.Time) (bool, 
 // waitForOffPeak holds a paused request for up to peakHoldMax (under the
 // client's header timeout). It reports true when the peak window ended
 // meanwhile, so the request can simply be forwarded.
-func waitForOffPeak(ctx context.Context, end time.Time) bool {
+func (s *Server) waitForOffPeak(ctx context.Context, end time.Time) bool {
 	d := time.Until(end)
 	if d <= 0 {
 		return true
@@ -229,9 +229,11 @@ func waitForOffPeak(ctx context.Context, end time.Time) bool {
 	select {
 	case <-ctx.Done():
 		return false
+	case <-s.ShutdownCh():
+		return false
 	case <-t.C:
 	}
-	return !time.Now().Before(end)
+	return !time.Now().Before(end) && !s.shuttingDown()
 }
 
 // writePeakPause answers a paused request as a plain rate limit (opencode
@@ -427,6 +429,10 @@ func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter
 	protocol := clientStreamProtocol(path, chatClient)
 	t := time.NewTicker(peakKeepAlive)
 	defer t.Stop()
+	if s.shuttingDown() {
+		writeShutdownStreamError(w, protocol)
+		return false
+	}
 	for {
 		now := time.Now()
 		paused, _ := s.peakPaused(sc, model, now)
@@ -451,6 +457,9 @@ func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter
 		flush()
 		select {
 		case <-ctx.Done():
+			return false
+		case <-s.ShutdownCh():
+			writeShutdownStreamError(w, protocol)
 			return false
 		case <-t.C:
 		}

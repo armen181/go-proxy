@@ -243,15 +243,26 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		if !ok {
 			rec.Status = 499
 			rec.Error = "paused for peak hours: client left or hold limit reached"
+			if s.shuttingDown() {
+				rec.Status = http.StatusServiceUnavailable
+				rec.Error = "shutdown: request interrupted; retry"
+			}
 			s.finish(*rec, start)
 			return
 		}
 		w = &committedSSE{ResponseWriter: w}
 	} else if paused {
 		held := time.Now()
-		ok := waitForOffPeak(ctx, end)
+		ok := s.waitForOffPeak(ctx, end)
 		rec.PausedMS = time.Since(held).Milliseconds()
 		if !ok {
+			if s.shuttingDown() && ctx.Err() == nil {
+				writeShutdownRetry(w)
+				rec.Status = http.StatusServiceUnavailable
+				rec.Error = "shutdown: request interrupted; retry"
+				s.finish(*rec, start)
+				return
+			}
 			if ctx.Err() == nil {
 				writePeakPause(w, end, s.pauseLabel(sc))
 			}
@@ -459,6 +470,15 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				continue
 			}
 			rec.PausedMS += qw.waitedMS()
+			if qw.shutdownInterrupted() {
+				if !qw.stream {
+					writeShutdownRetry(hw)
+				}
+				rec.Status = http.StatusServiceUnavailable
+				rec.Error = "shutdown: request interrupted; retry"
+				s.finish(*rec, start)
+				return
+			}
 			if pick.Error != nil {
 				// Synthesized GoUsageLimitError — the router found no eligible
 				// account. Publish an "all-limited" event so the UI/notifications
@@ -494,6 +514,15 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			e := qw.pending
 			if qw.wait(ctx, e) {
 				continue
+			}
+			if qw.shutdownInterrupted() {
+				if !qw.stream {
+					writeShutdownRetry(hw)
+				}
+				rec.Status = http.StatusServiceUnavailable
+				rec.Error = "shutdown: request interrupted; retry"
+				s.finish(*rec, start)
+				return
 			}
 			// The wait is over without an account: answer now, as the
 			// failover chain would have.

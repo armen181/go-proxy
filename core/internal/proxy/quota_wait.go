@@ -55,6 +55,12 @@ type quotaWait struct {
 	pending *upstream.Error
 	// cause is the cause of the limit being waited out, for the notice wording.
 	cause string
+	// shutdown is set when the hold ended because GoProxy is shutting down.
+	shutdown bool
+}
+
+func (q *quotaWait) shutdownInterrupted() bool {
+	return q != nil && q.shutdown
 }
 
 // newQuotaWait returns the request's quota wait, or nil when waiting is off.
@@ -119,6 +125,10 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 		return false
 	}
 	q.cause = e.Cause
+	if q.s.shuttingDown() {
+		q.shutdown = true
+		return false
+	}
 	started := time.Now()
 	defer func() { q.waited += time.Since(started) }()
 	back := started.Add(time.Duration(e.RetryAfterSecs) * time.Second)
@@ -134,6 +144,15 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 	for {
 		select {
 		case <-ctx.Done():
+			return false
+		case <-q.s.ShutdownCh():
+			q.shutdown = true
+			if q.stream {
+				writeShutdownStreamError(q.hw.ResponseWriter, clientStreamProtocol(q.path, q.chatClient))
+				if f, ok := q.hw.ResponseWriter.(http.Flusher); ok {
+					f.Flush()
+				}
+			}
 			return false
 		case <-recheck.C:
 		}
