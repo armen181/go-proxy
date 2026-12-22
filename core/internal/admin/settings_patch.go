@@ -106,6 +106,8 @@ func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (
 	}
 	// The MCP switch changes only through PUT /api/mcp (see handleMCP).
 	next.MCP = cur.MCP
+	// The nightly backup asks for the password (PUT /api/backup/nightly).
+	next.NightlyBackup = cur.NightlyBackup
 
 	var restart []string
 	for _, k := range []string{"proxyBind", "adminBind"} {

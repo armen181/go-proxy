@@ -398,18 +398,31 @@ func (r *Registry) Flush() error {
 		r.mu.Unlock()
 		return nil
 	}
-	views := make([]View, 0, len(r.sessions))
-	for _, s := range r.sessions {
-		views = append(views, s.View)
-	}
+	b, err := r.encodeLocked()
 	r.dirty = false
 	r.mu.Unlock()
-	b, err := json.Marshal(views)
 	if err != nil {
 		return err
 	}
 	_ = atomicfile.Backup(r.path)
 	return atomicfile.WriteFile(r.path, b, 0o600)
+}
+
+// encodeLocked is the content of the file.
+func (r *Registry) encodeLocked() ([]byte, error) {
+	views := make([]View, 0, len(r.sessions))
+	for _, s := range r.sessions {
+		views = append(views, s.View)
+	}
+	return json.Marshal(views)
+}
+
+// Snapshot is what the file would hold if it were written now, for a backup.
+// It writes nothing: low-write mode saves the sessions only at a clean stop.
+func (r *Registry) Snapshot() ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.encodeLocked()
 }
 
 // RunFlusher flushes every interval until stop is closed, and once more at

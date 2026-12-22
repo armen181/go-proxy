@@ -259,6 +259,7 @@ and connect with `?ticket=`. Tokens in the URL are not accepted.
 | `/api/stats`, `/api/stats/timeseries`, `/api/stats/series`, `/api/stats/failed`, `/api/stats/providers`, `/api/stats/providers/requests` | statistics |
 | `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/clear-errors`, `/api/actions/aging/purge` | actions |
 | `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import. Import needs a web login (device tokens get 403); `export/config?keys=1` and `state?showKeys=1` need a web login with the admin password entered in the last 10 minutes (or the operator token). Exports leave out remote PCs, GoProxy's SSH key and opencode sign-ins; an import keeps the ones this GoProxy already has. |
+| `/api/backup`, `/api/backup/create`, `/api/backup/check`, `/api/backup/restore`, `/api/backup/nightly` | full encrypted backup, restore and the nightly backup (section 4a8). Web login only; all but the first need the admin password entered in the last 10 minutes (or the operator token) |
 | `/api/vpn/status`, `/api/vpn/countries`, `/api/metrics` | VPN status, NordVPN's countries (the Global VPN's exit country), metrics for Prometheus (counters start at 0 with GoProxy and only go up; read them with `rate()` or `increase()`) |
 | `/api/logs?n=500` | newest daemon log lines (1 to 5000). Web login or operator token; device tokens get 403 |
 | `/api/openapi.json` | OpenAPI description (no auth) |
@@ -875,6 +876,12 @@ was sent (`sentAt`), not at the time it arrived.
    open then ends with the same retry error (status 503 in the request log).
 4. GoProxy writes the totals and the state again and removes its VPN containers.
 
+GoProxy can restart itself (after a restore, section 4a8). It does the same steps
+and then starts its own program file again as the same process, with the same
+options and environment, so systemd, Docker and `goproxy.sh` do not notice. When
+that fails it ends with an error: systemd and Docker then start it, after
+`goproxy.sh start` you do. A stop signal during the restart stops it.
+
 `goproxy.sh stop` and `docker/compose.yaml` wait 30 seconds before they kill the
 daemon. A container started before this setting existed gets it at the next
 `docker/goproxy-docker.sh up`.
@@ -897,6 +904,7 @@ alert is something to act on or to wait for:
 | DeepSeek Harness stopped | its service failed on a PC |
 | Remote PC job done / failed | a job on a PC page ended. A switch in the card keeps these in the bell only |
 | Session stopped (cache guard) | the cache guard stopped a session |
+| Nightly backup failed | the nightly backup did not work; once, until one works again (section 4a8) |
 
 One account on the bench is not an alert: GoProxy moves to the next one.
 
@@ -913,7 +921,8 @@ users can read (**Fix** makes them private), free disk space (warning under 1 GB
 error under 200 MB), the clock (compared with the time in the providers' normal
 answers; warning from 30 seconds, error from 10 minutes), refused keys and old
 usage readings, VPN tunnels, phone tokens unused for 30 days, and Remote PCs
-(changed host key, stopped DSH, opencode too old, disk 90 % full). It asks no
+(changed host key, stopped DSH, opencode too old, disk 90 % full), and the nightly
+backup when it is on. It asks no
 provider and no PC. Accounts that are off and PCs that are asleep are no problem.
 
 **Settings → History of changes** (`GET /api/audit`) lists logins (failed ones
@@ -921,6 +930,76 @@ too) and every change: when, by whom (web login, admin token, or the name of a
 phone token), from which address. "not done" marks a change that was refused or
 failed. It has names of accounts, PCs and settings, never their values. The file
 is `audit.log` in the data folder: at most 1 MB and one year.
+
+## 4a8. Backup and restore
+
+**Settings → Backup → Back up now** (`POST /api/backup/create`) makes one
+encrypted file, `goproxy-backup-<date>.gpbackup`, with everything needed to bring
+GoProxy back or to move it. You choose a passphrase of at least 10 characters.
+Nobody can open the file without it, and GoProxy cannot show it again.
+
+| File in the data folder | In a backup | Why |
+|---|---|---|
+| `config.json` | yes | accounts with keys, users, phone tokens, MCP keys, Remote PCs, GoProxy's SSH key, settings, prices. It is stored without the config password, inside the encrypted file |
+| `admin-credentials.json` | yes | the web login |
+| `state.json` | yes | quotas, benches, the preferred account, the pause switch |
+| `sessions.json` | yes | names and switches of the sessions |
+| `requests.log`, `usage-ledger.json`, `usage-hours.jsonl` | yes | Statistics and the request list. In low-write mode the list comes from memory |
+| `audit.log` | yes | History of changes |
+| `backup-passphrase` | yes, if there | so that the nightly backup goes on after a move |
+| `open-design-control-key` | yes, if there | written by hand and used by `goproxy.sh`, from its next `start` |
+| `config-password`, `admin-token`, `tray-token` | no | they belong to this computer; the new one has its own |
+| `admin-initial-password.txt` | no | only for the first login |
+| `*.bak`, `config.json.bak-*`, `*.corrupt-*` | no | old copies |
+| `request_bodies.log`, `retained-tool-results/` | no | prompts and answers |
+| `catalog/`, `vpn/` | no | fetched or made again |
+| `goproxyd.log`, `*.pid`, temporary files, `backups/`, `before-restore-*` | no | no use on another computer |
+
+The exports below it stay as they are: parts of this, not encrypted.
+
+**Restore a backup**, on the same card or on the first page of an empty GoProxy:
+
+1. Choose the file and enter its passphrase. GoProxy reads it to the end and
+   shows its date, version, computer (known only when GoProxy has an SSH key), and
+   the number of accounts, users, PCs and requests. Nothing changes yet. A wrong
+   passphrase, a damaged or cut file, a file of a newer format and a file with
+   anything foreign in it are refused with the reason.
+2. **Restore and restart** unpacks the files into `restore-pending`, encrypts the
+   config with this installation's config password (if it has one), and restarts
+   GoProxy as in section 4a5. The start puts the files in place before it reads
+   any. A start that is cut off there goes on at the next one, so GoProxy never
+   runs with some old and some new files.
+3. Log in with the user name and password from the backup.
+
+Everything is replaced, not merged. Only the addresses of the proxy and the web UI
+stay those of this computer, so that you find it again; the preview says when the
+backup has others. After a move, stop the old GoProxy: two of them would use the
+same accounts and log in to the same PCs.
+
+**To go back**, stop GoProxy and move the files from
+`before-restore-<date>` in the data folder back into it (`config.json` to where it
+was). GoProxy never deletes this folder. It has keys: delete it when you do not
+need it. If a restore could not be done, GoProxy starts as it was and says so in a
+warning. If the start says "the restore is not finished", solve the cause it names
+(a full disk, for example) and start again.
+
+**The nightly backup** (`PUT /api/backup/nightly`, `settings.nightlyBackup`) is off
+by default. It runs at 3:00, or as soon as GoProxy runs again after that, and once
+when you turn it on. The files are named `goproxy-nightly-<date>.gpbackup` with
+mode 0600 and go to `backups` in the data folder or to a folder you choose. That
+folder must exist: when its disk is not connected, the backup fails and does not
+fill the disk below. GoProxy keeps the newest 7 (1 to 365) and deletes only files
+with exactly this name. A backup on the same disk does not help when the disk
+breaks.
+
+The passphrase of the nightly backup is in `backup-passphrase` in the data folder
+(mode 0600), because nobody is there to type it at night. The API never shows it.
+Whoever can read the data folder has the keys anyway; the passphrase protects the
+copies elsewhere. When a backup fails, GoProxy sends one notification, shows the
+reason in Self-check and on the card, and tries again every hour.
+
+All of it needs a web login with the admin password entered in the last 10 minutes
+(or the operator token). Phone tokens are refused.
 
 ## 4b. Low-write mode and the daemon log
 
@@ -938,6 +1017,7 @@ stored `memoryMB`.
 | usage totals (ledger) and quota state (`state.json`) | every minute at most | every 30 minutes, and at a clean stop |
 | sessions (`sessions.json`) | every 30 s when changed | only at a clean stop |
 | request list, recorded bodies, retained tool results, daemon log | files | memory only, lost on restart |
+| nightly backup (when it is on) | one file a night | the same: one file, and the totals and state are saved with it. The request list goes into the encrypted backup only |
 
 The memory total is shared: request list 15% (at most 8 MB), retained tool
 results 20%, daemon log 5% (at most 2 MB), captured bodies the rest. The state snapshot

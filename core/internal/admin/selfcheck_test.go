@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/backup"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/sshx"
@@ -28,7 +29,8 @@ func healthy() checkFacts {
 		accounts: []accounts.Account{{ID: "a1", Name: "Work", Enabled: true, LastChecked: checkNow}},
 		tokens:   []config.APIToken{{ID: "t1", Name: "Pixel", LastUsedAt: checkNow}},
 		vpn:      map[string]vpn.Status{"a1": {Enabled: true, Connected: true}},
-		pcs:      []machines.View{{Machine: config.Machine{ID: "p1", Name: "Studio"}, Confirmed: true, Status: machines.Status{Online: true, DSHService: "active"}}},
+		nightly:  true, backup: backup.NightlyStatus{Last: checkNow.Add(-5 * time.Hour)},
+		pcs: []machines.View{{Machine: config.Machine{ID: "p1", Name: "Studio"}, Confirmed: true, Status: machines.Status{Online: true, DSHService: "active"}}},
 	}
 }
 
@@ -77,6 +79,7 @@ func TestSelfCheckFindsProblems(t *testing.T) {
 		"token never used": {func(f *checkFacts) {
 			f.tokens[0].LastUsedAt, f.tokens[0].CreatedAt = time.Time{}, checkNow.Add(-31*24*time.Hour)
 		}, "warn", "Phone token Pixel was not used for 31 days", "settings"},
+		"backup failed":    {func(f *checkFacts) { f.backup.Error = "the folder /mnt/usb does not exist" }, "error", "The nightly backup did not work", "settings"},
 		"dsh failed":       {pc(func(v *machines.View) { v.Status.DSHService = "failed" }), "error", "Studio: DeepSeek Harness has stopped", "machines/p1"},
 		"dsh overridden":   {pc(func(v *machines.View) { v.Status.DSHOverridden = true }), "warn", "Studio: DSH does not use GoProxy's settings", "machines/p1"},
 		"opencode too old": {pc(func(v *machines.View) { v.Status.OpencodeTooOld = true }), "warn", "Studio: opencode is too old for GoProxy", "machines/p1"},
@@ -105,8 +108,16 @@ func TestSelfCheckLeavesOutWhatIsOff(t *testing.T) {
 	f.vpn["gone"] = vpn.Status{Enabled: true}
 	f.vpn["a1"] = vpn.Status{}
 	f.pcs[0].Status = machines.Status{}
+	f.nightly, f.backup.Error = false, "an old error"
 	for _, r := range selfCheck(f) {
-		if r.Level != "ok" {
+		if r.Level != "ok" || strings.Contains(r.Title, "backup") {
+			t.Errorf("%+v", r)
+		}
+	}
+	// Just turned on, no backup yet: nothing to say.
+	f.nightly, f.backup = true, backup.NightlyStatus{}
+	for _, r := range selfCheck(f) {
+		if strings.Contains(r.Title, "backup") {
 			t.Errorf("%+v", r)
 		}
 	}

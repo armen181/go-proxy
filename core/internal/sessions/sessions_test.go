@@ -247,3 +247,35 @@ func TestSetFlushIntervalOnRunningFlusher(t *testing.T) {
 		t.Fatal("final flush at stop did not happen")
 	}
 }
+
+// A backup reads the sessions from memory: low-write mode writes the file only
+// when GoProxy stops.
+func TestSnapshotWritesNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	r := New(path)
+	r.Observe(Request{ID: "ses_1", Time: time.Now()})
+	r.SetTitle("ses_1", "Fix the login page")
+	b, err := r.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the snapshot wrote the file (%v)", err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := New(path).Get("ses_1").Title; got != "Fix the login page" {
+		t.Errorf("title after reading the snapshot = %q", got)
+	}
+	// What is not on the disk yet still counts as not written.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("Flush after a snapshot wrote nothing: %v", err)
+	}
+}

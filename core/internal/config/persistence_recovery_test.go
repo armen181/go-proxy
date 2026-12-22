@@ -99,7 +99,7 @@ func TestSaveKeepsVersionedSnapshotsAndWrittenBy(t *testing.T) {
 }
 
 func TestVersionNewer(t *testing.T) {
-	if !versionNewer("1.2.0", "1.1.9") || versionNewer("1.1.9", "1.2.0") || versionNewer("dev", "1.0.0") {
+	if !VersionNewer("1.2.0", "1.1.9") || VersionNewer("1.1.9", "1.2.0") || VersionNewer("dev", "1.0.0") {
 		t.Fatal("version comparison wrong")
 	}
 }

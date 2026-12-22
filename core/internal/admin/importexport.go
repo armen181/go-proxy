@@ -289,6 +289,12 @@ func mergeImported(cur, in *config.Config, replaceAdminAuth bool) *config.Config
 		m := *cur.Settings.MCP
 		in.Settings.MCP = &m
 	}
+	// A document must not send the backups to another folder.
+	in.Settings.NightlyBackup = nil
+	if cur.Settings.NightlyBackup != nil {
+		n := *cur.Settings.NightlyBackup
+		in.Settings.NightlyBackup = &n
+	}
 	if cur.SSHIdentity != nil {
 		id := *cur.SSHIdentity
 		in.SSHIdentity = &id
@@ -311,10 +317,11 @@ func mergeImported(cur, in *config.Config, replaceAdminAuth bool) *config.Config
 }
 
 // exportSettings is the settings as exported: secrets blanked, and the MCP
-// switch left out (an import never takes it).
+// switch and the nightly backup left out (an import never takes them).
 func exportSettings(s config.Settings) config.Settings {
 	s = redactSecretSettings(s)
 	s.MCP = nil
+	s.NightlyBackup = nil
 	return s
 }
 

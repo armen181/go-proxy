@@ -111,7 +111,12 @@ suffix. Check it with `docker run --rm goproxy:local --version` (the entrypoint 
 
 ## Backup
 
-Stop the container for a consistent copy, then archive the folder:
+The easy way is **Settings → Backup** in the web UI: one encrypted file, made while
+GoProxy runs, or one every night (runbook section 4a8). The nightly files go to
+`docker/data/backups`; another folder must be mounted into the container first.
+**Restore a backup** in a new container brings everything back.
+
+By hand: stop the container for a consistent copy, then archive the folder:
 
 ```bash
 docker compose -f docker/compose.yaml down

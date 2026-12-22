@@ -7,6 +7,8 @@ full record.
 ## Unreleased
 
 ### New
+- **Full backup and restore** (Settings → Backup): one encrypted file with everything (accounts and keys, users, Remote PCs, settings, sessions, statistics, history and the login), protected by a passphrase. Restore shows what is in a file before it changes anything, then GoProxy restarts by itself with the backup; the replaced files are kept. A new, empty GoProxy offers it on its first page. API: `/api/backup/*`.
+- **Nightly backup** (off by default): one encrypted file every night, the newest 7 are kept, in the data folder or a folder you choose. A failed one sends a notification and shows in Self-check. API: `PUT /api/backup/nightly`.
 - Global VPN: choose the exit country in Settings → Global VPN → Exit country (NordVPN's list, with server counts; Any keeps NordVPN's recommendation). Every exit is then in that country; if NordVPN has no server there, the VPN shows an error instead of using another country. Changing it reconnects the running VPNs through the new country. API: `GET /api/vpn/countries`, `settings.globalVpn.country`.
 
 - Open DSH: every Remote PC has its own GoProxy port (4882, 4883, …), so one PC's DSH page cannot control another PC's DSH. A PC keeps its port, also after a restart, and an open DSH tab works again once GoProxy is back. A firewall must allow one port per PC. API: `dshGatewayPort` in the PC JSON.

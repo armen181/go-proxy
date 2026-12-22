@@ -86,6 +86,11 @@ var auditTexts = map[string]string{
 	"DELETE /api/groups/{id}": "Deleted group {group}",
 	"POST /api/import/config": "Imported a config",
 
+	"POST /api/backup/create":  "Made a full backup",
+	"POST /api/backup/check":   "",
+	"POST /api/backup/restore": "Restored a backup",
+	"PUT /api/backup/nightly":  "Changed the nightly backup",
+
 	"POST /api/cache-guard/sessions/{id}/unblock": "Unblocked a session the cache guard had stopped",
 	"PUT /api/sessions/defaults":                  "Changed the peak pause for new sessions",
 	"PUT /api/sessions/{id}":                      "Changed the pause of a session",

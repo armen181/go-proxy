@@ -74,6 +74,7 @@ Device tokens expire after 90 days without use. They cannot:
   need a web login whose admin password was entered in the last 10 minutes,
   or the operator token);
 - import a config or change the address opencode uses (`settings.opencode.publicURL`);
+- make, check or restore a backup, or change the nightly backup;
 - do anything that reaches a PC: adding, confirming and removing PCs,
   installing GoProxy's key, the setup actions, the web UI password and the
   terminal;
@@ -116,6 +117,15 @@ Device tokens expire after 90 days without use. They cannot:
   so it protects copies of `config.json`, not the data directory as a whole.
   The daemon sets the data directory to mode 0700 at start. It warns about files
   in that directory that other users can read, and it does not change those files.
+- **Backups:** a backup file holds every key, the login and GoProxy's SSH key. It
+  is encrypted with a key from your passphrase, the same way as `config.json`, in
+  chunks that cannot be changed, moved or cut off unnoticed. Making and restoring
+  one needs a web login whose admin password was entered in the last 10 minutes
+  (or the operator token). The names in a file are checked against a fixed list
+  and never used as a path. The passphrase of the nightly backup is in
+  `<data-dir>/backup-passphrase` (0600): it protects the copies elsewhere, not the
+  data directory. A restore keeps the replaced files, keys too, in
+  `before-restore-<date>` until you delete them.
 - Provider keys are never returned in full by the API. Masked forms such as
   `sk-…abcd` are shown unless `showKeys=1` is requested from a web session whose
   admin password was entered in the last 10 minutes (or the operator token).

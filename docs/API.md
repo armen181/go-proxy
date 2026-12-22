@@ -50,8 +50,9 @@ A missing or wrong token returns `401`. Revoke a token in Settings → API token
 > {"password":"..."}`. A device token gets 403 `"web login required"`.
 >
 > A few things always need a web login and answer a device token with 403
-> `"web login required"`: importing a config, everything that changes or opens
-> a remote PC, opencode sign-in approvals and the daemon log. See `SECURITY.md`.
+> `"web login required"`: importing a config, backups (`/api/backup*`),
+> everything that changes or opens a remote PC, opencode sign-in approvals and
+> the daemon log. See `SECURITY.md`.
 
 Set `BASE=http://192.168.1.20:4881`, `TOKEN=gpx_...` (device token)
 in the examples below; `WEB_TOKEN` is a web session (or the operator token),

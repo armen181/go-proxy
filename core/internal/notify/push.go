@@ -144,6 +144,8 @@ func (p *Pusher) Handle(ev proxy.Event) {
 			title = "Remote PC alert"
 		}
 		p.emit(Entry{Type: ev.Type, Title: title, Message: ev.Message, Severity: "error", MachineID: ev.MachineID})
+	case proxy.EventBackupFailed:
+		p.emit(Entry{Type: ev.Type, Title: "Nightly backup failed", Message: ev.Message, Severity: "error"})
 	case proxy.EventSessionWaiting:
 		if ev.SessionID != "" {
 			why := ev.Message

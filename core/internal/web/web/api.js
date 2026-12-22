@@ -41,8 +41,8 @@
     var tok = session();
     if (tok) init.headers['Authorization'] = 'Bearer ' + tok;
     if (body !== undefined && body !== null) {
-      if (typeof body === 'string') {
-        init.body = body;
+      if (typeof body === 'string' || body instanceof FormData) {
+        init.body = body; // for a form the browser sets the content type
       } else {
         init.headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(body);

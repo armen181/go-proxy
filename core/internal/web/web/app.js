@@ -347,8 +347,10 @@
   // ------------------------------------------------------------------
   // Login / logout flow
   // ------------------------------------------------------------------
-  function showLogin() {
+  // note says why the login is needed, in place of the usual line.
+  function showLogin(note) {
     termDispose();
+    $('.login-sub').textContent = note || 'Sign in with your username and password';
     appShell.hidden = true;
     loginScreen.hidden = false;
     // Brand glyphs: the login clock and the rail logo are plain <span>s that
@@ -1413,7 +1415,8 @@
     if (!accounts.length && !((d && d.groups) || []).length) {
       return html + '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
         '<h3>No providers yet</h3>' +
-        '<p>Add your first OpenCode Go or Command Code key, or a provider group, in the Accounts tab.</p></div>';
+        '<p>Add your first OpenCode Go or Command Code key, or a provider group, in the Accounts tab. Or bring back a GoProxy you had before.</p>' +
+        '<div class="empty-actions"><a class="btn btn-primary" href="#/accounts">Add an account</a>' + RESTORE_BUTTON + '</div></div>';
     }
 
     html += '<div class="health-total" id="dash-health">' + healthLineHTML(d && d.health5m, 'All providers') + '</div>' +
@@ -5268,7 +5271,8 @@
     if (!accounts.length && !groups.length) {
       return html + '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
         '<h3>No providers yet</h3>' +
-        '<p>Add your first OpenCode Go or Command Code key, or a provider group. Accounts are probed and validated before they can serve traffic.</p></div>';
+        '<p>Add your first OpenCode Go or Command Code key, or a provider group. Accounts are probed and validated before they can serve traffic.</p>' +
+        '<div class="empty-actions">' + RESTORE_BUTTON + '</div></div>';
     }
     if (groups.length) {
       html += '<div class="section-divider"><h3>Provider accounts</h3>' +
@@ -7260,6 +7264,10 @@
       '</span></div>' + (encOn ? '' : '<div class="setting-control"><button class="btn btn-primary btn-sm" id="set-encrypt-config">' +
         icon('lock', 13) + ' Encrypt config</button></div>') + '</div>');
     html += settingsCard('Backup', 'download', '<div class="backup-list">' +
+      backupBtn('set-backup-now', 'Back up now', 'Everything in one encrypted file, to bring GoProxy back or to move it', 'shield') +
+      backupBtn('set-backup-restore', 'Restore a backup', 'Replace everything with what is in a backup file', 'upload') + '</div>' +
+      '<div id="set-nightly" class="nightly"><p class="setting-note">Loading\u2026</p></div>' +
+      '<div class="setting-note">Parts, not encrypted:</div><div class="backup-list">' +
       backupBtn('set-export-config', 'Export config', 'Accounts, routing, settings, prices (no keys)', 'download') +
       backupBtn('set-export-config-keys', 'Export config with keys', 'Full restore: includes account keys', 'eye') +
       backupBtn('set-import-config', 'Import config', 'Replace the current config from a JSON file', 'upload') +
@@ -7381,6 +7389,7 @@
     wireSettingsView(d);
     wireSelfCheck();
     wireAudit();
+    wireBackup();
     wireApiTokens();
     wireMcpCard();
   }
@@ -8626,13 +8635,7 @@
       });
     };
     var download = function (blob) {
-      var a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
-      toast('Downloaded ' + filename, 'success');
+      saveBlob(blob, filename);
       finish();
     };
     var fail = function (err) {
@@ -8652,6 +8655,278 @@
       }
       fail(err);
     });
+  }
+
+  // saveBlob hands a file to the browser's downloads.
+  function saveBlob(blob, filename) {
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+    toast('Downloaded ' + filename, 'success');
+  }
+
+  // ------------------------------------------------------------------
+  // Full backup, restore and the nightly backup (/api/backup)
+  // ------------------------------------------------------------------
+  // A passphrase lives only in its input field and in the call that needs it.
+
+  // withPassword runs a call. When the server wants the admin password (a login
+  // older than 10 minutes), a dialog asks for it and the call is repeated. The
+  // promise rejects with {cancelled: true} when that dialog is closed.
+  function withPassword(title, hint, call) {
+    return call().catch(function (e) {
+      if (!(e && e.status === 401)) throw e;
+      if (!(e.data && e.data.error === 'password required')) { onUnauthorized(); throw { cancelled: true }; }
+      return mcpAskPassword(title, hint, function (pw) {
+        return api.post('/api/auth/verify-password', { password: pw }, { quiet: true });
+      }).then(call);
+    });
+  }
+
+  // backupErrText is what to show for a failed call: the server's own words.
+  function backupErrText(e) {
+    return termErrText(e, e && e.status ? 'It did not work.' : 'GoProxy does not answer. Try again in a moment.');
+  }
+
+  var PASSPHRASE_HINT = 'Without the passphrase nobody can open the file, not even you. Keep it somewhere else than on this computer.';
+
+  function passphraseFields(prefix, saved) {
+    return machineField(prefix + '-pass', 'Passphrase (at least 10 characters)', 'password', '', saved ? 'saved, leave empty to keep it' : '') +
+      machineField(prefix + '-pass2', 'The same passphrase again', 'password', '', '');
+  }
+
+  // readPassphrase returns the passphrase of the two fields, or null after
+  // saying what is wrong. With mayBeEmpty two empty fields are fine.
+  function readPassphrase(prefix, root, mayBeEmpty) {
+    var a = $('#' + prefix + '-pass', root).value;
+    var b = $('#' + prefix + '-pass2', root).value;
+    var problem = '';
+    if (!a && !b && mayBeEmpty) return '';
+    if (Array.from(a).length < 10) problem = 'The passphrase needs at least 10 characters.';
+    else if (a !== b) problem = 'The two passphrases are not the same.';
+    errShow(prefix + '-err', root, problem);
+    return problem ? null : a;
+  }
+
+  // dialogBusy blocks the main button of a dialog while its call runs.
+  function dialogBusy(dlg, on) {
+    var b = dlg.overlay.querySelector('.modal-footer .btn-primary, .modal-footer .btn-danger');
+    if (!b) return;
+    b.disabled = on;
+    b.classList.toggle('is-loading', on);
+  }
+
+  function openBackupDialog() {
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="term-pw-hint">You get one encrypted file with everything: accounts and keys, users, Remote PCs, settings, sessions, statistics and the login.</p>' +
+      passphraseFields('backup', false) +
+      '<p class="setting-note">' + escapeHtml(PASSPHRASE_HINT) + '</p>' +
+      '<div class="machine-dlg-err" id="backup-err" role="alert" hidden></div>';
+    var dlg = openModal('Back up now', body, {
+      width: '460px', dismissible: false,
+      actions: [{ label: 'Cancel' }, {
+        label: 'Make the backup', variant: 'btn-primary',
+        onClick: function () {
+          var phrase = readPassphrase('backup', body, false);
+          if (phrase === null) return false;
+          dialogBusy(dlg, true);
+          withPassword('Back up now', 'Enter the admin password: the file holds all keys.', function () {
+            return fetchBackup(phrase);
+          }).then(function (file) {
+            saveBlob(file.blob, file.name);
+            dlg.close();
+          }).catch(function (e) {
+            if (!(e && e.cancelled)) errShow('backup-err', body, backupErrText(e));
+          }).finally(function () { dialogBusy(dlg, false); });
+          return false;
+        }
+      }]
+    });
+    $('#backup-pass', body).focus();
+  }
+
+  // fetchBackup gets the file with the name the server gives it. A download
+  // that breaks off rejects, so half a file is never saved.
+  function fetchBackup(passphrase) {
+    return fetch('/api/backup/create', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + api.getSession(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase: passphrase })
+    }).then(function (res) {
+      if (!res.ok) {
+        return res.json().catch(function () { return null; }).then(function (data) { throw { status: res.status, data: data }; });
+      }
+      var m = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
+      return res.blob().then(function (blob) { return { blob: blob, name: m ? m[1] : 'goproxy.gpbackup' }; });
+    });
+  }
+
+  function sendBackup(path, file, passphrase) {
+    var form = new FormData();
+    form.append('passphrase', passphrase); // the server reads it first
+    form.append('file', file);
+    return api.post(path, form, { quiet: true });
+  }
+
+  function openRestoreDialog() {
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="term-pw-hint">Choose a backup file. GoProxy first shows what is in it and changes nothing.</p>' +
+      machineField('restore-file', 'Backup file (its name ends with .gpbackup)', 'file', '', '') +
+      machineField('restore-pass', 'Passphrase of the backup', 'password', '', '') +
+      '<div class="machine-dlg-err" id="restore-err" role="alert" hidden></div>';
+    var dlg = openModal('Restore a backup', body, {
+      width: '460px', dismissible: false,
+      actions: [{ label: 'Cancel' }, {
+        label: 'Check the file', variant: 'btn-primary',
+        onClick: function () {
+          var file = $('#restore-file', body).files[0];
+          var phrase = $('#restore-pass', body).value;
+          errShow('restore-err', body, !file ? 'Choose the backup file.' : !phrase ? 'Enter the passphrase.' : '');
+          if (!file || !phrase) return false;
+          dialogBusy(dlg, true);
+          withPassword('Restore a backup', 'Enter the admin password of this GoProxy.', function () {
+            return sendBackup('/api/backup/check', file, phrase);
+          }).then(function (what) {
+            dlg.close();
+            confirmRestore(what, file, phrase);
+          }).catch(function (e) {
+            if (!(e && e.cancelled)) errShow('restore-err', body, backupErrText(e));
+          }).finally(function () { dialogBusy(dlg, false); });
+          return false;
+        }
+      }]
+    });
+    $('#restore-file', body).focus();
+  }
+
+  // confirmRestore shows what the check has found; its button replaces all.
+  function confirmRestore(what, file, passphrase) {
+    function row(label, value) {
+      return '<div class="dl-row"><span class="dl-label">' + escapeHtml(label) + '</span><span class="dl-value">' + escapeHtml(String(value)) + '</span></div>';
+    }
+    var body = document.createElement('div');
+    body.innerHTML = row('Made on', fmtDateTime(what.created)) + (what.computer ? row('Computer', what.computer) : '') +
+      row('GoProxy version', what.version) + row('Accounts', what.accounts) + row('Users', what.users) +
+      row('Remote PCs', what.pcs) + row('Requests in the statistics', Number(what.requests || 0).toLocaleString()) +
+      (what.notes || []).map(function (n) { return '<p class="setting-note">' + escapeHtml(n) + '</p>'; }).join('') +
+      '<p class="confirm-text restore-warn"><strong>This replaces everything in this GoProxy, the login too.</strong> ' +
+      'The present files are kept in a folder named before-restore in the data folder. GoProxy restarts, and open requests end.</p>' +
+      '<div class="machine-dlg-err" id="restore-go-err" role="alert" hidden></div>';
+    var dlg = openModal('What is in the backup', body, {
+      width: '480px', dismissible: false,
+      actions: [{ label: 'Cancel' }, {
+        label: 'Restore and restart', variant: 'btn-danger',
+        onClick: function () {
+          dialogBusy(dlg, true);
+          withPassword('Restore a backup', 'Enter the admin password of this GoProxy.', function () {
+            return sendBackup('/api/backup/restore', file, passphrase);
+          }).then(function () {
+            dlg.close();
+            waitForRestart();
+          }).catch(function (e) {
+            if (!(e && e.cancelled)) errShow('restore-go-err', body, backupErrText(e));
+          }).finally(function () { dialogBusy(dlg, false); });
+          return false;
+        }
+      }]
+    });
+  }
+
+  // waitForRestart waits until GoProxy answers and no longer knows this login:
+  // then it is the new one.
+  function waitForRestart() {
+    state.disconnect();
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="confirm-text" role="status">GoProxy restarts with the backup. This can take half a minute.</p>';
+    var dlg = openModal('Restarting\u2026', body, {});
+    dlg.setDismissible(false);
+    var began = Date.now();
+    (function look() {
+      api.probeSession().then(function (s) {
+        if (!s.valid && !s.unreachable) {
+          dlg.close();
+          api.clearSession();
+          state.data = null;
+          showLogin('The backup is restored. Log in with the user name and password from the backup.');
+          $('#login-username').value = '';
+          return;
+        }
+        if (Date.now() - began > 90000) {
+          $('.confirm-text', body).textContent = 'GoProxy does not answer yet. Look at its log on the computer it runs on. This page goes on trying.';
+        }
+        setTimeout(look, 1000);
+      });
+    })();
+  }
+
+  // The first page of an empty GoProxy offers a restore as well.
+  var RESTORE_BUTTON = '<button type="button" class="btn btn-secondary" data-restore-backup>Restore a backup</button>';
+  document.addEventListener('click', function (e) {
+    if (e.target.closest && e.target.closest('[data-restore-backup], #set-backup-restore')) openRestoreDialog();
+  });
+
+  // wireBackup fills the nightly part of the Backup card.
+  function wireBackup() {
+    var now = $('#set-backup-now');
+    if (now) now.addEventListener('click', openBackupDialog);
+    var box = $('#set-nightly');
+    if (!box) return;
+    var n = {};
+
+    function statusHTML() {
+      if (!n.enabled) return '';
+      if (n.error) return '<p class="machine-dlg-err">The last try did not work: ' + escapeHtml(n.error) + '. GoProxy tries again every hour.</p>';
+      return '<p class="setting-note">' + (n.last ? 'Last backup: ' + escapeHtml(fmtDateTime(n.last)) : 'No backup in this folder yet.') + '</p>';
+    }
+    function draw() {
+      setDiscValue('set:backup', !n.enabled ? '' : n.error ? 'Failed' : 'Every night');
+      box.innerHTML = settingsSwitchRow('set-nightly', 'Back up every night', 'At 3:00, or when GoProxy runs again after that.', !!n.enabled) +
+        '<div id="set-nightly-form"' + (n.enabled ? '' : ' hidden') + '>' +
+        '<div class="setting-row"><div class="setting-label">Backups to keep<span class="setting-sub">Older ones are deleted. Only files the nightly backup made.</span></div>' +
+        '<div class="setting-control"><input type="number" class="field-input num-input" id="set-nightly-keep" aria-label="Backups to keep" min="1" max="365" value="' + escapeHtml(String(n.keep || 7)) + '"></div></div>' +
+        '<div class="setting-row setting-row-stack"><div class="setting-label">Folder<span class="setting-sub">Best on another disk: a backup is lost with the disk it is on.</span></div>' +
+        '<div class="setting-control push-secret"><input type="text" class="field-input" id="set-nightly-folder" aria-label="Folder" placeholder="' + escapeHtml(n.defaultFolder || '') + '" value="' + escapeHtml(n.folder || '') + '"></div></div>' +
+        passphraseFields('nightly', n.passphraseSet) +
+        '<p class="setting-note">' + escapeHtml(PASSPHRASE_HINT) + '</p>' + statusHTML() +
+        '<div class="machine-dlg-err" id="nightly-err" role="alert" hidden></div>' +
+        '<div class="log-tools"><button class="btn btn-primary btn-sm" id="set-nightly-save">' + icon('check', 13) + ' Save</button></div></div>';
+      $('#set-nightly', box).addEventListener('change', function () {
+        $('#set-nightly-form', box).hidden = !this.checked;
+        // Off needs no form; on waits for Save, which has the passphrase.
+        if (!this.checked && n.enabled) save({ enabled: false, keep: n.keep, folder: n.folder || '' }, 'Nightly backup is off');
+      });
+      $('#set-nightly-save', box).addEventListener('click', function () {
+        var phrase = readPassphrase('nightly', box, n.passphraseSet);
+        if (phrase === null) return;
+        save({
+          enabled: true, passphrase: phrase,
+          keep: Number($('#set-nightly-keep', box).value), folder: $('#set-nightly-folder', box).value.trim()
+        }, 'Nightly backup saved');
+      });
+    }
+    function show(res) { n = (res && res.nightly) || {}; if (document.body.contains(box)) draw(); }
+    function load() { return api.get('/api/backup', { quiet: true }).then(show); }
+    function save(change, done) {
+      var btn = $('#set-nightly-save', box);
+      btn.disabled = true;
+      withPassword('Nightly backup', 'Enter the admin password to change the backup.', function () {
+        return api.put('/api/backup/nightly', change, { quiet: true });
+      }).then(function (res) {
+        show(res);
+        toast(done, 'success');
+        // The first backup is made at once: show how it went.
+        if (change.enabled) setTimeout(function () { if (document.body.contains(box)) load().catch(function () {}); }, 4000);
+      }).catch(function (e) {
+        btn.disabled = false;
+        if (!change.enabled) $('#set-nightly', box).checked = true;
+        $('#set-nightly-form', box).hidden = false;
+        if (!(e && e.cancelled)) errShow('nightly-err', box, backupErrText(e));
+      });
+    }
+    load().catch(function (e) { box.innerHTML = '<p class="setting-note">' + escapeHtml(backupErrText(e)) + '</p>'; });
   }
 
   // ------------------------------------------------------------------

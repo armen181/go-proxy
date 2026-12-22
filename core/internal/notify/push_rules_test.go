@@ -181,6 +181,14 @@ func TestAMachineUpdateIsNotAnAlert(t *testing.T) {
 	})
 }
 
+func TestAFailedBackupIsPushed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPhone(config.PushSettings{})
+		p.Handle(proxy.Event{Type: proxy.EventBackupFailed, Message: "The folder /mnt/usb does not exist."})
+		p.want(t, "Nightly backup failed\nThe folder /mnt/usb does not exist.")
+	})
+}
+
 func TestJobPushesUseNamesAndCanBeTurnedOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		job := proxy.Event{Type: proxy.EventMachineJob, MachineID: "00ff00ff00ff00ff", JobID: "job_1", Done: true}
