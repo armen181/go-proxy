@@ -82,10 +82,6 @@ func ConfigDocumentWithCompaction(s config.OpencodeSettings, baseURL string, mod
 	}
 }
 
-func modelDocument(m Model) map[string]any {
-	return modelDocumentCompacted(m, 0)
-}
-
 // opencodeCompactionWindow returns the synthetic input window opencode needs
 // so its automatic compaction (window - max(15% of window, 16k)) starts at
 // threshold tokens. 0 means no change.

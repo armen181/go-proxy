@@ -425,9 +425,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				win := "rolling"
-				if slot == usagepool.Weekly {
+				switch slot {
+				case usagepool.Weekly:
 					win = "weekly"
-				} else if slot == usagepool.Monthly {
+				case usagepool.Monthly:
 					win = "monthly"
 				}
 				pct := w.UsedUSD / w.AllowanceUSD * 100

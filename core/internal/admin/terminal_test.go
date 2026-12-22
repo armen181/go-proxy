@@ -329,6 +329,41 @@ func hasAction(acts []machines.Activity, action string) bool {
 
 // TestTerminalHostKeyChangedCloses4003: a PC whose host key changed after the
 // pin is refused with close code 4003 and nothing runs on it.
+// Browsers send Accept-Encoding: gzip on the websocket handshake too. The JSON
+// gzip wrapper must leave that request alone, or the terminal answers 501.
+func TestTerminalOpensWithAcceptEncodingGzip(t *testing.T) {
+	f := newTermFixture(t)
+	id := f.addMachine(t)
+	tk := f.mintTicket(t, id, testToken, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ws, resp, err := websocket.Dial(ctx, f.wsURL(id, tk), &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Origin":          []string{f.ts.URL},
+			"Accept-Encoding": []string{"gzip, deflate, br"},
+		},
+	})
+	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("dial terminal with Accept-Encoding gzip: status %d, %v", status, err)
+	}
+	defer ws.CloseNow()
+	if err := ws.Write(ctx, websocket.MessageBinary, []byte("echo gz-term\n")); err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	for !strings.Contains(got.String(), "gz-term") {
+		_, data, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatalf("read before echo: %v (got %q)", err, got.String())
+		}
+		got.Write(data)
+	}
+}
+
 func TestTerminalHostKeyChangedCloses4003(t *testing.T) {
 	f := newTermFixture(t)
 	id := f.addMachine(t)

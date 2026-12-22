@@ -292,10 +292,6 @@ func (s *Service) removeGrantLinesFor(m config.Machine, grants []mcpGrant, owner
 	}
 }
 
-func (s *Service) removeLinesOnce(m config.Machine, ids []string) bool {
-	return s.removeLinesOnceOwner(m, ids, "", false)
-}
-
 func (s *Service) removeLinesOnceOwner(m config.Machine, ids []string, owner string, scanOwner bool) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), installTimeout)
 	defer cancel()
