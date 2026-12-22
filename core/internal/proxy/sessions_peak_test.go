@@ -187,9 +187,9 @@ func TestPausedSessionPassesOffPeak(t *testing.T) {
 }
 
 // opencode's main requests stream. A paused streaming request is held open
-// with SSE keep-alive comments (verified: opencode waits with no timeout or
-// retry), re-checking each tick; when the pause ends it is forwarded on the
-// same connection, so opencode simply continues.
+// with empty SSE data chunks (counted by clients; comments are not),
+// re-checking each tick; when the pause ends it is forwarded on the same
+// connection, so opencode simply continues.
 func TestPausedStreamingRequestHeldThenContinues(t *testing.T) {
 	h, reg, f := peakHarness(t, alwaysPeak(t))
 	old := peakKeepAlive
@@ -221,7 +221,7 @@ func TestPausedStreamingRequestHeldThenContinues(t *testing.T) {
 	select {
 	case r := <-done:
 		if r.status != 200 || !strings.Contains(r.ct, "text/event-stream") ||
-			!strings.Contains(r.body, ": goproxy") || !strings.Contains(r.body, "[DONE]") {
+			!strings.Contains(r.body, "chatcmpl-goproxy-keepalive") || !strings.Contains(r.body, "[DONE]") {
 			t.Fatalf("held stream: status %d ct %q body %s", r.status, r.ct, r.body)
 		}
 	case <-time.After(3 * time.Second):

@@ -859,8 +859,10 @@ func TestDSHWebProfileOverride(t *testing.T) {
 // 900000ms". The owner wants at least 10 hours.
 func TestDSHWaitsThroughGoProxyHolds(t *testing.T) {
 	p := dshProviderFor("http://h:4880/v1", nil, 600)
-	if p.StreamIdleTimeoutMs < 12*60*60*1000 {
-		t.Fatalf("streamIdleTimeoutMs %d, want more than GoProxy's 12 h hold", p.StreamIdleTimeoutMs)
+	// GoProxy's holds send counted keep-alive events, so the idle limit is
+	// minutes again (not hours); it still outlasts the 5-minute stall watchdog.
+	if p.StreamIdleTimeoutMs < 5*60*1000 || p.StreamIdleTimeoutMs > 30*60*1000 {
+		t.Fatalf("streamIdleTimeoutMs %d, want minutes (10 min)", p.StreamIdleTimeoutMs)
 	}
 	// DSH's limit for a timer (2^31-1 ms).
 	if p.StreamIdleTimeoutMs > 2147483647 {

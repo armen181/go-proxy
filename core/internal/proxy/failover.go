@@ -79,11 +79,21 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	overBudget := func(p config.ProviderKind) bool { return classFails[p] > retryClassMax }
 	var sent time.Time
 
+	// successResult is the outcome of relaying a 2xx response. retry is true when
+	// the upstream stream failed before any byte reached the client (nothing
+	// was written), so the failover chain can try the next account silently.
+	type successResult struct {
+		status int
+		acctID string
+		err    error
+		tokens store.Tokens
+		retry  bool
+	}
 	// finishSuccess relays a successful upstream response to the client
-	// (responses↔chat translation, passive rate-limit harvesting) and returns
+	// (responses<->chat translation, passive rate-limit harvesting) and returns
 	// the lifecycle result. Shared by the first attempt and the open-design
 	// reasoning-effort repair retry below.
-	finishSuccess := func(resp *http.Response, acctID string, acct *accounts.Account) (int, string, error, store.Tokens) {
+	finishSuccess := func(resp *http.Response, acctID string, acct *accounts.Account) successResult {
 		if sentAt != nil {
 			*sentAt = sent
 		}
@@ -92,17 +102,22 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// cool the account down without waiting for the next poll or a 429
 		// (zero extra requests).
 		s.harvestRateLimits(acctID, resp.Header)
+		if resp.Body != nil {
+			resp.Body = newStallReadCloser(resp.Body, upstreamStreamStall)
+		}
+		aw := newAttemptWriter(w)
+		streaming := requestIsStreaming(body)
 		// A responses→chat auto-translation must be undone downstream: the
 		// client speaks responses and cannot parse a chat reply. Opencode
 		// accounts convert directly; Command Code accounts go through the
 		// gateway first and then back to responses (pipeCommandAsResponses).
 		if translatedToChat {
 			if backendFor(acct.Provider).GatewayReply() {
-				tokens := s.pipeCommandAsResponses(w, resp, requestIsStreaming(body), model)
-				return resp.StatusCode, acctID, nil, tokens
+				tokens := s.pipeCommandAsResponses(aw, resp, streaming, model)
+				return successResult{status: resp.StatusCode, acctID: acctID, tokens: tokens}
 			}
-			tokens := s.pipeChatAsResponses(w, resp, requestIsStreaming(body), model)
-			return resp.StatusCode, acctID, nil, tokens
+			tokens := s.pipeChatAsResponses(aw, resp, streaming, model)
+			return successResult{status: resp.StatusCode, acctID: acctID, tokens: tokens}
 		}
 		// A chat→responses auto-translation (muse-spark) must be undone the
 		// same way: the client speaks chat. Command Code replies come back
@@ -111,7 +126,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		if translatedToResponses {
 			if backendFor(acct.Provider).GatewayReply() {
 				buf := &bufferedResponse{}
-				s.pipeCommandAsResponses(buf, resp, requestIsStreaming(body), model)
+				s.pipeCommandAsResponses(buf, resp, streaming, model)
 				status := buf.status
 				if status == 0 {
 					status = http.StatusOK
@@ -121,24 +136,34 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 					Header:     buf.Header(),
 					Body:       io.NopCloser(strings.NewReader(buf.body.String())),
 				}
-				tokens := s.pipeResponsesAsChat(w, replay, requestIsStreaming(body), model)
-				return resp.StatusCode, acctID, nil, tokens
+				tokens := s.pipeResponsesAsChat(aw, replay, streaming, model)
+				return successResult{status: resp.StatusCode, acctID: acctID, tokens: tokens}
 			}
-			tokens := s.pipeResponsesAsChat(w, resp, requestIsStreaming(body), model)
-			return resp.StatusCode, acctID, nil, tokens
+			tokens := s.pipeResponsesAsChat(aw, resp, streaming, model)
+			return successResult{status: resp.StatusCode, acctID: acctID, tokens: tokens}
 		}
 		// A responses-protocol model served by the Command Code gateway: the
 		// request was translated to the chat envelope per account, so the
 		// NDJSON reply must come back in the responses shape.
 		if path == "/v1/responses" && backendFor(acct.Provider).GatewayReply() {
-			tokens := s.pipeCommandAsResponses(w, resp, requestIsStreaming(body), model)
-			return resp.StatusCode, acctID, nil, tokens
+			tokens := s.pipeCommandAsResponses(aw, resp, streaming, model)
+			return successResult{status: resp.StatusCode, acctID: acctID, tokens: tokens}
 		}
-		tokens, copyErr := s.pipeResponse(w, resp, backendFor(acct.Provider).GatewayReply(), requestIsStreaming(body), model)
+		tokens, copyErr := s.pipeResponse(aw, resp, backendFor(acct.Provider).GatewayReply(), streaming, model)
 		if copyErr != nil && ctx.Err() != nil {
 			copyErr = errClientLeft
 		}
-		return resp.StatusCode, acctID, copyErr, tokens
+		if copyErr != nil && !aw.committed && aw.writeErr == nil && ctx.Err() == nil {
+			// The stream broke before a single byte reached the client: the
+			// failover chain may try another account without the client noticing.
+			return successResult{err: copyErr, retry: true}
+		}
+		if copyErr != nil && aw.committed && aw.writeErr == nil && ctx.Err() == nil {
+			// Mid-stream failure after the client has content: tell it in its
+			// own SSE protocol so it retries instead of accepting a cut answer.
+			writeStreamErrorEvent(aw, path, copyErr)
+		}
+		return successResult{status: resp.StatusCode, acctID: acctID, err: copyErr, tokens: tokens}
 	}
 
 	// sawLimit records that at least one candidate was skipped or benched for a
@@ -291,6 +316,20 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			continue
 		}
 		lastAcct = acctID
+		useSuccess := func(resp *http.Response, acctID string, acct *accounts.Account) (int, string, error, store.Tokens, bool) {
+			r := finishSuccess(resp, acctID, acct)
+			if r.retry {
+				s.logf("account %s: upstream stream failed before content: %s", acctID, clipLog(r.err.Error()))
+				classFails[acct.Provider]++
+				lastErr = r.err
+				if hasMore(i) {
+					return 0, acctID, r.err, store.Tokens{}, true
+				}
+				writeBadGateway(w, r.err)
+				return http.StatusBadGateway, acctID, r.err, store.Tokens{}, false
+			}
+			return r.status, acctID, r.err, r.tokens, false
+		}
 		// Open-Design backends accept a narrower reasoning-effort vocabulary
 		// than clients speak; apply the known per-model mappings before
 		// forwarding (see open_design_reasoning.go).
@@ -349,7 +388,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 
 		// Success (or stream): pass through, no further retries.
 		if resp.StatusCode < 400 {
-			return finishSuccess(resp, acctID, &acct)
+			status, aid, err, tok, retry := useSuccess(resp, acctID, &acct)
+			if retry {
+				continue
+			}
+			return status, aid, err, tok
 		}
 
 		// Pre-stream error: parse and classify.
@@ -366,7 +409,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				if resp2, err2 := s.forwardWithTransportRetry(ctx, &acct, repaired, path, method, style); err2 == nil {
 					resp = resp2
 					if resp.StatusCode < 400 {
-						return finishSuccess(resp, acctID, &acct)
+						status, aid, err, tok, retry := useSuccess(resp, acctID, &acct)
+						if retry {
+							continue
+						}
+						return status, aid, err, tok
 					}
 					errBody, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 					_ = resp.Body.Close()
@@ -388,7 +435,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			}
 			if err2 == nil {
 				if resp2.StatusCode < 400 {
-					return finishSuccess(resp2, acctID, &acct)
+					status, aid, err, tok, retry := useSuccess(resp2, acctID, &acct)
+					if retry {
+						continue
+					}
+					return status, aid, err, tok
 				}
 				errBody, _ = io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
 				_ = resp2.Body.Close()

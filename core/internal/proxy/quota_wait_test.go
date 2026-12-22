@@ -101,7 +101,7 @@ func quotaPost(t *testing.T, h *failoverHarness, ctx context.Context, stream boo
 
 // opencode's main requests stream. With every account out of quota for a
 // short while, the reply waits: 200 and SSE headers at once, a note that says
-// when it continues, keep-alive comments, then the model's answer on the same
+// when it continues, keep-alive data chunks, then the model's answer on the same
 // stream. The provider is asked once, when the account is back.
 func TestQuotaWaitHoldsStreamThenContinues(t *testing.T) {
 	h, f := quotaHarness(t, -1, nil)
@@ -113,8 +113,8 @@ func TestQuotaWaitHoldsStreamThenContinues(t *testing.T) {
 	if !strings.Contains(body, "out of quota") || !strings.Contains(body, "continues by itself") {
 		t.Fatalf("no note for opencode in the stream: %s", body)
 	}
-	if !strings.Contains(body, ": goproxy:") {
-		t.Fatalf("no keep-alive comment: %s", body)
+	if !strings.Contains(body, "chatcmpl-goproxy-keepalive") {
+		t.Fatalf("no keep-alive data chunk: %s", body)
 	}
 	if i, j := strings.Index(body, "out of quota"), strings.Index(body, `"hel"`); j < 0 || j < i || !strings.Contains(body, "[DONE]") {
 		t.Fatalf("the answer must follow the note on the same stream: %s", body)

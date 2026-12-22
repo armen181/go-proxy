@@ -238,7 +238,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		// until the pause ends, then forward on the same response.
 		chatClient := (path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat
 		held := time.Now()
-		ok := s.holdStreamForOffPeak(ctx, w, sc, model, end, chatClient)
+		ok := s.holdStreamForOffPeak(ctx, w, sc, model, end, chatClient, path)
 		rec.PausedMS = time.Since(held).Milliseconds()
 		if !ok {
 			rec.Status = 499
@@ -428,7 +428,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	hw := &holdableWriter{ResponseWriter: w, held: peakHeld}
 	w = hw
 	qw := s.newQuotaWait(snap, hw, requestIsStreaming(body),
-		(path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat, model, routeModel, start)
+		(path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat, model, routeModel, path, start)
 	if qw != nil {
 		ctx = context.WithValue(ctx, quotaWaitKey{}, qw)
 	}

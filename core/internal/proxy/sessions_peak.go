@@ -24,9 +24,10 @@ var (
 	peakHoldMax    = 280 * time.Second
 	peakRetryAfter = 900 // seconds
 	// Streaming requests (opencode's main requests) are instead held open:
-	// headers go out at once and an SSE comment every peakKeepAlive keeps
-	// the connection alive (verified: opencode waits with no timeout and no
-	// retry). peakStreamHoldMax is a safety cap beyond any peak window; the
+	// headers go out at once and an empty protocol-native SSE event every
+	// peakKeepAlive keeps the connection alive and resets clients' stream-idle
+	// timers (comments do not count; verified: opencode waits with no timeout
+	// and no retry). peakStreamHoldMax is a safety cap beyond any peak window; the
 	// owner wants a paused DSH or opencode turn to wait at least 10 hours
 	// (DSH's idle limit from Set up DSH, machines.dshStreamIdleMs, is longer).
 	peakKeepAlive     = 15 * time.Second
@@ -396,7 +397,7 @@ func completionTextJSON(b []byte) string {
 // It reports true when the request should now be forwarded on the same
 // (already 200/SSE) response, false when the client left or the safety cap
 // was hit (an SSE error event was written).
-func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter, sc *sessionCtx, model string, end time.Time, chatClient bool) bool {
+func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter, sc *sessionCtx, model string, end time.Time, chatClient bool, path string) bool {
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -423,11 +424,12 @@ func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter
 	}
 	started := time.Now()
 	var lastMark time.Time
+	protocol := clientStreamProtocol(path, chatClient)
 	t := time.NewTicker(peakKeepAlive)
 	defer t.Stop()
 	for {
 		now := time.Now()
-		paused, until := s.peakPaused(sc, model, now)
+		paused, _ := s.peakPaused(sc, model, now)
 		if !paused {
 			return true
 		}
@@ -443,7 +445,7 @@ func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter
 			flush()
 			return false
 		}
-		if _, err := fmt.Fprintf(w, ": goproxy: paused for %s until %s UTC\n\n", s.pauseLabel(sc), until.UTC().Format("15:04")); err != nil {
+		if err := writeHoldKeepAlive(w, protocol, model, now); err != nil {
 			return false
 		}
 		flush()

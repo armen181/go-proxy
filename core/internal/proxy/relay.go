@@ -52,7 +52,11 @@ func (s *Server) pipeResponse(w http.ResponseWriter, resp *http.Response, isComm
 		// while still streaming transparently.
 		pr := &sniffReader{r: resp.Body}
 		_, copyErr := io.Copy(fw, pr)
-		return pr.tokens, pr.copyError(copyErr)
+		copyErr = pr.copyError(copyErr)
+		if copyErr == nil && streaming && isSSEResponse(resp) && !streamEnded(pr.tail) {
+			copyErr = errUpstreamStreamTruncated
+		}
+		return pr.tokens, copyErr
 	}
 	_, copyErr := io.Copy(w, resp.Body)
 	return tokens, copyErr

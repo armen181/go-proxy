@@ -49,13 +49,12 @@ const (
 	dshMinFreeMB = 1536
 	// dshInstallTimeout covers the Node download and the npm install.
 	dshInstallTimeout = 15 * time.Minute
-	// dshStreamIdleMs is how long dsh waits for the next bytes of a reply. It
-	// must outlast GoProxy's holds: a peak-hour pause (up to 12 h,
-	// proxy.peakStreamHoldMax) and the wait for quota send only SSE comments,
-	// which dsh's reader skips, so with 15 minutes a paused turn failed with
-	// "pi-ai stream idle timeout after 900000ms". The owner wants at least 10
-	// hours: 12 h 30 min, so GoProxy's own clearer message comes first.
-	dshStreamIdleMs = 45000000
+	// dshStreamIdleMs is how long dsh waits for the next bytes of a reply.
+	// GoProxy's peak-hour and quota holds send counted SSE data events every
+	// 15 s (comments did not count), and its upstream watchdog aborts a
+	// silent provider stream after 5 minutes; 10 minutes is comfortably
+	// longer than both and still catches a stalled connection in minutes.
+	dshStreamIdleMs = 10 * 60 * 1000
 	exitDSHMissing  = 3
 	dshMissingText  = "DeepSeek Harness is not installed on this PC; use Set up DSH first"
 	dshNotRunning   = "the DSH web UI is not running on this PC; use Restart"

@@ -47,6 +47,7 @@ type quotaWait struct {
 	hw                 *holdableWriter
 	stream, chatClient bool
 	model, routeModel  string
+	path               string
 	until              time.Time // the latest moment the request may still wait
 	waited             time.Duration
 	noticed            bool
@@ -55,7 +56,7 @@ type quotaWait struct {
 }
 
 // newQuotaWait returns the request's quota wait, or nil when waiting is off.
-func (s *Server) newQuotaWait(snap *config.Config, hw *holdableWriter, stream, chatClient bool, model, routeModel string, start time.Time) *quotaWait {
+func (s *Server) newQuotaWait(snap *config.Config, hw *holdableWriter, stream, chatClient bool, model, routeModel, path string, start time.Time) *quotaWait {
 	if snap == nil {
 		return nil
 	}
@@ -63,7 +64,7 @@ func (s *Server) newQuotaWait(snap *config.Config, hw *holdableWriter, stream, c
 	if max <= 0 {
 		return nil
 	}
-	return &quotaWait{s: s, hw: hw, stream: stream, chatClient: chatClient, model: model, routeModel: routeModel, until: start.Add(max)}
+	return &quotaWait{s: s, hw: hw, stream: stream, chatClient: chatClient, model: model, routeModel: routeModel, path: path, until: start.Add(max)}
 }
 
 // waitedMS is the time spent waiting, for the request record (PausedMS, which
@@ -141,7 +142,7 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 			return false
 		}
 		if q.stream && now.Sub(lastBeat) >= quotaKeepAlive {
-			if !q.comment(back) {
+			if !q.keepAlive() {
 				return false
 			}
 			lastBeat = now
@@ -173,14 +174,15 @@ func (q *quotaWait) startStream(back time.Time) bool {
 		}
 		q.noticed = true
 	}
-	return q.comment(back)
+	return q.keepAlive()
 }
 
-// comment writes one SSE comment, which keeps the connection alive and is
-// ignored by every SSE client.
-func (q *quotaWait) comment(back time.Time) bool {
+// keepAlive writes an empty protocol-native SSE event, which keeps the
+// connection alive and resets clients' stream-idle timers (SSE comments are
+// ignored by DSH's reader).
+func (q *quotaWait) keepAlive() bool {
 	w := q.hw.ResponseWriter
-	if _, err := fmt.Fprintf(w, ": goproxy: all accounts out of quota, waiting until %s UTC\n\n", back.UTC().Format("15:04")); err != nil {
+	if err := writeHoldKeepAlive(w, clientStreamProtocol(q.path, q.chatClient), q.model, time.Now()); err != nil {
 		return false
 	}
 	if f, ok := w.(http.Flusher); ok {
