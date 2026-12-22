@@ -111,16 +111,11 @@
     return id || '?';
   }
 
-  // nextText is the "next: HH:MM" part of an account toast.
+  // nextText is the "next: HH:MM" part of an account toast ('' when the
+  // return time is not known).
   function nextText(ev) {
-    if (ev && ev.until) {
-      var d = new Date(ev.until);
-      if (isFinite(d.getTime())) return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    }
-    var msg = ev && ev.message ? String(ev.message) : '';
-    var at = msg.indexOf('until ');
-    if (at >= 0) return msg.slice(at + 6);
-    return '';
+    var at = /until (\S+)/.exec((ev && ev.message) || '');
+    return FMT.clock(ev && ev.until) || FMT.clock(at && at[1]);
   }
 
   function onEvent(type, raw) {

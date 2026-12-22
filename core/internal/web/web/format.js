@@ -78,6 +78,22 @@
 
   function pad2(x) { return (x < 10 ? '0' : '') + x; }
 
+  // fmtClock: a moment as "14:20"; with the day when it is not today ("Thu
+  // 09:05"), and the date from a week ahead on. '' for no or the zero time.
+  function fmtClock(iso, now) {
+    var t = new Date(iso || NaN).getTime();
+    if (!isFinite(t) || t <= 0) return '';
+    var n = now || Date.now();
+    var d = new Date(t);
+    var hm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    if (d.toDateString() === new Date(n).toDateString()) return hm;
+    var day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()];
+    if (Math.abs(t - n) >= 6 * DAY) {
+      day += ' ' + d.getDate() + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getMonth()];
+    }
+    return day + ' ' + hm;
+  }
+
   // quotaLevel(percent, status) → 'low' | 'warn' | 'high':
   //   < 80 green · 80–98 amber · ≥98 or rate-limited red.
   function quotaLevel(percent, status) {
@@ -123,6 +139,7 @@
     tokens: fmtTokens,
     latency: fmtLatency,
     countdown: fmtCountdown,
+    clock: fmtClock,
     quotaLevel: quotaLevel,
     windowLabel: windowLabel,
     windowAllowance: windowAllowance,

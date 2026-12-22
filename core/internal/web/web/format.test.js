@@ -34,3 +34,13 @@ test('quota levels match the documented thresholds', () => {
   assert.strictEqual(FMT.quotaLevel(98), 'high')
   assert.strictEqual(FMT.quotaLevel(10, 'rate-limited'), 'high')
 })
+
+test('clock names the day only when it is not today', () => {
+  const now = new Date(2026, 11, 23, 12, 0).getTime() // a Wednesday
+  const at = (d, h, m) => new Date(2026, 11, d, h, m).toISOString()
+  assert.strictEqual(FMT.clock(at(23, 14, 20), now), '14:20')
+  assert.strictEqual(FMT.clock(at(24, 9, 5), now), 'Thu 09:05')
+  // A week or more ahead the day name alone would point at the wrong week.
+  assert.strictEqual(FMT.clock(at(30, 9, 5), now), 'Wed 30 Dec 09:05')
+  for (const none of ['', undefined, 'soon', '0001-01-01T00:00:00Z']) assert.strictEqual(FMT.clock(none, now), '')
+})
