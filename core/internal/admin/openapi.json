@@ -333,6 +333,21 @@
               }
             }
           },
+          "500": {
+            "description": "The config could not be saved; the account was not added.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -474,6 +489,21 @@
               }
             }
           },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -568,6 +598,21 @@
               }
             }
           },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -652,6 +697,21 @@
                     "error": {
                       "type": "string",
                       "description": "Error message (some endpoints return an object with type/message)"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
                     }
                   }
                 }
@@ -852,6 +912,21 @@
                     "error": {
                       "type": "string",
                       "description": "Error message (some endpoints return an object with type/message)"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
                     }
                   }
                 }
@@ -6221,6 +6296,21 @@
               }
             }
           },
+          "500": {
+            "description": "The config could not be saved; the user was not created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -6456,6 +6546,21 @@
               }
             }
           },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -6583,6 +6688,21 @@
               }
             }
           },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -6657,6 +6777,21 @@
                     "error": {
                       "type": "string",
                       "description": "Error message (some endpoints return an object with type/message)"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
                     }
                   }
                 }
@@ -6739,6 +6874,21 @@
                     "error": {
                       "type": "string",
                       "description": "Error message (some endpoints return an object with type/message)"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The new token could not be saved; the old one no longer works until GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
                     }
                   }
                 }
