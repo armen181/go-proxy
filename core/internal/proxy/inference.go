@@ -576,7 +576,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		pick = s.opts.Router.PickForSession(routeModel, rec.SessionID)
 		if pick.AccountID == "" {
 			if pick.Error != nil {
-				s.nameLimitCause(pick.Error, model, s.opts.Router.Candidates(routeModel), false)
+				s.nameLimitCause(pick.Error, model, pick.Candidates, false)
 			}
 			if pick.Error != nil && qw.wait(ctx, pick.Error) {
 				continue
@@ -603,16 +603,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			s.finish(*rec, start)
 			return
 		}
-		// 5. Forward with transparent failover. The picked account must be first
-		// in the retry chain (rotate candidates so it leads; the rest of the
-		// chain order is preserved for failover).
-		cands := s.opts.Router.Candidates(routeModel)
-		for i, c := range cands {
-			if c == pick.AccountID {
-				cands = append(append([]string(nil), cands[i:]...), cands[:i]...)
-				break
-			}
-		}
+		// 5. Forward with transparent failover.
 		rec.BestEffort = pick.BestEffort
 		if active != nil {
 			active.update(func(a *ActiveRequest) {
@@ -627,7 +618,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				}
 			})
 		}
-		fwd.candidates = cands
+		fwd.candidates = pick.Candidates
 		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, fwd)
 		rec.Tries = fwd.tries
 		if !fwd.sentAt.IsZero() {

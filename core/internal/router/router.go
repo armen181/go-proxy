@@ -37,6 +37,9 @@ type PickResult struct {
 	// BestEffort is true when the account was over the switch threshold but
 	// no better candidate existed.
 	BestEffort bool
+	// Candidates are all accounts that may serve the request, in the order to
+	// ask them: AccountID first, then the ones to fail over to.
+	Candidates []string
 	// Error is a synthesized GoUsageLimitError when no account is eligible.
 	Error *upstream.Error
 }
@@ -87,8 +90,12 @@ type Router struct {
 	// sticky keeps a session on the account that served it while that account
 	// is still usable (not hard-limited, disabled, invalid or in cooldown).
 	stickyMu sync.Mutex
-	sticky   map[string]stickyEntry
+	sticky   map[stickyKey]stickyEntry
 }
+
+// stickyKey: per model, because each model has its own prompt cache, and one
+// client may use several providers in one session.
+type stickyKey struct{ session, model string }
 
 type stickyEntry struct {
 	accountID string
@@ -210,124 +217,6 @@ func (r *Router) SetPaused(paused bool) {
 	r.cur.Store(&s2)
 }
 
-// Candidates returns the ordered candidate account ids for a model:
-// exact pin chain → wildcard "*" chain → global order (with the preferred
-// override lifted to the front for un-pinned models). When provider groups
-// are configured and no rule pins the model, the group order (config order)
-// supplies the chain: every enabled, un-paused group whose allow-list permits
-// the model contributes its member accounts in order.
-func (r *Router) Candidates(model string) []string {
-	s := r.cur.Load()
-	if len(s.accounts) == 0 {
-		return nil
-	}
-	// Rule pins (exact + wildcard) take precedence over groups — the
-	// account-level chain semantics are unchanged.
-	var chain []string
-	ruled := false
-	for _, rule := range s.rules {
-		if rule.Model == model {
-			chain = rule.Chain
-			ruled = true
-			break
-		}
-	}
-	if !ruled {
-		for _, rule := range s.rules {
-			if rule.Model == "*" {
-				chain = rule.Chain
-				ruled = true
-				break
-			}
-		}
-	}
-	// A provider-scoped model id restricts routing to the provider it names
-	// (AGENTS.md §3: provider-scoped ids decide which upstream account is
-	// used). Group allow-lists still order the chain *within* that provider and
-	// its remaining accounts form the failover tier. An explicit routing rule
-	// outranks the prefix — an operator-pinned chain is deliberate.
-	pinned := false
-	if !ruled {
-		if p, ok := providerForModel(model); ok {
-			chain = s.providerChain(p, model)
-			// Fallback tier: the same model on every other provider's
-			// accounts, so an exhausted provider never stops the work (the
-			// proxy maps the model id per provider). Group allow-lists still
-			// gate it: with groups configured, only accounts whose group
-			// permits the model (plus ungrouped ones) join; else global order.
-			if !r.crossOff.Load() {
-				tier := s.order
-				if len(s.groups) > 0 {
-					tier = s.groupChain(model)
-				}
-				for _, id := range tier {
-					if a, ok := s.accounts[id]; ok && a.provider != p {
-						chain = append(chain, id)
-					}
-				}
-			}
-			pinned = true
-		}
-	}
-	if !ruled && !pinned {
-		chain = s.groupChain(model)
-	}
-	// When groups are configured, the group chain is authoritative even when
-	// empty (no group permits the model → no candidates); the global order
-	// fallback applies only in flat routing (no groups).
-	if !pinned && chain == nil && len(s.groups) == 0 {
-		chain = s.order
-	}
-	// Filter to accounts that exist, dedupe.
-	seen := map[string]bool{}
-	var out []string
-	if s.preferred != "" && !ruled && !pinned && len(s.groups) == 0 {
-		// Preferred applies to un-pinned models only (and only in flat
-		// routing; a group-managed account pool ignores the manual override).
-		if _, ok := s.accounts[s.preferred]; ok && !seen[s.preferred] {
-			out = append(out, s.preferred)
-			seen[s.preferred] = true
-		}
-	}
-	for _, id := range chain {
-		if _, ok := s.accounts[id]; ok && !seen[id] {
-			out = append(out, id)
-			seen[id] = true
-		}
-	}
-	return out
-}
-
-// groupChain resolves the ordered account chain contributed by the provider
-// groups for a model: every enabled, un-paused group whose allow-list permits
-// the model contributes its member accounts (in group order). The ungrouped
-// accounts (accounts outside every group, in global order) are appended as a
-// SECONDARY fallback chain: a group is the PRIMARY provider for its allowed
-// models, and other providers are only used when every member of every
-// matching group is at its limit (the picker walks group members first and
-// only reaches the fallback when they are all exhausted).
-func (s *snapshot) groupChain(model string) []string {
-	if len(s.groups) == 0 {
-		return nil
-	}
-	norm := upstream.NormalizeModelName(model)
-	var out []string
-	for _, g := range s.groups {
-		if !g.Enabled || g.Paused {
-			continue
-		}
-		if !s.groupAllows(g, norm) {
-			continue
-		}
-		out = append(out, g.Accounts...)
-	}
-	if len(out) > 0 {
-		// Group members first; ungrouped accounts as the fallback tier.
-		return append(out, s.ungrouped...)
-	}
-	return s.ungrouped
-}
-
 // groupAllows reports whether a group's model allow-list permits the model
 // (normalized match). An empty allow-list is unrestricted.
 func (s *snapshot) groupAllows(g config.ProviderGroup, norm string) bool {
@@ -358,100 +247,29 @@ func providerForModel(model string) (config.ProviderKind, bool) {
 	return "", false
 }
 
-// providerChain resolves the candidate chain for a provider-pinned model:
-// accounts of that provider ONLY, with the model's matching-group members
-// first (the group still expresses preference), then the rest of the
-// provider's accounts in global priority order.
-func (s *snapshot) providerChain(p config.ProviderKind, model string) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(id string) {
-		a, ok := s.accounts[id]
-		if !ok || seen[id] || a.provider != p {
-			return
-		}
-		seen[id] = true
-		out = append(out, id)
-	}
-	for _, id := range s.groupChain(model) {
-		add(id)
-	}
-	for _, id := range s.order {
-		add(id)
-	}
-	return out
-}
-
-// Pick resolves the best account for model (no session stickiness). If none
-// is eligible it returns a best-effort pick (over-threshold but not
-// hard-limited) or a synthesized GoUsageLimitError with retry-after =
-// earliest resetsAt across candidates.
-func (r *Router) Pick(model string) PickResult {
-	return r.PickForSession(model, "")
-}
-
-// PickForSession is Pick with a session id: an existing session stays on the
-// account that served it as long as that account is usable, even when it is
-// over the switch threshold (the threshold applies to new sessions only).
-// When a session has to move, or is new, eligible accounts in the same
-// provider/group tier are preferred by the one whose quota window resets
-// soonest.
-func (r *Router) PickForSession(model, session string) PickResult {
-	s := r.cur.Load()
-	if s.paused {
-		return PickResult{Error: synthesizedLimit(s, nil, "Routing is paused by the kill-switch.")}
-	}
-	candidates := r.Candidates(model)
-	if len(candidates) == 0 {
-		return PickResult{Error: synthesizedLimit(s, nil,
-			fmt.Sprintf("No account can serve model %q: no enabled account of its provider matches.", model))}
-	}
-	if session != "" {
-		if id, ok := r.stickyLookup(session); ok {
-			if a, exists := s.accounts[id]; exists && containsID(candidates, id) && r.softEligible(s, a) {
-				return PickResult{AccountID: id, GroupID: s.groupOf[id], BestEffort: !r.eligible(s, a)}
-			}
-			r.stickyDelete(session)
-		}
-	}
-	pr := r.pickNew(s, model, candidates)
-	if pr.AccountID != "" && session != "" {
-		r.stickySet(session, pr.AccountID)
-	}
-	return pr
-}
-
-func containsID(ids []string, id string) bool {
-	for _, x := range ids {
-		if x == id {
-			return true
-		}
-	}
-	return false
-}
-
-func (r *Router) stickyLookup(session string) (string, bool) {
+func (r *Router) stickyLookup(session, model string) (string, bool) {
 	r.stickyMu.Lock()
 	defer r.stickyMu.Unlock()
 	if r.sticky == nil {
 		return "", false
 	}
-	e, ok := r.sticky[session]
+	k := stickyKey{session, model}
+	e, ok := r.sticky[k]
 	if !ok {
 		return "", false
 	}
 	if time.Now().After(e.expires) {
-		delete(r.sticky, session)
+		delete(r.sticky, k)
 		return "", false
 	}
 	return e.accountID, true
 }
 
-func (r *Router) stickySet(session, accountID string) {
+func (r *Router) stickySet(session, model, accountID string) {
 	r.stickyMu.Lock()
 	defer r.stickyMu.Unlock()
 	if r.sticky == nil {
-		r.sticky = make(map[string]stickyEntry)
+		r.sticky = make(map[stickyKey]stickyEntry)
 	}
 	now := time.Now()
 	if len(r.sticky) >= maxStickyMap {
@@ -467,13 +285,7 @@ func (r *Router) stickySet(session, accountID string) {
 			}
 		}
 	}
-	r.sticky[session] = stickyEntry{accountID: accountID, expires: now.Add(stickyTTL)}
-}
-
-func (r *Router) stickyDelete(session string) {
-	r.stickyMu.Lock()
-	delete(r.sticky, session)
-	r.stickyMu.Unlock()
+	r.sticky[stickyKey{session, model}] = stickyEntry{accountID: accountID, expires: now.Add(stickyTTL)}
 }
 
 // resetAt is the earliest known reset across an account's quota windows. A
@@ -502,77 +314,6 @@ func soonerReset(candidate, current account) bool {
 	// Treat near-simultaneous resets (same poll batch) as a tie so explicit
 	// chain/order priority is kept.
 	return cur.Sub(c) > time.Minute
-}
-
-// pickNew is the selection used when a session has no usable sticky account:
-// strict eligible first, then best-effort. Within a tier the eligible account
-// whose window resets soonest wins (manual preferred keeps priority); ties
-// keep candidate order.
-func (r *Router) pickNew(s *snapshot, model string, candidates []string) PickResult {
-	tiers := [][]string{candidates}
-	if p, ok := providerForModel(model); ok {
-		var home, other []string
-		for _, id := range candidates {
-			if s.accounts[id].provider == p {
-				home = append(home, id)
-			} else {
-				other = append(other, id)
-			}
-		}
-		tiers = [][]string{home, other}
-	}
-	for _, tier := range tiers {
-		bestID := ""
-		if s.preferred != "" && len(tier) > 0 {
-			for _, id := range tier {
-				if id == s.preferred {
-					if a, ok := s.accounts[id]; ok && r.eligible(s, a) {
-						return PickResult{AccountID: id, GroupID: s.groupOf[id]}
-					}
-				}
-			}
-		}
-		// Pick the soonest-resetting account, but keep the provider of the
-		// first strict-eligible candidate ahead of other providers (reset
-		// times must not silently move traffic between providers).
-		var firstProvider config.ProviderKind
-		haveFirst := false
-		for _, id := range tier {
-			a := s.accounts[id]
-			if !r.eligible(s, a) {
-				continue
-			}
-			if !haveFirst {
-				firstProvider, haveFirst = a.provider, true
-			}
-			if a.provider != firstProvider {
-				continue
-			}
-			if bestID == "" || soonerReset(a, s.accounts[bestID]) {
-				bestID = id
-			}
-		}
-		if bestID == "" {
-			// No strict account of the first provider; allow the remaining
-			// providers' strict accounts in candidate order.
-			for _, id := range tier {
-				a := s.accounts[id]
-				if r.eligible(s, a) {
-					bestID = id
-					break
-				}
-			}
-		}
-		if bestID != "" {
-			return PickResult{AccountID: bestID, GroupID: s.groupOf[bestID]}
-		}
-		for _, id := range tier {
-			if r.softEligible(s, s.accounts[id]) {
-				return PickResult{AccountID: id, GroupID: s.groupOf[id], BestEffort: true}
-			}
-		}
-	}
-	return PickResult{Error: exhaustedError(s, model, candidates)}
 }
 
 // eligible is the strict rule: enabled, healthy, fresh data, every window below
@@ -725,8 +466,6 @@ func (r *Router) HealthyCount() int {
 	return n
 }
 
-// Snapshot exposes the current immutable snapshot (admin/UI).
-
 // NextAccount describes the account the router expects to serve the next
 // request (or why it cannot say). It is the server-side version of the web
 // UI's "Next request -> account" estimate for the phone app.
@@ -770,11 +509,11 @@ func nextFromPick(s *snapshot, pr PickResult) *NextAccount {
 // gets the same candidate order and pick the proxy would use.
 func (r *Router) Preview(model string) Preview {
 	s := r.cur.Load()
-	p := Preview{Model: model, Paused: s.paused, Threshold: s.threshold, Candidates: r.Candidates(model)}
-	if p.Candidates == nil {
-		p.Candidates = []string{}
-	}
 	pr := r.Pick(model)
+	p := Preview{Model: model, Paused: s.paused, Threshold: s.threshold, Candidates: pr.Candidates}
+	if len(p.Candidates) == 0 {
+		p.Candidates = append([]string{}, r.Candidates(model)...)
+	}
 	p.Next = nextFromPick(s, pr)
 	if p.Next == nil {
 		p.Error = pr.Error
@@ -782,10 +521,9 @@ func (r *Router) Preview(model string) Preview {
 	return p
 }
 
-// NextUnpinned reports the account expected to serve the next un-pinned
-// request, mirroring the flat preferred -> order -> all-accounts order (strict
-// eligible first, then best effort). With provider groups enabled the answer
-// depends on the model.
+// NextUnpinned reports the account expected to serve the next request of a new
+// session for a model without a rule of its own. With provider groups enabled
+// the answer depends on the model.
 func (r *Router) NextUnpinned() NextAccount {
 	s := r.cur.Load()
 	if s.paused {
@@ -796,35 +534,13 @@ func (r *Router) NextUnpinned() NextAccount {
 			return NextAccount{Note: "depends on the model (provider groups decide)", DependsOnModel: true}
 		}
 	}
-	seen := map[string]bool{}
-	var chain []string
-	add := func(id string) {
-		if _, ok := s.accounts[id]; ok && !seen[id] {
-			seen[id] = true
-			chain = append(chain, id)
-		}
-	}
-	if s.preferred != "" {
-		add(s.preferred)
-	}
-	for _, id := range s.order {
-		add(id)
-	}
-	for _, id := range chain {
-		if r.eligible(s, s.accounts[id]) {
-			n := nextFromPick(s, PickResult{AccountID: id})
-			return *n
-		}
-	}
-	for _, id := range chain {
-		if r.softEligible(s, s.accounts[id]) {
-			n := nextFromPick(s, PickResult{AccountID: id, BestEffort: true})
-			return *n
-		}
+	if next := nextFromPick(s, r.Pick("")); next != nil {
+		return *next
 	}
 	return NextAccount{Note: "no account can serve right now (all out of quota or benched)"}
 }
 
+// Snapshot exposes the current immutable snapshot (admin/UI).
 func (r *Router) Snapshot() Snapshot {
 	s := r.cur.Load()
 	return Snapshot{
