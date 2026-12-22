@@ -185,12 +185,11 @@ func accountWindows(a accounts.Account) []QuotaWindowView {
 		}
 		if v.Known && v.ResetsAt != "" {
 			if t, err := time.Parse(time.RFC3339, v.ResetsAt); err == nil {
-				if fc := usagepool.ForecastWindow(v.Percent, slot, t, time.Now()); fc.OK {
+				fc := usagepool.ForecastWindow(v.Percent, slot, t, time.Now())
+				if fc.OK {
 					v.FullAt = fc.FullAt.UTC().Format(time.RFC3339)
 				}
-				if fc := usagepool.ForecastWindow(v.Percent, slot, t, time.Now()); fc.RatePerHour > 0 {
-					v.RatePerHour = math.Round(fc.RatePerHour*10) / 10
-				}
+				v.RatePerHour = math.Round(fc.RatePerHour*10) / 10
 			}
 		}
 		out = append(out, v)
@@ -820,17 +819,20 @@ func (s *Server) toolResultAgingSnapshot() map[string]any {
 	return snap
 }
 
-// quotaForecast computes, from the current readings, when each window is
-// expected to reach 100% at the current pace and when every account with that
-// window is out. It is shared by /api/state, the phone API and the DSH quota
-// plugin so they agree.
+// quotaForecast computes, from the current readings, when each window is full
+// on every account that has it, and when no account can serve at all (the same
+// time on every window: any full window or a bench takes an account out). It is
+// shared by /api/state, the phone API and the DSH quota plugin so they agree.
 func quotaForecast(accts []accounts.Account, now time.Time) map[string]any {
 	var windows []usagepool.AccountWindows
 	for _, a := range accts {
-		windows = append(windows, usagepool.FromAccount(a, now))
+		if a.Enabled && !a.Invalid {
+			windows = append(windows, usagepool.Readings(a, now))
+		}
 	}
+	allOut, allOutUntil, out := usagepool.AllOutAt(windows, now)
 	m := usagepool.Pool(windows, now)
-	out := map[string]any{}
+	slots := map[string]any{}
 	for _, x := range []struct {
 		key  string
 		slot usagepool.Slot
@@ -843,13 +845,14 @@ func quotaForecast(accts []accounts.Account, now time.Time) map[string]any {
 		if !x.m.ResetsAt.IsZero() {
 			e["resetsAt"] = x.m.ResetsAt.UTC().Format(time.RFC3339)
 		}
-		if fc := usagepool.ForecastWindow(x.m.Percent, x.slot, x.m.ResetsAt, now); fc.OK {
-			e["fullAt"] = fc.FullAt.UTC().Format(time.RFC3339)
+		if at, ok := usagepool.PoolFullAt(windows, x.slot, now); ok {
+			e["fullAt"] = at.UTC().Format(time.RFC3339)
 		}
-		if all, ok := usagepool.AllOutAt(windows, x.slot, now); ok {
-			e["allOutAt"] = all.UTC().Format(time.RFC3339)
+		if out {
+			e["allOutAt"] = allOut.UTC().Format(time.RFC3339)
+			e["allOutUntil"] = allOutUntil.UTC().Format(time.RFC3339)
 		}
-		out[x.key] = e
+		slots[x.key] = e
 	}
-	return out
+	return slots
 }

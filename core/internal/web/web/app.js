@@ -1416,7 +1416,8 @@
         '<p>Add your first OpenCode Go or Command Code key, or a provider group, in the Accounts tab.</p></div>';
     }
 
-    html += '<div class="health-total" id="dash-health">' + healthLineHTML(d && d.health5m, 'All providers') + '</div>';
+    html += '<div class="health-total" id="dash-health">' + healthLineHTML(d && d.health5m, 'All providers') + '</div>' +
+      '<div class="health-total" id="dash-forecast">' + poolForecastHTML(d) + '</div>';
 
     // Provider group cards: aggregate quota across member accounts.
     var groups = (d && d.groups) || [];
@@ -1850,6 +1851,13 @@
       '<span class="health-dot" aria-hidden="true"></span><span class="health-text">' + escapeHtml(text) + '</span></div>';
   }
 
+  // poolForecastHTML is the dashboard's line about the whole pool.
+  function poolForecastHTML(d) {
+    var text = FMT.poolOut(d && d.quotaForecast, d && d.accounts);
+    return !text ? '' : '<div class="health-line health-amber" title="From the current pace of every account, its resets and its bench">' +
+      '<span class="health-dot" aria-hidden="true"></span><span class="health-text">' + escapeHtml(text) + '</span></div>';
+  }
+
   function accountSlot(cls, inner) {
     return '<div class="account-slot ' + cls + '"' + (inner ? '' : ' aria-hidden="true"') + '>' +
       (inner || '') + '</div>';
@@ -1976,10 +1984,10 @@
         reset = '<span class="win-reset" data-reset-at="' + escapeHtml(w.resetsAt) + '" title="' +
           escapeHtml(new Date(w.resetsAt).toLocaleString()) + '">' + escapeHtml(FMT.countdown(w.resetsAt)) + '</span>';
       }
-      if (w.fullAt) {
+      var full = FMT.fullAt(w);
+      if (full) {
         reset += ' <span class="win-full" title="At this pace the window reaches 100% at ' +
-          escapeHtml(new Date(w.fullAt).toLocaleString()) + '">\u00b7 full ~' +
-          escapeHtml(new Date(w.fullAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) + '</span>';
+          escapeHtml(new Date(w.fullAt).toLocaleString()) + '">\u00b7 full ~' + escapeHtml(full) + '</span>';
       }
       return '<div class="win-row"><div class="win-head"><span class="win-label">' + escapeHtml(w.label) +
         '</span><span class="win-val">' + escapeHtml(val) + amt + '</span></div>' +
@@ -2263,6 +2271,11 @@
     if (dh) {
       var dhh = healthLineHTML(d && d.health5m, 'All providers');
       if (dh._fp !== dhh) { dh._fp = dhh; dh.innerHTML = dhh; }
+    }
+    var df = $('#dash-forecast', viewEl);
+    if (df) {
+      var dfh = poolForecastHTML(d);
+      if (df._fp !== dfh) { df._fp = dfh; df.innerHTML = dfh; }
     }
     var grid = $('.account-grid', viewEl);
     var accs = (d && d.accounts) || [];

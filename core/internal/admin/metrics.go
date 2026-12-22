@@ -15,6 +15,7 @@ package admin
 import (
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -419,7 +420,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			if a.Enabled && (a.Invalid || a.CooldownUntil.After(now) || a.State == quota.StateRateLimited) {
 				in.Benched++
 			}
-			aw := usagepool.FromAccount(a, now)
+			aw := usagepool.Readings(a, now)
 			for slot, w := range aw.Windows {
 				if w.AllowanceUSD <= 0 {
 					continue
@@ -431,10 +432,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 				case usagepool.Monthly:
 					win = "monthly"
 				}
-				pct := w.UsedUSD / w.AllowanceUSD * 100
-				if pct > 100 {
-					pct = 100
-				}
+				pct := math.Round(min(w.UsedUSD/w.AllowanceUSD*100, 100)*10) / 10
 				in.QuotaPercents = append(in.QuotaPercents, metricsQuota{Account: name, Window: win, Percent: pct})
 			}
 		}

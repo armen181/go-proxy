@@ -182,3 +182,27 @@ func TestPoolIgnoresStaleResetTimes(t *testing.T) {
 		t.Fatalf("only stale resets: resetsAt = %v, want zero", onlyStale.ResetsAt)
 	}
 }
+
+// What was used stays what was used: a bench only says until when the
+// account serves nothing.
+func TestReadingsKeepTheRealUsageOfABenchedAccount(t *testing.T) {
+	now := time.Now()
+	a := accounts.Account{ID: "a", Enabled: true, CooldownUntil: now.Add(time.Minute), Quota: quota.Usage{
+		Monthly: quota.Window{Status: "ok", Percent: 10, ResetsAt: now.Add(100 * time.Hour), Allowance: 60},
+	}}
+	r := Readings(a, now)
+	if w := r.Windows[Monthly]; w.UsedUSD != 6 || w.Limited || !r.BenchedUntil.Equal(a.CooldownUntil) {
+		t.Fatalf("readings = %+v, want $6 used and the bench's end", r)
+	}
+	if m := Pool([]AccountWindows{r}, now).Monthly; m.Percent != 10 || !m.Limited {
+		t.Fatalf("pool = %+v, want 10 %% and no account that can serve", m)
+	}
+	a.CooldownUntil = now.Add(-time.Second)
+	if r := Readings(a, now); !r.BenchedUntil.IsZero() {
+		t.Fatalf("an ended bench is still reported: %+v", r)
+	}
+	a.Enabled = false
+	if r := Readings(a, now); len(r.Windows) != 0 {
+		t.Fatalf("a disabled account has readings: %+v", r)
+	}
+}

@@ -2,10 +2,15 @@ package admin
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/store"
 )
 
@@ -321,5 +326,25 @@ func TestMetricsHonestGaugesAndFirstToken(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q:\n%s", want, text)
 		}
+	}
+}
+
+// metricsBody scrapes the server like Prometheus does.
+func metricsBody(t *testing.T, srv *Server) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	srv.handleMetrics(rec, httptest.NewRequest(http.MethodGet, "/api/metrics", nil))
+	return rec.Body.String()
+}
+
+// A rate limit of 30 seconds used to show every window of the account as 100 %.
+func TestMetricsQuotaPercentIsTheRealReading(t *testing.T) {
+	reg := accounts.NewRegistry(nil, nil)
+	reg.ApplyConfig(&config.Config{Accounts: []config.Account{{ID: "a1", Name: "Work", Key: "sk-test-1", Enabled: true}}})
+	reg.ApplyUsage("a1", quota.Usage{Rolling: quota.Window{Status: "ok", Percent: 20, ResetsAt: time.Now().Add(time.Hour)}})
+	reg.MarkCooldown("a1", time.Now().Add(30*time.Second), "")
+	body := metricsBody(t, New(Options{Registry: reg}))
+	if line, _ := metricsLine(body, "goproxy_account_quota_percent", `account="Work",window="rolling"`); !strings.HasSuffix(line, " 20") {
+		t.Fatalf("quota line = %q, want 20:\n%s", line, body)
 	}
 }

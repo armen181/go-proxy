@@ -94,6 +94,27 @@
     return day + ' ' + hm;
   }
 
+  // fmtFullAt: when a usage window is full at the pace so far, '' when it is
+  // full already or that is not expected before its reset.
+  function fmtFullAt(w, now) {
+    var t = Date.parse((w && w.fullAt) || '');
+    return w && w.percent < 100 && t > (now || Date.now()) ? fmtClock(w.fullAt, now) : '';
+  }
+
+  // fmtPoolOut: when no account can serve any more, from /api/state
+  // quotaForecast; '' when that is not expected, or with fewer than two
+  // accounts in use (the account's own card says it then).
+  function fmtPoolOut(forecast, accounts, now) {
+    var n = now || Date.now();
+    var f = forecast || {};
+    var w = f.rolling || f.weekly || f.monthly || {};
+    var used = (accounts || []).filter(function (a) { return a.enabled && !a.invalid; });
+    if (used.length < 2 || !w.allOutAt || !(Date.parse(w.allOutUntil) > n)) return '';
+    var until = fmtClock(w.allOutUntil, now);
+    if (Date.parse(w.allOutAt) <= n) return 'All accounts are out until ' + until;
+    return 'At this pace all accounts are out at about ' + fmtClock(w.allOutAt, now) + ', until ' + until;
+  }
+
   // quotaLevel(percent, status) → 'low' | 'warn' | 'high':
   //   < 80 green · 80–98 amber · ≥98 or rate-limited red.
   function quotaLevel(percent, status) {
@@ -140,6 +161,8 @@
     latency: fmtLatency,
     countdown: fmtCountdown,
     clock: fmtClock,
+    fullAt: fmtFullAt,
+    poolOut: fmtPoolOut,
     quotaLevel: quotaLevel,
     windowLabel: windowLabel,
     windowAllowance: windowAllowance,

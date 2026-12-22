@@ -4769,8 +4769,8 @@
                                 "resetsAt": {"type": "string", "format": "date-time"},
                                 "known": {"type": "boolean"},
                                 "status": {"type": "string"},
-                                "fullAt": {"type": "string", "format": "date-time", "description": "When the window reaches 100 % at the pace so far; absent when it does not before its reset"},
-                                "ratePerHour": {"type": "number", "description": "Percent used per hour so far"},
+                                "fullAt": {"type": "string", "format": "date-time", "description": "When the window reaches 100 % at the pace so far; absent when it does not before its reset, or when less than a tenth of the window is over"},
+                                "ratePerHour": {"type": "number", "description": "Percent used per hour so far; absent while less than a tenth of the window is over"},
                                 "goproxyCredits": {"type": "number", "description": "Open-Design: plan credits of the requests GoProxy sent in this window (its own count, at most a minute old)"},
                                 "goproxyListUsd": {"type": "number", "description": "Open-Design: their list price in USD"}
                               }
@@ -4791,6 +4791,21 @@
                           }
                         },
                         "description": "One provider account (OpenCode Go, Command Code GOAT, Open-Design)."
+                      }
+                    },
+                    "quotaForecast": {
+                      "type": "object",
+                      "description": "The pool of enabled accounts, per window (rolling | weekly | monthly; a window no account has is absent). It uses the real readings: a benched account counts as not usable until cooldownUntil, not as 100 % used.",
+                      "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                          "percent": {"type": "number", "description": "Used share of the accounts' summed allowance"},
+                          "limited": {"type": "boolean", "description": "Every account with this window is full or benched"},
+                          "resetsAt": {"type": "string", "format": "date-time", "description": "The next reset of this window on any account"},
+                          "fullAt": {"type": "string", "format": "date-time", "description": "When this window is full on every account that has it, at the pace so far; absent when that is not expected"},
+                          "allOutAt": {"type": "string", "format": "date-time", "description": "When no account can serve any more, whichever windows or benches cause it (the same on every window); absent when that is not expected"},
+                          "allOutUntil": {"type": "string", "format": "date-time", "description": "When the first account is back after allOutAt"}
+                        }
                       }
                     },
                     "health5m": {
