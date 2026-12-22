@@ -251,7 +251,13 @@ type Store struct {
 	stateEvery      time.Duration
 	// errorsClearedAt is the "Clear errors" mark in Unix nanoseconds (0 = none).
 	errorsClearedAt atomic.Int64
+	// recent is a small in-memory ring of the newest request records (newest
+	// first), so /api/state can read them without re-scanning requests.log.
+	recentMu sync.RWMutex
+	recent   []RequestRecord
 }
+
+const recentRingMax = 1000
 
 // DefaultBodiesRetention is how long captured request bodies are kept unless
 // settings.bodiesRetentionHours says otherwise (24 h).
@@ -291,7 +297,11 @@ func New(dataDir string) (*Store, error) {
 		_ = bodies.Close()
 		return nil, err
 	}
-	return &Store{Log: reqLog, Bodies: bodies, Ledger: ledger, Hours: hours, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention, stateEvery: normalStateEvery}, nil
+	st := &Store{Log: reqLog, Bodies: bodies, Ledger: ledger, Hours: hours, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention, stateEvery: normalStateEvery}
+	if recs, rerr := reqLog.Recent(recentRingMax); rerr == nil {
+		st.recent = recs
+	}
+	return st, nil
 }
 
 // openLedgerSeeded opens the durable usage ledger. When the ledger file does
@@ -327,6 +337,44 @@ func openLedgerSeeded(path string, reqLog *RequestLog) (*UsageLedger, error) {
 		}
 	}
 	return ledger, nil
+}
+
+// Recent returns up to n newest request records from the in-memory ring. With
+// n == 0 (or a request larger than the ring) it falls back to the log.
+func (s *Store) Recent(n int) ([]RequestRecord, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if n <= 0 {
+		if s.Log == nil {
+			return nil, nil
+		}
+		return s.Log.Recent(n)
+	}
+	s.recentMu.RLock()
+	if n <= recentRingMax && len(s.recent) > 0 {
+		k := n
+		if k > len(s.recent) {
+			k = len(s.recent)
+		}
+		out := append([]RequestRecord(nil), s.recent[:k]...)
+		s.recentMu.RUnlock()
+		return out, nil
+	}
+	s.recentMu.RUnlock()
+	if s.Log == nil {
+		return nil, nil
+	}
+	return s.Log.Recent(n)
+}
+
+func (s *Store) pushRecent(rec RequestRecord) {
+	s.recentMu.Lock()
+	s.recent = append([]RequestRecord{rec}, s.recent...)
+	if len(s.recent) > recentRingMax {
+		s.recent = s.recent[:recentRingMax]
+	}
+	s.recentMu.Unlock()
 }
 
 // Close flushes the ledger and any pending state snapshot, then closes both

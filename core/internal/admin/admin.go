@@ -6,6 +6,7 @@
 package admin
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -159,7 +161,7 @@ func New(opts Options) *Server {
 		opts.Logger = log.Default()
 	}
 	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore()}
-	s.handler = netguard.Guard(s.routes(), netguard.AllowLocal(s.allowedHosts))
+	s.handler = netguard.Guard(gzipJSON(s.routes()), netguard.AllowLocal(s.allowedHosts))
 	// A new opencode sign-in is announced on the event bus (SSE) so the admin
 	// UI can offer to approve it.
 	if s.opts.Devices != nil && s.opts.Bus != nil {
@@ -180,6 +182,67 @@ func New(opts Options) *Server {
 
 // Handler returns the http.Handler (used by httptest and the daemon).
 func (s *Server) Handler() http.Handler { return s.handler }
+
+// gzipJSON compresses JSON API responses when the client accepts gzip. SSE
+// streams, metrics text and other content types are left untouched.
+func gzipJSON(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &adminGzipWriter{ResponseWriter: w}
+		defer func() {
+			if gw.gz != nil {
+				_ = gw.gz.Close()
+			}
+		}()
+		next.ServeHTTP(gw, r)
+	})
+}
+
+type adminGzipWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+	gz          *gzip.Writer
+}
+
+func (g *adminGzipWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	if code == http.StatusOK && strings.HasPrefix(g.Header().Get("Content-Type"), "application/json") &&
+		g.Header().Get("Content-Encoding") == "" {
+		g.Header().Set("Content-Encoding", "gzip")
+		g.Header().Add("Vary", "Accept-Encoding")
+		g.Header().Del("Content-Length")
+		g.gz = gzip.NewWriter(g.ResponseWriter)
+	}
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *adminGzipWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		if g.Header().Get("Content-Type") == "" {
+			g.Header().Set("Content-Type", "application/octet-stream")
+		}
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.gz != nil {
+		return g.gz.Write(p)
+	}
+	return g.ResponseWriter.Write(p)
+}
+
+func (g *adminGzipWriter) Flush() {
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
 
 // allowedHosts returns the live settings' extra Host/Origin names for netguard.
 func (s *Server) allowedHosts() []string {

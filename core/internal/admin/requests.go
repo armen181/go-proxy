@@ -12,10 +12,10 @@ import (
 )
 
 func (s *Server) recentRequests(n int) []store.RequestRecord {
-	if s.opts.Store == nil || s.opts.Store.Log == nil {
+	if s.opts.Store == nil {
 		return nil
 	}
-	recs, err := s.opts.Store.Log.Recent(n)
+	recs, err := s.opts.Store.Recent(n)
 	if err != nil {
 		s.log.Printf("admin: read request log: %v", err)
 		return nil

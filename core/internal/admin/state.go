@@ -2,6 +2,9 @@ package admin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"time"
 
@@ -18,7 +21,35 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := s.buildState(showKeys)
-	writeJSON(w, http.StatusOK, state)
+	if showKeys { // never cache a response with raw keys
+		writeJSON(w, http.StatusOK, state)
+		return
+	}
+	// ETag over the snapshot without its timestamp: repeated /api/state polls
+	// while nothing changed can answer 304 instead of re-sending catalogs and
+	// the request history.
+	stamp := state["time"]
+	delete(state, "time")
+	hashInput, err := json.Marshal(state)
+	state["time"] = stamp
+	if err == nil {
+		sum := sha256.Sum256(hashInput)
+		etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, no-cache")
+		if inm := r.Header.Get("If-None-Match"); inm != "" && inm == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		writeJSON(w, http.StatusOK, state)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 // PriceView is the admin wire shape of one model's price row (Section 12 of

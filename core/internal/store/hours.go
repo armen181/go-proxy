@@ -453,6 +453,7 @@ func (s *Store) RecordRequest(rec RequestRecord) error {
 	if s.Log != nil {
 		err = s.Log.Append(rec)
 	}
+	s.pushRecent(rec)
 	s.Ledger.Add(rec)
 	s.Hours.add(rec)
 	return err
