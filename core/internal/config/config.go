@@ -19,10 +19,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/atomicfile"
 )
 
 const (
@@ -586,9 +589,13 @@ type SSHIdentity struct {
 
 // Config is the full on-disk configuration.
 type Config struct {
-	Version  int       `json:"version"`
-	Accounts []Account `json:"accounts"`
-	Users    []User    `json:"users,omitempty"`
+	Version int `json:"version"`
+	// WrittenBy is the GoProxy version that last wrote this file. An older
+	// binary warns when it loads a newer file (its save can drop fields the
+	// newer binary knew about).
+	WrittenBy string    `json:"writtenBy,omitempty"`
+	Accounts  []Account `json:"accounts"`
+	Users     []User    `json:"users,omitempty"`
 	// APITokens are the per-device admin API credentials (phone app). Stored
 	// as SHA-256 hashes only; kept on Config (not Settings) so the settings
 	// PUT round-trip can never wipe them.
@@ -867,6 +874,7 @@ func (c *Config) Normalize() *Config {
 		keptRules = append(keptRules, r)
 	}
 	c.Routing = keptRules
+	c.WrittenBy = ""
 	return c
 }
 
@@ -1227,6 +1235,32 @@ func containsString(xs []string, s string) bool {
 // Save writes the config to path. If password is non-empty the payload is
 // encrypted with AES-256-GCM (key = Argon2id(password, random salt));
 // otherwise it is stored as plain JSON.
+// BuildVersion is the running GoProxy version, set by main so Save can stamp
+// WrittenBy and Load can warn about a config from a newer build.
+var BuildVersion = "dev"
+
+// versionNewer reports whether a is a newer release than b (numeric parts
+// compared; any unparsable or missing version counts as not newer).
+func versionNewer(a, b string) bool {
+	if a == "" || b == "" || b == "dev" || a == b {
+		return false
+	}
+	pa, pb := strings.Split(strings.TrimPrefix(a, "v"), "."), strings.Split(strings.TrimPrefix(b, "v"), ".")
+	for i := 0; i < 3; i++ {
+		na, nb := 0, 0
+		if i < len(pa) {
+			_, _ = fmt.Sscanf(pa[i], "%d", &na)
+		}
+		if i < len(pb) {
+			_, _ = fmt.Sscanf(pb[i], "%d", &nb)
+		}
+		if na != nb {
+			return na > nb
+		}
+	}
+	return false
+}
+
 func (c *Config) Save(path, password string) error {
 	// Saves are serialized process-wide: concurrent callers (admin API, poller,
 	// daemon startup) must never interleave their temp files or renames.
@@ -1236,7 +1270,9 @@ func (c *Config) Save(path, password string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	data, err := Marshal(c, password)
+	snap := *c
+	snap.WrittenBy = BuildVersion
+	data, err := Marshal(&snap, password)
 	if err != nil {
 		return err
 	}
@@ -1262,11 +1298,13 @@ func (c *Config) Save(path, password string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	// Best-effort backup of the previous file (the last good copy).
+	// Keep the previous file as .bak and as a timestamped snapshot (last 5),
+	// so a wrong save or an older binary cannot destroy the only good copy.
 	if prev, err := os.ReadFile(path); err == nil {
-		if err := os.WriteFile(path+".bak", prev, 0o600); err == nil {
-			_ = os.Chmod(path+".bak", 0o600)
-		}
+		_ = atomicfile.WriteFile(path+".bak", prev, 0o600)
+		stamp := time.Now().UTC().Format("20060102-150405.000000000")
+		_ = atomicfile.WriteFile(path+".bak-"+stamp, prev, 0o600)
+		pruneConfigBackups(path)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
@@ -1279,10 +1317,25 @@ func (c *Config) Save(path, password string) error {
 	return nil
 }
 
+// pruneConfigBackups keeps the five newest timestamped config snapshots.
+func pruneConfigBackups(path string) {
+	matches, _ := filepath.Glob(path + ".bak-*")
+	if len(matches) <= 5 {
+		return
+	}
+	sort.Strings(matches)
+	for _, old := range matches[:len(matches)-5] {
+		_ = os.Remove(old)
+	}
+}
+
 // saveMu serializes Config.Save for the whole process.
 var saveMu sync.Mutex
 
 // Load reads the config at path. See Save for the plaintext/encrypted modes.
+// A corrupt file is kept aside and the last good .bak is loaded when it
+// parses; a wrong password or tampered envelope is reported without touching
+// the file.
 func Load(path, password string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1290,7 +1343,29 @@ func Load(path, password string) (*Config, error) {
 	}
 	var cfg Config
 	if err := Unmarshal(data, password, &cfg); err != nil {
+		if strings.Contains(err.Error(), "decrypt failed") || strings.Contains(err.Error(), "no password was provided") ||
+			strings.Contains(err.Error(), "not encrypted but a password was provided") {
+			return nil, err
+		}
+		// Corrupt plaintext/JSON: keep it aside, then try the backup.
+		aside := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+		if rerr := os.Rename(path, aside); rerr == nil {
+			log.Printf("config: %s is corrupt (%v); kept as %s", path, err, aside)
+		} else {
+			log.Printf("config: %s is corrupt (%v); could not move it aside: %v", path, err, rerr)
+		}
+		if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
+			var bcfg Config
+			if uerr := Unmarshal(bak, password, &bcfg); uerr == nil {
+				log.Printf("config: loaded %s.bak instead", path)
+				return bcfg.Normalize(), nil
+			}
+		}
 		return nil, err
+	}
+	if versionNewer(cfg.WrittenBy, BuildVersion) {
+		log.Printf("WARN config was written by newer GoProxy %s (this is %s); saving with this build may drop fields it does not know",
+			cfg.WrittenBy, BuildVersion)
 	}
 	return cfg.Normalize(), nil
 }

@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/atomicfile"
+
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 )
@@ -481,11 +483,8 @@ func (s *Store) SaveState(snap StateSnapshot) error {
 // now on disk.
 func (s *Store) writeStateFileLocked(data, key []byte) error {
 	path := filepath.Join(s.dataDir, "state.json")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	_ = atomicfile.Backup(path)
+	if err := atomicfile.WriteFile(path, data, 0o600); err != nil {
 		return err
 	}
 	s.stateKey = key
@@ -510,7 +509,8 @@ func stateKeyOf(snap StateSnapshot) []byte {
 // LoadState reads the last-known state.json (empty snapshot when absent).
 func (s *Store) LoadState() (StateSnapshot, error) {
 	var snap StateSnapshot
-	data, err := os.ReadFile(filepath.Join(s.dataDir, "state.json"))
+	path := filepath.Join(s.dataDir, "state.json")
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return snap, nil
@@ -518,7 +518,24 @@ func (s *Store) LoadState() (StateSnapshot, error) {
 		return snap, err
 	}
 	if err := json.Unmarshal(data, &snap); err != nil {
-		return snap, fmt.Errorf("corrupt state.json: %w", err)
+		// Keep the corrupt file for inspection and try the last good copy.
+		aside := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+		if rerr := os.Rename(path, aside); rerr == nil {
+			log.Printf("WARN store: state.json is corrupt (%v); kept as %s", err, aside)
+		} else {
+			log.Printf("WARN store: state.json is corrupt (%v); could not move it aside: %v", err, rerr)
+		}
+		if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
+			var bsnap StateSnapshot
+			if uerr := json.Unmarshal(bak, &bsnap); uerr == nil {
+				log.Printf("WARN store: loaded state.json.bak instead")
+				snap = bsnap
+			} else {
+				return snap, fmt.Errorf("corrupt state.json: %w", err)
+			}
+		} else {
+			return snap, fmt.Errorf("corrupt state.json: %w", err)
+		}
 	}
 	s.mu.Lock()
 	s.stateKey = stateKeyOf(snap)

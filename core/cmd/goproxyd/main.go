@@ -146,6 +146,7 @@ func run() error {
 		*dataDir = filepath.Dir(*configPath)
 	}
 
+	config.BuildVersion = Version
 	// Config: load or create. Permissions first, so the config dir is 0700
 	// before any secret is written into it. A failure here is a warning only.
 	if err := checkDataDirPerms(*dataDir, log.Printf); err != nil {
@@ -295,7 +296,9 @@ func run() error {
 	})
 
 	// Restore last-known state so the dashboard is correct before first poll.
-	if snap, err := st.LoadState(); err == nil {
+	if snap, err := st.LoadState(); err != nil {
+		log.Printf("WARN state: %v; starting from an empty snapshot", err)
+	} else {
 		restoreAccountState(reg, snap)
 		st.SetErrorsClearedAt(snap.ErrorsClearedAt)
 	}
@@ -313,8 +316,12 @@ func run() error {
 		return cfg.Settings.PeakHours != nil && cfg.Settings.PeakHours.PauseNewSessions
 	})
 	sessionStop := make(chan struct{})
-	defer close(sessionStop)
-	go sessionReg.RunFlusher(sessionStop, 5*time.Second)
+	sessionDone := make(chan struct{})
+	go func() { defer close(sessionDone); sessionReg.RunFlusher(sessionStop, 5*time.Second) }()
+	defer func() {
+		close(sessionStop)
+		<-sessionDone // wait for the final sessions flush before exit
+	}()
 	peakSchedule := func() peak.Schedule { return peak.FromSettings(live.Get().Settings.PeakHours) }
 
 	saveConfig := func() error {

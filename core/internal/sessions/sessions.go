@@ -8,14 +8,16 @@ package sessions
 
 import (
 	"encoding/json"
+	"log"
 	"os"
-	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/goproxy/goproxy-core/internal/atomicfile"
 	"github.com/goproxy/goproxy-core/internal/peak"
 )
 
@@ -129,15 +131,28 @@ func (r *Registry) SetDefaultPause(f func() bool) {
 func New(path string) *Registry {
 	r := &Registry{path: path, sessions: map[string]*session{}}
 	if path != "" {
-		if b, err := os.ReadFile(path); err == nil {
-			var saved []View
-			if json.Unmarshal(b, &saved) == nil {
-				for _, v := range saved {
-					if v.ID != "" {
-						s := &session{View: v}
-						r.sessions[v.ID] = s
-					}
+		b, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			log.Printf("WARN sessions: %v", err)
+		}
+		var saved []View
+		if len(b) > 0 && json.Unmarshal(b, &saved) != nil {
+			aside := path + ".corrupt-" + strconv.FormatInt(time.Now().Unix(), 10)
+			if rerr := os.Rename(path, aside); rerr == nil {
+				log.Printf("WARN sessions: %s is corrupt; kept as %s", path, aside)
+			} else {
+				log.Printf("WARN sessions: %s is corrupt and could not be moved aside: %v", path, rerr)
+			}
+			if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
+				if json.Unmarshal(bak, &saved) == nil {
+					log.Printf("WARN sessions: loaded %s.bak instead", path)
 				}
+			}
+		}
+		for _, v := range saved {
+			if v.ID != "" {
+				s := &session{View: v}
+				r.sessions[v.ID] = s
 			}
 		}
 	}
@@ -393,24 +408,8 @@ func (r *Registry) Flush() error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(r.path), ".sessions-*.tmp")
-	if err != nil {
-		return err
-	}
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmp.Name())
-		return err
-	}
-	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
-		_ = os.Remove(tmp.Name())
-		return err
-	}
-	return os.Rename(tmp.Name(), r.path)
+	_ = atomicfile.Backup(r.path)
+	return atomicfile.WriteFile(r.path, b, 0o600)
 }
 
 // RunFlusher flushes every interval until stop is closed, and once more at
