@@ -291,7 +291,8 @@ seconds. The token is never accepted in the URL as `?token=...` (see
 "Authenticate" above).
 
 Event types: `state`, `request.done`, `quota.updated`, `account.state`
-(with `prevState` when the account's previous state is known), `route.changed`,
+(with `prevState` when the account's previous state is known, and `until` when
+it is benched until a known reset time), `route.changed`,
 `config.changed`, `models.refreshed`, `group.changed`, `all.limited`,
 `cache.blocked`, `opencode.signin.pending` (with `userCode` and `ip`),
 `machine.updated` (with `machineId`) and `machine.job` (with `machineId`,

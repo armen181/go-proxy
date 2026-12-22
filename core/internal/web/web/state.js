@@ -102,6 +102,27 @@
   // notify toasts (throttled) — wired in by app.js so state.js stays UI-free.
   state.toast = function () {};
 
+  // accountLabel resolves an account id to its display name for toasts.
+  function accountLabel(id) {
+    var list = (state.data && state.data.accounts) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) return list[i].name || id || '?';
+    }
+    return id || '?';
+  }
+
+  // nextText is the "next: HH:MM" part of an account toast.
+  function nextText(ev) {
+    if (ev && ev.until) {
+      var d = new Date(ev.until);
+      if (isFinite(d.getTime())) return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+    var msg = ev && ev.message ? String(ev.message) : '';
+    var at = msg.indexOf('until ');
+    if (at >= 0) return msg.slice(at + 6);
+    return '';
+  }
+
   function onEvent(type, raw) {
     var ev;
     try { ev = JSON.parse(raw); } catch (e) { ev = null; }
@@ -150,11 +171,18 @@
         scheduleRefresh('full');
         break;
       case 'account.state':
-        // Toast on rate-limited / invalid transitions (avoid spamming:
-        // only when the state actually changes).
+        // Info toast on rate-limited / invalid transitions (avoid spamming:
+        // only when the state actually changes). Errors are reserved for
+        // all.limited, when nothing can serve.
         if (ev && ev.state && ev.state !== ev.prevState &&
             (ev.state === 'rate-limited' || ev.state === 'invalid')) {
-          state.toast('GoProxy: account limited — ' + (ev.accountId || '?'), 'error');
+          var name = accountLabel(ev.accountId);
+          if (ev.state === 'invalid') {
+            state.toast(name + ': account key rejected', 'info');
+          } else {
+            var next = nextText(ev);
+            state.toast(name + ' limited' + (next ? ' \u00b7 next: ' + next : ''), 'info');
+          }
         }
         scheduleRefresh('live');
         break;

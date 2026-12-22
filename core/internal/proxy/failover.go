@@ -363,6 +363,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// never sees the limit while another account can serve it.
 		if kind := v.Limit; kind != upstream.LimitNone {
 			until := benchUntil(uerr, acct, kind, time.Now())
+			prevState := acct.State
 			reason := "rate limited"
 			var limitName quota.WindowName
 			if kind == upstream.LimitQuota {
@@ -376,6 +377,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if s.opts.Bus != nil {
 				s.opts.Bus.Publish(Event{
 					Type: EventAccountState, AccountID: acctID, State: "rate-limited",
+					PrevState: string(prevState), Until: until,
 					Message: fmt.Sprintf("%s: benched until %s", reason, until.UTC().Format(time.RFC3339)),
 				})
 			}
@@ -399,11 +401,13 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			responseIDs(resp), time.Since(sent).Seconds(), requestShape(sendBody))
 		switch {
 		case v.Auth:
+			prevState := acct.State
 			s.opts.Accounts.MarkInvalid(acctID, uerr.Message)
 			if s.opts.Bus != nil {
 				s.opts.Bus.Publish(Event{
 					Type: EventAccountState, AccountID: acctID, State: "invalid",
-					Message: "AuthError: account key rejected by upstream",
+					PrevState: string(prevState),
+					Message:   "AuthError: account key rejected by upstream",
 				})
 			}
 			if hasMore(i) {
@@ -488,10 +492,15 @@ func (s *Server) harvestRateLimits(acctID string, h http.Header) {
 	}
 	// Empty window name: a transient cooldown. A per-minute counter must not
 	// mark the 5-hour window (or any window) exhausted; the poll decides that.
+	prevState := quota.StateUnknown
+	if a, ok := s.opts.Accounts.Get(acctID); ok {
+		prevState = a.State
+	}
 	s.opts.Accounts.MarkCooldown(acctID, info.Reset, "")
 	if s.opts.Bus != nil {
 		s.opts.Bus.Publish(Event{
 			Type: EventAccountState, AccountID: acctID, State: "rate-limited",
+			PrevState: string(prevState), Until: info.Reset,
 			Message: "rate-limit headers: cooldown until " + info.Reset.UTC().Format(time.RFC3339),
 		})
 	}

@@ -770,13 +770,24 @@
   // ------------------------------------------------------------------
   // Sessions: opencode sessions of the last 25 hours + "Pause in peak hours"
   // ------------------------------------------------------------------
-  var sessState = { data: null, timer: null, inflight: null, lastFetch: 0, open: {}, edit: null, expanded: {} };
+  var sessState = { data: null, error: '', timer: null, inflight: null, lastFetch: 0, open: {}, edit: null, expanded: {} };
+
+  function sessionsLoadError(e) {
+    if (!e || !e.status) return 'GoProxy is unreachable. Check that the daemon is running.';
+    var d = e.data;
+    if (d && d.error) return typeof d.error === 'string' ? d.error : (d.error.message || 'error');
+    return e.message || ('HTTP ' + e.status);
+  }
 
   function fetchSessions() {
     if (sessState.inflight) return sessState.inflight;
     sessState.inflight = api.get('/api/sessions', { quiet: true }).then(function (d) {
       sessState.data = d;
+      sessState.error = '';
       sessState.lastFetch = Date.now();
+    }).catch(function (e) {
+      sessState.error = sessionsLoadError(e);
+      throw e;
     }).finally(function () { sessState.inflight = null; });
     return sessState.inflight;
   }
@@ -794,7 +805,7 @@
   // patchSessions refreshes the list in place (throttled for live events).
   function patchSessions(force) {
     if (!force && Date.now() - sessState.lastFetch < 3000) return true;
-    fetchSessions().then(paintSessions).catch(function () {});
+    fetchSessions().then(paintSessions).catch(function () { paintSessions(true); });
     return true;
   }
 
@@ -802,17 +813,26 @@
     var el = $('#sess-body', viewEl);
     if (!el || CURRENT_VIEW !== 'sessions') return;
     if (sessState.edit && !force) return; // an hours editor is open
-    var html = sessionsBodyHTML(sessState.data);
+    var html = sessionsContentHTML();
     if (el._fp !== html) { el._fp = html; el.innerHTML = html; }
+  }
+
+  function sessionsContentHTML() {
+    if (sessState.data) return sessionsBodyHTML(sessState.data);
+    if (sessState.error) {
+      return '<div class="error-state"><div class="error-icon">' + icon('alert', 26) + '</div>' +
+        '<h3>Could not load sessions</h3><p>' + escapeHtml(sessState.error) + '</p>' +
+        '<button class="btn btn-secondary btn-sm" data-action="sess-retry">Retry</button></div>';
+    }
+    return '<div class="empty-state"><div class="empty-icon">' + icon('clock', 28) + '</div><h3>Loading sessions\u2026</h3></div>';
   }
 
   function renderSessionsView() {
     viewEl.innerHTML = '<div class="view-header"><div><h2>Sessions</h2>' +
       '<p class="view-sub">opencode sessions that used GoProxy in the last 25 hours</p></div></div>' +
-      '<div id="sess-body">' + (sessState.data ? sessionsBodyHTML(sessState.data) :
-        '<div class="empty-state"><div class="empty-icon">' + icon('clock', 28) + '</div><h3>Loading sessions…</h3></div>') + '</div>';
+      '<div id="sess-body">' + sessionsContentHTML() + '</div>';
     startSessionsRefresh();
-    fetchSessions().then(paintSessions).catch(function () {});
+    fetchSessions().then(paintSessions).catch(function () { paintSessions(true); });
   }
 
   function timeAgo(iso) {
@@ -1069,6 +1089,16 @@
     sessState.expanded[sid] = !sessState.expanded[sid];
     readHoursEditor();
     paintSessions(true);
+  });
+
+  document.addEventListener('click', function (e) {
+    var el = e.target.closest && e.target.closest('[data-action="sess-retry"]');
+    if (!el) return;
+    e.preventDefault();
+    el.disabled = true;
+    sessState.error = '';
+    el.textContent = 'Retrying\u2026';
+    fetchSessions().then(function () { paintSessions(true); }).catch(function () { paintSessions(true); });
   });
 
   document.addEventListener('click', function (e) {

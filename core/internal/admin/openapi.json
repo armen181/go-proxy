@@ -9423,7 +9423,7 @@
       },
       {
         "type": "account.state",
-        "payload": "{type, time, accountId, state, prevState}",
+        "payload": "{type, time, accountId, state, prevState, until?, message?}",
         "when": "An account changed state (ok, rate-limited, invalid, ...)"
       },
       {
