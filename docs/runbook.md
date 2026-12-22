@@ -14,8 +14,15 @@ appindicator shim, which `goproxy.sh` creates for you.
 
 ```bash
 ./goproxy.sh build            # go vet + go build; builds the tray too when gtk+-3.0 is present
-make check                    # gofmt check, go vet, golangci-lint, race tests, docs check
+make check                    # gofmt check, go vet, golangci-lint, race tests, docs check, web JS checks
 ```
+
+CI (`.github/workflows/ci.yml`) runs on every branch push and pull request,
+with actions pinned by commit SHA, Go read from `core/go.mod`, a pinned
+`govulncheck`, and Dependabot weekly for Go, actions, Docker and the DSH plugin.
+The `main`/`master` branch ruleset (require the checks job and a review before
+merge) is a repository setting under Settings → Rules; it is not stored in the
+tree.
 
 `make check` sets `PKG_CONFIG_PATH` and `CGO_CFLAGS` for the tray package
 (`TRAY_ENV` in the Makefile). Running `go test ./...` by hand without those
