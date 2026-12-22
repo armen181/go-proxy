@@ -194,6 +194,7 @@ type PushSettings struct {
 	GotifyToken string `json:"gotifyToken,omitempty"`
 	WebhookURL  string `json:"webhookUrl,omitempty"`
 	WaitMinutes int    `json:"waitMinutes,omitempty"`
+	SkipJobs    bool   `json:"skipJobs,omitempty"` // no push when a Remote PC job ends (the bell still lists it)
 }
 
 // PushEnabled reports whether any outbound push channel is configured.

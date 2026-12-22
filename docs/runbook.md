@@ -743,6 +743,27 @@ limit that resets later than that, for example a weekly window, is answered at
 once with the reset time. The kill switch never waits. The time a request waited
 is left out of the first-token time in Statistics and on the dashboard.
 
+## 4a2. Notifications
+
+The bell in the web UI lists the last 50 alerts since the start
+(`GET /api/events/history`). With a channel set in **Settings → Phone
+notifications** (ntfy, Gotify or a webhook) each of them is also sent there. An
+alert is something to act on or to wait for:
+
+| Alert | When |
+|---|---|
+| Account key rejected | the provider does not accept an account's key |
+| All accounts limited | no account can serve; once, until an account serves again, with the time it goes on |
+| Session waiting | a request is held for peak hours or quota longer than "Tell me when a session waits longer than" |
+| Request failed after failover | a request failed on more than one try. A request you stopped and a usage limit do not count |
+| Remote PC offline | a PC has not answered the automatic check for `settings.machineAlertMinutes` (default 5, a negative number is off). Only the automatic check decides this. A PC whose host key is not confirmed, or has changed, is never reported as offline |
+| Remote PC disk almost full | the home disk is 90 % full |
+| DeepSeek Harness stopped | its service failed on a PC |
+| Remote PC job done / failed | a job on a PC page ended. `settings.push.skipJobs` keeps these in the bell only |
+| Session stopped (cache guard) | the cache guard stopped a session |
+
+One account on the bench is not an alert: GoProxy moves to the next one.
+
 ## 4b. Low-write mode and the daemon log
 
 Low-write mode keeps writes to the disk low, for an SD card or

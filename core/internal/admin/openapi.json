@@ -2341,7 +2341,7 @@
     "/api/events/history": {
       "get": {
         "summary": "Notification history for the web bell",
-        "description": "Newest notification entries (max 50): all-limited, waiting sessions, cache guard, failed requests after failover, Remote PC jobs and offline PCs. No prompts or credentials.",
+        "description": "Newest notification entries (max 50): rejected keys, all accounts limited, waiting sessions, cache guard, failed requests after failover, Remote PC jobs and Remote PC alerts. No prompts or credentials.",
         "tags": ["events"],
         "operationId": "get_api_events_history",
         "security": [{"bearerAuth": []}],
@@ -9668,7 +9668,7 @@
       {
         "type": "account.state",
         "payload": "{type, time, accountId, state, prevState, until?, message?}",
-        "when": "An account changed state (ok, rate-limited, invalid, ...)"
+        "when": "An account changed state (ok, rate-limited, invalid, ...). until is there only when the return time is known"
       },
       {
         "type": "route.changed",
@@ -9723,12 +9723,12 @@
       {
         "type": "session.waiting",
         "payload": "{type, time, sessionId, message}",
-        "when": "A session starts waiting for peak hours; after the configured wait a session.waiting notification is recorded"
+        "when": "A session starts waiting for peak hours; after settings.push.waitMinutes a notification is recorded"
       },
       {
         "type": "machine.alert",
-        "payload": "{type, time, machineId, message, severity}",
-        "when": "The core-side PC monitor raises an offline, disk-full or failed-DSH alert"
+        "payload": "{type, time, machineId, title, message, severity}",
+        "when": "The automatic Remote PC check raises an alert: offline for longer than settings.machineAlertMinutes, disk almost full, or DeepSeek Harness failed. message starts with the PC's name"
       },
       {
         "type": "notification",

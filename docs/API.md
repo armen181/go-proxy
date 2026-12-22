@@ -332,8 +332,13 @@ Event types: `state`, `request.done`, `quota.updated`, `account.state`
 it is benched until a known reset time), `route.changed`,
 `config.changed`, `models.refreshed`, `group.changed`, `all.limited`,
 `cache.blocked`, `opencode.signin.pending` (with `userCode` and `ip`),
-`machine.updated` (with `machineId`) and `machine.job` (with `machineId`,
-`jobId`, and `done`/`ok` on the end). `opencode.signin.pending` goes to web
+`machine.updated` (with `machineId`; read the PC again), `machine.job` (with
+`machineId`, `jobId`, and `done`/`ok` on the end), `machine.alert`,
+`request.active` (with `active`, one entry of `GET /api/requests/active`),
+`session.waiting` (with `sessionId`) and `notification` (with `title`, `message`,
+`severity` and, when known, `accountId`, `machineId` or `sessionId`): a new entry of
+`GET /api/events/history`. For alerts on a phone use only `notification`: the
+others also announce things that need nobody. `opencode.signin.pending` goes to web
 sessions and the operator token only; a device token never receives it. The
 exact payloads are in `x-sse-events` of the OpenAPI document.
 

@@ -741,16 +741,8 @@ func run() error {
 	go notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() }).Watch(ctx, bus)
 	// Push notifications (ntfy/Gotify/webhook) and the bell's event history.
 	go pcMonitor.Run(ctx)
-	pusher := notify.NewPusher(func() config.Settings { return live.Get().Settings }, notifHistory, func(id string) bool {
-		if machineSvc == nil {
-			return true
-		}
-		v, ok := machineSvc.Get(id)
-		if !ok || v.Status.Checked.IsZero() {
-			return true
-		}
-		return v.Status.Online
-	})
+	pusher := notify.NewPusher(func() config.Settings { return live.Get().Settings }, notifHistory,
+		notifyNames(reg, machineSvc, sessionReg))
 	go pusher.Watch(ctx, bus)
 	// Open-Design's public price list (no key is sent), for exact plan credits.
 	go openDesignClient.WatchPrices(ctx, time.Hour, func() bool {
