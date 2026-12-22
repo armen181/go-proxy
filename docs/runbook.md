@@ -70,7 +70,9 @@ never builds: run `./goproxy.sh build` after a code change, then restart the
 service. `./goproxy.sh encrypt` creates `config-password` (0600); the next
 start/restart migrates a plaintext `config.json` to encrypted and keeps the old
 file as `config.json.bak`. The same one-click action is in **Settings → Config
-encryption** (it needs a recent admin password and writes the same file).
+encryption** (it needs a recent admin password and writes the same file). The
+daemon reads `<data-dir>/config-password` itself when no password is given, so
+Docker, the reference unit and a direct start work after encryption too.
 `./goproxy.sh install` copies the built daemon to `~/.local/bin/goproxyd`
 and keeps the previous five binaries as `goproxyd.1` … `goproxyd.5`.
 A reference unit is in `packaging/systemd/goproxy.service`.
@@ -113,7 +115,7 @@ cd core && go build -trimpath -ldflags '-s -w' -o goproxyd ./cmd/goproxyd
 |---|---|
 | `--config` | config file (default `~/.config/goproxy/config.json`) |
 | `--data-dir` | `state.json`, `requests.log`, `request_bodies.log` directory |
-| `--password-file` | file with the config password (mode 0600). Env `GOPROXY_PASSWORD` also works. `--password` is deprecated (visible in argv) |
+| `--password-file` | file with the config password (mode 0600). Env `GOPROXY_PASSWORD` also works. Without either, `<data-dir>/config-password` is read if it exists. `--password` is deprecated (visible in argv) |
 | `--admin-token-file` | file with the admin token (mode 0600). Env `GOPROXY_ADMIN_TOKEN` also works. `--admin-token` is deprecated; without it the first stdin line is read |
 | `--upstream` | OpenCode Go base URL (default `https://opencode.ai/zen/go`) |
 | `--commandcode-upstream` | Command Code gateway base URL (default `https://api.commandcode.ai`) |

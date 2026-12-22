@@ -79,13 +79,15 @@ is still the better home for `docker/data`. See `docs/runbook.md` section 4b.
    ```bash
    docker/goproxy-docker.sh import            # or: import /path/to/old/goproxy
    ```
-   It copies `config.json`, `admin-credentials.json`, `admin-token`,
+   It copies `config.json`, `config-password`, `admin-credentials.json`, `admin-token`,
    `state.json`, `usage-ledger.json`, `sessions.json`, `requests.log` and
    `request_bodies.log`, sets mode 600 and owner 1000. It refuses when
    `docker/data/config.json` already exists.
 3. Start: `docker/goproxy-docker.sh up`.
 
-An encrypted `config.json` works too: put its password in `docker/.env` as
+An encrypted `config.json` works too. GoProxy reads its password from
+`docker/data/config-password`, the file that **Encrypt config** writes and
+`import` copies. If you keep the password elsewhere, put it in `docker/.env` as
 `GOPROXY_PASSWORD`.
 
 ## Updating

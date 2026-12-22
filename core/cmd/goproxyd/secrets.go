@@ -1,12 +1,15 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/goproxy/goproxy-core/internal/config"
 )
 
 // Secret sources, in precedence order (see resolveSecret).
@@ -75,4 +78,20 @@ func resolveSecret(name, flagValue, filePath, envName string) (string, string, e
 		return v, secretFromFlag, nil
 	}
 	return "", "", nil
+}
+
+// resolveConfigPassword returns the config password: from the usual sources,
+// else from <dataDir>/config-password. "Encrypt config" writes that file, and
+// Docker, a systemd unit or a plain command line do not pass it on.
+func resolveConfigPassword(dataDir, flagValue, filePath string) (string, error) {
+	pw, _, err := resolveSecret("config-password", flagValue, filePath, "GOPROXY_PASSWORD")
+	if err != nil || pw != "" {
+		return pw, err
+	}
+	file := filepath.Join(dataDir, config.ConfigPasswordFile)
+	if _, err := os.Stat(file); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	pw, _, err = resolveSecret("config-password", "", file, "")
+	return pw, err
 }

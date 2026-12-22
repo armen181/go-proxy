@@ -112,6 +112,8 @@ Device tokens expire after 90 days without use. They cannot:
 - **Config at rest:** with a password, `config.json` uses an envelope
   (Argon2id key derivation, AES-256-GCM, authenticated header data). Without a
   password it is plaintext (development mode) and the daemon warns about it.
+  "Encrypt config" keeps the password in `<data-dir>/config-password` (0600),
+  so it protects copies of `config.json`, not the data directory as a whole.
   The daemon sets the data directory to mode 0700 at start. It warns about files
   in that directory that other users can read, and it does not change those files.
 - Provider keys are never returned in full by the API. Masked forms such as
