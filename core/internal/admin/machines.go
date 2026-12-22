@@ -448,12 +448,6 @@ func (s *Server) handleMachineInstallKey(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"machine": s.machineJSONOf(v)})
 }
 
-// statusFacts is a status without its times, which change all the time.
-func statusFacts(st machines.Status) machines.Status {
-	st.Checked, st.LastUsed = time.Time{}, time.Time{}
-	return st
-}
-
 // handleMachineCheck implements POST: connects with the key, runs the status
 // script and returns the result.
 func (s *Server) handleMachineCheck(w http.ResponseWriter, r *http.Request) {
@@ -488,7 +482,7 @@ func (s *Server) handleMachineCheck(w http.ResponseWriter, r *http.Request) {
 		// The event makes every open PC page draw itself again, and what is
 		// being typed there is lost: send it only when something changed.
 		after, _ := s.opts.Machines.Get(id)
-		if statusFacts(before.Status) != statusFacts(after.Status) {
+		if machines.FactsChanged(before.Status, after.Status) {
 			s.publishMachine(id)
 		}
 	} else {

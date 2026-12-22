@@ -636,8 +636,8 @@ func run() error {
 		func(id string, before, after machines.Status) {
 			bus.Publish(proxy.Event{Type: proxy.EventMachineUpdated, MachineID: id})
 		},
-		func(id, kind, msg string) {
-			bus.Publish(proxy.Event{Type: proxy.EventMachineAlert, MachineID: id, Message: msg, Severity: "error"})
+		func(id, _, title, msg string) {
+			bus.Publish(proxy.Event{Type: proxy.EventMachineAlert, MachineID: id, Title: title, Message: msg, Severity: "error"})
 		})
 	adminSrv := admin.New(admin.Options{
 		ODControl:       openDesignControlClient,
