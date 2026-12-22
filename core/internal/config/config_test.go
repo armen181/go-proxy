@@ -910,14 +910,36 @@ func TestRedactorScrubsOpenDesignKeys(t *testing.T) {
 	}
 }
 
-func TestValidateProxyTokenLength(t *testing.T) {
+// A short proxyToken from an older version must not block other changes: it
+// failed every save. Only setting a new token checks the length.
+func TestProxyTokenLengthIsCheckedOnlyWhenItChanges(t *testing.T) {
 	cfg := New()
-	cfg.Settings.ProxyToken = "short-token"
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("short proxyToken accepted")
+	cfg.Settings.ProxyToken = "tok-test-1"
+	live := NewLiveConfig(cfg)
+	set := func(token string) error {
+		_, err := live.Update(func(c *Config) error {
+			c.Settings.ProxyToken = token
+			c.Settings.PollIntervalSec++
+			return nil
+		})
+		return err
 	}
-	cfg.Settings.ProxyToken = "a-long-enough-proxy-token-123"
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("long proxyToken rejected: %v", err)
+	if err := set("tok-test-1"); err != nil {
+		t.Fatalf("a change next to the existing short token was refused: %v", err)
+	}
+	if !live.Get().Settings.ShortProxyToken() {
+		t.Fatal("the short token is not reported")
+	}
+	if err := set("tok-test-2"); err == nil {
+		t.Fatal("a new short proxyToken was accepted")
+	}
+	if err := set("a-long-enough-proxy-token-123"); err != nil {
+		t.Fatalf("a long proxyToken was refused: %v", err)
+	}
+	if err := set("tok-test-1"); err == nil {
+		t.Fatal("going back to a short proxyToken was accepted")
+	}
+	if err := set(""); err != nil || live.Get().Settings.ShortProxyToken() {
+		t.Fatalf("clearing the token: %v", err)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"context"
 	"testing"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/sshx/sshtest"
 )
@@ -76,5 +78,30 @@ func TestEnsurePendingReProbesLegacyMachine(t *testing.T) {
 	reprobed, ok := svc2.EnsurePending(context.Background(), v.ID)
 	if !ok || reprobed.PendingKey == nil || reprobed.PendingKey.Fingerprint != v.PendingKey.Fingerprint {
 		t.Fatalf("EnsurePending = %+v, want fingerprint %s", reprobed, v.PendingKey.Fingerprint)
+	}
+}
+
+// A PC that waits with a changed host key is checked every minute. Only the
+// first check saves: more saves would push the older snapshots out.
+func TestChangedHostKeyIsSavedOnce(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, sshtest.Options{Password: testPassword}, nil)
+	v := f.addAndConfirm(t)
+	if err := f.svc.InstallKey(ctx, v.ID, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 2 {
+		f.srv.RotateHostKey()
+		before := f.saves
+		for range 4 {
+			f.svc.CheckAuto(ctx, v.ID)
+		}
+		if n := f.saves - before; n != 1 {
+			t.Fatalf("round %d: %d saves in 4 checks, want 1", round, n)
+		}
+		got, _ := f.svc.Get(v.ID)
+		if got.PendingKey == nil || !got.PendingKey.Changed || got.PendingKey.Fingerprint != ssh.FingerprintSHA256(f.srv.HostKey) {
+			t.Fatalf("round %d: the new key is not offered: %+v", round, got.PendingKey)
+		}
 	}
 }

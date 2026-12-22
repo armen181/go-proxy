@@ -23,8 +23,8 @@ Out of scope: a compromised user account on the same machine (it can read
 ## Network exposure
 
 - Defaults: the proxy listens on `127.0.0.1:4880` and the admin API and web UI on
-  `127.0.0.1:4881`. `settings.proxyToken` must be at least 16 characters when
-  set.
+  `127.0.0.1:4881`. A new `settings.proxyToken` must be at least 16 characters.
+  A shorter one from an older version keeps working, with a warning in Settings.
 - For reaching GoProxy from outside the house, prefer Tailscale (bind to the
   Tailscale address) or a TLS reverse proxy; the LAN listeners themselves are
   plain HTTP.
@@ -112,6 +112,8 @@ Device tokens expire after 90 days without use. They cannot:
 - **Config at rest:** with a password, `config.json` uses an envelope
   (Argon2id key derivation, AES-256-GCM, authenticated header data). Without a
   password it is plaintext (development mode) and the daemon warns about it.
+  "Encrypt config" keeps the password in `<data-dir>/config-password` (0600),
+  so it protects copies of `config.json`, not the data directory as a whole.
   The daemon sets the data directory to mode 0700 at start. It warns about files
   in that directory that other users can read, and it does not change those files.
 - Provider keys are never returned in full by the API. Masked forms such as
@@ -229,7 +231,8 @@ An MCP key is a credential like a password for each PC it lists:
   with the key can read and change that user's files while the key is active.
 - `get_ssh_access` adds a line to that user's `authorized_keys` for a public key the
   client sends. The line is `restrict,pty` with an `expiry-time`, so sshd refuses it
-  after that time even when GoProxy is off. It lasts 1 to 480 minutes.
+  after that time even when GoProxy is off. A session that is still open then is
+  ended on the PC. It lasts 1 to 480 minutes.
 - A key sees only its own PCs. A PC it may not use looks the same as an unknown PC.
 - A key for **All PCs** (`allMachines`) has no list: it reaches every Remote PC there
   is, and a PC you add later as soon as its host key is confirmed, with nothing more
@@ -260,7 +263,8 @@ Command output is never logged.
 What taking access away cannot undo: while it had access, the client could change
 anything that user can change, also its `~/.ssh/authorized_keys`, and so leave
 itself a lasting way in. If you stop trusting a client, look at that file on each PC
-its key listed. An SSH session that is already open is not cut either.
+its key listed. An SSH session that is already open is not cut at once either; it ends when its
+time is up.
 Do not add the computer GoProxy itself runs on as a PC for an MCP key: its user can
 read GoProxy's config, with every account key and GoProxy's SSH key.
 

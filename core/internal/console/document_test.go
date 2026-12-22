@@ -117,3 +117,30 @@ func TestConfigDocumentCompactionThresholdLowersInputWindow(t *testing.T) {
 		t.Fatal("input limit changed for a later-than-default threshold")
 	}
 }
+
+// Compaction starts at the requested point for small thresholds too. start is
+// opencode 2.5.1's own rule: 15% of the window stay free, and at least 16000
+// tokens in a window of 32000 or more.
+func TestOpencodeCompactionWindowStartsWhereAsked(t *testing.T) {
+	start := func(window int) int {
+		free := window * 15 / 100
+		if window >= 32000 && free < 16000 {
+			free = 16000
+		}
+		return window - free
+	}
+	for _, context := range []int{24000, 40000, 128000, 200000, 1000000} {
+		for _, at := range []int{1000, 10000, 20000, 27199, 27200, 27201, 50000, 90000, 90667, 91000, 150000, 600000} {
+			w := opencodeCompactionWindow(context, at)
+			if at >= start(context) {
+				if w != 0 {
+					t.Errorf("window %d, at %d: input %d, want opencode's default", context, at, w)
+				}
+				continue
+			}
+			if w == 0 || w >= context || start(w) < at || start(w) > at+1 {
+				t.Errorf("window %d, at %d: input %d starts at %d", context, at, w, start(w))
+			}
+		}
+	}
+}

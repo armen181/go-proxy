@@ -9,7 +9,8 @@
 //	--config              path to the config file (default ~/.config/goproxy/config.json)
 //	--password            (deprecated; visible in argv) config decryption password
 //	--password-file       file holding the config password (mode 0600)
-//	                      env GOPROXY_PASSWORD also works
+//	                      env GOPROXY_PASSWORD also works; without either the
+//	                      daemon reads <data-dir>/config-password if it exists
 //	--data-dir            directory for state.json and requests.log
 //	--admin-token-file    file holding the admin API token (mode 0600); preferred
 //	                      over --admin-token, which is visible in argv
@@ -117,9 +118,20 @@ func run() error {
 	}
 	applyMemoryTuning(*memLimitFlag)
 
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("home dir: %w", err)
+	}
+	if *configPath == "" {
+		*configPath = filepath.Join(home, ".config", "goproxy", "config.json")
+	}
+	if *dataDir == "" {
+		*dataDir = filepath.Dir(*configPath)
+	}
+
 	// Secrets: file / LoadCredential / env first; the argv flags are a
 	// deprecated last resort (see resolveSecret).
-	configPassword, _, err := resolveSecret("config-password", *password, *passwordFile, "GOPROXY_PASSWORD")
+	configPassword, err := resolveConfigPassword(*dataDir, *password, *passwordFile)
 	if err != nil {
 		return err
 	}
@@ -141,18 +153,6 @@ func run() error {
 		return err
 	}
 	*openDesignControlAPIKey = odControlKey
-
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("home dir: %w", err)
-	}
-	defDir := filepath.Join(home, ".config", "goproxy")
-	if *configPath == "" {
-		*configPath = filepath.Join(defDir, "config.json")
-	}
-	if *dataDir == "" {
-		*dataDir = filepath.Dir(*configPath)
-	}
 
 	config.BuildVersion = Version
 	// Config: load or create. Permissions first, so the config dir is 0700
@@ -269,8 +269,9 @@ func run() error {
 	openDesignClient.SetControlClient(openDesignControlClient)
 	live := config.NewLiveConfig(cfg)
 	// One-click encryption: generate a password, store it in config-password
-	// (read by goproxy.sh), and save the current config encrypted with it. The
-	// previous plaintext file is kept as config.json.bak by Config.Save.
+	// (read at every start, see resolveConfigPassword), and save the current
+	// config encrypted with it. The previous plaintext file is kept as
+	// config.json.bak by Config.Save.
 	encryptConfig := func() (string, error) {
 		configPwMu.Lock()
 		defer configPwMu.Unlock()
@@ -299,6 +300,12 @@ func run() error {
 		}
 		if _, err := os.Stat(filepath.Join(*dataDir, config.AdminInitialPasswordFile)); err == nil {
 			out = append(out, "the initial admin password is in "+config.AdminInitialPasswordFile+"; sign in, change it, and the file is removed")
+		}
+		if _, err := os.Stat(filepath.Join(*dataDir, config.AdminCredentialsBackup)); err == nil {
+			out = append(out, "the admin password from before the update is in plaintext in "+config.AdminCredentialsBackup+"; change the password and the file is removed")
+		}
+		if live.Get().Settings.ShortProxyToken() {
+			out = append(out, fmt.Sprintf("the proxy token is short and easier to guess; set one with at least %d characters", config.MinProxyTokenLen))
 		}
 		return out
 	}

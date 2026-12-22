@@ -245,6 +245,12 @@ of the features built since 2026-12-15), `docs/releases/`, `CHANGELOG.md`,
   `GET /api/vpn/countries`, NordVPN API, cached a day). With a country set,
   no fallback to other countries; containers carry `goproxy.vpn.country` and
   are replaced when it changes.
+- A tunnel counts as connected only once `tun0` is up; until then its account
+  is "connecting" and gets no requests. A reconciler looks every 30 s and
+  replaces dead containers, waiting longer after each failure (30 s to 10 min).
+  Containers have no docker restart policy: docker would publish a new port that
+  GoProxy does not know. No docker call or wait may run under `m.mu`: every
+  proxied request takes that lock.
 - The NetNS code path is legacy.
 
 ### 4.8 Other
@@ -267,8 +273,10 @@ make check                # gofmt check, go vet, golangci-lint v2, race tests, d
 cd core && go test ./internal/proxy -run TestName -count=1
 ```
 
-- Go module `github.com/goproxy/goproxy-core` in `core/`. `go.mod` says
-  `go 1.26.0`, `toolchain go1.27.5`.
+- Go module `github.com/goproxy/goproxy-core` in `core/`. `go.mod` has one line,
+  `go 1.27.5`: the full version, so that an older installed Go downloads it. With
+  `go 1.27`, a PC with 1.27.1 builds on the older standard library. Keep it equal
+  to `GO_IMAGE` in the `Dockerfile`.
 - Tests are hermetic: `httptest` fakes, `internal/upstream/upstreamtest`,
   `internal/sshx/sshtest` (a real SSH server running scripts as the current
   user with `HOME` and `PATH` of its own; it now ships stub `systemctl`,
@@ -330,7 +338,19 @@ systemctl --user restart goproxy.service
   too, so a fast-forward can fail: stop and ask.
 - Rollback: `cp --remove-destination core/goproxyd.bak-<stamp> core/goproxyd
   && systemctl --user restart goproxy.service`. Recent backups exist for
-  each deploy of 2026-12-19…21.
+  each deploy of 2026-12-19…21. Swap only the binary, never the checkout: the
+  current `goproxy.sh` works with older binaries too.
+- Rolling back to `7113dfb` or older, which know only a plaintext web UI
+  password:
+  - They start on the migrated `admin-credentials.json` as it is. Its
+    `password` value (`rollback-only-…`) is then the web UI login. To keep the
+    old password instead, before the restart:
+    `cp -p ~/.config/goproxy/admin-credentials.json.bak ~/.config/goproxy/admin-credentials.json`
+    (the `.bak` exists until the password is changed). Updating again later
+    brings the real login back.
+  - With an encrypted config they need the password passed to them.
+    `goproxy.sh run` does that; the unit in `packaging/systemd` and Docker do
+    not (set `GOPROXY_PASSWORD` there).
 - A restart cuts in-flight requests; opencode retries.
 
 ### 6.3 Other machines
@@ -391,9 +411,20 @@ owner explicitly does **not** accept "we just retry" as the solution.
 One opencode session reached ~1.04M estimated tokens; the context guard cut
 each request to ~670k. Measured directly on Open-Design (no GoProxy):
 first token after ~13–14 s per 100k input tokens (78 s at 590k), and a full
-cache hit saves cost but **not** time. Proposed, not built: a GoProxy
-setting that gives opencode a smaller context limit so it auto-compacts
-earlier (e.g. 150–200k), trading early history for speed and cost.
+cache hit saves cost but **not** time. `settings.compactAtTokens` starts the
+clients' own compaction earlier (e.g. 150–200k), trading early history for
+speed and cost:
+
+- **opencode** gets a smaller `limit.input` (`console/document.go`). opencode
+  2.5.1 keeps 15% of that window free, and at least 16000 tokens when it is
+  32000 or larger.
+- **DSH** gets one policy per model in the home patch, row `compaction-basic`,
+  marked `# set by GoProxy`. Each has a `retainRatio` too: DSH refuses the
+  whole plugin when a threshold is not above it. The owner's own policies stay
+  and win. **This does not reach the DSH web UI:** its agent presets
+  (`preset-standard` …) bring their own compaction plugin, which no home patch
+  row can address without copying the whole preset (checked with DSH
+  0.2.2-rc.1's own patch code). It works for profiles that use DSH's base row.
 
 ### 8.3 Smaller items
 
@@ -494,9 +525,9 @@ quota from GoProxy's `/zen/go/v1/usage` and the console API.
 
 ### 10.5 CI
 
-`setup-go` reads only go.mod's `go` line; the workflow now reads the
-`toolchain` line first (govulncheck failed on Go's own source when the `go`
-on PATH was older). gitleaks findings are allow-listed by fingerprint in
+Both workflows install the version in go.mod's `go` line, a full version such
+as 1.27.5 (govulncheck failed on Go's own source when the `go` on PATH was
+older). gitleaks findings are allow-listed by fingerprint in
 `.gitleaksignore` (only verified false positives).
 
 ### 10.6 Tests that touch the real machine

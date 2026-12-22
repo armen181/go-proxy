@@ -1,6 +1,8 @@
 package machines
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -239,63 +241,122 @@ func TestDSHPatchPluginRow(t *testing.T) {
 	}
 }
 
-func TestEditDSHCompactionSetsAndRemovesGoProxyPolicies(t *testing.T) {
-	src := []byte("- id: '@deepseek-ai/dsh-compaction-basic'\n  config:\n    modelPolicies:\n      - provider: other\n        model: m1\n        thresholdRatio: 0.5\n")
-	out, err := editDSHCompaction(src, []dshCompactionPolicy{{Provider: dshProviderID, Model: "big", ThresholdRatio: 0.6}})
+// GoProxy's policies come and go; the owner's stay, also those for GoProxy's
+// own models.
+func TestEditDSHCompactionKeepsTheOwnersPolicies(t *testing.T) {
+	src := []byte(`# my settings
+- id: compaction-basic
+  config:
+    thresholdRatio: 0.7
+    modelPolicies:
+      - provider: other
+        model: m1
+        thresholdRatio: 0.5
+      - provider: goproxy
+        model: mine
+        thresholdRatio: 0.4
+`)
+	policy := func(model string) dshCompactionPolicy {
+		return dshCompactionPolicy{Provider: dshProviderID, Model: model, ThresholdRatio: 0.6, RetainRatio: 0.12}
+	}
+	models := func(patch []byte) (out []string) {
+		t.Helper()
+		var doc []struct {
+			ID     string
+			Config struct {
+				ThresholdRatio float64          `yaml:"thresholdRatio"`
+				ModelPolicies  []map[string]any `yaml:"modelPolicies"`
+			}
+		}
+		if err := yaml.Unmarshal(patch, &doc); err != nil || len(doc) != 1 || doc[0].ID != "compaction-basic" || doc[0].Config.ThresholdRatio != 0.7 {
+			t.Fatalf("%v, %+v in\n%s", err, doc, patch)
+		}
+		for _, p := range doc[0].Config.ModelPolicies {
+			out = append(out, fmt.Sprint(p["model"], " ", p["thresholdRatio"], " ", p["retainRatio"]))
+		}
+		return out
+	}
+	own := []string{"m1 0.5 <nil>", "mine 0.4 <nil>"}
+
+	out, err := editDSHCompaction(src, []dshCompactionPolicy{policy("big"), policy("mine")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc []map[string]any
-	if err := yaml.Unmarshal(out, &doc); err != nil {
-		t.Fatal(err)
+	// dsh refuses two policies for one model, so "mine" stays the owner's.
+	if got := models(out); !slices.Equal(got, append(slices.Clone(own), "big 0.6 0.12")) {
+		t.Fatalf("policies = %v", got)
 	}
-	cfg := doc[0]["config"].(map[string]any)
-	pol := cfg["modelPolicies"].([]any)
-	if len(pol) != 2 {
-		t.Fatalf("policies = %v, want other + goproxy", pol)
-	}
-	if pol[1].(map[string]any)["provider"] != dshProviderID || pol[1].(map[string]any)["model"] != "big" {
-		t.Fatalf("goproxy policy = %v", pol[1])
-	}
-	// Re-applying replaces GoProxy's policy instead of duplicating it.
-	out, err = editDSHCompaction(out, []dshCompactionPolicy{{Provider: dshProviderID, Model: "big2", ThresholdRatio: 0.7}})
+	// Writing again replaces GoProxy's policy.
+	out, err = editDSHCompaction(out, []dshCompactionPolicy{policy("big2")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := yaml.Unmarshal(out, &doc); err != nil {
-		t.Fatal(err)
+	if got := models(out); !slices.Equal(got, append(slices.Clone(own), "big2 0.6 0.12")) {
+		t.Fatalf("policies after the second write = %v", got)
 	}
-	cfg = doc[0]["config"].(map[string]any)
-	pol = cfg["modelPolicies"].([]any)
-	if len(pol) != 2 {
-		t.Fatalf("policies after reapply = %v, want 2", pol)
+	// Turning the setting off and Disconnect leave the owner's file as it was.
+	off, err := editDSHCompaction(out, nil)
+	if err != nil || !slices.Equal(models(off), own) {
+		t.Fatalf("setting off: %v, %v", err, models(off))
 	}
-	if prov := pol[1].(map[string]any)["provider"]; prov != dshProviderID {
-		t.Fatalf("unexpected provider %v", prov)
+	gone, changed, err := removeDSHPatch(out)
+	if err != nil || !changed || !slices.Equal(models(gone), own) {
+		t.Fatalf("disconnect: changed %v, %v, %v", changed, err, models(gone))
 	}
-	// Empty policies remove GoProxy's entry but keep the owner's policy.
-	out, err = editDSHCompaction(out, nil)
-	if err != nil {
-		t.Fatal(err)
+	// Without policies of GoProxy's nothing is touched.
+	for _, f := range []func() ([]byte, error){
+		func() ([]byte, error) { return editDSHCompaction(src, nil) },
+		func() ([]byte, error) { b, _, err := removeDSHPatch(src); return b, err },
+	} {
+		if same, err := f(); err != nil || string(same) != string(src) {
+			t.Fatalf("a file without GoProxy's policies was changed (%v):\n%s", err, same)
+		}
 	}
-	if err := yaml.Unmarshal(out, &doc); err != nil {
-		t.Fatal(err)
+}
+
+// An entry that held only GoProxy's policies goes with them.
+func TestEditDSHCompactionLeavesNoEmptyEntry(t *testing.T) {
+	src := []byte("- id: theme\n  config:\n    dark: true\n")
+	out, err := editDSHCompaction(src, []dshCompactionPolicy{{Provider: dshProviderID, Model: "big", ThresholdRatio: 0.6, RetainRatio: 0.12}})
+	if err != nil || !strings.Contains(string(out), "id: compaction-basic\n") {
+		t.Fatalf("%v\n%s", err, out)
 	}
-	cfg = doc[0]["config"].(map[string]any)
-	pol = cfg["modelPolicies"].([]any)
-	if len(pol) != 1 || pol[0].(map[string]any)["provider"] != "other" {
-		t.Fatalf("remaining policies = %v", pol)
+	if off, err := editDSHCompaction(out, nil); err != nil || string(off) != string(src) {
+		t.Errorf("setting off (%v):\n%s", err, off)
+	}
+	if gone, changed, err := removeDSHPatch(out); err != nil || !changed || string(gone) != string(src) {
+		t.Errorf("disconnect (%v):\n%s", err, gone)
+	}
+	bad := []byte("- id: compaction-basic\n  config:\n    modelPolicies: later\n")
+	if _, err := editDSHCompaction(bad, []dshCompactionPolicy{{Provider: dshProviderID, Model: "big"}}); err == nil {
+		t.Error("the owner's modelPolicies value was replaced")
 	}
 }
 
 func TestDSHCompactionPoliciesThreshold(t *testing.T) {
-	settings := config.Settings{CompactAtTokens: 600000}
 	models := []console.Model{{ID: "big", Context: 1000000, Output: 64000}}
-	got := dshCompactionPolicies(settings, config.Machine{}, models)
-	if len(got) != 1 || got[0].Model != "big" || got[0].ThresholdRatio < 0.59 || got[0].ThresholdRatio > 0.61 {
-		t.Fatalf("policies = %+v, want big at 0.6", got)
-	}
-	if got := dshCompactionPolicies(config.Settings{CompactAtTokens: 900000}, config.Machine{}, models); len(got) != 0 {
-		t.Fatalf("late threshold produced policies: %+v", got)
+	for _, tc := range []struct {
+		at                int
+		threshold, retain float64 // 0 = no policy
+	}{
+		{900000, 0, 0},
+		{600000, 0.6, 0.12},
+		{200000, 0.2, 0.04},
+		{160000, 0.16, 0.032},
+		{150000, 0.15, 0.03}, // dsh's own 0.16 is above this
+		{10000, 0.01, 0.002},
+		{1000, 0.01, 0.002},
+	} {
+		got := dshCompactionPolicies(config.Settings{CompactAtTokens: tc.at}, config.Machine{}, models)
+		if tc.threshold == 0 {
+			if len(got) != 0 {
+				t.Errorf("%d tokens: late threshold produced policies: %+v", tc.at, got)
+			}
+			continue
+		}
+		want := dshCompactionPolicy{Provider: dshProviderID, Model: "big", ThresholdRatio: tc.threshold, RetainRatio: tc.retain}
+		if len(got) != 1 || got[0] != want {
+			t.Errorf("%d tokens: policies = %+v, want %+v", tc.at, got, want)
+		}
 	}
 }

@@ -70,14 +70,29 @@ never builds: run `./goproxy.sh build` after a code change, then restart the
 service. `./goproxy.sh encrypt` creates `config-password` (0600); the next
 start/restart migrates a plaintext `config.json` to encrypted and keeps the old
 file as `config.json.bak`. The same one-click action is in **Settings → Config
-encryption** (it needs a recent admin password and writes the same file).
+encryption** (it needs a recent admin password and writes the same file). The
+daemon reads `<data-dir>/config-password` itself when no password is given, so
+Docker, the reference unit and a direct start work after encryption too.
 `./goproxy.sh install` copies the built daemon to `~/.local/bin/goproxyd`
 and keeps the previous five binaries as `goproxyd.1` … `goproxyd.5`.
 A reference unit is in `packaging/systemd/goproxy.service`.
 
 The web UI login is stored hash-only in `admin-credentials.json`; on first start
 the generated password is in `admin-initial-password.txt` (mode 0600) until the
-first password change removes it.
+first password change removes it. A file from an older version, with the
+password in plaintext, is migrated at the first start; the old file stays as
+`admin-credentials.json.bak` until the password is changed (a warning in
+Settings says so). The `password` value left in the new file
+(`rollback-only-…`) is no login here: versions up to `7113dfb` refuse to start
+without one, and after a rollback to them it is the login.
+
+**Config file safety.** Every save that changes something keeps the previous
+file as `config.json.bak` and as one of five `config.json.bak-<time>`. A damaged
+`config.json` is replaced with `config.json.bak` at the start and kept as
+`config.json.corrupt-<time>`. When that backup cannot be used either, or when
+`config.json` is missing while copies exist, the daemon stops and changes
+nothing; the last log line gives the `cp` command for the newest copy that
+opens. It starts with an empty config only when no copy is left in the folder.
 
 The daemon log (`<data-dir>/goproxyd.log`) is rotated on start at 10 MB, keeping
 `.log.1` … `.log.5` (override the size with `GOPROXY_LOG_MAX_BYTES`). The
@@ -100,7 +115,7 @@ cd core && go build -trimpath -ldflags '-s -w' -o goproxyd ./cmd/goproxyd
 |---|---|
 | `--config` | config file (default `~/.config/goproxy/config.json`) |
 | `--data-dir` | `state.json`, `requests.log`, `request_bodies.log` directory |
-| `--password-file` | file with the config password (mode 0600). Env `GOPROXY_PASSWORD` also works. `--password` is deprecated (visible in argv) |
+| `--password-file` | file with the config password (mode 0600). Env `GOPROXY_PASSWORD` also works. Without either, `<data-dir>/config-password` is read if it exists. `--password` is deprecated (visible in argv) |
 | `--admin-token-file` | file with the admin token (mode 0600). Env `GOPROXY_ADMIN_TOKEN` also works. `--admin-token` is deprecated; without it the first stdin line is read |
 | `--upstream` | OpenCode Go base URL (default `https://opencode.ai/zen/go`) |
 | `--commandcode-upstream` | Command Code gateway base URL (default `https://api.commandcode.ai`) |
@@ -721,9 +736,10 @@ when it next connects to that PC; sshd refuses an expired line by itself.
 
 Turning the server off, deleting a key, or taking a PC from a key ends the running
 calls and removes the SSH lines in the background; a line that could not be removed
-ends at its expiry. Temporary SSH access is kept in memory: after a restart the line
-still ends by expiry-time. Keys, the switch and the PC lists live in `config.json`;
-a restart keeps them.
+ends at its expiry. This also finds logins given before a restart: each line carries
+the id of its key, so in the first 8 hours after a start (the longest access) GoProxy
+asks every PC the change is about. Later it asks only PCs with a login it gave. Keys,
+the switch and the PC lists live in `config.json`; a restart keeps them.
 
 Checks: `POST /mcp` with a wrong key gives 401 (server on or off); a GET gives 405;
 after a key is deleted its requests give 401.

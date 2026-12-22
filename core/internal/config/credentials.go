@@ -15,18 +15,28 @@ import (
 
 // AdminCredentialsFile is the per-machine file (in the data directory) that
 // holds the web UI login username and Argon2id password hash/salt (0600).
-// Older files with a plaintext "password" field are migrated on load. There
+// Older files with a plaintext "password" field are migrated on load; the old
+// file stays as AdminCredentialsBackup until the password is changed. There
 // are NO compiled-in default credentials: on first start a random password
 // is generated, only its hash is stored, and the one-time plaintext goes to
 // AdminInitialPasswordFile until the password is changed.
 const (
 	AdminCredentialsFile     = "admin-credentials.json"
+	AdminCredentialsBackup   = AdminCredentialsFile + ".bak"
 	AdminInitialPasswordFile = "admin-initial-password.txt"
 	ConfigPasswordFile       = "config-password"
 )
 
-// adminCredentialsFile is the shape of AdminCredentialsFile. Password is only
-// read from legacy plaintext files and is never written.
+// rollbackPasswordPrefix marks a "password" that is no login here. GoProxy up
+// to 1.0.0-dev+7113dfb does not know the hash and refuses to start when
+// "password" is empty, so a rollback to it would end in a restart loop. A
+// random value keeps it starting without storing the real password; after a
+// rollback that value is the login.
+const rollbackPasswordPrefix = "rollback-only-"
+
+// adminCredentialsFile is the shape of AdminCredentialsFile. Password holds a
+// real password only in legacy or hand-edited files; what is written is a
+// rollbackPasswordPrefix value.
 type adminCredentialsFile struct {
 	Username     string `json:"username"`
 	PasswordHash []byte `json:"passwordHash,omitempty"`
@@ -35,9 +45,25 @@ type adminCredentialsFile struct {
 	Password     string `json:"password,omitempty"`
 }
 
+// writeCredentials stores c in path with a fresh rollback value as password.
+func writeCredentials(path string, c adminCredentialsFile) error {
+	pw, err := randomPassword(firstRunPasswordLen)
+	if err != nil {
+		return err
+	}
+	c.Password = rollbackPasswordPrefix + pw
+	payload, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicfile.WriteFile(path, payload, 0o600)
+}
+
 // WriteAdminCredentials persists the given username/password hash to
-// <dataDir>/admin-credentials.json (0600) and removes the one-time initial
-// password file. Used by handleChangePassword and the container first start.
+// <dataDir>/admin-credentials.json (0600) and removes the files that hold an
+// earlier password in plaintext (the one-time initial password and the
+// pre-migration backup). Used by handleChangePassword and the container first
+// start.
 func WriteAdminCredentials(dataDir, username, password string) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
@@ -46,14 +72,11 @@ func WriteAdminCredentials(dataDir, username, password string) error {
 	if err != nil {
 		return err
 	}
-	payload, err := json.MarshalIndent(adminCredentialsFile{Username: username, PasswordHash: hash, Salt: salt}, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := atomicfile.WriteFile(filepath.Join(dataDir, AdminCredentialsFile), payload, 0o600); err != nil {
+	if err := writeCredentials(filepath.Join(dataDir, AdminCredentialsFile), adminCredentialsFile{Username: username, PasswordHash: hash, Salt: salt}); err != nil {
 		return err
 	}
 	_ = os.Remove(filepath.Join(dataDir, AdminInitialPasswordFile))
+	_ = os.Remove(filepath.Join(dataDir, AdminCredentialsBackup))
 	return nil
 }
 
@@ -76,8 +99,9 @@ func WriteConfigPassword(dataDir, password string) (string, error) {
 func RandomPassword(n int) (string, error) { return randomPassword(n) }
 
 // EnsureAdminAuth guarantees the config has a web UI login, sourced from
-// <dataDir>/admin-credentials.json. The file now stores only the Argon2id
-// hash + salt (username, passwordHash, salt, mustChange); a legacy plaintext
+// <dataDir>/admin-credentials.json. The file stores only the Argon2id
+// hash + salt (username, passwordHash, salt, mustChange) and a value for older
+// versions (see rollbackPasswordPrefix); a legacy plaintext
 // file is migrated in place with the old bytes kept as .bak. On first start a
 // random 24-character password is generated and written once to
 // <dataDir>/admin-initial-password.txt (0600); the credential file itself
@@ -93,26 +117,23 @@ func (c *Config) EnsureAdminAuth(dataDir string) error {
 		if jerr := json.Unmarshal(data, &creds); jerr != nil {
 			return fmt.Errorf("admin credentials file %s: invalid JSON (%w) — fix or delete the file", path, jerr)
 		}
-		if creds.Password != "" { // legacy plaintext file: migrate it
+		isRollback := len(creds.PasswordHash) > 0 && strings.HasPrefix(creds.Password, rollbackPasswordPrefix)
+		if creds.Password != "" && !isRollback { // legacy or hand-edited file: migrate it
 			pw := creds.Password
-			creds.Password = ""
 			hash, salt, herr := HashPassword(pw)
 			if herr != nil {
 				return herr
 			}
 			creds.PasswordHash, creds.Salt = hash, salt
 			creds.MustChange = creds.MustChange || pw == defaultAdminPassword
-			if berr := atomicfile.WriteFile(path+".bak", data, 0o600); berr != nil {
+			if berr := atomicfile.WriteFile(filepath.Join(dataDir, AdminCredentialsBackup), data, 0o600); berr != nil {
 				return fmt.Errorf("back up admin credentials file: %w", berr)
 			}
-			payload, merr := json.MarshalIndent(creds, "", "  ")
-			if merr != nil {
-				return merr
-			}
-			if werr := atomicfile.WriteFile(path, payload, 0o600); werr != nil {
+			if werr := writeCredentials(path, creds); werr != nil {
 				return fmt.Errorf("migrate admin credentials file: %w", werr)
 			}
-			log.Printf("admin credentials migrated to hash-only (old file kept as %s.bak)", path)
+			log.Printf("admin credentials migrated: %s now holds only a hash of the password. The old file is kept as %s until the password is changed. "+
+				"An older GoProxy still starts on the new file; its login is then the \"password\" value in it (or copy the .bak back first to keep the old login)", path, AdminCredentialsBackup)
 		}
 	case errors.Is(err, os.ErrNotExist):
 		pw, perr := randomPassword(firstRunPasswordLen)
@@ -124,11 +145,7 @@ func (c *Config) EnsureAdminAuth(dataDir string) error {
 			return herr
 		}
 		creds = adminCredentialsFile{Username: "admin", PasswordHash: hash, Salt: salt, MustChange: true}
-		payload, merr := json.MarshalIndent(creds, "", "  ")
-		if merr != nil {
-			return merr
-		}
-		if werr := atomicfile.WriteFile(path, payload, 0o600); werr != nil {
+		if werr := writeCredentials(path, creds); werr != nil {
 			return fmt.Errorf("write admin credentials file: %w", werr)
 		}
 		if werr := atomicfile.WriteFile(filepath.Join(dataDir, AdminInitialPasswordFile), []byte(pw+"\n"), 0o600); werr != nil {
