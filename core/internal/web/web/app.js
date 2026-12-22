@@ -1467,20 +1467,6 @@
     return (a && a.name) ? a.name : r.accountId;
   }
 
-  // openRequestLog opens the request log modal with the last 50 records.
-  function openRequestLog() {
-    var reqs = ((state.data && state.data.requests) || []).slice(0, 50);
-    var holder = document.createElement('div');
-    if (!reqs.length) {
-      holder.innerHTML = '<div class="dlg-empty">No requests yet \u2014 proxied traffic will stream here.</div>';
-    } else {
-      reqs.forEach(function (r) {
-        holder.appendChild(requestLogRow(r));
-      });
-    }
-    openModal('Request log', holder, { width: '640px' });
-  }
-
   // requestLogRow builds one dialog row (DOM element so the Replay button
   // can be wired after render).
   function requestLogRow(r) {
@@ -1959,7 +1945,7 @@
         .catch(function () { toast('Re-check failed', 'error'); });
     });
     var openLog = $('[data-action="open-log"]');
-    if (openLog) openLog.addEventListener('click', openRequestLog);
+    if (openLog) openLog.addEventListener('click', function () { openRequestLog(); });
     // Group-card click / "open" → show the member providers popup.
     $$('#view .group-card').forEach(function (card) {
       card.addEventListener('click', function (e) {
