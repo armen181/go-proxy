@@ -92,6 +92,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	routeModel, model, body := extractModel(body)
 	rec.Model = model
+	var sentAt time.Time
 	// Cache guard: identify the session and fingerprint the history as the
 	// client sent it (before any proxy rewrite).
 	// opencode session (Sessions page, peak-hour pause, title capture).
@@ -484,7 +485,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			}
 		}
 		rec.BestEffort = pick.BestEffort
-		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel))
+		var sendAt time.Time
+		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel), &sendAt)
+		if !sendAt.IsZero() {
+			sentAt = sendAt
+		}
 		if errors.Is(finalErr, errQuotaWait) {
 			e := qw.pending
 			if qw.wait(ctx, e) {
@@ -540,11 +545,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		sched = peak.DeepSeek()
 	}
 	pr := pricing.Pricer{Prices: pricing.Table(prices), Peak: sched}
-	if _, charged, known := pr.Cost(config.ProviderKind(rec.Provider), model, tokens, start); known {
-		rec.EstimatedCost = charged
-	} else {
-		rec.EstimatedCost = estimateCost(model, tokens, prices)
-	}
+	rec.EstimatedCost = chargedCost(pr, config.ProviderKind(rec.Provider), model, tokens, start, sentAt, prices)
 	if finalErr != nil {
 		rec.Error = finalErr.Error()
 	}
@@ -552,6 +553,20 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		s.captureResponse(rec.ID, rtw.status, rtw.ct, rtw.body, rtw.truncated)
 	}
 	s.finish(*rec, start)
+}
+
+// chargedCost prices a request at the time the winning upstream attempt was
+// sent (after any peak or quota hold), falling back to the arrival time when
+// no attempt was sent.
+func chargedCost(pr pricing.Pricer, provider config.ProviderKind, model string, tokens store.Tokens, start, sentAt time.Time, prices config.PriceTable) float64 {
+	at := sentAt
+	if at.IsZero() {
+		at = start
+	}
+	if _, charged, known := pr.Cost(provider, model, tokens, at); known {
+		return charged
+	}
+	return estimateCost(model, tokens, prices)
 }
 
 // livePrices returns the live config's price table when it has one, else the

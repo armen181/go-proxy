@@ -70,17 +70,23 @@ const retryClassMax = 2
 // chain and returns the final response status, the account used, the last
 // error (if any) and any parsed token usage. The method is the client's
 // (inference is POST; /v1/usage is GET; replays reuse the captured method).
-func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind) (int, string, error, store.Tokens) {
+// When the response was successful, *sentAt (if non-nil) is set to the time
+// the winning upstream attempt was sent, after any peak or quota hold.
+func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind, sentAt *time.Time) (int, string, error, store.Tokens) {
 	var lastErr error
 	// classFails counts 5xx / network failures per provider for this request.
 	classFails := map[config.ProviderKind]int{}
 	overBudget := func(p config.ProviderKind) bool { return classFails[p] > retryClassMax }
+	var sent time.Time
 
 	// finishSuccess relays a successful upstream response to the client
 	// (responses↔chat translation, passive rate-limit harvesting) and returns
 	// the lifecycle result. Shared by the first attempt and the open-design
 	// reasoning-effort repair retry below.
 	finishSuccess := func(resp *http.Response, acctID string, acct *accounts.Account) (int, string, error, store.Tokens) {
+		if sentAt != nil {
+			*sentAt = sent
+		}
 		// Passive rate-limit harvesting: providers report remaining quota on
 		// every response — when a counter is exhausted with a known reset,
 		// cool the account down without waiting for the next poll or a 429
@@ -247,7 +253,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// /open-design/v1/messages request falling back to OpenCode arrives
 		// with the Bearer style).
 		acctStyle := backendFor(acct.Provider).StyleFor(path, style)
-		sent := time.Now()
+		sent = time.Now()
 		resp, err := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
 		if err != nil {
 			// A canceled client is not an account failure: no failover, no
@@ -299,6 +305,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
 			if repaired, action, ok := backendFor(acct.Provider).Repair(sendBody, errBody); ok {
 				s.logf("open-design reasoning effort repair for %s: %s (retrying once)", model, action)
+				sent = time.Now()
 				if resp2, err2 := s.forwardWithTransportRetry(ctx, &acct, repaired, path, method, style); err2 == nil {
 					resp = resp2
 					if resp.StatusCode < 400 {
