@@ -3365,6 +3365,7 @@
     "/api/requests": {
       "get": {
         "summary": "Recent request records",
+        "description": "Newest first. With a filter, n counts the requests that match.",
         "tags": [
           "requests"
         ],
@@ -3377,6 +3378,60 @@
             "required": false,
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "name": "failed",
+            "in": "query",
+            "description": "Set to 1 for failed requests only",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "description": "A part of the model id, in any case",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "account",
+            "in": "query",
+            "description": "Account id or name, in any case. A name in full wins over names that only contain the text",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "description": "API user id or name, matched like account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "description": "A part of the session id or of its name, in any case",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only requests before this time: RFC 3339 or Unix seconds",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -7406,11 +7461,21 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                       }
                     },
                     "publicKey": {
                       "type": "string"
+                    },
+                    "checkedAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "When GoProxy last checked all PCs by itself (settings.machineCheckSec); null before the first round"
+                    },
+                    "nextCheckAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "The next round; null when the check is off"
                     }
                   }
                 }
@@ -7474,7 +7539,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }
@@ -7603,7 +7668,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     },
                     "activity": {
                       "type": "array",
@@ -7701,7 +7766,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }
@@ -7897,7 +7962,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }
@@ -8007,7 +8072,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }

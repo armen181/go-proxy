@@ -11,6 +11,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/users"
 )
 
 func decodeJSONResp(resp *http.Response, v any) error {
@@ -55,6 +56,57 @@ func TestRequestLogFilters(t *testing.T) {
 	check("model=m1&account=a2", 1)
 	before := url.QueryEscape(now.Add(-90 * time.Minute).Format(time.RFC3339))
 	check("before="+before, 2)
+}
+
+// People know the names, not the ids: both work, in any case. A name that
+// matches in full wins over names that only contain it.
+func TestRequestLogFiltersByName(t *testing.T) {
+	srv, _, _, st, _, live := buildAdmin(t)
+	if _, err := live.Update(func(c *config.Config) error {
+		c.Accounts = []config.Account{{ID: "a1", Name: "Work", Key: "sk-test-1", Enabled: true},
+			{ID: "a2", Name: "Work 2", Key: "sk-test-2", Enabled: true}, {ID: "a3", Name: "Home", Key: "sk-test-3", Enabled: true}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv.opts.Registry.ApplyConfig(live.Get())
+	reg := users.NewRegistry()
+	phone, _, err := reg.Create("Phone", true, 0, 0, 0, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.opts.Users = reg
+	srv.opts.Sessions = sessions.New("")
+	srv.opts.Sessions.Observe(sessions.Request{ID: "ses_abc123", Model: "m", Time: time.Now()})
+	srv.opts.Sessions.SetTitle("ses_abc123", "Fix the login page")
+	for _, r := range []store.RequestRecord{
+		{Model: "opencode-go/Kimi-K3", AccountID: "a1", SessionID: "ses_abc123", UserID: phone.ID, UserName: "Phone"},
+		{Model: "glm-5.2", AccountID: "a2", SessionID: "ses_def456", UserID: "u-gone", UserName: "Old laptop"},
+		{Model: "glm-5.2", AccountID: "a3"},
+	} {
+		r.Time, r.Status = time.Now(), 200
+		if err := st.RecordRequest(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for query, want := range map[string]int{
+		"account=Work": 1, "account=work": 1, "account=wor": 2, "account=a1": 1, "account=A1": 1, "account=a": 0, "account=nobody": 0,
+		"user=phone": 1, "user=" + phone.ID: 1, "user=laptop": 1, "user=u-gone": 1,
+		"session=ses_abc123": 1, "session=ses_abc": 1, "session=ses_": 2, "session=LOGIN": 1, "session=abc1": 1, "session=xyz": 0,
+		"model=kimi-k3": 1, "model=KIMI": 1, "account=+Work+": 1, "account=+": 3, "model=opencode-go/kimi-k3": 1, "model=glm-5.2": 2,
+	} {
+		rec := httptest.NewRecorder()
+		srv.handleRequests(rec, httptest.NewRequest(http.MethodGet, "/api/requests?"+query, nil))
+		var out struct {
+			Requests []store.RequestRecord `json:"requests"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Requests) != want {
+			t.Errorf("%s: %d requests, want %d", query, len(out.Requests), want)
+		}
+	}
 }
 
 type timelineAnswer struct {

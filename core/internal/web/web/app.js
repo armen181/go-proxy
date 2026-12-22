@@ -2189,7 +2189,7 @@
       });
     });
     var openLog = $('[data-action="open-log"]');
-    if (openLog) openLog.addEventListener('click', function () { openRequestLog(); });
+    if (openLog) openLog.addEventListener('click', function () { openRequestLog('Request log'); });
     // Group-card click / "open" → show the member providers popup.
     $$('#view .group-card').forEach(function (card) {
       card.addEventListener('click', function (e) {
@@ -10607,17 +10607,23 @@
   }
 
   // openRequestLog fetches the last 200 requests and renders them in a dialog,
-  // openRequestLog fetches the last 200 requests and renders them in a dialog,
   // optionally filtered by filterFn.
   function openRequestLog(title, filterFn, emptyMsg) {
     var holder = document.createElement('div');
+    var pick = function (id, label, all, list) {
+      return '<select class="field-select" id="' + id + '" aria-label="' + label + '"><option value="">' + all + '</option>' +
+        (list || []).map(function (x) {
+          return '<option value="' + escapeHtml(x.id) + '">' + escapeHtml(x.name || x.id) + '</option>';
+        }).join('') + '</select>';
+    };
+    var data = state.data || {};
     holder.innerHTML = '<div class="log-filters">' +
       '<label><input type="checkbox" id="rl-failed"> Failed only</label>' +
-      '<input class="field-input" id="rl-model" placeholder="Model">' +
-      '<input class="field-input" id="rl-account" placeholder="Account">' +
-      '<input class="field-input" id="rl-session" placeholder="Session">' +
-      '<input class="field-input" id="rl-user" placeholder="User">' +
-      '<input class="field-input" id="rl-before" type="datetime-local" title="Before">' +
+      '<input class="field-input" id="rl-model" placeholder="Model" aria-label="Model">' +
+      pick('rl-account', 'Account', 'All accounts', data.accounts) +
+      '<input class="field-input" id="rl-session" placeholder="Session name or id" aria-label="Session name or id">' +
+      pick('rl-user', 'User', 'All users', data.users) +
+      '<label>Before <input class="field-input" id="rl-before" type="datetime-local"></label>' +
       '</div><div class="log-results"><div class="dlg-empty">Loading\u2026</div></div>';
     openModal(title, holder, { width: '760px' });
     var results = $('.log-results', holder);
@@ -10626,11 +10632,11 @@
       if ($('#rl-failed', holder).checked) q.failed = '1';
       var model = $('#rl-model', holder).value.trim();
       if (model) q.model = model;
-      var acct = $('#rl-account', holder).value.trim();
+      var acct = $('#rl-account', holder).value;
       if (acct) q.account = acct;
       var session = $('#rl-session', holder).value.trim();
       if (session) q.session = session;
-      var user = $('#rl-user', holder).value.trim();
+      var user = $('#rl-user', holder).value;
       if (user) q.user = user;
       var before = $('#rl-before', holder).value;
       if (before) q.before = new Date(before).toISOString();
@@ -10649,7 +10655,7 @@
           escapeHtml((e && e.message) || 'error') + '</div>';
       });
     };
-    holder.querySelectorAll('input').forEach(function (inp) {
+    holder.querySelectorAll('input, select').forEach(function (inp) {
       inp.addEventListener('change', fetchLog);
     });
     fetchLog();

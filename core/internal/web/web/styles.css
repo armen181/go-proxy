@@ -2507,7 +2507,14 @@ label[for="mcp-client"] { margin-top: 14px; }
 /* Request log filters + session timeline */
 .log-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; font-size: 12px; }
 .log-filters label { display: inline-flex; align-items: center; gap: 4px; }
-.log-filters .field-input { width: 130px; padding: 4px 8px; font-size: 12px; }
+.log-filters .field-input, .log-filters .field-select { width: 130px; padding: 4px 8px; font-size: 12px; }
+.log-filters #rl-session { width: 150px; }
+.log-filters #rl-before { width: 180px; }
+@media (max-width: 600px) {
+  .log-filters { display: grid; grid-template-columns: 1fr 1fr; }
+  .log-filters label:last-child { grid-column: 1 / -1; }
+  .log-filters .field-input, .log-filters .field-select, .log-filters #rl-session { width: 100%; min-width: 0; }
+}
 .tl-summary { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 10px; font-size: 12.5px; }
 .tl-summary strong { color: var(--muted); font-weight: 600; margin-right: 4px; }
 

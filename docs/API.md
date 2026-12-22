@@ -115,6 +115,20 @@ context of the last step), `totalPausedMs`, `avgFirstTokenMs` and
 `compactAtTokens`). First-token times leave out the time on hold. A row with
 another `sessionId` belongs to a subagent and is not in the totals.
 
+### Request log
+
+```bash
+# the last 50 requests, newest first
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/requests?n=50"
+# failed requests of one account before a time
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/requests?failed=1&account=Work&before=2026-12-23T10:00:00Z"
+```
+
+Filters: `failed=1`, `model`, `account`, `user`, `session` and `before` (RFC 3339
+or Unix seconds). `account` and `user` take an id or a name; a name in full wins
+over names that only contain the text. `model` and `session` match a part of the
+id, `session` also a part of the session's name. Case does not matter.
+
 ### Failed requests
 
 ```bash
