@@ -233,7 +233,6 @@ func (s *Server) activeUpdateByID(id string, fn func(*ActiveRequest)) {
 		old := e.req.Phase
 		fn(&e.req)
 		phaseChanged = e.req.Phase != old
-		e.req.Since = e.req.Since
 		snap = e.snapshot(now)
 	}
 	s.active.mu.Unlock()
