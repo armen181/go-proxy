@@ -398,6 +398,12 @@ func TestChunksCannotBeMovedOrLeftOut(t *testing.T) {
 // the passphrase could.
 func forge(t *testing.T, list []File, entries ...tar.Header) io.Reader {
 	t.Helper()
+	return forgeWith(t, nil, list, entries...)
+}
+
+// forgeWith adds behind to the archive after its end.
+func forgeWith(t *testing.T, behind []byte, list []File, entries ...tar.Header) io.Reader {
+	t.Helper()
 	var b bytes.Buffer
 	s, err := newSealer(&b, testPhrase)
 	if err != nil {
@@ -426,10 +432,14 @@ func forge(t *testing.T, list []File, entries ...tar.Header) io.Reader {
 		}
 		put(h, body)
 	}
-	for _, c := range []io.Closer{w, z, s} {
-		if err := c.Close(); err != nil {
-			t.Fatal(err)
-		}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := z.Write(behind); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(z.Close(), s.Close()); err != nil {
+		t.Fatal(err)
 	}
 	return &b
 }
@@ -463,6 +473,7 @@ func TestForgedArchives(t *testing.T) {
 	refused(t, to, "a file twice in the list", forge(t, with("config.json"), cfg, creds), testPhrase, damaged)
 	refused(t, to, "a missing file", forge(t, with("state.json"), cfg, creds), testPhrase, damaged)
 	refused(t, to, "another size than listed", forge(t, []File{{Name: "config.json", Size: 3}, base[1]}, cfg, creds), testPhrase, damaged)
+	refused(t, to, "something behind the last file", forgeWith(t, []byte("more"), base, cfg, creds), testPhrase, damaged)
 	refused(t, to, "no config", forge(t, base[1:], creds), testPhrase, damaged)
 	refused(t, to, "no login", forge(t, base[:1], cfg), testPhrase, damaged)
 	refused(t, to, "a file too big", forge(t, []File{{Name: "config.json", Size: 2}, {Name: "admin-credentials.json", Size: 1 << 40}}, cfg, creds), testPhrase, "too big")
@@ -499,7 +510,7 @@ func TestReadErrorsAndOneAtATime(t *testing.T) {
 
 func TestCheckPassphrase(t *testing.T) {
 	for p, ok := range map[string]bool{
-		"123456789": false, "1234567890": true, "ключключкл": true, "with spaces ": true,
+		"123456789": false, "1234567890": true, "ключключкл": true, "ключк": false, "with spaces ": true,
 		"line\nbreak and more": false, strings.Repeat("x", 1025): false,
 	} {
 		if err := CheckPassphrase(p); (err == nil) != ok {

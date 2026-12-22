@@ -154,16 +154,51 @@ func TestBackupRoutesNeedThePassword(t *testing.T) {
 			t.Errorf("DELETE %s = %d", route.path, resp.StatusCode)
 		}
 	}
-	// A large upload is read to its end before the refusal: a browser shows a
-	// broken connection otherwise.
-	if code, body := upload(t, base+"/api/backup/restore", stale, backupPhrase, make([]byte, 4<<20)); code != http.StatusUnauthorized || !strings.Contains(body, "password required") {
-		t.Errorf("large upload = %d %s", code, body)
-	}
 	if resp := authReq(t, "GET", base+"/api/backup", phone, nil); resp.StatusCode != http.StatusForbidden {
 		t.Errorf("a phone reads the state: %d", resp.StatusCode)
 	}
 	if *restarts != 0 {
 		t.Error("a refused request restarts GoProxy")
+	}
+}
+
+// A browser that is still sending sees a refusal only as a broken connection,
+// so the answer comes after the whole upload.
+func TestUploadIsReadBeforeTheAnswer(t *testing.T) {
+	srv, base, web, _ := buildBackup(t)
+	stale := srv.sessions.createSession(false)
+	for _, c := range []struct {
+		route, token string
+		code         int
+	}{{"check", stale, 401}, {"restore", stale, 401}, {"check", web, 400}, {"restore", web, 400}} {
+		r, w := io.Pipe()
+		form := multipart.NewWriter(w)
+		req, _ := http.NewRequest(http.MethodPost, base+"/api/backup/"+c.route, r)
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		req.Header.Set("Content-Type", form.FormDataContentType())
+		code := make(chan int, 1)
+		go func() {
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				code <- 0
+				return
+			}
+			_ = resp.Body.Close()
+			code <- resp.StatusCode
+		}()
+		_ = form.WriteField("passphrase", backupPhrase)
+		part, _ := form.CreateFormFile("file", "x")
+		_, _ = part.Write(make([]byte, 1<<20)) // no backup: refused at its first line
+		select {
+		case got := <-code:
+			t.Errorf("%s answered %d while the file was still coming", c.route, got)
+		case <-time.After(300 * time.Millisecond):
+			_ = errors.Join(form.Close(), w.Close())
+			if got := <-code; got != c.code {
+				t.Errorf("%s = %d, want %d", c.route, got, c.code)
+			}
+		}
+		_ = w.Close()
 	}
 }
 

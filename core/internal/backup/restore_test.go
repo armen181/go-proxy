@@ -78,7 +78,9 @@ func TestDamagedStagedFilesAreDropped(t *testing.T) {
 		"a missing plan": func(d string) error { return os.Remove(filepath.Join(d, planFile)) },
 		"a changed plan": func(d string) error { return os.WriteFile(filepath.Join(d, planFile), []byte("{"), 0o600) },
 		"a path outside": func(d string) error {
-			return os.WriteFile(filepath.Join(d, planFile), []byte(`{"before":"../x"}`), 0o600)
+			raw, err := os.ReadFile(filepath.Join(d, planFile))
+			raw = bytes.Replace(raw, []byte(`"before":"before-restore-`), []byte(`"before":"before-restore-/../../`), 1)
+			return errors.Join(err, os.WriteFile(filepath.Join(d, planFile), raw, 0o600))
 		},
 		"another password": nil,
 	} {

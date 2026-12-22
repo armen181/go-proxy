@@ -50,15 +50,17 @@ func TestSnapshotIsTheMoment(t *testing.T) {
 		if err := s.SetMode(StorageMode{LowWrite: low, RequestsBytes: 1 << 20, BodiesBytes: 1 << 20}); err != nil {
 			t.Fatal(err)
 		}
-		add := func(id string) {
-			if err := s.RecordRequest(RequestRecord{ID: id, Time: time.Now(), Model: "glm-5.2", AccountID: "a1", Status: 200}); err != nil {
+		add := func(id string, at time.Time) {
+			if err := s.RecordRequest(RequestRecord{ID: id, Time: at, Model: "glm-5.2", AccountID: "a1", Status: 200}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if err := s.SaveState(StateSnapshot{Preferred: "a1"}); err != nil {
 			t.Fatal(err)
 		}
-		add("first")
+		for range 3 { // the buffer in memory now has room for one more
+			add("first", time.Now().Add(-2*time.Hour))
+		}
 		if err := s.SaveStateThrottled(StateSnapshot{Preferred: "a2"}); err != nil {
 			t.Fatal(err)
 		}
@@ -70,7 +72,15 @@ func TestSnapshotIsTheMoment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		add("second")
+		add("second", time.Now())
+		// The first ones expire: in memory the second moves to their place.
+		s.Log.mu.Lock()
+		s.Log.retention = time.Hour
+		err = s.Log.pruneLocked()
+		s.Log.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := s.Log.Purge(); err != nil {
 			t.Fatal(err)
 		}
@@ -84,11 +94,11 @@ func TestSnapshotIsTheMoment(t *testing.T) {
 		if !strings.Contains(got["state.json"], `"a2"`) {
 			t.Errorf("low=%v: the waiting state is not in it: %s", low, got["state.json"])
 		}
-		if !strings.Contains(got["usage-ledger.json"], `"requests":1`) || !strings.Contains(got["usage-hours.jsonl"], `"requests":1`) {
+		if !strings.Contains(got["usage-ledger.json"], `"requests":3`) || !strings.Contains(got["usage-hours.jsonl"], `"requests":3`) {
 			t.Errorf("low=%v: totals = %s, %s", low, got["usage-ledger.json"], got["usage-hours.jsonl"])
 		}
-		if n := s.TotalRequests(); n != 2 {
-			t.Errorf("low=%v: %d requests in total, want 2", low, n)
+		if n := s.TotalRequests(); n != 4 {
+			t.Errorf("low=%v: %d requests in total, want 4", low, n)
 		}
 		// Low-write mode keeps the request list off the disk; a backup does too.
 		if b, _ := os.ReadFile(filepath.Join(dir, "requests.log")); low && len(b) != 0 {
