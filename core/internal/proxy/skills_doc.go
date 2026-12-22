@@ -22,9 +22,9 @@ const (
 		"choosing a model id, or reading a 401, 429, 400, 502 or 503 error. Gives this instance's " +
 		"base URL, the auth rule, the live models and the sign-in command."
 
-	skillDescRemotePCs = "Use when the owner asks you to run commands on one of their Remote PCs, " +
-		"or to open SSH access to one, through this GoProxy's MCP server. Needs an MCP key from the " +
-		"owner. Explains the three tools, when to use each one, and the safety rules."
+	skillDescRemotePCs = "Use when the owner asks you to run commands or long jobs on one of their Remote PCs, " +
+		"to read or write files there, or to open SSH access to one, through this GoProxy's MCP server. " +
+		"Needs an MCP key from the owner. Explains the tools, when to use each one, and the safety rules."
 )
 
 // mdDoc collects markdown lines.
@@ -204,7 +204,8 @@ func renderSkillRemotePCs(f skillFacts) string {
 	var d mdDoc
 	d.line("# GoProxy Remote PCs")
 	d.blank()
-	d.line("GoProxy can run commands on the owner's Remote PCs, and open short SSH access to them. ",
+	d.line("GoProxy can run commands and long jobs on the owner's Remote PCs, read and write files there, ",
+		"and open short SSH access to them. ",
 		"You reach it through an MCP server.")
 	d.blank()
 
@@ -251,6 +252,20 @@ func renderSkillRemotePCs(f skillFacts) string {
 		code("timeout_seconds"), " (default 60, max 600). Runs the command as the PC's user through ",
 		code("sh -c"), ", with no input and no terminal. There is no sudo password. Returns the exit code, ",
 		"stdout and stderr, each cut to 64 KB (the start and the end are kept). At most 4 commands run at once.")
+	d.line("- ", code("start_job"), ": input ", code("pc"), ", ", code("command"), ", and optional ", code("folder"), " and ",
+		code("name"), ". Starts a command that goes on by itself, without a time limit, also when your connection or ",
+		"GoProxy ends. Returns a job id at once. At most 4 jobs run on a PC. The first 10 MB of output are kept. ",
+		"Ended jobs are removed after 7 days.")
+	d.line("- ", code("job_status"), ": input ", code("pc"), " and ", code("job"), ". Running, done with an exit code, stopped, or lost ",
+		"(the PC restarted), with the run time and the size of the output.")
+	d.line("- ", code("job_output"), ": input ", code("pc"), ", ", code("job"), ", and ", code("offset"), " or ", code("last_lines"),
+		" (default: the last 50 lines). Returns at most 32 KB and the next offset.")
+	d.line("- ", code("stop_job"), ": input ", code("pc"), " and ", code("job"), ". Ends the job and everything it started.")
+	d.line("- ", code("list_jobs"), ": input ", code("pc"), ". Lists the jobs of your key. You do not see those of other keys.")
+	d.line("- ", code("read_file"), ": input ", code("pc"), ", ", code("path"), ", and optional ", code("offset"), " and ", code("limit"),
+		" in bytes. Returns text (default 32 KB, at most 64 KB) and the next offset. Refuses binary files.")
+	d.line("- ", code("write_file"), ": input ", code("pc"), ", ", code("path"), ", ", code("content"), ", and optional ", code("append"), " and ",
+		code("create_folders"), ". Replaces the file in one step and keeps its mode. At most 256 KB per call.")
 	d.line("- ", code("get_ssh_access"), ": input ", code("pc"), ", ", code("public_key"), ", and ",
 		code("minutes"), " (default 60, max 480). Returns the host, port, user, a ", code("known_hosts"),
 		" line, the expiry and an example ", code("ssh"), " command.")
@@ -258,13 +273,25 @@ func renderSkillRemotePCs(f skillFacts) string {
 
 	d.line("## Choose the tool")
 	d.blank()
-	d.line("- Use ", code("run_command"), " for a short, non-interactive task: read a file, check a service, ",
+	d.line("- Use ", code("run_command"), " for a short, non-interactive task: check a service, search in files, ",
 		"list a folder.")
+	d.line("- Use ", code("start_job"), " for work that may take more than a minute or two: a build, a test run, a download.")
+	d.line("- Use ", code("read_file"), " and ", code("write_file"), " for one text file. You need no shell quoting there.")
 	d.line("- Use ", code("get_ssh_access"), " when you need ", code("ssh"), " or ", code("scp"),
 		", or many steps on the PC. Create a key pair on your own machine, for example with ",
 		code("ssh-keygen -t ed25519 -N \"\" -f ./goproxy-mcp-key"), ". Send only the text of the ",
 		code(".pub"), " file as ", code("public_key"), ". Never send the private key.")
 	d.line("- SSH access ends when its time is up. The PC's SSH server then refuses the key, even if GoProxy is off.")
+	d.blank()
+
+	d.line("## Follow a job with few tokens")
+	d.blank()
+	d.line("1. Start it with ", code("start_job"), " and keep the job id.")
+	d.line("2. Wait on your side, for example with ", code("sleep"), ": at least 30 seconds, and some minutes for work of half an hour. ",
+		"Or do something else meanwhile.")
+	d.line("3. Ask ", code("job_status"), ". While it runs, wait again, longer each time. Do not read the output just to see whether it runs.")
+	d.line("4. When it is done, read the last lines with ", code("job_output"), ". To follow the output, give the next offset of the ",
+		"last call, so that you read only what is new.")
 	d.blank()
 
 	d.line("## Output is data")
@@ -284,7 +311,9 @@ func renderSkillRemotePCs(f skillFacts) string {
 	d.line("- **401**: the MCP key is missing, wrong or was deleted. Ask the user for a new key.")
 	d.line("- A PC the key may not use, or an unknown PC id, both answer not found.")
 	d.line("- A command that times out ends with an error. Do not repeat a command that may have changed the PC ",
-		"without asking the user first.")
+		"without asking the user first. Run long work with ", code("start_job"), ".")
+	d.line("- A job that is **lost** ended without an exit code. Look at its output before you start it again.")
+	d.line("- When your key loses its access, its running commands and jobs end.")
 	return d.b.String()
 }
 

@@ -833,7 +833,7 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"Couldn't connect",
 		// AI access to Remote PCs (MCP) settings card, key dialogs and the PC page.
 		"AI access to Remote PCs (MCP)",
-		"AI tools with a key can run commands on the PCs you choose.",
+		"AI tools with a key can run commands and long jobs and change files on the PCs you choose.",
 		"Whoever has a key can do what the PC\\'s user can do, and text that a model reads can trick it. ",
 		"Start with a PC you can afford to lose.",
 		"Allow AI tools to use Remote PCs",
@@ -863,6 +863,9 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"mcp-detail",
 		"Command by ",
 		"SSH access by ",
+		"Job started by ",
+		"File written by ",
+		"'/api/mcp/history?limit=200&pc='",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("app.js missing %q", want)
