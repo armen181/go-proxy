@@ -95,23 +95,29 @@ func TestLoginLockoutWithoutCookie(t *testing.T) {
 	}
 }
 
-// TestLoginLockoutPerUsernameAcrossIPs: five failures for one username from
-// five different client IPs lock that username for everyone.
-func TestLoginLockoutPerUsernameAcrossIPs(t *testing.T) {
+// TestLoginLockoutPerIP: five failures from one address lock that address
+// only; another address (for example the owner on the LAN) still logs in.
+// Locking a username globally would let anyone keep the owner out.
+func TestLoginLockoutPerIP(t *testing.T) {
 	srv, _, _, _, _, _ := buildAdmin(t)
+	attacker := "10.0.0.50:5000"
 	for i := 1; i <= maxFails; i++ {
-		rec := loginFrom(t, srv, fmt.Sprintf("10.0.0.%d:5000", i), testAdminUsername, "wrong")
+		rec := loginFrom(t, srv, attacker, testAdminUsername, "wrong")
 		want := http.StatusUnauthorized
 		if i == maxFails {
-			want = http.StatusTooManyRequests // the threshold failure locks the username
+			want = http.StatusTooManyRequests // the threshold failure locks this IP
 		}
 		if rec.Code != want {
 			t.Fatalf("failure %d = %d, want %d", i, rec.Code, want)
 		}
 	}
-	rec := loginFrom(t, srv, "10.0.0.99:5000", testAdminUsername, testAdminPassword)
+	rec := loginFrom(t, srv, attacker, testAdminUsername, testAdminPassword)
 	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("username locked from new IP = %d, want 429", rec.Code)
+		t.Fatalf("correct password from locked IP = %d, want 429", rec.Code)
+	}
+	rec = loginFrom(t, srv, "10.0.0.99:5000", testAdminUsername, testAdminPassword)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login from another IP after attacker locked theirs = %d, want 200", rec.Code)
 	}
 }
 

@@ -23,7 +23,11 @@ Out of scope: a compromised user account on the same machine (it can read
 ## Network exposure
 
 - Defaults: the proxy listens on `127.0.0.1:4880` and the admin API and web UI on
-  `127.0.0.1:4881`.
+  `127.0.0.1:4881`. `settings.proxyToken` must be at least 16 characters when
+  set.
+- For reaching GoProxy from outside the house, prefer Tailscale (bind to the
+  Tailscale address) or a TLS reverse proxy; the LAN listeners themselves are
+  plain HTTP.
 - **LAN access is opt-in.** Set `settings.proxyBind` and/or `settings.adminBind`
   to a non-loopback address. The daemon honours the request only when auth is
   configured. Otherwise it stays on `127.0.0.1` and reports a warning in
@@ -49,7 +53,8 @@ Out of scope: a compromised user account on the same machine (it can read
   (`POST /api/auth/login`), or a device API token. Tokens are read only from the
   `Authorization` header. A token in the URL is not accepted.
   - Web login: after 5 failed attempts within 15 minutes, the client address
-    (and the username) is locked for 15 minutes. Passwords are hashed with
+    is locked for 15 minutes (per IP only: locking a username globally would
+    let anyone on the LAN keep the owner out). Passwords are hashed with
     Argon2id. A generated first-run password, or a password still set to the old
     default, must be changed at the next login.
   - Sessions expire after 24 hours, or after 2 hours without use.

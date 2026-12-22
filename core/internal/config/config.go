@@ -53,6 +53,10 @@ const (
 	DefaultQuotaWaitHours = 12
 	// MaxQuotaWaitHours bounds quotaWaitHours (three days).
 	MaxQuotaWaitHours = 72
+	// MinProxyTokenLen is the minimum length of settings.proxyToken when set.
+	// A short shared secret on a LAN-exposed listener is guessable; 16 chars
+	// is the same floor as the web password.
+	MinProxyTokenLen = 16
 	// MinMachineCheckSec and MaxMachineCheckSec bound a non-zero re-check
 	// period (15 s to one hour). 0 turns the periodic check off.
 	MinMachineCheckSec = 15
@@ -961,6 +965,9 @@ func ValidateOVPN(cfg string) error {
 }
 
 func (c *Config) Validate() error {
+	if t := c.Settings.ProxyToken; t != "" && len(t) < MinProxyTokenLen {
+		return fmt.Errorf("proxyToken must be at least %d characters when set", MinProxyTokenLen)
+	}
 	if lw := c.Settings.LowWrite; lw != nil && lw.MemoryMB != 0 && (lw.MemoryMB < MinLowWriteMemoryMB || lw.MemoryMB > MaxLowWriteMemoryMB) {
 		return fmt.Errorf("lowWrite.memoryMB %d out of range [%d, %d]", lw.MemoryMB, MinLowWriteMemoryMB, MaxLowWriteMemoryMB)
 	}

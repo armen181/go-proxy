@@ -909,3 +909,15 @@ func TestRedactorScrubsOpenDesignKeys(t *testing.T) {
 		t.Fatalf("redacted = %q, want both keys scrubbed", out)
 	}
 }
+
+func TestValidateProxyTokenLength(t *testing.T) {
+	cfg := New()
+	cfg.Settings.ProxyToken = "short-token"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("short proxyToken accepted")
+	}
+	cfg.Settings.ProxyToken = "a-long-enough-proxy-token-123"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("long proxyToken rejected: %v", err)
+	}
+}

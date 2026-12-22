@@ -409,9 +409,9 @@ func equal(a, b string) bool {
 // handleLogin implements POST /api/auth/login. Accepts {"token": string}
 // (the admin token — backward compatible for scripts) and {"username",
 // "password"} (the web UI login). On success it issues a web session.
-// Failures are counted per client IP and, for password logins, per username;
-// either key locks for lockDuration after maxFails failures, and a locked key
-// is refused before any password is checked.
+// Failures are counted per client IP only: locking a username globally would
+// let anyone on the LAN keep the owner out. A locked IP is refused before
+// any password is checked.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -429,9 +429,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	keys := []string{"ip:" + remoteHost(r)}
-	if name := strings.ToLower(strings.TrimSpace(body.Username)); body.Token == "" && name != "" {
-		keys = append(keys, "user:"+name)
-	}
 	for _, k := range keys {
 		if blocked, retry := s.sessions.checkLock(k); blocked {
 			s.lockedOut(w, retry)
