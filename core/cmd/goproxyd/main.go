@@ -616,6 +616,16 @@ func run() error {
 			}
 		},
 	})
+	mcpHistory, err := mcp.OpenHistory(filepath.Join(*dataDir, mcp.HistoryFile),
+		func() bool { return live.Get().Settings.LowWriteOn() }, log.Printf)
+	if err != nil {
+		log.Printf("mcp: the history cannot be written: %v", err)
+	}
+	defer func() {
+		if err := mcpHistory.Close(); err != nil {
+			log.Printf("mcp: history close: %v", err)
+		}
+	}()
 	// MCP server for Remote PCs: /mcp on the proxy listener, off until the
 	// owner switches it on (PUT /api/mcp). Keys are checked against the live
 	// config on every request.
@@ -631,6 +641,7 @@ func run() error {
 		Machines: machineSvc,
 		Version:  Version,
 		Log:      log.Printf,
+		History:  mcpHistory,
 	})
 	proxySrv.SetMCP(mcpHandler)
 	notifHistory := notify.NewHistory(50)

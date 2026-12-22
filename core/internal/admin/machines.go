@@ -311,9 +311,9 @@ func (s *Server) handleMachineGet(w http.ResponseWriter, r *http.Request) {
 	log := make([]activityJSON, 0, len(acts))
 	for _, a := range acts {
 		detail := a.Detail
-		// Commands and SSH grants by MCP keys: device tokens see the entry
-		// without the command text.
-		if device && (strings.HasPrefix(a.Action, "Command by ") || strings.HasPrefix(a.Action, "SSH access by ")) {
+		// What MCP keys did: device tokens see the entry without the command
+		// text or the path.
+		if device && a.ByMCPKey() {
 			detail = ""
 		}
 		log = append(log, activityJSON{Time: a.Time, Action: a.Action, Result: a.Result, Detail: detail})
@@ -380,7 +380,7 @@ func (s *Server) handleMachineRemove(w http.ResponseWriter, r *http.Request) {
 			if s.opts.MCP != nil {
 				s.opts.MCP.EndCalls(k)
 			}
-			s.opts.Machines.RevokeAccess(k)
+			s.opts.Machines.EndAccess(k)
 		}
 	}
 	if s.opts.MCP != nil {
@@ -920,7 +920,7 @@ func (s *Server) swapKeyOf(machineID, keyID string, dsh bool) {
 		if s.opts.MCP != nil {
 			s.opts.MCP.EndCalls(old)
 		}
-		s.opts.Machines.RevokeAccess(old)
+		s.opts.Machines.EndAccess(old)
 	}
 }
 

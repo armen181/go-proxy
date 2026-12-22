@@ -341,6 +341,16 @@ func (s *Service) EndAccess(owner string, machineIDs ...string) {
 	s.endJobs(owner, machineIDs...)
 }
 
+// byKey are the starts of the actions an MCP key can cause; the key's name
+// follows.
+var byKey = []string{"Command by ", "SSH access by ", "Job started by ", "Job stopped by ", "File read by ", "File written by "}
+
+// ByMCPKey reports whether an MCP key did this. Detail is then a command, a
+// path or a grant, which not every client of the admin API may see.
+func (a Activity) ByMCPKey() bool {
+	return slices.ContainsFunc(byKey, func(start string) bool { return strings.HasPrefix(a.Action, start) })
+}
+
 // Shorten makes text a client sent fit for a log: without the secrets GoProxy
 // recognizes, and not longer than a command in the activity list.
 func (s *Service) Shorten(text string) string {

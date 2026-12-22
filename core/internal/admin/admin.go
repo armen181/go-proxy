@@ -344,6 +344,7 @@ func (s *Server) routes() http.Handler {
 	// MCP server for Remote PCs: web login only (a device token cannot manage
 	// keys or switch the server on).
 	mux.HandleFunc("/api/mcp", s.authWeb(s.handleMCP))
+	mux.HandleFunc("/api/mcp/history", s.authWeb(s.handleMCPHistory))
 	mux.HandleFunc("/api/mcp/keys", s.authWeb(s.handleMCPKeys))
 	mux.HandleFunc("/api/mcp/keys/{id}", s.authWeb(s.handleMCPKeyItem))
 	mux.HandleFunc("/api/machines/{id}", s.machinesRoute(s.handleMachineGet, s.handleMachineWrite))

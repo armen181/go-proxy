@@ -567,7 +567,7 @@ func (s *Store) GetBody(id string) (BodyRecord, bool) {
 	var rec BodyRecord
 	found := false
 	needle := []byte(id)
-	err := s.Bodies.find(func(line []byte) bool {
+	err := s.Bodies.Find(func(line []byte) bool {
 		if !bytes.Contains(line, needle) {
 			return false // cheap: most lines are large and not the one
 		}
