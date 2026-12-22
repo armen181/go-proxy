@@ -187,3 +187,22 @@ func TestMCPKeyAllMachines(t *testing.T) {
 		t.Fatal("allMachines together with a PC list was accepted")
 	}
 }
+
+func TestMCPKeyMayUse(t *testing.T) {
+	c := &Config{Machines: []Machine{{ID: "a"}, {ID: "b"}}, MCPKeys: []MCPKey{
+		{ID: "all", AllMachines: true}, {ID: "one", Machines: []string{"a", "gone"}}}}
+	c.Settings.MCP = &MCPSettings{Enabled: true}
+	for _, tc := range []struct {
+		key, pc string
+		want    bool
+	}{{"all", "a", true}, {"all", "b", true}, {"all", "gone", false}, {"one", "a", true}, {"one", "b", false}, {"one", "gone", false}, {"other", "a", false}} {
+		if got := c.MCPKeyMayUse(tc.key, tc.pc); got != tc.want {
+			t.Errorf("key %s, PC %s: %v, want %v", tc.key, tc.pc, got, tc.want)
+		}
+	}
+	for _, off := range []*MCPSettings{nil, {}} {
+		if c.Settings.MCP = off; c.MCPKeyMayUse("all", "a") {
+			t.Errorf("server %v: the key may use the PC", off)
+		}
+	}
+}

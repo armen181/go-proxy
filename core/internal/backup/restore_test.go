@@ -54,7 +54,7 @@ func TestPowerCutWhileRestoring(t *testing.T) {
 		if err != nil || cfg.Accounts[0].Name != "old" {
 			t.Fatalf("cut at %d: config %v", at, err)
 		}
-		for _, name := range []string{"state.json", "requests.log", "usage-ledger.json", "usage-hours.jsonl", "audit.log", "admin-credentials.json", "backup-passphrase"} {
+		for _, name := range []string{"state.json", "requests.log", "usage-ledger.json", "usage-hours.jsonl", "audit.log", "mcp-history.log", "admin-credentials.json", "backup-passphrase"} {
 			if got[name] != source[name] {
 				t.Errorf("cut at %d: %s is not the new one", at, name)
 			}

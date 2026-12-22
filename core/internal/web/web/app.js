@@ -3151,8 +3151,8 @@
       html += '<p class="muted">Nothing yet.</p>';
     } else {
       html += '<ol class="machine-activity">' + acts.map(function (a) {
-        // MCP calls: the command or the SSH grant, in a block that opens on click.
-        var mcpCall = /^(Command by |SSH access by )/.test(a.action || '');
+        // MCP calls: the command, path or SSH grant, in a block that opens on click.
+        var mcpCall = /^(Command by |SSH access by |Job started by |Job stopped by |File read by |File written by )/.test(a.action || '');
         var detail = !a.detail ? '' : mcpCall
           ? '<pre class="mcp-detail" role="button" tabindex="0" aria-expanded="false">' + escapeHtml(a.detail) + '</pre>'
           : '<div class="muted">' + escapeHtml(a.detail) + '</div>';
@@ -7250,7 +7250,7 @@
       '<div class="setting-control"><input type="number" class="field-input num-input" id="set-lowwrite-mb" min="32" max="200" value="' + escapeHtml(String(lw.memoryMB || 200)) + '"></div></div>' +
       '<div class="lowwrite-list">' +
       '<p><strong>Saved at once:</strong> your settings, accounts and Remote PCs.</p>' +
-      '<p><strong>Saved every 30 minutes:</strong> usage totals and quota state, and always at a clean stop.</p>' +
+      '<p><strong>Saved every 30 minutes:</strong> usage totals, quota state and what AI tools did on Remote PCs, and always at a clean stop.</p>' +
       '<p><strong>Kept only in memory, lost on restart:</strong> the request list, recorded requests and bodies, the daemon log and retained tool results. Sessions are written only at a clean stop.</p>' +
       '</div>');
 
@@ -7344,10 +7344,14 @@
       '<div class="setting-control"><input type="number" class="field-input num-input" id="set-compact-at" min="10000" step="10000" value="' +
       escapeHtml(String((typeof s.compactAtTokens === 'number' && s.compactAtTokens > 0) ? s.compactAtTokens : '')) + '" placeholder="default"></div></div>');
     html += settingsCard('AI access to Remote PCs (MCP)', 'network',
-      '<p class="setting-note">AI tools with a key can run commands on the PCs you choose.</p>' +
+      '<p class="setting-note">AI tools with a key can run commands and long jobs and change files on the PCs you choose.</p>' +
       '<p class="setting-note mcp-warn">Whoever has a key can do what the PC\'s user can do, and text that a model reads can trick it. ' +
       'Start with a PC you can afford to lose.</p>' +
-      '<div id="set-mcp" class="mcp-card"><div class="setting-sub">Loading\u2026</div></div>');
+      '<div id="set-mcp" class="mcp-card"><div class="setting-sub">Loading\u2026</div></div>' +
+      '<details id="set-mcp-history" class="log-card mcp-history"><summary>Show what AI tools did (newest 200)</summary>' +
+      '<div class="log-filters mcp-history-filters"><label>PC <select class="field-select" data-hist="pc"><option value="">All</option></select></label>' +
+      '<label>Key <select class="field-select" data-hist="key"><option value="">All</option></select></label></div>' +
+      '<div id="set-mcp-history-list" class="audit-list"></div></details>');
 
     // 12. Core
     html += settingsCard('Core', 'gear', '<div class="dl-row">' +
@@ -7392,6 +7396,7 @@
     wireBackup();
     wireApiTokens();
     wireMcpCard();
+    wireMcpHistory();
   }
 
   // wireSelfCheck fills the Self-check card: the problems with a button to the
@@ -7852,7 +7857,7 @@
       var nKeys = (st.keys || []).length;
       setDiscValue('set:ai-access-to-remote-pcs-mcp', nKeys === 1 ? '1 key' : nKeys + ' keys');
       var html = '<label class="setting-row mcp-switch" for="set-mcp-enabled"><span class="setting-label">Allow AI tools to use Remote PCs' +
-        '<span class="setting-sub">When off, keys do not work and running commands end</span></span>' +
+        '<span class="setting-sub">When off, keys do not work, and running commands and jobs end</span></span>' +
         '<span class="setting-control"><span class="switch"><input type="checkbox" id="set-mcp-enabled"' + (st.enabled ? ' checked' : '') + '><span class="track"></span></span></span></label>' +
         '<div class="setting-row"><div class="setting-label">Address for AI tools' +
         '<span class="setting-sub">Put this address in the tool\'s config</span></div>' +
@@ -7908,7 +7913,7 @@
         });
       };
       if (!st.keys.length) { off(); return; }
-      confirmDialog('Running commands end and temporary logins to the PCs are taken back. AI tools lose access until you turn it on again.', {
+      confirmDialog('Running commands and jobs end, and temporary logins to the PCs are taken back. AI tools lose access until you turn it on again.', {
         title: 'Turn off AI access?', confirmLabel: 'Turn off', danger: true
       }).then(function (ok) {
         if (ok) off(); else load(); // a cancel shows the real state again
@@ -7923,7 +7928,7 @@
       var k = st.keys.filter(function (x) { return x.id === id; })[0];
       if (!k) return;
       if (edit) { openEditMcpKey(k, machines, load); return; }
-      confirmDialog('Delete "' + k.name + '"? Its running commands end and its temporary logins to the PCs are taken back.', {
+      confirmDialog('Delete "' + k.name + '"? Its running commands and jobs end, and its temporary logins to the PCs are taken back.', {
         title: 'Delete key', confirmLabel: 'Delete', danger: true
       }).then(function (ok) {
         if (!ok) return;
@@ -7937,6 +7942,66 @@
     });
 
     load();
+  }
+
+  // MCP_TOOL_TEXT names the MCP tools in the history. A tool that is not here is
+  // shown by its own name.
+  var MCP_TOOL_TEXT = {
+    list_pcs: 'List PCs', run_command: 'Command', get_ssh_access: 'SSH access',
+    start_job: 'Start job', job_status: 'Job status', job_output: 'Job output', stop_job: 'Stop job', list_jobs: 'List jobs',
+    read_file: 'Read file', write_file: 'Write file'
+  };
+
+  // wireMcpHistory loads what AI tools did each time the history is opened or a
+  // filter is changed.
+  function wireMcpHistory() {
+    var card = $('#set-mcp-history');
+    var list = $('#set-mcp-history-list');
+    if (!card || !list) return;
+    var pc = $('[data-hist="pc"]', card);
+    var key = $('[data-hist="key"]', card);
+    var asked = 0;
+
+    // fill keeps the choice. Two PCs or keys of the same name are told apart by id.
+    function fill(sel, all) {
+      var cur = sel.value;
+      sel.innerHTML = '<option value="">All</option>' + (all || []).map(function (o) {
+        var twin = all.some(function (x) { return x.name === o.name && x.id !== o.id; });
+        return '<option value="' + escapeHtml(o.id) + '">' + escapeHtml((o.name || o.id) + (twin ? ' (' + o.id.slice(0, 6) + ')' : '')) + '</option>';
+      }).join('');
+      sel.value = cur;
+      if (sel.selectedIndex < 0) sel.value = '';
+    }
+
+    function row(e) {
+      var bad = e.failed || /exit [1-9]/.test(e.result);
+      return '<div class="audit-row"><span class="audit-what"><strong>' + escapeHtml(MCP_TOOL_TEXT[e.tool] || e.tool) + '</strong>' +
+        (e.pc ? ' on ' + escapeHtml(e.pc) : '') + ' <span class="badge ' + (bad ? 'badge-red' : 'badge-green') + '">' +
+        escapeHtml(e.failed ? 'not done' : e.result) + '</span></span>' +
+        (e.detail ? '<code class="mcp-history-detail">' + escapeHtml(e.detail) + '</code>' : '') +
+        (e.failed ? '<span class="setting-sub">' + escapeHtml(e.result) + '</span>' : '') +
+        '<span class="setting-sub">' + escapeHtml(new Date(e.time).toLocaleString()) + ' \u00b7 ' + escapeHtml(e.key || e.keyId || '') +
+        ' \u00b7 ' + escapeHtml((Number(e.ms || 0) / 1000).toFixed(1)) + ' s</span></div>';
+    }
+
+    function load() {
+      var mine = ++asked;
+      list.innerHTML = '<p class="setting-note">Loading\u2026</p>';
+      api.get('/api/mcp/history?limit=200&pc=' + encodeURIComponent(pc.value) + '&key=' + encodeURIComponent(key.value), { quiet: true }).then(function (res) {
+        if (mine !== asked) return;
+        fill(pc, res && res.pcs);
+        fill(key, res && res.keys);
+        var rows = (res && res.entries) || [];
+        list.innerHTML = rows.length ? rows.map(row).join('')
+          : '<p class="setting-note">' + (pc.value || key.value ? 'Nothing for this choice.' : 'AI tools have done nothing yet.') + '</p>';
+      }, function () {
+        if (mine === asked) list.innerHTML = '<p class="setting-note">The history could not be loaded.</p>';
+      });
+    }
+
+    card.addEventListener('toggle', function () { if (card.open) load(); });
+    pc.addEventListener('change', load);
+    key.addEventListener('change', load);
   }
 
   // loadMachineMcpAccess shows, above the PC's activity list, which MCP keys may

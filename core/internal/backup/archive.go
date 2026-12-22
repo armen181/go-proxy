@@ -40,6 +40,7 @@ var kinds = []kind{
 	{name: "usage-ledger.json", max: 256 << 20},
 	{name: "usage-hours.jsonl", max: 512 << 20},
 	{name: "audit.log", max: 16 << 20},
+	{name: "mcp-history.log", max: 16 << 20},
 	{name: PassphraseFile, max: 4 << 10},
 	// goproxy.sh names this file in the start command.
 	{name: "open-design-control-key", max: 4 << 10, stays: true},

@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/mcp"
 )
 
 // mcpKeyPrefix marks MCP keys so they are recognizable in logs and config.
@@ -70,9 +72,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !on && cur.Settings.MCP != nil && cur.Settings.MCP.Enabled {
-			// Switching off ends every running call and takes back the SSH lines.
+			// Switching off ends every running call and job and takes back the
+			// SSH lines.
 			s.opts.MCP.EndCalls("")
-			s.opts.Machines.RevokeAccess("")
+			s.opts.Machines.EndAccess("")
 		}
 		if err := s.persistConfig(); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not save config"})
@@ -105,6 +108,30 @@ func (s *Server) mcpState(r *http.Request) map[string]any {
 		"url":     mcpURL(cfg, r),
 		"keys":    keys,
 	}
+}
+
+// handleMCPHistory implements GET /api/mcp/history?pc=&key=&limit=200: the
+// saved tool calls, newest first. pc and key are ids.
+func (s *Server) handleMCPHistory(w http.ResponseWriter, r *http.Request) {
+	if s.mcpDisabled(w) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+	q := r.URL.Query()
+	limit, err := strconv.Atoi(q.Get("limit"))
+	if err != nil || limit <= 0 {
+		limit = 200
+	}
+	page, err := s.opts.MCP.History().List(q.Get("pc"), q.Get("key"), min(limit, mcp.HistoryListMax))
+	if err != nil {
+		s.log.Printf("WARN admin: MCP history: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func timeOrEmpty(t time.Time) string {
@@ -239,7 +266,7 @@ func (s *Server) handleMCPKeyItem(w http.ResponseWriter, r *http.Request) {
 		}
 		// After the key is gone from the config, so that no call slips through.
 		s.opts.MCP.EndCalls(id)
-		s.opts.Machines.RevokeAccess(id)
+		s.opts.Machines.EndAccess(id)
 		if err := s.persistConfig(); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not save config"})
 			return
@@ -337,7 +364,7 @@ func (s *Server) handleMCPKeyItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(removed) > 0 {
 		s.opts.MCP.EndCalls(id, removed...)
-		s.opts.Machines.RevokeAccess(id, removed...)
+		s.opts.Machines.EndAccess(id, removed...)
 	}
 	if err := s.persistConfig(); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not save config"})

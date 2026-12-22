@@ -33,7 +33,7 @@ UI works in a desktop browser and on a phone.
   Use a button to install or update opencode on a PC, connect it to GoProxy and
   turn on its web UI. Open a terminal to a PC in the browser.
 - **AI access to Remote PCs (MCP).** AI clients can list your PCs, run commands
-  on them and get a short SSH login. Each client gets its own key, and each key
+  and long jobs on them, read and write files and get a short SSH login. Each client gets its own key, and each key
   lists the PCs it may use. This is off by default. See `SECURITY.md` before you
   turn it on.
 - **Phone.** The web UI has a phone layout with a tab bar at the bottom. You can

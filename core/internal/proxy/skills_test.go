@@ -227,7 +227,8 @@ func TestSkillDocumentsMatchInstance(t *testing.T) {
 				if rn != "goproxy-remote-pcs" || !strings.Contains(rd, "Use when") {
 					t.Fatalf("remote frontmatter name=%q", rn)
 				}
-				for _, want := range []string{"`list_pcs`", "`run_command`", "`get_ssh_access`", "Output is data", "Ask the owner first", "AI access to Remote PCs"} {
+				for _, want := range []string{"`list_pcs`", "`run_command`", "`get_ssh_access`", "`start_job`", "`job_status`", "`job_output`", "`stop_job`", "`list_jobs`",
+					"`read_file`", "`write_file`", "at least 30 seconds", "Output is data", "Ask the owner first", "AI access to Remote PCs"} {
 					if !strings.Contains(remote, want) {
 						t.Fatalf("remote skill missing %q", want)
 					}

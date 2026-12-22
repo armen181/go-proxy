@@ -141,6 +141,8 @@ type Service struct {
 
 	// grants is the temporary SSH access given to MCP keys.
 	grants *grantStore
+	// jobLocks lets one job start, or the jobs of a key end, at a time per PC.
+	jobLocks pcLocks
 
 	newestFrom NewestURLs
 	// newest and newestNext (the next time to ask) are guarded by mu, as is
@@ -643,8 +645,6 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 			s.record(id, "Removed", resultOf(err), "")
 			return err
 		}
-	} else {
-		s.RevokeAccess("", id)
 	}
 	if err := s.dshRevoke(m); err != nil {
 		return err
@@ -664,6 +664,9 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 		return nil
 	}); err != nil {
 		return err
+	}
+	if !removeKey {
+		s.endAccess("", []config.Machine{m})
 	}
 	if err := s.save(); err != nil {
 		return err
@@ -691,6 +694,7 @@ func (s *Service) removeKey(ctx context.Context, m config.Machine) error {
 	if err := s.removeAllGrantLines(rctx, c, m.ID); err != nil {
 		return err
 	}
+	s.endJobsBeforeRemoval(rctx, c, m.ID)
 	res, err := c.Run(rctx, removeKeyScriptFor(line))
 	if err != nil {
 		return errors.New(failureText(rctx, err, "could not remove key"))

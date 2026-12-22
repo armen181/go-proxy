@@ -2486,6 +2486,10 @@ input[type="range"].range::-moz-range-thumb {
 
 label[for="mcp-client"] { margin-top: 14px; }
 .mcp-snippet { margin-top: 10px; }
+.mcp-history { margin-top: 14px; }
+.mcp-history-filters { margin: 10px 0 0; }
+.log-filters.mcp-history-filters label:last-child { grid-column: auto; }
+.mcp-history-detail { display: block; margin-top: 2px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* ---- Last-5-minutes health: the total line and one line per account card ---- */
 .health-total { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 9px 14px; margin-bottom: 12px; box-shadow: var(--shadow); }

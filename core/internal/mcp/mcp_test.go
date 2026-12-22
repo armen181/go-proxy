@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,16 +32,20 @@ const testPW = "pw-test-mcp-7741"
 
 // env is a live config with PCs, MCP keys and a handler over them.
 type env struct {
-	t       *testing.T
-	live    *config.LiveConfig
-	svc     *machines.Service
-	h       *Handler
-	enabled atomic.Bool
-	srv     map[string]*sshtest.Server // PC id -> fake SSH server
-	pc      string                     // the PC the test key may use
-	other   string                     // a PC the test key may not use
-	token   string                     // the test key
-	keyID   string
+	t        *testing.T
+	live     *config.LiveConfig
+	svc      *machines.Service
+	h        *Handler
+	enabled  atomic.Bool
+	srv      map[string]*sshtest.Server // PC id -> fake SSH server
+	pc       string                     // the PC the test key may use
+	other    string                     // a PC the test key may not use
+	token    string                     // the test key
+	keyID    string
+	hist     *History
+	histPath string
+	low      atomic.Bool // low-write mode
+	logged   func() string
 }
 
 func newEnv(t *testing.T) *env {
@@ -52,6 +57,25 @@ func newEnv(t *testing.T) *env {
 	e.pc = e.addPC(ctx, "Office PC")
 	e.other = e.addPC(ctx, "Other PC")
 	e.enabled.Store(true)
+	var mu sync.Mutex
+	var logged strings.Builder
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Fprintf(&logged, format+"\n", args...)
+	}
+	e.logged = func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return logged.String()
+	}
+	e.histPath = filepath.Join(t.TempDir(), HistoryFile)
+	hist, err := OpenHistory(e.histPath, e.low.Load, logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hist.Close() })
+	e.hist = hist
 	e.h = NewHandler(Deps{
 		Enabled: e.enabled.Load,
 		Lookup: func(tok string) (Caller, bool) {
@@ -60,6 +84,8 @@ func newEnv(t *testing.T) *env {
 		},
 		Machines: e.svc,
 		Version:  "test",
+		Log:      logf,
+		History:  hist,
 	})
 	e.token = "gpm_" + strings.Repeat("a", 43)
 	e.keyID = "k-laptop"
@@ -302,17 +328,31 @@ func TestToolsList(t *testing.T) {
 	e := newEnv(t)
 	res := e.rpc("tools/list", map[string]any{})
 	tools := res["tools"].([]any)
-	if len(tools) != 3 {
-		t.Fatalf("%d tools", len(tools))
-	}
 	want := map[string]map[string]any{
 		"list_pcs":       {"readOnlyHint": true},
 		"run_command":    {"destructiveHint": true, "openWorldHint": true},
 		"get_ssh_access": {"destructiveHint": false},
+		"start_job":      {"destructiveHint": true, "openWorldHint": true},
+		"job_status":     {"readOnlyHint": true},
+		"job_output":     {"readOnlyHint": true},
+		"stop_job":       {"destructiveHint": true},
+		"list_jobs":      {"readOnlyHint": true},
+		"read_file":      {"readOnlyHint": true},
+		"write_file":     {"destructiveHint": true},
+	}
+	if len(tools) != len(want) {
+		t.Fatalf("%d tools", len(tools))
 	}
 	for _, raw := range tools {
 		tl := raw.(map[string]any)
 		name := tl["name"].(string)
+		if want[name] == nil {
+			t.Errorf("%s is new here", name)
+		}
+		// What is offered can be called, too.
+		if bad := e.call(name, map[string]any{"no-such-argument": 1}); !isError(bad) || text(bad) != "invalid arguments" {
+			t.Errorf("%s with an unknown argument: %v", name, bad)
+		}
 		ann := tl["annotations"].(map[string]any)
 		for k, v := range want[name] {
 			if ann[k] != v {

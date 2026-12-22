@@ -41,7 +41,7 @@ var errAccessEnded = errors.New("access ended")
 type grantStore struct {
 	mu      sync.Mutex
 	byID    map[string]mcpGrant
-	locks   map[string]*sync.Mutex
+	locks   pcLocks
 	cleaned map[string]bool
 	// retry is the pause between tries to reach a PC that is off.
 	retry time.Duration
@@ -49,7 +49,7 @@ type grantStore struct {
 
 func newGrantStore() *grantStore {
 	return &grantStore{
-		byID: map[string]mcpGrant{}, locks: map[string]*sync.Mutex{}, cleaned: map[string]bool{},
+		byID: map[string]mcpGrant{}, cleaned: map[string]bool{},
 		retry: time.Minute,
 	}
 }
@@ -142,15 +142,7 @@ func (s *Service) GrantAccess(ctx context.Context, id string, by Actor, publicKe
 // authorized_keys. Two changes at once could lose lines, and with them the
 // owner's own way in. It returns the unlock function.
 func (s *Service) lockKeys(machineID string) func() {
-	s.grants.mu.Lock()
-	l := s.grants.locks[machineID]
-	if l == nil {
-		l = &sync.Mutex{}
-		s.grants.locks[machineID] = l
-	}
-	s.grants.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	return s.grants.locks.lock(machineID)
 }
 
 // forgetEndedLocked stops tracking grants that have ended. Their lines go at
@@ -242,9 +234,22 @@ func linesOf(grants ...mcpGrant) grantLines {
 // on the given PCs (all PCs when none is given). It returns at once; the lines
 // are removed in the background.
 func (s *Service) RevokeAccess(owner string, machineIDs ...string) {
+	s.revokeAccess(owner, s.machinesOf(machineIDs))
+}
+
+// machinesOf are the PCs with these ids, or all PCs when there are none.
+func (s *Service) machinesOf(ids []string) []config.Machine {
+	all := s.live.Get().Machines
+	if len(ids) == 0 {
+		return all
+	}
+	return slices.DeleteFunc(all, func(m config.Machine) bool { return !slices.Contains(ids, m.ID) })
+}
+
+func (s *Service) revokeAccess(owner string, pcs []config.Machine) {
 	byPC := map[string][]mcpGrant{}
 	for _, g := range s.takeGrants(func(g mcpGrant) bool {
-		return (owner == "" || g.Owner == owner) && (len(machineIDs) == 0 || slices.Contains(machineIDs, g.MachineID))
+		return (owner == "" || g.Owner == owner) && slices.ContainsFunc(pcs, func(m config.Machine) bool { return m.ID == g.MachineID })
 	}) {
 		byPC[g.MachineID] = append(byPC[g.MachineID], g)
 	}
@@ -252,10 +257,7 @@ func (s *Service) RevokeAccess(owner string, machineIDs ...string) {
 	// in each line. The last of them ends 8 hours after the start; until then
 	// every PC is asked, later only those with a login.
 	oldEnd := s.started.Add(MaxAccessDuration)
-	for _, m := range s.live.Get().Machines {
-		if len(machineIDs) > 0 && !slices.Contains(machineIDs, m.ID) {
-			continue
-		}
+	for _, m := range pcs {
 		l := linesOf(byPC[m.ID]...)
 		if s.now().Before(oldEnd) && oldEnd.After(l.until) && m.HostKey != "" {
 			l.until = oldEnd

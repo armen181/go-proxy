@@ -243,11 +243,20 @@ An MCP key is a credential like a password for each PC it lists:
 
 - `run_command` runs any shell command as that PC's user (no sudo password). Anyone
   with the key can read and change that user's files while the key is active.
+- `start_job` runs such a command without a time limit. It goes on when the connection
+  or GoProxy ends, until it is done, stopped, or the key loses its access.
+- `read_file` and `write_file` read and write one text file as that user. They add no
+  new right: a key can do the same with `run_command`. There is no list of forbidden
+  paths, because it would only look like a protection.
 - `get_ssh_access` adds a line to that user's `authorized_keys` for a public key the
   client sends. The line is `restrict,pty` with an `expiry-time`, so sshd refuses it
   after that time even when GoProxy is off. A session that is still open then is
   ended on the PC. It lasts 1 to 480 minutes.
 - A key sees only its own PCs. A PC it may not use looks the same as an unknown PC.
+- With the job tools a key sees and stops only the jobs it started; the job's folder
+  has the id of its key, never the key. This keeps agents apart, it is no wall between
+  them: two keys for the same PC act as the same user, so each can read the other's
+  files and end its programs with `run_command`.
 - A key for **All PCs** (`allMachines`) has no list: it reaches every Remote PC there
   is, and a PC you add later as soon as its host key is confirmed, with nothing more
   to approve. Adding a PC to GoProxy therefore gives every such key access to it.
@@ -256,7 +265,7 @@ An MCP key is a credential like a password for each PC it lists:
 Controls: keys are random 32-byte secrets, stored as SHA-256 and shown once. Creating
 a key, adding a PC to it, turning on All PCs and switching the server on need a web
 login with the password entered in the last 10 minutes. Going back from All PCs to a
-list ends the key's commands and SSH logins on every PC the list leaves out. Device (phone) tokens cannot manage keys or
+list ends the key's commands, jobs and SSH logins on every PC the list leaves out. Device (phone) tokens cannot manage keys or
 the switch, and an MCP key does not work on `/api/*` or `/v1/*`. Keys are never
 exported, and an import neither adds nor changes them.
 
@@ -269,10 +278,20 @@ for DSH's key in `~/.dsh/.env`): tick only the PCs that PC's agent needs. Runnin
 replaces the key; unticking all PCs deletes it and removes the file. Making it needs
 the same recent password entry as "New key".
 
-Logs: each command and grant is in the PC's activity list with the key's name, the
-exit code and the duration. The first 300 characters of a command are kept in memory
-only; they are never written to the log file, and device tokens do not see them.
-Command output is never logged.
+Logs: each command, job, file and grant is in the PC's activity list with the key's
+name (in memory only; device tokens do not see commands and paths). Every tool call,
+refused ones too, is also saved in `mcp-history.log` in the data folder (mode 0600, at
+most 2 MB and 90 days) and shown in Settings and by `GET /api/mcp/history` (web login
+only). Both have the first 300 characters of the command or path. The secrets GoProxy
+recognizes are taken out first, but a password of another form in a command stays
+readable there: tell your agents to keep secrets in files on the PC. Output and the
+contents of files are never in the activity list, the history or the daemon log, and
+the daemon log has no commands or paths.
+
+On the PC, a job's command and output stay in `~/.local/share/goproxy/jobs` (mode 700)
+for 7 days. GoProxy sends nothing but job ids of its own form into a shell there, puts
+every path and folder in quotes, and before it stops a job it checks that the saved
+process number still belongs to that job.
 
 What taking access away cannot undo: while it had access, the client could change
 anything that user can change, also its `~/.ssh/authorized_keys`, and so leave
@@ -285,7 +304,9 @@ read GoProxy's config, with every account key and GoProxy's SSH key.
 Limits: a stream keeps its first and last 32 KiB of output, and a command that prints
 more than 4 MB is stopped; at most 4 commands run at a time; a command
 and everything it started is ended at its timeout (max 600 s), when the key is
-deleted, or when the server is switched off. At most
+deleted, or when the server is switched off. A PC runs at most 4 jobs, and a job
+keeps at most 10 MB of output there; its jobs end with the key's access, too. A PC that is
+unreachable at that moment is tried again for 8 hours while GoProxy runs. At most
 10 temporary logins per PC.
 Do not give a key to a model or tool you do not trust with the PC.
 

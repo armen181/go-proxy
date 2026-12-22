@@ -74,7 +74,8 @@ func newPlace(t *testing.T, name, configPassword string) *place {
 	st.Flush()
 	for file, content := range map[string]string{
 		"admin-credentials.json": `{"username":"` + name + `"}`, "audit.log": `{"action":"` + name + `"}` + "\n",
-		"admin-token": "token-" + name, "config-password": "pw-" + name, "goproxyd.log": "log-" + name,
+		"mcp-history.log": `{"tool":"` + name + `"}` + "\n",
+		"admin-token":     "token-" + name, "config-password": "pw-" + name, "goproxyd.log": "log-" + name,
 		"backup-passphrase": "phrase of " + name, "admin-initial-password.txt": "first-" + name,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0o600); err != nil {
@@ -189,7 +190,7 @@ func TestMoveToAnotherComputer(t *testing.T) {
 		t.Errorf("addresses = %s:%d, %d", s.AdminBind, s.AdminPort, s.ProxyPort)
 	}
 	after, source := tree(t, to.DataDir), tree(t, from.DataDir)
-	for _, name := range []string{"state.json", "requests.log", "usage-ledger.json", "usage-hours.jsonl", "audit.log", "admin-credentials.json", "backup-passphrase"} {
+	for _, name := range []string{"state.json", "requests.log", "usage-ledger.json", "usage-hours.jsonl", "audit.log", "mcp-history.log", "admin-credentials.json", "backup-passphrase"} {
 		if after[name] == "" || after[name] != source[name] {
 			t.Errorf("%s = %q, want the old computer's %q", name, after[name], source[name])
 		}
@@ -209,7 +210,7 @@ func TestMoveToAnotherComputer(t *testing.T) {
 			kept[rest] = content
 		}
 	}
-	for _, name := range []string{"config.json", "admin-credentials.json", "requests.log", "usage-ledger.json", "usage-hours.jsonl", "audit.log", "backup-passphrase", "admin-initial-password.txt"} {
+	for _, name := range []string{"config.json", "admin-credentials.json", "requests.log", "usage-ledger.json", "usage-hours.jsonl", "audit.log", "mcp-history.log", "backup-passphrase", "admin-initial-password.txt"} {
 		if kept[name] == "" || kept[name] != before[name] {
 			t.Errorf("%s is not in %s", name, r.Before)
 		}

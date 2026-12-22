@@ -41,8 +41,8 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/config/` | `Config`, `Settings`, validation, encrypted save/load, price and model facts |
 | `core/internal/admin/` | admin REST, SSE, web login, device tokens, OpenAPI |
 | `core/internal/sshx/` | Remote PCs: GoProxy's SSH identity, local-network address check, host-key pinning, `sh -s` runs |
-| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log, opencode setup, DeepSeek Harness setup (`dsh.go`, `dshpatch.go`), MCP command runs and temporary SSH grants (`mcp.go`) |
-| `core/internal/mcp/` | MCP server for Remote PCs on `/mcp`: stateless JSON-RPC, MCP keys, tools `list_pcs`, `run_command`, `get_ssh_access`; 4 commands at a time |
+| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log, opencode setup, DeepSeek Harness setup (`dsh.go`, `dshpatch.go`), MCP command runs and temporary SSH grants (`mcp.go`), long jobs that outlive the connection (`jobs.go`, their shell side `jobscripts.go`), reading and writing files (`files.go`) |
+| `core/internal/mcp/` | MCP server for Remote PCs on `/mcp`: stateless JSON-RPC, MCP keys, tools `list_pcs`, `run_command`, `get_ssh_access`, `start_job`, `job_status`, `job_output`, `stop_job`, `list_jobs`, `read_file`, `write_file`; 4 commands at a time; saved history of the calls (`history.go`, `mcp-history.log`) |
 | `core/internal/terminal/` | Remote PC terminal: websocket to SSH PTY bridge, limits (4 open, 30 min idle), no keystroke logging |
 | `core/internal/web/web/` | embedded web UI (vanilla JS, no build step) |
 | `core/internal/netguard/` | Host and Origin guard for both listeners |
@@ -106,7 +106,7 @@ The route table is in `core/internal/admin/admin.go`. The groups are:
 `/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/routing`,
 `/api/groups*`, `/api/settings`, `/api/sessions*`, `/api/cache-guard*`,
 `/api/requests*`, `/api/users*`, `/api/opencode/*`, `/api/tokens*`, `/api/stats*`,
-`/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/backup*`, `/api/machines*`, `/api/mcp*`, `/api/vpn/status`,
+`/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/backup*`, `/api/machines*`, `/api/mcp*` (state, keys, history), `/api/vpn/status`,
 `/api/metrics`, `/api/logs`, `/api/audit`, `/api/selfcheck`, `/api/openapi.json`. Full details: `docs/runbook.md` section 4.
 The phone API is `docs/API.md`.
 

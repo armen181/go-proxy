@@ -208,9 +208,9 @@ func (l *RequestLog) growLocked(n int) {
 	l.buf = append(make([]byte, 0, size), l.buf...)
 }
 
-// find calls match with each line, newest first, until it returns true. Lines
+// Find calls match with each line, newest first, until it returns true. Lines
 // of a memory-held log are not copied, so match must not keep them.
-func (l *RequestLog) find(match func(line []byte) bool) error {
+func (l *RequestLog) Find(match func(line []byte) bool) error {
 	l.mu.Lock()
 	if !l.mem {
 		l.mu.Unlock()

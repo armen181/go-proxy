@@ -3413,6 +3413,41 @@
         "responses": {"200": {"description": "Cancelled"}, "404": {"description": "No such open request"}, "409": {"description": "Cannot be cancelled"}}
       }
     },
+    "/api/mcp/history": {
+      "get": {
+        "summary": "What MCP keys did on the Remote PCs (web login)",
+        "description": "Every tool call of an MCP key, newest first, refused ones too: when, which key, which PC, the tool, the command or path (cut, without the secrets GoProxy recognizes) and how it ended. Never output or the content of a file. Kept for 90 days, at most 2 MB.",
+        "tags": ["mcp"],
+        "operationId": "get_api_mcp_history",
+        "security": [{"bearerAuth": []}],
+        "parameters": [
+          {"name": "pc", "in": "query", "description": "Only this PC (id)", "schema": {"type": "string"}},
+          {"name": "key", "in": "query", "description": "Only this MCP key (id)", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 200, "maximum": 1000}}
+        ],
+        "responses": {
+          "200": {"description": "Calls.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "entries": {"type": "array", "items": {"type": "object", "properties": {
+              "time": {"type": "string", "format": "date-time"},
+              "keyId": {"type": "string"},
+              "key": {"type": "string", "description": "The key's name at that time"},
+              "pcId": {"type": "string", "description": "Missing when the call named a PC the key may not use, or none"},
+              "pc": {"type": "string", "description": "The PC's name at that time, or what the call named"},
+              "tool": {"type": "string", "description": "For example run_command or start_job"},
+              "detail": {"type": "string", "description": "The command, the path or the job id, cut to 300 characters"},
+              "result": {"type": "string", "description": "For example: exit 0, 120 bytes written, or why it did not work"},
+              "failed": {"type": "boolean", "description": "Refused, or it did not work. A command that ran has not failed, whatever its exit code."},
+              "ms": {"type": "integer", "description": "How long the call took"}
+            }}},
+            "pcs": {"type": "array", "description": "All PCs in the history, for a filter", "items": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}}},
+            "keys": {"type": "array", "description": "All keys in the history, for a filter", "items": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}}}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"},
+          "403": {"description": "Web login required (device tokens are refused)"},
+          "503": {"description": "No MCP server in this GoProxy"}
+        }
+      }
+    },
     "/api/audit": {
       "get": {
         "summary": "History of the changes made in GoProxy",
@@ -9975,7 +10010,7 @@
       },
       "put": {
         "summary": "Switch the MCP server on or off",
-        "description": "Switching on needs the password. Switching off ends running MCP calls and takes back temporary SSH access.",
+        "description": "Switching on needs the password. Switching off ends running MCP calls and jobs and takes back temporary SSH access.",
         "tags": [
           "mcp"
         ],
