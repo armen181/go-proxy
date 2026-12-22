@@ -36,6 +36,9 @@ const (
 	// when it ends (MachineID and JobID are set; Done and OK on the end).
 	// The lines themselves are not sent; the UI fetches the job.
 	EventMachineJob = "machine.job"
+	// EventActive fires when an open request starts, changes phase or ends
+	// (Active is set); the Now panel updates in place.
+	EventActive = "request.active"
 )
 
 // Event is one bus event. Payload is kept small and JSON-friendly.
@@ -59,6 +62,8 @@ type Event struct {
 	JobID string `json:"jobId,omitempty"`
 	Done  bool   `json:"done,omitempty"`
 	OK    bool   `json:"ok,omitempty"`
+	// Active is set on request.active events (phase "done" when it ended).
+	Active *ActiveRequest `json:"active,omitempty"`
 }
 
 // EventBus is a small fan-out broadcaster for SSE subscribers. Subscribers

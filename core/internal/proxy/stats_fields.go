@@ -22,11 +22,17 @@ type firstByteWriter struct {
 	first time.Time
 	done  bool   // stop scanning (marked, or not an SSE reply)
 	carry []byte // partial line between writes
+	// onFirst / onBytes let the active request registry follow the reply.
+	onFirst func(time.Time)
+	onBytes func(int)
 }
 
 func (f *firstByteWriter) Write(p []byte) (int, error) {
 	if !f.done && len(p) > 0 {
 		f.scan(p)
+	}
+	if f.onBytes != nil && len(p) > 0 {
+		f.onBytes(len(p))
 	}
 	return f.ResponseWriter.Write(p)
 }
@@ -62,6 +68,9 @@ func (f *firstByteWriter) mark() {
 	f.first = time.Now()
 	f.done = true
 	f.carry = nil
+	if f.onFirst != nil {
+		f.onFirst(f.first)
+	}
 }
 
 // contentBearing reports whether an SSE data payload carries model output:

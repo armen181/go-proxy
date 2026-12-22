@@ -3290,6 +3290,50 @@
         }
       }
     },
+    "/api/requests/active/{id}/resume": {
+      "post": {
+        "summary": "Resume a peak-paused open request now",
+        "tags": ["requests"],
+        "operationId": "post_api_requests_active_resume",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "Resumed"}, "404": {"description": "No such open request"}, "409": {"description": "Not paused for peak hours"}}
+      }
+    },
+    "/api/requests/active/{id}/cancel": {
+      "post": {
+        "summary": "Cancel an open request",
+        "tags": ["requests"],
+        "operationId": "post_api_requests_active_cancel",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "Cancelled"}, "404": {"description": "No such open request"}, "409": {"description": "Cannot be cancelled"}}
+      }
+    },
+    "/api/requests/active": {
+      "get": {
+        "summary": "Requests that are open right now (Now panel)",
+        "description": "Every request still open: paused for peak hours, waiting for quota, uploading, waiting for the first token or streaming. Each entry has phase, detail, since, until, inputTokens, expectedFirstTokenMs, firstTokenMs, outputTokens, speedTps, canResume and canCancel. No prompts or responses. POST /api/requests/active/{id}/resume resumes a peak-paused session (web login); POST /api/requests/active/{id}/cancel cancels the request (web login).",
+        "tags": ["requests"],
+        "operationId": "get_api_requests_active",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "Open requests.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "requests": {"type": "array", "items": {"type": "object", "properties": {
+              "id": {"type": "string"}, "model": {"type": "string"}, "phase": {"type": "string"},
+              "detail": {"type": "string"}, "sessionId": {"type": "string"},
+              "until": {"type": "string", "format": "date-time"},
+              "inputTokens": {"type": "integer"}, "expectedFirstTokenMs": {"type": "integer"},
+              "firstTokenMs": {"type": "integer"}, "outputTokens": {"type": "integer"},
+              "speedTps": {"type": "number"}, "accountId": {"type": "string"},
+              "canResume": {"type": "boolean"}, "canCancel": {"type": "boolean"}
+            }}},
+            "now": {"type": "string", "format": "date-time"}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
     "/api/requests": {
       "get": {
         "summary": "Recent request records",
@@ -9633,6 +9677,11 @@
         "type": "machine.job",
         "payload": "{type, time, machineId, jobId, done?, ok?}",
         "when": "Each output line of a Remote PC job and once when it ends (done, ok); the output lines themselves are not sent, fetch GET /api/machines/{id}/jobs/{jobId}"
+      },
+      {
+        "type": "request.active",
+        "payload": "{type, time, active: ActiveRequest}",
+        "when": "An open request starts, changes phase (paused_peak/quota_wait/uploading/waiting_first_token/streaming) or ends (phase done); matches GET /api/requests/active"
       }
     ]
   }

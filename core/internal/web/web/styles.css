@@ -2461,3 +2461,13 @@ label[for="mcp-client"] { margin-top: 14px; }
      start lower than its neighbour with three. */
   .account-grid .account-bars, .grp-members-grid .account-bars { margin-top: 0; }
 }
+
+/* Now panel: open requests on the dashboard */
+.active-panel { margin: 0 0 16px; }
+.active-card { padding: 12px 14px; }
+.active-head { font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: 8px; }
+.active-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); }
+.active-row:first-of-type { border-top: 0; padding-top: 0; }
+.active-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.active-btns { display: flex; gap: 6px; flex-shrink: 0; }
+@media (max-width: 600px) { .active-row { flex-direction: column; align-items: stretch; } .active-btns { justify-content: flex-end; } }

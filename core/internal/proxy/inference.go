@@ -107,6 +107,14 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		rec.SessionID, rec.ParentSessionID = sc.id, sc.parent
 	}
 	rec.Stream = stream
+	active := s.activeBegin(rec)
+	if active != nil {
+		defer active.end()
+		active.update(func(a *ActiveRequest) {
+			a.SessionID = rec.SessionID
+			a.Path = path
+		})
+	}
 	var guard *cacheGuardTurn
 	// Title requests carry the session id but different messages; they
 	// would reset the cache guard's turn-to-turn comparison.
@@ -221,6 +229,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		ctx = r.Context()
 		ctx = context.WithValue(ctx, incomingHeadersKey{}, r.Header)
 	}
+	ctx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+	if active != nil {
+		active.setCancel(cancelReq)
+	}
 
 	// 2b. Cache guard: a session whose prompt cache kept missing is stopped
 	// before it burns more quota (until the user starts a new session or
@@ -235,6 +248,29 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
+	if active != nil {
+		inTokens := ctxEstimate
+		if inTokens <= 0 {
+			inTokens = len(body) / 4
+			if inTokens < 1 {
+				inTokens = 1
+			}
+		}
+		expected := int64(inTokens) * 13 / 100 // ~13 s per 100k input tokens
+		if expected < 1000 {
+			expected = 1000
+		}
+		active.update(func(a *ActiveRequest) {
+			a.Phase = "uploading"
+			a.Since = time.Now()
+			a.InputTokens = inTokens
+			a.BodyBytes = len(body)
+			a.ExpectedTTFT = expected
+			a.Detail = fmt.Sprintf("uploading %d tokens", inTokens)
+			a.CanCancel = true
+		})
+	}
+
 	// 2c. Peak-hour pause: a session marked "Pause in peak hours" waits for
 	// off-peak. The request is held just under opencode's header timeout,
 	// then answered 429 + Retry-After; opencode retries by itself. If the
@@ -242,6 +278,15 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	if paused, end := s.peakPaused(sc, model, time.Now()); paused && rec.Stream {
 		// Streaming (opencode's main requests): hold the connection open
 		// until the pause ends, then forward on the same response.
+		if active != nil {
+			active.update(func(a *ActiveRequest) {
+				a.Phase = "paused_peak"
+				a.Since = time.Now()
+				a.Until = end
+				a.Detail = fmt.Sprintf("paused for peak hours until %s", end.UTC().Format("15:04"))
+				a.CanResume = true
+			})
+		}
 		chatClient := (path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat
 		held := time.Now()
 		ok := s.holdStreamForOffPeak(ctx, w, sc, model, end, chatClient, path)
@@ -257,7 +302,25 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			return
 		}
 		w = &committedSSE{ResponseWriter: w}
+		if active != nil {
+			active.update(func(a *ActiveRequest) {
+				a.Phase = "uploading"
+				a.Since = time.Now()
+				a.Until = time.Time{}
+				a.Detail = ""
+				a.CanResume = false
+			})
+		}
 	} else if paused {
+		if active != nil {
+			active.update(func(a *ActiveRequest) {
+				a.Phase = "paused_peak"
+				a.Since = time.Now()
+				a.Until = end
+				a.Detail = fmt.Sprintf("paused for peak hours until %s", end.UTC().Format("15:04"))
+				a.CanResume = false
+			})
+		}
 		held := time.Now()
 		ok := s.waitForOffPeak(ctx, end)
 		rec.PausedMS = time.Since(held).Milliseconds()
@@ -447,6 +510,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	qw := s.newQuotaWait(snap, hw, rec.Stream,
 		(path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat, model, routeModel, path, start)
 	if qw != nil {
+		if active != nil {
+			qw.activeID = active.id
+		}
 		ctx = context.WithValue(ctx, quotaWaitKey{}, qw)
 	}
 	// Wrap for response capture (Inspect) when enabled — captures the final
@@ -462,6 +528,18 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		w = tcap
 	}
 	fbw := &firstByteWriter{ResponseWriter: w}
+	if active != nil {
+		fbw.onFirst = func(t time.Time) {
+			active.update(func(a *ActiveRequest) {
+				a.Phase = "streaming"
+				a.Since = t
+				a.FirstTokenMS = t.Sub(start).Milliseconds()
+				a.Detail = ""
+				a.CanResume = false
+			})
+		}
+		fbw.onBytes = active.addOutput
+	}
 	var (
 		pick      router.PickResult
 		status    int
@@ -512,6 +590,19 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			}
 		}
 		rec.BestEffort = pick.BestEffort
+		if active != nil {
+			active.update(func(a *ActiveRequest) {
+				a.Phase = "waiting_first_token"
+				a.Since = time.Now()
+				a.AccountID = pick.AccountID
+				a.Until = time.Time{}
+				a.Detail = fmt.Sprintf("waiting for the first token (≈%d ms expected)", a.ExpectedTTFT)
+				a.CanResume = false
+				if a.ExpectedTTFT == 0 {
+					a.Detail = "waiting for the first token"
+				}
+			})
+		}
 		var sendAt time.Time
 		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel), rec.Stream, &sendAt)
 		if !sendAt.IsZero() {

@@ -57,6 +57,8 @@ type quotaWait struct {
 	cause string
 	// shutdown is set when the hold ended because GoProxy is shutting down.
 	shutdown bool
+	// activeID links this wait to the Now panel's active request entry.
+	activeID string
 }
 
 func (q *quotaWait) shutdownInterrupted() bool {
@@ -130,8 +132,25 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 		return false
 	}
 	started := time.Now()
-	defer func() { q.waited += time.Since(started) }()
 	back := started.Add(time.Duration(e.RetryAfterSecs) * time.Second)
+	if q.activeID != "" {
+		q.s.activeUpdateByID(q.activeID, func(a *ActiveRequest) {
+			a.Phase = "quota_wait"
+			a.Since = started
+			a.Until = back
+			a.Detail = fmt.Sprintf("waiting for quota (%s) until %s", e.Cause, back.UTC().Format("15:04"))
+			a.CanResume = false
+			a.CanCancel = true
+		})
+		defer q.s.activeUpdateByID(q.activeID, func(a *ActiveRequest) {
+			a.Phase = "uploading"
+			a.Since = time.Now()
+			a.Until = time.Time{}
+			a.Detail = ""
+			a.CanResume = false
+		})
+	}
+	defer func() { q.waited += time.Since(started) }()
 	limit := q.until
 	if !q.stream {
 		limit = minTime(limit, started.Add(quotaHoldMax))

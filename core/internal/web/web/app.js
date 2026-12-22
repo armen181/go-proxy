@@ -1320,6 +1320,7 @@
     html += '<div id="cg-banner">' + cacheGuardBannerInner(d) + '</div>';
     html += '<div id="sess-summary">' + sessionsSummaryHTML(d) + '</div>';
     html += '<div class="today-strip" id="dash-today">' + todayStripInner(dashToday.data) + '</div>';
+    html += '<div id="dash-active" class="active-panel"></div>';
 
     var accounts = (d && d.accounts) || [];
     if (!accounts.length && !((d && d.groups) || []).length) {
@@ -1990,6 +1991,21 @@
         .then(function () { toast('Quota re-check scheduled', 'success'); })
         .catch(function () { toast('Re-check failed', 'error'); });
     });
+    var activeEl = $('#dash-active');
+    if (activeEl) activeEl.addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-active-action]');
+      if (!btn) return;
+      var id = btn.getAttribute('data-active-id');
+      var action = btn.getAttribute('data-active-action');
+      btn.disabled = true;
+      api.post('/api/requests/active/' + encodeURIComponent(id) + '/' + action, {}).then(function () {
+        toast(action === 'resume' ? 'Resumed' : 'Request cancelled', 'success');
+        fetchActiveRequests(true);
+      }).catch(function (err) {
+        toast((err && err.data && err.data.error) || (action + ' failed'), 'error');
+        btn.disabled = false;
+      });
+    });
     var openLog = $('[data-action="open-log"]');
     if (openLog) openLog.addEventListener('click', function () { openRequestLog(); });
     // Group-card click / "open" → show the member providers popup.
@@ -2157,6 +2173,8 @@
       }
     }
     patchTodayStrip();
+    patchActivePanel();
+    fetchActiveRequests(true);
     return true;
   }
 
@@ -2290,6 +2308,64 @@
 
   // dashTick refreshes relative times in place and fetches the 24 h stats at
   // most every 15 s.
+  // Now panel: every open request, loaded from GET /api/requests/active and
+  // kept live by request.active SSE events and a 2 s poll while visible.
+  var dashActive = { list: [], at: 0, inflight: null };
+  function activePhaseLine(a) {
+    var t = a.until ? ' until ' + new Date(a.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+    switch (a.phase) {
+      case 'paused_peak': return 'paused for peak hours' + t;
+      case 'quota_wait': return a.detail || ('waiting for quota' + t);
+      case 'uploading': return 'uploading ' + FMT.compact(a.inputTokens || 0) + ' tokens';
+      case 'waiting_first_token': return 'waiting for first token' + (a.expectedFirstTokenMs ? ' (\u2248' + Math.round(a.expectedFirstTokenMs / 1000) + ' s expected)' : '');
+      case 'streaming':
+        return 'streaming' + (a.speedTps ? ' ' + Math.round(a.speedTps) + ' tok/s' : '') +
+          (a.firstTokenMs ? ' \u00b7 first token ' + FMT.latency(a.firstTokenMs) : '');
+      default: return a.phase || 'preparing';
+    }
+  }
+  function activePanelInner(list) {
+    list = list || [];
+    if (!list.length) return '';
+    var rows = list.map(function (a) {
+      var txt = activePhaseLine(a);
+      var who = a.sessionId ? (' \u00b7 session ' + a.sessionId.slice(0, 8)) : (a.userName ? ' \u00b7 ' + a.userName : '');
+      var age = a.time ? Math.max(0, Math.round((Date.now() - new Date(a.time).getTime()) / 1000)) + ' s' : '';
+      var btns = '';
+      if (a.canResume) btns += '<button class="btn btn-secondary btn-sm" data-active-action="resume" data-active-id="' + escapeHtml(a.id) + '">Resume now</button>';
+      if (a.canCancel) btns += '<button class="btn btn-ghost btn-sm" data-active-action="cancel" data-active-id="' + escapeHtml(a.id) + '">Cancel</button>';
+      return '<div class="active-row"><div class="active-main"><strong>' + escapeHtml(a.model || '?') + '</strong>' +
+        '<span class="muted">' + escapeHtml(who) + ' \u00b7 ' + escapeHtml(txt) + (age ? ' \u00b7 ' + age : '') + '</span></div>' +
+        '<div class="active-btns">' + btns + '</div></div>';
+    }).join('');
+    return '<div class="card active-card"><div class="active-head">Now \u00b7 ' + list.length + ' open request' + (list.length === 1 ? '' : 's') + '</div>' + rows + '</div>';
+  }
+  function patchActivePanel() {
+    var el = $('#dash-active', viewEl);
+    if (!el) return;
+    var h = activePanelInner(dashActive.list);
+    if (el._fp !== h) { el._fp = h; el.innerHTML = h; }
+  }
+  function updateActiveFromEvent(active) {
+    if (!active) return;
+    var list = dashActive.list.filter(function (a) { return a.id !== active.id; });
+    if (active.phase !== 'done') list.unshift(active);
+    dashActive.list = list;
+    if (CURRENT_VIEW === 'dashboard') patchActivePanel();
+  }
+  state.onActive = updateActiveFromEvent;
+  function fetchActiveRequests(force) {
+    if (CURRENT_VIEW !== 'dashboard') return Promise.resolve();
+    if (!force && Date.now() - dashActive.at < 2000) return Promise.resolve();
+    if (dashActive.inflight) return dashActive.inflight;
+    dashActive.at = Date.now();
+    dashActive.inflight = api.get('/api/requests/active', { quiet: true }).then(function (r) {
+      dashActive.list = (r && r.requests) || [];
+      if (CURRENT_VIEW === 'dashboard') patchActivePanel();
+    }).catch(function () {}).then(function () { dashActive.inflight = null; });
+    return dashActive.inflight;
+  }
+
   function dashTick() {
     if (document.hidden || CURRENT_VIEW !== 'dashboard') return;
     $$('.live-ago', viewEl).forEach(function (el) {
@@ -2299,12 +2375,14 @@
       el.textContent = FMT.countdown(el.getAttribute('data-reset-at'));
     });
     if (Date.now() - dashToday.at >= DASH_STATS_EVERY) fetchToday();
+    fetchActiveRequests(false);
   }
 
   function startDashTimer() {
     stopDashTimer();
-    dashTimer = setInterval(dashTick, 5000);
+    dashTimer = setInterval(dashTick, 2000);
     if (Date.now() - dashToday.at >= DASH_STATS_EVERY) fetchToday();
+    fetchActiveRequests(true);
   }
 
   function stopDashTimer() {

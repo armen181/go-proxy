@@ -130,6 +130,8 @@ type Server struct {
 	// from reported usage (see context_ratio.go).
 	ctxRatioMu sync.Mutex
 	ctxRatios  map[string]*contextRatioState
+	// active lists open requests for the Now panel and /api/requests/active.
+	active *activeRegistry
 }
 
 // shrinkCacheBytes is the memory limit of the screenshot shrink cache.
@@ -138,7 +140,7 @@ const shrinkCacheBytes = 32 << 20
 // New builds the proxy server and its request handler.
 func New(opts Options) *Server {
 	s := &Server{opts: opts, started: time.Now(), Responses: NewResponseCapture(),
-		shrink: imageshrink.NewCache(shrinkCacheBytes, 0), shutdownCh: make(chan struct{})}
+		shrink: imageshrink.NewCache(shrinkCacheBytes, 0), shutdownCh: make(chan struct{}), active: newActiveRegistry()}
 	if opts.Console != nil {
 		s.SetConsole(opts.Console)
 	}

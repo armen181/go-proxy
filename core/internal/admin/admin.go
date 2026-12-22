@@ -307,6 +307,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/groups/", s.auth(s.handleGroupItem))
 	mux.HandleFunc("/api/settings", s.auth(s.handleSettings))
 	mux.HandleFunc("/api/requests", s.auth(s.handleRequests))
+	mux.HandleFunc("/api/requests/active", s.auth(s.handleActiveRequests))
+	mux.HandleFunc("/api/requests/active/", s.authWeb(s.handleActiveRequestItem))
 	mux.HandleFunc("/api/requests/", s.auth(s.handleRequestItem))
 	mux.HandleFunc("/api/users", s.auth(s.handleUsers))
 	mux.HandleFunc("/api/users/", s.auth(s.handleUserItem))

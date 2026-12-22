@@ -152,6 +152,9 @@
         // approve view re-renders itself from the hook.
         if (ev) state.onSignin(ev);
         break;
+      case 'request.active':
+        if (state.onActive) state.onActive(ev);
+        break;
       case 'request.done':
         if (ev && ev.request) {
           var recs = (state.data && state.data.requests) || [];
