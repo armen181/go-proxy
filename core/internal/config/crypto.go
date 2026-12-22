@@ -144,21 +144,41 @@ func Marshal(v any, password string) ([]byte, error) {
 	})
 }
 
+// Errors of Unmarshal that say nothing against the file itself. Any other
+// error means that the file is damaged.
+var (
+	errNoPassword   = errors.New("config file is encrypted but no password was provided: put it in the file config-password in the data folder (mode 0600) or in GOPROXY_PASSWORD")
+	errNotEncrypted = errors.New("config file is not encrypted but a password was provided")
+	errDecrypt      = errors.New("config decrypt failed (wrong password or tampered file)")
+)
+
 // Unmarshal parses data into v. It auto-detects the encrypted envelope
-// (presence of a "kdf":"argon2id" marker) and reads both v1 (legacy) and v2.
+// (presence of a "kdf" marker) and reads both v1 (legacy) and v2.
 // Wrong passwords and any modification of the envelope are detected by the
-// GCM authentication tag and returned as errors.
+// GCM authentication tag and returned as errors. Only whole JSON without that
+// marker counts as plaintext: a torn envelope is damaged, not "not encrypted".
 func Unmarshal(data []byte, password string, v any) error {
-	var env envelopeRaw
-	if err := json.Unmarshal(data, &env); err == nil && env.KDF == "argon2id" {
+	if !json.Valid(data) {
+		return errors.New("the file is not complete JSON")
+	}
+	var probe struct {
+		KDF json.RawMessage `json:"kdf"`
+	}
+	if err := json.Unmarshal(data, &probe); err == nil && probe.KDF != nil {
+		var env envelopeRaw
+		if err := json.Unmarshal(data, &env); err != nil {
+			return fmt.Errorf("config envelope: %w", err)
+		}
+		if env.KDF != "argon2id" {
+			return fmt.Errorf("config envelope uses an unknown key derivation %q", env.KDF)
+		}
 		if password == "" {
-			return errors.New("config file is encrypted but no password was provided")
+			return errNoPassword
 		}
 		return openEnvelope(env, password, v)
 	}
-	// Plain JSON fallback.
 	if password != "" {
-		return errors.New("config file is not encrypted but a password was provided")
+		return errNotEncrypted
 	}
 	return json.Unmarshal(data, v)
 }
@@ -211,7 +231,7 @@ func openEnvelope(env envelopeRaw, password string, v any) error {
 	}
 	plain, err := gcm.Open(nil, env.Nonce, ct, aad)
 	if err != nil {
-		return fmt.Errorf("config decrypt failed (wrong password or tampered file): %w", err)
+		return fmt.Errorf("%w: %w", errDecrypt, err)
 	}
 	defer clear(plain)
 	return json.Unmarshal(plain, v)

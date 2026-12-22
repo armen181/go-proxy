@@ -11,6 +11,7 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -1355,9 +1356,6 @@ func containsString(xs []string, s string) bool {
 	return false
 }
 
-// Save writes the config to path. If password is non-empty the payload is
-// encrypted with AES-256-GCM (key = Argon2id(password, random salt));
-// otherwise it is stored as plain JSON.
 // BuildVersion is the running GoProxy version, set by main so Save can stamp
 // WrittenBy and Load can warn about a config from a newer build.
 var BuildVersion = "dev"
@@ -1384,6 +1382,10 @@ func versionNewer(a, b string) bool {
 	return false
 }
 
+// Save writes the config to path. If password is non-empty the payload is
+// encrypted with AES-256-GCM (key = Argon2id(password, random salt));
+// otherwise it is stored as plain JSON. A save that would change nothing on
+// disk writes nothing.
 func (c *Config) Save(path, password string) error {
 	// Saves are serialized process-wide: concurrent callers (admin API, poller,
 	// daemon startup) must never interleave their temp files or renames.
@@ -1395,6 +1397,16 @@ func (c *Config) Save(path, password string) error {
 	}
 	snap := *c
 	snap.WrittenBy = BuildVersion
+	next, err := contentOf(&snap, password)
+	if err != nil {
+		return err
+	}
+	prev, prevErr := os.ReadFile(path)
+	onDisk, known := lastSaved[path]
+	known = known && prevErr == nil && onDisk.file == sha256.Sum256(prev)
+	if known && onDisk.all == next.all && ownerOnly(path) {
+		return nil
+	}
 	data, err := Marshal(&snap, password)
 	if err != nil {
 		return err
@@ -1422,8 +1434,10 @@ func (c *Config) Save(path, password string) error {
 		return err
 	}
 	// Keep the previous file as .bak and as a timestamped snapshot (last 5),
-	// so a wrong save or an older binary cannot destroy the only good copy.
-	if prev, err := os.ReadFile(path); err == nil {
+	// so a wrong save or an older binary cannot destroy the only good copy. A
+	// save that only notes the last use of a device token is no history: every
+	// ten minutes of phone use would push a useful snapshot out.
+	if prevErr == nil && (!known || onDisk.history != next.history) {
 		_ = atomicfile.WriteFile(path+".bak", prev, 0o600)
 		stamp := time.Now().UTC().Format("20060102-150405.000000000")
 		_ = atomicfile.WriteFile(path+".bak-"+stamp, prev, 0o600)
@@ -1437,6 +1451,8 @@ func (c *Config) Save(path, password string) error {
 		_ = d.Sync()
 		_ = d.Close()
 	}
+	next.file = sha256.Sum256(data)
+	lastSaved[path] = next
 	return nil
 }
 
@@ -1452,39 +1468,68 @@ func pruneConfigBackups(path string) {
 	}
 }
 
-// saveMu serializes Config.Save for the whole process.
+// saveMu serializes Config.Save for the whole process and guards lastSaved.
 var saveMu sync.Mutex
 
+// lastSaved is what each config file holds, as last written or loaded. The
+// files of two saves of one config differ when it is encrypted (new salt), so
+// the comparison needs the content.
+var lastSaved = map[string]savedContent{}
+
+type savedContent struct {
+	// all covers the whole config and its password, history the same without
+	// the last use of the device tokens, file the bytes on disk.
+	all, history, file [sha256.Size]byte
+}
+
+func contentOf(c *Config, password string) (savedContent, error) {
+	sum := func(c *Config) ([sha256.Size]byte, error) {
+		plain, err := json.Marshal(c)
+		if err != nil {
+			return [sha256.Size]byte{}, err
+		}
+		return sha256.Sum256(append(append(plain, 0), password...)), nil
+	}
+	var out savedContent
+	var err error
+	if out.all, err = sum(c); err != nil {
+		return out, err
+	}
+	h := *c
+	h.APITokens = append([]APIToken(nil), c.APITokens...)
+	for i := range h.APITokens {
+		h.APITokens[i].LastUsedAt = time.Time{}
+	}
+	out.history, err = sum(&h)
+	return out, err
+}
+
+// ownerOnly reports whether group and others have no access to path.
+func ownerOnly(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().Perm()&0o077 == 0
+}
+
 // Load reads the config at path. See Save for the plaintext/encrypted modes.
-// A corrupt file is kept aside and the last good .bak is loaded when it
-// parses; a wrong password or tampered envelope is reported without touching
-// the file.
+// A damaged file is replaced with the last good .bak and kept aside; a wrong
+// or missing password is reported without touching the file.
 func Load(path, password string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var cfg Config
-	if err := Unmarshal(data, password, &cfg); err != nil {
-		if strings.Contains(err.Error(), "decrypt failed") || strings.Contains(err.Error(), "no password was provided") ||
-			strings.Contains(err.Error(), "not encrypted but a password was provided") {
+	cfg := new(Config)
+	if err := Unmarshal(data, password, cfg); err != nil {
+		if errors.Is(err, errNoPassword) || errors.Is(err, errNotEncrypted) || errors.Is(err, errDecrypt) {
 			return nil, err
 		}
-		// Corrupt plaintext/JSON: keep it aside, then try the backup.
-		aside := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
-		if rerr := os.Rename(path, aside); rerr == nil {
-			log.Printf("config: %s is corrupt (%v); kept as %s", path, err, aside)
-		} else {
-			log.Printf("config: %s is corrupt (%v); could not move it aside: %v", path, err, rerr)
-		}
-		if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
-			var bcfg Config
-			if uerr := Unmarshal(bak, password, &bcfg); uerr == nil {
-				log.Printf("config: loaded %s.bak instead", path)
-				return bcfg.Normalize(), nil
-			}
-		}
-		return nil, err
+		return restoreBackup(path, password, data, err)
+	}
+	if on, err := contentOf(cfg, password); err == nil {
+		on.file = sha256.Sum256(data)
+		saveMu.Lock()
+		lastSaved[path] = on
+		saveMu.Unlock()
 	}
 	if versionNewer(cfg.WrittenBy, BuildVersion) {
 		log.Printf("WARN config was written by newer GoProxy %s (this is %s); saving with this build may drop fields it does not know",
@@ -1493,10 +1538,80 @@ func Load(path, password string) (*Config, error) {
 	return cfg.Normalize(), nil
 }
 
+// restoreBackup puts path+".bak" in the place of a damaged config and returns
+// it. The damaged file is kept next to it. When .bak cannot be used nothing
+// changes, and the error says what the owner can do.
+func restoreBackup(path, password string, damaged []byte, cause error) (*Config, error) {
+	cfg, bak, err := openCopy(path+".bak", password)
+	if err != nil {
+		return nil, fmt.Errorf("%s is damaged (%w) and its backup cannot be used (%v). %s", path, cause, err, copiesHint(path, password))
+	}
+	aside := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	if err := atomicfile.WriteFile(aside, damaged, 0o600); err != nil {
+		return nil, fmt.Errorf("%s is damaged (%w); could not keep a copy of it: %v", path, cause, err)
+	}
+	if err := atomicfile.WriteFile(path, bak, 0o600); err != nil {
+		return nil, fmt.Errorf("%s is damaged (%w); could not restore %s.bak: %v", path, cause, path, err)
+	}
+	log.Printf("WARN config: %s was damaged (%v); restored it from %s.bak and kept the damaged file as %s", path, cause, path, aside)
+	return cfg.Normalize(), nil
+}
+
+// openCopy reads a config copy. A copy from before "Encrypt config" is
+// plaintext and opens without the password.
+func openCopy(path, password string) (*Config, []byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg := new(Config)
+	err = Unmarshal(data, password, cfg)
+	if errors.Is(err, errNotEncrypted) {
+		err = Unmarshal(data, "", cfg)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, data, nil
+}
+
+// configCopies lists the backups and damaged copies of path that exist: .bak
+// first, then the snapshots, newest first, then the damaged ones.
+func configCopies(path string) []string {
+	var out []string
+	if _, err := os.Stat(path + ".bak"); err == nil {
+		out = append(out, path+".bak")
+	}
+	for _, pattern := range []string{path + ".bak-*", path + ".corrupt-*"} {
+		found, _ := filepath.Glob(pattern)
+		sort.Sort(sort.Reverse(sort.StringSlice(found)))
+		out = append(out, found...)
+	}
+	return out
+}
+
+// copiesHint tells the owner how to get back to a working config.
+func copiesHint(path, password string) string {
+	hint := "None of the copies next to it opens"
+	for _, c := range configCopies(path) {
+		if _, _, err := openCopy(c, password); err == nil {
+			hint = fmt.Sprintf("To use the newest copy that opens, run: cp -p '%s' '%s'", c, path)
+			break
+		}
+	}
+	return hint + ". To start with an empty config instead, move " + filepath.Base(path) + " and its .bak and .corrupt copies to another folder"
+}
+
 // LoadOrCreate reads the config, creating a default config file at path when
-// it does not exist yet.
+// it does not exist yet. It never creates one while a backup or a damaged copy
+// exists: the next saves would push the owner's accounts out of the backups.
 func LoadOrCreate(path, password string) (*Config, bool, error) {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if len(configCopies(path)) > 0 {
+			return nil, false, fmt.Errorf("%s is missing, but copies of it exist, so no empty config is created. %s", path, copiesHint(path, password))
+		}
 		cfg := New()
 		if err := cfg.Save(path, password); err != nil {
 			return nil, false, err
@@ -1504,7 +1619,7 @@ func LoadOrCreate(path, password string) (*Config, bool, error) {
 		return cfg, true, nil
 	}
 	cfg, err := Load(path, password)
-	if err != nil && password != "" && strings.Contains(err.Error(), "not encrypted but a password was provided") {
+	if password != "" && errors.Is(err, errNotEncrypted) {
 		// Turning encryption on over an existing plaintext config: load the
 		// plaintext, keep a backup of it (Save does .bak + timestamped
 		// snapshots), and replace it with the encrypted file.
