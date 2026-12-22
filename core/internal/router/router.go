@@ -84,7 +84,21 @@ type Router struct {
 	// crossOff disables the other-provider fallback tier for provider-pinned
 	// models (zero value = fallback on, the default).
 	crossOff atomic.Bool
+	// sticky keeps a session on the account that served it while that account
+	// is still usable (not hard-limited, disabled, invalid or in cooldown).
+	stickyMu sync.Mutex
+	sticky   map[string]stickyEntry
 }
+
+type stickyEntry struct {
+	accountID string
+	expires   time.Time
+}
+
+const (
+	stickyTTL    = 24 * time.Hour
+	maxStickyMap = 10000
+)
 
 // SetCrossProviderFailover turns the other-provider fallback tier for
 // provider-pinned models on or off (settings.crossProviderFailover).
@@ -368,10 +382,21 @@ func (s *snapshot) providerChain(p config.ProviderKind, model string) []string {
 	return out
 }
 
-// Pick resolves the best account for model. If none is eligible it returns a
-// best-effort pick (over-threshold but not hard-limited) or a synthesized
-// GoUsageLimitError with retry-after = earliest resetsAt across candidates.
+// Pick resolves the best account for model (no session stickiness). If none
+// is eligible it returns a best-effort pick (over-threshold but not
+// hard-limited) or a synthesized GoUsageLimitError with retry-after =
+// earliest resetsAt across candidates.
 func (r *Router) Pick(model string) PickResult {
+	return r.PickForSession(model, "")
+}
+
+// PickForSession is Pick with a session id: an existing session stays on the
+// account that served it as long as that account is usable, even when it is
+// over the switch threshold (the threshold applies to new sessions only).
+// When a session has to move, or is new, eligible accounts in the same
+// provider/group tier are preferred by the one whose quota window resets
+// soonest.
+func (r *Router) PickForSession(model, session string) PickResult {
 	s := r.cur.Load()
 	if s.paused {
 		return PickResult{Error: synthesizedLimit(s, nil, "Routing is paused by the kill-switch.")}
@@ -381,11 +406,109 @@ func (r *Router) Pick(model string) PickResult {
 		return PickResult{Error: synthesizedLimit(s, nil,
 			fmt.Sprintf("No account can serve model %q: no enabled account of its provider matches.", model))}
 	}
-	// Every id comes from Candidates(), which already filtered to accounts in
-	// this same immutable snapshot, so the lookups cannot miss. A pinned model
-	// is picked in tiers: the pinned provider's accounts (strict, then best
-	// effort) before the other-provider fallback tier, so the fallback only
-	// serves when the pinned provider cannot serve at all.
+	if session != "" {
+		if id, ok := r.stickyLookup(session); ok {
+			if a, exists := s.accounts[id]; exists && containsID(candidates, id) && r.softEligible(s, a) {
+				return PickResult{AccountID: id, GroupID: s.groupOf[id], BestEffort: !r.eligible(s, a)}
+			}
+			r.stickyDelete(session)
+		}
+	}
+	pr := r.pickNew(s, model, candidates)
+	if pr.AccountID != "" && session != "" {
+		r.stickySet(session, pr.AccountID)
+	}
+	return pr
+}
+
+func containsID(ids []string, id string) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Router) stickyLookup(session string) (string, bool) {
+	r.stickyMu.Lock()
+	defer r.stickyMu.Unlock()
+	if r.sticky == nil {
+		return "", false
+	}
+	e, ok := r.sticky[session]
+	if !ok {
+		return "", false
+	}
+	if time.Now().After(e.expires) {
+		delete(r.sticky, session)
+		return "", false
+	}
+	return e.accountID, true
+}
+
+func (r *Router) stickySet(session, accountID string) {
+	r.stickyMu.Lock()
+	defer r.stickyMu.Unlock()
+	if r.sticky == nil {
+		r.sticky = make(map[string]stickyEntry)
+	}
+	now := time.Now()
+	if len(r.sticky) >= maxStickyMap {
+		for k, e := range r.sticky {
+			if now.After(e.expires) {
+				delete(r.sticky, k)
+			}
+		}
+		if len(r.sticky) >= maxStickyMap {
+			for k := range r.sticky {
+				delete(r.sticky, k)
+				break
+			}
+		}
+	}
+	r.sticky[session] = stickyEntry{accountID: accountID, expires: now.Add(stickyTTL)}
+}
+
+func (r *Router) stickyDelete(session string) {
+	r.stickyMu.Lock()
+	delete(r.sticky, session)
+	r.stickyMu.Unlock()
+}
+
+// resetAt is the earliest known reset across an account's quota windows. A
+// zero time means no reset data (treated as the latest).
+func resetAt(a account) time.Time {
+	var earliest time.Time
+	for _, w := range a.quota.Windows() {
+		if w.ResetsAt.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || w.ResetsAt.Before(earliest) {
+			earliest = w.ResetsAt
+		}
+	}
+	return earliest
+}
+
+func soonerReset(candidate, current account) bool {
+	c, cur := resetAt(candidate), resetAt(current)
+	if c.IsZero() {
+		return false
+	}
+	if cur.IsZero() {
+		return true
+	}
+	// Treat near-simultaneous resets (same poll batch) as a tie so explicit
+	// chain/order priority is kept.
+	return cur.Sub(c) > time.Minute
+}
+
+// pickNew is the selection used when a session has no usable sticky account:
+// strict eligible first, then best-effort. Within a tier the eligible account
+// whose window resets soonest wins (manual preferred keeps priority); ties
+// keep candidate order.
+func (r *Router) pickNew(s *snapshot, model string, candidates []string) PickResult {
 	tiers := [][]string{candidates}
 	if p, ok := providerForModel(model); ok {
 		var home, other []string
@@ -399,13 +522,28 @@ func (r *Router) Pick(model string) PickResult {
 		tiers = [][]string{home, other}
 	}
 	for _, tier := range tiers {
-		for _, id := range tier {
-			if r.eligible(s, s.accounts[id]) {
-				return PickResult{AccountID: id, GroupID: s.groupOf[id]}
+		bestID := ""
+		if s.preferred != "" && len(tier) > 0 {
+			for _, id := range tier {
+				if id == s.preferred {
+					if a, ok := s.accounts[id]; ok && r.eligible(s, a) {
+						return PickResult{AccountID: id, GroupID: s.groupOf[id]}
+					}
+				}
 			}
 		}
-		// Best effort: enabled, not hard-limited, not invalid, not in
-		// cooldown — but over the switch threshold.
+		for _, id := range tier {
+			a := s.accounts[id]
+			if !r.eligible(s, a) {
+				continue
+			}
+			if bestID == "" || soonerReset(a, s.accounts[bestID]) {
+				bestID = id
+			}
+		}
+		if bestID != "" {
+			return PickResult{AccountID: bestID, GroupID: s.groupOf[bestID]}
+		}
 		for _, id := range tier {
 			if r.softEligible(s, s.accounts[id]) {
 				return PickResult{AccountID: id, GroupID: s.groupOf[id], BestEffort: true}

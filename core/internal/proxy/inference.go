@@ -471,7 +471,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	)
 	ctxRetried := false
 	for {
-		pick = s.opts.Router.Pick(routeModel)
+		pick = s.opts.Router.PickForSession(routeModel, rec.SessionID)
 		if pick.AccountID == "" {
 			if pick.Error != nil && qw.wait(ctx, pick.Error) {
 				continue
