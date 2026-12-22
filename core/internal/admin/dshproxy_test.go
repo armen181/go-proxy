@@ -147,6 +147,23 @@ func newDSHProxyFixture(t *testing.T) *dshProxyFixture {
 }
 
 // open asks for the one-time URL with a web login.
+// The error page on the gateway must link to the admin UI's origin (the
+// gateway listener only serves /pc/{id}/dsh/).
+func TestDSHErrorPageLinksToAdminOrigin(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	code, body := get(t, browser(t), f.gw.URL+"/pc/pc1/dsh/")
+	if code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", code)
+	}
+	want := "http://127.0.0.1:" + strconv.Itoa(config.DefaultAdminPort) + "/#/machines/pc1"
+	if !strings.Contains(body, `href="`+want+`"`) {
+		t.Fatalf("back link missing %q:\n%s", want, body)
+	}
+	if strings.Contains(body, `href="/#/machines/`) {
+		t.Fatalf("back link uses the gateway origin, which 404s:\n%s", body)
+	}
+}
+
 func (f *dshProxyFixture) open(t *testing.T, id, session string) string {
 	t.Helper()
 	code, out := f.call(t, http.MethodPost, "/api/machines/"+id+"/dsh/open", session, nil)

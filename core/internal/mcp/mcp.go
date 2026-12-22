@@ -394,7 +394,7 @@ func (h *Handler) refreshStatus(ctx context.Context, caller Caller) {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			h.d.Machines.Check(cctx, id)
+			h.d.Machines.CheckAuto(cctx, id)
 		}(v.ID)
 	}
 	wg.Wait()

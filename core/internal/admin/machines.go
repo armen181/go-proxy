@@ -286,6 +286,9 @@ func (s *Server) handleMachineGet(w http.ResponseWriter, r *http.Request) {
 		machineErr(w, machines.ErrNotFound)
 		return
 	}
+	if !v.Confirmed && v.PendingKey == nil {
+		v, _ = s.opts.Machines.EnsurePending(r.Context(), id)
+	}
 	acts := s.opts.Machines.Activity(id)
 	device := callerOf(r) == callerDevice
 	log := make([]activityJSON, 0, len(acts))

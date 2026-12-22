@@ -112,7 +112,6 @@ type Service struct {
 	// mu guards the in-memory maps below.
 	mu       sync.Mutex
 	status   map[string]Status
-	pending  map[string]*sshx.HostKeyError
 	activity map[string][]Activity
 
 	// act holds the running and recent actions (actions.go).
@@ -139,7 +138,6 @@ func New(o Options) *Service {
 		now:       o.Now,
 		comment:   o.Comment,
 		status:    map[string]Status{},
-		pending:   map[string]*sshx.HostKeyError{},
 		activity:  map[string][]Activity{},
 		act:       newActions(),
 		webUIWait: 30 * time.Second,
@@ -218,12 +216,8 @@ func (s *Service) find(id string) (config.Machine, bool) {
 func (s *Service) viewOf(m config.Machine) View {
 	s.mu.Lock()
 	st := s.status[m.ID]
-	var pk *sshx.HostKeyError
-	if p := s.pending[m.ID]; p != nil {
-		c := *p
-		pk = &c
-	}
 	s.mu.Unlock()
+	pk := pendingKeyOf(m)
 
 	st = s.signInStatus(m, st)
 	v := View{Machine: m, Confirmed: m.HostKey != "", Status: st, PendingKey: pk}
@@ -259,7 +253,7 @@ func (s *Service) Add(ctx context.Context, name, host string, port int, user str
 		return View{}, err
 	}
 	pctx, cancel := context.WithTimeout(ctx, connectTimeout)
-	fp, line, err := sshx.ProbeHostKey(pctx, ip, port)
+	_, line, err := sshx.ProbeHostKey(pctx, ip, port)
 	cancel()
 	if err != nil {
 		return View{}, errors.New(failureText(ctx, err, "could not connect"))
@@ -270,12 +264,13 @@ func (s *Service) Add(ctx context.Context, name, host string, port int, user str
 		return View{}, err
 	}
 	m := config.Machine{
-		ID:      id,
-		Name:    name,
-		Host:    host,
-		Port:    port,
-		User:    user,
-		AddedAt: s.now().UTC().Format(time.RFC3339),
+		ID:             id,
+		Name:           name,
+		Host:           host,
+		Port:           port,
+		User:           user,
+		PendingHostKey: line,
+		AddedAt:        s.now().UTC().Format(time.RFC3339),
 	}
 	if _, err := s.live.Update(func(c *config.Config) error {
 		c.Machines = append(c.Machines, m)
@@ -286,9 +281,6 @@ func (s *Service) Add(ctx context.Context, name, host string, port int, user str
 	if err := s.save(); err != nil {
 		return View{}, err
 	}
-	s.mu.Lock()
-	s.pending[id] = &sshx.HostKeyError{Fingerprint: fp, AuthorizedKey: line}
-	s.mu.Unlock()
 	s.record(id, "Added", "ok", fmt.Sprintf("%s:%d", host, port))
 	return s.viewOf(m), nil
 }
@@ -297,12 +289,11 @@ func (s *Service) Add(ctx context.Context, name, host string, port int, user str
 // matches it. A changed key is pinned the same way, after the user has
 // compared the new fingerprint.
 func (s *Service) ConfirmHostKey(id, fingerprint string) error {
-	if _, ok := s.find(id); !ok {
+	m, ok := s.find(id)
+	if !ok {
 		return ErrNotFound
 	}
-	s.mu.Lock()
-	pk := s.pending[id]
-	s.mu.Unlock()
+	pk := pendingKeyOf(m)
 	if pk == nil {
 		return errors.New("no host key is waiting for confirmation")
 	}
@@ -313,6 +304,8 @@ func (s *Service) ConfirmHostKey(id, fingerprint string) error {
 		for i := range c.Machines {
 			if c.Machines[i].ID == id {
 				c.Machines[i].HostKey = pk.AuthorizedKey
+				c.Machines[i].PendingHostKey = ""
+				c.Machines[i].PendingHostKeyChanged = false
 				return nil
 			}
 		}
@@ -323,11 +316,54 @@ func (s *Service) ConfirmHostKey(id, fingerprint string) error {
 	if err := s.save(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	delete(s.pending, id)
-	s.mu.Unlock()
 	s.record(id, "Host key confirmed", "ok", pk.Fingerprint)
 	return nil
+}
+
+// pendingKeyOf is the host key waiting for confirmation, from config so it
+// survives a restart (the key itself, not only its fingerprint, is needed to
+// pin it when the user confirms).
+func pendingKeyOf(m config.Machine) *sshx.HostKeyError {
+	if m.PendingHostKey == "" {
+		return nil
+	}
+	return &sshx.HostKeyError{
+		Fingerprint:   fingerprintOf(m.PendingHostKey),
+		AuthorizedKey: m.PendingHostKey,
+		Changed:       m.PendingHostKeyChanged,
+	}
+}
+
+// EnsurePending probes and stores the host key of an unconfirmed PC whose
+// pending key predates the config field (or was lost), so it is not stuck.
+func (s *Service) EnsurePending(ctx context.Context, id string) (View, bool) {
+	m, ok := s.find(id)
+	if !ok {
+		return View{}, false
+	}
+	if m.HostKey == "" && m.PendingHostKey == "" {
+		if ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve); err == nil {
+			pctx, cancel := context.WithTimeout(ctx, connectTimeout)
+			_, line, err := sshx.ProbeHostKey(pctx, ip, m.Port)
+			cancel()
+			if err == nil {
+				if _, err := s.live.Update(func(c *config.Config) error {
+					for i := range c.Machines {
+						if c.Machines[i].ID == id && c.Machines[i].HostKey == "" {
+							c.Machines[i].PendingHostKey = line
+							c.Machines[i].PendingHostKeyChanged = false
+							return nil
+						}
+					}
+					return nil
+				}); err == nil {
+					_ = s.save()
+				}
+			}
+		}
+	}
+	v, ok := s.Get(id)
+	return v, ok
 }
 
 // InstallKey logs in once with password (pinned host key), appends GoProxy's
@@ -399,13 +435,23 @@ func (s *Service) dial(ctx context.Context, m config.Machine, ip net.IP, auth ..
 func (s *Service) refreshPending(ctx context.Context, m config.Machine, ip net.IP) {
 	pctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	fp, line, err := sshx.ProbeHostKey(pctx, ip, m.Port)
+	_, line, err := sshx.ProbeHostKey(pctx, ip, m.Port)
 	if err != nil {
 		return
 	}
-	s.mu.Lock()
-	s.pending[m.ID] = &sshx.HostKeyError{Fingerprint: fp, AuthorizedKey: line, Changed: true}
-	s.mu.Unlock()
+	if _, err := s.live.Update(func(c *config.Config) error {
+		for i := range c.Machines {
+			if c.Machines[i].ID == m.ID {
+				c.Machines[i].PendingHostKey = line
+				c.Machines[i].PendingHostKeyChanged = true
+				return nil
+			}
+		}
+		return nil
+	}); err != nil {
+		return
+	}
+	_ = s.save()
 }
 
 // connect opens a key-authenticated session to a confirmed PC.
@@ -588,7 +634,6 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 	}
 	s.mu.Lock()
 	delete(s.status, id)
-	delete(s.pending, id)
 	s.mu.Unlock()
 	s.record(id, "Removed", "ok", "")
 	return nil
@@ -636,6 +681,20 @@ func (s *Service) Activity(id string) []Activity {
 // terminal input or output; the terminal audit uses it for open and close.
 func (s *Service) RecordActivity(id, action, result, detail string) {
 	s.record(id, action, result, detail)
+}
+
+// redactDetail scrubs secrets (keys, tokens, IPs, emails and the configured
+// patterns) from activity detail text before it is stored, always on: the
+// activity log is shown to device tokens and kept in memory for the UI.
+func (s *Service) redactDetail(detail string) string {
+	st := config.DefaultSettings()
+	if s.live != nil {
+		if cfg := s.live.Get(); cfg != nil {
+			st = cfg.Settings
+		}
+	}
+	st.RedactEnabled = true
+	return config.NewRedactor(st).Redact(detail)
 }
 
 func (s *Service) record(id, action, result, detail string) {

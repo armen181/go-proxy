@@ -229,7 +229,7 @@ func (s *Server) handleDSHProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	ps := s.dshSessionFrom(r, id)
 	if ps == nil {
-		dshPage(w, http.StatusUnauthorized, "Open DSH from GoProxy",
+		s.dshPage(w, r, http.StatusUnauthorized, "Open DSH from GoProxy",
 			"This page needs a fresh start from GoProxy: open the PC's page there and press Open DSH.", id)
 		return
 	}
@@ -339,13 +339,13 @@ var dshLoginWatch = 30 * time.Second
 func (s *Server) dshStartSession(w http.ResponseWriter, r *http.Request, b dshBackend, id, tok string) {
 	webSession, ok := s.redeemDSHTicket(tok, id)
 	if !ok {
-		dshPage(w, http.StatusUnauthorized, "This link was already used or is too old",
+		s.dshPage(w, r, http.StatusUnauthorized, "This link was already used or is too old",
 			"Press Open DSH in GoProxy again.", id)
 		return
 	}
 	listen, err := b.DSHTarget(r.Context(), id)
 	if err != nil {
-		dshPage(w, http.StatusBadGateway, "DSH is not reachable", err.Error(), id)
+		s.dshPage(w, r, http.StatusBadGateway, "DSH is not reachable", err.Error(), id)
 		return
 	}
 	ps := &dshProxySession{webSession: webSession, machine: id, exp: s.sessions.now().Add(dshProxySessionTTL),
@@ -355,7 +355,7 @@ func (s *Server) dshStartSession(w http.ResponseWriter, r *http.Request, b dshBa
 	ps.rp = s.dshReverseProxy(b, ps)
 	if err := s.dshSignIn(r.Context(), b, ps); err != nil {
 		ps.end()
-		dshPage(w, http.StatusBadGateway, "Could not sign in to DSH", err.Error(), id)
+		s.dshPage(w, r, http.StatusBadGateway, "Could not sign in to DSH", err.Error(), id)
 		return
 	}
 	sid := randomToken(32)
@@ -583,7 +583,7 @@ func (s *Server) dshReverseProxy(b dshBackend, ps *dshProxySession) *httputil.Re
 			if errors.Is(err, context.Canceled) {
 				return
 			}
-			dshPage(w, http.StatusBadGateway, "DSH is not reachable",
+			s.dshPage(w, r, http.StatusBadGateway, "DSH is not reachable",
 				"GoProxy could not reach the DSH web UI on the PC. Check the PC's page in GoProxy (Restart web UI).", ps.machine)
 		},
 	}
@@ -612,15 +612,31 @@ func dshRewriteLocation(loc, listen, prefix string) string {
 
 // dshPage answers with a small page of GoProxy's own (errors and the sign-in
 // hint), linking back to the PC's page.
-func dshPage(w http.ResponseWriter, code int, title, text, id string) {
+func (s *Server) dshPage(w http.ResponseWriter, r *http.Request, code int, title, text, id string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
 	h.Set("X-Content-Type-Options", "nosniff")
+	// The gateway listener only serves this PC's DSH path; the admin UI is on
+	// its own port (settings.adminPort, default 4881), so link there.
+	back := "/#/machines/" + url.PathEscape(id)
+	if s.opts.Live != nil {
+		if port := s.opts.Live.Get().Settings.AdminPort; port > 0 {
+			host := r.Host
+			if hh, _, err := net.SplitHostPort(r.Host); err == nil {
+				host = hh
+			}
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			back = scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port)) + back
+		}
+	}
 	w.WriteHeader(code)
 	_, _ = fmt.Fprintf(w, `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title>
 <style>body{font:15px system-ui,sans-serif;margin:15vh auto;max-width:34em;padding:0 1em;color:#1e293b}a{color:#1565c0}</style></head>
-<body><h2>%s</h2><p>%s</p><p><a href="/#/machines/%s">Back to the PC in GoProxy</a></p></body></html>`,
-		html.EscapeString(title), html.EscapeString(title), html.EscapeString(text), url.PathEscape(id))
+<body><h2>%s</h2><p>%s</p><p><a href="%s">Back to the PC in GoProxy</a></p></body></html>`,
+		html.EscapeString(title), html.EscapeString(title), html.EscapeString(text), html.EscapeString(back))
 }

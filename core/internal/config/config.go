@@ -537,7 +537,12 @@ type Machine struct {
 	Port    int    `json:"port"`
 	User    string `json:"user"`
 	HostKey string `json:"hostKey,omitempty"`
-	AddedAt string `json:"addedAt"`
+	// PendingHostKey is the host key an unconfirmed PC presented, or a new key
+	// offered after the pinned one changed, kept until the user confirms it.
+	// PendingHostKeyChanged marks the latter case.
+	PendingHostKey        string `json:"pendingHostKey,omitempty"`
+	PendingHostKeyChanged bool   `json:"pendingHostKeyChanged,omitempty"`
+	AddedAt               string `json:"addedAt"`
 	// ConsoleUserID is the GoProxy user that opencode on this PC signs in as.
 	ConsoleUserID string `json:"consoleUserID,omitempty"`
 	// WebUIPassword is the opencode web UI password last set by GoProxy. It

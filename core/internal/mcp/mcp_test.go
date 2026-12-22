@@ -339,6 +339,13 @@ func TestListPCsOnlyAllowed(t *testing.T) {
 	if bad := e.call("list_pcs", map[string]any{"x": 1}); !isError(bad) {
 		t.Fatal("unknown argument accepted")
 	}
+	// The periodic status refresh behind list_pcs must not flood the PC's
+	// activity log with "Checked" entries.
+	for _, a := range e.svc.Activity(e.pc) {
+		if a.Action == "Checked" {
+			t.Fatalf("list_pcs added a Checked activity entry: %+v", a)
+		}
+	}
 	// A key with no PCs is allowed and can do nothing.
 	e.addKey("empty", "gpm_"+strings.Repeat("c", 43), nil)
 	code, _, body := e.postWith(context.Background(), "Bearer gpm_"+strings.Repeat("c", 43),
