@@ -565,10 +565,10 @@ type Machine struct {
 	// DSHUserID is the GoProxy user that DeepSeek Harness (dsh) on this PC
 	// uses; its key is written to the PC's ~/.dsh/.env.
 	DSHUserID string `json:"dshUserID,omitempty"`
-	// DSHPort is the port of dsh's web UI (0 = 3080). DSHLocalOnly binds it to
-	// 127.0.0.1 instead of the PC's local-network address.
-	DSHPort      int  `json:"dshPort,omitempty"`
-	DSHLocalOnly bool `json:"dshLocalOnly,omitempty"`
+	// DSHPort is the port of dsh's web UI (0 = 3080). DSHLAN opts the web UI
+	// into the PC's local-network address; the default is 127.0.0.1 only.
+	DSHPort int  `json:"dshPort,omitempty"`
+	DSHLAN  bool `json:"dshLAN,omitempty"`
 	// DSHMCPKeyID is the MCP key Set up DSH made for dsh on this PC (AI
 	// access to the Remote PCs); "" when it has none.
 	DSHMCPKeyID string `json:"dshMCPKeyID,omitempty"`

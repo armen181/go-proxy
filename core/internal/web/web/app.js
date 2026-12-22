@@ -3209,8 +3209,11 @@
       '<p class="machine-state">' + escapeHtml(machDSHLine(v)) + '</p>' + warn +
       '<p class="setting-note">Set up DSH installs DeepSeek Harness with its own Node in your user folder on the PC (about 1.1 GB; no sudo, other programs stay as they are), connects it to GoProxy with its own key, makes a GoProxy model its default (the Models list above applies to it too), adds GoProxy\'s quota to DSH\'s composer bar and runs its web UI, also after a reboot.</p>' +
       '<label class="sess-switch machine-switch"><span class="switch"><input type="checkbox" id="mach-dsh-lan"' +
-      (v.dshLocalOnly ? '' : ' checked') + dis + ' aria-label="Web UI reachable from the local network"><span class="track"></span></span>' +
-      '<span>Web UI reachable from the local network</span></label>' +
+      (v.dshLocalOnly === false ? ' checked' : '') + dis + ' aria-label="Web UI reachable from the local network"><span class="track"></span></span>' +
+      '<span>Web UI reachable from the local network (not recommended)</span></label>' +
+      '<div class="machine-alert" id="mach-dsh-lan-warn"' + (v.dshLocalOnly === false ? '' : ' hidden') + '>' +
+      '<strong>LAN access is plain HTTP.</strong> Anyone on your network who has the login link can run commands as that user on ' + escapeHtml(v.name) + '. ' +
+      'Leave this off: Open DSH through GoProxy reaches the web UI over SSH, signed in.</div>' +
       machineField('mach-dsh-port', 'Web UI port', 'number', String(v.dshPort || DSH_PORT), '') +
       dshMCPHTML(v) +
       '<div class="machine-dlg-err" id="mach-dsh-err" hidden></div>' +
@@ -3263,6 +3266,12 @@
       else toast(machineErrText(e, 'Could not start this action.'), 'error');
     });
   }
+
+  document.addEventListener('change', function (e) {
+    if (!e.target || e.target.id !== 'mach-dsh-lan') return;
+    var warn = $('#mach-dsh-lan-warn', viewEl);
+    if (warn) warn.hidden = !e.target.checked;
+  });
 
   // dshParams reads the web UI switch and port of the DSH section.
   function dshParams(v) {

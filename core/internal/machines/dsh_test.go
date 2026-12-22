@@ -263,8 +263,8 @@ func TestDSHRestartAppliesPort(t *testing.T) {
 	if unit := af.readHome(t, ".config/systemd/user/goproxy-dsh.service"); !strings.Contains(unit, "--host 127.0.0.1 --port 3999") {
 		t.Fatalf("unit:\n%s", unit)
 	}
-	if m, _ := af.svc.find(af.machineID); m.DSHPort != 3999 || !m.DSHLocalOnly {
-		t.Fatalf("stored: port %d localOnly %v", m.DSHPort, m.DSHLocalOnly)
+	if m, _ := af.svc.find(af.machineID); m.DSHPort != 3999 || m.DSHLAN {
+		t.Fatalf("stored: port %d lan %v", m.DSHPort, m.DSHLAN)
 	}
 }
 
@@ -523,18 +523,36 @@ func TestDSHUserNotSharedBetweenPCs(t *testing.T) {
 	}
 }
 
-// Review 3: a restart without localOnly keeps "this PC only".
+// A restart without localOnly keeps "this PC only" (the default), and a fresh
+// setup listens on 127.0.0.1 unless LAN access is opted into.
 func TestDSHRestartKeepsLocalOnly(t *testing.T) {
 	af := newDSHFixture(t)
 	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
-	if err := af.svc.updateMachine(af.machineID, func(m *config.Machine) { m.DSHLocalOnly = true }); err != nil {
-		t.Fatal(err)
+	if job := af.run(t, ActionDSHSetup, ActionParams{}); !job.OK {
+		t.Fatalf("setup: %s", job.Error)
+	}
+	if m, _ := af.svc.find(af.machineID); m.DSHLAN {
+		t.Fatal("setup opted into LAN access by default")
 	}
 	if job := af.run(t, ActionDSHRestart, ActionParams{}); !job.OK {
 		t.Fatalf("restart: %s", job.Error)
 	}
-	if m, _ := af.svc.find(af.machineID); !m.DSHLocalOnly {
+	if m, _ := af.svc.find(af.machineID); m.DSHLAN {
 		t.Fatal("a restart without localOnly moved the web UI to the network")
+	}
+	unit := af.readHome(t, ".config/systemd/user/goproxy-dsh.service")
+	if !strings.Contains(unit, "--host 127.0.0.1 --port 3080") {
+		t.Fatalf("unit is not local-only by default:\n%s", unit)
+	}
+}
+
+func TestDSHListenDefaultsLocalOnly(t *testing.T) {
+	pcIP := net.ParseIP("192.168.1.50")
+	if got := dshListenFor(config.Machine{}, pcIP); got.String() != "127.0.0.1:3080" {
+		t.Fatalf("default listen = %s, want 127.0.0.1:3080", got)
+	}
+	if got := dshListenFor(config.Machine{DSHLAN: true}, pcIP); got.String() != "192.168.1.50:3080" {
+		t.Fatalf("LAN opt-in listen = %s, want 192.168.1.50:3080", got)
 	}
 }
 

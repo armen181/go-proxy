@@ -123,7 +123,7 @@ func machineView(v machines.View) machineJSON {
 		AddedAt: v.AddedAt, Confirmed: v.Confirmed, Fingerprint: v.Fingerprint,
 		ConsoleUserID: v.ConsoleUserID, WebUILAN: v.WebUILAN, WebUIPort: v.WebUIPort,
 		HeaderTimeoutSec: v.HeaderTimeoutSec, Status: statusOf(v.Status),
-		DSHUserID: v.DSHUserID, DSHPort: v.DSHPort, DSHLocalOnly: v.DSHLocalOnly,
+		DSHUserID: v.DSHUserID, DSHPort: v.DSHPort, DSHLocalOnly: !v.DSHLAN,
 	}
 	if m.DSHPort == 0 {
 		m.DSHPort = machines.DSHDefaultPort
