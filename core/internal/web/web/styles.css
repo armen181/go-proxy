@@ -1528,6 +1528,11 @@ input[type="range"].range::-moz-range-thumb {
 
 /* backup buttons */
 .backup-list { display: flex; flex-direction: column; gap: 8px; }
+.nightly { margin: 12px 0; padding: 4px 0 8px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.nightly .field { margin-top: 10px; }
+.restore-warn { margin-top: 14px; }
+.empty-actions a { text-decoration: none; }
+.empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .backup-btn {
   display: flex;
   align-items: center;
