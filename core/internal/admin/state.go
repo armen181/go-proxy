@@ -389,6 +389,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 				"switchThreshold":      cfg.Settings.SwitchThreshold,
 				"pollIntervalSec":      cfg.Settings.PollIntervalSec,
 				"machineCheckSec":      cfg.Settings.MachineCheckInterval(),
+				"machineAlertMinutes":  machineAlertMinutes(cfg.Settings),
 				"quotaWaitHours":       int(cfg.Settings.QuotaWait() / time.Hour),
 				"autostart":            cfg.Settings.Autostart,
 				"notifications":        cfg.Settings.NotificationsEnabled(),
@@ -421,11 +422,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 				m["toolResultAging"] = cfg.Settings.ToolResultAging
 			}
 			if cfg.Settings.Push != nil {
-				m["push"] = map[string]any{
-					"ntfyUrl": cfg.Settings.Push.NtfyURL, "gotifyUrl": cfg.Settings.Push.GotifyURL,
-					"hasGotifyToken": cfg.Settings.Push.GotifyToken != "",
-					"webhookUrl":     cfg.Settings.Push.WebhookURL, "waitMinutes": cfg.Settings.Push.WaitMinutes,
-				}
+				m["push"] = pushView(*cfg.Settings.Push)
 			}
 			// The resolved values: enabled, and the memory total (default 200).
 			m["lowWrite"] = map[string]any{

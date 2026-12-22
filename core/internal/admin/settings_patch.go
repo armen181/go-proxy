@@ -30,6 +30,7 @@ func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (
 		}
 	}
 
+	sent := patch["push"]
 	base, err := settingsToMap(cur)
 	if err != nil {
 		return cur, nil, err
@@ -42,11 +43,18 @@ func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (
 		patch = withPatchKey(patch, "opencode", merged)
 	}
 	if raw, ok := patch["lowWrite"]; ok && !isJSONNull(raw) {
-		merged, err := mergeLowWritePatch(cur.LowWrite, raw)
+		merged, err := mergeObjectPatch(cur.LowWrite, raw)
 		if err != nil {
 			return cur, nil, fmt.Errorf("lowWrite must be an object")
 		}
 		patch = withPatchKey(patch, "lowWrite", merged)
+	}
+	if raw, ok := patch["push"]; ok && !isJSONNull(raw) {
+		merged, err := mergeObjectPatch(cur.Push, raw)
+		if err != nil {
+			return cur, nil, fmt.Errorf("push must be an object")
+		}
+		patch = withPatchKey(patch, "push", merged)
 	}
 	for k, raw := range patch {
 		if k == "confirmLanBind" {
@@ -90,9 +98,11 @@ func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (
 		}
 	}
 
-	// A push save with a blank Gotify token keeps the saved one.
-	if present("push") && next.Push != nil && cur.Push != nil && next.Push.GotifyToken == "" {
-		next.Push.GotifyToken = cur.Push.GotifyToken
+	if present("push") {
+		var over map[string]json.RawMessage
+		_ = json.Unmarshal(sent, &over) // it was merged above
+		cleared := func(key string) bool { return isJSONNull(over[key]) }
+		keepPushSecrets(cur.Push, next.Push, cleared)
 	}
 	// The MCP switch changes only through PUT /api/mcp (see handleMCP).
 	next.MCP = cur.MCP
@@ -198,23 +208,48 @@ func keepHeaderTimeout(cur config.OpencodeSettings, raw json.RawMessage) (json.R
 	return json.Marshal(over)
 }
 
-// mergeLowWritePatch overlays the keys of a partial lowWrite object on the
-// stored one, so {"enabled":true} keeps the stored memoryMB. A null key
-// resets that key to its default.
-func mergeLowWritePatch(cur *config.LowWriteSettings, raw json.RawMessage) (json.RawMessage, error) {
+// keepPushSecrets fills the blank addresses and token of a push object from
+// the stored one: no answer returns them, so a form sends them back empty.
+// cleared tells which keys were sent as null; those stay empty.
+func keepPushSecrets(cur, next *config.PushSettings, cleared func(key string) bool) {
+	if cur == nil || next == nil {
+		return
+	}
+	for _, f := range []struct {
+		key       string
+		cur, next *string
+	}{
+		{"ntfyUrl", &cur.NtfyURL, &next.NtfyURL},
+		{"gotifyUrl", &cur.GotifyURL, &next.GotifyURL},
+		{"gotifyToken", &cur.GotifyToken, &next.GotifyToken},
+		{"webhookUrl", &cur.WebhookURL, &next.WebhookURL},
+	} {
+		// The shown Gotify address has no login: sent back, it is unchanged.
+		same := *f.next == "" || f.key == "gotifyUrl" && *f.next == withoutLogin(*f.cur)
+		if same && !cleared(f.key) {
+			*f.next = *f.cur
+		}
+	}
+}
+
+// mergeObjectPatch overlays the keys of a partial settings object on the
+// stored one, so {"enabled":true} keeps the stored memoryMB of lowWrite. A
+// null key resets that key to its default.
+func mergeObjectPatch(cur any, raw json.RawMessage) (json.RawMessage, error) {
 	var over map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &over); err != nil {
 		return nil, err
 	}
+	b, err := json.Marshal(cur)
+	if err != nil {
+		return nil, err
+	}
 	base := map[string]json.RawMessage{}
-	if cur != nil {
-		b, err := json.Marshal(cur)
-		if err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(b, &base); err != nil {
-			return nil, err
-		}
+	if err := json.Unmarshal(b, &base); err != nil {
+		return nil, err
+	}
+	if base == nil { // nothing stored yet
+		base = map[string]json.RawMessage{}
 	}
 	for k, v := range over {
 		if isJSONNull(v) {

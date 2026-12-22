@@ -399,7 +399,7 @@
     openModal('Notifications', holder, { width: '560px' });
     fetchNotifications().then(function () {
       if (!notifItems.length) {
-        holder.innerHTML = '<div class="dlg-empty">No notifications yet. Alerts for all-limited, waiting sessions, failed requests, PC jobs and offline PCs appear here.</div>';
+        holder.innerHTML = '<div class="dlg-empty">No notifications yet. Here you see when no account can serve, a key is rejected, a session waits long, a request fails, or a Remote PC needs you.</div>';
         return;
       }
       holder.innerHTML = notifItems.map(function (e) {
@@ -6867,21 +6867,22 @@
     // 4. Notifications
     html += settingsCard('Notifications', 'clock', settingsSwitchRow('set-notifications', 'Desktop notifications', 'Web UI shows in-app toasts; this controls the desktop app.', s.notifications));
     var push = s.push || {};
+    var alertMin = (typeof s.machineAlertMinutes === 'number') ? s.machineAlertMinutes : 5;
     html += settingsCard('Phone notifications', 'bell',
-      '<div class="setting-row"><div class="setting-label">ntfy URL' +
-      '<span class="setting-sub">Topic URL, e.g. https://ntfy.sh/your-private-topic</span></div>' +
-      '<div class="setting-control"><input class="field-input" id="set-push-ntfy" placeholder="https://ntfy.sh/topic" value="' + escapeHtml(push.ntfyUrl || '') + '"></div></div>' +
-      '<div class="setting-row"><div class="setting-label">Gotify URL</div>' +
-      '<div class="setting-control"><input class="field-input" id="set-push-gotify" placeholder="https://gotify.example" value="' + escapeHtml(push.gotifyUrl || '') + '"></div></div>' +
-      '<div class="setting-row"><div class="setting-label">Gotify token' +
-      '<span class="setting-sub">' + (push.hasGotifyToken ? 'A token is saved; leave blank to keep it.' : 'Application token.') + '</span></div>' +
-      '<div class="setting-control"><input class="field-input" id="set-push-gotify-token" type="password" autocomplete="off" placeholder="' + (push.hasGotifyToken ? 'saved' : 'token') + '" value=""></div></div>' +
-      '<div class="setting-row"><div class="setting-label">Webhook URL' +
-      '<span class="setting-sub">Receives a JSON event on every alert.</span></div>' +
-      '<div class="setting-control"><input class="field-input" id="set-push-webhook" placeholder="https://example/hook" value="' + escapeHtml(push.webhookUrl || '') + '"></div></div>' +
-      '<div class="setting-row"><div class="setting-label">Session waiting alert after (min)' +
-      '<span class="setting-sub">0 = 10 minutes; -1 turns the waiting alert off.</span></div>' +
-      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-push-wait" value="' + escapeHtml(String(push.waitMinutes || 0)) + '"></div></div>' +
+      '<div class="setting-note">For what needs you: no account can serve, a rejected key, a waiting session, a Remote PC in trouble. The bell at the top lists the same alerts.</div>' +
+      pushSecretRow('set-push-ntfy', 'ntfy topic URL', 'Anyone who knows it can read these notifications.', push.hasNtfyUrl, push.ntfyHost, 'https://ntfy.sh/topic') +
+      '<div class="setting-row setting-row-stack"><div class="setting-label">Gotify URL</div>' +
+      '<div class="setting-control push-secret"><input class="field-input" id="set-push-gotify" placeholder="https://gotify.example" value="' + escapeHtml(push.gotifyUrl || '') + '"></div></div>' +
+      pushSecretRow('set-push-gotify-token', 'Gotify token', 'Application token.', push.hasGotifyToken, '', 'token') +
+      pushSecretRow('set-push-webhook', 'Webhook URL', 'Gets every alert as JSON.', push.hasWebhookUrl, push.webhookHost, 'https://example/hook') +
+      '<div class="setting-row"><div class="setting-label">Tell me when a session waits longer than</div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-push-wait" aria-label="Tell me when a session waits longer than">' +
+      alertMinuteOptions(push.waitMinutes || 10) + '</select></div></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Tell me when a Remote PC is offline longer than' +
+      '<span class="setting-sub">Needs "Check Remote PCs" on.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-push-offline" aria-label="Tell me when a Remote PC is offline longer than">' +
+      alertMinuteOptions(alertMin) + '</select></div></div></div>' +
+      settingsSwitchRow('set-push-jobs', 'Tell me when a Remote PC job ends', 'Off: only the bell lists it.', !push.skipJobs) +
       '<div class="setting-row"><div class="setting-label"></div><div class="setting-control">' +
       '<button class="btn btn-primary btn-sm" id="set-push-save">Save notifications</button></div></div>');
 
@@ -7658,6 +7659,28 @@
     return choices;
   }
 
+  // pushSecretRow is a push address or token. GoProxy never sends the saved
+  // value back: the empty field says that there is one, and Remove clears it.
+  function pushSecretRow(id, label, sub, saved, host, placeholder) {
+    return '<div class="setting-row setting-row-stack"><div class="setting-label">' + escapeHtml(label) +
+      '<span class="setting-sub">' + escapeHtml(sub + (saved ? ' Leave empty to keep the saved one.' : '')) + '</span></div>' +
+      '<div class="setting-control push-secret"><input class="field-input" id="' + id + '" type="' + (id === 'set-push-gotify-token' ? 'password' : 'text') + '" autocomplete="off" aria-label="' + escapeHtml(label) +
+      '" placeholder="' + escapeHtml(saved ? 'saved' + (host ? ' (' + host + ')' : '') : placeholder) + '" value="">' +
+      (saved ? '<button type="button" class="btn btn-secondary btn-sm" data-push-remove="' + id + '">Remove</button>' : '') + '</div></div>';
+  }
+
+  // alertMinuteOptions are the choices of an alert's delay (-1 is off). A value
+  // set through the API that is not in the list is added.
+  function alertMinuteOptions(current) {
+    var cur = current < 0 ? -1 : current;
+    var mins = [1, 2, 5, 10, 15, 30, 60];
+    if (cur > 0 && mins.indexOf(cur) < 0) mins = mins.concat(cur).sort(function (a, b) { return a - b; });
+    return [-1].concat(mins).map(function (m) {
+      return '<option value="' + m + '"' + (m === cur ? ' selected' : '') + '>' +
+        (m < 0 ? 'Off' : m === 1 ? '1 minute' : m === 60 ? '1 hour' : m + ' minutes') + '</option>';
+    }).join('');
+  }
+
   function onOff(on) { return on ? 'On' : 'Off'; }
 
   // machineCheckOptions renders the "Check Remote PCs" choices. A value set
@@ -8153,16 +8176,33 @@
     // --- phone notifications ---
     var pushSave = $('#set-push-save');
     if (pushSave) pushSave.addEventListener('click', function () {
-      var wait = parseInt($('#set-push-wait').value, 10);
-      if (isNaN(wait)) wait = 0;
-      var patch = { push: {
-        ntfyUrl: $('#set-push-ntfy').value.trim(),
-        gotifyUrl: $('#set-push-gotify').value.trim(),
-        gotifyToken: $('#set-push-gotify-token').value,
-        webhookUrl: $('#set-push-webhook').value.trim(),
-        waitMinutes: wait
-      } };
-      saveSettings(patch);
+      // A secret left empty keeps the saved one; null removes it.
+      function secret(id) {
+        var el = $('#' + id);
+        return el.getAttribute('data-removed') ? null : el.value.trim();
+      }
+      var gotify = $('#set-push-gotify').value.trim();
+      saveSettings({
+        push: {
+          ntfyUrl: secret('set-push-ntfy'),
+          gotifyUrl: gotify || null,
+          gotifyToken: gotify ? secret('set-push-gotify-token') : null, // no server, no token
+          webhookUrl: secret('set-push-webhook'),
+          waitMinutes: Number($('#set-push-wait').value),
+          skipJobs: !$('#set-push-jobs').checked
+        },
+        machineAlertMinutes: Number($('#set-push-offline').value)
+      });
+    });
+    $$('[data-push-remove]', viewEl).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var el = $('#' + b.getAttribute('data-push-remove'));
+        el.value = '';
+        el.placeholder = 'removed when you save';
+        el.setAttribute('data-removed', '1');
+        el.addEventListener('input', function () { el.removeAttribute('data-removed'); }, { once: true });
+        b.disabled = true;
+      });
     });
 
     // --- theme toggle ---

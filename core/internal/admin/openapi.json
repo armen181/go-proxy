@@ -13,6 +13,22 @@
   ],
   "components": {
     "schemas": {
+      "PushSettings": {
+        "type": "object",
+        "description": "Phone notification settings without their secrets (also settings.push of GET /api/state)",
+        "properties": {
+          "ntfyUrl": {"type": "string", "description": "Always empty; see hasNtfyUrl"},
+          "hasNtfyUrl": {"type": "boolean"},
+          "ntfyHost": {"type": "string", "description": "The server's name, at most its last two parts"},
+          "gotifyUrl": {"type": "string", "description": "Server address, without a login"},
+          "hasGotifyToken": {"type": "boolean"},
+          "webhookUrl": {"type": "string", "description": "Always empty; see hasWebhookUrl"},
+          "hasWebhookUrl": {"type": "boolean"},
+          "webhookHost": {"type": "string", "description": "The server's name, at most its last two parts"},
+          "waitMinutes": {"type": "integer", "description": "Alert when a request has been held this long: 0 = 10 minutes, negative = off"},
+          "skipJobs": {"type": "boolean", "description": "No push when a Remote PC job ends"}
+        }
+      },
       "RefreshProviderResult": {
         "type": "object",
         "properties": {
@@ -4495,12 +4511,15 @@
         ],
         "responses": {
           "200": {
-            "description": "Settings.",
+            "description": "Settings. Secrets are never in it: proxyToken, globalVpn.authPass, the push URLs and the Gotify token are blank.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {}
+                  "properties": {
+                    "machineAlertMinutes": {"type": "integer", "description": "Minutes a Remote PC may not answer before the offline alert, as in effect: -1 is off, default 5"},
+                    "push": {"$ref": "#/components/schemas/PushSettings"}
+                  }
                 }
               }
             }
@@ -4567,8 +4586,25 @@
                     "type": "integer",
                     "description": "How often GoProxy checks the confirmed Remote PCs, in seconds: 0 (never, only Check now, and no PC alerts) or 15 to 3600. Default 60. Returned as the effective value."
                   },
+                  "machineAlertMinutes": {
+                    "type": "integer",
+                    "description": "Minutes a Remote PC may not answer the automatic check before the offline alert. Negative turns the alert off; 0 or null is the default, 5. Returned as the effective value (-1 is off)."
+                  },
+                  "push": {
+                    "type": ["object", "null"],
+                    "description": "Phone notifications (ntfy, Gotify, webhook). Merged key by key: a key left out keeps its value, and so does a blank ntfyUrl, gotifyUrl, gotifyToken or webhookUrl (the answers never contain the secrets). null on a key clears it; null for the whole object turns push off.",
+                    "properties": {
+                      "ntfyUrl": {"type": ["string", "null"], "description": "Topic URL"},
+                      "gotifyUrl": {"type": ["string", "null"], "description": "Server address"},
+                      "gotifyToken": {"type": ["string", "null"], "description": "Application token"},
+                      "webhookUrl": {"type": ["string", "null"], "description": "Gets every alert as JSON"},
+                      "waitMinutes": {"type": "integer", "description": "Alert when a request has been held for peak hours or quota this long: 0 = 10 minutes, negative = off"},
+                      "skipJobs": {"type": "boolean", "description": "true: no push when a Remote PC job ends (the history still has it)"}
+                    }
+                  },
                   "notifications": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "Desktop notifications"
                   },
                   "crossProviderFailover": {
                     "type": "boolean"

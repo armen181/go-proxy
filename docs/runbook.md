@@ -757,15 +757,20 @@ alert is something to act on or to wait for:
 |---|---|
 | Account key rejected | the provider does not accept an account's key |
 | All accounts limited | no account can serve; once, until an account serves again, with the time it goes on |
-| Session waiting | a request is held for peak hours or quota longer than "Tell me when a session waits longer than" |
+| Session waiting | a request is held for peak hours or quota longer than the time set in the card (default 10 minutes) |
 | Request failed after failover | a request failed on more than one try. A request you stopped and a usage limit do not count |
-| Remote PC offline | a PC has not answered the automatic check for `settings.machineAlertMinutes` (default 5, a negative number is off). Only the automatic check decides this. A PC whose host key is not confirmed, or has changed, is never reported as offline |
+| Remote PC offline | a PC has not answered the automatic check for the time set in the card (`settings.machineAlertMinutes`, default 5 minutes). Only the automatic check decides this. A PC whose host key is not confirmed, or has changed, is never reported as offline |
 | Remote PC disk almost full | the home disk is 90 % full |
 | DeepSeek Harness stopped | its service failed on a PC |
-| Remote PC job done / failed | a job on a PC page ended. `settings.push.skipJobs` keeps these in the bell only |
+| Remote PC job done / failed | a job on a PC page ended. A switch in the card keeps these in the bell only |
 | Session stopped (cache guard) | the cache guard stopped a session |
 
 One account on the bench is not an alert: GoProxy moves to the next one.
+
+The ntfy topic URL, the webhook URL and the Gotify token are secrets: who has one
+can read or send the notifications. The web UI, the API and an export never show a
+saved one. In Settings leave the field empty to keep it, or press **Remove** and
+save. An import of an export keeps the ones that are saved.
 
 ## 4b. Low-write mode and the daemon log
 

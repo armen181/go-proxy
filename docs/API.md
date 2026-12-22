@@ -163,6 +163,32 @@ tunnel in `vpn` shows its `country`. With a country chosen, every exit is in it:
 when NordVPN has no server there, the VPN shows an error instead of using
 another country.
 
+### Phone notifications
+
+GoProxy sends its alerts to ntfy, Gotify or a webhook; an app can read the same
+alerts from `GET /api/events/history` (newest first, at most 50, since the start:
+`{"events": [{type, title, message, severity, time, accountId?, machineId?, sessionId?}]}`,
+`?limit=` for fewer) and from the `notification` event.
+
+`settings.push` in `GET /api/settings` and `GET /api/state` never has the secret
+values. `ntfyUrl` and `webhookUrl` are always empty; `hasNtfyUrl`, `hasWebhookUrl`
+and `hasGotifyToken` say what is set, and `ntfyHost` and `webhookHost` name the
+server (at most the last two parts of its name). `gotifyUrl` is shown without a login.
+
+`PUT /api/settings` merges `push` key by key. A key left out or sent blank keeps
+its value; `null` clears it:
+
+```bash
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"push": {"ntfyUrl": "https://ntfy.sh/<topic>", "webhookUrl": null, "waitMinutes": 15}, "machineAlertMinutes": 10}' \
+  "$BASE/api/settings"
+```
+
+`waitMinutes` is how long a request may be held before the alert (0 = 10, negative
+= off), `skipJobs` keeps finished Remote PC jobs out of the pushes, and
+`machineAlertMinutes` is how long a Remote PC may be offline before the alert
+(default 5, negative = off).
+
 ### Device tokens
 
 A device token expires after 90 days without use (then it answers 401 like a
