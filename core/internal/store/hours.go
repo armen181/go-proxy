@@ -103,7 +103,7 @@ func hourDelta(rec RequestRecord) (HourKey, HourValue, bool) {
 		CacheWrite: int64(rec.Tokens.CacheWrite),
 		Cost:       rec.EstimatedCost,
 	}
-	if rec.Status < 200 || rec.Status >= 400 {
+	if FailedStatus(rec.Status) {
 		val.Failed = val.Requests
 	}
 	return key, val, true

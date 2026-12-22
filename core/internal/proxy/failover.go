@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strings"
 	"syscall"
@@ -84,6 +85,9 @@ type forwardRequest struct {
 	// holdTooLong keeps a "longer than the context window" error back, so the
 	// caller can shorten the history and send again.
 	holdTooLong bool
+	// active and meter follow the request for the Now panel and its record.
+	active *activeTrack
+	meter  *replyMeter
 
 	// Results, kept over several rounds of the same request:
 
@@ -133,7 +137,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// cool the account down without waiting for the next poll or a 429
 		// (zero extra requests).
 		s.harvestRateLimits(acctID, resp.Header)
-		aw := newAttemptWriter(w)
+		aw := newAttemptWriter(ctx, w, f.meter)
 		if resp.Body != nil {
 			resp.Body = newStallReadCloser(resp.Body, func() time.Duration {
 				if f.streaming && !aw.committed {
@@ -145,14 +149,15 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		tokens, copyErr := s.pipeReply(aw, resp, acct, f)
 		err := aw.failure(copyErr)
 		if err != nil && (ctx.Err() != nil || aw.writeErr != nil) {
-			err = errClientLeft
+			err = leftError(ctx)
 		}
 		res := successResult{status: resp.StatusCode, acctID: acctID, err: err, tokens: tokens}
 		switch {
 		case err == nil:
 			aw.finish()
 			s.modelServed(model)
-		case errors.Is(err, errClientLeft):
+		case errors.Is(err, errClientLeft), errors.Is(err, errCancelledInGoProxy):
+			res.status = store.StatusClientLeft
 		case aw.committed:
 			aw.abort(clientStreamProtocol(path), err)
 		default:
@@ -303,7 +308,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// The client went away (cancel or disconnect): nothing left to
 		// deliver, so no further account is tried and nothing is written.
 		if ctx.Err() != nil {
-			return clientCanceled(acctID)
+			return clientLeft(ctx, acctID)
 		}
 		acct, ok := s.opts.Accounts.Get(acctID)
 		if !ok {
@@ -335,7 +340,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				if release != nil {
 					release()
 				}
-				return clientCanceled(acctID)
+				return clientLeft(ctx, acctID)
 			}
 			if err != nil {
 				s.logf("%d Open-Design accounts stayed busy for %s", len(ids), openDesignQueueWait)
@@ -392,7 +397,10 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		acctStyle := backendFor(acct.Provider).StyleFor(path, f.style)
 		send := func(b []byte) (*http.Response, error) {
 			sent = time.Now()
-			resp, err := s.forwardWithTransportRetry(ctx, &acct, b, path, method, acctStyle)
+			f.active.sending(acctID)
+			resp, err := s.forwardWithTransportRetry(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				WroteRequest: func(httptrace.WroteRequestInfo) { f.active.sent() },
+			}), &acct, b, path, method, acctStyle)
 			tr := store.RequestTry{AccountID: acctID, Provider: string(acct.Provider), DurationMS: time.Since(sent).Milliseconds()}
 			if err != nil {
 				tr.Error = clipLog(err.Error())
@@ -411,7 +419,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			// A canceled client is not an account failure: no failover, no
 			// cooldown, no 502 written to a connection that is gone.
 			if ctx.Err() != nil {
-				return clientCanceled(acctID)
+				return clientLeft(ctx, acctID)
 			}
 			// A malformed client body is not an upstream failure: it does not
 			// depend on the account, so failover cannot help and a 502 would
@@ -487,7 +495,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				acctID, resp.StatusCode, responseIDs(resp), time.Since(sent).Seconds(), requestShape(sendBody))
 			resp2, err2 := send(sendBody)
 			if err2 != nil && ctx.Err() != nil {
-				return clientCanceled(acctID)
+				return clientLeft(ctx, acctID)
 			}
 			if err2 == nil {
 				if resp2.StatusCode < 400 {
@@ -730,18 +738,6 @@ func (s *Server) harvestRateLimits(acctID string, h http.Header) {
 		s.opts.Poller.Trigger(acctID)
 	}
 }
-
-// clientCanceled is the lifecycle result when the client went away mid-chain:
-// status 499 (client closed request), no response written, no account blamed.
-func clientCanceled(acctID string) (int, string, error, store.Tokens) {
-	return 499, acctID, errClientCanceled, store.Tokens{}
-}
-
-var errClientCanceled = errors.New("client canceled")
-
-// errClientLeft is recorded when the client closed the connection in the middle
-// of an answer: stopped by the user, or the client itself went away.
-var errClientLeft = errors.New("the client closed the connection before the answer ended")
 
 // isDialError reports whether err happened before a TCP connection to the
 // upstream existed (refused, unreachable, dial timeout). Only these are safe

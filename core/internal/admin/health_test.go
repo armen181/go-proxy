@@ -15,6 +15,7 @@ func hrec(ago time.Duration, acct string, status int, out int, firstMS, latMS in
 		Time:         healthNow.Add(-ago),
 		AccountID:    acct,
 		Status:       status,
+		Stream:       true,
 		Tokens:       store.Tokens{Output: out},
 		FirstTokenMS: firstMS,
 		LatencyMS:    latMS,
@@ -38,8 +39,8 @@ func TestComputeHealthAllOK(t *testing.T) {
 	if h.Requests != 2 || h.Failed != 0 || h.Level != healthGreen {
 		t.Fatalf("all ok: %+v", h)
 	}
-	if h.SpeedSamples != 2 || h.SpeedTPS != 75 {
-		t.Fatalf("speed: samples=%d tps=%d want 2, 75", h.SpeedSamples, h.SpeedTPS)
+	if h.SpeedSamples != 2 || h.SpeedTPS != 80 {
+		t.Fatalf("speed: samples=%d tps=%d want 2, 80", h.SpeedSamples, h.SpeedTPS)
 	}
 	if h.FirstTokenSamples != 2 || h.FirstTokenMS != 2000 {
 		t.Fatalf("first token: samples=%d ms=%d want 2, 2000", h.FirstTokenSamples, h.FirstTokenMS)
@@ -124,15 +125,14 @@ func TestComputeHealthWindowAndAccount(t *testing.T) {
 }
 
 func TestComputeHealthRounding(t *testing.T) {
-	// 3 tok over 0.7 s (4.2857 tok/s) and 2 tok over 0.9 s (2.2222 tok/s)
-	// average to 3.254 → 3.
+	// 40 + 60 tokens over 0.7 + 0.9 s are 62.5 tok/s → 63.
 	recs := []store.RequestRecord{
-		hrec(time.Minute, "a", 200, 3, 100, 800),
-		hrec(time.Minute, "a", 200, 2, 100, 1000),
+		hrec(time.Minute, "a", 200, 40, 100, 800),
+		hrec(time.Minute, "a", 200, 60, 100, 1000),
 	}
 	h := ComputeHealth(recs, "a", healthNow)
-	if h.SpeedTPS != 3 {
-		t.Fatalf("speed rounding: got %d want 3", h.SpeedTPS)
+	if h.SpeedTPS != 63 {
+		t.Fatalf("speed rounding: got %d want 63", h.SpeedTPS)
 	}
 	// First tokens 1001 and 1002 average to 1001.5 → 1002 (half rounds up).
 	recs = []store.RequestRecord{
@@ -141,26 +141,6 @@ func TestComputeHealthRounding(t *testing.T) {
 	}
 	if h = ComputeHealth(recs, "a", healthNow); h.FirstTokenMS != 1002 {
 		t.Fatalf("first token rounding: got %d want 1002", h.FirstTokenMS)
-	}
-}
-
-func TestRequestSpeedRules(t *testing.T) {
-	cases := []struct {
-		name string
-		rec  store.RequestRecord
-		ok   bool
-	}{
-		{"fast enough", hrec(0, "a", 200, 50, 100, 1100), true},
-		{"gen 199 ms", hrec(0, "a", 200, 50, 100, 299), false},
-		{"gen 200 ms", hrec(0, "a", 200, 50, 100, 300), true},
-		{"no output", hrec(0, "a", 200, 0, 100, 1100), false},
-		{"failed", hrec(0, "a", 500, 50, 100, 1100), false},
-		{"no first token", hrec(0, "a", 200, 50, 0, 1100), false},
-	}
-	for _, c := range cases {
-		if _, ok := requestSpeed(c.rec); ok != c.ok {
-			t.Errorf("%s: ok=%v want %v", c.name, ok, c.ok)
-		}
 	}
 }
 

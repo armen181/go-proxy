@@ -92,7 +92,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	routeModel, model, body, stream := extractModelInfo(body)
 	rec.Model = model
-	var sentAt time.Time
 	// Cache guard: identify the session and fingerprint the history as the
 	// client sent it (before any proxy rewrite).
 	// opencode session (Sessions page, peak-hour pause, title capture).
@@ -243,11 +242,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		ctx = r.Context()
 		ctx = context.WithValue(ctx, incomingHeadersKey{}, r.Header)
 	}
-	ctx, cancelReq := context.WithCancel(ctx)
-	defer cancelReq()
-	if active != nil {
-		active.setCancel(cancelReq)
-	}
+	ctx, cancelReq := context.WithCancelCause(ctx)
+	defer cancelReq(nil)
+	active.setCancel(func() { cancelReq(errCancelledInGoProxy) })
+	hw := &holdableWriter{ResponseWriter: w, protocol: protocol}
+	w = hw
 
 	// 2b. Cache guard: a session whose prompt cache kept missing is stopped
 	// before it burns more quota (until the user starts a new session or
@@ -305,19 +304,23 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			s.opts.Bus.Publish(Event{Type: EventSessionWaiting, SessionID: rec.SessionID, Message: "paused for peak hours until " + end.UTC().Format(time.RFC3339)})
 		}
 		held := time.Now()
-		ok := s.holdStreamForOffPeak(ctx, w, sc, model, end, protocol)
+		hw.held = true
+		ok := s.holdStreamForOffPeak(ctx, hw.ResponseWriter, sc, model, end, protocol)
 		rec.PausedMS = time.Since(held).Milliseconds()
 		if !ok {
-			rec.Status = 499
-			rec.Error = "paused for peak hours: client left or hold limit reached"
-			if s.shuttingDown() {
+			switch {
+			case ctx.Err() != nil:
+				endLeft(ctx, hw, rec)
+			case s.shuttingDown():
 				rec.Status = http.StatusServiceUnavailable
 				rec.Error = "shutdown: request interrupted; retry"
+			default:
+				rec.Status = http.StatusTooManyRequests
+				rec.Error = "paused for peak hours: hold limit reached"
 			}
 			s.finish(*rec, start)
 			return
 		}
-		w = &holdableWriter{ResponseWriter: w, held: true, protocol: protocol}
 		if active != nil {
 			active.update(func(a *ActiveRequest) {
 				a.Phase = "uploading"
@@ -344,16 +347,19 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		ok := s.waitForOffPeak(ctx, end)
 		rec.PausedMS = time.Since(held).Milliseconds()
 		if !ok {
-			if s.shuttingDown() && ctx.Err() == nil {
+			if ctx.Err() != nil {
+				endLeft(ctx, hw, rec)
+				s.finish(*rec, start)
+				return
+			}
+			if s.shuttingDown() {
 				writeShutdownRetry(w)
 				rec.Status = http.StatusServiceUnavailable
 				rec.Error = "shutdown: request interrupted; retry"
 				s.finish(*rec, start)
 				return
 			}
-			if ctx.Err() == nil {
-				writePeakPause(w, end, s.pauseLabel(sc))
-			}
+			writePeakPause(w, end, s.pauseLabel(sc))
 			s.opts.Sessions.Observe(sessions.Request{ID: sc.id, ParentID: sc.parent, Model: model,
 				FirstPrompt: sc.firstPrompt, Time: time.Now(), Paused: true})
 			rec.Status = http.StatusTooManyRequests
@@ -523,11 +529,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// 4. Route and forward. When every account for the model is out of quota,
 	// the request waits for the first one to come back (quota_wait.go) and is
 	// routed again; nothing has been written to the client before that.
-	hw, peakHeld := w.(*holdableWriter)
-	if !peakHeld {
-		hw = &holdableWriter{ResponseWriter: w, protocol: protocol}
-	}
-	w = hw
 	qw := s.newQuotaWait(snap, hw, rec.Stream, model, routeModel, start)
 	if qw != nil {
 		if active != nil {
@@ -547,19 +548,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		tcap = &titleCapture{ResponseWriter: w}
 		w = tcap
 	}
-	fbw := &firstByteWriter{ResponseWriter: w}
-	if active != nil {
-		fbw.onFirst = func(t time.Time) {
-			active.update(func(a *ActiveRequest) {
-				a.Phase = "streaming"
-				a.Since = t
-				a.FirstTokenMS = t.Sub(start).Milliseconds()
-				a.Detail = ""
-				a.CanResume = false
-			})
-		}
-		fbw.onBytes = active.addOutput
-	}
 	var (
 		pick      router.PickResult
 		status    int
@@ -570,7 +558,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	fwd := &forwardRequest{
 		body: body, path: path, method: method, style: style, model: model, home: pinnedProvider(routeModel),
 		streaming: rec.Stream, translatedToChat: translatedToChat, translatedToResponses: translatedToResponses,
-		holdTooLong: ctxEstimate > 0,
+		holdTooLong: ctxEstimate > 0, active: active, meter: &replyMeter{active: active},
 	}
 	for {
 		pick = s.opts.Router.PickForSession(routeModel, rec.SessionID)
@@ -582,6 +570,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				continue
 			}
 			rec.PausedMS += qw.waitedMS()
+			if ctx.Err() != nil {
+				endLeft(ctx, hw, rec)
+				s.finish(*rec, start)
+				return
+			}
 			if qw.answerShutdown() {
 				rec.Status = http.StatusServiceUnavailable
 				rec.Error = "shutdown: request interrupted; retry"
@@ -605,25 +598,10 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 		// 5. Forward with transparent failover.
 		rec.BestEffort = pick.BestEffort
-		if active != nil {
-			active.update(func(a *ActiveRequest) {
-				a.Phase = "waiting_first_token"
-				a.Since = time.Now()
-				a.AccountID = pick.AccountID
-				a.Until = time.Time{}
-				a.Detail = fmt.Sprintf("waiting for the first token (≈%d ms expected)", a.ExpectedTTFT)
-				a.CanResume = false
-				if a.ExpectedTTFT == 0 {
-					a.Detail = "waiting for the first token"
-				}
-			})
-		}
 		fwd.candidates = pick.Candidates
-		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, fwd)
+		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, w, fwd)
 		rec.Tries = fwd.tries
-		if !fwd.sentAt.IsZero() {
-			sentAt = fwd.sentAt
-		}
+		rec.SentAt = fwd.sentAt
 		// The provider counted more tokens than the guard's estimate: cut the
 		// history tighter and send once more instead of giving up.
 		if fwd.writeTooLong != nil {
@@ -650,6 +628,10 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			if qw.wait(ctx, e) {
 				continue
 			}
+			if ctx.Err() != nil {
+				status, finalErr = store.StatusClientLeft, leftError(ctx)
+				break
+			}
 			if qw.answerShutdown() {
 				rec.Status = http.StatusServiceUnavailable
 				rec.Error = "shutdown: request interrupted; retry"
@@ -665,8 +647,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		break
 	}
 	rec.PausedMS += qw.waitedMS()
-	if !fbw.first.IsZero() {
-		rec.FirstTokenMS = fbw.first.Sub(start).Milliseconds()
+	if errors.Is(finalErr, errCancelledInGoProxy) {
+		writeCancelled(hw)
 	}
 	rec.AccountID = accountID
 	// Record which provider group served the request (the picked account's
@@ -684,6 +666,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	rec.Status = status
 	rec.Tokens = tokens
+	fwd.meter.record(rec, start)
 	if !pictures && tokens.Reported && status >= 200 && status < 300 {
 		// The estimate was made before old tool results were shortened.
 		s.observeContextRatio(model, rec.SessionID, tokens.Input, ctxEstimate-int(rec.ToolResultBytesSaved)/charsPerToken)
@@ -710,7 +693,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		sched = peak.DeepSeek()
 	}
 	pr := pricing.Pricer{Prices: pricing.Table(prices), Peak: sched}
-	rec.EstimatedCost = chargedCost(pr, config.ProviderKind(rec.Provider), model, tokens, start, sentAt, prices)
+	rec.EstimatedCost = chargedCost(pr, config.ProviderKind(rec.Provider), model, tokens, rec.Sent(), prices)
 	if finalErr != nil {
 		rec.Error = finalErr.Error()
 	}
@@ -720,14 +703,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	s.finish(*rec, start)
 }
 
-// chargedCost prices a request at the time the winning upstream attempt was
-// sent (after any peak or quota hold), falling back to the arrival time when
-// no attempt was sent.
-func chargedCost(pr pricing.Pricer, provider config.ProviderKind, model string, tokens store.Tokens, start, sentAt time.Time, prices config.PriceTable) float64 {
-	at := sentAt
-	if at.IsZero() {
-		at = start
-	}
+// chargedCost prices a request that was sent at the given time.
+func chargedCost(pr pricing.Pricer, provider config.ProviderKind, model string, tokens store.Tokens, at time.Time, prices config.PriceTable) float64 {
 	if _, charged, known := pr.Cost(provider, model, tokens, at); known {
 		return charged
 	}

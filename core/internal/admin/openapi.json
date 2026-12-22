@@ -3324,7 +3324,7 @@
     "/api/requests/active": {
       "get": {
         "summary": "Requests that are open right now (Now panel)",
-        "description": "Every request still open: paused for peak hours, waiting for quota, uploading, waiting for the first token or streaming. Each entry has phase, detail, since, until, inputTokens, expectedFirstTokenMs, firstTokenMs, outputTokens, speedTps, canResume and canCancel. No prompts or responses. POST /api/requests/active/{id}/resume resumes a peak-paused session (web login); POST /api/requests/active/{id}/cancel cancels the request (web login).",
+        "description": "Every request still open: paused for peak hours, waiting for quota, uploading, waiting for the first token or streaming. Each entry has phase, detail, since, until, inputTokens, expectedFirstTokenMs, firstTokenMs, outputTokens, speedTps, canResume and canCancel. No prompts or responses. POST /api/requests/active/{id}/resume resumes a peak-paused session (web login); POST /api/requests/active/{id}/cancel ends the request: the client gets an error it does not repeat, and the record has status 499 and \"cancelled in GoProxy\". accountId is the account being asked now. outputTokens is estimated from the text so far; speedTps is it over the time from the first to the last token.",
         "tags": ["requests"],
         "operationId": "get_api_requests_active",
         "security": [{"bearerAuth": []}],
@@ -3409,27 +3409,17 @@
                           "status": {
                             "type": "integer"
                           },
-                          "latencyMs": {
-                            "type": "integer"
-                          },
-                          "tokens": {
-                            "type": "object",
-                            "properties": {
-                              "prompt": {
-                                "type": "integer"
-                              },
-                              "completion": {
-                                "type": "integer"
-                              },
-                              "cacheRead": {
-                                "type": "integer"
-                              },
-                              "cacheWrite": {
-                                "type": "integer"
-                              }
-                            },
-                            "description": "Prompt / completion / cache read & write token counts"
-                          },
+                          "latencyMs": {"type": "integer", "description": "From the request's arrival to the end of the answer, waits included"},
+                          "firstTokenMs": {"type": "integer", "description": "From the request's arrival to the first text, reasoning or tool call. Missing without streaming"},
+                          "pausedMs": {"type": "integer", "description": "Time held for peak hours or quota; subtract it from firstTokenMs for the provider's own time"},
+                          "generationMs": {"type": "integer", "description": "From the first to the last token"},
+                          "speedTps": {"type": "number", "description": "Output tokens per second between the first and the last token. Missing when it was not measured: no streaming, a failed request, under 32 tokens or under 250 ms. Never divide by latencyMs instead"},
+                          "unseenTokens": {"type": "integer", "description": "Output tokens that were not in the answer (reasoning the provider only counts); speedTps leaves them out"},
+                          "sentAt": {"type": "string", "format": "date-time", "description": "When the request went to the provider, after any wait. It decides the price and the usage window"},
+                          "tokens": {"type": "object", "description": "cached, cacheWrite are part of input; reasoning is part of output", "properties": {
+                            "input": {"type": "integer"}, "output": {"type": "integer"}, "cached": {"type": "integer"},
+                            "cacheWrite": {"type": "integer"}, "reasoning": {"type": "integer"}, "total": {"type": "integer"}
+                          }},
                           "estimatedCost": {
                             "type": "number"
                           },
@@ -4778,7 +4768,7 @@
                           },
                           "health5m": {
                             "type": "object",
-                            "description": "Last 5 minutes of this account (or, at the top level, of all accounts): requests, failed (status 400+ or 0; a 499 cancel is not a failure), speedSamples/speedTps (output tokens per second over generation time, requests with output and generation time >= 200 ms), firstTokenSamples/firstTokenMs (average time to first token of 2xx/3xx requests), level (green | amber | red | none).",
+                            "description": "Last 5 minutes of this account (or, at the top level, of all accounts): requests, failed (status 400+ or 0; a 499 cancel is not a failure), speedSamples/speedTps (output tokens per second between the first and the last token, over all requests that measured it), firstTokenSamples/firstTokenMs (average time to first token of 2xx/3xx requests), level (green | amber | red | none).",
                             "properties": {
                               "requests": {"type": "integer"},
                               "failed": {"type": "integer"},
@@ -4909,27 +4899,17 @@
                           "status": {
                             "type": "integer"
                           },
-                          "latencyMs": {
-                            "type": "integer"
-                          },
-                          "tokens": {
-                            "type": "object",
-                            "properties": {
-                              "prompt": {
-                                "type": "integer"
-                              },
-                              "completion": {
-                                "type": "integer"
-                              },
-                              "cacheRead": {
-                                "type": "integer"
-                              },
-                              "cacheWrite": {
-                                "type": "integer"
-                              }
-                            },
-                            "description": "Prompt / completion / cache read & write token counts"
-                          },
+                          "latencyMs": {"type": "integer", "description": "From the request's arrival to the end of the answer, waits included"},
+                          "firstTokenMs": {"type": "integer", "description": "From the request's arrival to the first text, reasoning or tool call. Missing without streaming"},
+                          "pausedMs": {"type": "integer", "description": "Time held for peak hours or quota; subtract it from firstTokenMs for the provider's own time"},
+                          "generationMs": {"type": "integer", "description": "From the first to the last token"},
+                          "speedTps": {"type": "number", "description": "Output tokens per second between the first and the last token. Missing when it was not measured: no streaming, a failed request, under 32 tokens or under 250 ms. Never divide by latencyMs instead"},
+                          "unseenTokens": {"type": "integer", "description": "Output tokens that were not in the answer (reasoning the provider only counts); speedTps leaves them out"},
+                          "sentAt": {"type": "string", "format": "date-time", "description": "When the request went to the provider, after any wait. It decides the price and the usage window"},
+                          "tokens": {"type": "object", "description": "cached, cacheWrite are part of input; reasoning is part of output", "properties": {
+                            "input": {"type": "integer"}, "output": {"type": "integer"}, "cached": {"type": "integer"},
+                            "cacheWrite": {"type": "integer"}, "reasoning": {"type": "integer"}, "total": {"type": "integer"}
+                          }},
                           "estimatedCost": {
                             "type": "number"
                           },
@@ -5245,27 +5225,17 @@
                           "status": {
                             "type": "integer"
                           },
-                          "latencyMs": {
-                            "type": "integer"
-                          },
-                          "tokens": {
-                            "type": "object",
-                            "properties": {
-                              "prompt": {
-                                "type": "integer"
-                              },
-                              "completion": {
-                                "type": "integer"
-                              },
-                              "cacheRead": {
-                                "type": "integer"
-                              },
-                              "cacheWrite": {
-                                "type": "integer"
-                              }
-                            },
-                            "description": "Prompt / completion / cache read & write token counts"
-                          },
+                          "latencyMs": {"type": "integer", "description": "From the request's arrival to the end of the answer, waits included"},
+                          "firstTokenMs": {"type": "integer", "description": "From the request's arrival to the first text, reasoning or tool call. Missing without streaming"},
+                          "pausedMs": {"type": "integer", "description": "Time held for peak hours or quota; subtract it from firstTokenMs for the provider's own time"},
+                          "generationMs": {"type": "integer", "description": "From the first to the last token"},
+                          "speedTps": {"type": "number", "description": "Output tokens per second between the first and the last token. Missing when it was not measured: no streaming, a failed request, under 32 tokens or under 250 ms. Never divide by latencyMs instead"},
+                          "unseenTokens": {"type": "integer", "description": "Output tokens that were not in the answer (reasoning the provider only counts); speedTps leaves them out"},
+                          "sentAt": {"type": "string", "format": "date-time", "description": "When the request went to the provider, after any wait. It decides the price and the usage window"},
+                          "tokens": {"type": "object", "description": "cached, cacheWrite are part of input; reasoning is part of output", "properties": {
+                            "input": {"type": "integer"}, "output": {"type": "integer"}, "cached": {"type": "integer"},
+                            "cacheWrite": {"type": "integer"}, "reasoning": {"type": "integer"}, "total": {"type": "integer"}
+                          }},
                           "estimatedCost": {
                             "type": "number"
                           },
@@ -5531,27 +5501,17 @@
                           "status": {
                             "type": "integer"
                           },
-                          "latencyMs": {
-                            "type": "integer"
-                          },
-                          "tokens": {
-                            "type": "object",
-                            "properties": {
-                              "prompt": {
-                                "type": "integer"
-                              },
-                              "completion": {
-                                "type": "integer"
-                              },
-                              "cacheRead": {
-                                "type": "integer"
-                              },
-                              "cacheWrite": {
-                                "type": "integer"
-                              }
-                            },
-                            "description": "Prompt / completion / cache read & write token counts"
-                          },
+                          "latencyMs": {"type": "integer", "description": "From the request's arrival to the end of the answer, waits included"},
+                          "firstTokenMs": {"type": "integer", "description": "From the request's arrival to the first text, reasoning or tool call. Missing without streaming"},
+                          "pausedMs": {"type": "integer", "description": "Time held for peak hours or quota; subtract it from firstTokenMs for the provider's own time"},
+                          "generationMs": {"type": "integer", "description": "From the first to the last token"},
+                          "speedTps": {"type": "number", "description": "Output tokens per second between the first and the last token. Missing when it was not measured: no streaming, a failed request, under 32 tokens or under 250 ms. Never divide by latencyMs instead"},
+                          "unseenTokens": {"type": "integer", "description": "Output tokens that were not in the answer (reasoning the provider only counts); speedTps leaves them out"},
+                          "sentAt": {"type": "string", "format": "date-time", "description": "When the request went to the provider, after any wait. It decides the price and the usage window"},
+                          "tokens": {"type": "object", "description": "cached, cacheWrite are part of input; reasoning is part of output", "properties": {
+                            "input": {"type": "integer"}, "output": {"type": "integer"}, "cached": {"type": "integer"},
+                            "cacheWrite": {"type": "integer"}, "reasoning": {"type": "integer"}, "total": {"type": "integer"}
+                          }},
                           "estimatedCost": {
                             "type": "number"
                           },

@@ -171,10 +171,20 @@ type RequestRecord struct {
 	// (x-opencode-session-id / x-opencode-parent-session-id) when present.
 	SessionID       string `json:"sessionId,omitempty"`
 	ParentSessionID string `json:"parentSessionId,omitempty"`
-	// FirstTokenMS is the time from the request start to the first response
-	// byte the forwarded reply wrote to the client (after any pause hold);
-	// LatencyMS-FirstTokenMS is the generation time.
+	// SentAt is when the answered request went to the provider, after any wait
+	// for peak hours or quota. See Sent.
+	SentAt time.Time `json:"sentAt,omitzero"`
+	// FirstTokenMS is the time from the request start to the first text,
+	// reasoning or tool call of a streamed reply (after any pause hold).
 	FirstTokenMS int64 `json:"firstTokenMs,omitempty"`
+	// GenerationMS is the time from the first to the last token of a streamed
+	// reply. Records from before it was measured have none.
+	GenerationMS int64 `json:"generationMs,omitempty"`
+	// UnseenTokens are output tokens that were not part of the reply:
+	// reasoning the provider only counts. They are no measure of speed.
+	UnseenTokens int `json:"unseenTokens,omitempty"`
+	// SpeedTPS is TPS, for clients that show one request.
+	SpeedTPS float64 `json:"speedTps,omitempty"`
 	// PausedMS is the time the request was held for peak/pause hours.
 	PausedMS int64 `json:"pausedMs,omitempty"`
 	// Stream reports whether the client asked for a streamed reply.
@@ -199,10 +209,29 @@ type RequestRecord struct {
 	hourEnd time.Time
 }
 
-// Failed reports a failed request (status not 2xx/3xx) that was not cleared.
+// Sent is when the provider got the request: the time that decides its price
+// and the usage window it counts in.
+func (r *RequestRecord) Sent() time.Time {
+	if r.SentAt.IsZero() {
+		return r.Time
+	}
+	return r.SentAt
+}
+
+// StatusClientLeft is the status of a request that ended before its answer
+// because the client went away or somebody pressed Cancel. It is neither a
+// success nor a failure.
+const StatusClientLeft = 499
+
+// FailedStatus reports whether a request with this status failed.
+func FailedStatus(code int) bool {
+	return (code < 200 || code >= 400) && code != StatusClientLeft
+}
+
+// Failed reports a failed request that was not cleared.
 // Totals, series, provider windows and health count only these.
 func (r *RequestRecord) Failed() bool {
-	return !r.ErrorCleared && (r.Status < 200 || r.Status >= 400)
+	return !r.ErrorCleared && FailedStatus(r.Status)
 }
 
 // Requests is the number of requests the record stands for (Count, 0 = 1).
@@ -236,6 +265,7 @@ type Tokens struct {
 	Output          int    `json:"output,omitempty"`
 	Cached          int    `json:"cached,omitempty"`
 	CacheWrite      int    `json:"cacheWrite,omitempty"`
+	Reasoning       int    `json:"reasoning,omitempty"` // part of Output, when reported
 	Total           int    `json:"total,omitempty"`
 	Reported        bool   `json:"reported,omitempty"`
 	CacheProvenance string `json:"cacheProvenance,omitempty"`
@@ -1083,6 +1113,9 @@ func (l *RequestLog) Recent(n int) ([]RequestRecord, error) {
 		var rec RequestRecord
 		if err := json.Unmarshal(ln, &rec); err != nil {
 			continue // tolerate partial/corrupt lines
+		}
+		if rec.SpeedTPS == 0 {
+			rec.SpeedTPS = rec.TPS() // written by an older version
 		}
 		recs = append(recs, rec)
 	}

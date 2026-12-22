@@ -59,7 +59,7 @@ func inWindow(rec *RequestRecord, accountID string, from, to time.Time) bool {
 	if rec.hourly {
 		return rec.hourEnd.After(from) && !rec.Time.After(to)
 	}
-	return !rec.Time.Before(from) && !rec.Time.After(to)
+	return !rec.Sent().Before(from) && !rec.Sent().After(to)
 }
 
 // BuildWindowTotals sums accountID's requests with from <= time <= to. A

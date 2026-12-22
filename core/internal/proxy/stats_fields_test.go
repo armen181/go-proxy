@@ -101,6 +101,9 @@ func TestRecordTimingExcludesPause(t *testing.T) {
 	if rec.PausedMS < 100 || rec.FirstTokenMS < rec.PausedMS+20 || rec.FirstTokenMS > rec.LatencyMS {
 		t.Fatalf("timing: paused=%d firstToken=%d latency=%d", rec.PausedMS, rec.FirstTokenMS, rec.LatencyMS)
 	}
+	if wait := rec.SentAt.Sub(rec.Time).Milliseconds(); wait < rec.PausedMS || wait > rec.FirstTokenMS {
+		t.Fatalf("sent %d ms after it arrived, want after the pause (%d ms) and before the first token (%d ms)", wait, rec.PausedMS, rec.FirstTokenMS)
+	}
 }
 
 // lifecycleUpstream sends headers after 150ms, then a keep-alive comment and

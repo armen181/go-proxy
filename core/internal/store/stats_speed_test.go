@@ -107,3 +107,47 @@ func TestFreshInputIsInputMinusCached(t *testing.T) {
 		t.Fatalf("fresh %d (model %d), total %d", s.FreshInputTokens, s.PerModel["deepseek-v4.1-flash"].FreshInput, s.TotalTokens)
 	}
 }
+
+// One rule for every place that shows a speed.
+func TestSpeedRule(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(*RequestRecord)
+		tokens int
+		ms     int64
+		tps    float64
+	}{
+		"measured":               {func(r *RequestRecord) { r.GenerationMS = 4000 }, 1000, 4000, 250},
+		"older record":           {func(*RequestRecord) {}, 1000, 10000, 100},
+		"hidden reasoning":       {func(r *RequestRecord) { r.GenerationMS, r.UnseenTokens = 4000, 900 }, 100, 4000, 25},
+		"rounded":                {func(r *RequestRecord) { r.GenerationMS = 3000 }, 1000, 3000, 333.3},
+		"not streamed":           {func(r *RequestRecord) { r.Stream = false }, 0, 0, 0},
+		"stopped":                {func(r *RequestRecord) { r.Status = StatusClientLeft }, 0, 0, 0},
+		"no first token":         {func(r *RequestRecord) { r.FirstTokenMS = 0 }, 0, 0, 0},
+		"too short":              {func(r *RequestRecord) { r.Tokens.Output = 31 }, 0, 0, 0},
+		"short without hidden":   {func(r *RequestRecord) { r.UnseenTokens = 969 }, 0, 0, 0},
+		"just long enough":       {func(r *RequestRecord) { r.Tokens.Output, r.GenerationMS = 32, 250 }, 32, 250, 128},
+		"arrived in one package": {func(r *RequestRecord) { r.GenerationMS = 249 }, 0, 0, 0},
+	} {
+		r := streamed(0, 1000, 11000, 1000)
+		tc.change(&r)
+		if tokens, ms, ok := r.Speed(); tokens != tc.tokens || ms != tc.ms || ok != (tc.ms > 0) || r.TPS() != tc.tps {
+			t.Errorf("%s: %d tokens in %d ms (%v), %v tok/s; want %d, %d, %v", name, tokens, ms, ok, r.TPS(), tc.tokens, tc.ms, tc.tps)
+		}
+	}
+}
+
+// Records written before the speed was stored get it when they are read.
+func TestOlderRecordsGetTheirSpeed(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Log.Append(streamed(0, 1000, 11000, 1000)); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := st.Log.Recent(0)
+	if err != nil || len(recs) != 1 || recs[0].SpeedTPS != 100 {
+		t.Errorf("%+v, %v; want 100 tok/s", recs, err)
+	}
+}

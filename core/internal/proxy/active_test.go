@@ -22,14 +22,19 @@ func TestActiveRegistryTracksPhasesAndCancel(t *testing.T) {
 	tr.setCancel(cancel)
 	tr.update(func(a *ActiveRequest) {
 		a.Phase = "streaming"
-		a.FirstTokenMS = 123
-		a.OutputTokens = 1
 		a.Detail = "x"
 	})
-	tr.addOutput(400)
+	first := s.ActiveRequests()[0].Time.Add(123 * time.Millisecond)
+	tr.addOutput(200, first)
+	tr.addOutput(200, first.Add(2*time.Second))
 	act, ok := s.ActiveRequest(tr.id)
-	if !ok || act.Phase != "streaming" || act.FirstTokenMS != 123 || act.OutputTokens != 100 {
+	if !ok || act.Phase != "streaming" || act.FirstTokenMS != 123 || act.OutputTokens != 100 || act.SpeedTPS != 50 {
 		t.Fatalf("after output = %+v, ok=%v", act, ok)
+	}
+	// The answer can start before the whole request is written.
+	tr.sent()
+	if act, _ := s.ActiveRequest(tr.id); act.Phase != "streaming" {
+		t.Fatalf("phase %q while the answer arrives", act.Phase)
 	}
 	if !s.CancelActive(tr.id) {
 		t.Fatal("CancelActive returned false")

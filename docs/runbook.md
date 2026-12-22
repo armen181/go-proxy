@@ -777,6 +777,29 @@ If the provider still answers "too long", GoProxy cuts tighter, sends the reques
 once more, and remembers the correction. The client sees an error only when the
 newest turn alone does not fit.
 
+## 4a4. Open requests, Cancel and speed
+
+The dashboard's **Now** list (`GET /api/requests/active`) shows every open
+request: paused for peak hours, waiting for quota, uploading, waiting for the
+first token, streaming. "Uploading" ends when the provider has the whole
+request. **Cancel** ends it in any of these phases. The client gets the error
+"This request was cancelled in GoProxy", which opencode, Claude Code and Codex
+do not repeat; the request log has status 499 and "cancelled in GoProxy". No
+account is benched for it. A client that leaves by itself is a 499 too. Neither
+counts as a failed request.
+
+**Speed** is output tokens divided by the time from the first to the last token
+of the answer, in every place that shows it. The wait for the first token is a
+number of its own and leaves out time held for peak hours or quota. An answer
+without streaming, or one that is too short (under 32 tokens or 250 ms), has no
+speed and shows "—". Reasoning tokens count when the answer contains the
+reasoning; when the provider only reports their number, they are left out,
+because they were written before the first token that can be seen. The live
+number is an estimate from the text (4 characters per token).
+
+A request is priced, and counted in the provider's usage window, at the time it
+was sent (`sentAt`), not at the time it arrived.
+
 ## 4b. Low-write mode and the daemon log
 
 Low-write mode keeps writes to the disk low, for an SD card or

@@ -2,12 +2,14 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
@@ -47,6 +49,7 @@ const (
 )
 
 type attemptWriter struct {
+	ctx       context.Context // done: the client left or the request was cancelled
 	w         http.ResponseWriter
 	hdr       http.Header
 	status    int
@@ -60,10 +63,11 @@ type attemptWriter struct {
 	midEvent bool   // the last line sent was not the blank line ending an event
 	unread   bool   // a line was too long to scan: the end cannot be judged
 	scan     sseScan
+	meter    *replyMeter
 }
 
-func newAttemptWriter(w http.ResponseWriter) *attemptWriter {
-	return &attemptWriter{w: w, hdr: make(http.Header), started: time.Now()}
+func newAttemptWriter(ctx context.Context, w http.ResponseWriter, meter *replyMeter) *attemptWriter {
+	return &attemptWriter{ctx: ctx, w: w, meter: meter, hdr: make(http.Header), started: time.Now()}
 }
 
 func (a *attemptWriter) Header() http.Header { return a.hdr }
@@ -77,6 +81,10 @@ func (a *attemptWriter) WriteHeader(code int) {
 func (a *attemptWriter) Write(p []byte) (int, error) {
 	if a.writeErr != nil {
 		return 0, a.writeErr
+	}
+	if a.ctx.Err() != nil && !a.scan.ended {
+		// What a translator says about the cut is not for the client.
+		return 0, leftError(a.ctx)
 	}
 	if len(p) == 0 {
 		return 0, nil
@@ -139,7 +147,7 @@ func (a *attemptWriter) wholeLines(p []byte) []byte {
 	}
 	a.line = append([]byte(nil), p[i+1:]...)
 	for l := range bytes.Lines(out) {
-		a.scan.line(l)
+		a.meter.add(a.scan.line(l))
 		a.midEvent = len(bytes.TrimSpace(l)) > 0
 	}
 	return out
@@ -284,52 +292,80 @@ func (s *sseScan) complete() bool {
 	return len(s.args) > 0
 }
 
-// line scans one line. The quoted names below cannot appear inside an answer's
-// text: JSON escapes its quotes there. They only choose the lines worth
-// parsing; the parsed event decides.
-func (s *sseScan) line(l []byte) {
+// replyText is the part of the answer in one line: how much text, reasoning
+// and tool-call arguments it carries.
+type replyText struct {
+	any       bool // the line is part of the answer, even without readable text
+	chars     int
+	reasoning bool
+}
+
+func (t *replyText) add(text string, reasoning bool) {
+	if text != "" {
+		t.any = true
+		t.chars += utf8.RuneCountInString(text)
+		t.reasoning = t.reasoning || reasoning
+	}
+}
+
+// eventDelta is the "delta" of an Anthropic event (an object) or of a
+// Responses event (the text itself).
+type eventDelta struct {
+	whole       string
+	Text        string `json:"text"`
+	Thinking    string `json:"thinking"`
+	PartialJSON string `json:"partial_json"`
+	StopReason  string `json:"stop_reason"`
+}
+
+func (d *eventDelta) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		return json.Unmarshal(b, &d.whole)
+	}
+	type object eventDelta
+	return json.Unmarshal(b, (*object)(d))
+}
+
+// line scans one line and returns the part of the answer in it.
+func (s *sseScan) line(l []byte) replyText {
+	var text replyText
 	data, ok := bytes.CutPrefix(bytes.TrimSpace(l), []byte("data:"))
 	if !ok || s.ended || s.failure != "" {
-		return
+		return text
 	}
 	data = bytes.TrimSpace(data)
 	if string(data) == "[DONE]" {
 		s.ended = true
-		return
-	}
-	if !s.content && (contentBearing(data) || bytes.Contains(data, []byte(`.delta"`))) {
-		s.content = true
-	}
-	if !s.worthParsing(data) {
-		return
+		return text
 	}
 	var ev struct {
-		Type    string          `json:"type"`
-		Error   json.RawMessage `json:"error"`
-		Message string          `json:"message"`
-		Delta   struct {
-			StopReason string `json:"stop_reason"`
-		} `json:"delta"`
+		Type     string          `json:"type"`
+		Error    json.RawMessage `json:"error"`
+		Message  string          `json:"message"`
+		Delta    eventDelta      `json:"delta"`
 		Response struct {
 			Error json.RawMessage `json:"error"`
 		} `json:"response"`
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Delta        struct {
-				ToolCalls []struct {
+				Content          json.RawMessage `json:"content"`
+				ReasoningContent string          `json:"reasoning_content"`
+				Reasoning        string          `json:"reasoning"`
+				ToolCalls        []struct {
 					Index    int `json:"index"`
 					Function struct {
+						Name      string `json:"name"`
 						Arguments string `json:"arguments"`
 					} `json:"function"`
 				} `json:"tool_calls"`
 			} `json:"delta"`
 		} `json:"choices"`
 	}
-	// A field of another type ("delta" is a string in Responses events) only
-	// leaves that field empty.
+	// A field of another type only leaves that field empty.
 	var typeErr *json.UnmarshalTypeError
 	if err := json.Unmarshal(data, &ev); err != nil && !errors.As(err, &typeErr) {
-		return
+		return text
 	}
 	switch {
 	case ev.Type == "response.failed":
@@ -339,12 +375,28 @@ func (s *sseScan) line(l []byte) {
 	case ev.Type == "message_stop", ev.Type == "message_delta" && ev.Delta.StopReason != "",
 		ev.Type == "response.completed", ev.Type == "response.incomplete":
 		s.ended = true
+	case ev.Type == "content_block_delta":
+		text.any = true // also a signature, which has no text
+		text.add(ev.Delta.Text+ev.Delta.PartialJSON, false)
+		text.add(ev.Delta.Thinking, true)
+	case strings.HasPrefix(ev.Type, "response.") && strings.HasSuffix(ev.Type, ".delta"):
+		text.any = true
+		text.add(ev.Delta.whole, strings.HasPrefix(ev.Type, "response.reasoning"))
 	}
 	for _, c := range ev.Choices {
 		if c.FinishReason != "" {
 			s.ended = true
 		}
+		var content string
+		if json.Unmarshal(c.Delta.Content, &content) != nil && isSet(c.Delta.Content) {
+			text.any = true // a list of parts
+		}
+		text.add(content, false)
+		text.add(c.Delta.ReasoningContent, true)
+		text.add(c.Delta.Reasoning, true)
 		for _, tc := range c.Delta.ToolCalls {
+			text.any = true
+			text.add(tc.Function.Name+tc.Function.Arguments, false)
 			if s.argBytes += len(tc.Function.Arguments); s.argBytes > maxScanArgs {
 				s.args = nil
 				continue
@@ -355,19 +407,8 @@ func (s *sseScan) line(l []byte) {
 			s.args[tc.Index] = append(s.args[tc.Index], tc.Function.Arguments...)
 		}
 	}
-}
-
-func (s *sseScan) worthParsing(data []byte) bool {
-	for _, name := range []string{`"error"`, `"tool_calls"`, `"message_stop"`, `"message_delta"`,
-		`"response.completed"`, `"response.incomplete"`, `"response.failed"`} {
-		if bytes.Contains(data, []byte(name)) {
-			return true
-		}
-	}
-	// Every chat chunk names finish_reason; only a set one matters.
-	_, after, ok := bytes.Cut(data, []byte(`"finish_reason"`))
-	after = bytes.TrimLeft(after, " :")
-	return ok && len(after) > 0 && after[0] == '"'
+	s.content = s.content || text.any
+	return text
 }
 
 func isSet(raw json.RawMessage) bool {

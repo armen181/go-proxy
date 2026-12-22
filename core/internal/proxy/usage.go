@@ -112,6 +112,9 @@ func mergeUsage(a, b store.Tokens) store.Tokens {
 	if b.CacheWrite > 0 {
 		out.CacheWrite = b.CacheWrite
 	}
+	if b.Reasoning > 0 {
+		out.Reasoning = b.Reasoning
+	}
 	out.Total = out.Input + out.Output
 	out.Reported = a.Reported || b.Reported
 	if b.CacheProvenance == store.CacheObserved || (b.CacheProvenance == store.CacheSynthesized && a.CacheProvenance != store.CacheObserved) {
@@ -136,6 +139,12 @@ type tokenUsage struct {
 		CachedTokens        *int `json:"cached_tokens"`
 		CacheCreationTokens *int `json:"cache_creation_tokens"`
 	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails reasoningDetails `json:"completion_tokens_details"`
+	OutputTokensDetails     reasoningDetails `json:"output_tokens_details"`
+}
+
+type reasoningDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens"`
 }
 
 // reported is true when the upstream sent any recognizable usage counter.
@@ -213,6 +222,7 @@ func (t *tokenUsage) toRecord() store.Tokens {
 	return store.Tokens{
 		Input:           in,
 		Output:          out,
+		Reasoning:       min(out, max(0, t.CompletionTokensDetails.ReasoningTokens, t.OutputTokensDetails.ReasoningTokens)),
 		Cached:          read,
 		CacheWrite:      write,
 		Total:           in + out,

@@ -79,7 +79,7 @@ func (s *Server) pricer() pricing.Pricer {
 func (s *Server) costFunc() store.CostFunc {
 	p := s.pricer()
 	return func(rec *store.RequestRecord) (float64, float64, bool) {
-		return p.CostOf(config.ProviderKind(rec.Provider), rec.Model, rec.Tokens, rec.Requests(), rec.Time)
+		return p.CostOf(config.ProviderKind(rec.Provider), rec.Model, rec.Tokens, rec.Requests(), rec.Sent())
 	}
 }
 

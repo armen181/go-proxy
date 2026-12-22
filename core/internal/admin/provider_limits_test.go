@@ -155,6 +155,22 @@ func TestSummaryRowsArePricedPerRequest(t *testing.T) {
 	}
 }
 
+// A request that waited until the peak hours ended costs the off-peak price in
+// Statistics too, as in its record.
+func TestStatisticsPriceARequestWhenItWasSent(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	rec := store.RequestRecord{Provider: "opencode", Model: "deepseek-v4.1-flash", Status: 200,
+		Time:   time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC),
+		Tokens: store.Tokens{Input: 1_000_000, Cached: 800_000, Output: 100_000}}
+	if _, charged, _ := srv.costFunc()(&rec); math.Abs(charged-0.1824) > 1e-9 {
+		t.Fatalf("in peak hours: %v, want 0.1824", charged)
+	}
+	rec.SentAt = time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	if _, charged, _ := srv.costFunc()(&rec); math.Abs(charged-0.0924) > 1e-9 {
+		t.Fatalf("sent after them: %v, want 0.0924", charged)
+	}
+}
+
 func TestStatsCostIsRepricedFromTokens(t *testing.T) {
 	now := time.Now()
 	ts := providersAdmin(t, now)

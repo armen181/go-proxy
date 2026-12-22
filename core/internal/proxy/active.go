@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -20,7 +21,7 @@ type ActiveRequest struct {
 	UserID       string    `json:"userId,omitempty"`
 	UserName     string    `json:"userName,omitempty"`
 	Path         string    `json:"path,omitempty"`
-	Phase        string    `json:"phase"` // preparing | paused_peak | quota_wait | uploading | awaiting_first_token | streaming
+	Phase        string    `json:"phase"` // preparing | paused_peak | quota_wait | uploading | waiting_first_token | streaming
 	Detail       string    `json:"detail,omitempty"`
 	Since        time.Time `json:"since"`
 	Until        time.Time `json:"until,omitempty"`
@@ -37,19 +38,18 @@ type ActiveRequest struct {
 
 type activeEntry struct {
 	req         ActiveRequest
-	firstByteAt time.Time
-	outputBytes int
+	first, last time.Time // of the reply's tokens
+	outputChars int
 	cancel      context.CancelFunc
 }
 
-func (e *activeEntry) snapshot(now time.Time) ActiveRequest {
+// snapshot adds the live token count, which is estimated from the text, and the
+// speed by the rule of store.RequestRecord.Speed.
+func (e *activeEntry) snapshot() ActiveRequest {
 	r := e.req
-	if !e.firstByteAt.IsZero() && now.After(e.firstByteAt) {
-		r.OutputTokens = e.outputBytes / 4
-		secs := now.Sub(e.firstByteAt).Seconds()
-		if secs > 0.2 && r.OutputTokens > 0 {
-			r.SpeedTPS = float64(r.OutputTokens) / secs
-		}
+	r.OutputTokens = e.outputChars / charsPerToken
+	if secs := e.last.Sub(e.first).Seconds(); secs >= 0.25 {
+		r.SpeedTPS = float64(r.OutputTokens) / secs
 	}
 	return r
 }
@@ -83,7 +83,7 @@ func (s *Server) activeBegin(rec *store.RequestRecord) *activeTrack {
 	s.active.mu.Lock()
 	s.active.byID[id] = e
 	s.active.mu.Unlock()
-	s.publishActive(e.snapshot(now))
+	s.publishActive(e.snapshot())
 	return &activeTrack{s: s, id: id}
 }
 
@@ -108,14 +108,13 @@ func (t *activeTrack) update(fn func(*ActiveRequest)) {
 	}
 	var snap ActiveRequest
 	var phaseChanged bool
-	now := time.Now()
 	t.s.active.mu.Lock()
 	if e := t.s.active.byID[t.id]; e != nil {
 		old := e.req.Phase
 		fn(&e.req)
 		phaseChanged = e.req.Phase != old
 		// Normalize timing/speed fields for the snapshot.
-		snap = e.snapshot(now)
+		snap = e.snapshot()
 	}
 	t.s.active.mu.Unlock()
 	if phaseChanged {
@@ -123,23 +122,44 @@ func (t *activeTrack) update(fn func(*ActiveRequest)) {
 	}
 }
 
-// addOutput records bytes written to the client while the reply streams.
-func (t *activeTrack) addOutput(n int) {
-	if t == nil || n <= 0 {
+// addOutput records text of the reply that came at the given time. The first
+// one ends the wait for the first token.
+func (t *activeTrack) addOutput(chars int, at time.Time) {
+	if t == nil {
 		return
 	}
-	t.s.active.mu.Lock()
-	if e := t.s.active.byID[t.id]; e != nil {
-		if e.firstByteAt.IsZero() {
-			e.firstByteAt = time.Now()
+	t.update(func(a *ActiveRequest) {
+		e := t.s.active.byID[t.id]
+		e.last = at
+		e.outputChars += chars
+		if e.first.IsZero() {
+			e.first = at
+			a.Phase, a.Since, a.Detail = "streaming", at, ""
+			a.FirstTokenMS = max(1, at.Sub(a.Time).Milliseconds())
 		}
-		e.outputBytes += n
-		e.req.Phase = "streaming"
-		if e.req.FirstTokenMS == 0 {
-			e.req.FirstTokenMS = time.Since(e.req.Time).Milliseconds()
+	})
+}
+
+// sending says that the request is on its way to an account.
+func (t *activeTrack) sending(accountID string) {
+	t.update(func(a *ActiveRequest) {
+		a.Phase, a.Since, a.AccountID = "uploading", time.Now(), accountID
+		a.Detail = fmt.Sprintf("uploading %d tokens", a.InputTokens)
+	})
+}
+
+// sent says that the provider has the whole request.
+func (t *activeTrack) sent() {
+	t.update(func(a *ActiveRequest) {
+		if a.Phase != "uploading" {
+			return // the answer was faster
 		}
-	}
-	t.s.active.mu.Unlock()
+		a.Phase, a.Since = "waiting_first_token", time.Now()
+		a.Detail = "waiting for the first token"
+		if a.ExpectedTTFT > 0 {
+			a.Detail = fmt.Sprintf("waiting for the first token (≈%d ms expected)", a.ExpectedTTFT)
+		}
+	})
 }
 
 func (t *activeTrack) end() {
@@ -150,8 +170,7 @@ func (t *activeTrack) end() {
 	ok := false
 	t.s.active.mu.Lock()
 	if e := t.s.active.byID[t.id]; e != nil {
-		now := time.Now()
-		snap = e.snapshot(now)
+		snap = e.snapshot()
 		e.req.Phase = "done"
 		snap.Phase = "done"
 		delete(t.s.active.byID, t.id)
@@ -175,11 +194,10 @@ func (s *Server) ActiveRequests() []ActiveRequest {
 	if s == nil || s.active == nil {
 		return []ActiveRequest{}
 	}
-	now := time.Now()
 	s.active.mu.Lock()
 	out := make([]ActiveRequest, 0, len(s.active.byID))
 	for _, e := range s.active.byID {
-		out = append(out, e.snapshot(now))
+		out = append(out, e.snapshot())
 	}
 	s.active.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
@@ -191,14 +209,13 @@ func (s *Server) ActiveRequest(id string) (ActiveRequest, bool) {
 	if s == nil || s.active == nil {
 		return ActiveRequest{}, false
 	}
-	now := time.Now()
 	s.active.mu.Lock()
 	defer s.active.mu.Unlock()
 	e := s.active.byID[id]
 	if e == nil {
 		return ActiveRequest{}, false
 	}
-	return e.snapshot(now), true
+	return e.snapshot(), true
 }
 
 // CancelActive cancels the request's context so its upstream call / hold ends.
@@ -227,13 +244,12 @@ func (s *Server) activeUpdateByID(id string, fn func(*ActiveRequest)) {
 	}
 	var snap ActiveRequest
 	phaseChanged := false
-	now := time.Now()
 	s.active.mu.Lock()
 	if e := s.active.byID[id]; e != nil {
 		old := e.req.Phase
 		fn(&e.req)
 		phaseChanged = e.req.Phase != old
-		snap = e.snapshot(now)
+		snap = e.snapshot()
 	}
 	s.active.mu.Unlock()
 	if phaseChanged {

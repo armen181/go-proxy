@@ -10,10 +10,6 @@ import (
 // healthWindow is the span the dashboard's health line covers.
 const healthWindow = 5 * time.Minute
 
-// healthMinGenMS is the shortest generation time (latency minus first token)
-// that gives a meaningful tokens-per-second number.
-const healthMinGenMS = 200
-
 // Health levels, shown as the coloured dot on the dashboard.
 const (
 	healthNone  = "none"  // no requests in the window
@@ -27,8 +23,9 @@ const (
 const healthFirstTokenWarnMS = 30000
 
 // HealthView is the last-5-minutes health of one account (or of all accounts
-// together). Speed and first token are averages over the requests that have
-// them; they are 0 when there is no such request.
+// together). Speed is all their output tokens over all their writing time, as
+// in Statistics; first token is an average. Both are 0 when no request
+// measured them.
 type HealthView struct {
 	Requests          int    `json:"requests"`
 	Failed            int    `json:"failed"`
@@ -43,33 +40,12 @@ type HealthView struct {
 // cancelled (499) is neither a failure nor a success; it still counts as a
 // request.
 func requestFailed(r store.RequestRecord) bool {
-	if r.Status == statusCancelled {
-		return false
-	}
-	return r.Status == 0 || r.Status >= 400
+	return store.FailedStatus(r.Status)
 }
-
-// statusCancelled is the status GoProxy records when the client went away.
-const statusCancelled = 499
 
 // requestWentThrough reports a 2xx or 3xx answer.
 func requestWentThrough(r store.RequestRecord) bool {
 	return r.Status >= 200 && r.Status < 400
-}
-
-// requestSpeed returns the output tokens per second of one request, over its
-// generation time (latency minus first token). ok is false for failed
-// requests, requests without output tokens or without a first token, and
-// generation times under healthMinGenMS.
-func requestSpeed(r store.RequestRecord) (float64, bool) {
-	if !requestWentThrough(r) || r.Tokens.Output <= 0 || r.FirstTokenMS <= 0 {
-		return 0, false
-	}
-	gen := r.LatencyMS - r.FirstTokenMS
-	if gen < healthMinGenMS {
-		return 0, false
-	}
-	return float64(r.Tokens.Output) / (float64(gen) / 1000), true
 }
 
 // ComputeHealth summarises the requests in recs that fall in the window
@@ -79,7 +55,8 @@ func requestSpeed(r store.RequestRecord) (float64, bool) {
 func ComputeHealth(recs []store.RequestRecord, accountID string, now time.Time) HealthView {
 	from := now.Add(-healthWindow)
 	var h HealthView
-	var speedSum float64
+	var speedTokens int
+	var speedMS int64
 	var firstSum int64
 	okCount := 0
 	for i := range recs {
@@ -107,13 +84,14 @@ func ComputeHealth(recs []store.RequestRecord, accountID string, now time.Time) 
 				firstSum += ft
 			}
 		}
-		if tps, ok := requestSpeed(r); ok {
+		if tokens, ms, ok := r.Speed(); ok {
 			h.SpeedSamples++
-			speedSum += tps
+			speedTokens += tokens
+			speedMS += ms
 		}
 	}
 	if h.SpeedSamples > 0 {
-		h.SpeedTPS = int(math.Round(speedSum / float64(h.SpeedSamples)))
+		h.SpeedTPS = int(math.Round(float64(speedTokens) / (float64(speedMS) / 1000)))
 	}
 	if h.FirstTokenSamples > 0 {
 		h.FirstTokenMS = int64(math.Round(float64(firstSum) / float64(h.FirstTokenSamples)))

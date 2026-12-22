@@ -74,7 +74,7 @@ func (s *Server) handleStatsFailed(w http.ResponseWriter, r *http.Request) {
 	recs := s.recentRequests(0)
 	for i := range recs {
 		rec := &recs[i]
-		if rec.Status >= 200 && rec.Status < 400 {
+		if !store.FailedStatus(rec.Status) {
 			continue
 		}
 		if (!since.IsZero() && rec.Time.Before(since)) || (userID != "" && rec.UserID != userID) || (model != "" && rec.Model != model) {

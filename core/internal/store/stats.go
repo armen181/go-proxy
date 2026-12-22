@@ -1,6 +1,7 @@
 package store
 
 import (
+	"math"
 	"sort"
 	"time"
 )
@@ -192,20 +193,38 @@ type speedAcc struct {
 
 func isSuccess(rec *RequestRecord) bool { return rec.Status >= 200 && rec.Status < 300 }
 
-// SpeedSample reports whether rec measures generation speed, and its
-// generation time in ms.
-func SpeedSample(rec *RequestRecord) (int64, bool) {
-	if !rec.Stream || !isSuccess(rec) || rec.FirstTokenMS <= 0 || rec.Tokens.Output < minSpeedOutput {
-		return 0, false
+// Speed is how fast the reply was written: the output tokens the client could
+// see and the time from the first to the last of them. The wait for the first
+// token is not part of it. ok is false when the request does not measure
+// speed: it failed, had no stream, or was too short.
+func (r *RequestRecord) Speed() (tokens int, ms int64, ok bool) {
+	if !r.Stream || !isSuccess(r) || r.FirstTokenMS <= 0 {
+		return 0, 0, false
 	}
-	gen := rec.LatencyMS - rec.FirstTokenMS
-	return gen, gen >= minSpeedGenMS
+	tokens, ms = r.Tokens.Output-r.UnseenTokens, r.GenerationMS
+	if ms == 0 {
+		ms = r.LatencyMS - r.FirstTokenMS // a record from before it was measured
+	}
+	if tokens < minSpeedOutput || ms < minSpeedGenMS {
+		return 0, 0, false
+	}
+	return tokens, ms, true
+}
+
+// TPS is the reply's speed in tokens per second with one decimal, 0 when the
+// request does not measure speed.
+func (r *RequestRecord) TPS() float64 {
+	tokens, ms, ok := r.Speed()
+	if !ok {
+		return 0
+	}
+	return math.Round(float64(tokens)/float64(ms)*10000) / 10
 }
 
 func (a *speedAcc) add(rec *RequestRecord) {
-	if gen, ok := SpeedSample(rec); ok {
-		a.out += rec.Tokens.Output
-		a.genMS += gen
+	if tokens, ms, ok := rec.Speed(); ok {
+		a.out += tokens
+		a.genMS += ms
 		a.samples++
 	}
 	if rec.Stream && isSuccess(rec) && rec.FirstTokenMS > 0 {

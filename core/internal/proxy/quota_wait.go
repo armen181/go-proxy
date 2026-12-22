@@ -330,10 +330,12 @@ type holdableWriter struct {
 	protocol string // clientStreamProtocol
 	held     bool
 	failed   bool
+	sent     bool // the client has the headers
 }
 
 func (h *holdableWriter) WriteHeader(code int) {
 	if !h.held {
+		h.sent = true
 		h.ResponseWriter.WriteHeader(code)
 		return
 	}
@@ -343,6 +345,7 @@ func (h *holdableWriter) WriteHeader(code int) {
 }
 
 func (h *holdableWriter) Write(p []byte) (int, error) {
+	h.sent = true
 	if !h.held || !h.failed {
 		return h.ResponseWriter.Write(p)
 	}
