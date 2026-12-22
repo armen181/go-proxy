@@ -184,6 +184,18 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		}
 		return false
 	}
+	// hasMoreSameProvider reports whether a later eligible candidate of the
+	// same provider can still be tried. A transient error retries the same
+	// account first, before moving to another provider's accounts.
+	hasMoreSameProvider := func(i int, provider config.ProviderKind) bool {
+		for _, id := range candidates[i+1:] {
+			if a, ok := s.opts.Accounts.Get(id); ok && eligibleForFailover(a, time.Now()) &&
+				a.Provider == provider && canServe(a) && !overBudget(provider) {
+				return true
+			}
+		}
+		return false
+	}
 
 	// exhausted writes the one clear all-accounts-limited reply (never the
 	// raw upstream body) and publishes the same all.limited event the router
@@ -199,6 +211,50 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// far reset time, made clients stop retrying.
 	fallbackAfterLimit := func(a accounts.Account) bool {
 		return sawLimit && home != "" && a.Provider != home
+	}
+
+	// keep the last non-limit error of an account that was eligible and tried
+	// (but not a fallback account after the pinned provider hit its limits):
+	// if the rest of the chain ends limited, the client gets this real error
+	// instead of a misleading "all accounts out of quota".
+	var (
+		keepStatus int
+		keepAcct   string
+		keepUerr   *upstream.Error
+		keepBody   []byte
+		keepHeader http.Header
+		keepNetErr error
+		haveKeep   bool
+	)
+	keepFailure := func(resp *http.Response, acctID string, uerr *upstream.Error, errBody []byte, acct accounts.Account) {
+		if fallbackAfterLimit(acct) {
+			return
+		}
+		status := resp.StatusCode
+		if upstream.IsTransientUpstream(uerr) {
+			status = http.StatusBadGateway
+		}
+		keepStatus, keepAcct, keepUerr = status, acctID, uerr
+		keepBody = append([]byte(nil), errBody...)
+		keepHeader = resp.Header.Clone()
+		keepNetErr = nil
+		haveKeep = true
+	}
+	keepNetFailure := func(acctID string, err error, acct accounts.Account) {
+		if fallbackAfterLimit(acct) {
+			return
+		}
+		keepAcct, keepNetErr, keepUerr = acctID, err, nil
+		haveKeep = true
+	}
+	writeKept := func() (int, string, error, store.Tokens) {
+		if keepNetErr != nil {
+			writeBadGateway(w, keepNetErr)
+			return http.StatusBadGateway, keepAcct, keepNetErr, store.Tokens{}
+		}
+		resp := &http.Response{StatusCode: keepStatus, Header: keepHeader}
+		writeUpstreamError(w, resp, keepUerr, keepBody)
+		return keepStatus, keepAcct, keepUerr, store.Tokens{}
 	}
 
 	exhausted := func() (int, string, error, store.Tokens) {
@@ -284,6 +340,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			lastErr = err
 			classFails[acct.Provider]++
 			if hasMore(i) {
+				keepNetFailure(acctID, err, acct)
 				continue
 			}
 			writeBadGateway(w, err)
@@ -317,10 +374,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			}
 		}
 		v, uerr := classifyAttempt(acct.Provider, resp, errBody)
-		// A temporary provider failure on the last account still in play: try
-		// the same account once more (other accounts are tried instead below).
-		// Only the last account gets here, so this happens once per request.
-		if upstream.IsTransientUpstream(uerr) && !hasMore(i) {
+		// A temporary provider failure: try the same account once more before
+		// trying another provider's accounts (same-provider accounts are still
+		// tried first). When no later eligible same-provider account exists
+		// this is the last account of its provider in play.
+		if upstream.IsTransientUpstream(uerr) && !hasMoreSameProvider(i, acct.Provider) {
 			s.logf("account %s: temporary provider error (HTTP %d) [%s; after %.1f s; %s], retrying once",
 				acctID, resp.StatusCode, responseIDs(resp), time.Since(sent).Seconds(), requestShape(sendBody))
 			sent = time.Now()
@@ -354,6 +412,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		if v.PlanGatedOD {
 			s.logf("account %s is not entitled to %s; trying the next account", acctID, model)
 			if hasMore(i) {
+				keepFailure(resp, acctID, uerr, errBody, acct)
 				continue
 			}
 		}
@@ -411,6 +470,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				})
 			}
 			if hasMore(i) {
+				keepFailure(resp, acctID, uerr, errBody, acct)
 				continue
 			}
 			if fallbackAfterLimit(acct) {
@@ -425,6 +485,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			// (the entitlement was already remembered above). All candidates
 			// plan-gated → pass the last 403 through.
 			if hasMore(i) {
+				keepFailure(resp, acctID, uerr, errBody, acct)
 				continue
 			}
 			if fallbackAfterLimit(acct) {
@@ -439,6 +500,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if v.ServerError {
 				classFails[acct.Provider]++
 				if hasMore(i) {
+					keepFailure(resp, acctID, uerr, errBody, acct)
 					continue
 				}
 			}
@@ -459,7 +521,13 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// was already benched): one clear message naming when the first account
 	// comes back — never the raw upstream limit body.
 	if sawLimit {
+		if haveKeep {
+			return writeKept()
+		}
 		return exhausted()
+	}
+	if haveKeep {
+		return writeKept()
 	}
 
 	// Unreachable when candidates is non-empty; defensive. Guard against a nil
