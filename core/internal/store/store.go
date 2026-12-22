@@ -329,6 +329,12 @@ type Store struct {
 
 const recentRingMax = 1000
 
+// The names of the request list and the state in the data folder.
+const (
+	requestsFileName = "requests.log"
+	stateFileName    = "state.json"
+)
+
 // DefaultBodiesRetention is how long captured request bodies are kept unless
 // settings.bodiesRetentionHours says otherwise (24 h).
 const DefaultBodiesRetention = 24 * time.Hour
@@ -339,7 +345,7 @@ func New(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
-	reqLog, err := NewRequestLog(filepath.Join(dataDir, "requests.log"), DefaultMaxLogBytes)
+	reqLog, err := NewRequestLog(filepath.Join(dataDir, requestsFileName), DefaultMaxLogBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -611,7 +617,7 @@ func (s *Store) SaveState(snap StateSnapshot) error {
 // writeStateFileLocked writes data to state.json and records key as what is
 // now on disk.
 func (s *Store) writeStateFileLocked(data, key []byte) error {
-	path := filepath.Join(s.dataDir, "state.json")
+	path := filepath.Join(s.dataDir, stateFileName)
 	_ = atomicfile.Backup(path)
 	if err := atomicfile.WriteFile(path, data, 0o600); err != nil {
 		return err
@@ -638,7 +644,7 @@ func stateKeyOf(snap StateSnapshot) []byte {
 // LoadState reads the last-known state.json (empty snapshot when absent).
 func (s *Store) LoadState() (StateSnapshot, error) {
 	var snap StateSnapshot
-	path := filepath.Join(s.dataDir, "state.json")
+	path := filepath.Join(s.dataDir, stateFileName)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
