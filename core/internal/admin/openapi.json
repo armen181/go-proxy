@@ -3954,6 +3954,17 @@
         }
       }
     },
+    "/api/sessions/{id}/timeline": {
+      "get": {
+        "summary": "Per-session request timeline",
+        "description": "Context growth, cache %, first-token time, pauses, context-guard cuts and the estimated first-token time earlier compaction would save.",
+        "tags": ["sessions"],
+        "operationId": "get_api_sessions_timeline",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "Timeline."}, "404": {"description": "Unknown session"}}
+      }
+    },
     "/api/sessions": {
       "get": {
         "summary": "List client sessions",

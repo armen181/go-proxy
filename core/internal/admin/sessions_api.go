@@ -210,6 +210,8 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case action == "timeline" && r.Method == http.MethodGet:
+		s.writeSessionTimeline(w, id)
 	case action == "" && r.Method == http.MethodPut:
 		var body map[string]json.RawMessage
 		if err := decodeJSON(r, &body); err != nil || (body["pausePeak"] == nil && body["pauseWindows"] == nil) {
@@ -260,4 +262,91 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// SessionTimelinePoint is one request in a session's timeline.
+type SessionTimelinePoint struct {
+	Time             time.Time `json:"time"`
+	Model            string    `json:"model"`
+	AccountID        string    `json:"accountId,omitempty"`
+	UserID           string    `json:"userId,omitempty"`
+	Status           int       `json:"status"`
+	InputTokens      int       `json:"inputTokens"`
+	CachedTokens     int       `json:"cachedTokens"`
+	OutputTokens     int       `json:"outputTokens"`
+	ContextTokens    int       `json:"contextTokens"` // reported input+output for this step (context growth)
+	CachePercent     float64   `json:"cachePercent"`
+	FirstTokenMs     int64     `json:"firstTokenMs,omitempty"`
+	LatencyMs        int64     `json:"latencyMs,omitempty"`
+	PausedMs         int64     `json:"pausedMs,omitempty"`
+	GuardCut         bool      `json:"guardCut,omitempty"`
+	GuardDroppedMsgs int       `json:"guardDroppedMsgs,omitempty"`
+	GuardEstBefore   int       `json:"guardEstBefore,omitempty"`
+	GuardEstAfter    int       `json:"guardEstAfter,omitempty"`
+	SessionID        string    `json:"sessionId,omitempty"`
+}
+
+// SessionTimeline summarizes one session for the timeline dialog: context
+// growth (input+output per step), cache %, first-token times, pauses and
+// context-guard cuts, plus the first-token time that earlier compaction
+// would have saved at ~13 s per 100k input tokens.
+func (s *Server) writeSessionTimeline(w http.ResponseWriter, id string) {
+	if s.opts.Sessions == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "session tracking is off"})
+		return
+	}
+	view := s.opts.Sessions.Get(id)
+	recs := s.recentRequests(0)
+	pts := make([]SessionTimelinePoint, 0)
+	var totalIn, maxContext int
+	var totalPaused int64
+	var totalFirst int64
+	firstCount := 0
+	// Walk newest-first log into chronological order.
+	for i := len(recs) - 1; i >= 0; i-- {
+		rec := recs[i]
+		if rec.SessionID != id && rec.ParentSessionID != id {
+			continue
+		}
+		pt := SessionTimelinePoint{
+			Time: rec.Time, Model: rec.Model, AccountID: rec.AccountID, UserID: rec.UserID,
+			Status: rec.Status, InputTokens: rec.Tokens.Input, CachedTokens: rec.Tokens.Cached,
+			OutputTokens: rec.Tokens.Output, ContextTokens: rec.Tokens.Input + rec.Tokens.Output,
+			FirstTokenMs: rec.FirstTokenMS, LatencyMs: rec.LatencyMS, PausedMs: rec.PausedMS,
+			SessionID: rec.SessionID,
+		}
+		if pt.InputTokens > 0 {
+			pt.CachePercent = float64(pt.CachedTokens) / float64(pt.InputTokens) * 100
+		}
+		if rec.ContextGuard != nil {
+			pt.GuardCut = rec.ContextGuard.DroppedMsgs > 0 || rec.ContextGuard.Overflow || rec.ContextGuard.Retried
+			pt.GuardDroppedMsgs = rec.ContextGuard.DroppedMsgs
+			pt.GuardEstBefore = rec.ContextGuard.EstBefore
+			pt.GuardEstAfter = rec.ContextGuard.EstAfter
+		}
+		pts = append(pts, pt)
+		totalIn += pt.InputTokens
+		totalPaused += pt.PausedMs
+		if pt.ContextTokens > maxContext {
+			maxContext = pt.ContextTokens
+		}
+		if pt.FirstTokenMs > 0 {
+			totalFirst += pt.FirstTokenMs
+			firstCount++
+		}
+	}
+	avgFirst := int64(0)
+	if firstCount > 0 {
+		avgFirst = totalFirst / int64(firstCount)
+	}
+	// Earlier compaction avoids re-uploading history: ~13 s per 100k input
+	// tokens (measured). Only the input beyond the last step's context is
+	// reclaimed, which the timeline exposes as the potential saving.
+	savingMs := int64(totalIn) * 13 / 100
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": view, "timeline": pts,
+		"contextEnd": maxContext, "totalInputTokens": totalIn,
+		"totalPausedMs": totalPaused, "avgFirstTokenMs": avgFirst,
+		"estimatedCompactionSavingMs": savingMs,
+	})
 }

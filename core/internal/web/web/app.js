@@ -1546,6 +1546,13 @@
     if (r.error) html += '<div class="dlg-err">' + escapeHtml(r.error) + '</div>';
     row.innerHTML = html;
 
+    if (r.sessionId) {
+      var tl = document.createElement('button');
+      tl.className = 'btn btn-ghost btn-sm replay-btn';
+      tl.innerHTML = icon('clock', 13) + ' Timeline';
+      tl.addEventListener('click', function () { openSessionTimeline(r.sessionId); });
+      row.appendChild(tl);
+    }
     var det = document.createElement('button');
     det.className = 'btn btn-ghost btn-sm replay-btn';
     det.innerHTML = icon('search', 13) + ' Details';
@@ -10278,25 +10285,89 @@
       }).join('') + '</tbody></table></div>';
   }
 
+  // openSessionTimeline shows one session's request timeline: context growth,
+  // cache %, first token, pauses, guard cuts and the compaction saving.
+  function openSessionTimeline(sessionId) {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+    openModal('Session timeline \u00b7 ' + sessionId.slice(0, 12), holder, { width: '820px' });
+    api.get('/api/sessions/' + encodeURIComponent(sessionId) + '/timeline', { quiet: true }).then(function (res) {
+      var pts = (res && res.timeline) || [];
+      var summary = '<div class="tl-summary">' +
+        '<span><strong>Context now</strong> ' + FMT.compact(res.contextEnd || 0) + ' tokens</span>' +
+        '<span><strong>Pauses</strong> ' + FMT.latency(res.totalPausedMs || 0) + '</span>' +
+        '<span><strong>Avg first token</strong> ' + FMT.latency(res.avgFirstTokenMs || 0) + '</span>' +
+        '<span><strong>Compacting would save</strong> ~' + ((res.estimatedCompactionSavingMs || 0) / 1000).toFixed(1) + ' s</span></div>';
+      if (!pts.length) {
+        holder.innerHTML = summary + '<div class="dlg-empty">No requests recorded for this session.</div>';
+        return;
+      }
+      var rows = pts.map(function (pt) {
+        return '<tr><td>' + escapeHtml(new Date(pt.time).toLocaleTimeString()) + '</td>' +
+          '<td>' + escapeHtml(state.bareModel(pt.model || '')) + '</td>' +
+          '<td class="num">' + FMT.compact(pt.contextTokens || pt.inputTokens || 0) + '</td>' +
+          '<td class="num">' + Math.round(pt.cachePercent || 0) + '%</td>' +
+          '<td class="num">' + FMT.latency(pt.firstTokenMs || 0) + '</td>' +
+          '<td class="num">' + (pt.pausedMs ? FMT.latency(pt.pausedMs) : '\u2014') + '</td>' +
+          '<td>' + (pt.guardCut ? 'cut ' + (pt.guardDroppedMsgs || 0) + ' msgs' : '\u2014') + '</td></tr>';
+      }).join('');
+      holder.innerHTML = summary + '<div class="price-table-wrap"><table class="price-table stats-table"><thead><tr>' +
+        '<th>Time</th><th>Model</th><th class="num">Context</th><th class="num">Cache</th>' +
+        '<th class="num">First token</th><th class="num">Paused</th><th>Guard</th></tr></thead><tbody>' +
+        rows + '</tbody></table></div>';
+    }).catch(function (e) {
+      holder.innerHTML = '<div class="dlg-empty">Failed to load timeline: ' +
+        escapeHtml((e && e.data && e.data.error) || (e && e.message) || 'error') + '</div>';
+    });
+  }
+
+  // openRequestLog fetches the last 200 requests and renders them in a dialog,
   // openRequestLog fetches the last 200 requests and renders them in a dialog,
   // optionally filtered by filterFn.
   function openRequestLog(title, filterFn, emptyMsg) {
     var holder = document.createElement('div');
-    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
-    openModal(title, holder, { width: '640px' });
-    api.get('/api/requests', { query: { n: 200 } }).then(function (res) {
-      var reqs = (res && res.requests) || [];
-      if (filterFn) reqs = reqs.filter(filterFn);
-      holder.innerHTML = '';
-      if (!reqs.length) {
-        holder.innerHTML = '<div class="dlg-empty">' + escapeHtml(emptyMsg || 'No requests') + '</div>';
-        return;
-      }
-      reqs.forEach(function (r) { holder.appendChild(requestLogRow(r)); });
-    }).catch(function (e) {
-      holder.innerHTML = '<div class="dlg-empty">Failed to load: ' +
-        escapeHtml((e && e.message) || 'error') + '</div>';
+    holder.innerHTML = '<div class="log-filters">' +
+      '<label><input type="checkbox" id="rl-failed"> Failed only</label>' +
+      '<input class="field-input" id="rl-model" placeholder="Model">' +
+      '<input class="field-input" id="rl-account" placeholder="Account">' +
+      '<input class="field-input" id="rl-session" placeholder="Session">' +
+      '<input class="field-input" id="rl-user" placeholder="User">' +
+      '<input class="field-input" id="rl-before" type="datetime-local" title="Before">' +
+      '</div><div class="log-results"><div class="dlg-empty">Loading\u2026</div></div>';
+    openModal(title, holder, { width: '760px' });
+    var results = $('.log-results', holder);
+    var fetchLog = function () {
+      var q = { n: 200 };
+      if ($('#rl-failed', holder).checked) q.failed = '1';
+      var model = $('#rl-model', holder).value.trim();
+      if (model) q.model = model;
+      var acct = $('#rl-account', holder).value.trim();
+      if (acct) q.account = acct;
+      var session = $('#rl-session', holder).value.trim();
+      if (session) q.session = session;
+      var user = $('#rl-user', holder).value.trim();
+      if (user) q.user = user;
+      var before = $('#rl-before', holder).value;
+      if (before) q.before = new Date(before).toISOString();
+      results.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+      api.get('/api/requests', { query: q }).then(function (res) {
+        var reqs = (res && res.requests) || [];
+        if (filterFn) reqs = reqs.filter(filterFn);
+        results.innerHTML = '';
+        if (!reqs.length) {
+          results.innerHTML = '<div class="dlg-empty">' + escapeHtml(emptyMsg || 'No requests') + '</div>';
+          return;
+        }
+        reqs.forEach(function (r) { results.appendChild(requestLogRow(r)); });
+      }).catch(function (e) {
+        results.innerHTML = '<div class="dlg-empty">Failed to load: ' +
+          escapeHtml((e && e.message) || 'error') + '</div>';
+      });
+    };
+    holder.querySelectorAll('input').forEach(function (inp) {
+      inp.addEventListener('change', fetchLog);
     });
+    fetchLog();
   }
 
   // dlgSection renders a small uppercase section heading inside a dialog.

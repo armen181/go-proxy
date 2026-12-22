@@ -36,13 +36,62 @@ func (s *Server) history(since time.Time) []store.RequestRecord {
 
 // handleRequests implements GET /api/requests?n=…
 func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	n := 50
-	if v := r.URL.Query().Get("n"); v != "" {
+	if v := q.Get("n"); v != "" {
 		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
 			n = parsed
 		}
 	}
-	recs := s.recentRequests(n)
+	filtered := q.Get("failed") == "1" || q.Get("model") != "" || q.Get("account") != "" ||
+		q.Get("session") != "" || q.Get("user") != "" || q.Get("before") != ""
+	var before time.Time
+	if v := q.Get("before"); v != "" {
+		if parsed, err := time.Parse(time.RFC3339, v); err == nil {
+			before = parsed
+		} else if parsed, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			before = parsed
+		} else if sec, err := strconv.ParseInt(v, 10, 64); err == nil {
+			before = time.Unix(sec, 0)
+		}
+	}
+	var recs []store.RequestRecord
+	if filtered {
+		recs = s.recentRequests(0)
+	} else {
+		recs = s.recentRequests(n)
+	}
+	if filtered {
+		model, acct, session, user := q.Get("model"), q.Get("account"), q.Get("session"), q.Get("user")
+		failedOnly := q.Get("failed") == "1"
+		out := make([]store.RequestRecord, 0, len(recs))
+		for _, rec := range recs {
+			if failedOnly && !rec.Failed() {
+				continue
+			}
+			if model != "" && rec.Model != model && !strings.Contains(rec.Model, model) &&
+				strings.TrimPrefix(rec.Model, "opencode-go/") != model {
+				continue
+			}
+			if acct != "" && rec.AccountID != acct {
+				continue
+			}
+			if session != "" && rec.SessionID != session {
+				continue
+			}
+			if user != "" && rec.UserID != user {
+				continue
+			}
+			if !before.IsZero() && !rec.Time.Before(before) {
+				continue
+			}
+			out = append(out, rec)
+			if len(out) >= n {
+				break
+			}
+		}
+		recs = out
+	}
 	if recs == nil {
 		// An empty log is an empty list, never null.
 		recs = []store.RequestRecord{}

@@ -2471,3 +2471,10 @@ label[for="mcp-client"] { margin-top: 14px; }
 .active-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
 .active-btns { display: flex; gap: 6px; flex-shrink: 0; }
 @media (max-width: 600px) { .active-row { flex-direction: column; align-items: stretch; } .active-btns { justify-content: flex-end; } }
+
+/* Request log filters + session timeline */
+.log-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; font-size: 12px; }
+.log-filters label { display: inline-flex; align-items: center; gap: 4px; }
+.log-filters .field-input { width: 130px; padding: 4px 8px; font-size: 12px; }
+.tl-summary { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 10px; font-size: 12.5px; }
+.tl-summary strong { color: var(--muted); font-weight: 600; margin-right: 4px; }
