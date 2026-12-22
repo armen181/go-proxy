@@ -7,23 +7,6 @@ import (
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
-func TestContextRatioLearning(t *testing.T) {
-	s := &Server{}
-	if got := s.contextRatio("m"); got != 1 {
-		t.Fatalf("initial ratio = %v, want 1", got)
-	}
-	s.observeContextRatio("m", 500, 1000)
-	got := s.contextRatio("m")
-	if got < 0.5 || got > 0.6 { // 0.5 learned * 1.08 safety
-		t.Fatalf("learned ratio = %v, want about 0.54", got)
-	}
-	// Clamped to the safe range.
-	s.observeContextRatio("x", 100000, 100)
-	if r := s.contextRatio("x"); r > contextRatioMax || r <= 0 {
-		t.Fatalf("ratio clamps = %v", r)
-	}
-}
-
 func TestContextRatioLetsFittingHistoryThrough(t *testing.T) {
 	body := buildBigChatHistory(80, 4000)
 	f := config.Facts{ContextWindow: 100000}

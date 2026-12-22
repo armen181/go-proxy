@@ -180,7 +180,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// a chat-native client can send the same broken shape directly (split
 	// parallel calls, trailing orphan calls, orphan tool outputs), so repair
 	// every chat body before forwarding.
-	guardRatio := s.contextRatio(model)
+	guardRatio := s.contextRatio(model, rec.SessionID)
+	pictures := hasPictures(body)
 	ctxEstimate := 0
 	var guardRec *store.ContextGuardRecord
 	switch path {
@@ -262,7 +263,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 
 	if active != nil {
-		inTokens := ctxEstimate
+		inTokens := int(float64(ctxEstimate) * guardRatio)
 		if inTokens <= 0 {
 			inTokens = len(body) / 4
 			if inTokens < 1 {
@@ -566,7 +567,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		finalErr  error
 		tokens    store.Tokens
 	)
-	ctxRetried := false
+	fwd := &forwardRequest{
+		body: body, path: path, method: method, style: style, model: model, home: pinnedProvider(routeModel),
+		streaming: rec.Stream, translatedToChat: translatedToChat, translatedToResponses: translatedToResponses,
+		holdTooLong: ctxEstimate > 0,
+	}
 	for {
 		pick = s.opts.Router.PickForSession(routeModel, rec.SessionID)
 		if pick.AccountID == "" {
@@ -622,46 +627,31 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				}
 			})
 		}
-		var sendAt time.Time
-		var tries []store.RequestTry
-		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel), rec.Stream, &sendAt, &tries)
-		rec.Tries = tries
-		if !sendAt.IsZero() {
-			sentAt = sendAt
+		fwd.candidates = cands
+		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, fwd)
+		rec.Tries = fwd.tries
+		if !fwd.sentAt.IsZero() {
+			sentAt = fwd.sentAt
 		}
-		// The guard's estimate was too optimistic and upstream answered 400
-		// context-length: cut tighter and try once more instead of giving up.
-		if status == http.StatusBadRequest && finalErr != nil && isContextLengthError(finalErr) && !ctxRetried && ctxEstimate > 0 {
-			ctxRetried = true
-			tight := guardRatio * contextRetryTighten
-			var nb []byte
-			var trunc *contextTruncation
-			var over *contextOverflow
-			var est int
-			switch path {
-			case "/v1/chat/completions":
-				nb, trunc, over, est = enforceChatContextLimitFactsRatio(body, model, facts, tight)
-			case "/v1/responses":
-				nb, trunc, over, est = enforceResponsesContextLimitFactsRatio(body, model, facts, tight)
+		// The provider counted more tokens than the guard's estimate: cut the
+		// history tighter and send once more instead of giving up.
+		if fwd.writeTooLong != nil {
+			fwd.holdTooLong = false
+			nb, trunc, over, est := s.cutTooLong(fwd, facts, rec.SessionID, ctxEstimate, finalErr)
+			if trunc != nil {
+				rec.ContextGuard = &store.ContextGuardRecord{EstBefore: trunc.EstBefore, EstAfter: trunc.EstAfter, Limit: trunc.Limit, Budget: trunc.Budget,
+					DroppedMsgs: trunc.DroppedMsgs, DroppedUnits: trunc.DroppedUnits, Retried: true}
+				log.Printf("proxy: %s says the request is too long for %s; cut to est ~%d tokens, dropping %d messages",
+					accountID, model, trunc.EstAfter, trunc.DroppedMsgs)
+				w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("msgs-dropped=%d est-before=%d est-after=%d limit=%d retry=true", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
+				body, fwd.body, ctxEstimate, fwd.writeTooLong = nb, nb, est, nil
+				continue
 			}
 			if over != nil {
 				writeContextOverflow(hw, path, model, over)
-				rec.Status = http.StatusBadRequest
-				rec.Error = over.Error()
-				s.finish(*rec, start)
-				return
-			}
-			if trunc != nil && trunc.Truncated && string(nb) != string(body) {
-				guardRec = &store.ContextGuardRecord{EstBefore: trunc.EstBefore, EstAfter: trunc.EstAfter, Limit: trunc.Limit, Budget: trunc.Budget,
-					DroppedMsgs: trunc.DroppedMsgs, DroppedUnits: trunc.DroppedUnits, Retried: true}
-				rec.ContextGuard = guardRec
-				log.Printf("proxy: upstream context-length 400 for %s; tightened cut to est ~%d, dropping %d more",
-					model, trunc.EstAfter, trunc.DroppedMsgs)
-				body = nb
-				ctxEstimate = est
-				guardRatio = tight
-				w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("msgs-dropped=%d est-before=%d est-after=%d limit=%d retry=true", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
-				continue
+				finalErr = over
+			} else {
+				fwd.writeTooLong()
 			}
 		}
 		if errors.Is(finalErr, errQuotaWait) {
@@ -703,8 +693,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	rec.Status = status
 	rec.Tokens = tokens
-	if ctxEstimate > 0 && tokens.Reported && tokens.Input > 0 && status >= 200 && status < 300 {
-		s.observeContextRatio(model, tokens.Input, ctxEstimate)
+	if !pictures && tokens.Reported && status >= 200 && status < 300 {
+		// The estimate was made before old tool results were shortened.
+		s.observeContextRatio(model, rec.SessionID, tokens.Input, ctxEstimate-int(rec.ToolResultBytesSaved)/charsPerToken)
 	}
 	if guard != nil {
 		s.observeCacheGuard(guard, body, accountID, model, status, tokens)

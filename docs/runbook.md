@@ -766,6 +766,17 @@ at most 60 seconds; a reply without streaming is held until it is complete (up
 to 4 MB). A provider that sends no content within 4 minutes, or goes silent for
 5 minutes in the middle of an answer, counts as broken off.
 
+## 4a3. When a conversation is longer than the model's context window
+
+GoProxy drops the oldest turns (never the system prompt or the newest turn) and
+puts a note in their place. It estimates the tokens itself and learns from the
+provider's counts how far off the estimate is, for each session separately. The
+cut stays where it is for many turns, because moving it costs the prompt cache.
+
+If the provider still answers "too long", GoProxy cuts tighter, sends the request
+once more, and remembers the correction. The client sees an error only when the
+newest turn alone does not fit.
+
 ## 4b. Low-write mode and the daemon log
 
 Low-write mode keeps writes to the disk low, for an SD card or

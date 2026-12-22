@@ -131,7 +131,7 @@ type Server struct {
 	// ctxRatios learns the real prompt-token / guard-estimate ratio per model
 	// from reported usage (see context_ratio.go).
 	ctxRatioMu sync.Mutex
-	ctxRatios  map[string]*contextRatioState
+	ctxRatios  map[contextRatioKey]*contextRatioState
 	// active lists open requests for the Now panel and /api/requests/active.
 	active *activeRegistry
 }

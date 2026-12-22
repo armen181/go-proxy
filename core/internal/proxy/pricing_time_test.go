@@ -44,12 +44,11 @@ func TestForwardRetryReportsSendTime(t *testing.T) {
 	})
 	h := newFailoverHarness(t, []config.Account{odAccount("od1")}, odWire(fake.URL))
 	before := time.Now()
-	var sentAt time.Time
 	rec := httptest.NewRecorder()
-	var tries []store.RequestTry
-	status, _, err, _ := h.srv.forwardWithRetryMethod(context.Background(), rec, []byte(chatReq),
-		"/v1/chat/completions", http.MethodPost, upstream.AuthBearer,
-		[]string{"od1"}, "deepseek-v4.1-flash", false, false, config.ProviderOpenDesign, false, &sentAt, &tries)
+	f := &forwardRequest{body: []byte(chatReq), path: "/v1/chat/completions", method: http.MethodPost, style: upstream.AuthBearer,
+		candidates: []string{"od1"}, model: "deepseek-v4.1-flash", home: config.ProviderOpenDesign}
+	status, _, err, _ := h.srv.forwardWithRetryMethod(context.Background(), rec, f)
+	tries, sentAt := f.tries, f.sentAt
 	if status != 200 || err != nil {
 		t.Fatalf("forward: status=%d err=%v", status, err)
 	}

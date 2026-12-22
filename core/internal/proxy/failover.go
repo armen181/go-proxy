@@ -67,13 +67,43 @@ func classifyAttempt(kind config.ProviderKind, resp *http.Response, errBody []by
 // to the next provider instead of stopping.
 const retryClassMax = 2
 
+// forwardRequest is one client request as the failover chain sends it.
+type forwardRequest struct {
+	body         []byte
+	path, method string
+	style        upstream.AuthStyle
+	model        string
+	// home is the provider the request is pinned to ("" for none).
+	home config.ProviderKind
+	// candidates are the accounts to try, in order.
+	candidates []string
+	streaming  bool
+	// translatedToChat: the client speaks Responses, the request was converted
+	// to chat. translatedToResponses: the other way round.
+	translatedToChat, translatedToResponses bool
+	// holdTooLong keeps a "longer than the context window" error back, so the
+	// caller can shorten the history and send again.
+	holdTooLong bool
+
+	// Results, kept over several rounds of the same request:
+
+	// sentAt is when the request that was answered was sent, after any peak
+	// or quota hold.
+	sentAt time.Time
+	// tries lists every request to a provider.
+	tries []store.RequestTry
+	// writeTooLong writes the error held back by holdTooLong. It is nil when
+	// there is none.
+	writeTooLong func()
+}
+
 // forwardWithRetryMethod runs the retry state machine across the candidate
 // chain and returns the final response status, the account used, the last
 // error (if any) and any parsed token usage. The method is the client's
 // (inference is POST; /v1/usage is GET; replays reuse the captured method).
-// When the response was successful, *sentAt (if non-nil) is set to the time
-// the winning upstream attempt was sent, after any peak or quota hold.
-func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind, streaming bool, sentAt *time.Time, tries *[]store.RequestTry) (int, string, error, store.Tokens) {
+func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, f *forwardRequest) (int, string, error, store.Tokens) {
+	body, path, method, model, home := f.body, f.path, f.method, f.model, f.home
+	candidates := slices.Clone(f.candidates) // an idle account may move ahead
 	var lastErr error
 	// classFails counts 5xx / network failures per provider for this request.
 	classFails := map[config.ProviderKind]int{}
@@ -97,9 +127,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// the lifecycle result. Shared by the first attempt and the open-design
 	// reasoning-effort repair retry below.
 	finishSuccess := func(resp *http.Response, acctID string, acct *accounts.Account) successResult {
-		if sentAt != nil {
-			*sentAt = sent
-		}
+		f.sentAt = sent
 		// Passive rate-limit harvesting: providers report remaining quota on
 		// every response — when a counter is exhausted with a known reset,
 		// cool the account down without waiting for the next poll or a 429
@@ -108,13 +136,13 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		aw := newAttemptWriter(w)
 		if resp.Body != nil {
 			resp.Body = newStallReadCloser(resp.Body, func() time.Duration {
-				if streaming && !aw.committed {
+				if f.streaming && !aw.committed {
 					return min(upstreamStreamStall, time.Until(sent.Add(upstreamFirstContent)))
 				}
 				return upstreamStreamStall
 			})
 		}
-		tokens, copyErr := s.pipeReply(aw, resp, acct, path, model, streaming, translatedToChat, translatedToResponses)
+		tokens, copyErr := s.pipeReply(aw, resp, acct, f)
 		err := aw.failure(copyErr)
 		if err != nil && (ctx.Err() != nil || aw.writeErr != nil) {
 			err = errClientLeft
@@ -266,7 +294,6 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		return e.StatusCode, lastAcct, e, store.Tokens{}
 	}
 
-	candidates = slices.Clone(candidates)
 	// free returns the concurrency slot of the account asked last.
 	free := func() {}
 	defer func() { free() }()
@@ -327,11 +354,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		useSuccess := func(resp *http.Response, acctID string, acct *accounts.Account) (int, string, error, store.Tokens, bool) {
 			r := finishSuccess(resp, acctID, acct)
 			if r.retry {
-				if tries != nil && len(*tries) > 0 {
-					last := &(*tries)[len(*tries)-1]
-					last.Status = http.StatusBadGateway
-					last.Error = "stream failed before content: " + clipLog(r.err.Error())
-				}
+				last := &f.tries[len(f.tries)-1]
+				last.Status = http.StatusBadGateway
+				last.Error = "stream failed before content: " + clipLog(r.err.Error())
 				s.logf("account %s: upstream stream failed before content: %s", acctID, clipLog(r.err.Error()))
 				classFails[acct.Provider]++
 				lastErr = r.err
@@ -364,10 +389,10 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// anthropic-version, whatever route the request came in on (an
 		// /open-design/v1/messages request falling back to OpenCode arrives
 		// with the Bearer style).
-		acctStyle := backendFor(acct.Provider).StyleFor(path, style)
-		sent = time.Now()
-		resp, err := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
-		if tries != nil {
+		acctStyle := backendFor(acct.Provider).StyleFor(path, f.style)
+		send := func(b []byte) (*http.Response, error) {
+			sent = time.Now()
+			resp, err := s.forwardWithTransportRetry(ctx, &acct, b, path, method, acctStyle)
 			tr := store.RequestTry{AccountID: acctID, Provider: string(acct.Provider), DurationMS: time.Since(sent).Milliseconds()}
 			if err != nil {
 				tr.Error = clipLog(err.Error())
@@ -378,8 +403,10 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 					tr.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
 				}
 			}
-			*tries = append(*tries, tr)
+			f.tries = append(f.tries, tr)
+			return resp, err
 		}
+		resp, err := send(sendBody)
 		if err != nil {
 			// A canceled client is not an account failure: no failover, no
 			// cooldown, no 502 written to a connection that is gone.
@@ -436,8 +463,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
 			if repaired, action, ok := backendFor(acct.Provider).Repair(sendBody, errBody); ok {
 				s.logf("open-design reasoning effort repair for %s: %s (retrying once)", model, action)
-				sent = time.Now()
-				if resp2, err2 := s.forwardWithTransportRetry(ctx, &acct, repaired, path, method, acctStyle); err2 == nil {
+				if resp2, err2 := send(repaired); err2 == nil {
 					resp = resp2
 					if resp.StatusCode < 400 {
 						status, aid, err, tok, retry := useSuccess(resp, acctID, &acct)
@@ -459,8 +485,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		if upstream.IsTransientUpstream(uerr) && !hasMoreSameProvider(i, acct.Provider) {
 			s.logf("account %s: temporary provider error (HTTP %d) [%s; after %.1f s; %s], retrying once",
 				acctID, resp.StatusCode, responseIDs(resp), time.Since(sent).Seconds(), requestShape(sendBody))
-			sent = time.Now()
-			resp2, err2 := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
+			resp2, err2 := send(sendBody)
 			if err2 != nil && ctx.Err() != nil {
 				return clientCanceled(acctID)
 			}
@@ -591,6 +616,10 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if fallbackAfterLimit(acct) {
 				return exhausted()
 			}
+			if f.holdTooLong && resp.StatusCode == http.StatusBadRequest && isContextLengthError(uerr) {
+				f.writeTooLong = func() { writeUpstreamError(w, resp, uerr, errBody) }
+				return resp.StatusCode, acctID, uerr, store.Tokens{}
+			}
 			// A temporary provider failure goes out as a 502: clients retry a
 			// 5xx by themselves, while a 400 makes them stop.
 			if upstream.IsTransientUpstream(uerr) {
@@ -625,22 +654,23 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 }
 
 // pipeReply writes a successful reply to aw in the format the client speaks.
-func (s *Server) pipeReply(aw *attemptWriter, resp *http.Response, acct *accounts.Account, path, model string, streaming, translatedToChat, translatedToResponses bool) (store.Tokens, error) {
+func (s *Server) pipeReply(aw *attemptWriter, resp *http.Response, acct *accounts.Account, f *forwardRequest) (store.Tokens, error) {
+	model, streaming := f.model, f.streaming
 	gateway := backendFor(acct.Provider).GatewayReply()
 	switch {
 	// A responses→chat auto-translation must be undone downstream: the client
 	// speaks responses and cannot parse a chat reply. Opencode accounts
 	// convert directly; Command Code accounts go through the gateway first
 	// and then back to responses (pipeCommandAsResponses).
-	case translatedToChat && gateway:
+	case f.translatedToChat && gateway:
 		return s.pipeCommandAsResponses(aw, resp, streaming, model), nil
-	case translatedToChat:
+	case f.translatedToChat:
 		return s.pipeChatAsResponses(aw, resp, streaming, model), nil
 	// A chat→responses auto-translation (muse-spark) must be undone the same
 	// way: the client speaks chat. Command Code replies come back in the
 	// gateway shape, so they are rendered as responses first (buffered) and
 	// then re-read as chat.
-	case translatedToResponses && gateway:
+	case f.translatedToResponses && gateway:
 		buf := &bufferedResponse{}
 		s.pipeCommandAsResponses(buf, resp, streaming, model)
 		status := buf.status
@@ -653,12 +683,12 @@ func (s *Server) pipeReply(aw *attemptWriter, resp *http.Response, acct *account
 			Body:       io.NopCloser(strings.NewReader(buf.body.String())),
 		}
 		return s.pipeResponsesAsChat(aw, resp, streaming, model), nil
-	case translatedToResponses:
+	case f.translatedToResponses:
 		return s.pipeResponsesAsChat(aw, resp, streaming, model), nil
 	// A responses-protocol model served by the Command Code gateway: the
 	// request was translated to the chat envelope per account, so the NDJSON
 	// reply must come back in the responses shape.
-	case path == "/v1/responses" && gateway:
+	case f.path == "/v1/responses" && gateway:
 		return s.pipeCommandAsResponses(aw, resp, streaming, model), nil
 	}
 	return s.pipeResponse(aw, resp, gateway, streaming, model)
