@@ -359,7 +359,7 @@ func grantScriptForOwner(typ, b64, id, owner string, seconds int64) string {
 	return "GP_TYPE=" + shellQuote(typ) + "\nGP_B64=" + shellQuote(b64) +
 		"\nGP_ID=" + shellQuote(id) + "\nGP_OWNER=" + shellQuote(ownerTag) +
 		"\nGP_SECS=" + shellQuote(fmt.Sprint(seconds)) + "\n" +
-		grantPrologue + grantWrapperWrite(id, seconds, ownerTag) + rewriteScript(grantFilter)
+		grantPrologue + grantWrapperWrite(id, ownerTag) + rewriteScript(grantFilter)
 }
 
 // ownerTagOf keeps the grant owner's id in a comment without spaces or
@@ -384,27 +384,41 @@ func ownerTagOf(owner string) string {
 }
 
 // grantWrapperWrite creates ~/.ssh/goproxy-mcp-<id>.sh, the forced command
-// that ends the session when the grant expires. Existing open sessions keep
-// running after sshd's expiry-time has refused new logins, so this wrapper
-// kills its own session at the expiry.
-func grantWrapperWrite(id string, seconds int64, owner string) string {
+// that ends the session when the grant expires: sshd's expiry-time refuses new
+// logins only. GP_EXP comes from grantPrologue, so a late login ends with the
+// grant too.
+//
+// The watcher holds none of the session's files, or sshd would keep a finished
+// command open until the expiry. It looks every few seconds whether the session
+// is still there: one long sleep would later signal whatever process has that
+// number then. It signals the whole process group (sshd starts one per
+// session), because a command can have children.
+func grantWrapperWrite(id, owner string) string {
 	return `GP_SH="$HOME/.ssh/goproxy-mcp-` + id + `.sh"
-cat > "$GP_SH" <<'GOPROXY_EOF'
-#!/bin/sh
-# GoProxy temporary SSH access ` + id + ` owner ` + owner + `
-GP_EXP=$(($(date +%s) + ` + fmt.Sprint(seconds) + `))
-GP_LEFT=$((GP_EXP - $(date +%s)))
-if [ "$GP_LEFT" -le 0 ]; then
+{ printf '#!/bin/sh\n# GoProxy temporary SSH access ` + id + ` owner %s\nGP_EXP=%s\n' ` + shellQuote(owner) + ` "$GP_EXP"
+cat <<'GOPROXY_EOF'
+if [ "$(date +%s)" -ge "$GP_EXP" ]; then
   echo "GoProxy temporary SSH access has expired." >&2
   exit 1
 fi
-( sleep "$GP_LEFT"; kill -TERM "$$" 2>/dev/null; kill -HUP "$$" 2>/dev/null ) &
+(
+  trap '' HUP INT QUIT TERM
+  while kill -0 "$$"; do
+    GP_LEFT=$((GP_EXP - $(date +%s)))
+    if [ "$GP_LEFT" -le 0 ]; then
+      for GP_SIG in TERM HUP; do kill -s "$GP_SIG" -- "-$$" || kill -s "$GP_SIG" "$$"; done
+      exit
+    fi
+    [ "$GP_LEFT" -le 5 ] || GP_LEFT=5
+    sleep "$GP_LEFT"
+  done
+) </dev/null >/dev/null 2>&1 &
 if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then
   exec "${SHELL:-/bin/sh}" -c "$SSH_ORIGINAL_COMMAND"
 fi
 exec "${SHELL:-/bin/sh}" -i
 GOPROXY_EOF
-chmod 700 "$GP_SH" || exit 1
+} > "$GP_SH" && chmod 700 "$GP_SH" || exit 1
 `
 }
 
