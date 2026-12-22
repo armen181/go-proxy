@@ -298,3 +298,28 @@ func TestMetricsTextOpenDesignProvider(t *testing.T) {
 		t.Fatalf("open-design provider label missing:\n%s", text)
 	}
 }
+
+func TestMetricsHonestGaugesAndFirstToken(t *testing.T) {
+	recs := []store.RequestRecord{
+		{Time: time.Now(), Model: "m", Provider: "opencode", Status: 200, LatencyMS: 900000, FirstTokenMS: 700000,
+			Tries: []store.RequestTry{{AccountID: "a", Status: 502}, {AccountID: "b", Status: 200}}},
+	}
+	text := metricsText(recs, metricsInput{Up: 1, InFlight: 2, Held: 1, Benched: 1,
+		QuotaPercents: []metricsQuota{{Account: "Work", Window: "rolling", Percent: 62}}})
+	for _, want := range []string{
+		`goproxy_latency_ms_bucket{le="600000"} 0`,
+		"goproxy_latency_ms_count 1",
+		"# TYPE goproxy_first_token_ms histogram",
+		"goproxy_first_token_ms_sum 700000",
+		"goproxy_first_token_ms_count 1",
+		"goproxy_failovers_total 1",
+		"goproxy_in_flight_requests 2",
+		"goproxy_held_requests 1",
+		"goproxy_benched_accounts 1",
+		`goproxy_account_quota_percent{account="Work",window="rolling"} 62`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q:\n%s", want, text)
+		}
+	}
+}

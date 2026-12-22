@@ -19,8 +19,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/store"
+	"github.com/goproxy/goproxy-core/internal/usagepool"
 )
 
 // metricsContentType is the Prometheus text exposition content type.
@@ -28,7 +31,11 @@ const metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
 
 // latencyBuckets are the goproxy_latency_ms histogram bucket upper bounds in
 // milliseconds. The final +Inf bucket is implicit.
-var latencyBuckets = []float64{5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000}
+var latencyBuckets = []float64{5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 300000, 600000}
+
+// firstTokenBuckets are the goproxy_first_token_ms histogram upper bounds,
+// also reaching 10 minutes.
+var firstTokenBuckets = []float64{10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 300000, 600000}
 
 // metricsInput carries the runtime gauges that are not derivable from the
 // request log. It is separate from the records so metricsText stays a pure
@@ -44,6 +51,18 @@ type metricsInput struct {
 	// AccountStates maps the displayed account name → current quota state
 	// ("ok" | "near-limit" | "rate-limited" | "unknown" | "invalid").
 	AccountStates map[string]string
+	// InFlight / Held are open requests (active registry); Benched is the
+	// number of accounts currently in cooldown/invalid.
+	InFlight int
+	Held     int
+	Benched  int
+	// QuotaPercents carries each account's quota window percentages.
+	QuotaPercents []metricsQuota
+}
+
+type metricsQuota struct {
+	Account, Window string
+	Percent         float64
 }
 
 // statusClass buckets an HTTP status into the coarse Prometheus label classes
@@ -132,6 +151,10 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 	histCount := 0
 	histSum := int64(0)
 	histBuckets := make([]int, len(latencyBuckets)+1) // last = +Inf
+	var firstSum int64
+	firstCount := 0
+	firstBuckets := make([]int, len(firstTokenBuckets)+1)
+	failovers := 0
 	for i := range recs {
 		rec := &recs[i]
 		reqCounts[reqKey{rec.Model, rec.Provider, statusClass(rec.Status)}]++
@@ -169,6 +192,19 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 			}
 		}
 		histBuckets[len(histBuckets)-1]++ // +Inf
+		if rec.FirstTokenMS > 0 {
+			firstSum += rec.FirstTokenMS
+			firstCount++
+			for i, limit := range firstTokenBuckets {
+				if float64(rec.FirstTokenMS) <= limit {
+					firstBuckets[i]++
+				}
+			}
+			firstBuckets[len(firstBuckets)-1]++
+		}
+		if len(rec.Tries) > 1 {
+			failovers += len(rec.Tries) - 1
+		}
 	}
 
 	// Requests by model/provider/status_class + per-user counts. Both label
@@ -274,7 +310,46 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 		promLine("goproxy_latency_ms_sum", nil, strconv.FormatInt(histSum, 10)),
 		promLine("goproxy_latency_ms_count", nil, strconv.Itoa(histCount)))
 
+	// First-token histogram (same up-to-10-minute range).
+	ft := add("goproxy_first_token_ms",
+		"Time to first token in milliseconds (histogram).", "histogram")
+	for i, limit := range firstTokenBuckets {
+		ft.samples = append(ft.samples, promLine("goproxy_first_token_ms_bucket",
+			[]string{promLabel("le", strconv.FormatFloat(limit, 'g', -1, 64))},
+			strconv.Itoa(firstBuckets[i])))
+	}
+	ft.samples = append(ft.samples, promLine("goproxy_first_token_ms_bucket",
+		[]string{promLabel("le", "+Inf")}, strconv.Itoa(firstCount)))
+	ft.samples = append(ft.samples,
+		promLine("goproxy_first_token_ms_sum", nil, strconv.FormatInt(firstSum, 10)),
+		promLine("goproxy_first_token_ms_count", nil, strconv.Itoa(firstCount)))
+
+	fo := add("goproxy_failovers_total",
+		"Upstream failover attempts beyond the first try across logged requests.", "counter")
+	fo.samples = append(fo.samples, promLine("goproxy_failovers_total", nil, strconv.Itoa(failovers)))
+
 	// Runtime gauges.
+	inFlight := add("goproxy_in_flight_requests", "Open requests right now.", "gauge")
+	inFlight.samples = append(inFlight.samples, promLine("goproxy_in_flight_requests", nil, strconv.Itoa(in.InFlight)))
+	held := add("goproxy_held_requests", "Open requests held for peak hours or quota.", "gauge")
+	held.samples = append(held.samples, promLine("goproxy_held_requests", nil, strconv.Itoa(in.Held)))
+	benched := add("goproxy_benched_accounts", "Accounts benched (cooldown or invalid).", "gauge")
+	benched.samples = append(benched.samples, promLine("goproxy_benched_accounts", nil, strconv.Itoa(in.Benched)))
+	if len(in.QuotaPercents) > 0 {
+		q := add("goproxy_account_quota_percent", "Per-account quota window usage percentage.", "gauge")
+		qs := append([]metricsQuota(nil), in.QuotaPercents...)
+		sort.Slice(qs, func(i, j int) bool {
+			if qs[i].Account != qs[j].Account {
+				return qs[i].Account < qs[j].Account
+			}
+			return qs[i].Window < qs[j].Window
+		})
+		for _, qp := range qs {
+			q.samples = append(q.samples, promLine("goproxy_account_quota_percent",
+				[]string{promLabel("account", qp.Account), promLabel("window", qp.Window)},
+				strconv.FormatFloat(qp.Percent, 'g', -1, 64)))
+		}
+	}
 	accts := add("goproxy_active_accounts",
 		"Number of accounts in the registry.", "gauge")
 	accts.samples = append(accts.samples, promLine("goproxy_active_accounts", nil, strconv.Itoa(in.ActiveAccounts)))
@@ -323,6 +398,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	now := time.Now()
 	in := metricsInput{Up: 1}
 	if s.opts.Registry != nil {
 		accts := s.opts.Registry.List()
@@ -340,6 +416,34 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			// Accounts with the same display name collapse to one gauge — the
 			// id is not exposed to keep the metric human-readable.
 			in.AccountStates[name] = st
+			if a.Enabled && (a.Invalid || a.CooldownUntil.After(now) || a.State == quota.StateRateLimited) {
+				in.Benched++
+			}
+			aw := usagepool.FromAccount(a, now)
+			for slot, w := range aw.Windows {
+				if w.AllowanceUSD <= 0 {
+					continue
+				}
+				win := "rolling"
+				if slot == usagepool.Weekly {
+					win = "weekly"
+				} else if slot == usagepool.Monthly {
+					win = "monthly"
+				}
+				pct := w.UsedUSD / w.AllowanceUSD * 100
+				if pct > 100 {
+					pct = 100
+				}
+				in.QuotaPercents = append(in.QuotaPercents, metricsQuota{Account: name, Window: win, Percent: pct})
+			}
+		}
+	}
+	if s.opts.Proxy != nil {
+		for _, ar := range s.opts.Proxy.ActiveRequests() {
+			in.InFlight++
+			if ar.Phase == "paused_peak" || ar.Phase == "quota_wait" {
+				in.Held++
+			}
 		}
 	}
 	if s.opts.Bus != nil {
