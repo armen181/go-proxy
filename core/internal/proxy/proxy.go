@@ -117,6 +117,11 @@ type Server struct {
 	ocModels opencodeModelCache
 	// shrink keeps the shrunk screenshots (settings.shrinkImages) in memory.
 	shrink *imageshrink.Cache
+	// odSlots caps in-flight Open-Design requests per account and queues the
+	// rest briefly, so the membership concurrency limit is not hit (and
+	// mistaken for a quota limit).
+	odSlotsMu sync.Mutex
+	odSlots   map[string]chan struct{}
 }
 
 // shrinkCacheBytes is the memory limit of the screenshot shrink cache.

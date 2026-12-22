@@ -15,14 +15,15 @@ const odTestConcurrencyBody = `{"error":{"code":"tier_limit_exceeded","message":
 
 const odTestNotEntitledBody = `{"error":{"code":"tier_request_kind_not_entitled","message":"[code=tier_request_kind_not_entitled] membership tier \"go\" is not entitled to use this model for chat_completions: go","type":"tier_request_kind_not_entitled"}}`
 
-// The concurrency/tier limit is a short rate limit whatever status carries
-// it, and its wait is the reset the body states (default 10s when stale).
-func TestOpenDesignConcurrencyLimitIsRateLimit(t *testing.T) {
+// The concurrency/tier limit is a short concurrency limit whatever status
+// carries it, and its wait is the reset the body states (default 10s when
+// stale). It is not an exhausted quota.
+func TestOpenDesignConcurrencyLimitIsConcurrency(t *testing.T) {
 	for _, status := range []int{http.StatusBadRequest, http.StatusTooManyRequests} {
 		resp := &http.Response{StatusCode: status, Header: http.Header{}}
 		e := ParseOpenDesignError(resp, []byte(odTestConcurrencyBody))
-		if e.Cause != "rate_limit" {
-			t.Fatalf("status %d: cause=%q, want rate_limit", status, e.Cause)
+		if e.Cause != "concurrency_limit" || !IsConcurrencyLimit(e) {
+			t.Fatalf("status %d: cause=%q, want concurrency_limit", status, e.Cause)
 		}
 		if got := ClassifyLimit(e); got != LimitRate {
 			t.Fatalf("status %d: ClassifyLimit=%v, want rate", status, got)

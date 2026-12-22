@@ -220,8 +220,14 @@ func TestQuotaWaitNotForKillSwitch(t *testing.T) {
 
 func TestQuotaNoticeAndHumanWait(t *testing.T) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.Local)
-	if got := quotaNotice(now.Add(90*time.Minute), now); !strings.Contains(got, "in 1h 30m") || !strings.Contains(got, "11:30") {
+	if got := quotaNotice("", now.Add(90*time.Minute), now); !strings.Contains(got, "in 1h 30m") || !strings.Contains(got, "11:30") || !strings.Contains(got, "out of quota") {
 		t.Fatalf("notice = %q", got)
+	}
+	if got := quotaNotice("concurrency_limit", now.Add(90*time.Minute), now); !strings.Contains(got, "concurrency limit") || strings.Contains(got, "out of quota") {
+		t.Fatalf("concurrency notice = %q", got)
+	}
+	if got := quotaNotice("rate_limit", now.Add(90*time.Minute), now); !strings.Contains(got, "rate-limited") || strings.Contains(got, "out of quota") {
+		t.Fatalf("rate-limit notice = %q", got)
 	}
 	for d, want := range map[time.Duration]string{20 * time.Second: "<1m", 58 * time.Minute: "58m", 3 * time.Hour: "3h", 26*time.Hour + 5*time.Minute: "26h 5m"} {
 		if got := humanWait(d); got != want {

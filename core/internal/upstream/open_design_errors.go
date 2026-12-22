@@ -13,8 +13,8 @@ const openDesignConcurrencyDefaultSecs = 10
 // whose Cause the proxy's failover loop can act on:
 //
 //   - the membership concurrency limit (tier_limit_exceeded, any status) is a
-//     short rate limit: Cause "rate_limit", waiting for the stated reset
-//     (default 10s);
+//     short concurrency limit: Cause "concurrency_limit", waiting for the
+//     stated reset (default 10s);
 //   - tier_request_kind_not_entitled is a plan gate: Cause "plan_gated", which
 //     fails over without benching the account;
 //   - an unknown model (404/400) is Cause "model_not_found": fail over to the
@@ -24,7 +24,7 @@ const openDesignConcurrencyDefaultSecs = 10
 func ParseOpenDesignError(resp *http.Response, body []byte) *Error {
 	e := ParseError(resp, body)
 	if _, _, resetsAt, ok := parseOpenDesignConcurrency(body); ok {
-		e.Cause = "rate_limit"
+		e.Cause = "concurrency_limit"
 		if e.RetryAfterSecs <= 0 {
 			e.RetryAfterSecs = openDesignConcurrencyDefaultSecs
 			if t, err := time.Parse(time.RFC3339, resetsAt); err == nil {
@@ -58,3 +58,8 @@ const causeTransient = "upstream_transient"
 // IsTransientUpstream reports whether e is a provider failure worth one retry
 // (Open-Design's upstream_error), whatever its HTTP status.
 func IsTransientUpstream(e *Error) bool { return e != nil && e.Cause == causeTransient }
+
+// IsConcurrencyLimit reports whether e is Open-Design's membership
+// concurrency limit (too many simultaneous requests on the plan), which is
+// not an exhausted quota.
+func IsConcurrencyLimit(e *Error) bool { return e != nil && e.Cause == "concurrency_limit" }

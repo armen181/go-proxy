@@ -170,6 +170,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// quota/rate limit: when the chain runs out, the client gets one clear
 	// "all accounts exhausted" error instead of a raw upstream limit body.
 	sawLimit := false
+	sawQuotaLimit := false
+	sawRateLimit := false
+	sawConcurrencyLimit := false
 	lastAcct := ""
 	// An account already benched anywhere in the chain counts: the chain is
 	// rotated so the router's pick leads, so a benched pinned account may
@@ -284,6 +287,16 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 
 	exhausted := func() (int, string, error, store.Tokens) {
 		e := s.opts.Router.ExhaustedError(model, candidates)
+		if !sawQuotaLimit && sawConcurrencyLimit && !sawRateLimit {
+			e.Cause = "concurrency_limit"
+			if i := strings.Index(e.Message, " Next available:"); i >= 0 {
+				e.Message = fmt.Sprintf("All accounts for %q are busy (concurrency limit).", model) + e.Message[i:]
+			} else {
+				e.Message = fmt.Sprintf("All accounts for %q are busy (concurrency limit).", model)
+			}
+		} else if !sawQuotaLimit && sawRateLimit && !sawConcurrencyLimit {
+			e.Cause = "rate_limit"
+		}
 		if q := quotaWaitFrom(ctx); q.mayWait(e) {
 			q.pending = e
 			return e.StatusCode, lastAcct, errQuotaWait, store.Tokens{}
@@ -363,6 +376,17 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if errors.Is(err, upstream.ErrMalformedBody) {
 				writeMalformedBody(w, err)
 				return http.StatusBadRequest, acctID, err, store.Tokens{}
+			}
+			// Local Open-Design concurrency queue timed out: try the next
+			// account; not an upstream failure (no bench).
+			if errors.Is(err, ErrConcurrencyBusy) {
+				s.logf("account %s: %s", acctID, err.Error())
+				lastErr = err
+				if hasMore(i) {
+					continue
+				}
+				writeBadGateway(w, err)
+				return http.StatusBadGateway, acctID, err, store.Tokens{}
 			}
 			// Tunnel down: fail closed on this account and move on. It is not
 			// a transport retry, so the class-retry budget is untouched.
@@ -477,10 +501,16 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			reason := "rate limited"
 			var limitName quota.WindowName
 			if kind == upstream.LimitQuota {
+				sawQuotaLimit = true
 				reason = "quota exhausted"
 				if name, named := limitWindowFor(uerr); named {
 					limitName = name
 				}
+			} else if upstream.IsConcurrencyLimit(uerr) {
+				sawConcurrencyLimit = true
+				reason = "concurrency limit"
+			} else {
+				sawRateLimit = true
 			}
 			s.opts.Accounts.MarkBenched(acctID, until, limitName, reason)
 			s.logf("account %s %s (HTTP %d): benched until %s, failing over", acctID, reason, resp.StatusCode, until.UTC().Format(time.RFC3339))
@@ -684,7 +714,28 @@ func (s *Server) doForwardMethod(ctx context.Context, acct *accounts.Account, bo
 	if err != nil {
 		return nil, err
 	}
-	return s.send(req, acct)
+	var release func()
+	if acct.Provider == config.ProviderOpenDesign {
+		release, err = s.acquireOpenDesignSlot(ctx, acct.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	resp, err := s.send(req, acct)
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, err
+	}
+	if release != nil {
+		if resp.Body != nil {
+			resp.Body = &releaseReadCloser{ReadCloser: resp.Body, release: release}
+		} else {
+			release()
+		}
+	}
+	return resp, nil
 }
 
 // limitWindowFor returns the quota window a usage-limit error is attributed

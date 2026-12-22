@@ -105,9 +105,10 @@ func ClassifyLimit(e *Error) LimitKind {
 		}
 	}
 	switch {
-	case e.Cause == "rate_limit":
+	case e.Cause == "rate_limit", e.Cause == "concurrency_limit":
 		// Command Code types every 429 GoUsageLimitError but marks one
-		// without credit language as a plain rate limit.
+		// without credit language as a plain rate limit. Open-Design's
+		// membership concurrency limit is a short per-plan cap, not quota.
 		return LimitRate
 	case e.IsUsageLimit():
 		return LimitQuota

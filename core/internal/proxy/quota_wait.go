@@ -53,6 +53,8 @@ type quotaWait struct {
 	noticed            bool
 	// pending is the limit error forwardWithRetryMethod did not write.
 	pending *upstream.Error
+	// cause is the cause of the limit being waited out, for the notice wording.
+	cause string
 }
 
 // newQuotaWait returns the request's quota wait, or nil when waiting is off.
@@ -116,6 +118,7 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 	if !q.mayWait(e) {
 		return false
 	}
+	q.cause = e.Cause
 	started := time.Now()
 	defer func() { q.waited += time.Since(started) }()
 	back := started.Add(time.Duration(e.RetryAfterSecs) * time.Second)
@@ -167,7 +170,7 @@ func (q *quotaWait) startStream(back time.Time) bool {
 			"id": "chatcmpl-goproxy-quota-wait", "object": "chat.completion.chunk",
 			"created": time.Now().Unix(), "model": q.model,
 			"choices": []map[string]any{{"index": 0, "finish_reason": nil,
-				"delta": map[string]any{"role": "assistant", "content": quotaNotice(back, time.Now())}}},
+				"delta": map[string]any{"role": "assistant", "content": quotaNotice(q.cause, back, time.Now())}}},
 		})
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
 			return false
@@ -191,15 +194,24 @@ func (q *quotaWait) keepAlive() bool {
 	return true
 }
 
-// quotaNotice is the line opencode shows while the request waits.
-func quotaNotice(back, now time.Time) string {
+// quotaNotice is the line opencode shows while the request waits. The
+// wording follows the real cause: a concurrency limit is not an exhausted
+// quota.
+func quotaNotice(cause string, back, now time.Time) string {
 	at := back.Local().Format("15:04")
 	if back.Local().Format("2006-01-02") != now.Local().Format("2006-01-02") {
 		at = back.Local().Format("Mon 15:04")
 	}
-	return fmt.Sprintf("\u23f3 GoProxy: all accounts are out of quota. The first one is back at %s (%s UTC, in %s). "+
+	what := "all accounts are out of quota"
+	switch cause {
+	case "concurrency_limit":
+		what = "all accounts are at their concurrency limit (busy with other requests)"
+	case "rate_limit":
+		what = "all accounts are rate-limited"
+	}
+	return fmt.Sprintf("\u23f3 GoProxy: %s. The first one is free again at %s (%s UTC, in %s). "+
 		"This reply waits and then continues by itself \u2014 no need to type anything.\n\n",
-		at, back.UTC().Format("15:04"), humanWait(back.Sub(now)))
+		what, at, back.UTC().Format("15:04"), humanWait(back.Sub(now)))
 }
 
 // humanWait is a wait in words: "58m", "3h 10m", "<1m".
