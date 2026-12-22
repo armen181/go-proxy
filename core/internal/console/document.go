@@ -83,34 +83,34 @@ func ConfigDocumentWithCompaction(s config.OpencodeSettings, baseURL string, mod
 }
 
 // opencodeCompactionWindow returns the synthetic input window opencode needs
-// so its automatic compaction (window - max(15% of window, 16k)) starts at
-// threshold tokens. 0 means no change.
+// so that its automatic compaction starts at threshold tokens. 0 means no
+// change: the default already compacts at or before that point.
 func opencodeCompactionWindow(context, threshold int) int {
-	if threshold <= 0 || context <= 0 || threshold >= context {
+	if threshold <= 0 || context <= 0 || threshold >= context-opencodeCompactionBuffer(context) {
 		return 0
 	}
-	// Default opencode compaction buffer is max(15% of window, 16384).
-	currentStart := context - opencodeCompactionBuffer(context)
-	if threshold >= currentStart {
-		return 0 // the default already compacts at or before the requested point
+	w := (threshold*100 + 84) / 85
+	if w-opencodeCompactionBuffer(w) < threshold {
+		w = threshold + opencodeMinBuffer
 	}
-	w := 0
-	if w1 := (threshold*100 + 84) / 85; w1 >= 109227 {
-		w = w1
-	} else {
-		w = threshold + 16384
-	}
-	if w >= context || w <= threshold {
+	if w >= context {
 		return 0
 	}
 	return w
 }
 
+// opencodeMinBuffer is opencode's smallest buffer in a window of at least
+// twice that size.
+const opencodeMinBuffer = 16000
+
+// opencodeCompactionBuffer is what opencode (2.5.1) leaves free in a window:
+// 15%, and at least opencodeMinBuffer unless the window is small.
 func opencodeCompactionBuffer(window int) int {
-	if b := window * 15 / 100; b > 16384 {
-		return b
+	b := window * 15 / 100
+	if window >= 2*opencodeMinBuffer {
+		b = max(b, opencodeMinBuffer)
 	}
-	return 16384
+	return b
 }
 
 func modelDocumentCompacted(m Model, compactAtTokens int) map[string]any {
