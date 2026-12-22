@@ -736,9 +736,10 @@ when it next connects to that PC; sshd refuses an expired line by itself.
 
 Turning the server off, deleting a key, or taking a PC from a key ends the running
 calls and removes the SSH lines in the background; a line that could not be removed
-ends at its expiry. Temporary SSH access is kept in memory: after a restart the line
-still ends by expiry-time. Keys, the switch and the PC lists live in `config.json`;
-a restart keeps them.
+ends at its expiry. This also finds logins given before a restart: each line carries
+the id of its key, so in the first 8 hours after a start (the longest access) GoProxy
+asks every PC the change is about. Later it asks only PCs with a login it gave. Keys,
+the switch and the PC lists live in `config.json`; a restart keeps them.
 
 Checks: `POST /mcp` with a wrong key gives 401 (server on or off); a GET gives 405;
 after a key is deleted its requests give 401.

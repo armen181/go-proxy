@@ -113,12 +113,12 @@ func (s *Service) GrantAccess(ctx context.Context, id string, by Actor, publicKe
 		// The connection broke: the line may be there. Take it back, also when
 		// the PC was removed from GoProxy meanwhile.
 		s.takeGrants(this)
-		go s.removeGrantLines(m, []mcpGrant{g})
+		go s.removeGrantLines(m, linesOf(g))
 		return fail(s.stopped(ctx, gctx, err, "could not add access"))
 	}
 	if _, still := s.find(id); !still {
 		s.takeGrants(this)
-		go s.removeGrantLines(m, []mcpGrant{g})
+		go s.removeGrantLines(m, linesOf(g))
 		return fail(errAccessEnded)
 	}
 	if !s.hasGrant(grantID) {
@@ -218,81 +218,76 @@ func (s *Service) ActiveGrants(owner string) int {
 	return n
 }
 
+// grantLines says which temporary lines leave a PC's authorized_keys.
+type grantLines struct {
+	ids   []string  // these grants
+	owner string    // and every line of this MCP key ("" for none)
+	all   bool      // or every temporary line
+	until time.Time // the last of them ends by itself then
+}
+
+// linesOf are the lines of these grants only.
+func linesOf(grants ...mcpGrant) grantLines {
+	var l grantLines
+	for _, g := range grants {
+		l.ids = append(l.ids, g.ID)
+		if g.Expires.After(l.until) {
+			l.until = g.Expires
+		}
+	}
+	return l
+}
+
 // RevokeAccess ends the temporary logins of the key owner ("" means every key)
 // on the given PCs (all PCs when none is given). It returns at once; the lines
 // are removed in the background.
 func (s *Service) RevokeAccess(owner string, machineIDs ...string) {
-	match := func(g mcpGrant) bool {
-		return (owner == "" || g.Owner == owner) && (len(machineIDs) == 0 || slices.Contains(machineIDs, g.MachineID))
-	}
 	byPC := map[string][]mcpGrant{}
-	for _, g := range s.takeGrants(match) {
+	for _, g := range s.takeGrants(func(g mcpGrant) bool {
+		return (owner == "" || g.Owner == owner) && (len(machineIDs) == 0 || slices.Contains(machineIDs, g.MachineID))
+	}) {
 		byPC[g.MachineID] = append(byPC[g.MachineID], g)
 	}
-	// Also scan the target PCs: after a GoProxy restart the in-memory grant
-	// list is empty, but the owner tag is in each authorized_keys line, so a
-	// revoked key can still remove the login it was given before the restart.
-	targets := map[string]bool{}
-	if len(machineIDs) > 0 {
-		for _, id := range machineIDs {
-			targets[id] = true
+	// Logins given before a restart are known only to the PCs: the owner tag is
+	// in each line. The last of them ends 8 hours after the start; until then
+	// every PC is asked, later only those with a login.
+	oldEnd := s.started.Add(MaxAccessDuration)
+	for _, m := range s.live.Get().Machines {
+		if len(machineIDs) > 0 && !slices.Contains(machineIDs, m.ID) {
+			continue
 		}
-	} else {
-		for _, m := range s.live.Get().Machines {
-			targets[m.ID] = true
+		l := linesOf(byPC[m.ID]...)
+		if s.now().Before(oldEnd) && oldEnd.After(l.until) && m.HostKey != "" {
+			l.until = oldEnd
 		}
-	}
-	for id := range targets {
-		list := byPC[id]
-		delete(byPC, id)
-		if m, ok := s.find(id); ok {
-			// With tracked grants remove their ids; otherwise remove only
-			// this owner's lines (all temporary lines when owner == "").
-			go s.removeGrantLinesFor(m, list, owner, len(list) == 0)
+		if l.until.IsZero() {
+			continue
 		}
-	}
-	for id, list := range byPC {
-		if m, ok := s.find(id); ok {
-			go s.removeGrantLinesFor(m, list, owner, false)
-		}
+		l.owner, l.all = owner, owner == ""
+		go s.removeGrantLines(m, l)
 	}
 }
 
-// removeGrantLines takes the lines of grants out of the PC's authorized_keys.
-// While the PC is off it tries again until the last grant has ended by itself.
-func (s *Service) removeGrantLines(m config.Machine, grants []mcpGrant) {
-	s.removeGrantLinesFor(m, grants, "", false)
-}
-
-func (s *Service) removeGrantLinesFor(m config.Machine, grants []mcpGrant, owner string, scanOwner bool) {
-	var last time.Time
-	ids := make([]string, 0, len(grants))
-	for _, g := range grants {
-		ids = append(ids, g.ID)
-		if g.Expires.After(last) {
-			last = g.Expires
-		}
-	}
-	if scanOwner && last.IsZero() {
-		last = s.now().Add(MaxAccessDuration)
-	}
+// removeGrantLines takes lines out of the PC's authorized_keys. While the PC is
+// off it tries again until the last of them has ended by itself.
+func (s *Service) removeGrantLines(m config.Machine, l grantLines) {
 	for first := true; ; first = false {
-		if s.removeLinesOnceOwner(m, ids, owner, scanOwner) {
+		if s.removeLinesOnce(m, l) {
 			s.record(m.ID, "SSH access removed", "ok", "")
 			return
 		}
 		if first {
 			s.record(m.ID, "SSH access removed", "the PC does not answer; trying again until "+
-				last.UTC().Format(time.RFC3339)+", when the access ends by itself", "")
+				l.until.UTC().Format(time.RFC3339)+", when the access ends by itself", "")
 		}
-		if !s.now().Add(s.grants.retry).Before(last) {
+		if !s.now().Add(s.grants.retry).Before(l.until) {
 			return
 		}
 		time.Sleep(s.grants.retry)
 	}
 }
 
-func (s *Service) removeLinesOnceOwner(m config.Machine, ids []string, owner string, scanOwner bool) bool {
+func (s *Service) removeLinesOnce(m config.Machine, l grantLines) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), installTimeout)
 	defer cancel()
 	c, err := s.connect(ctx, m)
@@ -301,17 +296,11 @@ func (s *Service) removeLinesOnceOwner(m config.Machine, ids []string, owner str
 	}
 	defer func() { _ = c.Close() }()
 	defer s.lockKeys(m.ID)()
-	all := ""
-	if owner == "" && scanOwner && len(ids) == 0 {
-		all = "1"
+	filter := allFilter
+	if !l.all {
+		filter = "GP_IDS=" + shellQuote(strings.Join(l.ids, " ")) + "\nGP_OWNER=" + shellQuote(ownerTagOf(l.owner)) + "\n" + revokeFilter
 	}
-	ownerTag := ""
-	if scanOwner && owner != "" {
-		ownerTag = ownerTagOf(owner)
-	}
-	script := "GP_IDS=" + shellQuote(strings.Join(ids, " ")) + "\nGP_OWNER=" + shellQuote(ownerTag) +
-		"\nGP_ALL=" + shellQuote(all) + "\n" + rewriteScript(revokeFilter)
-	res, err := c.Run(ctx, script)
+	res, err := c.Run(ctx, rewriteScript(filter))
 	return err == nil && res.Exit == 0
 }
 
@@ -428,7 +417,7 @@ const (
 	expiredFilter = `GP_NOW=$(date +%s)
 awk -v now="$GP_NOW" '{ n = split($NF, p, ":"); } $NF ~ /^goproxy-mcp:/ && (n == 3 || n == 4) && p[3] ~ /^[0-9]+$/ && p[3] + 0 <= now + 0 { next } { print }' "$AK" > "$T"`
 
-	revokeFilter = `awk -v ids="$GP_IDS" -v owner="$GP_OWNER" -v all="$GP_ALL" 'BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) gone[a[i]] = 1 } { k = split($NF, p, ":") } $NF ~ /^goproxy-mcp:/ && ((all == "1") || (k >= 3 && (p[2] in gone)) || (owner != "-" && owner != "" && k == 4 && p[4] == owner)) { next } { print }' "$AK" > "$T"`
+	revokeFilter = `awk -v ids="$GP_IDS" -v owner="$GP_OWNER" 'BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) gone[a[i]] = 1 } { k = split($NF, p, ":") } $NF ~ /^goproxy-mcp:/ && ((k >= 3 && (p[2] in gone)) || (owner != "-" && k == 4 && p[4] == owner)) { next } { print }' "$AK" > "$T"`
 
 	allFilter = `awk '$NF ~ /^goproxy-mcp:/ { next } { print }' "$AK" > "$T"`
 

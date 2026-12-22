@@ -110,6 +110,7 @@ type Service struct {
 	resolve sshx.Resolver
 	now     func() time.Time
 	comment string
+	started time.Time
 
 	// idMu serialises identity generation so the key is created once.
 	idMu sync.Mutex
@@ -151,6 +152,7 @@ func New(o Options) *Service {
 	if s.now == nil {
 		s.now = time.Now
 	}
+	s.started = s.now()
 	if s.save == nil {
 		s.save = func() error { return nil }
 	}
@@ -611,10 +613,12 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 	if removeKey && m.HostKey != "" {
 		if err := s.removeKey(ctx, m); err != nil {
 			s.record(id, "Removed", resultOf(err), "")
+		// This takes the temporary logins too. GoProxy cannot log in afterwards.
 			return err
 		}
 	}
-	s.RevokeAccess("", id)
+	} else {
+		s.RevokeAccess("", id)
 	if err := s.dshRevoke(m); err != nil {
 		return err
 	}
