@@ -51,8 +51,8 @@ UI works in a desktop browser and on a phone.
 
 ## Quick start from source
 
-You need Go 1.26 or newer. `core/go.mod` names Go 1.27.5 as the toolchain, and
-Go downloads it for you.
+You need Go 1.21 or newer. `core/go.mod` asks for Go 1.27.5, and an older Go
+downloads it for you.
 
 ```bash
 ./goproxy.sh build        # build goproxyd

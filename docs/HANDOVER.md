@@ -273,8 +273,10 @@ make check                # gofmt check, go vet, golangci-lint v2, race tests, d
 cd core && go test ./internal/proxy -run TestName -count=1
 ```
 
-- Go module `github.com/goproxy/goproxy-core` in `core/`. `go.mod` says
-  `go 1.26.0`, `toolchain go1.27.5`.
+- Go module `github.com/goproxy/goproxy-core` in `core/`. `go.mod` has one line,
+  `go 1.27.5`: the full version, so that an older installed Go downloads it. With
+  `go 1.27`, a PC with 1.27.1 builds on the older standard library. Keep it equal
+  to `GO_IMAGE` in the `Dockerfile`.
 - Tests are hermetic: `httptest` fakes, `internal/upstream/upstreamtest`,
   `internal/sshx/sshtest` (a real SSH server running scripts as the current
   user with `HOME` and `PATH` of its own; it now ships stub `systemctl`,
@@ -512,9 +514,9 @@ quota from GoProxy's `/zen/go/v1/usage` and the console API.
 
 ### 10.5 CI
 
-`setup-go` reads only go.mod's `go` line; the workflow now reads the
-`toolchain` line first (govulncheck failed on Go's own source when the `go`
-on PATH was older). gitleaks findings are allow-listed by fingerprint in
+Both workflows install the version in go.mod's `go` line, a full version such
+as 1.27.5 (govulncheck failed on Go's own source when the `go` on PATH was
+older). gitleaks findings are allow-listed by fingerprint in
 `.gitleaksignore` (only verified false positives).
 
 ### 10.6 Tests that touch the real machine
