@@ -532,13 +532,35 @@ func (r *Router) pickNew(s *snapshot, model string, candidates []string) PickRes
 				}
 			}
 		}
+		// Pick the soonest-resetting account, but keep the provider of the
+		// first strict-eligible candidate ahead of other providers (reset
+		// times must not silently move traffic between providers).
+		var firstProvider config.ProviderKind
+		haveFirst := false
 		for _, id := range tier {
 			a := s.accounts[id]
 			if !r.eligible(s, a) {
 				continue
 			}
+			if !haveFirst {
+				firstProvider, haveFirst = a.provider, true
+			}
+			if a.provider != firstProvider {
+				continue
+			}
 			if bestID == "" || soonerReset(a, s.accounts[bestID]) {
 				bestID = id
+			}
+		}
+		if bestID == "" {
+			// No strict account of the first provider; allow the remaining
+			// providers' strict accounts in candidate order.
+			for _, id := range tier {
+				a := s.accounts[id]
+				if r.eligible(s, a) {
+					bestID = id
+					break
+				}
 			}
 		}
 		if bestID != "" {

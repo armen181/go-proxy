@@ -6,6 +6,7 @@
 package admin
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -202,7 +204,8 @@ func (s *Server) Handler() http.Handler { return s.handler }
 // streams, metrics text and other content types are left untouched.
 func gzipJSON(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
+			r.Header.Get("Upgrade") != "" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -258,6 +261,15 @@ func (g *adminGzipWriter) Flush() {
 		f.Flush()
 	}
 }
+
+func (g *adminGzipWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := g.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
+func (g *adminGzipWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
 // allowedHosts returns the live settings' extra Host/Origin names for netguard.
 func (s *Server) allowedHosts() []string {

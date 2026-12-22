@@ -6687,7 +6687,7 @@
         'Accept Remote PCs on Tailscale addresses (100.64.0.0/10). Only turn this on when your PCs are on your tailnet.', !!s.allowTailscale) +
       '<div class="setting-row"><div class="setting-label">Compact earlier at (tokens)' +
       '<span class="setting-sub">Start opencode / DSH auto-compaction once a session reaches this many tokens. Empty = client default.</span></div>' +
-      '<div class="setting-control"><input type="number" class="field-input" id="set-compact-at" min="10000" step="10000" style="max-width:130px" value="' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-compact-at" min="10000" step="10000" value="' +
       escapeHtml(String((typeof s.compactAtTokens === 'number' && s.compactAtTokens > 0) ? s.compactAtTokens : '')) + '" placeholder="default"></div></div>');
     html += settingsCard('AI access to Remote PCs (MCP)', 'network',
       '<p class="setting-note">AI tools with a key can run commands on the PCs you choose.</p>' +
