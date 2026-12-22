@@ -185,17 +185,17 @@ func TestLiveRequestCountsTokensNotBytes(t *testing.T) {
 		for range 100 {
 			_, _ = io.WriteString(w, strings.Replace(chatDelta, `"hi"`, `"four"`, 1)+"\n\n")
 			w.(http.Flusher).Flush()
-			time.Sleep(4 * time.Millisecond)
+			time.Sleep(11 * time.Millisecond)
 		}
 		hang(w, r)
 	}})
 	h, _ := replyHarness(t, []config.Account{odAccount("od1")}, srv.URL)
 	liveRequest(t, h, meterBody)
 	waitActive(t, h, "streaming")
-	time.Sleep(700 * time.Millisecond) // the text ended a while ago
+	time.Sleep(1500 * time.Millisecond) // the text ended a while ago
 	a := waitActive(t, h, "streaming")
-	if a.OutputTokens != 100 || a.SpeedTPS < 80 || a.SpeedTPS > 260 || a.FirstTokenMS <= 0 {
-		t.Errorf("%d tokens at %v tok/s, first token %d ms; want 100 at about 240", a.OutputTokens, a.SpeedTPS, a.FirstTokenMS)
+	if a.OutputTokens != 100 || a.SpeedTPS < 60 || a.SpeedTPS > 93 || a.FirstTokenMS <= 0 {
+		t.Errorf("%d tokens at %v tok/s, first token %d ms; want 100 at about 90", a.OutputTokens, a.SpeedTPS, a.FirstTokenMS)
 	}
 }
 

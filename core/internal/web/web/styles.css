@@ -1495,6 +1495,19 @@ input[type="range"].range::-moz-range-thumb {
 .lowwrite-list { margin-top: 10px; color: var(--text); font-size: 12.5px; line-height: 1.5; }
 .lowwrite-list p { margin: 0 0 6px; overflow-wrap: anywhere; }
 .lowwrite-list strong { color: var(--primary); font-weight: 600; }
+/* Self-check and history cards. */
+.check-row { display: flex; align-items: flex-start; gap: 10px; padding: 7px 0; }
+.check-row + .check-row { border-top: 1px solid var(--border); }
+.check-row > svg { flex: none; margin-top: 2px; }
+.check-row > .btn { flex: none; }
+.check-ok > svg { color: var(--green); }
+.check-ok .setting-label { font-weight: 400; }
+.check-warn > svg { color: var(--amber); }
+.check-error > svg { color: var(--red); }
+.audit-list { max-height: 360px; overflow: auto; margin-top: 8px; }
+.audit-row { padding: 6px 0; font-size: 13px; overflow-wrap: anywhere; }
+.audit-row + .audit-row { border-top: 1px solid var(--border); }
+.audit-row .setting-sub { display: block; color: var(--muted); font-size: 12px; margin-top: 1px; }
 /* Daemon log card: a scrollable block, read-only. */
 .log-card summary { cursor: pointer; color: var(--primary); font-size: 13px; }
 .log-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0 6px; }
@@ -2508,11 +2521,10 @@ label[for="mcp-client"] { margin-top: 14px; }
 .active-panel { margin: 0 0 16px; }
 .active-card { padding: 12px 14px; }
 .active-head { font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: 8px; }
-.active-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); }
+.active-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 8px 0; border-top: 1px solid var(--border); }
 .active-row:first-of-type { border-top: 0; padding-top: 0; }
-.active-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
-.active-btns { display: flex; gap: 6px; flex-shrink: 0; }
-@media (max-width: 600px) { .active-row { flex-direction: column; align-items: stretch; } .active-btns { justify-content: flex-end; } }
+.active-main { flex: 1 1 210px; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.active-btns { display: flex; gap: 6px; flex-shrink: 0; margin-left: auto; }
 
 /* Request log filters + session timeline */
 .log-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; font-size: 12px; }

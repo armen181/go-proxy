@@ -3494,7 +3494,7 @@
               "detail": {"type": "string"}, "sessionId": {"type": "string"},
               "until": {"type": "string", "format": "date-time"},
               "inputTokens": {"type": "integer"}, "expectedFirstTokenMs": {"type": "integer"},
-              "firstTokenMs": {"type": "integer"}, "outputTokens": {"type": "integer"},
+              "firstTokenMs": {"type": "integer", "description": "From the arrival; subtract pausedMs"}, "pausedMs": {"type": "integer"}, "outputTokens": {"type": "integer"},
               "speedTps": {"type": "number"}, "accountId": {"type": "string"},
               "canResume": {"type": "boolean"}, "canCancel": {"type": "boolean"}
             }}},

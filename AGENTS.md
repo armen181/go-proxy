@@ -106,7 +106,7 @@ The route table is in `core/internal/admin/admin.go`. The groups are:
 `/api/groups*`, `/api/settings`, `/api/sessions*`, `/api/cache-guard*`,
 `/api/requests*`, `/api/users*`, `/api/opencode/*`, `/api/tokens*`, `/api/stats*`,
 `/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/machines*`, `/api/mcp*`, `/api/vpn/status`,
-`/api/metrics`, `/api/logs`, `/api/openapi.json`. Full details: `docs/runbook.md` section 4.
+`/api/metrics`, `/api/logs`, `/api/audit`, `/api/selfcheck`, `/api/openapi.json`. Full details: `docs/runbook.md` section 4.
 The phone API is `docs/API.md`.
 
 ## Auth model (short)

@@ -1557,27 +1557,12 @@
     if (r.estimatedCost) {
       bits.push('<span class="live-cost">' + escapeHtml(FMT.money(r.estimatedCost)) + '</span>');
     }
-    var speed = liveSpeedText(r);
-    if (speed) bits.push('<span class="live-speed" title="Output tokens per second over the generation time, and the time to first token">' + escapeHtml(speed) + '</span>');
+    var speed = FMT.reply(r);
+    if (speed) bits.push('<span class="live-speed" title="Output tokens per second from the first to the last token, and the wait for the first token. A dash: not measured (no streaming, or a very short answer).">' + escapeHtml(speed) + '</span>');
     if (r.replayId) bits.push('<span class="badge badge-teal">replay</span>');
     if (bits.length) line += '<span class="live-meta">' + bits.join(' ') + '</span>';
     if (r.error) line += '<div class="live-err">' + escapeHtml(r.error) + '</div>';
     return '<div class="live-row' + (i === 0 ? ' live-row-enter' : '') + '" data-key="' + escapeHtml(reqKey(r)) + '" data-i="' + i + '">' + line + '</div>';
-  }
-
-  // liveSpeedText is the speed of one finished request in the short style of
-  // the row ("68 tok/s · 1.2 s"): output tokens over the generation time
-  // (latency minus first token), and the time to first token. Empty for failed
-  // requests, requests without output tokens, and generation times under
-  // 200 ms. The rule matches admin/health.go (requestSpeed).
-  function liveSpeedText(r) {
-    var code = Number(r.status) || 0;
-    if (!(code >= 200 && code < 400)) return '';
-    var out = (r.tokens && r.tokens.output) || 0;
-    var first = Number(r.firstTokenMs) || 0;
-    var gen = (Number(r.latencyMs) || 0) - first;
-    if (out <= 0 || first <= 0 || gen < 200) return '';
-    return fmtSpeed(out / (gen / 1000), 1) + ' \u00b7 ' + FMT.latency(first);
   }
 
   // agoText renders an ISO timestamp as a relative age: "12 s ago", "3 min
@@ -1625,6 +1610,10 @@
       var tokTxt = FMT.compact(r.tokens.input || 0) + ' in / ' + FMT.compact(r.tokens.output || 0) + ' out';
       if (r.tokens.cached) tokTxt += ' \u00b7 ' + FMT.compact(r.tokens.cached) + ' cached';
       meta.push(tokTxt);
+    }
+    if (Number(r.status) >= 200 && Number(r.status) < 400) {
+      meta.push('speed ' + FMT.speed(r.speedTps));
+      if (FMT.firstToken(r)) meta.push('first token ' + FMT.firstToken(r));
     }
     if (r.estimatedCost) meta.push(FMT.money(r.estimatedCost));
     if (r.imagesShrunk) {
@@ -1688,8 +1677,9 @@
     lines.push('latencyMs: ' + (r.latencyMs || 0));
     lines.push('pausedMs: ' + (r.pausedMs || 0));
     lines.push('firstTokenMs: ' + (r.firstTokenMs || 0));
-    lines.push('phasest: pause=' + (r.pausedMs || 0) + 'ms, upload/prefill=' + (r.firstTokenMs || 0) +
-      'ms, generation=' + Math.max(0, (Number(r.latencyMs) || 0) - (Number(r.firstTokenMs) || 0)) + 'ms');
+    lines.push('phases: pause=' + (r.pausedMs || 0) + 'ms, upload/prefill=' +
+      Math.max(0, (Number(r.firstTokenMs) || 0) - (Number(r.pausedMs) || 0)) + 'ms, generation=' + (r.generationMs || 0) + 'ms');
+    lines.push('speed: ' + FMT.speed(r.speedTps));
     if (r.tokens && r.tokens.reported) {
       lines.push('tokens: input=' + (r.tokens.input || 0) + ', cached=' + (r.tokens.cached || 0) +
         ', output=' + (r.tokens.output || 0) + ', cacheWrite=' + (r.tokens.cacheWrite || 0));
@@ -1843,7 +1833,7 @@
       // Speed and first token only when a request had them (a short or failed
       // answer has no meaningful speed).
       var parts = ['last 5 min', h.requests + (h.requests === 1 ? ' request' : ' requests'), (h.failed || 0) + ' failed'];
-      if (h.speedSamples > 0) parts.push(h.speedTps + ' tok/s');
+      if (h.speedSamples > 0) parts.push(FMT.speed(h.speedTps));
       if (h.firstTokenSamples > 0) parts.push(FMT.latency(h.firstTokenMs) + ' first token');
       text = lead + parts.join(' \u00b7 ');
     }
@@ -2462,7 +2452,7 @@
       return tile('Requests', '…') + tile('Tokens', '…') + failedTile('Failed', '…', false) +
         tile('Speed', '…') + tile('Est. cost', '…');
     }
-    var speed = (v.speedSamples > 0 && v.speedTps > 0) ? Math.round(v.speedTps) + ' tok/s' : '—';
+    var speed = FMT.speed(v.speedSamples > 0 ? v.speedTps : 0);
     return tile('Requests (24 h)', FMT.compact(v.totalRequests || 0)) +
       tile('Tokens', FMT.compact(v.totalTokens || 0)) +
       failedTile('Failed' + clearedSince(24), FMT.compact(v.errorRequests || 0), (v.errorRequests || 0) > 0) +
@@ -2506,8 +2496,8 @@
       case 'uploading': return 'uploading ' + FMT.compact(a.inputTokens || 0) + ' tokens';
       case 'waiting_first_token': return 'waiting for first token' + (a.expectedFirstTokenMs ? ' (\u2248' + Math.round(a.expectedFirstTokenMs / 1000) + ' s expected)' : '');
       case 'streaming':
-        return 'streaming' + (a.speedTps ? ' ' + Math.round(a.speedTps) + ' tok/s' : '') +
-          (a.firstTokenMs ? ' \u00b7 first token ' + FMT.latency(a.firstTokenMs) : '');
+        return 'streaming' + (a.speedTps ? ' ' + FMT.speed(a.speedTps) : '') +
+          (a.firstTokenMs ? ' \u00b7 first token ' + FMT.firstToken(a) : '');
       default: return a.phase || 'preparing';
     }
   }
@@ -2516,13 +2506,13 @@
     if (!list.length) return '';
     var rows = list.map(function (a) {
       var txt = activePhaseLine(a);
-      var who = a.sessionId ? (' \u00b7 session ' + a.sessionId.slice(0, 8)) : (a.userName ? ' \u00b7 ' + a.userName : '');
+      var who = a.sessionId ? 'session ' + a.sessionId.slice(0, 8) : (a.userName || '');
       var age = a.time ? Math.max(0, Math.round((Date.now() - new Date(a.time).getTime()) / 1000)) + ' s' : '';
       var btns = '';
       if (a.canResume) btns += '<button class="btn btn-secondary btn-sm" data-active-action="resume" data-active-id="' + escapeHtml(a.id) + '">Resume now</button>';
       if (a.canCancel) btns += '<button class="btn btn-ghost btn-sm" data-active-action="cancel" data-active-id="' + escapeHtml(a.id) + '">Cancel</button>';
       return '<div class="active-row"><div class="active-main"><strong>' + escapeHtml(a.model || '?') + '</strong>' +
-        '<span class="muted">' + escapeHtml(who) + ' \u00b7 ' + escapeHtml(txt) + (age ? ' \u00b7 ' + age : '') + '</span></div>' +
+        '<span class="muted">' + escapeHtml([a.accountId ? 'on ' + accountName(a) : '', txt, who, age].filter(Boolean).join(' \u00b7 ')) + '</span></div>' +
         '<div class="active-btns">' + btns + '</div></div>';
     }).join('');
     return '<div class="card active-card"><div class="active-head">Now \u00b7 ' + list.length + ' open request' + (list.length === 1 ? '' : 's') + '</div>' + rows + '</div>';
@@ -7068,7 +7058,13 @@
       '<span class="dl-value mono break-all" id="set-data-dir">' + escapeHtml(dataDirLabel()) + '</span>' +
       '<button class="icon-btn" data-copy="' + escapeHtml(dataDirLabel()) + '" title="Copy data directory" aria-label="Copy data directory">' + icon('copy', 14) + '</button></div>');
 
-    // 13. Daemon log: loaded only when the card is opened.
+    // 13. Self-check and the history of changes.
+    html += settingsCard('Self-check', 'shield', '<div id="set-check" aria-live="polite"><p class="setting-note">Checking\u2026</p></div>' +
+      '<div class="log-tools"><button class="btn btn-secondary btn-sm" id="set-check-again">' + icon('refresh', 13) + ' Check again</button></div>');
+    html += settingsCard('History of changes', 'clock', '<details class="log-card" id="set-audit">' +
+      '<summary>Show who changed what (newest 200)</summary><div id="set-audit-list" class="audit-list"></div></details>');
+
+    // 14. Daemon log: loaded only when the card is opened.
     html += settingsCard('Log', 'menu', '<details class="log-card" id="set-log">' +
       '<summary>Show the daemon log (newest 500 lines)</summary>' +
       '<div class="log-tools"><button class="btn btn-secondary btn-sm" id="set-log-refresh">' + icon('refresh', 13) + ' Refresh</button>' +
@@ -7091,8 +7087,69 @@
       'set:remote-pcs': machineCheckChoices(mcSec).filter(function (o) { return o.v === mcSec; })[0].label
     });
     wireSettingsView(d);
+    wireSelfCheck();
+    wireAudit();
     wireApiTokens();
     wireMcpCard();
+  }
+
+  // wireSelfCheck fills the Self-check card: the problems with a button to the
+  // place that solves each, then what is fine.
+  function wireSelfCheck() {
+    var box = $('#set-check');
+    var again = $('#set-check-again');
+    if (!box) return;
+    function draw(res) {
+      var checks = (res && res.checks) || [];
+      var n = (res && res.problems) || 0;
+      setDiscValue('set:self-check', n ? n + (n === 1 ? ' problem' : ' problems') : 'All fine');
+      box.innerHTML = checks.map(function (c) {
+        var bad = c.level !== 'ok';
+        var btn = '';
+        if (c.action) btn = '<button class="btn btn-primary btn-sm" data-check-fix="' + escapeHtml(c.action) + '">Fix</button>';
+        else if (c.page && c.page !== 'settings') btn = '<a class="btn btn-secondary btn-sm" href="#/' + escapeHtml(c.page) + '">Open</a>';
+        return '<div class="check-row check-' + escapeHtml(c.level) + '">' + icon(bad ? 'alert' : 'check', 15) +
+          '<div class="setting-label">' + (bad ? '<span class="sr-only">' + (c.level === 'error' ? 'Problem: ' : 'Warning: ') + '</span>' : '') +
+          escapeHtml(c.title) + (c.detail ? '<span class="setting-sub">' + escapeHtml(c.detail) + '</span>' : '') + '</div>' + btn + '</div>';
+      }).join('');
+    }
+    function run(req) {
+      if (again) again.disabled = true;
+      req.then(draw).catch(function () {
+        box.innerHTML = '<p class="setting-note">The check did not work. Try again.</p>';
+      }).finally(function () { if (again) again.disabled = false; });
+    }
+    if (again) again.addEventListener('click', function () { run(api.get('/api/selfcheck')); });
+    box.addEventListener('click', function (e) {
+      var fix = e.target.closest('[data-check-fix]');
+      if (!fix) return;
+      fix.disabled = true;
+      run(api.post('/api/actions/' + fix.getAttribute('data-check-fix')));
+    });
+    run(api.get('/api/selfcheck'));
+  }
+
+  // wireAudit loads the history of changes each time its card is opened.
+  function wireAudit() {
+    var card = $('#set-audit');
+    var list = $('#set-audit-list');
+    if (!card || !list) return;
+    card.addEventListener('toggle', function () {
+      if (!card.open) return;
+      list.innerHTML = '<p class="setting-note">Loading\u2026</p>';
+      api.get('/api/audit?limit=200').then(function (res) {
+        var rows = (res && res.entries) || [];
+        list.innerHTML = rows.length ? rows.map(function (e) {
+          var refused = Number(e.status) >= 400;
+          return '<div class="audit-row"><span class="audit-what">' + escapeHtml(e.action) +
+            (refused && !/^(Failed|Login refused)/.test(e.action) ? ' <span class="badge badge-red">not done</span>' : '') + '</span>' +
+            '<span class="setting-sub">' + escapeHtml(new Date(e.time).toLocaleString()) + ' \u00b7 ' +
+            escapeHtml(e.who || 'unknown') + (e.from ? ' \u00b7 ' + escapeHtml(e.from) : '') + '</span></div>';
+        }).join('') : '<p class="setting-note">No changes yet.</p>';
+      }).catch(function () {
+        list.innerHTML = '<p class="setting-note">The history could not be loaded.</p>';
+      });
+    });
   }
 
   // wireApiTokens loads the device-token list and wires create/revoke for the
@@ -9645,7 +9702,7 @@
     speed: {
       label: 'Speed',
       layers: [{ key: 'tps', label: 'Speed', cls: 'bar-speed', sw: 'sw-speed' }],
-      format: function (v) { return Math.round(v) + ' tok/s'; }
+      format: FMT.speed
     }
   };
 
@@ -9731,7 +9788,7 @@
   }
 
   function fmtSpeed(tps, samples) {
-    return samples > 0 && tps > 0 ? Math.round(tps) + ' tok/s' : '—';
+    return FMT.speed(samples > 0 ? tps : 0);
   }
 
   function fmtWait(ms, samples) {

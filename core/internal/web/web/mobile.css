@@ -382,7 +382,9 @@
   .settings-card[data-sec="set:low-write-mode-sd-card"] { order: 42; }
   .settings-card[data-sec="set:config-encryption"] { order: 43; }
   .settings-card[data-sec="set:backup"] { order: 44; }
-  .settings-card[data-sec="set:log"] { order: 45; }
+  .settings-card[data-sec="set:self-check"] { order: 45; }
+  .settings-card[data-sec="set:history-of-changes"] { order: 46; }
+  .settings-card[data-sec="set:log"] { order: 47; }
   .set-group[data-grp="advanced"] { order: 50; }
   .settings-card[data-sec="set:startup"] { order: 51; }
   .settings-card[data-sec="set:notifications"] { order: 52; }

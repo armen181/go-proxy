@@ -69,3 +69,17 @@ test('the pool line says when no account can serve, and until when', () => {
   // One account: its own card says it.
   assert.strictEqual(FMT.poolOut(f(at(23, 14), at(24, 9)), [{ enabled: true }, { enabled: false }, { enabled: true, invalid: true }], now), '')
 })
+
+test('the speed of a reply comes from GoProxy, and is a dash when it was not measured', () => {
+  assert.strictEqual(FMT.speed(68.4), '68 tok/s')
+  assert.strictEqual(FMT.speed(3.46), '3.5 tok/s') // a slow model is not 3 or 4
+  for (const none of [0, undefined, null, NaN, -1]) assert.strictEqual(FMT.speed(none), '\u2014')
+  // The time on hold is not a slow first token.
+  assert.strictEqual(FMT.reply({ status: 200, speedTps: 68.4, firstTokenMs: 3601200, pausedMs: 3600000, latencyMs: 9e6 }), '68 tok/s \u00b7 1.2s')
+  // Too short to measure, and without streaming: never output over latency.
+  assert.strictEqual(FMT.reply({ status: 200, firstTokenMs: 900, latencyMs: 1000, tokens: { output: 5 } }), '\u2014 \u00b7 900ms')
+  assert.strictEqual(FMT.reply({ status: 200, latencyMs: 9000, tokens: { output: 900 } }), '\u2014')
+  // A failed request has no speed at all.
+  assert.strictEqual(FMT.reply({ status: 502, speedTps: 10, firstTokenMs: 5 }), '')
+  assert.strictEqual(FMT.reply({}), '')
+})

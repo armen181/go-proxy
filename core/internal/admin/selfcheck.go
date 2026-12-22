@@ -229,10 +229,10 @@ func count(n int, what string) string {
 }
 
 func byteText(n int64) string {
-	if n < 10<<30 {
+	if n < 1<<30 {
 		return fmt.Sprintf("%d MB", n>>20)
 	}
-	return fmt.Sprintf("%d GB", n>>30)
+	return fmt.Sprintf("%.1f GB", float64(n)/(1<<30))
 }
 
 // spanText is a time span in its largest unit.

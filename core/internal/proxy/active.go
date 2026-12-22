@@ -28,7 +28,8 @@ type ActiveRequest struct {
 	InputTokens  int       `json:"inputTokens,omitempty"`
 	BodyBytes    int       `json:"bodyBytes,omitempty"`
 	ExpectedTTFT int64     `json:"expectedFirstTokenMs,omitempty"`
-	FirstTokenMS int64     `json:"firstTokenMs,omitempty"`
+	PausedMS     int64     `json:"pausedMs,omitempty"`     // on hold so far, without the current hold
+	FirstTokenMS int64     `json:"firstTokenMs,omitempty"` // from the arrival, holds included
 	OutputTokens int       `json:"outputTokens,omitempty"`
 	SpeedTPS     float64   `json:"speedTps,omitempty"`
 	AccountID    string    `json:"accountId,omitempty"`
@@ -44,11 +45,12 @@ type activeEntry struct {
 }
 
 // snapshot adds the live token count, which is estimated from the text, and the
-// speed by the rule of store.RequestRecord.Speed.
+// speed from the first to the last token. It waits for a second of answer: the
+// first tokens count, but took no time yet, so an earlier number is too high.
 func (e *activeEntry) snapshot() ActiveRequest {
 	r := e.req
 	r.OutputTokens = e.outputChars / charsPerToken
-	if secs := e.last.Sub(e.first).Seconds(); secs >= 0.25 {
+	if secs := e.last.Sub(e.first).Seconds(); secs >= 1 {
 		r.SpeedTPS = float64(r.OutputTokens) / secs
 	}
 	return r
@@ -100,25 +102,39 @@ func (t *activeTrack) setCancel(cancel context.CancelCauseFunc) {
 	t.s.active.mu.Unlock()
 }
 
-// update mutates one active request and publishes an SSE event when its phase
-// changed. fn runs under the registry lock (keep it short).
+func onHold(phase string) bool { return phase == "paused_peak" || phase == "quota_wait" }
+
+// update is updateActive for this request.
 func (t *activeTrack) update(fn func(*ActiveRequest)) {
-	if t == nil || fn == nil {
+	if t != nil {
+		t.s.updateActive(t.id, fn)
+	}
+}
+
+// updateActive mutates one active request and publishes an SSE event when its
+// phase changed. fn runs under the registry lock (keep it short).
+func (s *Server) updateActive(id string, fn func(*ActiveRequest)) {
+	if s == nil || s.active == nil || id == "" || fn == nil {
 		return
 	}
 	var snap ActiveRequest
 	var phaseChanged bool
-	t.s.active.mu.Lock()
-	if e := t.s.active.byID[t.id]; e != nil {
-		old := e.req.Phase
+	s.active.mu.Lock()
+	if e := s.active.byID[id]; e != nil {
+		old, since := e.req.Phase, e.req.Since
 		fn(&e.req)
 		phaseChanged = e.req.Phase != old
-		// Normalize timing/speed fields for the snapshot.
+		if phaseChanged && onHold(old) {
+			e.req.PausedMS += time.Since(since).Milliseconds()
+			if !onHold(e.req.Phase) {
+				e.req.Until, e.req.CanResume = time.Time{}, false
+			}
+		}
 		snap = e.snapshot()
 	}
-	t.s.active.mu.Unlock()
+	s.active.mu.Unlock()
 	if phaseChanged {
-		t.s.publishActive(snap)
+		s.publishActive(snap)
 	}
 }
 
@@ -246,25 +262,5 @@ func (s *Server) CutRequests() {
 		if e.cancel != nil {
 			e.cancel(errRestarting)
 		}
-	}
-}
-
-// activeUpdateByID is the registry-level update used by quotaWait.
-func (s *Server) activeUpdateByID(id string, fn func(*ActiveRequest)) {
-	if s == nil || s.active == nil || id == "" || fn == nil {
-		return
-	}
-	var snap ActiveRequest
-	phaseChanged := false
-	s.active.mu.Lock()
-	if e := s.active.byID[id]; e != nil {
-		old := e.req.Phase
-		fn(&e.req)
-		phaseChanged = e.req.Phase != old
-		snap = e.snapshot()
-	}
-	s.active.mu.Unlock()
-	if phaseChanged {
-		s.publishActive(snap)
 	}
 }

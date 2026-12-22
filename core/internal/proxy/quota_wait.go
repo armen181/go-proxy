@@ -184,7 +184,7 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 	q.s.publishAllLimited(q.model, e)
 	back := started.Add(time.Duration(e.RetryAfterSecs) * time.Second)
 	if q.activeID != "" {
-		q.s.activeUpdateByID(q.activeID, func(a *ActiveRequest) {
+		q.s.updateActive(q.activeID, func(a *ActiveRequest) {
 			a.Phase = "quota_wait"
 			a.Since = started
 			a.Until = back
@@ -196,7 +196,7 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 			a.CanResume = false
 			a.CanCancel = true
 		})
-		defer q.s.activeUpdateByID(q.activeID, func(a *ActiveRequest) {
+		defer q.s.updateActive(q.activeID, func(a *ActiveRequest) {
 			a.Phase = "uploading"
 			a.Since = time.Now()
 			a.Until = time.Time{}

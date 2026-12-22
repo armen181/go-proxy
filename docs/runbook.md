@@ -802,7 +802,7 @@ newest turn alone does not fit.
 
 The dashboard's **Now** list (`GET /api/requests/active`) shows every open
 request: paused for peak hours, waiting for quota, uploading, waiting for the
-first token, streaming. "Uploading" ends when the provider has the whole
+first token, streaming, with the account that is asked. "Uploading" ends when the provider has the whole
 request. **Cancel** ends it in any of these phases. The client gets the error
 "This request was cancelled in GoProxy", which opencode, Claude Code and Codex
 do not repeat; the request log has status 499 and "cancelled in GoProxy". No
@@ -816,7 +816,8 @@ without streaming, or one that is too short (under 32 tokens or 250 ms), has no
 speed and shows "—". Reasoning tokens count when the answer contains the
 reasoning; when the provider only reports their number, they are left out,
 because they were written before the first token that can be seen. The live
-number is an estimate from the text (4 characters per token).
+number is an estimate from the text (4 characters per token) and comes after the
+first second of answer.
 
 A request is priced, and counted in the provider's usage window, at the time it
 was sent (`sentAt`), not at the time it arrived.
@@ -860,6 +861,23 @@ The ntfy topic URL, the webhook URL and the Gotify token are secrets: who has on
 can read or send the notifications. The web UI, the API and an export never show a
 saved one. In Settings leave the field empty to keep it, or press **Remove** and
 save. An import of an export keeps the ones that are saved.
+
+## 4a7. Self-check and history of changes
+
+**Settings → Self-check** (`GET /api/selfcheck`) lists what is wrong, the worst
+first, and then what is fine: warnings of the start, the last save, files other
+users can read (**Fix** makes them private), free disk space (warning under 1 GB,
+error under 200 MB), the clock (compared with the time in the providers' normal
+answers; warning from 30 seconds, error from 10 minutes), refused keys and old
+usage readings, VPN tunnels, phone tokens unused for 30 days, and Remote PCs
+(changed host key, stopped DSH, opencode too old, disk 90 % full). It asks no
+provider and no PC. Accounts that are off and PCs that are asleep are no problem.
+
+**Settings → History of changes** (`GET /api/audit`) lists logins (failed ones
+too) and every change: when, by whom (web login, admin token, or the name of a
+phone token), from which address. "not done" marks a change that was refused or
+failed. It has names of accounts, PCs and settings, never their values. The file
+is `audit.log` in the data folder: at most 1 MB and one year.
 
 ## 4b. Low-write mode and the daemon log
 

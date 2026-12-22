@@ -154,7 +154,35 @@
     return fmtMoney((p / 100) * allow) + '/' + fmtMoney(allow);
   }
 
+  // fmtSpeed: "68 tok/s", "3.5 tok/s", em-dash when it was not measured. GoProxy
+  // measures it (output tokens from the first to the last token); nothing here
+  // divides by a request's whole time.
+  function fmtSpeed(tps) {
+    var v = Number(tps);
+    if (!isFinite(v) || v <= 0) return '\u2014';
+    return (v < 10 ? trim1(v) : Math.round(v)) + ' tok/s';
+  }
+
+  // fmtFirstToken: the wait for the first token without the time on hold, ""
+  // when there was none (no streaming).
+  function fmtFirstToken(r) {
+    var first = Number(r.firstTokenMs) || 0;
+    return first > 0 ? fmtLatency(Math.max(0, first - (Number(r.pausedMs) || 0))) : '';
+  }
+
+  // fmtReply: speed and first token of a finished request, "68 tok/s \u00b7 1.2s".
+  // Empty for a failed one.
+  function fmtReply(r) {
+    var code = Number(r.status) || 0;
+    if (code < 200 || code >= 400) return '';
+    var first = fmtFirstToken(r);
+    return fmtSpeed(r.speedTps) + (first ? ' \u00b7 ' + first : '');
+  }
+
   window.FMT = {
+    speed: fmtSpeed,
+    firstToken: fmtFirstToken,
+    reply: fmtReply,
     money: fmtMoney,
     compact: fmtCompact,
     tokens: fmtTokens,

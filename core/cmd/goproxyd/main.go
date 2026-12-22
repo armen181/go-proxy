@@ -296,7 +296,7 @@ func run() error {
 	liveWarnings := func() []string {
 		var out []string
 		if currentConfigPassword() == "" {
-			out = append(out, "config.json is stored in plaintext; encrypt it from Settings")
+			out = append(out, "the config file is not encrypted; encrypt it in Settings, Config encryption")
 		}
 		if _, err := os.Stat(filepath.Join(*dataDir, config.AdminInitialPasswordFile)); err == nil {
 			out = append(out, "the initial admin password is in "+config.AdminInitialPasswordFile+"; sign in, change it, and the file is removed")
