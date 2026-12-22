@@ -151,7 +151,7 @@ func TestMaskHost(t *testing.T) {
 	for in, want := range map[string]string{
 		"https://ntfy.sh/topic":               "ntfy.sh",
 		"https://k3y.m.pipedream.example/x":   "….pipedream.example",
-		"http://192.168.0.9:8080/topic":       "192.168.0.9",
+		"http://192.0.2.9:8080/topic":       "192.0.2.9",
 		"http://[fd00::1]/topic":              "fd00::1",
 		"http://nas/topic":                    "nas",
 		"":                                    "",
