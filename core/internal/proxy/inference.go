@@ -170,6 +170,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// a chat-native client can send the same broken shape directly (split
 	// parallel calls, trailing orphan calls, orphan tool outputs), so repair
 	// every chat body before forwarding.
+	guardRatio := s.contextRatio(model)
+	ctxEstimate := 0
 	switch path {
 	case "/v1/chat/completions":
 		if nb, changed := sanitizeChatBody(body, model); changed {
@@ -181,7 +183,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		// Truncate oldest-first (system + newest + tool-turn atomicity
 		// kept) so upstream never sees >max; reject only when a single
 		// turn alone exceeds the window.
-		if nb, trunc, over := enforceChatContextLimitFacts(body, model, facts); over != nil {
+		nb, trunc, over, est := enforceChatContextLimitFactsRatio(body, model, facts, guardRatio)
+		ctxEstimate = est
+		if over != nil {
 			writeContextOverflow(w, path, model, over)
 			rec.Status = http.StatusBadRequest
 			rec.Error = over.Error()
@@ -196,7 +200,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	case "/v1/responses":
 		// Same guard for responses-native models (muse-spark, grok,
 		// gpt-5.6-luna): their input lists grow the same unbounded way.
-		if nb, trunc, over := enforceResponsesContextLimitFacts(body, model, facts); over != nil {
+		nb, trunc, over, est := enforceResponsesContextLimitFactsRatio(body, model, facts, guardRatio)
+		ctxEstimate = est
+		if over != nil {
 			writeContextOverflow(w, path, model, over)
 			rec.Status = http.StatusBadRequest
 			rec.Error = over.Error()
@@ -463,6 +469,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		finalErr  error
 		tokens    store.Tokens
 	)
+	ctxRetried := false
 	for {
 		pick = s.opts.Router.Pick(routeModel)
 		if pick.AccountID == "" {
@@ -510,6 +517,38 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		if !sendAt.IsZero() {
 			sentAt = sendAt
 		}
+		// The guard's estimate was too optimistic and upstream answered 400
+		// context-length: cut tighter and try once more instead of giving up.
+		if status == http.StatusBadRequest && finalErr != nil && isContextLengthError(finalErr) && !ctxRetried && ctxEstimate > 0 {
+			ctxRetried = true
+			tight := guardRatio * contextRetryTighten
+			var nb []byte
+			var trunc *contextTruncation
+			var over *contextOverflow
+			var est int
+			switch path {
+			case "/v1/chat/completions":
+				nb, trunc, over, est = enforceChatContextLimitFactsRatio(body, model, facts, tight)
+			case "/v1/responses":
+				nb, trunc, over, est = enforceResponsesContextLimitFactsRatio(body, model, facts, tight)
+			}
+			if over != nil {
+				writeContextOverflow(hw, path, model, over)
+				rec.Status = http.StatusBadRequest
+				rec.Error = over.Error()
+				s.finish(*rec, start)
+				return
+			}
+			if trunc != nil && trunc.Truncated && string(nb) != string(body) {
+				log.Printf("proxy: upstream context-length 400 for %s; tightened cut to est ~%d, dropping %d more",
+					model, trunc.EstAfter, trunc.DroppedMsgs)
+				body = nb
+				ctxEstimate = est
+				guardRatio = tight
+				w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("msgs-dropped=%d est-before=%d est-after=%d limit=%d retry=true", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
+				continue
+			}
+		}
 		if errors.Is(finalErr, errQuotaWait) {
 			e := qw.pending
 			if qw.wait(ctx, e) {
@@ -552,6 +591,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	rec.Status = status
 	rec.Tokens = tokens
+	if ctxEstimate > 0 && tokens.Reported && tokens.Input > 0 && status >= 200 && status < 300 {
+		s.observeContextRatio(model, tokens.Input, ctxEstimate)
+	}
 	if guard != nil {
 		s.observeCacheGuard(guard, body, accountID, model, status, tokens)
 	}

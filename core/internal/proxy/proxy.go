@@ -126,6 +126,10 @@ type Server struct {
 	// retryable error during graceful shutdown.
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
+	// ctxRatios learns the real prompt-token / guard-estimate ratio per model
+	// from reported usage (see context_ratio.go).
+	ctxRatioMu sync.Mutex
+	ctxRatios  map[string]*contextRatioState
 }
 
 // shrinkCacheBytes is the memory limit of the screenshot shrink cache.
