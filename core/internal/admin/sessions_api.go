@@ -276,7 +276,7 @@ type SessionTimelinePoint struct {
 	OutputTokens     int       `json:"outputTokens"`
 	ContextTokens    int       `json:"contextTokens"` // reported input+output for this step (context growth)
 	CachePercent     float64   `json:"cachePercent"`
-	FirstTokenMs     int64     `json:"firstTokenMs,omitempty"`
+	FirstTokenMs     int64     `json:"firstTokenMs,omitempty"` // without PausedMs
 	LatencyMs        int64     `json:"latencyMs,omitempty"`
 	PausedMs         int64     `json:"pausedMs,omitempty"`
 	GuardCut         bool      `json:"guardCut,omitempty"`
@@ -286,22 +286,27 @@ type SessionTimelinePoint struct {
 	SessionID        string    `json:"sessionId,omitempty"`
 }
 
-// SessionTimeline summarizes one session for the timeline dialog: context
-// growth (input+output per step), cache %, first-token times, pauses and
-// context-guard cuts, plus the first-token time that earlier compaction
-// would have saved at ~13 s per 100k input tokens.
+// Compaction shortens the first token by about 13 s per 100k input tokens
+// (measured). defaultCompactAt is the context size the timeline compares with
+// when compactAtTokens is not set.
+const (
+	compactMsPer100Tokens = 13
+	defaultCompactAt      = 200000
+)
+
+// writeSessionTimeline writes a session's requests in order: context (input and
+// output per step), cache %, first-token times without the time on hold, pauses
+// and context-guard cuts. The totals are the session's own; its subagents, which
+// have their own context, are only listed.
 func (s *Server) writeSessionTimeline(w http.ResponseWriter, id string) {
 	if s.opts.Sessions == nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "session tracking is off"})
 		return
 	}
-	view := s.opts.Sessions.Get(id)
-	recs := s.recentRequests(0)
+	recs, cfg := s.recentRequests(0), s.opts.Live.Get()
 	pts := make([]SessionTimelinePoint, 0)
-	var totalIn, maxContext int
-	var totalPaused int64
-	var totalFirst int64
-	firstCount := 0
+	totalIn, contextEnd, compactAt := 0, 0, defaultCompactAt
+	var totalPaused, totalFirst, firstCount, savingMs int64
 	// Walk newest-first log into chronological order.
 	for i := len(recs) - 1; i >= 0; i-- {
 		rec := recs[i]
@@ -312,7 +317,7 @@ func (s *Server) writeSessionTimeline(w http.ResponseWriter, id string) {
 			Time: rec.Time, Model: rec.Model, AccountID: rec.AccountID, UserID: rec.UserID,
 			Status: rec.Status, InputTokens: rec.Tokens.Input, CachedTokens: rec.Tokens.Cached,
 			OutputTokens: rec.Tokens.Output, ContextTokens: rec.Tokens.Input + rec.Tokens.Output,
-			FirstTokenMs: rec.FirstTokenMS, LatencyMs: rec.LatencyMS, PausedMs: rec.PausedMS,
+			FirstTokenMs: max(rec.FirstTokenMS-rec.PausedMS, 0), LatencyMs: rec.LatencyMS, PausedMs: rec.PausedMS,
 			SessionID: rec.SessionID,
 		}
 		if pt.InputTokens > 0 {
@@ -325,28 +330,45 @@ func (s *Server) writeSessionTimeline(w http.ResponseWriter, id string) {
 			pt.GuardEstAfter = rec.ContextGuard.EstAfter
 		}
 		pts = append(pts, pt)
+		if rec.SessionID != id {
+			continue
+		}
 		totalIn += pt.InputTokens
 		totalPaused += pt.PausedMs
-		if pt.ContextTokens > maxContext {
-			maxContext = pt.ContextTokens
+		if pt.ContextTokens > 0 {
+			contextEnd = pt.ContextTokens
 		}
 		if pt.FirstTokenMs > 0 {
 			totalFirst += pt.FirstTokenMs
 			firstCount++
 		}
+		compactAt = compactAtFor(cfg, rec.UserID, rec.Model)
+		over := int64(max(pt.InputTokens-compactAt, 0))
+		savingMs += min(over*compactMsPer100Tokens/100, pt.FirstTokenMs)
 	}
 	avgFirst := int64(0)
 	if firstCount > 0 {
-		avgFirst = totalFirst / int64(firstCount)
+		avgFirst = totalFirst / firstCount
 	}
-	// Earlier compaction avoids re-uploading history: ~13 s per 100k input
-	// tokens (measured). Only the input beyond the last step's context is
-	// reclaimed, which the timeline exposes as the potential saving.
-	savingMs := int64(totalIn) * 13 / 100
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session": view, "timeline": pts,
-		"contextEnd": maxContext, "totalInputTokens": totalIn,
+		"session": s.opts.Sessions.Get(id), "timeline": pts,
+		"contextEnd": contextEnd, "totalInputTokens": totalIn,
 		"totalPausedMs": totalPaused, "avgFirstTokenMs": avgFirst,
-		"estimatedCompactionSavingMs": savingMs,
+		"estimatedCompactionSavingMs": savingMs, "compactAtTokens": compactAt,
 	})
+}
+
+// compactAtFor is the context size at which a client that signs in as userID
+// compacts this model (the PC's, the model's or the general setting).
+func compactAtFor(cfg *config.Config, userID, model string) int {
+	var pc *config.Machine
+	for i, m := range cfg.Machines {
+		if userID != "" && (m.ConsoleUserID == userID || m.DSHUserID == userID) {
+			pc = &cfg.Machines[i]
+		}
+	}
+	if at := config.CompactAtTokensFor(cfg.Settings, pc, model); at > 0 {
+		return at
+	}
+	return defaultCompactAt
 }

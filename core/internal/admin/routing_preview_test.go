@@ -118,3 +118,41 @@ func TestQuotaForecastPool(t *testing.T) {
 		t.Fatalf("windows = %+v, want fullAt on rolling", wins)
 	}
 }
+
+// A bench of a minute is no usage, and an account that is off, or whose key
+// is rejected, serves nothing in the pool.
+func TestQuotaForecastUsesTheRealReadings(t *testing.T) {
+	now := time.Now().UTC()
+	acct := func(percent float64) accounts.Account {
+		return accounts.Account{Provider: config.ProviderOpenCode, Enabled: true, Quota: quota.Usage{
+			Monthly: quota.Window{Status: "ok", Percent: percent, ResetsAt: now.Add(10 * 24 * time.Hour), Allowance: 60},
+		}}
+	}
+	benched, off, rejected := acct(10), acct(90), acct(90)
+	benched.CooldownUntil = now.Add(time.Minute)
+	off.Enabled = false
+	rejected.Invalid = true
+	fc := quotaForecast([]accounts.Account{acct(10), benched, off, rejected}, now)
+	m, _ := fc["monthly"].(map[string]any)
+	if m["percent"] != 10.0 || m["limited"] != false || m["fullAt"] != nil || m["allOutAt"] != nil {
+		t.Fatalf("monthly = %v, want 10 %% and no forecast", m)
+	}
+}
+
+func TestQuotaForecastSaysHowLongAllAreOut(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	a := accounts.Account{Provider: config.ProviderOpenCode, Enabled: true, Quota: quota.Usage{
+		Rolling: quota.Window{Status: "ok", Percent: 75, ResetsAt: now.Add(2 * time.Hour), Allowance: 12},
+		Monthly: quota.Window{Status: "ok", Percent: 10, ResetsAt: now.Add(10 * 24 * time.Hour), Allowance: 60},
+	}}
+	fc := quotaForecast([]accounts.Account{a}, now)
+	r, _ := fc["rolling"].(map[string]any)
+	m, _ := fc["monthly"].(map[string]any)
+	from, to := now.Add(time.Hour).Format(time.RFC3339), now.Add(2*time.Hour).Format(time.RFC3339)
+	if r["fullAt"] != from || r["allOutAt"] != from || r["allOutUntil"] != to {
+		t.Fatalf("rolling = %v, want out from %s to %s", r, from, to)
+	}
+	if m["fullAt"] != nil || m["allOutAt"] != from {
+		t.Fatalf("monthly = %v, want not full, and the same all-out time", m)
+	}
+}

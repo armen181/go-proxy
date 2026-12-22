@@ -58,8 +58,9 @@ type Event struct {
 	State     string    `json:"state,omitempty"`
 	PrevState string    `json:"prevState,omitempty"`
 	// Until is set on account.state events when the account is benched until
-	// a known reset time (a quota window or rate-limit reset).
-	Until   time.Time            `json:"until,omitempty"`
+	// a known reset time (a quota window or rate-limit reset). omitzero: with
+	// omitempty the zero time is still sent, and clients show it as a time.
+	Until   time.Time            `json:"until,omitzero"`
 	Request *store.RequestRecord `json:"request,omitempty"`
 	Message string               `json:"message,omitempty"`
 	// UserCode and IP are set on opencode.signin.pending events.

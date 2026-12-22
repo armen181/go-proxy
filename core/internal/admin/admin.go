@@ -170,8 +170,8 @@ type Server struct {
 	eventsEnd     chan struct{}
 	eventsEndOnce sync.Once
 	// audit is the history of changes (audit.go; nil without a data folder).
-	audit *auditLog
-	sessions      *sessionStore
+	audit    *auditLog
+	sessions *sessionStore
 	// od tracks Open-Design "Sign in for usage" flows (od_login.go).
 	odOnce sync.Once
 	od     *odLogins
@@ -182,6 +182,8 @@ type Server struct {
 	// refresh runs the background catalog and VPN refreshes that /api/state
 	// starts instead of waiting on them (at most one per key).
 	refresh bgRefresh
+	// metrics are the request counters of GET /api/metrics.
+	metrics *requestMetrics
 }
 
 // New builds the admin server.
@@ -191,6 +193,7 @@ func New(opts Options) *Server {
 	}
 	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore(), eventsEnd: make(chan struct{})}
 	s.audit = openAudit(opts.DataDir, opts.Logger)
+	s.metrics = newRequestMetrics(s.recentRequests(1))
 	s.handler = netguard.Guard(gzipJSON(s.audited(s.routes())), netguard.AllowLocal(s.allowedHosts))
 	// A new opencode sign-in is announced on the event bus (SSE) so the admin
 	// UI can offer to approve it.

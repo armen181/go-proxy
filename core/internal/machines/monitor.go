@@ -2,6 +2,7 @@ package machines
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -16,7 +17,7 @@ type Monitor struct {
 	alertDelay func() time.Duration
 	diskLimit  func() int
 	onUpdate   func(id string, before, after Status)
-	onAlert    func(id, kind, message string)
+	onAlert    func(id, kind, title, message string)
 
 	mu           sync.Mutex
 	next         time.Time
@@ -26,9 +27,10 @@ type Monitor struct {
 }
 
 // NewMonitor builds a monitor over svc. interval returns 0 to pause periodic
-// checks. alertDelay returns 0 to disable offline alerts.
+// checks. alertDelay returns 0 to disable offline alerts. onAlert gets the PC's
+// id, the kind of alert (offline, disk, dsh), and a title and text that name it.
 func NewMonitor(svc *Service, interval, alertDelay func() time.Duration, diskLimit func() int,
-	onUpdate func(string, Status, Status), onAlert func(string, string, string)) *Monitor {
+	onUpdate func(string, Status, Status), onAlert func(id, kind, title, message string)) *Monitor {
 	if interval == nil {
 		interval = func() time.Duration { return 60 * time.Second }
 	}
@@ -63,53 +65,57 @@ func (m *Monitor) LastCheckedAt() time.Time {
 	return m.last
 }
 
-// Run checks the PCs until ctx ends.
+// Run checks the PCs until ctx ends, each round one interval after the last.
+// It looks at the interval every few seconds, so a new one applies at once.
 func (m *Monitor) Run(ctx context.Context) {
 	if m == nil || m.svc == nil {
 		return
 	}
+	last := time.Now()
 	for {
-		wait := m.interval()
+		wait, next := 5*time.Second, time.Time{}
+		if every := m.interval(); every > 0 {
+			next = last.Add(every)
+			wait = min(wait, time.Until(next))
+		}
+		m.mu.Lock()
+		m.next = next
+		m.mu.Unlock()
 		if wait <= 0 {
-			m.mu.Lock()
-			m.next = time.Time{}
-			m.mu.Unlock()
-			wait = 30 * time.Second // re-read the setting soon
-		} else {
-			m.mu.Lock()
-			m.next = time.Now().Add(wait)
-			m.mu.Unlock()
-		}
-		t := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-t.C:
-		}
-		if m.interval() <= 0 {
+			m.runOnce(ctx)
+			last = time.Now()
 			continue
 		}
-		m.runOnce(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
 }
 
 func (m *Monitor) runOnce(ctx context.Context) {
-	views := m.svc.List()
-	for _, v := range views {
+	for _, before := range m.svc.List() {
 		if ctx.Err() != nil {
 			return
 		}
-		before := v.Status
+		if !before.Confirmed {
+			continue // GoProxy may not log in yet
+		}
 		cctx, cancel := context.WithTimeout(ctx, statusTimeout+15*time.Second)
-		after := m.svc.CheckAuto(cctx, v.ID)
+		m.svc.CheckAuto(cctx, before.ID)
 		cancel()
 		if ctx.Err() != nil {
 			return
 		}
-		m.evaluate(v.ID, after)
-		if factsChanged(before, after) && m.onUpdate != nil {
-			m.onUpdate(v.ID, before, after)
+		// The stored view, not the bare check: it also knows the sign-in.
+		after, ok := m.svc.Get(before.ID)
+		if !ok {
+			continue // removed meanwhile
+		}
+		m.evaluate(after)
+		if FactsChanged(before.Status, after.Status) && m.onUpdate != nil {
+			m.onUpdate(after.ID, before.Status, after.Status)
 		}
 	}
 	m.mu.Lock()
@@ -117,8 +123,9 @@ func (m *Monitor) runOnce(ctx context.Context) {
 	m.mu.Unlock()
 }
 
-func (m *Monitor) evaluate(id string, st Status) {
-	now := time.Now()
+// evaluate raises the alerts of one checked PC, each once until it is over.
+func (m *Monitor) evaluate(v View) {
+	id, st, now := v.ID, v.Status, time.Now()
 	delay := m.alertDelay()
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -126,19 +133,21 @@ func (m *Monitor) evaluate(id string, st Status) {
 		m.alerts[id] = map[string]bool{}
 	}
 	alert := m.alerts[id]
-	emit := func(kind, msg string) {
+	emit := func(kind, title, msg string) {
 		if alert[kind] {
 			return
 		}
 		alert[kind] = true
 		if m.onAlert != nil {
-			m.onAlert(id, kind, msg)
+			m.onAlert(id, kind, title, v.Name+" "+msg)
 		}
 	}
 	clear := func(kind string) { delete(alert, kind) }
 
 	if !st.Online {
-		if delay <= 0 {
+		// An unconfirmed or changed key keeps GoProxy out; that says nothing
+		// about the PC being on.
+		if delay <= 0 || !v.Confirmed || (v.PendingKey != nil && v.PendingKey.Changed) {
 			delete(m.offlineSince, id)
 			return
 		}
@@ -148,40 +157,38 @@ func (m *Monitor) evaluate(id string, st Status) {
 			return
 		}
 		if now.Sub(since) >= delay {
-			emit("offline", "PC "+id+" has been offline since "+since.UTC().Format(time.RFC3339))
+			layout := "15:04"
+			if since.Format(time.DateOnly) != now.Format(time.DateOnly) {
+				layout = "Mon 2 Jan 15:04"
+			}
+			emit("offline", "Remote PC offline", fmt.Sprintf("has not answered since %s: %s", since.Format(layout), st.Error))
 		}
 		return
 	}
 	delete(m.offlineSince, id)
 	clear("offline")
 
-	if st.DiskUsedPercent >= m.diskLimit() {
-		emit("disk", "PC "+id+" home disk is "+formatInt(st.DiskUsedPercent)+"% full")
-	} else {
+	if limit := m.diskLimit(); st.DiskUsedPercent >= limit {
+		emit("disk", "Remote PC disk almost full", fmt.Sprintf("has a home disk that is %d%% full", st.DiskUsedPercent))
+	} else if st.DiskUsedPercent < limit-2 {
+		// Not at the limit itself: a disk that moves between 89 and 90 %
+		// would alert again and again.
 		clear("disk")
 	}
 	if st.DSHVersion != "" && st.DSHService == "failed" {
-		emit("dsh", "PC "+id+" DeepSeek Harness service failed")
+		emit("dsh", "DeepSeek Harness stopped", "has a DeepSeek Harness service that failed to start or crashed")
 	} else {
 		clear("dsh")
 	}
 }
 
-func formatInt(n int) string {
-	if n == 0 {
-		return "0"
+// FactsChanged reports whether a status check found something new. The times
+// and the free bytes move on almost every check, and an update makes every
+// open PC page read the PC again.
+func FactsChanged(a, b Status) bool {
+	for _, st := range []*Status{&a, &b} {
+		st.Checked, st.LastUsed, st.DSHLastUsed = time.Time{}, time.Time{}, time.Time{}
+		st.DiskFreeBytes = 0
 	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
-}
-
-func factsChanged(a, b Status) bool {
-	a.Checked, b.Checked = time.Time{}, time.Time{}
-	a.LastUsed, b.LastUsed = time.Time{}, time.Time{}
-	a.DSHLastUsed, b.DSHLastUsed = time.Time{}, time.Time{}
 	return a != b
 }

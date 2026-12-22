@@ -66,7 +66,7 @@ func TestPusherEmitsHistoryAndChannels(t *testing.T) {
 	ps := &config.PushSettings{NtfyURL: srv.URL + "/topic", GotifyURL: srv.URL, GotifyToken: "tok", WebhookURL: srv.URL + "/hook"}
 	settings := func() config.Settings { return config.Settings{Push: ps} }
 	hist := NewHistory(50)
-	p := NewPusher(settings, hist, nil)
+	p := NewPusher(settings, hist, Names{})
 	bus := proxy.NewEventBus()
 	p.bus = bus
 	ch, cancel := bus.Subscribe()
@@ -94,29 +94,5 @@ func TestPusherEmitsHistoryAndChannels(t *testing.T) {
 		}
 	default:
 		t.Fatal("no notification SSE event published")
-	}
-}
-
-func TestPusherMachineOfflineTransition(t *testing.T) {
-	online := true
-	hist := NewHistory(10)
-	p := NewPusher(nil, hist, func(string) bool { return online })
-	ev := proxy.Event{Type: proxy.EventMachineUpdated, MachineID: "pc1"}
-	p.Handle(ev)
-	if len(hist.List(0)) != 0 {
-		t.Fatal("online PC alerted")
-	}
-	online = false
-	p.Handle(ev)
-	p.Handle(ev) // duplicate offline must not spam
-	if list := hist.List(0); len(list) != 1 || list[0].Type != "machine.offline" {
-		t.Fatalf("history = %+v", list)
-	}
-	online = true
-	p.Handle(ev)
-	online = false
-	p.Handle(ev)
-	if list := hist.List(0); len(list) != 2 {
-		t.Fatalf("re-offline history = %+v", list)
 	}
 }

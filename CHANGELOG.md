@@ -15,6 +15,14 @@ full record.
 
 ### Fixed
 - A provider's reply that broke off could reach the client as a complete answer, or as unreadable half events, and complete answers could be marked as broken. GoProxy now follows every stream to its real end, in all formats: before the first text it asks the next account without the client noticing (also for translated requests, Command Code and requests without streaming); after it, the client gets one clean error and retries.
+- Phone notifications come only for what needs you: a rejected key, no account left (once per outage), a long wait, a Remote PC in trouble, an ended PC job, a real failure. They use names, not ids. A Remote PC counts as offline only after the time you set, and never before you confirmed it; both that time and the job notifications have controls in Settings → Phone notifications.
+- Push addresses and tokens are no longer shown by the API or in an export, and an import keeps them.
+- What you type on a Remote PC page stays when the PC updates.
+- The forecast uses the real usage, and the dashboard says when all accounts will be out and until when. Account messages no longer show a wrong "next" time.
+- The session timeline shows the current context, first-token times without pauses, and a realistic saving from compacting. Subagents are marked.
+- Prometheus counters no longer go down while GoProxy runs. They start at 0 with GoProxy.
+- The request log finds accounts, users and sessions by name.
+- Dark mode: readable tags, links, buttons and charts. On a phone, all settings cards are under their headings.
 - Cancel (the "Now" list) ends a request properly: opencode, Claude Code and Codex show "This request was cancelled in GoProxy" and do not send it again. Before, the client got an empty answer, a cut stream or an "out of quota" error with a wait, and tried again.
 - Requests you stop yourself no longer count as failed in Statistics.
 - Stopping or restarting GoProxy no longer loses recent statistics (Docker and `goproxy.sh` could kill it before it had saved), and no longer waits 10 seconds for an open web UI. Answers that are still running after 10 seconds end with "GoProxy is restarting; retry", which clients send again, instead of a broken connection.

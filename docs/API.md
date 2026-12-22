@@ -108,6 +108,27 @@ curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/j
 curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions/<session-id>/resume"
 ```
 
+`GET /api/sessions/{id}/timeline` lists the requests of a session, oldest first
+(context, cache %, first token, pauses), and its totals: `contextEnd` (the
+context of the last step), `totalPausedMs`, `avgFirstTokenMs` and
+`estimatedCompactionSavingMs` (the first-token time spent on input above
+`compactAtTokens`). First-token times leave out the time on hold. A row with
+another `sessionId` belongs to a subagent and is not in the totals.
+
+### Request log
+
+```bash
+# the last 50 requests, newest first
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/requests?n=50"
+# failed requests of one account before a time
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/requests?failed=1&account=Work&before=2026-12-23T10:00:00Z"
+```
+
+Filters: `failed=1`, `model`, `account`, `user`, `session` and `before` (RFC 3339
+or Unix seconds). `account` and `user` take an id or a name; a name in full wins
+over names that only contain the text. `model` and `session` match a part of the
+id, `session` also a part of the session's name. Case does not matter.
+
 ### Failed requests
 
 ```bash
@@ -163,6 +184,32 @@ tunnel in `vpn` shows its `country`. With a country chosen, every exit is in it:
 when NordVPN has no server there, the VPN shows an error instead of using
 another country.
 
+### Phone notifications
+
+GoProxy sends its alerts to ntfy, Gotify or a webhook; an app can read the same
+alerts from `GET /api/events/history` (newest first, at most 50, since the start:
+`{"events": [{type, title, message, severity, time, accountId?, machineId?, sessionId?}]}`,
+`?limit=` for fewer) and from the `notification` event.
+
+`settings.push` in `GET /api/settings` and `GET /api/state` never has the secret
+values. `ntfyUrl` and `webhookUrl` are always empty; `hasNtfyUrl`, `hasWebhookUrl`
+and `hasGotifyToken` say what is set, and `ntfyHost` and `webhookHost` name the
+server (at most the last two parts of its name). `gotifyUrl` is shown without a login.
+
+`PUT /api/settings` merges `push` key by key. A key left out or sent blank keeps
+its value; `null` clears it:
+
+```bash
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"push": {"ntfyUrl": "https://ntfy.sh/<topic>", "webhookUrl": null, "waitMinutes": 15}, "machineAlertMinutes": 10}' \
+  "$BASE/api/settings"
+```
+
+`waitMinutes` is how long a request may be held before the alert (0 = 10, negative
+= off), `skipJobs` keeps finished Remote PC jobs out of the pushes, and
+`machineAlertMinutes` is how long a Remote PC may be offline before the alert
+(default 5, negative = off).
+
 ### Device tokens
 
 A device token expires after 90 days without use (then it answers 401 like a
@@ -195,7 +242,7 @@ device token gets 403 `{"error":"web login required"}`.
 | `/api/machines/{id}?removeKey=1` | DELETE | 403 | forget the PC; `removeKey=1` first removes GoProxy's line from its `authorized_keys` |
 | `/api/machines/{id}/hostkey` | POST | 403 | pin the host key after the user compared it: `{"fingerprint"}` (also used to re-confirm a changed key) |
 | `/api/machines/{id}/install-key` | POST | 403 | log in once with `{"password"}`, install GoProxy's key, check key login |
-| `/api/machines/{id}/check` | POST | 403 | run the status check now and return the result. Body `{"auto": true}` marks the web UI's periodic check (`settings.machineCheckSec`): the status is stored, but no "Checked" entry is added to the PC's activity list |
+| `/api/machines/{id}/check` | POST | 403 | run the status check now and return the result. GoProxy checks every confirmed PC itself every `settings.machineCheckSec` seconds, so an app only needs this for "Check now". Body `{"auto": true}` marks a check nobody asked for: the status is stored, but no "Checked" entry is added to the PC's activity list |
 | `/api/machines/{id}/terminal-ticket` | POST | 403 | get a one-time terminal ticket: `{"password"?, "cols"?, "rows"?}`; the password is needed when the web login's last password entry is over 10 minutes old |
 | `/api/machines/{id}/terminal?ticket=…` | GET (websocket) | ticket only | the PC's login shell; the ticket is the only credential |
 | `/api/machines/{id}/models` | GET | read | every model GoProxy offers, which ones are on for this PC, and its default |
@@ -332,8 +379,13 @@ Event types: `state`, `request.done`, `quota.updated`, `account.state`
 it is benched until a known reset time), `route.changed`,
 `config.changed`, `models.refreshed`, `group.changed`, `all.limited`,
 `cache.blocked`, `opencode.signin.pending` (with `userCode` and `ip`),
-`machine.updated` (with `machineId`) and `machine.job` (with `machineId`,
-`jobId`, and `done`/`ok` on the end). `opencode.signin.pending` goes to web
+`machine.updated` (with `machineId`; read the PC again), `machine.job` (with
+`machineId`, `jobId`, and `done`/`ok` on the end), `machine.alert`,
+`request.active` (with `active`, one entry of `GET /api/requests/active`),
+`session.waiting` (with `sessionId`) and `notification` (with `title`, `message`,
+`severity` and, when known, `accountId`, `machineId` or `sessionId`): a new entry of
+`GET /api/events/history`. For alerts on a phone use only `notification`: the
+others also announce things that need nobody. `opencode.signin.pending` goes to web
 sessions and the operator token only; a device token never receives it. The
 exact payloads are in `x-sse-events` of the OpenAPI document.
 

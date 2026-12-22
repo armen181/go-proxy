@@ -122,6 +122,7 @@ settings.configEncrypted
 settings.lowWrite
 settings.lowWrite.enabled
 settings.lowWrite.memoryMB
+settings.machineAlertMinutes
 settings.machineCheckSec
 settings.notifications
 settings.pollIntervalSec

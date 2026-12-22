@@ -367,9 +367,10 @@
   }
   .set-group[data-grp="conn"] { order: 10; }
   .settings-card[data-sec="set:proxy"] { order: 11; }
-  .settings-card[data-sec="set:opencode"] { order: 12; }
-  .settings-card[data-sec="set:api-tokens-phone-app"] { order: 13; }
-  .settings-card[data-sec="set:screenshots"] { order: 14; }
+  .settings-card[data-sec="set:appearance"] { order: 12; }
+  .settings-card[data-sec="set:opencode"] { order: 13; }
+  .settings-card[data-sec="set:api-tokens-phone-app"] { order: 14; }
+  .settings-card[data-sec="set:screenshots"] { order: 15; }
   .set-group[data-grp="accounts"] { order: 20; }
   .settings-card[data-sec="set:switching"] { order: 21; }
   .settings-card[data-sec="set:global-vpn"] { order: 22; }
@@ -379,15 +380,17 @@
   .set-group[data-grp="storage"] { order: 40; }
   .settings-card[data-sec="set:request-capture"] { order: 41; }
   .settings-card[data-sec="set:low-write-mode-sd-card"] { order: 42; }
-  .settings-card[data-sec="set:backup"] { order: 43; }
-  .settings-card[data-sec="set:log"] { order: 44; }
+  .settings-card[data-sec="set:config-encryption"] { order: 43; }
+  .settings-card[data-sec="set:backup"] { order: 44; }
+  .settings-card[data-sec="set:log"] { order: 45; }
   .set-group[data-grp="advanced"] { order: 50; }
   .settings-card[data-sec="set:startup"] { order: 51; }
   .settings-card[data-sec="set:notifications"] { order: 52; }
-  .settings-card[data-sec="set:vision-bridge"] { order: 53; }
-  .settings-card[data-sec="set:tool-result-aging"] { order: 54; }
-  .settings-card[data-sec="set:observability"] { order: 55; }
-  .settings-card[data-sec="set:core"] { order: 56; }
+  .settings-card[data-sec="set:phone-notifications"] { order: 53; }
+  .settings-card[data-sec="set:vision-bridge"] { order: 54; }
+  .settings-card[data-sec="set:tool-result-aging"] { order: 55; }
+  .settings-card[data-sec="set:observability"] { order: 56; }
+  .settings-card[data-sec="set:core"] { order: 57; }
   .settings-card > h3 { margin: 0; }
   .settings-card > .sec-body { padding: 0 16px 16px; }
   .settings-card:has(> .kill-switch) .kill-switch { min-height: 44px; }

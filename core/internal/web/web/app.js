@@ -399,7 +399,7 @@
     openModal('Notifications', holder, { width: '560px' });
     fetchNotifications().then(function () {
       if (!notifItems.length) {
-        holder.innerHTML = '<div class="dlg-empty">No notifications yet. Alerts for all-limited, waiting sessions, failed requests, PC jobs and offline PCs appear here.</div>';
+        holder.innerHTML = '<div class="dlg-empty">No notifications yet. Here you see when no account can serve, a key is rejected, a session waits long, a request fails, or a Remote PC needs you.</div>';
         return;
       }
       holder.innerHTML = notifItems.map(function (e) {
@@ -1416,7 +1416,8 @@
         '<p>Add your first OpenCode Go or Command Code key, or a provider group, in the Accounts tab.</p></div>';
     }
 
-    html += '<div class="health-total" id="dash-health">' + healthLineHTML(d && d.health5m, 'All providers') + '</div>';
+    html += '<div class="health-total" id="dash-health">' + healthLineHTML(d && d.health5m, 'All providers') + '</div>' +
+      '<div class="health-total" id="dash-forecast">' + poolForecastHTML(d) + '</div>';
 
     // Provider group cards: aggregate quota across member accounts.
     var groups = (d && d.groups) || [];
@@ -1850,6 +1851,13 @@
       '<span class="health-dot" aria-hidden="true"></span><span class="health-text">' + escapeHtml(text) + '</span></div>';
   }
 
+  // poolForecastHTML is the dashboard's line about the whole pool.
+  function poolForecastHTML(d) {
+    var text = FMT.poolOut(d && d.quotaForecast, d && d.accounts);
+    return !text ? '' : '<div class="health-line health-amber" title="From the current pace of every account, its resets and its bench">' +
+      '<span class="health-dot" aria-hidden="true"></span><span class="health-text">' + escapeHtml(text) + '</span></div>';
+  }
+
   function accountSlot(cls, inner) {
     return '<div class="account-slot ' + cls + '"' + (inner ? '' : ' aria-hidden="true"') + '>' +
       (inner || '') + '</div>';
@@ -1976,10 +1984,10 @@
         reset = '<span class="win-reset" data-reset-at="' + escapeHtml(w.resetsAt) + '" title="' +
           escapeHtml(new Date(w.resetsAt).toLocaleString()) + '">' + escapeHtml(FMT.countdown(w.resetsAt)) + '</span>';
       }
-      if (w.fullAt) {
+      var full = FMT.fullAt(w);
+      if (full) {
         reset += ' <span class="win-full" title="At this pace the window reaches 100% at ' +
-          escapeHtml(new Date(w.fullAt).toLocaleString()) + '">\u00b7 full ~' +
-          escapeHtml(new Date(w.fullAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) + '</span>';
+          escapeHtml(new Date(w.fullAt).toLocaleString()) + '">\u00b7 full ~' + escapeHtml(full) + '</span>';
       }
       return '<div class="win-row"><div class="win-head"><span class="win-label">' + escapeHtml(w.label) +
         '</span><span class="win-val">' + escapeHtml(val) + amt + '</span></div>' +
@@ -2181,7 +2189,7 @@
       });
     });
     var openLog = $('[data-action="open-log"]');
-    if (openLog) openLog.addEventListener('click', function () { openRequestLog(); });
+    if (openLog) openLog.addEventListener('click', function () { openRequestLog('Request log'); });
     // Group-card click / "open" → show the member providers popup.
     $$('#view .group-card').forEach(function (card) {
       card.addEventListener('click', function (e) {
@@ -2263,6 +2271,11 @@
     if (dh) {
       var dhh = healthLineHTML(d && d.health5m, 'All providers');
       if (dh._fp !== dhh) { dh._fp = dhh; dh.innerHTML = dhh; }
+    }
+    var df = $('#dash-forecast', viewEl);
+    if (df) {
+      var dfh = poolForecastHTML(d);
+      if (df._fp !== dfh) { df._fp = dfh; df.innerHTML = dfh; }
     }
     var grid = $('.account-grid', viewEl);
     var accs = (d && d.accounts) || [];
@@ -2588,9 +2601,10 @@
   // Remote PCs (#machines and #machines/<id>): Linux and macOS computers
   // GoProxy reaches over SSH. The API is core/internal/admin/machines.go.
   // ------------------------------------------------------------------
-  // mach.lastCheck is the time of the last status check of any kind; the
-  // periodic check (settings.machineCheckSec) counts from it.
-  var mach = { list: null, publicKey: '', timer: null, inflight: false, pageBusy: false, lastCheck: 0,
+  // mach.lastRead is when the open view last read its PCs again; the periodic
+  // read (settings.machineCheckSec) counts from it. mach.stale marks a PC page
+  // with changes that wait to be drawn until the owner stops typing.
+  var mach = { list: null, publicKey: '', timer: null, inflight: false, lastRead: 0, stale: false,
     page: null, job: null, jobTimer: null, revealed: null, usage: null, models: null };
 
   function machineIdFromHash() {
@@ -2800,10 +2814,62 @@
     return loadMachines().then(paintMachinesList).catch(function () {});
   }
 
-  // checkMachine runs one status check. auto marks the periodic re-check,
+  // refreshMachinePage reads the open PC again. redraw says that more than its
+  // status may have changed. While the owner types, only the status parts are
+  // drawn; the rest follows with the next read.
+  function refreshMachinePage(id, redraw) {
+    return api.get(machinePath(id), { quiet: true }).then(function (res) {
+      if (CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id || !mach.page || mach.page.id !== id) return;
+      mach.stale = mach.stale || redraw;
+      if (mach.stale && !machineTyping()) {
+        mach.page = { id: id, machine: res.machine, activity: res.activity || [] };
+        paintMachinePage();
+        return;
+      }
+      // The buttons on the page hold this machine object: update it in place.
+      mach.page.machine.status = res.machine.status;
+      paintMachineStatus();
+    }).catch(function () {});
+  }
+
+  // machineTyping is true while a text field or list of the PC page has the focus.
+  function machineTyping() {
+    var ae = document.activeElement;
+    return !!(ae && ae.closest('#mach-page') && (ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA' ||
+      (ae.tagName === 'INPUT' && ae.type !== 'checkbox' && ae.type !== 'radio')));
+  }
+
+  // keepEdits remembers the unsaved fields below root and returns a function
+  // that puts them back after a redraw. Models and the wait for the first
+  // answer keep their own nodes.
+  function keepEdits(root) {
+    function each(fn) {
+      $$('input, textarea', root).forEach(function (f) {
+        if (f.closest('#mach-models, .mach-wait-node')) return;
+        var tick = f.type === 'checkbox' || f.type === 'radio';
+        fn(f, f.id || f.className + '|' + (tick ? f.value : f.name), tick);
+      });
+    }
+    var edits = {}, any = false;
+    each(function (f, key, tick) {
+      if (tick ? f.checked !== f.defaultChecked : f.value !== f.defaultValue) {
+        edits[key] = tick ? f.checked : f.value;
+        any = true;
+      }
+    });
+    return function () {
+      if (!any) return;
+      each(function (f, key, tick) {
+        if (!(key in edits) || (tick ? f.checked : f.value) === edits[key]) return;
+        if (tick) f.checked = edits[key]; else f.value = edits[key];
+        f.dispatchEvent(new Event('change', { bubbles: true })); // what depends on it follows
+      });
+    };
+  }
+
+  // checkMachine runs one status check. auto marks a check nobody asked for,
   // which the API stores without an activity entry; a manual check does add one.
   function checkMachine(id, auto) {
-    mach.lastCheck = Date.now();
     return api.post(machinePath(id, '/check'), auto ? { auto: true } : {}).then(function (res) {
       return (res && res.status) || {};
     });
@@ -2822,17 +2888,23 @@
     });
   }
 
-  // checkAllMachines re-checks every confirmed PC in turn (one at a time).
-  function checkAllMachines() {
-    if (mach.inflight || !mach.list) return;
-    var ids = mach.list.filter(function (v) { return !machineNeedsKey(v); }).map(function (v) { return v.id; });
+  // checkStaleMachines checks, one at a time, the PCs the daemon has no recent
+  // status of (just added, or GoProxy just started). It checks the others
+  // itself, also with no browser open.
+  function checkStaleMachines(list) {
+    var sec = machineCheckSec();
+    if (mach.inflight || sec <= 0) return;
+    var ids = list.filter(function (v) {
+      var at = Date.parse((v.status || {}).checked || '');
+      return !machineNeedsKey(v) && !(Date.now() - at < 2 * sec * 1000);
+    }).map(function (v) { return v.id; });
     if (!ids.length) return;
     mach.inflight = true;
     ids.reduce(function (p, id) {
       return p.then(function () { return checkMachine(id, true).catch(function () {}); });
     }, Promise.resolve()).then(function () {
       mach.inflight = false;
-      return reloadMachineView();
+      return readMachineView();
     });
   }
 
@@ -2844,17 +2916,13 @@
     return (typeof v === 'number' && isFinite(v) && v >= 0) ? v : 60;
   }
 
-  // autoCheckPage re-checks the open PC and updates only its status parts
-  // (paintMachineStatus); the typed text, job log, Models and terminal stay.
-  function autoCheckPage(id) {
-    if (mach.pageBusy) return;
-    mach.pageBusy = true;
-    checkMachine(id, true).then(function (st) {
-      mach.pageBusy = false;
-      if (!mach.page || mach.page.id !== id || CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id) return;
-      mach.page.machine.status = st;
-      paintMachineStatus();
-    }).catch(function () { mach.pageBusy = false; });
+  // readMachineView reads the open list or PC again, without checking a PC.
+  function readMachineView() {
+    if (CURRENT_VIEW !== 'machines') return Promise.resolve();
+    mach.lastRead = Date.now();
+    var id = machineIdFromHash();
+    if (id) return refreshMachinePage(id, false);
+    return loadMachines().then(paintMachinesList).catch(function () {});
   }
 
   function stopMachinesTimer() {
@@ -2862,9 +2930,9 @@
   }
 
   // One 1 s ticker runs while a Remote PCs view is open (the list or a PC
-  // page). It checks when the settings interval has passed since the last
-  // check, and never while the tab is hidden, so a changed interval applies
-  // without a reload. Leaving the view stops it (renderView).
+  // page). It reads the PCs again when the settings interval has passed, and
+  // never while the tab is hidden, so a changed interval applies without a
+  // reload. Leaving the view stops it (renderView).
   function startMachinesTimer() {
     if (mach.timer) return;
     mach.timer = setInterval(machineAutoTick, 1000);
@@ -2873,16 +2941,13 @@
   function machineAutoTick() {
     if (CURRENT_VIEW !== 'machines' || document.hidden) return;
     var sec = machineCheckSec();
-    if (sec <= 0) return;
-    if (Date.now() - mach.lastCheck < sec * 1000) return;
-    var id = machineIdFromHash();
-    if (id) autoCheckPage(id);
-    else checkAllMachines();
+    if (sec <= 0 || Date.now() - mach.lastRead < sec * 1000) return;
+    readMachineView();
   }
 
   document.addEventListener('visibilitychange', function () {
     if (document.hidden || CURRENT_VIEW !== 'machines') return;
-    machineAutoTick(); // only when the interval has passed since the last check
+    machineAutoTick(); // only when the interval has passed since the last read
   });
 
   function renderMachinesView() {
@@ -2896,9 +2961,10 @@
     $('#mach-add', viewEl).addEventListener('click', openAddMachine);
     var firstLoad = !mach.timer;
     startMachinesTimer();
+    mach.lastRead = Date.now();
     loadMachines().then(function () {
       paintMachinesList();
-      if (firstLoad && machineCheckSec() > 0) checkAllMachines();
+      if (firstLoad) checkStaleMachines(mach.list);
     }).catch(function () {
       var el = $('#mach-body', viewEl);
       if (el && !mach.list) el.innerHTML = '<div class="error-state"><p>Could not load Remote PCs. Check the connection and try again.</p></div>';
@@ -2908,12 +2974,17 @@
   // ---- PC page ----
 
   function renderMachinePage(id) {
+    var firstLoad = !mach.timer;
     startMachinesTimer();
     mach.revealed = null;
     mach.usage = null;
     viewEl.innerHTML = '<div class="machine-back"><a href="#/machines" class="btn btn-ghost btn-sm">&larr; Remote PCs</a></div>' +
       '<div id="mach-page"><div class="setting-sub">Loading…</div></div>';
-    loadMachinePage(id).then(paintMachinePage).catch(function (e) {
+    mach.lastRead = Date.now();
+    loadMachinePage(id).then(function (p) {
+      paintMachinePage();
+      if (firstLoad) checkStaleMachines([p.machine]);
+    }).catch(function (e) {
       var el = $('#mach-page', viewEl);
       if (el) el.innerHTML = '<div class="error-state"><p>' + escapeHtml(machineErrText(e, 'Could not load this PC.')) + '</p></div>';
     });
@@ -2986,7 +3057,9 @@
     // section, whose node is put back below.
     var focused = mach.models && mach.models.node.contains(document.activeElement) ? document.activeElement :
       (mach.wait && mach.wait.node.contains(document.activeElement) ? document.activeElement : null);
+    var putBack = keepEdits(el);
     el.innerHTML = html;
+    mach.stale = false;
     var actList = $('.machine-activity', el);
     if (actList) actList.addEventListener('click', function (e) {
       var pre = e.target.closest && e.target.closest('.mcp-detail');
@@ -3011,6 +3084,7 @@
     if (to) to.addEventListener('click', function () { termOpen(v); });
     discloseSections(el, 'pc', {});
     wireMachineSections(v, el);
+    putBack();
     if (!mach.usage || mach.usage.machineId !== v.id) loadMachineUsage(v);
   }
 
@@ -3031,7 +3105,7 @@
   }
 
   // paintMachineStatus repaints only the status parts of the open PC page
-  // after an automatic check: the facts, the note, the web UI link and state,
+  // after a periodic read: the facts, the note, the web UI link and state,
   // and the Web UI controls' enabled state. Typed text, the job log, Models
   // and the terminal are not touched.
   function paintMachineStatus() {
@@ -4711,7 +4785,13 @@
     stepDetails();
   }
 
-  state.onMachine = function () { reloadMachineView(); };
+  // The event names the PC: a PC page follows only its own.
+  state.onMachine = function (ev) {
+    if (CURRENT_VIEW !== 'machines') return;
+    var id = machineIdFromHash();
+    if (!id) reloadMachineView();
+    else if (!ev || !ev.machineId || ev.machineId === id) refreshMachinePage(id, true);
+  };
   state.onMachineJob = function (ev) {
     if (ev && mach.job && ev.jobId === mach.job.jobId) followJob();
   };
@@ -6787,21 +6867,22 @@
     // 4. Notifications
     html += settingsCard('Notifications', 'clock', settingsSwitchRow('set-notifications', 'Desktop notifications', 'Web UI shows in-app toasts; this controls the desktop app.', s.notifications));
     var push = s.push || {};
+    var alertMin = (typeof s.machineAlertMinutes === 'number') ? s.machineAlertMinutes : 5;
     html += settingsCard('Phone notifications', 'bell',
-      '<div class="setting-row"><div class="setting-label">ntfy URL' +
-      '<span class="setting-sub">Topic URL, e.g. https://ntfy.sh/your-private-topic</span></div>' +
-      '<div class="setting-control"><input class="field-input" id="set-push-ntfy" placeholder="https://ntfy.sh/topic" value="' + escapeHtml(push.ntfyUrl || '') + '"></div></div>' +
-      '<div class="setting-row"><div class="setting-label">Gotify URL</div>' +
-      '<div class="setting-control"><input class="field-input" id="set-push-gotify" placeholder="https://gotify.example" value="' + escapeHtml(push.gotifyUrl || '') + '"></div></div>' +
-      '<div class="setting-row"><div class="setting-label">Gotify token' +
-      '<span class="setting-sub">' + (push.hasGotifyToken ? 'A token is saved; leave blank to keep it.' : 'Application token.') + '</span></div>' +
-      '<div class="setting-control"><input class="field-input" id="set-push-gotify-token" type="password" autocomplete="off" placeholder="' + (push.hasGotifyToken ? 'saved' : 'token') + '" value=""></div></div>' +
-      '<div class="setting-row"><div class="setting-label">Webhook URL' +
-      '<span class="setting-sub">Receives a JSON event on every alert.</span></div>' +
-      '<div class="setting-control"><input class="field-input" id="set-push-webhook" placeholder="https://example/hook" value="' + escapeHtml(push.webhookUrl || '') + '"></div></div>' +
-      '<div class="setting-row"><div class="setting-label">Session waiting alert after (min)' +
-      '<span class="setting-sub">0 = 10 minutes; -1 turns the waiting alert off.</span></div>' +
-      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-push-wait" value="' + escapeHtml(String(push.waitMinutes || 0)) + '"></div></div>' +
+      '<div class="setting-note">For what needs you: no account can serve, a rejected key, a waiting session, a Remote PC in trouble. The bell at the top lists the same alerts.</div>' +
+      pushSecretRow('set-push-ntfy', 'ntfy topic URL', 'Anyone who knows it can read these notifications.', push.hasNtfyUrl, push.ntfyHost, 'https://ntfy.sh/topic') +
+      '<div class="setting-row setting-row-stack"><div class="setting-label">Gotify URL</div>' +
+      '<div class="setting-control push-secret"><input class="field-input" id="set-push-gotify" placeholder="https://gotify.example" value="' + escapeHtml(push.gotifyUrl || '') + '"></div></div>' +
+      pushSecretRow('set-push-gotify-token', 'Gotify token', 'Application token.', push.hasGotifyToken, '', 'token') +
+      pushSecretRow('set-push-webhook', 'Webhook URL', 'Gets every alert as JSON.', push.hasWebhookUrl, push.webhookHost, 'https://example/hook') +
+      '<div class="setting-row"><div class="setting-label">Tell me when a session waits longer than</div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-push-wait" aria-label="Tell me when a session waits longer than">' +
+      alertMinuteOptions(push.waitMinutes || 10) + '</select></div></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Tell me when a Remote PC is offline longer than' +
+      '<span class="setting-sub">Needs "Check Remote PCs" on.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-push-offline" aria-label="Tell me when a Remote PC is offline longer than">' +
+      alertMinuteOptions(alertMin) + '</select></div></div></div>' +
+      settingsSwitchRow('set-push-jobs', 'Tell me when a Remote PC job ends', 'Off: only the bell lists it.', !push.skipJobs) +
       '<div class="setting-row"><div class="setting-label"></div><div class="setting-control">' +
       '<button class="btn btn-primary btn-sm" id="set-push-save">Save notifications</button></div></div>');
 
@@ -6963,7 +7044,7 @@
     html += '<h3 class=\"set-group\" data-grp="ai">AI access and PCs</h3>';
     html += settingsCard('Remote PCs', 'network', '<div class="setting-row">' +
       '<div class="setting-label">Check Remote PCs' +
-      '<span class="setting-sub">How often the open Remote PC pages refresh their status. Checks run only while the tab is visible.</span></div>' +
+      '<span class="setting-sub">How often GoProxy checks your PCs, also with no browser open. Off also turns the PC alerts off.</span></div>' +
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-machine-check">' +
       machineCheckOptions(mcSec) + '</select></div></div></div>' +
       settingsSwitchRow('set-allow-tailscale', 'Allow Tailscale peers',
@@ -7578,6 +7659,28 @@
     return choices;
   }
 
+  // pushSecretRow is a push address or token. GoProxy never sends the saved
+  // value back: the empty field says that there is one, and Remove clears it.
+  function pushSecretRow(id, label, sub, saved, host, placeholder) {
+    return '<div class="setting-row setting-row-stack"><div class="setting-label">' + escapeHtml(label) +
+      '<span class="setting-sub">' + escapeHtml(sub + (saved ? ' Leave empty to keep the saved one.' : '')) + '</span></div>' +
+      '<div class="setting-control push-secret"><input class="field-input" id="' + id + '" type="' + (id === 'set-push-gotify-token' ? 'password' : 'text') + '" autocomplete="off" aria-label="' + escapeHtml(label) +
+      '" placeholder="' + escapeHtml(saved ? 'saved' + (host ? ' (' + host + ')' : '') : placeholder) + '" value="">' +
+      (saved ? '<button type="button" class="btn btn-secondary btn-sm" data-push-remove="' + id + '">Remove</button>' : '') + '</div></div>';
+  }
+
+  // alertMinuteOptions are the choices of an alert's delay (-1 is off). A value
+  // set through the API that is not in the list is added.
+  function alertMinuteOptions(current) {
+    var cur = current < 0 ? -1 : current;
+    var mins = [1, 2, 5, 10, 15, 30, 60];
+    if (cur > 0 && mins.indexOf(cur) < 0) mins = mins.concat(cur).sort(function (a, b) { return a - b; });
+    return [-1].concat(mins).map(function (m) {
+      return '<option value="' + m + '"' + (m === cur ? ' selected' : '') + '>' +
+        (m < 0 ? 'Off' : m === 1 ? '1 minute' : m === 60 ? '1 hour' : m + ' minutes') + '</option>';
+    }).join('');
+  }
+
   function onOff(on) { return on ? 'On' : 'Off'; }
 
   // machineCheckOptions renders the "Check Remote PCs" choices. A value set
@@ -8073,16 +8176,33 @@
     // --- phone notifications ---
     var pushSave = $('#set-push-save');
     if (pushSave) pushSave.addEventListener('click', function () {
-      var wait = parseInt($('#set-push-wait').value, 10);
-      if (isNaN(wait)) wait = 0;
-      var patch = { push: {
-        ntfyUrl: $('#set-push-ntfy').value.trim(),
-        gotifyUrl: $('#set-push-gotify').value.trim(),
-        gotifyToken: $('#set-push-gotify-token').value,
-        webhookUrl: $('#set-push-webhook').value.trim(),
-        waitMinutes: wait
-      } };
-      saveSettings(patch);
+      // A secret left empty keeps the saved one; null removes it.
+      function secret(id) {
+        var el = $('#' + id);
+        return el.getAttribute('data-removed') ? null : el.value.trim();
+      }
+      var gotify = $('#set-push-gotify').value.trim();
+      saveSettings({
+        push: {
+          ntfyUrl: secret('set-push-ntfy'),
+          gotifyUrl: gotify || null,
+          gotifyToken: gotify ? secret('set-push-gotify-token') : null, // no server, no token
+          webhookUrl: secret('set-push-webhook'),
+          waitMinutes: Number($('#set-push-wait').value),
+          skipJobs: !$('#set-push-jobs').checked
+        },
+        machineAlertMinutes: Number($('#set-push-offline').value)
+      });
+    });
+    $$('[data-push-remove]', viewEl).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var el = $('#' + b.getAttribute('data-push-remove'));
+        el.value = '';
+        el.placeholder = 'removed when you save';
+        el.setAttribute('data-removed', '1');
+        el.addEventListener('input', function () { el.removeAttribute('data-removed'); }, { once: true });
+        b.disabled = true;
+      });
     });
 
     // --- theme toggle ---
@@ -10458,14 +10578,18 @@
         '<span><strong>Context now</strong> ' + FMT.compact(res.contextEnd || 0) + ' tokens</span>' +
         '<span><strong>Pauses</strong> ' + FMT.latency(res.totalPausedMs || 0) + '</span>' +
         '<span><strong>Avg first token</strong> ' + FMT.latency(res.avgFirstTokenMs || 0) + '</span>' +
-        '<span><strong>Compacting would save</strong> ~' + ((res.estimatedCompactionSavingMs || 0) / 1000).toFixed(1) + ' s</span></div>';
+        (res.estimatedCompactionSavingMs > 0 ? '<span title="First-token time spent on the tokens above that size, at 13 s per 100K">' +
+          '<strong>Compacting at ' + FMT.compact(res.compactAtTokens) + ' would save</strong> ~' +
+          FMT.latency(res.estimatedCompactionSavingMs) + '</span>' : '') + '</div>';
       if (!pts.length) {
         holder.innerHTML = summary + '<div class="dlg-empty">No requests recorded for this session.</div>';
         return;
       }
       var rows = pts.map(function (pt) {
+        // A subagent has its own context and is not in the numbers above.
+        var sub = pt.sessionId !== sessionId ? ' <span class="badge badge-grey">subagent</span>' : '';
         return '<tr><td>' + escapeHtml(new Date(pt.time).toLocaleTimeString()) + '</td>' +
-          '<td>' + escapeHtml(state.bareModel(pt.model || '')) + '</td>' +
+          '<td>' + escapeHtml(state.bareModel(pt.model || '')) + sub + '</td>' +
           '<td class="num">' + FMT.compact(pt.contextTokens || pt.inputTokens || 0) + '</td>' +
           '<td class="num">' + Math.round(pt.cachePercent || 0) + '%</td>' +
           '<td class="num">' + FMT.latency(pt.firstTokenMs || 0) + '</td>' +
@@ -10483,17 +10607,23 @@
   }
 
   // openRequestLog fetches the last 200 requests and renders them in a dialog,
-  // openRequestLog fetches the last 200 requests and renders them in a dialog,
   // optionally filtered by filterFn.
   function openRequestLog(title, filterFn, emptyMsg) {
     var holder = document.createElement('div');
+    var pick = function (id, label, all, list) {
+      return '<select class="field-select" id="' + id + '" aria-label="' + label + '"><option value="">' + all + '</option>' +
+        (list || []).map(function (x) {
+          return '<option value="' + escapeHtml(x.id) + '">' + escapeHtml(x.name || x.id) + '</option>';
+        }).join('') + '</select>';
+    };
+    var data = state.data || {};
     holder.innerHTML = '<div class="log-filters">' +
       '<label><input type="checkbox" id="rl-failed"> Failed only</label>' +
-      '<input class="field-input" id="rl-model" placeholder="Model">' +
-      '<input class="field-input" id="rl-account" placeholder="Account">' +
-      '<input class="field-input" id="rl-session" placeholder="Session">' +
-      '<input class="field-input" id="rl-user" placeholder="User">' +
-      '<input class="field-input" id="rl-before" type="datetime-local" title="Before">' +
+      '<input class="field-input" id="rl-model" placeholder="Model" aria-label="Model">' +
+      pick('rl-account', 'Account', 'All accounts', data.accounts) +
+      '<input class="field-input" id="rl-session" placeholder="Session name or id" aria-label="Session name or id">' +
+      pick('rl-user', 'User', 'All users', data.users) +
+      '<label>Before <input class="field-input" id="rl-before" type="datetime-local"></label>' +
       '</div><div class="log-results"><div class="dlg-empty">Loading\u2026</div></div>';
     openModal(title, holder, { width: '760px' });
     var results = $('.log-results', holder);
@@ -10502,11 +10632,11 @@
       if ($('#rl-failed', holder).checked) q.failed = '1';
       var model = $('#rl-model', holder).value.trim();
       if (model) q.model = model;
-      var acct = $('#rl-account', holder).value.trim();
+      var acct = $('#rl-account', holder).value;
       if (acct) q.account = acct;
       var session = $('#rl-session', holder).value.trim();
       if (session) q.session = session;
-      var user = $('#rl-user', holder).value.trim();
+      var user = $('#rl-user', holder).value;
       if (user) q.user = user;
       var before = $('#rl-before', holder).value;
       if (before) q.before = new Date(before).toISOString();
@@ -10525,7 +10655,7 @@
           escapeHtml((e && e.message) || 'error') + '</div>';
       });
     };
-    holder.querySelectorAll('input').forEach(function (inp) {
+    holder.querySelectorAll('input, select').forEach(function (inp) {
       inp.addEventListener('change', fetchLog);
     });
     fetchLog();

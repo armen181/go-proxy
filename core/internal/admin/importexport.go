@@ -191,7 +191,7 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 
 // mergeImported fills the blank secrets and omitted sections of an imported
 // document from the current config. A sanitized export omits the proxy token,
-// the global VPN password, account keys (keys=0), VPN profiles and
+// the push secrets, the global VPN password, account keys (keys=0), VPN profiles and
 // passwords (keys=0), user token hashes, device API tokens and admin
 // credentials; importing such a document must not wipe them. A value the
 // document does provide always wins. replaceAdminAuth controls whether the
@@ -202,6 +202,14 @@ func mergeImported(cur, in *config.Config, replaceAdminAuth bool) *config.Config
 	}
 	if in.Settings.ProxyToken == "" {
 		in.Settings.ProxyToken = cur.Settings.ProxyToken
+	}
+	if cur.Settings.Push != nil {
+		if in.Settings.Push == nil {
+			p := *cur.Settings.Push
+			in.Settings.Push = &p
+		} else {
+			keepPushSecrets(cur.Settings.Push, in.Settings.Push, func(string) bool { return false })
+		}
 	}
 	if cur.Settings.GlobalVPN != nil {
 		if in.Settings.GlobalVPN == nil {

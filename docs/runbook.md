@@ -245,7 +245,7 @@ and connect with `?ticket=`. Tokens in the URL are not accepted.
 | `/api/settings` | settings (patch semantics; `lowWrite` is section 4b) |
 | `/api/cache-guard`, `/api/cache-guard/{id}` | cache guard |
 | `/api/sessions`, `/api/sessions/defaults`, `/api/sessions/{id}` | sessions, pause defaults, per-session pause |
-| `/api/requests`, `/api/requests/{id}` | request log |
+| `/api/requests`, `/api/requests/{id}` | request log; the filters `account` and `user` take a name or an id |
 | `/api/audit` | history of changes: who, what, when (`audit.log` in the data folder; at most 1 MB and one year; names, never values) |
 | `/api/users`, `/api/users/{id}` | API users (proxy keys) |
 | `/api/users/{id}/console-revoke` | revoke opencode sign-in tokens (web login only) |
@@ -258,7 +258,7 @@ and connect with `?ticket=`. Tokens in the URL are not accepted.
 | `/api/stats`, `/api/stats/timeseries`, `/api/stats/series`, `/api/stats/failed`, `/api/stats/providers`, `/api/stats/providers/requests` | statistics |
 | `/api/actions/recheck`, `/api/actions/refresh-models`, `/api/actions/refresh-catalog`, `/api/actions/pause`, `/api/actions/resume`, `/api/actions/clear-errors`, `/api/actions/aging/purge` | actions |
 | `/api/export/config`, `/api/import/config`, `/api/export/requests`, `/api/export/bodies`, `/api/export/stats.json` | export and import. Import needs a web login (device tokens get 403); `export/config?keys=1` and `state?showKeys=1` need a web login with the admin password entered in the last 10 minutes (or the operator token). Exports leave out remote PCs, GoProxy's SSH key and opencode sign-ins; an import keeps the ones this GoProxy already has. |
-| `/api/vpn/status`, `/api/vpn/countries`, `/api/metrics` | VPN status, NordVPN's countries (the Global VPN's exit country), metrics |
+| `/api/vpn/status`, `/api/vpn/countries`, `/api/metrics` | VPN status, NordVPN's countries (the Global VPN's exit country), metrics for Prometheus (counters start at 0 with GoProxy and only go up; read them with `rate()` or `increase()`) |
 | `/api/logs?n=500` | newest daemon log lines (1 to 5000). Web login or operator token; device tokens get 403 |
 | `/api/openapi.json` | OpenAPI description (no auth) |
 
@@ -301,13 +301,16 @@ Only Linux and macOS are supported for now; Windows will follow.
 4. The PC shows **Online** when its status check succeeds. A status check reads
    the OS, the architecture, the OS version and the installed opencode version.
    A version outside the tested 2.5.x line gets an "untested version" badge.
-5. **How often the PCs are checked.** Settings → **Check Remote PCs** sets the
-   automatic check for the Remote PCs list and for an open PC page: Off, every
+5. **How often the PCs are checked.** Settings → **Check Remote PCs** sets how
+   often GoProxy checks every confirmed PC, also with no browser open: Off, every
    30 seconds, every minute (default), 2, 5 or 15 minutes. The setting is
-   `settings.machineCheckSec` in the API: `0` means never (only **Check now**),
-   otherwise 15 to 3600 seconds. Checks run only while the tab is visible; when
-   it becomes visible again, a check runs only if the interval has passed. An
-   automatic check does not add an entry to the PC's activity list.
+   `settings.machineCheckSec` in the API: `0` means never (only **Check now**, and
+   no PC alerts), otherwise 15 to 3600 seconds. The web UI shows the results: it
+   reads them at the same interval while the tab is visible, and at once when
+   something about a PC changed. It checks a PC itself only when there is no
+   recent result, for example right after GoProxy started. What you are typing on
+   a PC page stays when the page updates. An automatic check does not add an entry
+   to the PC's activity list.
 6. **Open web UI.** The blue **Open web UI** button (in the list, next to
    **Open terminal**, and in the PC page's Overview) opens the PC's web UI in a
    new tab. It is disabled, with the reason as its tooltip, until the PC is
@@ -830,6 +833,32 @@ was sent (`sentAt`), not at the time it arrived.
 `goproxy.sh stop` and `docker/compose.yaml` wait 30 seconds before they kill the
 daemon. A container started before this setting existed gets it at the next
 `docker/goproxy-docker.sh up`.
+
+## 4a6. Notifications
+
+The bell in the web UI lists the last 50 alerts since the start
+(`GET /api/events/history`). With a channel set in **Settings → Phone
+notifications** (ntfy, Gotify or a webhook) each of them is also sent there. An
+alert is something to act on or to wait for:
+
+| Alert | When |
+|---|---|
+| Account key rejected | the provider does not accept an account's key |
+| All accounts limited | no account can serve; once, until an account serves again, with the time it goes on |
+| Session waiting | a request is held for peak hours or quota longer than the time set in the card (default 10 minutes) |
+| Request failed after failover | a request failed on more than one try. A request you stopped and a usage limit do not count |
+| Remote PC offline | a PC has not answered the automatic check for the time set in the card (`settings.machineAlertMinutes`, default 5 minutes). Only the automatic check decides this. A PC whose host key is not confirmed, or has changed, is never reported as offline |
+| Remote PC disk almost full | the home disk is 90 % full |
+| DeepSeek Harness stopped | its service failed on a PC |
+| Remote PC job done / failed | a job on a PC page ended. A switch in the card keeps these in the bell only |
+| Session stopped (cache guard) | the cache guard stopped a session |
+
+One account on the bench is not an alert: GoProxy moves to the next one.
+
+The ntfy topic URL, the webhook URL and the Gotify token are secrets: who has one
+can read or send the notifications. The web UI, the API and an export never show a
+saved one. In Settings leave the field empty to keep it, or press **Remove** and
+save. An import of an export keeps the ones that are saved.
 
 ## 4b. Low-write mode and the daemon log
 

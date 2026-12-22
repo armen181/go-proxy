@@ -13,6 +13,22 @@
   ],
   "components": {
     "schemas": {
+      "PushSettings": {
+        "type": "object",
+        "description": "Phone notification settings without their secrets (also settings.push of GET /api/state)",
+        "properties": {
+          "ntfyUrl": {"type": "string", "description": "Always empty; see hasNtfyUrl"},
+          "hasNtfyUrl": {"type": "boolean"},
+          "ntfyHost": {"type": "string", "description": "The server's name, at most its last two parts"},
+          "gotifyUrl": {"type": "string", "description": "Server address, without a login"},
+          "hasGotifyToken": {"type": "boolean"},
+          "webhookUrl": {"type": "string", "description": "Always empty; see hasWebhookUrl"},
+          "hasWebhookUrl": {"type": "boolean"},
+          "webhookHost": {"type": "string", "description": "The server's name, at most its last two parts"},
+          "waitMinutes": {"type": "integer", "description": "Alert when a request has been held this long: 0 = 10 minutes, negative = off"},
+          "skipJobs": {"type": "boolean", "description": "No push when a Remote PC job ends"}
+        }
+      },
       "RefreshProviderResult": {
         "type": "object",
         "properties": {
@@ -2416,7 +2432,7 @@
     "/api/events/history": {
       "get": {
         "summary": "Notification history for the web bell",
-        "description": "Newest notification entries (max 50): all-limited, waiting sessions, cache guard, failed requests after failover, Remote PC jobs and offline PCs. No prompts or credentials.",
+        "description": "Newest notification entries (max 50): rejected keys, all accounts limited, waiting sessions, cache guard, failed requests after failover, Remote PC jobs and Remote PC alerts. No prompts or credentials.",
         "tags": ["events"],
         "operationId": "get_api_events_history",
         "security": [{"bearerAuth": []}],
@@ -3313,6 +3329,7 @@
     "/api/metrics": {
       "get": {
         "summary": "Prometheus metrics",
+        "description": "The *_total series and the histograms count the requests since GoProxy started and only go up while it runs. goproxy_first_token_ms leaves out the time on hold. The account label is the account's name, with the id added when two accounts have the same name.",
         "tags": [
           "export"
         ],
@@ -3445,6 +3462,7 @@
     "/api/requests": {
       "get": {
         "summary": "Recent request records",
+        "description": "Newest first. With a filter, n counts the requests that match.",
         "tags": [
           "requests"
         ],
@@ -3457,6 +3475,60 @@
             "required": false,
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "name": "failed",
+            "in": "query",
+            "description": "Set to 1 for failed requests only",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "description": "A part of the model id, in any case",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "account",
+            "in": "query",
+            "description": "Account id or name, in any case. A name in full wins over names that only contain the text",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "description": "API user id or name, matched like account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "description": "A part of the session id or of its name, in any case",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only requests before this time: RFC 3339 or Unix seconds",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -4055,12 +4127,59 @@
     "/api/sessions/{id}/timeline": {
       "get": {
         "summary": "Per-session request timeline",
-        "description": "Context growth, cache %, first-token time, pauses, context-guard cuts and the estimated first-token time earlier compaction would save.",
+        "description": "The requests of a session and of its subagents, oldest first: context, cache %, first-token time, pauses and context-guard cuts. The totals count the session's own requests only.",
         "tags": ["sessions"],
         "operationId": "get_api_sessions_timeline",
         "security": [{"bearerAuth": []}],
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
-        "responses": {"200": {"description": "Timeline."}, "404": {"description": "Unknown session"}}
+        "responses": {
+          "200": {
+            "description": "Timeline.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "session": {"type": "object", "description": "The session as in GET /api/sessions"},
+                    "timeline": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "time": {"type": "string", "format": "date-time"},
+                          "model": {"type": "string"},
+                          "accountId": {"type": "string"},
+                          "userId": {"type": "string"},
+                          "sessionId": {"type": "string", "description": "Another id than the asked one: a request of a subagent"},
+                          "status": {"type": "integer"},
+                          "inputTokens": {"type": "integer"},
+                          "cachedTokens": {"type": "integer"},
+                          "outputTokens": {"type": "integer"},
+                          "contextTokens": {"type": "integer", "description": "Input and output tokens of this step"},
+                          "cachePercent": {"type": "number"},
+                          "firstTokenMs": {"type": "integer", "description": "Without pausedMs"},
+                          "latencyMs": {"type": "integer", "description": "The whole request, pausedMs included"},
+                          "pausedMs": {"type": "integer", "description": "Time on hold for peak hours or quota"},
+                          "guardCut": {"type": "boolean"},
+                          "guardDroppedMsgs": {"type": "integer"},
+                          "guardEstBefore": {"type": "integer"},
+                          "guardEstAfter": {"type": "integer"}
+                        }
+                      }
+                    },
+                    "contextEnd": {"type": "integer", "description": "Context of the last step that reported tokens"},
+                    "totalInputTokens": {"type": "integer"},
+                    "totalPausedMs": {"type": "integer"},
+                    "avgFirstTokenMs": {"type": "integer", "description": "Without the time on hold"},
+                    "estimatedCompactionSavingMs": {"type": "integer", "description": "First-token time spent on the input above compactAtTokens (13 s per 100k tokens, never more than a turn took)"},
+                    "compactAtTokens": {"type": "integer", "description": "The context size the saving is computed for: the PC's, the model's or the general compactAtTokens, 200000 when none is set"}
+                  }
+                }
+              }
+            }
+          },
+          "404": {"description": "Session tracking is off"}
+        }
       }
     },
     "/api/sessions": {
@@ -4582,12 +4701,15 @@
         ],
         "responses": {
           "200": {
-            "description": "Settings.",
+            "description": "Settings. Secrets are never in it: proxyToken, globalVpn.authPass, the push URLs and the Gotify token are blank.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {}
+                  "properties": {
+                    "machineAlertMinutes": {"type": "integer", "description": "Minutes a Remote PC may not answer before the offline alert, as in effect: -1 is off, default 5"},
+                    "push": {"$ref": "#/components/schemas/PushSettings"}
+                  }
                 }
               }
             }
@@ -4652,10 +4774,27 @@
                   },
                   "machineCheckSec": {
                     "type": "integer",
-                    "description": "How often the web UI re-checks open Remote PCs, in seconds: 0 (never, only Check now) or 15 to 3600. Default 60. Returned as the effective value."
+                    "description": "How often GoProxy checks the confirmed Remote PCs, in seconds: 0 (never, only Check now, and no PC alerts) or 15 to 3600. Default 60. Returned as the effective value."
+                  },
+                  "machineAlertMinutes": {
+                    "type": "integer",
+                    "description": "Minutes a Remote PC may not answer the automatic check before the offline alert. Negative turns the alert off; 0 or null is the default, 5. Returned as the effective value (-1 is off)."
+                  },
+                  "push": {
+                    "type": ["object", "null"],
+                    "description": "Phone notifications (ntfy, Gotify, webhook). Merged key by key: a key left out keeps its value, and so does a blank ntfyUrl, gotifyUrl, gotifyToken or webhookUrl (the answers never contain the secrets). null on a key clears it; null for the whole object turns push off.",
+                    "properties": {
+                      "ntfyUrl": {"type": ["string", "null"], "description": "Topic URL"},
+                      "gotifyUrl": {"type": ["string", "null"], "description": "Server address"},
+                      "gotifyToken": {"type": ["string", "null"], "description": "Application token"},
+                      "webhookUrl": {"type": ["string", "null"], "description": "Gets every alert as JSON"},
+                      "waitMinutes": {"type": "integer", "description": "Alert when a request has been held for peak hours or quota this long: 0 = 10 minutes, negative = off"},
+                      "skipJobs": {"type": "boolean", "description": "true: no push when a Remote PC job ends (the history still has it)"}
+                    }
                   },
                   "notifications": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "Desktop notifications"
                   },
                   "crossProviderFailover": {
                     "type": "boolean"
@@ -4856,8 +4995,8 @@
                                 "resetsAt": {"type": "string", "format": "date-time"},
                                 "known": {"type": "boolean"},
                                 "status": {"type": "string"},
-                                "fullAt": {"type": "string", "format": "date-time", "description": "When the window reaches 100 % at the pace so far; absent when it does not before its reset"},
-                                "ratePerHour": {"type": "number", "description": "Percent used per hour so far"},
+                                "fullAt": {"type": "string", "format": "date-time", "description": "When the window reaches 100 % at the pace so far; absent when it does not before its reset, or when less than a tenth of the window is over"},
+                                "ratePerHour": {"type": "number", "description": "Percent used per hour so far; absent while less than a tenth of the window is over"},
                                 "goproxyCredits": {"type": "number", "description": "Open-Design: plan credits of the requests GoProxy sent in this window (its own count, at most a minute old)"},
                                 "goproxyListUsd": {"type": "number", "description": "Open-Design: their list price in USD"}
                               }
@@ -4878,6 +5017,21 @@
                           }
                         },
                         "description": "One provider account (OpenCode Go, Command Code GOAT, Open-Design)."
+                      }
+                    },
+                    "quotaForecast": {
+                      "type": "object",
+                      "description": "The pool of enabled accounts, per window (rolling | weekly | monthly; a window no account has is absent). It uses the real readings: a benched account counts as not usable until cooldownUntil, not as 100 % used.",
+                      "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                          "percent": {"type": "number", "description": "Used share of the accounts' summed allowance"},
+                          "limited": {"type": "boolean", "description": "Every account with this window is full or benched"},
+                          "resetsAt": {"type": "string", "format": "date-time", "description": "The next reset of this window on any account"},
+                          "fullAt": {"type": "string", "format": "date-time", "description": "When this window is full on every account that has it, at the pace so far; absent when that is not expected"},
+                          "allOutAt": {"type": "string", "format": "date-time", "description": "When no account can serve any more, whichever windows or benches cause it (the same on every window); absent when that is not expected"},
+                          "allOutUntil": {"type": "string", "format": "date-time", "description": "When the first account is back after allOutAt"}
+                        }
                       }
                     },
                     "health5m": {
@@ -7439,11 +7593,21 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                       }
                     },
                     "publicKey": {
                       "type": "string"
+                    },
+                    "checkedAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "When GoProxy last checked all PCs by itself (settings.machineCheckSec); null before the first round"
+                    },
+                    "nextCheckAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "The next round; null when the check is off"
                     }
                   }
                 }
@@ -7507,7 +7671,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }
@@ -7636,7 +7800,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     },
                     "activity": {
                       "type": "array",
@@ -7734,7 +7898,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }
@@ -7930,7 +8094,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }
@@ -8040,7 +8204,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
                     }
                   }
                 }
@@ -9800,7 +9964,7 @@
       {
         "type": "account.state",
         "payload": "{type, time, accountId, state, prevState, until?, message?}",
-        "when": "An account changed state (ok, rate-limited, invalid, ...)"
+        "when": "An account changed state (ok, rate-limited, invalid, ...). until is there only when the return time is known"
       },
       {
         "type": "route.changed",
@@ -9855,12 +10019,12 @@
       {
         "type": "session.waiting",
         "payload": "{type, time, sessionId, message}",
-        "when": "A session starts waiting for peak hours; after the configured wait a session.waiting notification is recorded"
+        "when": "A session starts waiting for peak hours; after settings.push.waitMinutes a notification is recorded"
       },
       {
         "type": "machine.alert",
-        "payload": "{type, time, machineId, message, severity}",
-        "when": "The core-side PC monitor raises an offline, disk-full or failed-DSH alert"
+        "payload": "{type, time, machineId, title, message, severity}",
+        "when": "The automatic Remote PC check raises an alert: offline for longer than settings.machineAlertMinutes, disk almost full, or DeepSeek Harness failed. message starts with the PC's name"
       },
       {
         "type": "notification",

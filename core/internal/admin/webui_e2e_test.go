@@ -985,13 +985,16 @@ func TestWebUIAlignedCardsAndCheckInterval(t *testing.T) {
 		"machineCheckOptions(",
 		"checkMachine(id, true)",
 		"machineAutoTick",
-		"autoCheckPage(",
+		"refreshMachinePage(",
 		"paintMachineStatus",
 		"document.hidden",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("app.js missing %q", want)
 		}
+	}
+	if strings.Contains(appJS, "openRequestLog()") {
+		t.Fatal("the request log dialog needs a title")
 	}
 	if strings.Contains(appJS, "MACHINE_RECHECK_MS") {
 		t.Fatal("app.js still uses the fixed MACHINE_RECHECK_MS constant")
