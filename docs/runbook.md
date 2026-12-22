@@ -248,6 +248,8 @@ and connect with `?ticket=`. Tokens in the URL are not accepted.
 | `/api/requests`, `/api/requests/{id}` | request log; the filters `account` and `user` take a name or an id |
 | `/api/selfcheck`, `/api/actions/fix-permissions` | self-check (files, disk, clock, accounts, VPN, phone tokens, Remote PCs) and its Fix button for file modes (web login) |
 | `/api/audit` | history of changes: who, what, when (`audit.log` in the data folder; at most 1 MB and one year; names, never values) |
+| `/api/mcp`, `/api/mcp/keys`, `/api/mcp/keys/{id}` | AI access to Remote PCs: switch, keys (web login only) |
+| `/api/mcp/history` | what MCP keys did on the Remote PCs, newest first; filters `pc`, `key` (ids) and `limit` (web login only) |
 | `/api/users`, `/api/users/{id}` | API users (proxy keys) |
 | `/api/users/{id}/console-revoke` | revoke opencode sign-in tokens (web login only) |
 | `/api/opencode/signins`, `/api/opencode/signins/approve`, `/api/opencode/signins/deny`, `/api/opencode/connect` | opencode sign-in approval and connect command (web login only; device tokens get 403, see `docs/API.md`) |
@@ -704,8 +706,9 @@ page or signing out closes it.
 
 ### MCP server (AI access to Remote PCs)
 
-Lets an AI client (for example Claude Code or Codex) run commands on a PC, or get a
-short SSH login for its own key. See SECURITY.md before you turn it on.
+Lets an AI client (for example Claude Code or Codex) run commands and long jobs on a
+PC, read and write files there, or get a short SSH login for its own key. See
+SECURITY.md before you turn it on.
 
 1. Open Settings and find "AI access to Remote PCs (MCP)". Turn the switch on (the
    admin password is asked if the web login is older than 10 minutes). The card shows
@@ -730,9 +733,41 @@ short SSH login for its own key. See SECURITY.md before you turn it on.
    commands and SSH logins on the PCs the list leaves out).
    The key itself cannot be shown again: make a new key if it is lost.
 
-To take access away: "Delete" the key (its running commands end and its temporary
-logins are taken back), remove a PC from a key, or switch the whole server off. The
-PC page lists the commands and SSH grants with the key's name under Activity.
+To take access away: "Delete" the key (its running commands and jobs end and its
+temporary logins are taken back), remove a PC from a key, or switch the whole server
+off. The PC page lists commands, jobs, files and SSH grants with the key's name under
+Activity (in memory only).
+
+**History.** "Show what AI tools did" in the same card lists every tool call, refused
+ones too, newest first, by PC and by key: when, the tool, the command or path (the
+first 300 characters, without the secrets GoProxy recognizes), the exit code or why
+it did not work, and how long it took. Output and contents of files are never in it. The
+file is `mcp-history.log` in the data folder (mode 0600): at most 2 MB and 90 days.
+In low-write mode new calls wait in memory for up to 30 minutes. Requests without a
+valid key, or while the server is off, are not in it.
+
+**Jobs.** `run_command` ends after 600 seconds at most. `start_job` is for longer
+work: the command runs on the PC in a session of its own (`setsid`; a process group
+of its own where that is missing, as on macOS) and goes on when the connection or
+GoProxy ends. Its state is on the PC only, in `~/.local/share/goproxy/jobs/<job id>/`
+(mode 700): `cmd`, `out` (the output), `pid`, `exit`. Limits per PC: 4 running jobs
+over all keys, 10 MB of output per job (the job goes on, its further output is
+dropped and the output says so), ended jobs are removed after 7 days, or when there
+are more than 50. The clean-up runs when a job is started or listed.
+- "lost" means the job ended without an exit code: the PC restarted, or something
+  killed it. If jobs are lost as soon as they start, look at the PC's
+  `/etc/systemd/logind.conf`: with `KillUserProcesses=yes` systemd ends everything of
+  a user who logs out. `loginctl enable-linger <user>` on the PC avoids it.
+- Stopping ends the job's process group and what descends from it. A service the
+  job started through systemd or Docker goes on.
+- A PC that cannot be reached when a key loses its access is tried again for 8 hours,
+  as long as GoProxy runs. After that, or after a restart of GoProxy, such a job runs
+  to its end.
+
+**Files.** `read_file` reads text (64 KB per call at most) and refuses binary files.
+`write_file` writes at most 256 KB per call to a temporary file next to the old one,
+which then takes its place with the same mode, owner and group. A file whose owner or
+group the PC's user cannot keep is refused.
 
 What the PC needs for `get_ssh_access`: sshd, `awk`, `cmp`, `mv`, and GNU or BSD
 `date`. The expiry is written in the PC's local time. A PC without these answers with
@@ -740,7 +775,7 @@ an error and its `authorized_keys` is not changed. GoProxy only removes expired 
 when it next connects to that PC; sshd refuses an expired line by itself.
 
 Turning the server off, deleting a key, or taking a PC from a key ends the running
-calls and removes the SSH lines in the background; a line that could not be removed
+calls and jobs and removes the SSH lines in the background; a line that could not be removed
 ends at its expiry. This also finds logins given before a restart: each line carries
 the id of its key, so in the first 8 hours after a start (the longest access) GoProxy
 asks every PC the change is about. Later it asks only PCs with a login it gave. Keys,
@@ -894,6 +929,7 @@ stored `memoryMB`.
 | settings, accounts, Remote PCs, users | at once | at once |
 | usage totals (ledger) and quota state (`state.json`) | every minute at most | every 30 minutes, and at a clean stop |
 | sessions (`sessions.json`) | every 30 s when changed | only at a clean stop |
+| what AI tools did on Remote PCs (`mcp-history.log`) | at once | every 30 minutes, after 1000 calls, and at a clean stop |
 | request list, recorded bodies, retained tool results, daemon log | files | memory only, lost on restart |
 
 The memory total is shared: request list 15% (at most 8 MB), retained tool

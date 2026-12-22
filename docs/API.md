@@ -303,7 +303,7 @@ secret is shown once. A key lists its PCs (`machines`), or has `allMachines: tru
 then it may use every Remote PC there is at the time of a call, PCs added later
 included. `POST /api/mcp/keys` and `PATCH /api/mcp/keys/{id}` take `allMachines`;
 turning it on needs the password re-check, like adding a PC. `PATCH` with
-`allMachines: false` (and `machines`, or no PC) ends the key's running calls and SSH
+`allMachines: false` (and `machines`, or no PC) ends the key's running calls, jobs and SSH
 logins on every PC the new list leaves out. `GET /api/mcp` shows `allMachines` per key. The client talks to `POST /mcp` on the proxy listener with
 `Authorization: Bearer <MCP key>`. Replace the placeholders; never paste a real key
 into docs or tickets.
@@ -318,7 +318,11 @@ curl -s -H 'Authorization: Bearer <mcp-key>' -H 'Content-Type: application/json'
 ```
 
 Tools: `list_pcs`, `run_command` (`pc`, `command`, `timeout_seconds`), `get_ssh_access`
-(`pc`, `public_key`, `minutes`). A missing or wrong key gets 401 with
+(`pc`, `public_key`, `minutes`), `start_job` (`pc`, `command`, `folder`, `name`),
+`job_status` and `stop_job` (`pc`, `job`), `job_output` (`pc`, `job`, `offset` or
+`last_lines`), `list_jobs` (`pc`), `read_file` (`pc`, `path`, `offset`, `limit`),
+`write_file` (`pc`, `path`, `content`, `append`, `create_folders`). `GET /api/mcp/history`
+(web login; `pc`, `key`, `limit`) lists the calls. A missing or wrong key gets 401 with
 `WWW-Authenticate: Bearer` whether the server is on or off. Notifications get 202.
 
 ### opencode sign-in and usage
