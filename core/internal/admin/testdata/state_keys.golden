@@ -31,6 +31,15 @@ accounts[].quota.weekly.percent
 accounts[].quota.weekly.resetsAt
 accounts[].quota.weekly.status
 accounts[].state
+accounts[].windows
+accounts[].windows[]
+accounts[].windows[].known
+accounts[].windows[].label
+accounts[].windows[].limit
+accounts[].windows[].name
+accounts[].windows[].percent
+accounts[].windows[].unit
+accounts[].windows[].used
 cacheGuard
 cacheGuard.blocked
 cacheGuard.enabled
@@ -75,6 +84,10 @@ prices.*.out
 prices.*.u
 requests
 routing
+routing.next
+routing.next.accountId
+routing.next.accountName
+routing.next.provider
 routing.order
 routing.order[]
 routing.paused

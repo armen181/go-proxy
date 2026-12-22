@@ -566,6 +566,105 @@ func (r *Router) HealthyCount() int {
 }
 
 // Snapshot exposes the current immutable snapshot (admin/UI).
+
+// NextAccount describes the account the router expects to serve the next
+// request (or why it cannot say). It is the server-side version of the web
+// UI's "Next request -> account" estimate for the phone app.
+type NextAccount struct {
+	AccountID      string              `json:"accountId,omitempty"`
+	AccountName    string              `json:"accountName,omitempty"`
+	Provider       config.ProviderKind `json:"provider,omitempty"`
+	GroupID        string              `json:"groupId,omitempty"`
+	BestEffort     bool                `json:"bestEffort,omitempty"`
+	DependsOnModel bool                `json:"dependsOnModel,omitempty"`
+	Note           string              `json:"note,omitempty"`
+}
+
+// Preview describes what the router would do for one model without sending a
+// request: the ordered candidates, the account that would serve it, and the
+// synthesized error when none can.
+type Preview struct {
+	Model      string          `json:"model"`
+	Paused     bool            `json:"paused"`
+	Threshold  float64         `json:"threshold"`
+	Candidates []string        `json:"candidates"`
+	Next       *NextAccount    `json:"next,omitempty"`
+	Error      *upstream.Error `json:"error,omitempty"`
+}
+
+func nextFromPick(s *snapshot, pr PickResult) *NextAccount {
+	if pr.AccountID == "" {
+		return nil
+	}
+	a := s.accounts[pr.AccountID]
+	name := a.name
+	if name == "" {
+		name = pr.AccountID
+	}
+	return &NextAccount{AccountID: pr.AccountID, AccountName: name, Provider: a.provider,
+		GroupID: pr.GroupID, BestEffort: pr.BestEffort}
+}
+
+// Preview answers "which account serves this model right now?" without
+// mutating any state. A model is required; a provider-scoped or pinned model
+// gets the same candidate order and pick the proxy would use.
+func (r *Router) Preview(model string) Preview {
+	s := r.cur.Load()
+	p := Preview{Model: model, Paused: s.paused, Threshold: s.threshold, Candidates: r.Candidates(model)}
+	if p.Candidates == nil {
+		p.Candidates = []string{}
+	}
+	pr := r.Pick(model)
+	p.Next = nextFromPick(s, pr)
+	if p.Next == nil {
+		p.Error = pr.Error
+	}
+	return p
+}
+
+// NextUnpinned reports the account expected to serve the next un-pinned
+// request, mirroring the flat preferred -> order -> all-accounts order (strict
+// eligible first, then best effort). With provider groups enabled the answer
+// depends on the model.
+func (r *Router) NextUnpinned() NextAccount {
+	s := r.cur.Load()
+	if s.paused {
+		return NextAccount{Note: "routing is paused, requests are refused"}
+	}
+	for _, g := range s.groups {
+		if g.Enabled && !g.Paused {
+			return NextAccount{Note: "depends on the model (provider groups decide)", DependsOnModel: true}
+		}
+	}
+	seen := map[string]bool{}
+	var chain []string
+	add := func(id string) {
+		if _, ok := s.accounts[id]; ok && !seen[id] {
+			seen[id] = true
+			chain = append(chain, id)
+		}
+	}
+	if s.preferred != "" {
+		add(s.preferred)
+	}
+	for _, id := range s.order {
+		add(id)
+	}
+	for _, id := range chain {
+		if r.eligible(s, s.accounts[id]) {
+			n := nextFromPick(s, PickResult{AccountID: id})
+			return *n
+		}
+	}
+	for _, id := range chain {
+		if r.softEligible(s, s.accounts[id]) {
+			n := nextFromPick(s, PickResult{AccountID: id, BestEffort: true})
+			return *n
+		}
+	}
+	return NextAccount{Note: "no account can serve right now (all out of quota or benched)"}
+}
+
 func (r *Router) Snapshot() Snapshot {
 	s := r.cur.Load()
 	return Snapshot{

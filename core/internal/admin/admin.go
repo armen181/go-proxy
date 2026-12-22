@@ -212,6 +212,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/accounts/", s.auth(s.handleAccountItem))
 	mux.HandleFunc("/api/accounts/order", s.auth(s.handleOrder))
 	mux.HandleFunc("/api/routing", s.auth(s.handleRouting))
+	mux.HandleFunc("/api/routing/preview", s.auth(s.handleRoutingPreview))
 	mux.HandleFunc("/api/groups", s.auth(s.handleGroups))
 	mux.HandleFunc("/api/groups/", s.auth(s.handleGroupItem))
 	mux.HandleFunc("/api/settings", s.auth(s.handleSettings))

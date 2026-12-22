@@ -64,6 +64,25 @@ and `WEB=<web-session-or-operator-token>` (for changes) in the examples below.
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/state"
 ```
 
+Each account carries a normalized `windows[]` array ready to render (no
+client-side derivation): `name` (`rolling`/`weekly`/`monthly`), `label`
+(`5-hour`/`Weekly`/`Monthly`), `unit` (`usd`/`credits`/`percent`), `percent`,
+`used`, `limit`, `resetsAt`, `known`, `status`. `GET /api/routing` and
+`/api/state` also include `routing.next`: the account expected to serve the
+next un-pinned request (`accountId`, `accountName`, `provider`, `groupId`,
+`bestEffort`) or a `note` when it depends on the model or routing is paused.
+
+### Routing preview
+
+```bash
+# which account would serve a model right now (read-only)
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/routing/preview?model=deepseek-v4-flash"
+```
+
+The reply has `candidates` (ordered account ids), `next` (the pick with
+provider/group/bestEffort) or the synthesized `error`, plus `paused` and
+`threshold`.
+
 ### Statistics
 
 ```bash

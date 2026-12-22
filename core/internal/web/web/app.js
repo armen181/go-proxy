@@ -1405,6 +1405,12 @@
   function nextAccountFor(d) {
     var r = d && d.routing;
     if (!r) return null;
+    if (r.next) {
+      if (!r.next.accountId) return { name: '', note: r.next.note || '', dependsOnModel: r.next.dependsOnModel };
+      var prov = r.next.provider === 'commandcode' ? 'Command Code' : (r.next.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go');
+      return { name: r.next.accountName || r.next.accountId, provider: prov,
+        note: r.next.bestEffort ? '(over the switch threshold)' : '' };
+    }
     if (r.paused) return { name: '', note: 'routing is paused, requests are refused' };
     var groups = (d.groups || []).filter(function (g) { return g.enabled && !g.paused; });
     if (groups.length) return { name: '', note: 'depends on the model (provider groups decide)' };

@@ -3664,6 +3664,49 @@
         }
       }
     },
+    "/api/routing/preview": {
+      "get": {
+        "summary": "Preview which account would serve a model right now",
+        "description": "Read-only. Returns the candidate order, the account the router would pick (with provider, group and bestEffort) or the synthesized limit error, plus paused and threshold.",
+        "tags": ["routing"],
+        "operationId": "get_api_routing_preview",
+        "security": [{"bearerAuth": []}],
+        "parameters": [
+          {"name": "model", "in": "query", "required": true, "schema": {"type": "string"}, "description": "Model id (may carry a provider prefix)"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Routing preview.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "model": {"type": "string"},
+                    "paused": {"type": "boolean"},
+                    "threshold": {"type": "number"},
+                    "candidates": {"type": "array", "items": {"type": "string"}},
+                    "next": {
+                      "type": "object",
+                      "properties": {
+                        "accountId": {"type": "string"},
+                        "accountName": {"type": "string"},
+                        "provider": {"type": "string"},
+                        "groupId": {"type": "string"},
+                        "bestEffort": {"type": "boolean"}
+                      }
+                    },
+                    "error": {"type": "object", "description": "Synthesized GoUsageLimitError when no account can serve"}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"description": "model query parameter is required"},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
     "/api/routing": {
       "get": {
         "summary": "Routing rules and pause state",
@@ -3698,6 +3741,19 @@
                       "type": "array",
                       "items": {
                         "type": "string"
+                      }
+                    },
+                    "next": {
+                      "type": "object",
+                      "description": "Account expected to serve the next un-pinned request (server-side version of the dashboard line): accountId, accountName, provider, groupId, bestEffort, dependsOnModel, note.",
+                      "properties": {
+                        "accountId": {"type": "string"},
+                        "accountName": {"type": "string"},
+                        "provider": {"type": "string"},
+                        "groupId": {"type": "string"},
+                        "bestEffort": {"type": "boolean"},
+                        "dependsOnModel": {"type": "boolean"},
+                        "note": {"type": "string"}
                       }
                     }
                   }
@@ -4609,6 +4665,24 @@
                             "type": "string",
                             "description": "date-time",
                             "format": "date-time"
+                          },
+                          "windows": {
+                            "type": "array",
+                            "description": "Normalized usage windows ready to render: name (rolling | weekly | monthly), label (5-hour | Weekly | Monthly), unit (usd | credits | percent), percent, used, limit, resetsAt, known, status. Open-Design uses control-plane credits where available.",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "name": {"type": "string"},
+                                "label": {"type": "string"},
+                                "unit": {"type": "string", "enum": ["usd", "credits", "percent"]},
+                                "percent": {"type": "number"},
+                                "used": {"type": "number"},
+                                "limit": {"type": "number"},
+                                "resetsAt": {"type": "string", "format": "date-time"},
+                                "known": {"type": "boolean"},
+                                "status": {"type": "string"}
+                              }
+                            }
                           },
                           "health5m": {
                             "type": "object",

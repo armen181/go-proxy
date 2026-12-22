@@ -41,6 +41,106 @@ type AccountVPNView struct {
 	AuthSet bool `json:"authSet,omitempty"`
 }
 
+// QuotaWindowView is one normalized usage window for phone clients: the
+// browser UI used to derive these shapes from quota + control windows in
+// JavaScript; the server now ships them ready to render.
+type QuotaWindowView struct {
+	Name     string  `json:"name"`
+	Label    string  `json:"label"`
+	Unit     string  `json:"unit"` // "usd", "credits" or "percent"
+	Percent  float64 `json:"percent"`
+	Used     float64 `json:"used"`
+	Limit    float64 `json:"limit"`
+	ResetsAt string  `json:"resetsAt,omitempty"`
+	Known    bool    `json:"known"`
+	Status   string  `json:"status,omitempty"`
+}
+
+func windowLabel(name string) string {
+	switch name {
+	case "rolling":
+		return "5-hour"
+	case "weekly":
+		return "Weekly"
+	default:
+		return "Monthly"
+	}
+}
+
+func windowAllowance(name string) float64 {
+	switch name {
+	case "rolling":
+		return 12
+	case "weekly":
+		return 30
+	default:
+		return 60
+	}
+}
+
+func rfc3339OrEmpty(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// accountWindows normalizes an account's quota windows for API clients
+// (same rules as the web UI): Open-Design shows control-plane credits for its
+// 5-hour and 7-day windows when available, others percent + derived dollars.
+func accountWindows(a accounts.Account) []QuotaWindowView {
+	names := []string{"rolling", "weekly", "monthly"}
+	if a.Provider == config.ProviderOpenDesign {
+		names = []string{"rolling", "weekly"}
+	}
+	var ctl []quota.ControlWindow
+	if a.Quota.Control != nil {
+		ctl = a.Quota.Control.Windows
+	}
+	out := make([]QuotaWindowView, 0, len(names))
+	for _, name := range names {
+		win := a.Quota.Window(quota.WindowName(name))
+		v := QuotaWindowView{
+			Name: name, Label: windowLabel(name), Unit: "usd",
+			Percent: win.Percent, ResetsAt: rfc3339OrEmpty(win.ResetsAt), Status: win.Status,
+		}
+		if a.Provider == config.ProviderOpenDesign {
+			want := 604800
+			if name == "rolling" {
+				want = 18000
+			}
+			var cw *quota.ControlWindow
+			for i := range ctl {
+				if ctl[i].DurationSeconds == want {
+					cw = &ctl[i]
+					break
+				}
+			}
+			if cw != nil && cw.LimitCredits > 0 {
+				v.Unit = "credits"
+				v.Used = cw.UsedCredits
+				v.Limit = cw.LimitCredits
+				v.Percent = cw.Percent
+				v.ResetsAt = rfc3339OrEmpty(cw.ResetsAt)
+				v.Known = true
+			} else {
+				v.Unit = "percent"
+				v.Known = cw != nil || !win.ResetsAt.IsZero() || v.Percent > 0
+			}
+		} else {
+			allow := win.Allowance
+			if allow <= 0 {
+				allow = windowAllowance(name)
+			}
+			v.Limit = allow
+			v.Used = allow * v.Percent / 100
+			v.Known = !win.ResetsAt.IsZero() || v.Percent > 0
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
 // AccountView is the JSON shape for one account in every admin API response.
 // The raw key is only included when ShowKeys is set (explicit ?showKeys=1);
 // otherwise clients receive the masked form (keyMasked).
@@ -81,6 +181,9 @@ type AccountView struct {
 	// QuotaAdvisory is true when Quota is a display-only control-plane
 	// reading (Open-Design). Such a reading never drives routing.
 	QuotaAdvisory bool `json:"quotaAdvisory,omitempty"`
+	// Windows is the normalized usage windows for clients (5-hour, weekly,
+	// monthly; Open-Design credits where available). Always present.
+	Windows []QuotaWindowView `json:"windows"`
 	// Health5m is the last-5-minutes health of this account (requests,
 	// failures, speed, first token, level). Always present.
 	Health5m *HealthView `json:"health5m,omitempty"`
@@ -104,6 +207,7 @@ func (s *Server) accountView(a accounts.Account, showKeys bool) AccountView {
 		LastChecked:    a.LastChecked,
 		NoApiAccess:    a.NoApiAccess,
 		QuotaAdvisory:  a.QuotaAdvisory || a.Quota.Advisory,
+		Windows:        accountWindows(a),
 	}
 	if a.Provider == config.ProviderOpenDesign {
 		controlKey := a.ControlKey
@@ -266,6 +370,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 			"preferred": rs.Preferred,
 			"paused":    rs.Paused,
 			"threshold": rs.Threshold,
+			"next":      s.opts.Router.NextUnpinned(),
 		},
 		"groups":   rs.Groups,
 		"accounts": accView,

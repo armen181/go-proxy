@@ -29,6 +29,7 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 			"preferred": rs.Preferred,
 			"paused":    rs.Paused,
 			"threshold": rs.Threshold,
+			"next":      s.opts.Router.NextUnpinned(),
 		})
 	case http.MethodPut:
 		var body struct {
@@ -242,4 +243,21 @@ func (s *Server) handleGroupItem(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, DELETE")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// handleRoutingPreview implements GET /api/routing/preview?model=<id>: which
+// account would serve a request for this model right now, the candidate
+// order, and the synthesized error when none can. Read-only.
+func (s *Server) handleRoutingPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	model := strings.TrimSpace(r.URL.Query().Get("model"))
+	if model == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "model is required"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.opts.Router.Preview(model))
 }
