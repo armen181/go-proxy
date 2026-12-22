@@ -356,6 +356,34 @@ type Settings struct {
 	LowWrite *LowWriteSettings `json:"lowWrite,omitempty"`
 	// MCP is the MCP server switch for Remote PCs (/mcp). Nil (absent) = off.
 	MCP *MCPSettings `json:"mcp,omitempty"`
+	// NightlyBackup is the automatic backup. Nil (absent) = off. Its
+	// passphrase is in a file of the data folder, never here.
+	NightlyBackup *NightlyBackup `json:"nightlyBackup,omitempty"`
+}
+
+// NightlyBackup configures the automatic backup.
+type NightlyBackup struct {
+	Enabled bool `json:"enabled"`
+	Keep    int  `json:"keep,omitempty"` // files to keep; 0 = DefaultNightlyKeep
+	// Folder is where the files go; "" = backups in the data folder.
+	Folder string `json:"folder,omitempty"`
+}
+
+const (
+	DefaultNightlyKeep = 7
+	MaxNightlyKeep     = 365
+)
+
+// Nightly resolves the automatic backup's settings.
+func (s Settings) Nightly() NightlyBackup {
+	var n NightlyBackup
+	if s.NightlyBackup != nil {
+		n = *s.NightlyBackup
+	}
+	if n.Keep == 0 {
+		n.Keep = DefaultNightlyKeep
+	}
+	return n
 }
 
 // LowWriteSettings configures low-write mode. MemoryMB is the total of
@@ -1090,6 +1118,14 @@ func (c *Config) Validate() error {
 	if lw := c.Settings.LowWrite; lw != nil && lw.MemoryMB != 0 && (lw.MemoryMB < MinLowWriteMemoryMB || lw.MemoryMB > MaxLowWriteMemoryMB) {
 		return fmt.Errorf("lowWrite.memoryMB %d out of range [%d, %d]", lw.MemoryMB, MinLowWriteMemoryMB, MaxLowWriteMemoryMB)
 	}
+	if n := c.Settings.NightlyBackup; n != nil {
+		if n.Keep < 0 || n.Keep > MaxNightlyKeep {
+			return fmt.Errorf("nightlyBackup.keep %d must be 1 to %d", n.Keep, MaxNightlyKeep)
+		}
+		if n.Folder != "" && !filepath.IsAbs(n.Folder) {
+			return fmt.Errorf("nightlyBackup.folder must be a full path that starts with /")
+		}
+	}
 	if c.Settings.SwitchThreshold < MinSwitchThreshold || c.Settings.SwitchThreshold > MaxSwitchThreshold {
 		return fmt.Errorf("switchThreshold %v out of range [%v, %v]", c.Settings.SwitchThreshold, MinSwitchThreshold, MaxSwitchThreshold)
 	}
@@ -1365,9 +1401,9 @@ func containsString(xs []string, s string) bool {
 // WrittenBy and Load can warn about a config from a newer build.
 var BuildVersion = "dev"
 
-// versionNewer reports whether a is a newer release than b (numeric parts
+// VersionNewer reports whether a is a newer release than b (numeric parts
 // compared; any unparsable or missing version counts as not newer).
-func versionNewer(a, b string) bool {
+func VersionNewer(a, b string) bool {
 	if a == "" || b == "" || b == "dev" || a == b {
 		return false
 	}
@@ -1536,7 +1572,7 @@ func Load(path, password string) (*Config, error) {
 		lastSaved[path] = on
 		saveMu.Unlock()
 	}
-	if versionNewer(cfg.WrittenBy, BuildVersion) {
+	if VersionNewer(cfg.WrittenBy, BuildVersion) {
 		log.Printf("WARN config was written by newer GoProxy %s (this is %s); saving with this build may drop fields it does not know",
 			cfg.WrittenBy, BuildVersion)
 	}
@@ -1715,6 +1751,10 @@ func cloneConfig(c *Config) *Config {
 	if c.Settings.Push != nil {
 		p := *c.Settings.Push
 		cp.Settings.Push = &p
+	}
+	if c.Settings.NightlyBackup != nil {
+		n := *c.Settings.NightlyBackup
+		cp.Settings.NightlyBackup = &n
 	}
 	if len(c.Settings.CompactAtTokensModels) > 0 {
 		cp.Settings.CompactAtTokensModels = make(map[string]int, len(c.Settings.CompactAtTokensModels))

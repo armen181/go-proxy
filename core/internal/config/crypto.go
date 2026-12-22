@@ -68,16 +68,44 @@ const (
 	envelopeSaltLen   = 16
 )
 
+// KDF says how the key of a password-protected file is derived. It is stored
+// in the file; the password never is.
+type KDF struct {
+	Name string `json:"kdf"`
+	T    uint32 `json:"t"`
+	M    uint32 `json:"m"`
+	P    uint8  `json:"p"`
+	Salt []byte `json:"salt"`
+}
+
+// KDFName is the one key derivation there is.
+const KDFName = "argon2id"
+
+// NewKDF returns the parameters for a new file, with a fresh salt: every file
+// has a key of its own.
+func NewKDF() (KDF, error) {
+	k := KDF{Name: KDFName, T: envelopeTime, M: argonMemory, P: argonThreads, Salt: make([]byte, envelopeSaltLen)}
+	_, err := rand.Read(k.Salt)
+	return k, err
+}
+
+// Cipher derives the key from the password and returns its AES-256-GCM cipher.
+func (k KDF) Cipher(password string) (cipher.AEAD, error) {
+	key := argon2.IDKey([]byte(password), k.Salt, k.T, k.M, k.P, argonKeyLen)
+	defer clear(key)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
 // envelopeV2 is the on-disk format for password-protected configs. Salt and
-// nonce are stored alongside the ciphertext; the password itself is never
-// persisted. The KDF parameters are authenticated as GCM additional data.
+// nonce are stored alongside the ciphertext. The KDF parameters are
+// authenticated as GCM additional data.
 type envelopeV2 struct {
-	V     int    `json:"v"`
-	KDF   string `json:"kdf"`
-	T     uint32 `json:"t"`
-	M     uint32 `json:"m"`
-	P     uint8  `json:"p"`
-	Salt  []byte `json:"salt"`
+	V int `json:"v"`
+	KDF
 	Nonce []byte `json:"nonce"`
 	CT    []byte `json:"ct"`
 }
@@ -112,36 +140,20 @@ func Marshal(v any, password string) ([]byte, error) {
 	if password == "" {
 		return plain, nil
 	}
-	salt := make([]byte, envelopeSaltLen)
-	if _, err := rand.Read(salt); err != nil {
+	kdf, err := NewKDF()
+	if err != nil {
 		return nil, err
 	}
-	key := argon2.IDKey([]byte(password), salt, envelopeTime, argonMemory, argonThreads, argonKeyLen)
-	defer clear(key)
+	gcm, err := kdf.Cipher(password)
+	if err != nil {
+		return nil, err
+	}
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	aad := envelopeAAD(envelopeVersion, "argon2id", envelopeTime, argonMemory, argonThreads, salt)
-	sealed := gcm.Seal(nil, nonce, plain, aad)
-	return json.Marshal(envelopeV2{
-		V:     envelopeVersion,
-		KDF:   "argon2id",
-		T:     envelopeTime,
-		M:     argonMemory,
-		P:     argonThreads,
-		Salt:  salt,
-		Nonce: nonce,
-		CT:    sealed,
-	})
+	aad := envelopeAAD(envelopeVersion, kdf.Name, kdf.T, kdf.M, kdf.P, kdf.Salt)
+	return json.Marshal(envelopeV2{V: envelopeVersion, KDF: kdf, Nonce: nonce, CT: gcm.Seal(nil, nonce, plain, aad)})
 }
 
 // Errors of Unmarshal that say nothing against the file itself. Any other
@@ -169,7 +181,7 @@ func Unmarshal(data []byte, password string, v any) error {
 		if err := json.Unmarshal(data, &env); err != nil {
 			return fmt.Errorf("config envelope: %w", err)
 		}
-		if env.KDF != "argon2id" {
+		if env.KDF != KDFName {
 			return fmt.Errorf("config envelope uses an unknown key derivation %q", env.KDF)
 		}
 		if password == "" {
@@ -219,13 +231,7 @@ func openEnvelope(env envelopeRaw, password string, v any) error {
 	if len(env.Nonce) != nonceSize {
 		return errors.New("config envelope has invalid nonce length")
 	}
-	key := argon2.IDKey([]byte(password), env.Salt, t, m, p, argonKeyLen)
-	defer clear(key)
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return err
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := KDF{T: t, M: m, P: p, Salt: env.Salt}.Cipher(password)
 	if err != nil {
 		return err
 	}
