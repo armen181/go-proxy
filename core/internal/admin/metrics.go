@@ -1,15 +1,15 @@
 // Prometheus text exposition for the admin API (M3, observability export).
 //
-// GET /api/metrics renders the Prometheus text format (version 0.0.4) computed
-// on demand from the request log (Store.Log.Recent(0)) — the same source as
-// GET /api/stats — plus a handful of runtime gauges (accounts, poller
-// subscribers, per-account state). No new state is kept; the endpoint is
-// intentionally stateless and cheap enough to scrape every few seconds.
+// GET /api/metrics renders the Prometheus text format (version 0.0.4): counters
+// of the requests since the start, plus a handful of runtime gauges (accounts,
+// poller subscribers, per-account state). The request log is trimmed again and
+// again, so the counters are kept here: every scrape adds the requests that were
+// logged since the last one (requestMetrics).
 //
 // All metric names are prefixed goproxy_. The latency series uses the
 // Prometheus histogram representation (goproxy_latency_ms_bucket{le=...} +
 // _sum + _count, with fixed millisecond buckets) rather than a single average
-// gauge, so scrapers can compute percentiles; see metricsText below.
+// gauge, so scrapers can compute percentiles; see metricsTotals.text below.
 package admin
 
 import (
@@ -20,8 +20,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/usagepool"
@@ -39,8 +41,8 @@ var latencyBuckets = []float64{5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 1
 var firstTokenBuckets = []float64{10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 300000, 600000}
 
 // metricsInput carries the runtime gauges that are not derivable from the
-// request log. It is separate from the records so metricsText stays a pure
-// function (unit-testable without a server).
+// request log. It is separate from the counters so metricsTotals.text stays a
+// pure function (unit-testable without a server).
 type metricsInput struct {
 	// Up is the process liveness gauge (1 when the core is serving).
 	Up int
@@ -49,7 +51,7 @@ type metricsInput struct {
 	// PollerSubscribers is the current SSE subscriber count (drives the
 	// poller's fast mode).
 	PollerSubscribers int
-	// AccountStates maps the displayed account name → current quota state
+	// AccountStates maps the account label (accountLabels) → current quota state
 	// ("ok" | "near-limit" | "rate-limited" | "unknown" | "invalid").
 	AccountStates map[string]string
 	// InFlight / Held are open requests (active registry); Benched is the
@@ -124,10 +126,148 @@ func (f *metricFamily) render(b *strings.Builder) {
 	}
 }
 
-// metricsText renders the full Prometheus text output for recs + in. Output is
+type reqKey struct{ model, provider, class string }
+
+// metricsTotals are the counters over the requests added to it.
+type metricsTotals struct {
+	requests                                                       map[reqKey]int
+	users                                                          map[string]int
+	tokensIn, tokensOut, tokensCached, tokensCacheWrite, tokensAll int
+	cacheObserved, cacheSynthesized, cacheUnknown                  int
+	cacheObservedInput, cacheObservedRead                          int
+	errors, replays, failovers                                     int
+	cost                                                           float64
+	latency, firstToken                                            metricsHistogram
+}
+
+func newMetricsTotals() *metricsTotals {
+	return &metricsTotals{requests: map[reqKey]int{}, users: map[string]int{},
+		latency: newMetricsHistogram(latencyBuckets), firstToken: newMetricsHistogram(firstTokenBuckets)}
+}
+
+// metricsHistogram counts milliseconds in cumulative buckets.
+type metricsHistogram struct {
+	limits  []float64
+	buckets []int
+	sum     int64
+	count   int
+}
+
+func newMetricsHistogram(limits []float64) metricsHistogram {
+	return metricsHistogram{limits: limits, buckets: make([]int, len(limits))}
+}
+
+func (h *metricsHistogram) add(ms int64) {
+	h.sum += ms
+	h.count++
+	for i, limit := range h.limits {
+		if float64(ms) <= limit {
+			h.buckets[i]++
+		}
+	}
+}
+
+func (h *metricsHistogram) samples(name string) []string {
+	out := make([]string, 0, len(h.limits)+3)
+	for i, limit := range h.limits {
+		out = append(out, promLine(name+"_bucket",
+			[]string{promLabel("le", strconv.FormatFloat(limit, 'g', -1, 64))}, strconv.Itoa(h.buckets[i])))
+	}
+	return append(out,
+		promLine(name+"_bucket", []string{promLabel("le", "+Inf")}, strconv.Itoa(h.count)),
+		promLine(name+"_sum", nil, strconv.FormatInt(h.sum, 10)),
+		promLine(name+"_count", nil, strconv.Itoa(h.count)))
+}
+
+func (t *metricsTotals) add(rec *store.RequestRecord) {
+	t.requests[reqKey{rec.Model, rec.Provider, statusClass(rec.Status)}]++
+	if rec.UserID != "" {
+		t.users[rec.UserID]++
+	}
+	t.tokensIn += rec.Tokens.Input
+	t.tokensOut += rec.Tokens.Output
+	t.tokensCached += rec.Tokens.Cached
+	t.tokensCacheWrite += rec.Tokens.CacheWrite
+	// Canonical total: cache read/write are subsets of input, never added twice.
+	t.tokensAll += rec.Tokens.AccountingTotal()
+	switch rec.Tokens.CacheProvenance {
+	case store.CacheObserved:
+		t.cacheObserved++
+		t.cacheObservedInput += rec.Tokens.Input
+		t.cacheObservedRead += rec.Tokens.Cached
+	case store.CacheSynthesized:
+		t.cacheSynthesized++
+	default:
+		t.cacheUnknown++
+	}
+	if rec.Status < 200 || rec.Status >= 400 {
+		t.errors++
+	}
+	if rec.ReplayID != "" {
+		t.replays++
+	}
+	t.cost += rec.EstimatedCost
+	t.latency.add(rec.LatencyMS)
+	if rec.FirstTokenMS > 0 {
+		// Time on hold is not a slow first token, as in the statistics.
+		t.firstToken.add(max(rec.FirstTokenMS-rec.PausedMS, 0))
+	}
+	if len(rec.Tries) > 1 {
+		t.failovers += len(rec.Tries) - 1
+	}
+}
+
+// requestMetrics keeps the counters while the daemon runs.
+type requestMetrics struct {
+	mu     sync.Mutex
+	totals *metricsTotals
+	last   recordMark // the newest request that is counted
+}
+
+// recordMark tells one logged request from the others.
+type recordMark struct {
+	at, latencyMS int64
+	id            string
+}
+
+func markOf(rec *store.RequestRecord) recordMark {
+	return recordMark{at: rec.Time.UnixNano(), latencyMS: rec.LatencyMS, id: rec.ID}
+}
+
+// newRequestMetrics starts the counters at zero: newest, the last request that
+// was logged before the start, is not counted.
+func newRequestMetrics(newest []store.RequestRecord) *requestMetrics {
+	m := &requestMetrics{totals: newMetricsTotals()}
+	if len(newest) > 0 {
+		m.last = markOf(&newest[0])
+	}
+	return m
+}
+
+// text adds the requests logged since the last call and renders everything.
+// logged reads the request log, newest first; it runs under the lock, so that
+// two scrapes at once do not count a request twice. When the last counted
+// request was trimmed from the log, all that is left in it is newer.
+func (m *requestMetrics) text(logged func() []store.RequestRecord, in metricsInput) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	recs := logged()
+	for i := range recs {
+		if markOf(&recs[i]) == m.last {
+			break
+		}
+		m.totals.add(&recs[i])
+	}
+	if len(recs) > 0 {
+		m.last = markOf(&recs[0])
+	}
+	return m.totals.text(in)
+}
+
+// text renders the full Prometheus text output for the counters + in. Output is
 // deterministic: families are emitted in a fixed order and every family's
 // sample lines are sorted.
-func metricsText(recs []store.RequestRecord, in metricsInput) string {
+func (t *metricsTotals) text(in metricsInput) string {
 	var b strings.Builder
 
 	families := []*metricFamily{}
@@ -141,80 +281,13 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 	up := add("goproxy_up", "Whether the GoProxy core is serving (always 1).", "gauge")
 	up.samples = append(up.samples, promLine("goproxy_up", nil, strconv.Itoa(in.Up)))
 
-	// Aggregate the request log.
-	type reqKey struct{ model, provider, class string }
-	reqCounts := map[reqKey]int{}
-	userCounts := map[string]int{}
-	tokensIn, tokensOut, tokensCached, tokensCacheWrite, tokensTotal := 0, 0, 0, 0, 0
-	cacheObserved, cacheSynthesized, cacheUnknown, cacheObservedInput, cacheObservedRead := 0, 0, 0, 0, 0
-	errors, replays := 0, 0
-	cost := 0.0
-	histCount := 0
-	histSum := int64(0)
-	histBuckets := make([]int, len(latencyBuckets)+1) // last = +Inf
-	var firstSum int64
-	firstCount := 0
-	firstBuckets := make([]int, len(firstTokenBuckets)+1)
-	failovers := 0
-	for i := range recs {
-		rec := &recs[i]
-		reqCounts[reqKey{rec.Model, rec.Provider, statusClass(rec.Status)}]++
-		if rec.UserID != "" {
-			userCounts[rec.UserID]++
-		}
-		tokensIn += rec.Tokens.Input
-		tokensOut += rec.Tokens.Output
-		tokensCached += rec.Tokens.Cached
-		tokensCacheWrite += rec.Tokens.CacheWrite
-		// Canonical total: cache read/write are subsets of input, never added twice.
-		tokensTotal += rec.Tokens.AccountingTotal()
-		switch rec.Tokens.CacheProvenance {
-		case store.CacheObserved:
-			cacheObserved++
-			cacheObservedInput += rec.Tokens.Input
-			cacheObservedRead += rec.Tokens.Cached
-		case store.CacheSynthesized:
-			cacheSynthesized++
-		default:
-			cacheUnknown++
-		}
-		if rec.Status < 200 || rec.Status >= 400 {
-			errors++
-		}
-		if rec.ReplayID != "" {
-			replays++
-		}
-		cost += rec.EstimatedCost
-		histSum += rec.LatencyMS
-		histCount++
-		for i, limit := range latencyBuckets {
-			if float64(rec.LatencyMS) <= limit {
-				histBuckets[i]++
-			}
-		}
-		histBuckets[len(histBuckets)-1]++ // +Inf
-		if rec.FirstTokenMS > 0 {
-			firstSum += rec.FirstTokenMS
-			firstCount++
-			for i, limit := range firstTokenBuckets {
-				if float64(rec.FirstTokenMS) <= limit {
-					firstBuckets[i]++
-				}
-			}
-			firstBuckets[len(firstBuckets)-1]++
-		}
-		if len(rec.Tries) > 1 {
-			failovers += len(rec.Tries) - 1
-		}
-	}
-
 	// Requests by model/provider/status_class + per-user counts. Both label
 	// shapes share one counter family so the HELP/TYPE block appears once.
 	reqs := add("goproxy_requests_total",
-		"Proxied requests, split by model/provider/status-class and per user.",
+		"Proxied requests since GoProxy started, split by model/provider/status-class and per user.",
 		"counter")
-	keys := make([]reqKey, 0, len(reqCounts))
-	for k := range reqCounts {
+	keys := make([]reqKey, 0, len(t.requests))
+	for k := range t.requests {
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool {
@@ -234,45 +307,45 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 			promLabel("status_class", k.class),
 		}
 		reqs.samples = append(reqs.samples,
-			promLine("goproxy_requests_total", labels, strconv.Itoa(reqCounts[k])))
+			promLine("goproxy_requests_total", labels, strconv.Itoa(t.requests[k])))
 	}
-	for _, u := range sortedStringKeys(userCounts) {
+	for _, u := range sortedStringKeys(t.users) {
 		reqs.samples = append(reqs.samples,
 			promLine("goproxy_requests_total",
-				[]string{promLabel("user", u)}, strconv.Itoa(userCounts[u])))
+				[]string{promLabel("user", u)}, strconv.Itoa(t.users[u])))
 	}
 
-	// Token totals (sums across all log records).
+	// Token totals.
 	tokens := add("goproxy_tokens_total",
-		"Total tokens (input+output) across all logged requests; cache read/write are subsets of input.", "counter")
-	tokens.samples = append(tokens.samples, promLine("goproxy_tokens_total", nil, strconv.Itoa(tokensTotal)))
+		"Total tokens (input+output) since GoProxy started; cache read/write are subsets of input.", "counter")
+	tokens.samples = append(tokens.samples, promLine("goproxy_tokens_total", nil, strconv.Itoa(t.tokensAll)))
 	tokensInF := add("goproxy_tokens_input_total",
-		"Total input tokens across all logged requests.", "counter")
-	tokensInF.samples = append(tokensInF.samples, promLine("goproxy_tokens_input_total", nil, strconv.Itoa(tokensIn)))
+		"Total input tokens since GoProxy started.", "counter")
+	tokensInF.samples = append(tokensInF.samples, promLine("goproxy_tokens_input_total", nil, strconv.Itoa(t.tokensIn)))
 	tokensOutF := add("goproxy_tokens_output_total",
-		"Total output tokens across all logged requests.", "counter")
-	tokensOutF.samples = append(tokensOutF.samples, promLine("goproxy_tokens_output_total", nil, strconv.Itoa(tokensOut)))
+		"Total output tokens since GoProxy started.", "counter")
+	tokensOutF.samples = append(tokensOutF.samples, promLine("goproxy_tokens_output_total", nil, strconv.Itoa(t.tokensOut)))
 	tokensCachedF := add("goproxy_tokens_cached_total",
-		"Total cached (cache-read) tokens across all logged requests.", "counter")
-	tokensCachedF.samples = append(tokensCachedF.samples, promLine("goproxy_tokens_cached_total", nil, strconv.Itoa(tokensCached)))
+		"Total cached (cache-read) tokens since GoProxy started.", "counter")
+	tokensCachedF.samples = append(tokensCachedF.samples, promLine("goproxy_tokens_cached_total", nil, strconv.Itoa(t.tokensCached)))
 
 	tokensCacheWriteF := add("goproxy_tokens_cache_write_total",
-		"Total cache-write (cache-creation) tokens across all logged requests.", "counter")
+		"Total cache-write (cache-creation) tokens since GoProxy started.", "counter")
 	tokensCacheWriteF.samples = append(tokensCacheWriteF.samples,
-		promLine("goproxy_tokens_cache_write_total", nil, strconv.Itoa(tokensCacheWrite)))
+		promLine("goproxy_tokens_cache_write_total", nil, strconv.Itoa(t.tokensCacheWrite)))
 
 	telemetryF := add("goproxy_cache_telemetry_requests_total",
-		"Logged requests by cache telemetry provenance; only observed rows inform the cache hit ratio.", "counter")
+		"Requests since GoProxy started by cache telemetry provenance; only observed rows inform the cache hit ratio.", "counter")
 	telemetryF.samples = append(telemetryF.samples,
-		promLine("goproxy_cache_telemetry_requests_total", []string{promLabel("state", store.CacheObserved)}, strconv.Itoa(cacheObserved)),
-		promLine("goproxy_cache_telemetry_requests_total", []string{promLabel("state", store.CacheSynthesized)}, strconv.Itoa(cacheSynthesized)),
-		promLine("goproxy_cache_telemetry_requests_total", []string{promLabel("state", store.CacheUnknown)}, strconv.Itoa(cacheUnknown)),
+		promLine("goproxy_cache_telemetry_requests_total", []string{promLabel("state", store.CacheObserved)}, strconv.Itoa(t.cacheObserved)),
+		promLine("goproxy_cache_telemetry_requests_total", []string{promLabel("state", store.CacheSynthesized)}, strconv.Itoa(t.cacheSynthesized)),
+		promLine("goproxy_cache_telemetry_requests_total", []string{promLabel("state", store.CacheUnknown)}, strconv.Itoa(t.cacheUnknown)),
 	)
 
 	hitF := add("goproxy_cache_hit_ratio",
 		"Cache-read tokens over observed input tokens (cache-observed requests only).", "gauge")
-	if cacheObservedInput > 0 {
-		ratio := float64(cacheObservedRead) / float64(cacheObservedInput)
+	if t.cacheObservedInput > 0 {
+		ratio := float64(t.cacheObservedRead) / float64(t.cacheObservedInput)
 		if ratio < 0 {
 			ratio = 0
 		}
@@ -284,50 +357,27 @@ func metricsText(recs []store.RequestRecord, in metricsInput) string {
 	}
 
 	errs := add("goproxy_errors_total",
-		"Non-2xx request outcomes across all logged requests.", "counter")
-	errs.samples = append(errs.samples, promLine("goproxy_errors_total", nil, strconv.Itoa(errors)))
+		"Non-2xx request outcomes since GoProxy started.", "counter")
+	errs.samples = append(errs.samples, promLine("goproxy_errors_total", nil, strconv.Itoa(t.errors)))
 
 	replaysF := add("goproxy_replays_total",
-		"Requests replayed from a captured body (M2).", "counter")
-	replaysF.samples = append(replaysF.samples, promLine("goproxy_replays_total", nil, strconv.Itoa(replays)))
+		"Requests replayed from a captured body since GoProxy started.", "counter")
+	replaysF.samples = append(replaysF.samples, promLine("goproxy_replays_total", nil, strconv.Itoa(t.replays)))
 
 	costF := add("goproxy_estimated_cost_usd_total",
-		"Estimated USD cost of all logged requests (estimator-only data).", "counter")
+		"Estimated USD cost since GoProxy started (estimator-only data).", "counter")
 	costF.samples = append(costF.samples,
-		promLine("goproxy_estimated_cost_usd_total", nil, strconv.FormatFloat(cost, 'g', -1, 64)))
+		promLine("goproxy_estimated_cost_usd_total", nil, strconv.FormatFloat(t.cost, 'g', -1, 64)))
 
-	// Latency histogram: cumulative buckets + sum + count (histogram-pair
-	// representation so scrapers can derive percentiles).
-	hist := add("goproxy_latency_ms",
-		"Request latency in milliseconds (histogram).", "histogram")
-	for i, limit := range latencyBuckets {
-		hist.samples = append(hist.samples, promLine("goproxy_latency_ms_bucket",
-			[]string{promLabel("le", strconv.FormatFloat(limit, 'g', -1, 64))},
-			strconv.Itoa(histBuckets[i])))
-	}
-	hist.samples = append(hist.samples, promLine("goproxy_latency_ms_bucket",
-		[]string{promLabel("le", "+Inf")}, strconv.Itoa(histCount)))
-	hist.samples = append(hist.samples,
-		promLine("goproxy_latency_ms_sum", nil, strconv.FormatInt(histSum, 10)),
-		promLine("goproxy_latency_ms_count", nil, strconv.Itoa(histCount)))
-
-	// First-token histogram (same up-to-10-minute range).
+	hist := add("goproxy_latency_ms", "Request latency in milliseconds (histogram).", "histogram")
+	hist.samples = t.latency.samples("goproxy_latency_ms")
 	ft := add("goproxy_first_token_ms",
-		"Time to first token in milliseconds (histogram).", "histogram")
-	for i, limit := range firstTokenBuckets {
-		ft.samples = append(ft.samples, promLine("goproxy_first_token_ms_bucket",
-			[]string{promLabel("le", strconv.FormatFloat(limit, 'g', -1, 64))},
-			strconv.Itoa(firstBuckets[i])))
-	}
-	ft.samples = append(ft.samples, promLine("goproxy_first_token_ms_bucket",
-		[]string{promLabel("le", "+Inf")}, strconv.Itoa(firstCount)))
-	ft.samples = append(ft.samples,
-		promLine("goproxy_first_token_ms_sum", nil, strconv.FormatInt(firstSum, 10)),
-		promLine("goproxy_first_token_ms_count", nil, strconv.Itoa(firstCount)))
+		"Time to first token in milliseconds, without the time on hold (histogram).", "histogram")
+	ft.samples = t.firstToken.samples("goproxy_first_token_ms")
 
 	fo := add("goproxy_failovers_total",
-		"Upstream failover attempts beyond the first try across logged requests.", "counter")
-	fo.samples = append(fo.samples, promLine("goproxy_failovers_total", nil, strconv.Itoa(failovers)))
+		"Upstream failover attempts beyond the first try since GoProxy started.", "counter")
+	fo.samples = append(fo.samples, promLine("goproxy_failovers_total", nil, strconv.Itoa(t.failovers)))
 
 	// Runtime gauges.
 	inFlight := add("goproxy_in_flight_requests", "Open requests right now.", "gauge")
@@ -390,6 +440,28 @@ func sortedStringMapKeys(m map[string]string) []string {
 	return out
 }
 
+// accountLabels gives each account id a label of its own: the name, with the id
+// when another account has the same name. Prometheus rejects a scrape that has
+// the same series twice.
+func accountLabels(accts []accounts.Account) map[string]string {
+	named := map[string]int{}
+	for _, a := range accts {
+		named[a.Name]++
+	}
+	out := make(map[string]string, len(accts))
+	for _, a := range accts {
+		switch {
+		case a.Name == "":
+			out[a.ID] = a.ID
+		case named[a.Name] > 1:
+			out[a.ID] = a.Name + " (" + a.ID + ")"
+		default:
+			out[a.ID] = a.Name
+		}
+	}
+	return out
+}
+
 // handleMetrics implements GET /api/metrics — the Prometheus text exposition
 // endpoint. It is behind the normal admin auth (Authorization: Bearer), so
 // scrapers authenticate with an Authorization header carrying the admin token.
@@ -403,19 +475,15 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	in := metricsInput{Up: 1}
 	if s.opts.Registry != nil {
 		accts := s.opts.Registry.List()
+		labels := accountLabels(accts)
 		in.ActiveAccounts = len(accts)
 		in.AccountStates = make(map[string]string, len(accts))
 		for _, a := range accts {
-			name := a.Name
-			if name == "" {
-				name = a.ID
-			}
+			name := labels[a.ID]
 			st := string(a.State)
 			if a.Invalid {
 				st = "invalid"
 			}
-			// Accounts with the same display name collapse to one gauge — the
-			// id is not exposed to keep the metric human-readable.
 			in.AccountStates[name] = st
 			if a.Enabled && (a.Invalid || a.CooldownUntil.After(now) || a.State == quota.StateRateLimited) {
 				in.Benched++
@@ -448,8 +516,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.opts.Bus != nil {
 		in.PollerSubscribers = s.opts.Bus.Subscribers()
 	}
-	recs := s.recentRequests(0)
 	w.Header().Set("Content-Type", metricsContentType)
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, metricsText(recs, in))
+	_, _ = io.WriteString(w, s.metrics.text(func() []store.RequestRecord { return s.recentRequests(0) }, in))
 }

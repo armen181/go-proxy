@@ -3254,6 +3254,7 @@
     "/api/metrics": {
       "get": {
         "summary": "Prometheus metrics",
+        "description": "The *_total series and the histograms count the requests since GoProxy started and only go up while it runs. goproxy_first_token_ms leaves out the time on hold. The account label is the account's name, with the id added when two accounts have the same name.",
         "tags": [
           "export"
         ],

@@ -177,6 +177,8 @@ type Server struct {
 	// refresh runs the background catalog and VPN refreshes that /api/state
 	// starts instead of waiting on them (at most one per key).
 	refresh bgRefresh
+	// metrics are the request counters of GET /api/metrics.
+	metrics *requestMetrics
 }
 
 // New builds the admin server.
@@ -185,6 +187,7 @@ func New(opts Options) *Server {
 		opts.Logger = log.Default()
 	}
 	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore()}
+	s.metrics = newRequestMetrics(s.recentRequests(1))
 	s.handler = netguard.Guard(gzipJSON(s.routes()), netguard.AllowLocal(s.allowedHosts))
 	// A new opencode sign-in is announced on the event bus (SSE) so the admin
 	// UI can offer to approve it.
