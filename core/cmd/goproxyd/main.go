@@ -32,6 +32,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -52,6 +53,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/admin"
 	"github.com/goproxy/goproxy-core/internal/aging"
+	"github.com/goproxy/goproxy-core/internal/backup"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
@@ -84,7 +86,11 @@ var daemonLog = logbuf.New(logbuf.DefaultMaxBytes, os.Stderr)
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.SetOutput(daemonLog)
-	if err := run(); err != nil {
+	err := run()
+	if errors.Is(err, errRestart) {
+		err = restartSelf()
+	}
+	if err != nil {
 		log.Fatalf("goproxyd: %v", err)
 	}
 }
@@ -142,6 +148,20 @@ func run() error {
 		configPwMu.RLock()
 		defer configPwMu.RUnlock()
 		return configPw
+	}
+	// A backup restored in the web UI is put in place now, before anything in
+	// the data folder is read (the key files below are part of a backup).
+	restored, err := backup.ApplyPending(*dataDir, *configPath, configPassword)
+	var startWarnings []string
+	var notDone *backup.NotDoneError
+	switch {
+	case errors.As(err, &notDone):
+		log.Printf("ERROR: %v", err)
+		startWarnings = append(startWarnings, err.Error()+"; restore it again in Settings, Backup")
+	case err != nil:
+		return err
+	case restored != nil:
+		log.Printf("restored the backup of %s; the replaced files are in %s", restored.Created.Local().Format(time.DateTime), filepath.Join(*dataDir, restored.Before))
 	}
 	odAPIKey, _, err := resolveSecret("od-api-key", *openDesignAPIKey, *openDesignAPIKeyFile, "OD_API_TOKEN")
 	if err != nil {
@@ -217,6 +237,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	stdinToken := ""
 	// In the container there is no sidecar: stdin is /dev/null or a pipe, and
 	// the admin login comes from admin-credentials.json.
 	if token == "" && !inContainer {
@@ -224,6 +245,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		stdinToken = token
 	}
 	if token == "" && !inContainer {
 		return fmt.Errorf("no --admin-token provided and stdin is a terminal; pass --admin-token or pipe it via stdin")
@@ -483,11 +505,10 @@ func run() error {
 	proxyBind, proxyBindWarn := config.EffectiveBind(cfg.Settings.ProxyBind, proxyAuthConfigured)
 	adminAuthConfigured := (cfg.AdminAuth != nil && !cfg.AdminAuth.MustChange) || token != "" || len(cfg.APITokens) > 0
 	adminBind, adminBindWarn := config.EffectiveAdminBind(cfg.Settings.AdminBind, adminAuthConfigured)
-	var bindWarnings []string
 	for _, w := range []string{proxyBindWarn, adminBindWarn} {
 		if w != "" {
 			log.Printf("ERROR: %s", w)
-			bindWarnings = append(bindWarnings, w)
+			startWarnings = append(startWarnings, w)
 		}
 	}
 
@@ -646,7 +667,32 @@ func run() error {
 		func(id, _, title, msg string) {
 			bus.Publish(proxy.Event{Type: proxy.EventMachineAlert, MachineID: id, Title: title, Message: msg, Severity: "error"})
 		})
+	backups := &backup.Service{
+		DataDir: *dataDir, ConfigPath: *configPath, ConfigPassword: currentConfigPassword,
+		Config: func() *config.Config { // as saveConfig writes it
+			c := live.Get()
+			c.Accounts, c.Users = reg.ConfigAccounts(), userReg.ConfigUsers()
+			return c
+		},
+		Store: st, Sessions: sessionReg,
+		SaveState: func() { saveState(st, reg, rtr) },
+	}
+	nightly := backup.NewNightly(backups, func(why string) {
+		log.Printf("ERROR: nightly backup: %s", why)
+		bus.Publish(proxy.Event{Type: proxy.EventBackupFailed, Severity: "error",
+			Message: strings.ToUpper(why[:1]) + why[1:] + ". GoProxy tries again every hour."})
+	})
+	restartCh := make(chan struct{}, 1)
 	adminSrv := admin.New(admin.Options{
+		Backup:   backups,
+		Nightly:  nightly,
+		Restored: restored,
+		Restart: func() {
+			select {
+			case restartCh <- struct{}{}:
+			default: // on its way
+			}
+		},
 		ODControl:       openDesignControlClient,
 		Machines:        machineSvc,
 		MCP:             mcpHandler,
@@ -680,7 +726,7 @@ func run() error {
 		VPN:             vpnMgr,
 		DockerVPN:       dockerMgr,
 		Version:         Version,
-		Warnings:        bindWarnings,
+		Warnings:        startWarnings,
 		Aging:           agingState,
 		Vision:          visionBridge,
 		// Embedded static web UI (phase 2): served on the admin port, same
@@ -734,7 +780,9 @@ func run() error {
 		Version, proxyBind, cfg.Settings.ProxyPort, adminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec)
 
 	// Graceful shutdown on SIGINT/SIGTERM.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stopWork := context.WithCancel(signals)
+	defer stopWork()
 	// Keep VPN containers alive without the status page open: a dead tunnel
 	// is restarted every 30 s with backoff.
 	dockerMgr.StartReconciler(ctx)
@@ -762,10 +810,16 @@ func run() error {
 		}
 		return false
 	})
+	go nightly.Run(ctx)
 	defer stop()
+	restart := false
 	select {
 	case <-ctx.Done():
 		log.Printf("shutting down…")
+	case <-restartCh:
+		restart = true
+		stopWork()
+		log.Printf("restarting…")
 	case err := <-errCh:
 		if err != nil && !strings.Contains(err.Error(), "closed") {
 			return err
@@ -786,6 +840,12 @@ func run() error {
 	save()
 	vpnMgr.Close()
 	dockerMgr.Close()
+	if restart && signals.Err() == nil { // a signal meanwhile means: stop
+		if err := keepStdinToken(stdinToken); err != nil {
+			return err
+		}
+		return errRestart
+	}
 	log.Printf("bye")
 	return nil
 }
