@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -34,7 +35,32 @@ type fakeDSH struct {
 	listen string
 	mu     sync.Mutex
 	seen   []http.Header
+	// restarts changes the login token and forgets the cookies, as a restart
+	// of dsh does. signIns counts the exchanged tokens. down makes GoProxy's
+	// connections fail; noLink keeps the login link back.
+	restarts, signIns int
+	down, noLink      bool
 }
+
+// restart is dsh stopping and starting again.
+func (f *fakeDSH) restart() {
+	f.mu.Lock()
+	f.restarts++
+	f.mu.Unlock()
+	f.srv.CloseClientConnections()
+}
+
+// now is s as it is since the last restart.
+func (f *fakeDSH) now(s string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.restarts == 0 {
+		return s
+	}
+	return s + strconv.Itoa(f.restarts)
+}
+
+func (f *fakeDSH) set(fn func()) { f.mu.Lock(); defer f.mu.Unlock(); fn() }
 
 func newFakeDSH(t *testing.T) *fakeDSH {
 	t.Helper()
@@ -48,15 +74,16 @@ func newFakeDSH(t *testing.T) *fakeDSH {
 			return
 		}
 		if r.URL.Path == "/" && r.URL.Query().Get("token") != "" {
-			if r.URL.Query().Get("token") != "good" {
+			if r.URL.Query().Get("token") != f.now("good") {
 				http.Error(w, "bad token", http.StatusUnauthorized)
 				return
 			}
-			http.SetCookie(w, &http.Cookie{Name: "dsh-auth-x", Value: "v1", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			f.set(func() { f.signIns++ })
+			http.SetCookie(w, &http.Cookie{Name: "dsh-auth-x", Value: f.now("v1"), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 			http.Redirect(w, r, "./", http.StatusSeeOther)
 			return
 		}
-		if c, err := r.Cookie("dsh-auth-x"); err != nil || (c.Value != "v1" && c.Value != "v2") {
+		if c, err := r.Cookie("dsh-auth-x"); err != nil || (c.Value != f.now("v1") && c.Value != f.now("v2")) {
 			http.Error(w, "connect to this host", http.StatusUnauthorized)
 			return
 		}
@@ -74,11 +101,13 @@ func newFakeDSH(t *testing.T) *fakeDSH {
 				}
 				_ = c.Write(r.Context(), typ, append([]byte("echo:"), msg...))
 			}
+		case "/echo":
+			_, _ = io.Copy(w, r.Body)
 		case "/redirect-abs":
 			http.Redirect(w, r, "/inner", http.StatusFound)
 		default:
 			// dsh renews its cookie on the way.
-			http.SetCookie(w, &http.Cookie{Name: "dsh-auth-x", Value: "v2", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			http.SetCookie(w, &http.Cookie{Name: "dsh-auth-x", Value: f.now("v2"), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 			_, _ = io.WriteString(w, `<!DOCTYPE html><html><head><base href="./"><title>DeepSeek Harness</title></head></html>`)
 		}
 	}))
@@ -95,10 +124,22 @@ func (f *fakeDSH) lastHeader() http.Header {
 
 // DSHLoginLink, DSHTarget and DSHDial fake the Remote PCs side.
 func (f *fakeDSH) DSHLoginLink(context.Context, string) (string, error) {
-	return "http://" + f.listen + "/?token=good", nil
+	f.mu.Lock()
+	no := f.noLink
+	f.mu.Unlock()
+	if no {
+		return "", errors.New("the DSH web UI has not printed its login link yet")
+	}
+	return "http://" + f.listen + "/?token=" + f.now("good"), nil
 }
 func (f *fakeDSH) DSHTarget(context.Context, string) (string, error) { return f.listen, nil }
 func (f *fakeDSH) DSHDial(ctx context.Context, _, listen string) (net.Conn, error) {
+	f.mu.Lock()
+	down := f.down
+	f.mu.Unlock()
+	if down {
+		return nil, errors.New("connection refused")
+	}
 	var d net.Dialer
 	return d.DialContext(ctx, "tcp", listen)
 }
@@ -601,5 +642,128 @@ func TestDSHGatewayClosesWithThePC(t *testing.T) {
 	}
 	if !answers(other) {
 		t.Fatal("the other PC's port closed too")
+	}
+}
+
+// browse returns a browser with DSH of pc1 open.
+func (f *dshProxyFixture) browse(t *testing.T) (*http.Client, string) {
+	t.Helper()
+	c := browser(t)
+	if code, body := get(t, c, f.open(t, "pc1", f.passwordLogin(t))); code != http.StatusOK {
+		t.Fatalf("open: %d %s", code, body)
+	}
+	return c, f.gw.URL + "/pc/pc1/dsh"
+}
+
+// After a restart of dsh its cookie is worthless. GoProxy signs in again and
+// repeats the request: the open page goes on.
+func TestDSHProxySignsInAgainAfterARestart(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	c, base := f.browse(t)
+
+	f.dsh.restart()
+	if code, body := get(t, c, base+"/"); code != http.StatusOK || !strings.Contains(body, "DeepSeek Harness") {
+		t.Fatalf("page after a restart: %d %s", code, body)
+	}
+
+	f.dsh.restart()
+	f.srv.dshSignInAgainAfter = 0
+	resp, err := c.Post(base+"/echo", "application/json", strings.NewReader(`{"text":"kept"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(b) != `{"text":"kept"}` {
+		t.Fatalf("post after a restart: %d %q", resp.StatusCode, b)
+	}
+
+	f.dsh.restart()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(base, "http")+"/api/remote.mux", &websocket.DialOptions{
+		HTTPClient: c, HTTPHeader: http.Header{"Origin": {f.gw.URL}},
+	})
+	if err != nil {
+		t.Fatalf("websocket after a restart: %v", err)
+	}
+	defer ws.CloseNow()
+	_ = ws.Write(ctx, websocket.MessageText, []byte("hi"))
+	if _, msg, err := ws.Read(ctx); err != nil || string(msg) != "echo:hi" {
+		t.Fatalf("websocket: %q %v", msg, err)
+	}
+	if f.dsh.signIns != 4 {
+		t.Fatalf("%d sign-ins for an open and 3 restarts", f.dsh.signIns)
+	}
+}
+
+// A page asks for many things at once: one sign-in serves them all.
+func TestDSHProxySignsInOnceForManyRequests(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	c, base := f.browse(t)
+	f.dsh.restart()
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			if resp, err := c.Get(base + "/"); err != nil || resp.StatusCode != http.StatusOK {
+				t.Errorf("got %v %v", resp, err)
+			} else {
+				_ = resp.Body.Close()
+			}
+		})
+	}
+	wg.Wait()
+	if f.dsh.signIns != 2 {
+		t.Fatalf("%d sign-ins, want the first and one more", f.dsh.signIns)
+	}
+}
+
+// While dsh is down or not ready, the page says so and tries again by itself;
+// a program's request gets the plain error.
+func TestDSHProxyPageWaitsForDSH(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	c, base := f.browse(t)
+	ask := func(accept string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, base+"/", nil)
+		req.Header.Set("Accept", accept)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp
+	}
+	f.dsh.restart()
+	for name, set := range map[string]func(){
+		"down":      func() { f.dsh.down, f.dsh.noLink = true, false },
+		"not ready": func() { f.dsh.down, f.dsh.noLink = false, true },
+	} {
+		f.dsh.set(set)
+		if resp := ask("text/html,*/*"); resp.StatusCode != http.StatusBadGateway || resp.Header.Get("Refresh") == "" {
+			t.Errorf("%s: %d, Refresh %q", name, resp.StatusCode, resp.Header.Get("Refresh"))
+		}
+		if resp := ask("application/json"); resp.StatusCode < 400 || resp.Header.Get("Refresh") != "" {
+			t.Errorf("%s, a program: %d, Refresh %q", name, resp.StatusCode, resp.Header.Get("Refresh"))
+		}
+	}
+	f.dsh.set(func() { f.dsh.down, f.dsh.noLink = false, false })
+	f.srv.dshSignInAgainAfter = 0
+	if resp := ask("text/html"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("ready again: %d", resp.StatusCode)
+	}
+}
+
+// A 401 that has nothing to do with the cookie must not sign in on every
+// request (each one makes a new device in dsh's list).
+func TestDSHProxySignInHasALimit(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	c, base := f.browse(t)
+	f.dsh.restart()
+	f.dsh.set(func() { f.dsh.noLink = true })
+	get(t, c, base+"/")
+	f.dsh.set(func() { f.dsh.noLink = false })
+	if code, _ := get(t, c, base+"/"); code != http.StatusUnauthorized || f.dsh.signIns != 1 {
+		t.Fatalf("a second try at once: %d, %d sign-ins", code, f.dsh.signIns)
 	}
 }

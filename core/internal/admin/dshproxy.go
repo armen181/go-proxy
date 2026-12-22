@@ -10,6 +10,7 @@ package admin
 // never gets in the way, and the web UI can stay on the PC's loopback.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -63,7 +64,11 @@ type dshProxySession struct {
 	mu      sync.Mutex
 	listen  string
 	cookies map[string]*http.Cookie // dsh's own cookies, never sent to the browser
+	signIns int                     // counts the sign-ins to dsh
 	rp      *httputil.ReverseProxy
+
+	againMu sync.Mutex // one sign-in at a time
+	triedAt time.Time  // the last try of dshSignInAgain
 }
 
 type dshProxyState struct {
@@ -725,8 +730,99 @@ func (s *Server) dshSignIn(ctx context.Context, b dshBackend, ps *dshProxySessio
 	for _, c := range got {
 		ps.cookies[c.Name] = c
 	}
+	ps.signIns++
 	ps.mu.Unlock()
 	return nil
+}
+
+const (
+	// dshSignInPause is the least time between two sign-ins of a session.
+	dshSignInPause = 5 * time.Second
+	// dshReplayMax is the largest request body kept to send it a second time.
+	dshReplayMax = 1 << 20
+)
+
+// errDSHStarting: dsh runs, but GoProxy cannot sign in yet.
+var errDSHStarting = errors.New("DSH does not accept GoProxy's sign-in yet")
+
+// dshRoundTripper sends requests to the PC's web UI with dsh's cookies. dsh
+// forgets them when it restarts and answers 401: GoProxy then signs in again
+// and sends the request once more, so an open page goes on.
+type dshRoundTripper struct {
+	s  *Server
+	b  dshBackend
+	ps *dshProxySession
+}
+
+func (rt dshRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, whole := []byte(nil), req.Body == nil || req.Body == http.NoBody
+	if !whole && req.ContentLength > 0 && req.ContentLength <= dshReplayMax {
+		var err error
+		if body, err = io.ReadAll(req.Body); err != nil {
+			return nil, err
+		}
+		whole = true
+	}
+	send := func() (*http.Response, int, error) {
+		out := req.Clone(req.Context())
+		if body != nil {
+			out.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		n := rt.ps.address(out)
+		resp, err := rt.ps.transport.RoundTrip(out)
+		return resp, n, err
+	}
+	resp, n, err := send()
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		return resp, err
+	}
+	if !rt.s.dshSignInAgain(rt.b, rt.ps, n) || !whole {
+		return resp, nil
+	}
+	_ = resp.Body.Close()
+	resp, _, err = send()
+	return resp, err
+}
+
+// address points a request at dsh with its current cookies. It returns the
+// number of the sign-in they are from.
+func (ps *dshProxySession) address(out *http.Request) int {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	out.URL.Host, out.Host = ps.listen, ps.listen
+	for _, c := range ps.cookies {
+		out.AddCookie(&http.Cookie{Name: c.Name, Value: c.Value})
+	}
+	if out.Header.Get("Origin") != "" {
+		out.Header.Set("Origin", "http://"+ps.listen)
+	}
+	return ps.signIns
+}
+
+// dshSignInAgain signs in to dsh after a 401 for a request with the cookies of
+// sign-in n. It reports whether there are newer ones to try. A page sends many
+// requests at once: the first one signs in, the others wait for it.
+func (s *Server) dshSignInAgain(b dshBackend, ps *dshProxySession, n int) bool {
+	ps.againMu.Lock()
+	defer ps.againMu.Unlock()
+	ps.mu.Lock()
+	newer := ps.signIns != n
+	ps.mu.Unlock()
+	if newer {
+		return true
+	}
+	if time.Since(ps.triedAt) < s.dshSignInAgainAfter {
+		return false
+	}
+	ps.triedAt = time.Now()
+	ctx, cancel := context.WithTimeout(ps.ctx, 30*time.Second)
+	defer cancel()
+	return s.dshSignIn(ctx, b, ps) == nil
+}
+
+// dshWantsPage reports whether a person's browser asked for a page.
+func dshWantsPage(r *http.Request) bool {
+	return r.Method == http.MethodGet && r.Header.Get("Upgrade") == "" && strings.Contains(r.Header.Get("Accept"), "text/html")
 }
 
 // dshReverseProxy forwards to the PC's web UI: the GoProxy path prefix comes
@@ -737,16 +833,7 @@ func (s *Server) dshReverseProxy(b dshBackend, ps *dshProxySession) *httputil.Re
 	prefix := dshPrefix(ps.machine)
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			ps.mu.Lock()
-			listen := ps.listen
-			cookies := make([]*http.Cookie, 0, len(ps.cookies))
-			for _, c := range ps.cookies {
-				cookies = append(cookies, c)
-			}
-			ps.mu.Unlock()
 			pr.Out.URL.Scheme = "http"
-			pr.Out.URL.Host = listen
-			pr.Out.Host = listen
 			p := strings.TrimPrefix(pr.In.URL.Path, prefix)
 			if p == "" {
 				p = "/"
@@ -760,16 +847,13 @@ func (s *Server) dshReverseProxy(b dshBackend, ps *dshProxySession) *httputil.Re
 			pr.Out.Header.Del("Cookie")
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Referer")
-			for _, c := range cookies {
-				pr.Out.AddCookie(&http.Cookie{Name: c.Name, Value: c.Value})
-			}
-			if pr.In.Header.Get("Origin") != "" {
-				pr.Out.Header.Set("Origin", "http://"+listen)
-			}
 		},
-		Transport:     ps.transport,
+		Transport:     dshRoundTripper{s, b, ps}, // address and cookies
 		FlushInterval: -1,
 		ModifyResponse: func(resp *http.Response) error {
+			if resp.StatusCode == http.StatusUnauthorized && dshWantsPage(resp.Request) {
+				return errDSHStarting
+			}
 			now := time.Now()
 			ps.mu.Lock()
 			for _, c := range resp.Cookies() {
@@ -795,8 +879,15 @@ func (s *Server) dshReverseProxy(b dshBackend, ps *dshProxySession) *httputil.Re
 			if errors.Is(err, context.Canceled) {
 				return
 			}
-			s.dshPage(w, r, http.StatusBadGateway, "DSH is not reachable",
-				"GoProxy could not reach the DSH web UI on the PC. Check the PC's page in GoProxy (Restart web UI).", ps.machine)
+			if dshWantsPage(r) {
+				w.Header().Set("Refresh", "5")
+			}
+			title := "DSH is not reachable"
+			if errors.Is(err, errDSHStarting) {
+				title = "DSH is starting"
+			}
+			s.dshPage(w, r, http.StatusBadGateway, title,
+				"This page tries again every 5 seconds. If DSH does not come back, use Restart web UI on the PC's page in GoProxy.", ps.machine)
 		},
 	}
 }

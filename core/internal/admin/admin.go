@@ -158,6 +158,8 @@ type Server struct {
 	dshOnce        sync.Once
 	dshProxy       *dshProxyState
 	dshTestBackend dshBackend
+	// dshSignInAgainAfter is dshSignInPause (tests shorten it).
+	dshSignInAgainAfter time.Duration
 	// dshGatewayPort is the port of the DSH gateway listener (0 = none);
 	// with DSHGatewayPerPC it is the first port of the per-PC range.
 	dshGatewayPort atomic.Int32
@@ -193,7 +195,7 @@ func New(opts Options) *Server {
 	if opts.Logger == nil {
 		opts.Logger = log.Default()
 	}
-	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore(), eventsEnd: make(chan struct{})}
+	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore(), eventsEnd: make(chan struct{}), dshSignInAgainAfter: dshSignInPause}
 	s.audit = openAudit(opts.DataDir, opts.Logger)
 	s.metrics = newRequestMetrics(s.recentRequests(1))
 	s.handler = netguard.Guard(gzipJSON(s.audited(s.routes())), netguard.AllowLocal(s.allowedHosts))
