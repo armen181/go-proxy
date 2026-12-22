@@ -55,7 +55,30 @@ type DockerManager struct {
 	execFn func(ctx context.Context, args ...string) ([]byte, error)
 	// imgMu serializes the image check and build (ensureImage).
 	imgMu sync.Mutex
+	// syncMu serializes SyncAccounts calls (admin and the reconciler).
+	syncMu sync.Mutex
+	// lastRefs is the latest account snapshot given to SyncAccounts, so the
+	// periodic reconciler can retry dead containers without an admin call.
+	lastRefs []VPNAccountRef
+	// restart tracks the per-account restart backoff of the reconciler.
+	restart map[string]*restartState
 }
+
+// restartState is the reconciler's backoff for one account.
+type restartState struct {
+	failures int
+	next     time.Time
+}
+
+// vpnReconcileInterval is how often the daemon checks its VPN containers
+// without the status page being viewed.
+var vpnReconcileInterval = 30 * time.Second
+
+// vpnRestartBackoff is the first retry delay; it doubles up to max.
+var (
+	vpnRestartBackoff    = 30 * time.Second
+	vpnRestartBackoffMax = 10 * time.Minute
+)
 
 // Overridable Nord fetchers (tests stub these).
 var FetchOVPNFunc = FetchOVPN
@@ -83,6 +106,7 @@ func (m *DockerManager) startContainerLocked(ctx context.Context, name, vpnDir, 
 	if !m.container {
 		return m.dockerExec(ctx, "run", "-d",
 			"--name", name,
+			"--restart", "on-failure:5",
 			"--label", label,
 			"--cap-add=NET_ADMIN",
 			"--device", "/dev/net/tun",
@@ -92,6 +116,7 @@ func (m *DockerManager) startContainerLocked(ctx context.Context, name, vpnDir, 
 	}
 	out, err := m.dockerExec(ctx, "create",
 		"--name", name,
+		"--restart", "on-failure:5",
 		"--label", label,
 		"--cap-add=NET_ADMIN",
 		"--device", "/dev/net/tun",
@@ -169,6 +194,9 @@ func dockerIsInactiveState(state string) bool {
 // Global mode fetches Nord hosts + ovpns OUTSIDE the manager lock so the
 // admin API (PUT /api/settings toggle) is not blocked during network I/O.
 func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+	m.setLastRefs(refs)
 	// Snapshot global state quickly, then release lock for network I/O.
 	m.mu.Lock()
 	globalEnabled := m.globalVPN != nil && m.globalVPN.Enabled
@@ -1002,6 +1030,119 @@ func (m *DockerManager) waitForHealthyLocked(ctx context.Context, accountID stri
 	m.logger.Printf("vpn-docker: %s waitForHealthy timed out after %s, proceeding to next", name, timeout)
 }
 
+// cloneRefs copies the account list (and VPN configs) for the reconciler.
+func cloneRefs(refs []VPNAccountRef) []VPNAccountRef {
+	out := make([]VPNAccountRef, len(refs))
+	for i, r := range refs {
+		out[i] = r
+		if r.VPN != nil {
+			cp := *r.VPN
+			out[i].VPN = &cp
+		}
+	}
+	return out
+}
+
+func (m *DockerManager) setLastRefs(refs []VPNAccountRef) {
+	cp := cloneRefs(refs)
+	m.mu.Lock()
+	m.lastRefs = cp
+	if m.restart == nil {
+		m.restart = map[string]*restartState{}
+	}
+	m.mu.Unlock()
+}
+
+// StartReconciler checks the VPN containers every vpnReconcileInterval and
+// restarts dead ones with backoff, even when the status page is not open.
+// It returns when ctx ends.
+func (m *DockerManager) StartReconciler(ctx context.Context) {
+	go func() {
+		t := time.NewTicker(vpnReconcileInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				m.ReconcileOnce(ctx)
+			}
+		}
+	}()
+}
+
+// ReconcileOnce refreshes liveness of enabled containers and retries the ones
+// that are not running, with exponential backoff per account.
+func (m *DockerManager) ReconcileOnce(ctx context.Context) {
+	rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	m.mu.Lock()
+	refs := cloneRefs(m.lastRefs)
+	m.refreshAllLivenessLocked(rctx)
+	now := time.Now()
+	need := map[string]bool{}
+	for _, ref := range refs {
+		st, ok := m.status[ref.ID]
+		if !ok || !st.Enabled || st.Connected {
+			continue
+		}
+		if st.Error == "max 3 tunnels - disabled" {
+			continue
+		}
+		rs := m.restart[ref.ID]
+		if rs != nil && now.Before(rs.next) {
+			continue
+		}
+		need[ref.ID] = true
+		m.logger.Printf("vpn-docker: %s is not running (%s); restarting", ref.ID, st.Error)
+	}
+	m.mu.Unlock()
+	if len(need) == 0 {
+		return
+	}
+	_ = m.SyncAccounts(refs)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.restart == nil {
+		m.restart = map[string]*restartState{}
+	}
+	for _, ref := range refs {
+		st, ok := m.status[ref.ID]
+		if !ok || !st.Enabled {
+			continue
+		}
+		if st.Connected {
+			delete(m.restart, ref.ID)
+			continue
+		}
+		if st.Error == "max 3 tunnels - disabled" {
+			continue
+		}
+		if !need[ref.ID] {
+			// Failed by another sync; start its backoff window too so the
+			// reconciler does not hammer it.
+			if _, seen := m.restart[ref.ID]; !seen {
+				m.restart[ref.ID] = &restartState{failures: 1, next: time.Now().Add(vpnRestartBackoff)}
+			}
+			continue
+		}
+		rs := m.restart[ref.ID]
+		if rs == nil {
+			rs = &restartState{}
+			m.restart[ref.ID] = rs
+		}
+		rs.failures++
+		delay := vpnRestartBackoff
+		for i := 1; i < rs.failures && delay < vpnRestartBackoffMax; i++ {
+			delay *= 2
+		}
+		if delay > vpnRestartBackoffMax {
+			delay = vpnRestartBackoffMax
+		}
+		rs.next = time.Now().Add(delay)
+	}
+}
+
 // Close kills all VPN containers.
 func (m *DockerManager) Close() {
 	m.mu.Lock()
@@ -1011,4 +1152,5 @@ func (m *DockerManager) Close() {
 		_, _ = m.dockerExec(context.Background(), "rm", "-f", name)
 	}
 	m.status = make(map[string]*Status)
+	m.restart = map[string]*restartState{}
 }

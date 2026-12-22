@@ -654,6 +654,9 @@ func run() error {
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// Keep VPN containers alive without the status page open: a dead tunnel
+	// is restarted every 30 s with backoff.
+	dockerMgr.StartReconciler(ctx)
 	// Retention: expired request records and captured bodies are pruned hourly,
 	// even when no traffic arrives (the window comes from settings; see
 	// bodiesRetentionHours).

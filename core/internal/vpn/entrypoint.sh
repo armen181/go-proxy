@@ -99,5 +99,21 @@ if ! lock_egress; then
   exit 1
 fi
 
-# Exec tinyproxy in foreground (PID 1 after this line).
-exec tinyproxy -c /etc/tinyproxy/tinyproxy.conf -d
+# Run tinyproxy in the background and supervise both processes: the container
+# must exit when OpenVPN exits, so Docker (and GoProxy's reconciler) restarts
+# it instead of leaving a proxy up with no tunnel.
+tinyproxy -c /etc/tinyproxy/tinyproxy.conf -d &
+TINY_PID=$!
+trap 'kill "$TINY_PID" "$OVPN_PID" 2>/dev/null || true' TERM INT
+while kill -0 "$OVPN_PID" 2>/dev/null && kill -0 "$TINY_PID" 2>/dev/null; do
+  sleep 2
+done
+if ! kill -0 "$OVPN_PID" 2>/dev/null; then
+  echo "entrypoint: openvpn exited; stopping tinyproxy" >&2
+  kill "$TINY_PID" 2>/dev/null || true
+  wait "$OVPN_PID" 2>/dev/null || true
+  exit 1
+fi
+echo "entrypoint: tinyproxy exited; stopping openvpn" >&2
+kill "$OVPN_PID" 2>/dev/null || true
+exit 1
