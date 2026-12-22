@@ -149,6 +149,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 // in plaintext. PUTs with an empty value keep the stored secret.
 func redactSecretSettings(s config.Settings) config.Settings {
 	s.ProxyToken = ""
+	if s.Push != nil {
+		cp := *s.Push
+		cp.GotifyToken = ""
+		s.Push = &cp
+	}
 	if s.GlobalVPN != nil {
 		// Return a copy with AuthPass blanked; AuthUser stays for display.
 		cp := *s.GlobalVPN

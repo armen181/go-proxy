@@ -2338,6 +2338,17 @@
         }
       }
     },
+    "/api/events/history": {
+      "get": {
+        "summary": "Notification history for the web bell",
+        "description": "Newest notification entries (max 50): all-limited, waiting sessions, cache guard, failed requests after failover, Remote PC jobs and offline PCs. No prompts or credentials.",
+        "tags": ["events"],
+        "operationId": "get_api_events_history",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "maximum": 50}}],
+        "responses": {"200": {"description": "Entries.", "content": {"application/json": {"schema": {"type": "object", "properties": {"events": {"type": "array", "items": {"type": "object"}}}}}}}}
+      }
+    },
     "/api/events": {
       "get": {
         "summary": "Live event stream (Server-Sent Events)",
@@ -9693,6 +9704,16 @@
         "type": "request.active",
         "payload": "{type, time, active: ActiveRequest}",
         "when": "An open request starts, changes phase (paused_peak/quota_wait/uploading/waiting_first_token/streaming) or ends (phase done); matches GET /api/requests/active"
+      },
+      {
+        "type": "session.waiting",
+        "payload": "{type, time, sessionId, message}",
+        "when": "A session starts waiting for peak hours; after the configured wait a session.waiting notification is recorded"
+      },
+      {
+        "type": "notification",
+        "payload": "{type, time, title, message, severity, accountId?, machineId?, sessionId?}",
+        "when": "A new notification entry was added (also in GET /api/events/history)"
       }
     ]
   }

@@ -368,11 +368,63 @@
     uname.focus();
   }
 
+  // Notification bell: last 50 notification entries from
+  // GET /api/events/history, updated live by the notification SSE event.
+  var notifItems = [];
+  function notifSeenMs() {
+    try { return Number(localStorage.getItem('goproxy.notif.seen')) || 0; } catch (e) { return 0; }
+  }
+  function renderNotifBadge() {
+    var badge = $('#notif-badge');
+    if (!badge) return;
+    var seen = notifSeenMs();
+    var n = 0;
+    notifItems.forEach(function (e) {
+      var t = Date.parse(e.time || '');
+      if (isFinite(t) && t > seen) n++;
+    });
+    if (n > 0) { badge.hidden = false; badge.textContent = n > 99 ? '99+' : String(n); }
+    else badge.hidden = true;
+  }
+  function fetchNotifications() {
+    if (!api.getSession()) return Promise.resolve();
+    return api.get('/api/events/history', { query: { limit: 50 }, quiet: true }).then(function (r) {
+      notifItems = (r && r.events) || [];
+      renderNotifBadge();
+    }).catch(function () {});
+  }
+  function openNotifications() {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+    openModal('Notifications', holder, { width: '560px' });
+    fetchNotifications().then(function () {
+      if (!notifItems.length) {
+        holder.innerHTML = '<div class="dlg-empty">No notifications yet. Alerts for all-limited, waiting sessions, failed requests, PC jobs and offline PCs appear here.</div>';
+        return;
+      }
+      holder.innerHTML = notifItems.map(function (e) {
+        var t = e.time ? agoText(e.time) : '';
+        return '<div class="notif-row"><div><span class="notif-title">' + escapeHtml(e.title || e.type || 'Notification') + '</span>' +
+          '<span class="notif-meta">' + escapeHtml(t) + '</span></div>' +
+          (e.message ? '<div class="notif-msg">' + escapeHtml(e.message) + '</div>' : '') + '</div>';
+      }).join('');
+      try { localStorage.setItem('goproxy.notif.seen', String(Date.now())); } catch (e2) {}
+      renderNotifBadge();
+    }).catch(function () { holder.innerHTML = '<div class="dlg-empty">Could not load notifications.</div>'; });
+  }
+  state.onNotification = function (ev) {
+    if (!ev) return;
+    notifItems.unshift({ time: ev.time || new Date().toISOString(), type: ev.type, title: ev.title || 'Notification', message: ev.message || '', severity: ev.severity });
+    notifItems = notifItems.slice(0, 50);
+    renderNotifBadge();
+  };
+
   function showApp() {
     loginScreen.hidden = true;
     appShell.hidden = false;
     renderView(true); // initial paint: animate in once
     updateTopbar();
+    fetchNotifications();
   }
 
   function doLogout() {
@@ -575,6 +627,10 @@
         btn.disabled = false;
       });
     });
+
+    // --- notification bell (topbar) ---
+    var bellBtn = $('#notif-bell');
+    if (bellBtn) bellBtn.addEventListener('click', openNotifications);
 
     // --- re-check button (topbar) ---
     $('#recheck-btn').addEventListener('click', function () {
@@ -6725,6 +6781,24 @@
 
     // 4. Notifications
     html += settingsCard('Notifications', 'clock', settingsSwitchRow('set-notifications', 'Desktop notifications', 'Web UI shows in-app toasts; this controls the desktop app.', s.notifications));
+    var push = s.push || {};
+    html += settingsCard('Phone notifications', 'bell',
+      '<div class="setting-row"><div class="setting-label">ntfy URL' +
+      '<span class="setting-sub">Topic URL, e.g. https://ntfy.sh/your-private-topic</span></div>' +
+      '<div class="setting-control"><input class="field-input" id="set-push-ntfy" placeholder="https://ntfy.sh/topic" value="' + escapeHtml(push.ntfyUrl || '') + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Gotify URL</div>' +
+      '<div class="setting-control"><input class="field-input" id="set-push-gotify" placeholder="https://gotify.example" value="' + escapeHtml(push.gotifyUrl || '') + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Gotify token' +
+      '<span class="setting-sub">' + (push.hasGotifyToken ? 'A token is saved; leave blank to keep it.' : 'Application token.') + '</span></div>' +
+      '<div class="setting-control"><input class="field-input" id="set-push-gotify-token" type="password" autocomplete="off" placeholder="' + (push.hasGotifyToken ? 'saved' : 'token') + '" value=""></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Webhook URL' +
+      '<span class="setting-sub">Receives a JSON event on every alert.</span></div>' +
+      '<div class="setting-control"><input class="field-input" id="set-push-webhook" placeholder="https://example/hook" value="' + escapeHtml(push.webhookUrl || '') + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Session waiting alert after (min)' +
+      '<span class="setting-sub">0 = 10 minutes; -1 turns the waiting alert off.</span></div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-push-wait" value="' + escapeHtml(String(push.waitMinutes || 0)) + '"></div></div>' +
+      '<div class="setting-row"><div class="setting-label"></div><div class="setting-control">' +
+      '<button class="btn btn-primary btn-sm" id="set-push-save">Save notifications</button></div></div>');
 
     html += '<h3 class=\"set-group\" data-grp="storage">Storage</h3>';
     // 5. Request capture
@@ -7985,6 +8059,21 @@
         reader.readAsText(file);
       });
     }
+
+    // --- phone notifications ---
+    var pushSave = $('#set-push-save');
+    if (pushSave) pushSave.addEventListener('click', function () {
+      var wait = parseInt($('#set-push-wait').value, 10);
+      if (isNaN(wait)) wait = 0;
+      var patch = { push: {
+        ntfyUrl: $('#set-push-ntfy').value.trim(),
+        gotifyUrl: $('#set-push-gotify').value.trim(),
+        gotifyToken: $('#set-push-gotify-token').value,
+        webhookUrl: $('#set-push-webhook').value.trim(),
+        waitMinutes: wait
+      } };
+      saveSettings(patch);
+    });
 
     // --- theme toggle ---
     var themeSel = $('#set-theme');

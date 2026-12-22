@@ -298,6 +298,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				a.CanResume = true
 			})
 		}
+		if s.opts.Bus != nil {
+			s.opts.Bus.Publish(Event{Type: EventSessionWaiting, SessionID: rec.SessionID, Message: "paused for peak hours until " + end.UTC().Format(time.RFC3339)})
+		}
 		chatClient := (path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat
 		held := time.Now()
 		ok := s.holdStreamForOffPeak(ctx, w, sc, model, end, chatClient, path)
@@ -331,6 +334,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				a.Detail = fmt.Sprintf("paused for peak hours until %s", end.UTC().Format("15:04"))
 				a.CanResume = false
 			})
+		}
+		if s.opts.Bus != nil {
+			s.opts.Bus.Publish(Event{Type: EventSessionWaiting, SessionID: rec.SessionID, Message: "paused for peak hours until " + end.UTC().Format(time.RFC3339)})
 		}
 		held := time.Now()
 		ok := s.waitForOffPeak(ctx, end)

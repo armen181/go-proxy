@@ -39,6 +39,12 @@ const (
 	// EventActive fires when an open request starts, changes phase or ends
 	// (Active is set); the Now panel updates in place.
 	EventActive = "request.active"
+	// EventSessionWaiting fires when a session starts waiting for peak hours;
+	// the notification watcher raises "waiting > N min" from it.
+	EventSessionWaiting = "session.waiting"
+	// EventNotification announces a new entry in the notification history
+	// (Title and Severity are set; the web bell updates from it).
+	EventNotification = "notification"
 )
 
 // Event is one bus event. Payload is kept small and JSON-friendly.
@@ -64,6 +70,11 @@ type Event struct {
 	OK    bool   `json:"ok,omitempty"`
 	// Active is set on request.active events (phase "done" when it ended).
 	Active *ActiveRequest `json:"active,omitempty"`
+	// SessionID is set on session.waiting events.
+	SessionID string `json:"sessionId,omitempty"`
+	// Title and Severity are set on notification events.
+	Title    string `json:"title,omitempty"`
+	Severity string `json:"severity,omitempty"`
 }
 
 // EventBus is a small fan-out broadcaster for SSE subscribers. Subscribers

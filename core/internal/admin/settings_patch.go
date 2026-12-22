@@ -90,6 +90,10 @@ func applySettingsPatch(cur config.Settings, patch map[string]json.RawMessage) (
 		}
 	}
 
+	// A push save with a blank Gotify token keeps the saved one.
+	if present("push") && next.Push != nil && cur.Push != nil && next.Push.GotifyToken == "" {
+		next.Push.GotifyToken = cur.Push.GotifyToken
+	}
 	// The MCP switch changes only through PUT /api/mcp (see handleMCP).
 	next.MCP = cur.MCP
 

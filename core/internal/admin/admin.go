@@ -30,6 +30,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/mcp"
 	"github.com/goproxy/goproxy-core/internal/netguard"
+	"github.com/goproxy/goproxy-core/internal/notify"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/quota"
@@ -138,6 +139,8 @@ type Options struct {
 	// EncryptConfig performs the one-click migration to an encrypted config.
 	ConfigEncrypted func() bool
 	EncryptConfig   func() (string, error)
+	// Notifications is the bell's history ring (nil: empty).
+	Notifications *notify.History
 }
 
 // Server is the admin HTTP server.
@@ -298,6 +301,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/sessions/", s.auth(s.handleSessionItem))
 	mux.HandleFunc("/api/cache-guard/", s.auth(s.handleCacheGuardItem))
 	mux.HandleFunc("/api/events", s.authStream(s.handleEvents))
+	mux.HandleFunc("/api/events/history", s.auth(s.handleEventsHistory))
 	mux.HandleFunc("/api/accounts", s.auth(s.handleAccounts))
 	mux.HandleFunc("/api/accounts/", s.auth(s.handleAccountItem))
 	mux.HandleFunc("/api/accounts/order", s.auth(s.handleOrder))

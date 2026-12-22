@@ -414,6 +414,13 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 			if cfg.Settings.ToolResultAging != nil {
 				m["toolResultAging"] = cfg.Settings.ToolResultAging
 			}
+			if cfg.Settings.Push != nil {
+				m["push"] = map[string]any{
+					"ntfyUrl": cfg.Settings.Push.NtfyURL, "gotifyUrl": cfg.Settings.Push.GotifyURL,
+					"hasGotifyToken": cfg.Settings.Push.GotifyToken != "",
+					"webhookUrl":     cfg.Settings.Push.WebhookURL, "waitMinutes": cfg.Settings.Push.WaitMinutes,
+				}
+			}
 			// The resolved values: enabled, and the memory total (default 200).
 			m["lowWrite"] = map[string]any{
 				"enabled":  cfg.Settings.LowWriteOn(),

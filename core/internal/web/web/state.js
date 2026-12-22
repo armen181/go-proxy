@@ -155,6 +155,9 @@
       case 'request.active':
         if (state.onActive) state.onActive(ev);
         break;
+      case 'notification':
+        if (state.onNotification) state.onNotification(ev);
+        break;
       case 'request.done':
         if (ev && ev.request) {
           var recs = (state.data && state.data.requests) || [];

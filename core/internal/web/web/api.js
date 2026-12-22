@@ -155,7 +155,7 @@
       var es = null;
       var timer = null;
       var names = ['state', 'request.done', 'quota.updated', 'account.state', 'route.changed',
-        'config.changed', 'models.refreshed', 'all.limited', 'cache.blocked', 'opencode.signin.pending', 'machine.updated', 'machine.job', 'group.changed', 'request.active'];
+        'config.changed', 'models.refreshed', 'all.limited', 'cache.blocked', 'opencode.signin.pending', 'machine.updated', 'machine.job', 'group.changed', 'request.active', 'session.waiting', 'notification'];
 
       function schedule(ms) {
         if (closed) return;

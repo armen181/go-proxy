@@ -183,6 +183,39 @@ type ProviderGroup struct {
 	Paused bool `json:"paused,omitempty"`
 }
 
+// PushSettings configures outbound phone notifications. URLs may point at a
+// private ntfy topic (https://ntfy.sh/<topic>), a Gotify server (gotifyUrl +
+// gotifyToken) or any webhook that accepts a JSON event. WaitMinutes is how
+// long a session may wait for peak/quota before a "session waiting" alert
+// fires (0 = default 10, negative = off).
+type PushSettings struct {
+	NtfyURL     string `json:"ntfyUrl,omitempty"`
+	GotifyURL   string `json:"gotifyUrl,omitempty"`
+	GotifyToken string `json:"gotifyToken,omitempty"`
+	WebhookURL  string `json:"webhookUrl,omitempty"`
+	WaitMinutes int    `json:"waitMinutes,omitempty"`
+}
+
+// PushEnabled reports whether any outbound push channel is configured.
+func (p *PushSettings) PushEnabled() bool {
+	return p != nil && (p.NtfyURL != "" || p.GotifyURL != "" || p.WebhookURL != "")
+}
+
+// EffectivePushWait is the session-wait alert delay: default 10 minutes,
+// negative disables it.
+func (p *PushSettings) EffectiveWait() time.Duration {
+	if p == nil {
+		return 10 * time.Minute
+	}
+	if p.WaitMinutes < 0 {
+		return 0
+	}
+	if p.WaitMinutes == 0 {
+		return 10 * time.Minute
+	}
+	return time.Duration(p.WaitMinutes) * time.Minute
+}
+
 // Settings holds the tunable runtime settings.
 type Settings struct {
 	ProxyPort int `json:"proxyPort"`
@@ -205,6 +238,10 @@ type Settings struct {
 	// AllowTailscale lets Remote PCs live on Tailscale addresses
 	// (100.64.0.0/10), which are otherwise refused as not local-network.
 	AllowTailscale bool `json:"allowTailscale,omitempty"`
+	// Push configures phone/push notifications (ntfy, Gotify, generic
+	// webhook). Nil or empty URLs means notifications are off; the event
+	// history and web bell still work.
+	Push *PushSettings `json:"push,omitempty"`
 	// CompactAtTokens starts client auto-compaction earlier when the session
 	// context reaches this many tokens (0 = client default). Client configs
 	// (opencode Setup, DSH Set up) are written from it.
@@ -1523,6 +1560,10 @@ func cloneConfig(c *Config) *Config {
 	if c.Settings.MCP != nil {
 		m := *c.Settings.MCP
 		cp.Settings.MCP = &m
+	}
+	if c.Settings.Push != nil {
+		p := *c.Settings.Push
+		cp.Settings.Push = &p
 	}
 	if len(c.Settings.CompactAtTokensModels) > 0 {
 		cp.Settings.CompactAtTokensModels = make(map[string]int, len(c.Settings.CompactAtTokensModels))

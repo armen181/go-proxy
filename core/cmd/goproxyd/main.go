@@ -626,6 +626,7 @@ func run() error {
 		Log:      log.Printf,
 	})
 	proxySrv.SetMCP(mcpHandler)
+	notifHistory := notify.NewHistory(50)
 	adminSrv := admin.New(admin.Options{
 		ODControl:       openDesignControlClient,
 		Machines:        machineSvc,
@@ -655,6 +656,7 @@ func run() error {
 		LiveWarnings:    liveWarnings,
 		ConfigEncrypted: func() bool { return currentConfigPassword() != "" },
 		EncryptConfig:   encryptConfig,
+		Notifications:   notifHistory,
 		VPN:             vpnMgr,
 		DockerVPN:       dockerMgr,
 		Version:         Version,
@@ -726,6 +728,18 @@ func run() error {
 	// Desktop notification when the cache guard stops a session
 	// (settings.notifications, default on; best effort via notify-send).
 	go notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() }).Watch(ctx, bus)
+	// Push notifications (ntfy/Gotify/webhook) and the bell's event history.
+	pusher := notify.NewPusher(func() config.Settings { return live.Get().Settings }, notifHistory, func(id string) bool {
+		if machineSvc == nil {
+			return true
+		}
+		v, ok := machineSvc.Get(id)
+		if !ok || v.Status.Checked.IsZero() {
+			return true
+		}
+		return v.Status.Online
+	})
+	go pusher.Watch(ctx, bus)
 	defer stop()
 	select {
 	case <-ctx.Done():
