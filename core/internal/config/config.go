@@ -1065,10 +1065,14 @@ func CompactAtTokensFor(s Settings, m *Machine, model string) int {
 	return 0
 }
 
+// ShortProxyToken reports whether a proxy token is set but shorter than
+// MinProxyTokenLen. One from before that rule keeps working: refusing it would
+// block every save. Only a changed token is checked (LiveConfig.Update).
+func (s Settings) ShortProxyToken() bool {
+	return s.ProxyToken != "" && len(s.ProxyToken) < MinProxyTokenLen
+}
+
 func (c *Config) Validate() error {
-	if t := c.Settings.ProxyToken; t != "" && len(t) < MinProxyTokenLen {
-		return fmt.Errorf("proxyToken must be at least %d characters when set", MinProxyTokenLen)
-	}
 	if c.Settings.CompactAtTokens < 0 {
 		return fmt.Errorf("compactAtTokens must not be negative")
 	}
@@ -1672,6 +1676,9 @@ func (l *LiveConfig) Update(fn func(*Config) error) (*Config, error) {
 	cp.Normalize()
 	if err := cp.Validate(); err != nil {
 		return nil, err
+	}
+	if cp.Settings.ShortProxyToken() && cp.Settings.ProxyToken != l.cfg.Settings.ProxyToken {
+		return nil, fmt.Errorf("proxyToken must be at least %d characters when set", MinProxyTokenLen)
 	}
 	l.cfg = cp
 	return cloneConfig(cp), nil

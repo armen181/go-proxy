@@ -304,6 +304,9 @@ func run() error {
 		if _, err := os.Stat(filepath.Join(*dataDir, config.AdminCredentialsBackup)); err == nil {
 			out = append(out, "the admin password from before the update is in plaintext in "+config.AdminCredentialsBackup+"; change the password and the file is removed")
 		}
+		if live.Get().Settings.ShortProxyToken() {
+			out = append(out, fmt.Sprintf("the proxy token is short and easier to guess; set one with at least %d characters", config.MinProxyTokenLen))
+		}
 		return out
 	}
 	st, err := store.New(*dataDir)

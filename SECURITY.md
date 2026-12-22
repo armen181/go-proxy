@@ -23,8 +23,8 @@ Out of scope: a compromised user account on the same machine (it can read
 ## Network exposure
 
 - Defaults: the proxy listens on `127.0.0.1:4880` and the admin API and web UI on
-  `127.0.0.1:4881`. `settings.proxyToken` must be at least 16 characters when
-  set.
+  `127.0.0.1:4881`. A new `settings.proxyToken` must be at least 16 characters.
+  A shorter one from an older version keeps working, with a warning in Settings.
 - For reaching GoProxy from outside the house, prefer Tailscale (bind to the
   Tailscale address) or a TLS reverse proxy; the LAN listeners themselves are
   plain HTTP.
