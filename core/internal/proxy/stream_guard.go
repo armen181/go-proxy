@@ -61,40 +61,36 @@ func (s *stallReadCloser) Read(p []byte) (int, error) {
 
 func (s *stallReadCloser) Close() error { return s.rc.Close() }
 
-// writeStreamErrorEvent writes a protocol-native SSE error event after the
-// response was committed, so the client retries instead of accepting a
-// truncated answer as complete.
-func writeStreamErrorEvent(w http.ResponseWriter, path string, err error) {
-	msg := "upstream stream interrupted: " + err.Error()
-	var frame []byte
-	switch path {
-	case "/v1/messages":
-		b, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": msg}})
-		frame = append([]byte("event: error\ndata: "), b...)
-		frame = append(frame, "\n\n"...)
-	case "/v1/responses":
-		b, _ := json.Marshal(map[string]any{"type": "error", "code": "upstream_stream_error", "message": msg})
-		frame = append([]byte("event: error\ndata: "), b...)
-		frame = append(frame, "\n\n"...)
+// streamErrorFrame is an error as an event in the stream format the client
+// speaks. A client treats it as a failed reply and retries; without it a cut
+// stream could pass for a whole answer.
+func streamErrorFrame(protocol, typ, code, msg string) []byte {
+	event := "event: error\n"
+	var v any
+	switch protocol {
+	case "messages":
+		v = map[string]any{"type": "error", "error": map[string]any{"type": typ, "message": msg}}
+	case "responses":
+		v = map[string]any{"type": "error", "code": code, "message": msg}
 	default:
-		b, _ := json.Marshal(map[string]any{"error": map[string]any{"type": "upstream_error", "message": msg}})
-		frame = append([]byte("data: "), b...)
-		frame = append(frame, "\n\n"...)
+		event = ""
+		e := map[string]any{"type": typ, "message": msg}
+		if code != "" {
+			e["code"] = code
+		}
+		v = map[string]any{"error": e}
 	}
-	_, _ = w.Write(frame)
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	b, _ := json.Marshal(v)
+	return fmt.Appendf(nil, "%sdata: %s\n\n", event, b)
 }
 
-// clientStreamProtocol names the SSE format the client speaks for an
-// inference path (chat completions, Anthropic messages or Responses). chat is
-// true when the client speaks chat (including a responses->chat translation).
-func clientStreamProtocol(path string, chat bool) string {
-	if chat {
+// clientStreamProtocol names the SSE format of an inference endpoint: chat
+// completions, Anthropic messages or Responses.
+func clientStreamProtocol(path string) string {
+	switch path {
+	case "/v1/chat/completions":
 		return "chat"
-	}
-	if path == "/v1/messages" {
+	case "/v1/messages":
 		return "messages"
 	}
 	return "responses"
@@ -127,25 +123,17 @@ func writeHoldKeepAlive(w io.Writer, protocol, model string, now time.Time) erro
 }
 
 // writeShutdownStreamError tells a client whose stream is already committed
-// that GoProxy is restarting, in its protocol's error event, so it retries.
+// that GoProxy is restarting, so it retries.
 func writeShutdownStreamError(w http.ResponseWriter, protocol string) {
-	msg := "GoProxy is restarting; retry the request."
-	var frame []byte
-	switch protocol {
-	case "messages":
-		b, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]any{"type": "overloaded_error", "message": msg}})
-		frame = append([]byte("event: error\ndata: "), b...)
-		frame = append(frame, "\n\n"...)
-	case "responses":
-		b, _ := json.Marshal(map[string]any{"type": "error", "code": "server_error", "message": msg})
-		frame = append([]byte("event: error\ndata: "), b...)
-		frame = append(frame, "\n\n"...)
-	default:
-		b, _ := json.Marshal(map[string]any{"error": map[string]any{"type": "server_error", "code": "goproxy_restarting", "message": msg}})
-		frame = append([]byte("data: "), b...)
-		frame = append(frame, "\n\n"...)
+	typ := "server_error"
+	if protocol == "messages" {
+		typ = "overloaded_error"
 	}
-	_, _ = w.Write(frame)
+	code := "goproxy_restarting"
+	if protocol == "responses" {
+		code = "server_error"
+	}
+	_, _ = w.Write(streamErrorFrame(protocol, typ, code, "GoProxy is restarting; retry the request."))
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}

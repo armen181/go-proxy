@@ -236,7 +236,7 @@ func TestPausedStreamingRequestHeldThenContinues(t *testing.T) {
 // 200 headers were already sent during the hold).
 func TestHeldStreamUpstreamErrorBecomesSSEError(t *testing.T) {
 	w := httptest.NewRecorder()
-	c := &committedSSE{ResponseWriter: w}
+	c := &holdableWriter{ResponseWriter: w, held: true, protocol: "chat"}
 	c.WriteHeader(http.StatusTooManyRequests)
 	_, _ = c.Write([]byte(`{"error":{"message":"busy"}}` + "\n"))
 	if got := w.Body.String(); got != "data: {\"error\":{\"message\":\"busy\"}}\n\n" {

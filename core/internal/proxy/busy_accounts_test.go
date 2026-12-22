@@ -274,7 +274,7 @@ func TestPlainRequestWaitCountsFromItsStart(t *testing.T) {
 	s := &Server{}
 	cfg := config.New()
 	start := time.Now().Add(-10 * time.Minute)
-	q := s.newQuotaWait(cfg, nil, false, true, "m", "m", "/v1/chat/completions", start)
+	q := s.newQuotaWait(cfg, nil, false, "m", "m", start)
 	if got, want := q.waitLimit(), start.Add(quotaHoldMax); !got.Equal(want) {
 		t.Errorf("limit = %v, want %v", got, want)
 	}

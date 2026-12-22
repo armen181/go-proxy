@@ -127,6 +127,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// protocol the upstream speaks. A client on another shape is translated
 	// (chat <-> responses); a model served only over non-proxyable APIs is
 	// refused with 400 before any work is spent on it.
+	// The client keeps its own format, also when the request is translated.
+	protocol := clientStreamProtocol(path)
 	translatedToChat := false
 	// translatedToResponses: a chat client was converted to the responses
 	// shape; the reply must come back as chat (finishSuccess).
@@ -301,9 +303,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		if s.opts.Bus != nil {
 			s.opts.Bus.Publish(Event{Type: EventSessionWaiting, SessionID: rec.SessionID, Message: "paused for peak hours until " + end.UTC().Format(time.RFC3339)})
 		}
-		chatClient := (path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat
 		held := time.Now()
-		ok := s.holdStreamForOffPeak(ctx, w, sc, model, end, chatClient, path)
+		ok := s.holdStreamForOffPeak(ctx, w, sc, model, end, protocol)
 		rec.PausedMS = time.Since(held).Milliseconds()
 		if !ok {
 			rec.Status = 499
@@ -315,7 +316,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			s.finish(*rec, start)
 			return
 		}
-		w = &committedSSE{ResponseWriter: w}
+		w = &holdableWriter{ResponseWriter: w, held: true, protocol: protocol}
 		if active != nil {
 			active.update(func(a *ActiveRequest) {
 				a.Phase = "uploading"
@@ -521,11 +522,12 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// 4. Route and forward. When every account for the model is out of quota,
 	// the request waits for the first one to come back (quota_wait.go) and is
 	// routed again; nothing has been written to the client before that.
-	_, peakHeld := w.(*committedSSE)
-	hw := &holdableWriter{ResponseWriter: w, held: peakHeld}
+	hw, peakHeld := w.(*holdableWriter)
+	if !peakHeld {
+		hw = &holdableWriter{ResponseWriter: w, protocol: protocol}
+	}
 	w = hw
-	qw := s.newQuotaWait(snap, hw, rec.Stream,
-		(path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat, model, routeModel, path, start)
+	qw := s.newQuotaWait(snap, hw, rec.Stream, model, routeModel, start)
 	if qw != nil {
 		if active != nil {
 			qw.activeID = active.id

@@ -399,7 +399,7 @@ func completionTextJSON(b []byte) string {
 // It reports true when the request should now be forwarded on the same
 // (already 200/SSE) response, false when the client left or the safety cap
 // was hit (an SSE error event was written).
-func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter, sc *sessionCtx, model string, end time.Time, chatClient bool, path string) bool {
+func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter, sc *sessionCtx, model string, end time.Time, protocol string) bool {
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -410,7 +410,7 @@ func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter
 			f.Flush()
 		}
 	}
-	if chatClient {
+	if protocol == "chat" {
 		// Visible in opencode: the reply starts with why it is waiting and
 		// when it continues; the model's answer follows on the same stream.
 		b, _ := json.Marshal(map[string]any{
@@ -426,7 +426,6 @@ func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter
 	}
 	started := time.Now()
 	var lastMark time.Time
-	protocol := clientStreamProtocol(path, chatClient)
 	t := time.NewTicker(peakKeepAlive)
 	defer t.Stop()
 	if s.shuttingDown() {
@@ -445,9 +444,8 @@ func (s *Server) holdStreamForOffPeak(ctx context.Context, w http.ResponseWriter
 			lastMark = now
 		}
 		if now.Sub(started) > peakStreamHoldMax {
-			b, _ := json.Marshal(map[string]any{"error": map[string]any{"type": "rate_limit_error", "code": "peak_pause",
-				"message": "Paused for " + s.pauseLabel(sc) + "; still waiting after " + roundDuration(now.Sub(started)) + "."}})
-			fmt.Fprintf(w, "data: %s\n\n", b)
+			_, _ = w.Write(streamErrorFrame(protocol, "rate_limit_error", "peak_pause",
+				"Paused for "+s.pauseLabel(sc)+"; still waiting after "+roundDuration(now.Sub(started))+"."))
 			flush()
 			return false
 		}
@@ -475,34 +473,4 @@ func pauseNotice(label string, end, now time.Time) string {
 	}
 	return fmt.Sprintf("\u23f8 GoProxy: Paused for %s. This session continues automatically at %s (%s UTC) \u2014 no need to type anything. To continue now, press \"Resume now\" on the GoProxy Sessions page.\n\n",
 		label, at, end.UTC().Format("15:04"))
-}
-
-// committedSSE wraps a response whose 200/SSE headers were already sent
-// during a peak hold: a later error status cannot be sent any more, so the
-// error body is delivered as an SSE error event instead.
-type committedSSE struct {
-	http.ResponseWriter
-	failed bool
-}
-
-func (c *committedSSE) WriteHeader(code int) {
-	if code >= 400 {
-		c.failed = true
-	}
-}
-
-func (c *committedSSE) Write(p []byte) (int, error) {
-	if !c.failed {
-		return c.ResponseWriter.Write(p)
-	}
-	if _, err := fmt.Fprintf(c.ResponseWriter, "data: %s\n\n", bytes.TrimSpace(p)); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (c *committedSSE) Flush() {
-	if f, ok := c.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
 }

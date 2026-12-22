@@ -225,7 +225,7 @@ func (a *attemptWriter) finish() {
 // its own format, unless an error already went out (the provider's own, or
 // the one every translator writes). A plain reply has no place for one; it
 // stays invalid JSON, which clients refuse.
-func (a *attemptWriter) abort(path string, err error) {
+func (a *attemptWriter) abort(protocol string, err error) {
 	a.line = nil
 	if a.writeErr != nil || a.kind != replySSE || a.scan.failure != "" {
 		return
@@ -233,7 +233,15 @@ func (a *attemptWriter) abort(path string, err error) {
 	if a.midEvent {
 		_ = a.send([]byte("\n"))
 	}
-	writeStreamErrorEvent(a, path, err)
+	typ, code := "upstream_error", ""
+	switch protocol {
+	case "messages":
+		typ = "api_error"
+	case "responses":
+		code = "upstream_stream_error"
+	}
+	_ = a.send(streamErrorFrame(protocol, typ, code, "upstream stream interrupted: "+err.Error()))
+	a.Flush()
 }
 
 // deliverOwnError sends a reply that never got to its content because the

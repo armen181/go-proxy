@@ -126,7 +126,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			s.modelServed(model)
 		case errors.Is(err, errClientLeft):
 		case aw.committed:
-			aw.abort(path, err)
+			aw.abort(clientStreamProtocol(path), err)
 		default:
 			// The client has seen nothing: another account may answer.
 			res.retry, res.reply = true, aw
@@ -175,7 +175,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	hasMore := func(i int) bool {
 		for _, id := range candidates[i+1:] {
 			if a, ok := s.opts.Accounts.Get(id); ok && eligibleForFailover(a, time.Now()) && canServe(a) && !overBudget(a.Provider) &&
-				!(busy && a.Provider == config.ProviderOpenDesign) {
+				(!busy || a.Provider != config.ProviderOpenDesign) {
 				return true
 			}
 		}

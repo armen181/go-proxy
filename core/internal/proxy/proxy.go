@@ -178,8 +178,6 @@ func (s *Server) shuttingDown() bool {
 	}
 }
 
-// flushWriter for shutdown paths below reuses writeStreamErrorEvent's style.
-
 // SetConsole installs the opencode sign-in and usage handler. It may be called
 // after New; requests before the call see 404.
 func (s *Server) SetConsole(h http.Handler) {

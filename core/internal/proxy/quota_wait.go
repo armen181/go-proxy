@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,15 +44,14 @@ type quotaWaitKey struct{}
 
 // quotaWait is one request's wait for quota. A nil *quotaWait never waits.
 type quotaWait struct {
-	s                  *Server
-	hw                 *holdableWriter
-	stream, chatClient bool
-	model, routeModel  string
-	path               string
-	start              time.Time // when the request arrived
-	until              time.Time // the latest moment the request may still wait
-	waited             time.Duration
-	noticed            bool
+	s                 *Server
+	hw                *holdableWriter
+	stream            bool
+	model, routeModel string
+	start             time.Time // when the request arrived
+	until             time.Time // the latest moment the request may still wait
+	waited            time.Duration
+	noticed           bool
 	// pending is the limit error forwardWithRetryMethod did not write.
 	pending *upstream.Error
 	// cause is the cause of the limit being waited out, for the notice wording.
@@ -70,7 +70,7 @@ func (q *quotaWait) answerShutdown() bool {
 		return false
 	}
 	if q.hw.held {
-		writeShutdownStreamError(q.hw.ResponseWriter, clientStreamProtocol(q.path, q.chatClient))
+		writeShutdownStreamError(q.hw.ResponseWriter, q.hw.protocol)
 	} else {
 		writeShutdownRetry(q.hw)
 	}
@@ -78,7 +78,7 @@ func (q *quotaWait) answerShutdown() bool {
 }
 
 // newQuotaWait returns the request's quota wait, or nil when waiting is off.
-func (s *Server) newQuotaWait(snap *config.Config, hw *holdableWriter, stream, chatClient bool, model, routeModel, path string, start time.Time) *quotaWait {
+func (s *Server) newQuotaWait(snap *config.Config, hw *holdableWriter, stream bool, model, routeModel string, start time.Time) *quotaWait {
 	if snap == nil {
 		return nil
 	}
@@ -86,7 +86,7 @@ func (s *Server) newQuotaWait(snap *config.Config, hw *holdableWriter, stream, c
 	if max <= 0 {
 		return nil
 	}
-	return &quotaWait{s: s, hw: hw, stream: stream, chatClient: chatClient, model: model, routeModel: routeModel, path: path, start: start, until: start.Add(max)}
+	return &quotaWait{s: s, hw: hw, stream: stream, model: model, routeModel: routeModel, start: start, until: start.Add(max)}
 }
 
 // waitedMS is the time spent waiting, for the request record (PausedMS, which
@@ -248,7 +248,7 @@ func (q *quotaWait) startStream(back time.Time) bool {
 		w.WriteHeader(http.StatusOK)
 		q.hw.held = true
 	}
-	if q.chatClient && !q.noticed {
+	if q.hw.protocol == "chat" && !q.noticed {
 		b, _ := json.Marshal(map[string]any{
 			"id": "chatcmpl-goproxy-quota-wait", "object": "chat.completion.chunk",
 			"created": time.Now().Unix(), "model": q.model,
@@ -268,7 +268,7 @@ func (q *quotaWait) startStream(back time.Time) bool {
 // ignored by DSH's reader).
 func (q *quotaWait) keepAlive() bool {
 	w := q.hw.ResponseWriter
-	if err := writeHoldKeepAlive(w, clientStreamProtocol(q.path, q.chatClient), q.model, time.Now()); err != nil {
+	if err := writeHoldKeepAlive(w, q.hw.protocol, q.model, time.Now()); err != nil {
 		return false
 	}
 	if f, ok := w.(http.Flusher); ok {
@@ -321,14 +321,15 @@ func minTime(a, b time.Time) time.Time {
 	return a
 }
 
-// holdableWriter passes everything through until a wait for quota sends the
-// 200 and SSE headers itself (held). After that, a status cannot be sent any
-// more: an error reply arrives as an SSE error event, and a success reply
-// streams on as usual.
+// holdableWriter passes everything through until a wait (for quota, or for the
+// end of the peak hours) sends the 200 and SSE headers itself (held). After
+// that, a status cannot be sent any more: an error reply arrives as an SSE
+// error event in the client's format, and a success reply streams on as usual.
 type holdableWriter struct {
 	http.ResponseWriter
-	held   bool
-	failed bool
+	protocol string // clientStreamProtocol
+	held     bool
+	failed   bool
 }
 
 func (h *holdableWriter) WriteHeader(code int) {
@@ -345,7 +346,29 @@ func (h *holdableWriter) Write(p []byte) (int, error) {
 	if !h.held || !h.failed {
 		return h.ResponseWriter.Write(p)
 	}
-	return (&committedSSE{ResponseWriter: h.ResponseWriter, failed: true}).Write(p)
+	body := bytes.TrimSpace(p)
+	frame := fmt.Appendf(nil, "data: %s\n\n", body)
+	if h.protocol != "chat" || !json.Valid(body) {
+		var e struct {
+			Error json.RawMessage `json:"error"`
+		}
+		_ = json.Unmarshal(body, &e)
+		typ := "upstream_error"
+		if h.protocol == "messages" {
+			typ = "api_error"
+		}
+		var t struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(e.Error, &t) == nil && t.Type != "" {
+			typ = t.Type
+		}
+		frame = streamErrorFrame(h.protocol, typ, "server_error", errorText(e.Error, string(body)))
+	}
+	if _, err := h.ResponseWriter.Write(frame); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func (h *holdableWriter) Flush() {
