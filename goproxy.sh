@@ -245,11 +245,29 @@ cmd_build() {
   fi
 }
 
+# rotate_log_if_needed keeps the daemon log bounded without changing the
+# inode: systemd holds the append descriptor, so copy then truncate.
+LOG_MAX_BYTES="${GOPROXY_LOG_MAX_BYTES:-10485760}"
+rotate_log_if_needed() {
+  [[ -f "$LOG_FILE" ]] || return 0
+  local size
+  size=$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d ' ')
+  [[ "$size" =~ ^[0-9]+$ ]] || return 0
+  (( size >= LOG_MAX_BYTES )) || return 0
+  local i
+  for i in 4 3 2 1; do
+    [[ -f "$LOG_FILE.$i" ]] && mv -f "$LOG_FILE.$i" "$LOG_FILE.$((i+1))"
+  done
+  cp -p "$LOG_FILE" "$LOG_FILE.1"
+  : > "$LOG_FILE"
+}
+
 # cmd_run never compiles: systemd restarts it on failure, and a rebuild from a
 # dirty tree there turns a compile error into a crash loop. Build explicitly.
 cmd_run() {
   [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
   mkdir -p "$DEF_DATA_DIR"
+  rotate_log_if_needed
   ensure_admin_token_file
   daemon_secret_args
   exec "$BIN_PATH" \
@@ -264,6 +282,15 @@ cmd_install() {
   [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
   local dest="$HOME/.local/bin/goproxyd"
   mkdir -p "$(dirname "$dest")"
+  if [[ -f "$dest" ]]; then
+    # Keep the last five installed binaries so a bad upgrade is a rename away.
+    rm -f "$dest.5"
+    local i
+    for i in 4 3 2 1; do
+      [[ -f "$dest.$i" ]] && mv -f "$dest.$i" "$dest.$((i+1))"
+    done
+    cp -p "$dest" "$dest.1"
+  fi
   install -m 0755 "$BIN_PATH" "$dest"
   echo "[goproxy] installed $dest"
 }
@@ -296,6 +323,7 @@ cmd_start() {
     return 0
   fi
   mkdir -p "$DEF_DATA_DIR"
+  rotate_log_if_needed
   ensure_admin_token_file
   daemon_secret_args
   echo "[goproxy] starting goproxyd..."
@@ -552,6 +580,7 @@ Type=simple
 ExecStart=$ROOT_DIR/goproxy.sh run
 Restart=always
 RestartSec=5s
+UMask=0077
 # Keep the daemon log where ./goproxy.sh logs expects it (journald would
 # otherwise capture it and leave the log file stale).
 StandardOutput=append:$LOG_FILE

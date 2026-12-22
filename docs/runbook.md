@@ -60,8 +60,13 @@ Recommended, through the helper script (it reads secrets from files, never argv)
 
 `goproxy.sh run` is the foreground entry point used by the systemd unit. It
 never builds: run `./goproxy.sh build` after a code change, then restart the
-service. `./goproxy.sh install` copies the built daemon to `~/.local/bin/goproxyd`.
+service. `./goproxy.sh install` copies the built daemon to `~/.local/bin/goproxyd`
+and keeps the previous five binaries as `goproxyd.1` … `goproxyd.5`.
 A reference unit is in `packaging/systemd/goproxy.service`.
+
+The daemon log (`<data-dir>/goproxyd.log`) is rotated on start at 10 MB, keeping
+`.log.1` … `.log.5` (override the size with `GOPROXY_LOG_MAX_BYTES`). The
+generated user unit runs with `UMask=0077`, so state and logs stay owner-only.
 
 Open the web UI at `http://127.0.0.1:4881/` (default admin listener).
 
