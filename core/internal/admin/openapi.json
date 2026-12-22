@@ -3435,6 +3435,122 @@
         }
       }
     },
+    "/api/backup": {
+      "get": {
+        "summary": "The nightly backup and how it is doing (web login)",
+        "tags": ["export"],
+        "operationId": "get_api_backup",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The state. Never the passphrase.", "content": {"application/json": {"schema": {"type": "object", "properties": {"nightly": {"type": "object", "properties": {
+            "enabled": {"type": "boolean"},
+            "keep": {"type": "integer", "description": "Files to keep"},
+            "folder": {"type": "string", "description": "Absent: defaultFolder"},
+            "defaultFolder": {"type": "string"},
+            "passphraseSet": {"type": "boolean"},
+            "last": {"type": "string", "format": "date-time", "description": "Newest backup in the folder; absent: none"},
+            "error": {"type": "string", "description": "Why the last try failed; absent: it worked"}
+          }}}}}}},
+          "401": {"description": "Missing or invalid credential"},
+          "403": {"description": "Device tokens are refused (web login required)"}
+        }
+      }
+    },
+    "/api/backup/create": {
+      "post": {
+        "summary": "Download a full encrypted backup (web login, recent password)",
+        "description": "One file with the config and its keys, the login, sessions, statistics and history, encrypted with the passphrase. See docs/runbook.md section 4a8.",
+        "tags": ["export"],
+        "operationId": "post_api_backup_create",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["passphrase"], "properties": {
+          "passphrase": {"type": "string", "minLength": 10}
+        }}}}},
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The file.", "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+          "400": {"description": "The passphrase is too short"},
+          "401": {"description": "Missing or invalid credential, or \"password required\": enter the admin password again (POST /api/auth/verify-password)"},
+          "403": {"description": "Device tokens are refused (web login required)"},
+          "409": {"description": "Another backup or restore is running"}
+        }
+      }
+    },
+    "/api/backup/check": {
+      "post": {
+        "summary": "Say what is in a backup file and change nothing (web login, recent password)",
+        "tags": ["export"],
+        "operationId": "post_api_backup_check",
+        "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {"type": "object", "required": ["passphrase", "file"], "properties": {
+          "passphrase": {"type": "string", "description": "Must come before the file"},
+          "file": {"type": "string", "format": "binary", "description": "At most 512 MB"}
+        }}}}},
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "What is in it.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "created": {"type": "string", "format": "date-time"},
+            "version": {"type": "string", "description": "GoProxy version that made it"},
+            "computer": {"type": "string", "description": "Host name, when the backup knows it"},
+            "accounts": {"type": "integer"}, "users": {"type": "integer"}, "pcs": {"type": "integer"}, "requests": {"type": "integer"},
+            "files": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "size": {"type": "integer"}}}},
+            "notes": {"type": "array", "items": {"type": "string"}, "description": "What to know before restoring it"}
+          }}}}},
+          "400": {"description": "Wrong passphrase, damaged file or no backup file; error says which"},
+          "401": {"description": "Missing or invalid credential, or \"password required\": enter the admin password again (POST /api/auth/verify-password)"},
+          "403": {"description": "Device tokens are refused (web login required)"},
+          "409": {"description": "Another backup or restore is running"}
+        }
+      }
+    },
+    "/api/backup/restore": {
+      "post": {
+        "summary": "Restore a backup file and restart GoProxy (web login, recent password)",
+        "description": "Everything is replaced by what is in the file, the login too. The replaced files stay in a before-restore folder in the data folder. With an error nothing changes.",
+        "tags": ["export"],
+        "operationId": "post_api_backup_restore",
+        "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {"type": "object", "required": ["passphrase", "file"], "properties": {
+          "passphrase": {"type": "string", "description": "Must come before the file"},
+          "file": {"type": "string", "format": "binary", "description": "At most 512 MB"}
+        }}}}},
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "GoProxy restarts after this answer.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "ok": {"type": "boolean"}, "restarting": {"type": "boolean"}
+          }}}}},
+          "400": {"description": "Wrong passphrase, damaged file or no backup file; error says which"},
+          "401": {"description": "Missing or invalid credential, or \"password required\": enter the admin password again (POST /api/auth/verify-password)"},
+          "403": {"description": "Device tokens are refused (web login required)"},
+          "409": {"description": "Another backup or restore is running"}
+        }
+      }
+    },
+    "/api/backup/nightly": {
+      "put": {
+        "summary": "Change the nightly backup (web login, recent password)",
+        "tags": ["export"],
+        "operationId": "put_api_backup_nightly",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["enabled", "keep"], "properties": {
+          "enabled": {"type": "boolean"},
+          "keep": {"type": "integer", "minimum": 1, "maximum": 365},
+          "folder": {"type": "string", "description": "Full path of an existing folder; empty: the data folder's backups"},
+          "passphrase": {"type": "string", "minLength": 10, "description": "Empty: keep the saved one"}
+        }}}}},
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The new state.", "content": {"application/json": {"schema": {"type": "object", "properties": {"nightly": {"type": "object", "properties": {
+            "enabled": {"type": "boolean"},
+            "keep": {"type": "integer", "description": "Files to keep"},
+            "folder": {"type": "string", "description": "Absent: defaultFolder"},
+            "defaultFolder": {"type": "string"},
+            "passphraseSet": {"type": "boolean"},
+            "last": {"type": "string", "format": "date-time", "description": "Newest backup in the folder; absent: none"},
+            "error": {"type": "string", "description": "Why the last try failed; absent: it worked"}
+          }}}}}}},
+          "400": {"description": "A value is not possible; error says which"},
+          "401": {"description": "Missing or invalid credential, or \"password required\": enter the admin password again (POST /api/auth/verify-password)"},
+          "403": {"description": "Device tokens are refused (web login required)"}
+        }
+      }
+    },
     "/api/selfcheck": {
       "get": {
         "summary": "What is wrong with this GoProxy, in plain words",
@@ -10070,6 +10186,11 @@
         "type": "machine.alert",
         "payload": "{type, time, machineId, title, message, severity}",
         "when": "The automatic Remote PC check raises an alert: offline for longer than settings.machineAlertMinutes, disk almost full, or DeepSeek Harness failed. message starts with the PC's name"
+      },
+      {
+        "type": "backup.failed",
+        "payload": "{type, time, message, severity}",
+        "when": "The nightly backup did not work (message says why); once until one works again"
       },
       {
         "type": "notification",

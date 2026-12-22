@@ -65,18 +65,20 @@ func NewNightly(svc *Service, alert func(why string)) *Nightly {
 	return &Nightly{svc: svc, alert: alert, now: time.Now, wake: make(chan struct{}, 1)}
 }
 
-// Run looks every minute whether a backup is due.
+// Run looks every minute whether a backup is due. It does not make one at
+// once: right after the start nobody listens for an alert yet.
 func (n *Nightly) Run(ctx context.Context) {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
+	n.look()
 	for {
-		n.tick()
 		select {
 		case <-ctx.Done():
 			return
 		case <-n.wake:
 		case <-t.C:
 		}
+		n.tick()
 	}
 }
 
@@ -107,36 +109,40 @@ func (n *Nightly) Folder(s config.NightlyBackup) string {
 	return filepath.Join(n.svc.DataDir, defaultFolder)
 }
 
-func (n *Nightly) tick() {
-	s, now := n.svc.Config().Settings.Nightly(), n.now()
+// look finds the newest backup and reports whether one is due now.
+func (n *Nightly) look() (s config.NightlyBackup, now time.Time, due bool) {
+	s, now = n.svc.Config().Settings.Nightly(), n.now()
 	n.mu.Lock()
+	defer n.mu.Unlock()
 	if !s.Enabled {
 		n.failed, n.tried = "", time.Time{}
-		n.mu.Unlock()
-		return
+		return s, now, false
 	}
 	if folder := n.Folder(s); folder != n.folder {
 		n.folder, n.last = folder, time.Time{}
 	}
-	// A disk that is taken away during the day is no reason for a backup.
+	// A disk that is taken away during the day is no reason for a backup: the
+	// date of the last one is kept.
 	if files, err := nightlyFiles(n.folder, now); err == nil {
 		n.last = time.Time{}
 		if len(files) > 0 {
 			n.last = files[len(files)-1].at
 		}
 	}
-	due := n.last.Before(lastNight(now))
-	if !due {
+	if !n.last.Before(lastNight(now)) {
 		n.failed = ""
+		return s, now, false
 	}
-	folder, wait := n.folder, now.Sub(n.tried) < time.Hour
-	n.mu.Unlock()
 	// Without a battery the clock starts in 1970 until the network sets it.
-	if !due || wait || now.Year() < 2000 {
+	return s, now, now.Sub(n.tried) >= time.Hour && now.Year() >= 2000
+}
+
+func (n *Nightly) tick() {
+	s, now, due := n.look()
+	if !due {
 		return
 	}
-
-	err := n.make(folder, s.Folder == "", s.Keep, now)
+	err := n.make(n.Folder(s), s.Folder == "", s.Keep, now)
 	if errors.Is(err, ErrBusy) {
 		return // the next minute
 	}
@@ -175,7 +181,7 @@ func (n *Nightly) make(folder string, own bool, keep int, now time.Time) error {
 	} else if fi, err := os.Stat(folder); err != nil || !fi.IsDir() {
 		// Not made here: with the disk not connected the backups would fill
 		// the place where it belongs.
-		return fmt.Errorf("the folder %s does not exist; is its disk connected?", folder)
+		return fmt.Errorf("the folder %s does not exist (is its disk connected?)", folder)
 	}
 	n.removeTemps(folder)
 	f, err := os.CreateTemp(folder, "."+nightlyPrefix+"*.tmp") // mode 0600

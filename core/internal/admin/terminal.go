@@ -160,7 +160,6 @@ func (s *Server) requireRecentPassword(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "web login required"})
 		return false
 	}
-	fresh := !info.passwordAt.IsZero() && s.sessions.now().Sub(info.passwordAt) <= terminalPasswordAge
 	switch {
 	case password != "":
 		if !s.checkTerminalPassword(w, r, password) {
@@ -168,11 +167,17 @@ func (s *Server) requireRecentPassword(w http.ResponseWriter, r *http.Request, p
 		}
 		s.sessions.markPassword(tok)
 		return true
-	case !fresh:
+	case !s.passwordFresh(info):
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "password required"})
 		return false
 	}
 	return true
+}
+
+// passwordFresh reports whether the login entered its password within
+// terminalPasswordAge.
+func (s *Server) passwordFresh(info sessionInfo) bool {
+	return !info.passwordAt.IsZero() && s.sessions.now().Sub(info.passwordAt) <= terminalPasswordAge
 }
 
 // checkTerminalPassword re-checks the admin password for a terminal ticket. A

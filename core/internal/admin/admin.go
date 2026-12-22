@@ -23,6 +23,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/aging"
+	"github.com/goproxy/goproxy-core/internal/backup"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
@@ -139,6 +140,13 @@ type Options struct {
 	// EncryptConfig performs the one-click migration to an encrypted config.
 	ConfigEncrypted func() bool
 	EncryptConfig   func() (string, error)
+	// Backup makes and restores backups, Nightly makes one every night (nil:
+	// the /api/backup routes answer 503). Restart starts GoProxy anew once the
+	// open requests have ended. Restored is a restore that this start finished.
+	Backup   *backup.Service
+	Nightly  *backup.Nightly
+	Restart  func()
+	Restored *backup.Restored
 	// Notifications is the bell's history ring (nil: empty).
 	Notifications *notify.History
 	// MachineMonitor is the core-side periodic PC checker (nil: not running).
@@ -195,6 +203,9 @@ func New(opts Options) *Server {
 	}
 	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore(), eventsEnd: make(chan struct{})}
 	s.audit = openAudit(opts.DataDir, opts.Logger)
+	if opts.Restored != nil {
+		s.noteRestore(opts.Restored)
+	}
 	s.metrics = newRequestMetrics(s.recentRequests(1))
 	s.handler = netguard.Guard(gzipJSON(s.audited(s.routes())), netguard.AllowLocal(s.allowedHosts))
 	// A new opencode sign-in is announced on the event bus (SSE) so the admin
@@ -383,6 +394,11 @@ func (s *Server) routes() http.Handler {
 	// Importing replaces accounts, users and the admin login: a device token
 	// must not be able to plant its own.
 	mux.HandleFunc("/api/import/config", s.authWeb(s.handleImportConfig))
+	mux.HandleFunc("/api/backup", s.backupRoute(http.MethodGet, s.handleBackup))
+	mux.HandleFunc("/api/backup/create", s.backupRoute(http.MethodPost, s.handleBackupCreate))
+	mux.HandleFunc("/api/backup/check", s.backupRoute(http.MethodPost, s.handleBackupCheck))
+	mux.HandleFunc("/api/backup/restore", s.backupRoute(http.MethodPost, s.handleBackupRestore))
+	mux.HandleFunc("/api/backup/nightly", s.backupRoute(http.MethodPut, s.handleBackupNightly))
 	mux.HandleFunc("/api/export/requests", s.auth(s.handleExportRequests))
 	mux.HandleFunc("/api/export/bodies", s.auth(s.handleExportBodies))
 	mux.HandleFunc("/api/export/stats.json", s.auth(s.handleExportStats))
@@ -512,8 +528,7 @@ func (s *Server) requireKeyAccess(w http.ResponseWriter, r *http.Request) bool {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "password change required"})
 		return false
 	}
-	fresh := !info.passwordAt.IsZero() && s.sessions.now().Sub(info.passwordAt) <= terminalPasswordAge
-	if !fresh {
+	if !s.passwordFresh(info) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "password required"})
 		return false
 	}

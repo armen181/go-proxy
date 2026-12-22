@@ -45,6 +45,9 @@ const (
 	// EventMachineAlert is published by the core-side PC monitor for offline,
 	// disk-full and failed-DSH alerts.
 	EventMachineAlert = "machine.alert"
+	// EventBackupFailed is published when the nightly backup did not work
+	// (Message says why), once until one works again.
+	EventBackupFailed = "backup.failed"
 	// EventNotification announces a new entry in the notification history
 	// (Title and Severity are set; the web bell updates from it).
 	EventNotification = "notification"

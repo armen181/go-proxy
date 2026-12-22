@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -231,4 +232,29 @@ func TestSavedPassphrase(t *testing.T) {
 	if _, err := x.passphrase(); err == nil {
 		t.Error("a passphrase that others can read was used")
 	}
+}
+
+// After a start the page can say at once how old the last backup is, and a
+// changed setting does not wait for the next minute.
+func TestNightlyRun(t *testing.T) {
+	x := newNights(t, config.NightlyBackup{Enabled: true})
+	x.after(0)
+	again := NewNightly(x.Service, nil)
+	again.now = func() time.Time { return x.at.Add(48 * time.Hour) }
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { again.Run(ctx); close(done) }()
+	wait := func(what string, ok func(NightlyStatus) bool) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); !ok(again.Status()); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%s: %+v", what, again.Status())
+			}
+		}
+	}
+	wait("at the start", func(s NightlyStatus) bool { return s.Last.Equal(x.at) })
+	again.Changed()
+	wait("after a change", func(s NightlyStatus) bool { return s.Last.Equal(x.at.Add(48 * time.Hour)) })
+	stop()
+	<-done
 }

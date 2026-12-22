@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/backup"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/vpn"
@@ -57,6 +58,8 @@ type checkFacts struct {
 	vpn                   map[string]vpn.Status
 	tokens                []config.APIToken
 	pcs                   []machines.View
+	nightly               bool // the nightly backup is on
+	backup                backup.NightlyStatus
 }
 
 // selfCheck turns the facts into rows, the worst first.
@@ -123,6 +126,13 @@ func selfCheck(f checkFacts) []CheckRow {
 			add(level, "", fmt.Sprintf("The clock of this computer is %s %s", spanText(off), way),
 				"Compared with the providers. Peak hours and quota resets happen at the wrong time. Turn on automatic time in the system settings.")
 		})
+	}
+	switch {
+	case !f.nightly:
+	case f.backup.Error != "":
+		add(levelError, "settings", "The nightly backup did not work", upperFirst(f.backup.Error)+". GoProxy tries again every hour.")
+	case !f.backup.Last.IsZero():
+		add(levelOK, "", "The last nightly backup is "+spanText(f.now.Sub(f.backup.Last))+" old", "")
 	}
 	f.accountRows(add, group)
 	f.pcRows(add, group)
@@ -284,6 +294,9 @@ func (s *Server) checkFacts() checkFacts {
 	}
 	if s.opts.Machines != nil {
 		f.pcs = s.opts.Machines.List()
+	}
+	if s.opts.Nightly != nil {
+		f.nightly, f.backup = s.opts.Live.Get().Settings.Nightly().Enabled, s.opts.Nightly.Status()
 	}
 	return f
 }
