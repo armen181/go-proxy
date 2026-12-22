@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"net/http"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/usagepool"
 )
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
@@ -76,15 +78,17 @@ type AccountVPNView struct {
 // browser UI used to derive these shapes from quota + control windows in
 // JavaScript; the server now ships them ready to render.
 type QuotaWindowView struct {
-	Name     string  `json:"name"`
-	Label    string  `json:"label"`
-	Unit     string  `json:"unit"` // "usd", "credits" or "percent"
-	Percent  float64 `json:"percent"`
-	Used     float64 `json:"used"`
-	Limit    float64 `json:"limit"`
-	ResetsAt string  `json:"resetsAt,omitempty"`
-	Known    bool    `json:"known"`
-	Status   string  `json:"status,omitempty"`
+	Name        string  `json:"name"`
+	Label       string  `json:"label"`
+	Unit        string  `json:"unit"` // "usd", "credits" or "percent"
+	Percent     float64 `json:"percent"`
+	Used        float64 `json:"used"`
+	Limit       float64 `json:"limit"`
+	ResetsAt    string  `json:"resetsAt,omitempty"`
+	Known       bool    `json:"known"`
+	Status      string  `json:"status,omitempty"`
+	FullAt      string  `json:"fullAt,omitempty"`
+	RatePerHour float64 `json:"ratePerHour,omitempty"`
 }
 
 func windowLabel(name string) string {
@@ -166,6 +170,23 @@ func accountWindows(a accounts.Account) []QuotaWindowView {
 			v.Limit = allow
 			v.Used = allow * v.Percent / 100
 			v.Known = !win.ResetsAt.IsZero() || v.Percent > 0
+		}
+		slot := usagepool.Rolling
+		switch name {
+		case "weekly":
+			slot = usagepool.Weekly
+		case "monthly":
+			slot = usagepool.Monthly
+		}
+		if v.Known && v.ResetsAt != "" {
+			if t, err := time.Parse(time.RFC3339, v.ResetsAt); err == nil {
+				if fc := usagepool.ForecastWindow(v.Percent, slot, t, time.Now()); fc.OK {
+					v.FullAt = fc.FullAt.UTC().Format(time.RFC3339)
+				}
+				if fc := usagepool.ForecastWindow(v.Percent, slot, t, time.Now()); fc.RatePerHour > 0 {
+					v.RatePerHour = math.Round(fc.RatePerHour*10) / 10
+				}
+			}
 		}
 		out = append(out, v)
 	}
@@ -409,9 +430,10 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 			"threshold": rs.Threshold,
 			"next":      s.opts.Router.NextUnpinned(),
 		},
-		"groups":   rs.Groups,
-		"accounts": accView,
-		"requests": reqList,
+		"groups":        rs.Groups,
+		"quotaForecast": quotaForecast(accts, now),
+		"accounts":      accView,
+		"requests":      reqList,
 		// Last-5-minutes health over all accounts (the per-account blocks are
 		// on each account).
 		"health5m": totalHealth,
@@ -782,4 +804,38 @@ func (s *Server) toolResultAgingSnapshot() map[string]any {
 		}
 	}
 	return snap
+}
+
+// quotaForecast computes, from the current readings, when each window is
+// expected to reach 100% at the current pace and when every account with that
+// window is out. It is shared by /api/state, the phone API and the DSH quota
+// plugin so they agree.
+func quotaForecast(accts []accounts.Account, now time.Time) map[string]any {
+	var windows []usagepool.AccountWindows
+	for _, a := range accts {
+		windows = append(windows, usagepool.FromAccount(a, now))
+	}
+	m := usagepool.Pool(windows, now)
+	out := map[string]any{}
+	for _, x := range []struct {
+		key  string
+		slot usagepool.Slot
+		m    usagepool.Meter
+	}{{"rolling", usagepool.Rolling, m.Rolling}, {"weekly", usagepool.Weekly, m.Weekly}, {"monthly", usagepool.Monthly, m.Monthly}} {
+		if !x.m.Present {
+			continue
+		}
+		e := map[string]any{"percent": x.m.Percent, "limited": x.m.Limited}
+		if !x.m.ResetsAt.IsZero() {
+			e["resetsAt"] = x.m.ResetsAt.UTC().Format(time.RFC3339)
+		}
+		if fc := usagepool.ForecastWindow(x.m.Percent, x.slot, x.m.ResetsAt, now); fc.OK {
+			e["fullAt"] = fc.FullAt.UTC().Format(time.RFC3339)
+		}
+		if all, ok := usagepool.AllOutAt(windows, x.slot, now); ok {
+			e["allOutAt"] = all.UTC().Format(time.RFC3339)
+		}
+		out[x.key] = e
+	}
+	return out
 }

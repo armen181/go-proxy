@@ -95,3 +95,26 @@ func TestAccountWindowsNormalized(t *testing.T) {
 		t.Fatalf("open-design weekly = %+v", wins[1])
 	}
 }
+
+func TestQuotaForecastPool(t *testing.T) {
+	now := time.Now().UTC()
+	reset := now.Add(2 * time.Hour) // 3h into a 5h window
+	accts := []accounts.Account{
+		{Provider: config.ProviderOpenCode, Enabled: true, Quota: quota.Usage{
+			Rolling: quota.Window{Status: "ok", Percent: 75, ResetsAt: reset, Allowance: 12},
+		}},
+	}
+	fc := quotaForecast(accts, now)
+	roll, ok := fc["rolling"].(map[string]any)
+	if !ok || roll["fullAt"] == nil || roll["allOutAt"] == nil {
+		t.Fatalf("forecast = %#v, want fullAt/allOutAt", fc)
+	}
+	if roll["percent"].(float64) != 75 {
+		t.Fatalf("percent = %v", roll["percent"])
+	}
+	// Per-account normalized windows carry the same projection.
+	wins := accountWindows(accts[0])
+	if len(wins) != 3 || wins[0].FullAt == "" {
+		t.Fatalf("windows = %+v, want fullAt on rolling", wins)
+	}
+}

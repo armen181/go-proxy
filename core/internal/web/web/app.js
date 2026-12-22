@@ -1810,6 +1810,16 @@
   // Open-Design control windows, else $ of the allowance), resetsAt, and
   // known=false when the account has no reading yet.
   function accountWindows(a) {
+    if (a.windows && a.windows.length) {
+      return a.windows.map(function (w) {
+        return {
+          name: w.name, label: w.label, unit: w.unit, percent: w.percent,
+          used: w.used, limit: w.limit, resetsAt: w.resetsAt || '',
+          known: !!w.known, status: w.status, fullAt: w.fullAt || '',
+          ratePerHour: w.ratePerHour || 0
+        };
+      });
+    }
     var names = (a.provider === 'open-design') ? ['rolling', 'weekly'] : ['rolling', 'weekly', 'monthly'];
     var ctl = (a.quota && a.quota.control && a.quota.control.windows) || [];
     return names.map(function (name) {
@@ -1877,6 +1887,11 @@
       if (hasResetAt(w.resetsAt)) {
         reset = '<span class="win-reset" data-reset-at="' + escapeHtml(w.resetsAt) + '" title="' +
           escapeHtml(new Date(w.resetsAt).toLocaleString()) + '">' + escapeHtml(FMT.countdown(w.resetsAt)) + '</span>';
+      }
+      if (w.fullAt) {
+        reset += ' <span class="win-full" title="At this pace the window reaches 100% at ' +
+          escapeHtml(new Date(w.fullAt).toLocaleString()) + '">\u00b7 full ~' +
+          escapeHtml(new Date(w.fullAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) + '</span>';
       }
       return '<div class="win-row"><div class="win-head"><span class="win-label">' + escapeHtml(w.label) +
         '</span><span class="win-val">' + escapeHtml(val) + amt + '</span></div>' +

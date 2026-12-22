@@ -82,6 +82,7 @@ prices.*.cacheWrite
 prices.*.in
 prices.*.out
 prices.*.u
+quotaForecast
 requests
 routing
 routing.next

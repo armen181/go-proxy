@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/netguard"
 	"github.com/goproxy/goproxy-core/internal/usagepool"
@@ -400,6 +401,15 @@ func (s *Server) serveDSHQuota(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	m := usagepool.Pool(windows, now)
+	var acctList []accounts.Account
+	if s.opts.Registry != nil {
+		for _, a := range s.opts.Registry.List() {
+			if a.Enabled {
+				acctList = append(acctList, a)
+			}
+		}
+	}
+	forecast := quotaForecast(acctList, now)
 	pool := map[string]any{}
 	for _, x := range []struct {
 		key string
@@ -411,6 +421,14 @@ func (s *Server) serveDSHQuota(w http.ResponseWriter, r *http.Request) {
 		e := map[string]any{"percent": x.m.Percent, "limited": x.m.Limited}
 		if !x.m.ResetsAt.IsZero() {
 			e["resetsAt"] = x.m.ResetsAt.UTC().Format(time.RFC3339)
+		}
+		if f, ok := forecast[x.key].(map[string]any); ok {
+			if v, ok := f["fullAt"]; ok {
+				e["fullAt"] = v
+			}
+			if v, ok := f["allOutAt"]; ok {
+				e["allOutAt"] = v
+			}
 		}
 		pool[x.key] = e
 	}

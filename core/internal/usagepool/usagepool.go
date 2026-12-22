@@ -236,3 +236,79 @@ func ForAccounts(accts []AccountWindows, now time.Time) ModelBudget {
 func clamp(v, lo, hi float64) float64 {
 	return math.Max(lo, math.Min(hi, v))
 }
+
+// WindowForecast is when a window is expected to reach 100% at the current
+// pace, if that happens before it resets. RatePerHour is the observed pace in
+// percentage points per hour.
+type WindowForecast struct {
+	FullAt      time.Time
+	RatePerHour float64
+	OK          bool
+}
+
+// ForecastWindow projects one window's fill time from its current percent and
+// the elapsed part of the window. The window is assumed to have started
+// duration before ResetsAt. OK is false when the pace is unknown, the window
+// is already over or resets before it would fill.
+func ForecastWindow(percent float64, slot Slot, resetsAt, now time.Time) WindowForecast {
+	if percent >= 100 && resetsAt.After(now) {
+		return WindowForecast{FullAt: now, OK: true}
+	}
+	if percent <= 0 || !resetsAt.After(now) {
+		return WindowForecast{}
+	}
+	start := resetsAt.Add(-slot.Duration())
+	elapsed := now.Sub(start)
+	if elapsed <= 0 || elapsed >= slot.Duration() {
+		return WindowForecast{}
+	}
+	rate := percent / elapsed.Hours()
+	if rate <= 0 {
+		return WindowForecast{}
+	}
+	if percent >= 100 {
+		return WindowForecast{FullAt: now, RatePerHour: rate, OK: true}
+	}
+	fullAt := now.Add(time.Duration((100 - percent) / rate * float64(time.Hour)))
+	if !fullAt.Before(resetsAt) {
+		return WindowForecast{RatePerHour: rate}
+	}
+	return WindowForecast{FullAt: fullAt, RatePerHour: rate, OK: true}
+}
+
+// AllOutAt reports when every account with this slot is expected to be out
+// (the latest per-account fill time), when all of them fill before their
+// reset. If one account will not fill first, or no account has the slot, OK
+// is false.
+func AllOutAt(accts []AccountWindows, slot Slot, now time.Time) (time.Time, bool) {
+	var latest time.Time
+	found := false
+	for _, aw := range accts {
+		w, ok := aw.Windows[slot]
+		if !ok {
+			continue
+		}
+		found = true
+		if w.Limited {
+			continue
+		}
+		if w.AllowanceUSD <= 0 {
+			return time.Time{}, false
+		}
+		pct := clamp(w.UsedUSD/w.AllowanceUSD*100, 0, 100)
+		fc := ForecastWindow(pct, slot, w.ResetsAt, now)
+		if !fc.OK {
+			return time.Time{}, false
+		}
+		if fc.FullAt.After(latest) {
+			latest = fc.FullAt
+		}
+	}
+	if !found {
+		return time.Time{}, false
+	}
+	if latest.IsZero() {
+		return now, true
+	}
+	return latest, true
+}
