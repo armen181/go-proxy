@@ -95,11 +95,12 @@ Model ids may carry a provider prefix (`opencode-go/`, `commandcode/`,
 upstream call.
 
 Admin listener and web UI (default `127.0.0.1:4881`): `/` (the UI), `/api/*`.
-DSH gateway (admin bind, port `settings.dshGatewayPort`, default admin port + 1):
-only `/pc/{id}/dsh/`, a PC's DeepSeek Harness web UI through GoProxy, with its
-own cookie from a one-time ticket (`core/internal/admin/dshproxy.go`). Its own
-port keeps a PC's pages off the admin UI's origin, whose localStorage holds the
-login.
+DSH gateway (admin bind, one port per PC from `settings.dshGatewayPort` on,
+default admin port + 1; stored as the PC's `dshGatewayPort`): only
+`/pc/{id}/dsh/`, that PC's DeepSeek Harness web UI through GoProxy, with its own
+cookie from a one-time ticket (`core/internal/admin/dshproxy.go`). The separate
+ports keep a PC's pages off the admin UI's origin, whose localStorage holds the
+login, and off the other PCs' DSH.
 The route table is in `core/internal/admin/admin.go`. The groups are:
 `/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/routing`,
 `/api/groups*`, `/api/settings`, `/api/sessions*`, `/api/cache-guard*`,

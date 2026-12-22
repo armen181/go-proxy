@@ -263,8 +263,8 @@ func TestDSHRestartAppliesPort(t *testing.T) {
 	if unit := af.readHome(t, ".config/systemd/user/goproxy-dsh.service"); !strings.Contains(unit, "--host 127.0.0.1 --port 3999") {
 		t.Fatalf("unit:\n%s", unit)
 	}
-	if m, _ := af.svc.find(af.machineID); m.DSHPort != 3999 || m.DSHLAN {
-		t.Fatalf("stored: port %d lan %v", m.DSHPort, m.DSHLAN)
+	if m, _ := af.svc.find(af.machineID); m.DSHPort != 3999 || !m.DSHLocalOnly {
+		t.Fatalf("stored: port %d localOnly %v", m.DSHPort, m.DSHLocalOnly)
 	}
 }
 
@@ -523,36 +523,65 @@ func TestDSHUserNotSharedBetweenPCs(t *testing.T) {
 	}
 }
 
-// A restart without localOnly keeps "this PC only" (the default), and a fresh
-// setup listens on 127.0.0.1 unless LAN access is opted into.
-func TestDSHRestartKeepsLocalOnly(t *testing.T) {
+// A PC added now starts as "this PC only", and a restart without localOnly
+// keeps it.
+func TestDSHNewPCStaysLocalOnly(t *testing.T) {
 	af := newDSHFixture(t)
 	writeFakeDSHInstall(t, af.srv.Home, "0.3.0-rc.4")
+	if m, _ := af.svc.find(af.machineID); !m.DSHLocalOnly {
+		t.Fatal("a PC added now is not local-only")
+	}
 	if job := af.run(t, ActionDSHSetup, ActionParams{}); !job.OK {
 		t.Fatalf("setup: %s", job.Error)
-	}
-	if m, _ := af.svc.find(af.machineID); m.DSHLAN {
-		t.Fatal("setup opted into LAN access by default")
 	}
 	if job := af.run(t, ActionDSHRestart, ActionParams{}); !job.OK {
 		t.Fatalf("restart: %s", job.Error)
 	}
-	if m, _ := af.svc.find(af.machineID); m.DSHLAN {
+	if m, _ := af.svc.find(af.machineID); !m.DSHLocalOnly {
 		t.Fatal("a restart without localOnly moved the web UI to the network")
 	}
 	unit := af.readHome(t, ".config/systemd/user/goproxy-dsh.service")
 	if !strings.Contains(unit, "--host 127.0.0.1 --port 3080") {
-		t.Fatalf("unit is not local-only by default:\n%s", unit)
+		t.Fatalf("unit is not local-only:\n%s", unit)
 	}
 }
 
-func TestDSHListenDefaultsLocalOnly(t *testing.T) {
-	pcIP := net.ParseIP("192.168.1.50")
-	if got := dshListenFor(config.Machine{}, pcIP); got.String() != "127.0.0.1:3080" {
-		t.Fatalf("default listen = %s, want 127.0.0.1:3080", got)
+// A PC from before the local-only default (no dshLocalOnly in config.json)
+// stays reachable on the network through every action: the phone app opens
+// its DSH there. Only the owner's own choice changes it.
+func TestDSHExistingPCStaysOnTheNetwork(t *testing.T) {
+	af := newDSHFixture(t)
+	if _, err := af.svc.live.Update(func(c *config.Config) error {
+		c.Machines[0].DSHLocalOnly = false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if got := dshListenFor(config.Machine{DSHLAN: true}, pcIP); got.String() != "192.168.1.50:3080" {
-		t.Fatalf("LAN opt-in listen = %s, want 192.168.1.50:3080", got)
+	setUpDSH(t, af)
+	for _, a := range []Action{ActionDSHRestart, ActionModels, ActionHeaderTimeout} {
+		if job := af.run(t, a, ActionParams{}); !job.OK {
+			t.Fatalf("%s: %s", a, job.Error)
+		}
+		if m, _ := af.svc.find(af.machineID); m.DSHLocalOnly {
+			t.Fatalf("%s made an existing PC local-only", a)
+		}
+	}
+	local := true
+	if job := af.run(t, ActionDSHRestart, ActionParams{LocalOnly: &local}); !job.OK {
+		t.Fatalf("restart: %s", job.Error)
+	}
+	if m, _ := af.svc.find(af.machineID); !m.DSHLocalOnly {
+		t.Fatal("the owner's choice was not stored")
+	}
+}
+
+func TestDSHListenFollowsThePC(t *testing.T) {
+	pcIP := net.ParseIP("192.168.1.50")
+	if got := dshListenFor(config.Machine{DSHLocalOnly: true}, pcIP); got.String() != "127.0.0.1:3080" {
+		t.Fatalf("local-only listen = %s, want 127.0.0.1:3080", got)
+	}
+	if got := dshListenFor(config.Machine{}, pcIP); got.String() != "192.168.1.50:3080" {
+		t.Fatalf("listen of a PC without the setting = %s, want 192.168.1.50:3080", got)
 	}
 }
 

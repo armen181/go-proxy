@@ -3467,7 +3467,7 @@
       '<span>Web UI reachable from the local network (not recommended)</span></label>' +
       '<div class="machine-alert" id="mach-dsh-lan-warn"' + (v.dshLocalOnly === false ? '' : ' hidden') + '>' +
       '<strong>LAN access is plain HTTP.</strong> Anyone on your network who has the login link can run commands as that user on ' + escapeHtml(v.name) + '. ' +
-      'Leave this off: Open DSH through GoProxy reaches the web UI over SSH, signed in.</div>' +
+      'With this off, Open DSH still works (GoProxy reaches the web UI over SSH), but the phone app cannot open DSH directly.</div>' +
       machineField('mach-dsh-port', 'Web UI port', 'number', String(v.dshPort || DSH_PORT), '') +
       dshMCPHTML(v) +
       '<div class="machine-dlg-err" id="mach-dsh-err" hidden></div>' +
@@ -3479,7 +3479,8 @@
       btn('mach-dsh-update', 'Update DSH', up && installed) +
       btn('mach-dsh-disconnect', 'Disconnect', up && installed && (st.dshConnected || !!st.dshService)) +
       '</div></details>' +
-      '<p class="setting-note">Open DSH shows its web UI through GoProxy, signed in, so it also works with the web UI on that PC only. Copy login link is for a browser on your network without GoProxy: anyone with that link can run commands on ' + escapeHtml(v.name) + ', and it changes each time the web UI starts.</p></section>';
+      '<p class="setting-note">Open DSH shows its web UI through GoProxy, signed in, so it also works with the web UI on that PC only.' +
+      (v.dshGatewayPort ? ' This PC uses GoProxy\'s port ' + escapeHtml(String(v.dshGatewayPort)) + ' for it.' : '') + ' Copy login link is for a browser on your network without GoProxy: anyone with that link can run commands on ' + escapeHtml(v.name) + ', and it changes each time the web UI starts.</p></section>';
   }
 
   // dshMCPHTML is the "AI access to Remote PCs" list of the DSH section: the

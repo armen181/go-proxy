@@ -9,6 +9,8 @@ full record.
 ### New
 - Global VPN: choose the exit country in Settings → Global VPN → Exit country (NordVPN's list, with server counts; Any keeps NordVPN's recommendation). Every exit is then in that country; if NordVPN has no server there, the VPN shows an error instead of using another country. Changing it reconnects the running VPNs through the new country. API: `GET /api/vpn/countries`, `settings.globalVpn.country`.
 
+- Open DSH: every Remote PC has its own GoProxy port (4882, 4883, …), so one PC's DSH page cannot control another PC's DSH. A PC keeps its port, also after a restart, and an open DSH tab works again once GoProxy is back. A firewall must allow one port per PC. API: `dshGatewayPort` in the PC JSON.
+- A Remote PC added now starts with its DSH web UI on "this PC only"; Open DSH reaches it over SSH. PCs you already have stay as they are.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed

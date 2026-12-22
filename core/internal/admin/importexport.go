@@ -184,6 +184,7 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 	if s.opts.OnSettingsChanged != nil {
 		s.opts.OnSettingsChanged(cfg.Settings)
 	}
+	s.closeStaleDSHGateways()
 	s.publish(proxy.EventConfigChanged, "", "config imported")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": len(cfg.Accounts), "users": len(cfg.Users)})
 }

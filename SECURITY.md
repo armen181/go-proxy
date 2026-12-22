@@ -184,11 +184,12 @@ Device tokens expire after 90 days without use. They cannot:
   only when asked (`POST /api/machines/{id}/dsh/login` or `/dsh/open`, web
   login and the admin password re-check), never stores or logs it. Disconnect
   revokes the key.
-- **DSH through GoProxy.** `/pc/{id}/dsh/` is served on its own listener, the
-  DSH gateway (admin bind address, `settings.dshGatewayPort`, default admin
-  port + 1), never on the admin listener: a PC's DSH pages run its own scripts,
-  and on the admin UI's origin they could read the web login from
-  localStorage. The gateway serves nothing else. It forwards to the PC's DSH web
+- **DSH through GoProxy.** `/pc/{id}/dsh/` is served on a listener of that PC's
+  own (admin bind address, one port per PC from `settings.dshGatewayPort` on,
+  default admin port + 1), never on the admin listener: a PC's DSH pages run its
+  own scripts, and on the admin UI's origin they could read the web login from
+  localStorage. On a shared port one PC's page could also drive another PC's
+  DSH. A PC's listener serves nothing else. It forwards to the PC's DSH web
   UI over GoProxy's SSH connection and needs GoProxy's own cookie (`gp_dsh`,
   HttpOnly, SameSite=Strict, path `/pc/{id}/dsh/`, 12 hours at most), given
   once per one-time ticket from `/dsh/open`; it ends with the web login that

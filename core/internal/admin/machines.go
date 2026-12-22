@@ -40,10 +40,13 @@ type machineJSON struct {
 	HeaderTimeoutEffectiveSec int `json:"headerTimeoutEffectiveSec,omitempty"`
 	// DeepSeek Harness: the GoProxy user dsh uses, and its web UI settings
 	// (dshPort 0 = 3080; dshLocalOnly = 127.0.0.1 only).
-	DSHUserID    string     `json:"dshUserID,omitempty"`
-	DSHPort      int        `json:"dshPort"`
-	DSHLocalOnly bool       `json:"dshLocalOnly"`
-	Status       statusJSON `json:"status"`
+	DSHUserID    string `json:"dshUserID,omitempty"`
+	DSHPort      int    `json:"dshPort"`
+	DSHLocalOnly bool   `json:"dshLocalOnly"`
+	// DSHGatewayPort is the port of this GoProxy that Open DSH uses for this
+	// PC (0 = not opened yet).
+	DSHGatewayPort int        `json:"dshGatewayPort,omitempty"`
+	Status         statusJSON `json:"status"`
 	// MCPMachines are the Remote PCs this PC's opencode may use through its
 	// own MCP key (Setup OpenCode); ids only, never the key.
 	MCPMachines []string `json:"mcpMachines,omitempty"`
@@ -125,7 +128,8 @@ func machineView(v machines.View) machineJSON {
 		AddedAt: v.AddedAt, Confirmed: v.Confirmed, Fingerprint: v.Fingerprint,
 		ConsoleUserID: v.ConsoleUserID, WebUILAN: v.WebUILAN, WebUIPort: v.WebUIPort,
 		HeaderTimeoutSec: v.HeaderTimeoutSec, Status: statusOf(v.Status),
-		DSHUserID: v.DSHUserID, DSHPort: v.DSHPort, DSHLocalOnly: !v.DSHLAN,
+		DSHUserID: v.DSHUserID, DSHPort: v.DSHPort, DSHLocalOnly: v.DSHLocalOnly,
+		DSHGatewayPort: v.DSHGatewayPort,
 	}
 	if m.DSHPort == 0 {
 		m.DSHPort = machines.DSHDefaultPort
@@ -368,6 +372,7 @@ func (s *Server) handleMachineRemove(w http.ResponseWriter, r *http.Request) {
 		machineErr(w, err)
 		return
 	}
+	s.closeStaleDSHGateways()
 	// The PC's own MCP keys (opencode's and dsh's) go with it.
 	for _, k := range []string{pc.MCPKeyID, pc.DSHMCPKeyID} {
 		if k != "" {

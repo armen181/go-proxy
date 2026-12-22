@@ -275,6 +275,7 @@ func (s *Service) Add(ctx context.Context, name, host string, port int, user str
 		User:           user,
 		PendingHostKey: line,
 		AddedAt:        s.now().UTC().Format(time.RFC3339),
+		DSHLocalOnly:   true,
 	}
 	if _, err := s.live.Update(func(c *config.Config) error {
 		c.Machines = append(c.Machines, m)

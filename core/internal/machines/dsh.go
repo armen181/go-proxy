@@ -430,15 +430,14 @@ func dshDefaultFor(want string, models []console.Model) *dshDefault {
 	return d
 }
 
-// dshListenFor returns where the PC's web UI listens: 127.0.0.1 by default
-// (GoProxy reaches it over SSH), or the PC's local-network address when the
-// user opted into LAN access (m.DSHLAN).
+// dshListenFor returns where the PC's web UI listens: 127.0.0.1 for "this PC
+// only" (GoProxy reaches it over SSH), or the PC's local-network address.
 func dshListenFor(m config.Machine, pcIP net.IP) dshListen {
 	port := m.DSHPort
 	if port <= 0 {
 		port = DSHDefaultPort
 	}
-	if !m.DSHLAN {
+	if m.DSHLocalOnly {
 		return dshListen{Host: "127.0.0.1", Port: port}
 	}
 	return dshListen{Host: pcIP.String(), Port: port}
@@ -716,7 +715,7 @@ func applyDSHParams(x *config.Machine, p ActionParams) {
 		x.DSHPort = p.Port
 	}
 	if p.LocalOnly != nil {
-		x.DSHLAN = !*p.LocalOnly
+		x.DSHLocalOnly = *p.LocalOnly
 	}
 }
 
@@ -914,21 +913,6 @@ func (s *Service) dshRefresh(ctx context.Context, c *sshx.Client, m config.Machi
 	}
 	if err := s.dshWritePatch(ctx, c, m, pcIP, m.DSHUserID, m.DefaultModel, emit); err != nil {
 		return err
-	}
-	// Migrate a web UI from the old LAN default to 127.0.0.1 only, unless the
-	// user opted into LAN access. GoProxy's gateway reaches it over SSH anyway.
-	if !m.DSHLAN && st.DSHService == "active" && st.DSHListen != "" {
-		if host, _, err := net.SplitHostPort(st.DSHListen); err == nil &&
-			host != "127.0.0.1" && host != "::1" && host != "localhost" {
-			emit("Moving the DSH web UI to this PC only (it was reachable on the local network)")
-			l := dshListenFor(m, pcIP)
-			if err := s.dshStartService(ctx, c, m, l, emit); err != nil {
-				return err
-			}
-			if err := s.dshWaitReady(ctx, c, l); err != nil {
-				return err
-			}
-		}
 	}
 	return s.dshInstallPlugin(ctx, c, emit)
 }

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/netguard"
 	"github.com/goproxy/goproxy-core/internal/usagepool"
@@ -115,7 +116,6 @@ func (s *Server) ShutdownDSHGateways(ctx context.Context) {
 // DSHGatewayHandlerFor serves only one PC's DSH on its own origin (port).
 func (s *Server) DSHGatewayHandlerFor(id string) http.Handler {
 	mux := http.NewServeMux()
-	prefix := dshPrefix(id)
 	path := "/pc/{id}/dsh"
 	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("id") != id {
@@ -131,18 +131,38 @@ func (s *Server) DSHGatewayHandlerFor(id string) http.Handler {
 		}
 		s.handleDSHProxy(w, r)
 	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, prefix) {
-			http.NotFound(w, r)
-			return
-		}
-		http.NotFound(w, r)
-	})
+	mux.HandleFunc("/", http.NotFound)
 	return netguard.Guard(mux, netguard.AllowLocal(s.allowedHosts))
 }
 
-// ensureDSHGatewayListener starts (once) the dedicated listener for a PC and
-// returns its port. Ports are tried from the configured gateway base upward.
+// dshGatewayPorts is how many ports from the gateway's base on GoProxy uses
+// for PCs (one each).
+const dshGatewayPorts = 128
+
+// StartDSHGateways opens the ports of the PCs that have one, so a DSH tab that
+// is still open works again after a restart. A busy port is only logged: Open
+// DSH then moves the PC to a free one.
+func (s *Server) StartDSHGateways() {
+	base := int(s.dshGatewayPort.Load())
+	if base <= 0 || s.opts.Live == nil {
+		return
+	}
+	s.dshPerPCMu.Lock()
+	defer s.dshPerPCMu.Unlock()
+	for _, m := range s.opts.Live.Get().Machines {
+		if m.DSHGatewayPort < base || m.DSHGatewayPort >= base+dshGatewayPorts || s.dshPerPC[m.ID] != nil {
+			continue
+		}
+		if err := s.listenDSHGateway(m.ID, m.DSHGatewayPort); err != nil {
+			s.log.Printf("WARN DSH gateway port %d of PC %s: %v (Open DSH will use another port)", m.DSHGatewayPort, m.ID, err)
+		}
+	}
+}
+
+// ensureDSHGatewayListener returns the port of a PC's own gateway listener and
+// starts it when it is not running. The PC keeps its port (stored with it); a
+// new one is the first free port from the gateway's base on that belongs to
+// no other PC.
 func (s *Server) ensureDSHGatewayListener(id string) (int, error) {
 	base := int(s.dshGatewayPort.Load())
 	if base <= 0 {
@@ -150,40 +170,106 @@ func (s *Server) ensureDSHGatewayListener(id string) (int, error) {
 	}
 	s.dshPerPCMu.Lock()
 	defer s.dshPerPCMu.Unlock()
-	if s.dshPerPC == nil {
-		s.dshPerPC = make(map[string]*dshPerPCListener)
-	}
 	if l, ok := s.dshPerPC[id]; ok {
 		return l.port, nil
 	}
+	own, taken := 0, map[int]bool{}
+	if s.opts.Live != nil {
+		for _, m := range s.opts.Live.Get().Machines {
+			switch {
+			case m.ID != id:
+				taken[m.DSHGatewayPort] = true
+			case m.DSHGatewayPort >= base && m.DSHGatewayPort < base+dshGatewayPorts:
+				own = m.DSHGatewayPort
+			}
+		}
+	}
+	ports := make([]int, 0, dshGatewayPorts+1)
+	if own != 0 {
+		ports = append(ports, own)
+	}
+	for port := base; port < base+dshGatewayPorts && port <= 65535; port++ {
+		if port != own && !taken[port] {
+			ports = append(ports, port)
+		}
+	}
+	lastErr := errors.New("no free port")
+	for _, port := range ports {
+		if err := s.listenDSHGateway(id, port); err != nil {
+			lastErr = err
+			continue
+		}
+		if port != own {
+			s.storeDSHGatewayPort(id, port)
+		}
+		return port, nil
+	}
+	return 0, fmt.Errorf("could not start the DSH gateway for this PC: %w", lastErr)
+}
+
+// listenDSHGateway starts the listener of one PC. s.dshPerPCMu is held.
+func (s *Server) listenDSHGateway(id string, port int) error {
 	bind := s.opts.DSHGatewayBind
 	if bind == "" {
 		bind = "127.0.0.1"
 	}
-	var lastErr error
-	for off := 0; off < 128; off++ {
-		port := base + off
-		if port > 65535 {
-			break
-		}
-		ln, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(port)))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		srv := &http.Server{
-			Handler:           s.DSHGatewayHandlerFor(id),
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       120 * time.Second,
-		}
-		s.dshPerPC[id] = &dshPerPCListener{port: port, server: srv, ln: ln}
-		go func() { _ = srv.Serve(ln) }()
-		return port, nil
+	ln, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(port)))
+	if err != nil {
+		return err
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no free DSH gateway port")
+	srv := &http.Server{
+		Handler:           s.DSHGatewayHandlerFor(id),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
-	return 0, fmt.Errorf("could not start the DSH gateway for %s: %w", id, lastErr)
+	if s.dshPerPC == nil {
+		s.dshPerPC = make(map[string]*dshPerPCListener)
+	}
+	s.dshPerPC[id] = &dshPerPCListener{port: port, server: srv, ln: ln}
+	go func() { _ = srv.Serve(ln) }()
+	return nil
+}
+
+// storeDSHGatewayPort keeps a PC's port in the config. A failed save is only
+// logged: the port works now, it may just change at the next start.
+func (s *Server) storeDSHGatewayPort(id string, port int) {
+	if s.opts.Live == nil {
+		return
+	}
+	if _, err := s.opts.Live.Update(func(c *config.Config) error {
+		for i := range c.Machines {
+			if c.Machines[i].ID == id {
+				c.Machines[i].DSHGatewayPort = port
+			}
+		}
+		return nil
+	}); err != nil {
+		s.log.Printf("WARN DSH gateway port of PC %s: %v", id, err)
+		return
+	}
+	if err := s.persistConfig(); err != nil {
+		s.log.Printf("admin: persist config: %v", err)
+	}
+}
+
+// closeStaleDSHGateways closes the listeners of PCs that are gone (removed,
+// or replaced by an import), open pages included.
+func (s *Server) closeStaleDSHGateways() {
+	if s.opts.Live == nil {
+		return
+	}
+	known := map[string]bool{}
+	for _, m := range s.opts.Live.Get().Machines {
+		known[m.ID] = true
+	}
+	s.dshPerPCMu.Lock()
+	defer s.dshPerPCMu.Unlock()
+	for id, l := range s.dshPerPC {
+		if !known[id] {
+			_ = l.server.Close()
+			delete(s.dshPerPC, id)
+		}
+	}
 }
 
 // DSHGatewayHandler serves the DSH gateway listener: only /pc/{id}/dsh/, behind

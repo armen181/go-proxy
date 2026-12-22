@@ -8065,7 +8065,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Starts install, update, connect, disconnect or setup (opencode), or dsh-setup, dsh-update, dsh-restart or dsh-disconnect (DeepSeek Harness), as a background job on this PC and answers 202 with its jobId. dsh-setup installs a private Node 24 and DeepSeek Harness under ~/.local/share/goproxy/dsh when missing (about 1.1 GB), gives dsh its own GoProxy user and key (~/.dsh/.env), adds GoProxy's provider and default model to ~/.dsh/cordis.patch.yml, and runs the dsh web UI as a user service on 127.0.0.1 when localOnly is true (the default) or on the PC's local-network address over plain HTTP when localOnly is false. dsh-restart applies port and localOnly. dsh-disconnect stops the web UI, removes GoProxy's provider, default and key, and revokes the key; dsh itself stays. setup does everything in one go: it installs OpenCode 2 or updates to it, connects opencode to GoProxy, and turns on its web UI on the local network with the given password (empty keeps the current one; 8 to 128 printable ASCII characters otherwise). One action runs per PC at a time (409 otherwise). Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
+        "description": "Starts install, update, connect, disconnect or setup (opencode), or dsh-setup, dsh-update, dsh-restart or dsh-disconnect (DeepSeek Harness), as a background job on this PC and answers 202 with its jobId. dsh-setup installs a private Node 24 and DeepSeek Harness under ~/.local/share/goproxy/dsh when missing (about 1.1 GB), gives dsh its own GoProxy user and key (~/.dsh/.env), adds GoProxy's provider and default model to ~/.dsh/cordis.patch.yml, and runs the dsh web UI as a user service on 127.0.0.1 when localOnly is true (what a PC added now starts with) or on the PC's local-network address over plain HTTP when localOnly is false. dsh-restart applies port and localOnly. dsh-disconnect stops the web UI, removes GoProxy's provider, default and key, and revokes the key; dsh itself stays. setup does everything in one go: it installs OpenCode 2 or updates to it, connects opencode to GoProxy, and turns on its web UI on the local network with the given password (empty keeps the current one; 8 to 128 printable ASCII characters otherwise). One action runs per PC at a time (409 otherwise). Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
         "parameters": [
           {
             "name": "id",
@@ -8152,7 +8152,7 @@
                 "properties": {
                   "localOnly": {
                     "type": "boolean",
-                    "description": "dsh-setup, dsh-restart: true (the default) = the dsh web UI listens on 127.0.0.1 only; false = the PC's local-network address (plain HTTP, opt-in); absent keeps the PC's setting."
+                    "description": "dsh-setup, dsh-restart: true = the dsh web UI listens on 127.0.0.1 only (a PC added now starts with it); false = the PC's local-network address (plain HTTP, opt-in); absent keeps the PC's setting."
                   },
                   "password": {
                     "type": "string",

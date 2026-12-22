@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -476,5 +477,139 @@ func TestDSHGatewayPerPCHasOwnOrigins(t *testing.T) {
 		if code, body := get(t, b, u); code != http.StatusOK || !strings.Contains(body, "DeepSeek Harness") {
 			t.Fatalf("GET %s = %d %q", u, code, body)
 		}
+	}
+}
+
+// gatewayServer is an admin server with per-PC DSH ports over live, as after
+// a daemon start.
+func gatewayServer(t *testing.T, live *config.LiveConfig, base int, saved *int) *Server {
+	t.Helper()
+	srv := New(Options{Token: testToken, Live: live, Version: "test", DSHGatewayPerPC: true, DSHGatewayBind: "127.0.0.1",
+		Save: func() error { *saved++; return nil }})
+	srv.SetDSHGateway(base)
+	t.Cleanup(func() { stopGateways(srv) })
+	return srv
+}
+
+func stopGateways(srv *Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	srv.ShutdownDSHGateways(ctx)
+}
+
+func gatewayLive(ids ...string) *config.LiveConfig {
+	cfg := config.New()
+	for _, id := range ids {
+		cfg.Machines = append(cfg.Machines, config.Machine{ID: id, Name: id, Host: "127.0.0.1", Port: 22, User: "u"})
+	}
+	return config.NewLiveConfig(cfg)
+}
+
+// freeBase returns a port with free ports after it.
+func freeBase(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func mustGateway(t *testing.T, srv *Server, id string) int {
+	t.Helper()
+	port, err := srv.ensureDSHGatewayListener(id)
+	if err != nil {
+		t.Fatalf("gateway for %s: %v", id, err)
+	}
+	return port
+}
+
+func answers(port int) bool {
+	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+// A PC keeps its DSH port across restarts, in whatever order the PCs are
+// opened, and the port answers right after the start: an open DSH tab must
+// not get "connection refused" until someone presses Open DSH.
+func TestDSHGatewayPortIsFixedPerPC(t *testing.T) {
+	live, saved := gatewayLive("pc1", "pc2"), 0
+	first := gatewayServer(t, live, freeBase(t), &saved)
+	base := int(first.dshGatewayPort.Load())
+	p2, p1 := mustGateway(t, first, "pc2"), mustGateway(t, first, "pc1")
+	if p1 == p2 || saved == 0 {
+		t.Fatalf("ports %d and %d, saved %d times; want two ports, saved", p1, p2, saved)
+	}
+	stopGateways(first)
+
+	second := gatewayServer(t, live, base, &saved)
+	second.StartDSHGateways()
+	if !answers(p1) || !answers(p2) {
+		t.Fatalf("ports %d, %d do not answer after a restart", p1, p2)
+	}
+	if got := mustGateway(t, second, "pc1"); got != p1 {
+		t.Fatalf("pc1 moved from port %d to %d", p1, got)
+	}
+}
+
+// A port that belongs to a PC is not given to another one, also while the
+// first PC's listener is not running.
+func TestDSHGatewayPortStaysReserved(t *testing.T) {
+	live, saved := gatewayLive("pc1", "pc2"), 0
+	srv := gatewayServer(t, live, freeBase(t), &saved)
+	p1 := mustGateway(t, srv, "pc1")
+	stopGateways(srv)
+	if got := mustGateway(t, srv, "pc2"); got == p1 {
+		t.Fatalf("pc2 got pc1's port %d", p1)
+	}
+}
+
+// Another program took the PC's port: Open DSH moves to a free one and keeps
+// that.
+func TestDSHGatewayPortTakenByAnotherProgram(t *testing.T) {
+	live, saved := gatewayLive("pc1"), 0
+	srv := gatewayServer(t, live, freeBase(t), &saved)
+	p1 := mustGateway(t, srv, "pc1")
+	stopGateways(srv)
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srv.StartDSHGateways()
+	got := mustGateway(t, srv, "pc1")
+	if got == p1 || !answers(got) {
+		t.Fatalf("port = %d (was %d), want a free one that answers", got, p1)
+	}
+	if m := live.Get().Machines[0]; m.DSHGatewayPort != got {
+		t.Fatalf("stored port = %d, want %d", m.DSHGatewayPort, got)
+	}
+}
+
+// Removing a PC closes its port.
+func TestDSHGatewayClosesWithThePC(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	f.srv.opts.DSHGatewayPerPC = true
+	f.srv.opts.DSHGatewayBind = "127.0.0.1"
+	f.srv.SetDSHGateway(freeBase(t))
+	t.Cleanup(func() { stopGateways(f.srv) })
+	port := mustGateway(t, f.srv, "pc1")
+	other := mustGateway(t, f.srv, "pc2")
+	if code, out := f.call(t, http.MethodGet, "/api/machines/pc1", testToken, nil); code != http.StatusOK || !strings.Contains(fmt.Sprint(out), fmt.Sprintf("dshGatewayPort:%d", port)) {
+		t.Fatalf("GET pc1 = %d %v, want dshGatewayPort %d", code, out, port)
+	}
+	if code, out := f.call(t, http.MethodDelete, "/api/machines/pc1", testToken, nil); code >= 300 {
+		t.Fatalf("remove = %d %v", code, out)
+	}
+	if answers(port) {
+		t.Fatalf("port %d still answers after its PC was removed", port)
+	}
+	if !answers(other) {
+		t.Fatal("the other PC's port closed too")
 	}
 }
