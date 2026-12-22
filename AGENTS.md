@@ -1,5 +1,9 @@
 # GoProxy — guide for contributors and coding agents
 
+New here? `docs/HANDOVER.md` has the project overview, the current state
+(branches, the live install), recent work, known problems and the improvement
+backlog. This file stays the binding set of rules.
+
 ## What it is
 
 GoProxy is a local proxy in front of three LLM providers. Clients (opencode,
