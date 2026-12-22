@@ -35,7 +35,8 @@ const (
 type Deps struct {
 	// PCModels is the model list chosen for the PC that signs in as a user
 	// (Remote PCs → Models); set is false when it follows the general list.
-	PCModels func(userID string) (models []string, set bool) // may be nil
+	PCModels  func(userID string) (models []string, set bool) // may be nil
+	CompactAt func(userID, model string) int                  // may be nil
 	// HeaderTimeout is the seconds opencode waits for the first answer when it
 	// signs in as userID (config.UserHeaderTimeoutSec); nil: the general value.
 	HeaderTimeout func(userID string) int
@@ -207,7 +208,11 @@ func (h *handler) config(w http.ResponseWriter, r *http.Request) {
 		base = "http://" + r.Host
 	}
 	models := h.d.ModelsFor(r.Context(), uid, s)
-	writeJSON(w, http.StatusOK, ConfigDocument(s, base, models, h.headerTimeout(uid, s)))
+	var compactAt func(Model) int
+	if h.d.CompactAt != nil {
+		compactAt = func(m Model) int { return h.d.CompactAt(uid, m.ID) }
+	}
+	writeJSON(w, http.StatusOK, ConfigDocumentWithCompaction(s, base, models, h.headerTimeout(uid, s), compactAt))
 }
 
 // budgets returns one dollar limit per priced model that has candidate

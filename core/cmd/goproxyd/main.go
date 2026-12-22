@@ -476,6 +476,18 @@ func run() error {
 	}
 	consoleDeps := console.Deps{
 		HeaderTimeout: headerTimeout,
+		CompactAt: func(userID, model string) int {
+			cfg := live.Get()
+			if cfg == nil {
+				return 0
+			}
+			for i := range cfg.Machines {
+				if cfg.Machines[i].ConsoleUserID == userID {
+					return config.CompactAtTokensFor(cfg.Settings, &cfg.Machines[i], model)
+				}
+			}
+			return config.CompactAtTokensFor(cfg.Settings, nil, model)
+		},
 		PCModels: func(userID string) ([]string, bool) {
 			if machineSvc == nil {
 				return nil, false

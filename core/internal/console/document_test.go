@@ -90,3 +90,30 @@ func TestConfigDocumentHeaderTimeoutMilliseconds(t *testing.T) {
 		t.Fatalf("baseURL = %v: other settings must stay", got)
 	}
 }
+
+func TestConfigDocumentCompactionThresholdLowersInputWindow(t *testing.T) {
+	models := []Model{{ID: "big", Context: 1000000}}
+	doc := ConfigDocumentWithCompaction(config.OpencodeSettings{}.Resolved(), "http://gp.test", models, 60,
+		func(m Model) int { return 600000 })
+	ms := doc["providers"].(map[string]any)["goproxy"].(map[string]any)["models"].(map[string]any)
+	limit := ms["big"].(map[string]any)["limit"].(map[string]any)
+	if limit["context"] != 1000000 {
+		t.Fatalf("context = %v, want 1000000", limit["context"])
+	}
+	w, _ := limit["input"].(int)
+	if w == 0 || w >= 1000000 {
+		t.Fatalf("input window = %v, want synthetic window below 1M", limit["input"])
+	}
+	// The synthetic window must make opencode compact at about 600k:
+	// window - max(15% window, 16k) should be within a small rounding margin.
+	start := w - opencodeCompactionBuffer(w)
+	if start < 599000 || start > 601000 {
+		t.Fatalf("compaction starts at %d, want ~600000", start)
+	}
+	// A threshold above the client's default does not change the document.
+	plain := ConfigDocumentWithCompaction(config.OpencodeSettings{}.Resolved(), "http://gp.test", models, 60,
+		func(m Model) int { return 999999 })
+	if _, ok := plain["providers"].(map[string]any)["goproxy"].(map[string]any)["models"].(map[string]any)["big"].(map[string]any)["limit"].(map[string]any)["input"]; ok {
+		t.Fatal("input limit changed for a later-than-default threshold")
+	}
+}

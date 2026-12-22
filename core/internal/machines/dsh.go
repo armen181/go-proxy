@@ -616,6 +616,35 @@ func (s *Service) dshConnect(ctx context.Context, c *sshx.Client, m config.Machi
 	return m, s.dshWritePatch(ctx, c, m, pcIP, uid, wantDefault, emit)
 }
 
+// dshCompactionPolicies turns the earlier-compaction thresholds into DSH
+// per-model thresholdRatio overrides. Only thresholds earlier than DSH's
+// default trigger matter; later ones are left to the default.
+func dshCompactionPolicies(settings config.Settings, m config.Machine, models []console.Model) []dshCompactionPolicy {
+	var out []dshCompactionPolicy
+	for _, model := range models {
+		t := config.CompactAtTokensFor(settings, &m, model.ID)
+		if t <= 0 || model.Context <= 0 || t >= model.Context {
+			continue
+		}
+		defaultStart := float64(model.Context) * 0.8
+		if headroom := float64(model.Context - model.Output - 65536); headroom > 0 && headroom < defaultStart {
+			defaultStart = headroom
+		}
+		if float64(t) >= defaultStart {
+			continue
+		}
+		ratio := float64(t) / float64(model.Context)
+		if ratio < 0.01 {
+			ratio = 0.01
+		}
+		if ratio > 0.99 {
+			ratio = 0.99
+		}
+		out = append(out, dshCompactionPolicy{Provider: dshProviderID, Model: model.ID, ThresholdRatio: ratio})
+	}
+	return out
+}
+
 // dshWritePatch writes GoProxy's provider, with the models GoProxy offers
 // the PC's dsh user, and the default model into the PC's home patch. dsh
 // reads the change on its next request.
@@ -636,6 +665,10 @@ func (s *Service) dshWritePatch(ctx context.Context, c *sshx.Client, m config.Ma
 	def := dshDefaultFor(wantDefault, models)
 	wait := config.PCHeaderTimeoutSec(s.live.Get().Settings.Opencode, m)
 	patch, err := editDSHPatch(files["cordis.patch.yml"], dshProviderFor(strings.TrimSuffix(server, "/console")+"/v1", models, wait), def)
+	if err != nil {
+		return err
+	}
+	patch, err = editDSHCompaction(patch, dshCompactionPolicies(s.live.Get().Settings, m, models))
 	if err != nil {
 		return err
 	}

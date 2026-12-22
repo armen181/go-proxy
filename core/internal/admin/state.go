@@ -341,6 +341,8 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 				"redactReplacement":    cfg.Settings.RedactReplacement,
 				"shrinkImages":         cfg.Settings.ShrinkImages,
 				"adminUsername":        cfg.AdminAuthUsername(),
+				"allowTailscale":       cfg.Settings.AllowTailscale,
+				"compactAtTokens":      cfg.Settings.CompactAtTokens,
 			}
 			if cfg.Settings.GlobalVPN != nil {
 				m["globalVpn"] = map[string]any{

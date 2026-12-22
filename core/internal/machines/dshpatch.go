@@ -23,6 +23,10 @@ const (
 	dshMCPKeyEnv   = "GOPROXY_MCP_KEY"
 	// dshPluginID is the insert row of GoProxy's quota plugin (dshplugin/).
 	dshPluginID = "goproxy-dsh-quota"
+	// dshCompactionEntry is the automatic-compaction plugin. GoProxy writes
+	// its per-model earlier thresholds into modelPolicies and leaves the
+	// owner's other policies alone.
+	dshCompactionEntry = "@deepseek-ai/dsh-compaction-basic"
 )
 
 // pluginRows returns the list entry's insert rows when it is an insert entry.
@@ -435,4 +439,95 @@ func removeDSHPatch(src []byte) (out []byte, changed bool, err error) {
 	list.Content = kept
 	out, err = patch.encode()
 	return out, err == nil, err
+}
+
+// dshCompactionPolicy is one provider/model override in the compaction
+// plugin: compaction starts at thresholdRatio of the model's window.
+type dshCompactionPolicy struct {
+	Provider       string  `yaml:"provider"`
+	Model          string  `yaml:"model"`
+	ThresholdRatio float64 `yaml:"thresholdRatio"`
+}
+
+// editDSHCompaction sets GoProxy's per-model earlier-compaction policies in
+// the home patch. Policies for other providers are preserved; an empty
+// slice removes GoProxy's policies (and the entry when nothing else is in
+// its config).
+func editDSHCompaction(src []byte, policies []dshCompactionPolicy) ([]byte, error) {
+	patch, err := parseDSHPatch(src)
+	if err != nil {
+		return nil, err
+	}
+	list := patch.list
+	e := lastEntry(list, dshCompactionEntry)
+	if len(policies) == 0 {
+		if e == nil {
+			return src, nil
+		}
+		cfg := mapValue(e, "config")
+		if cfg == nil || cfg.Kind != yaml.MappingNode {
+			return src, nil
+		}
+		mp := mapValue(cfg, "modelPolicies")
+		if mp == nil || mp.Kind != yaml.SequenceNode {
+			return src, nil
+		}
+		kept := mp.Content[:0]
+		changed := false
+		for _, it := range mp.Content {
+			if prov := mapValue(it, "provider"); prov != nil && prov.Value == dshProviderID {
+				changed = true
+				continue
+			}
+			kept = append(kept, it)
+		}
+		if !changed {
+			return src, nil
+		}
+		mp.Content = kept
+		if len(kept) == 0 {
+			deleteMapKey(cfg, "modelPolicies")
+		}
+		if len(cfg.Content) == 0 {
+			deleteMapKey(e, "config")
+		}
+		if len(e.Content) == 0 {
+			keptList := list.Content[:0]
+			for _, x := range list.Content {
+				if x != e {
+					keptList = append(keptList, x)
+				}
+			}
+			list.Content = keptList
+		}
+		out, err := patch.encode()
+		return out, err
+	}
+	if e == nil {
+		e = entry(list, dshCompactionEntry)
+	}
+	cfg, err := childMap(e, "config", dshCompactionEntry)
+	if err != nil {
+		return nil, err
+	}
+	mp := mapValue(cfg, "modelPolicies")
+	var kept []*yaml.Node
+	if mp != nil && mp.Kind == yaml.SequenceNode {
+		for _, it := range mp.Content {
+			if prov := mapValue(it, "provider"); prov != nil && prov.Value == dshProviderID {
+				continue
+			}
+			kept = append(kept, it)
+		}
+	}
+	nodes, err := toNode(policies)
+	if err != nil {
+		return nil, err
+	}
+	if nodes.Kind == yaml.SequenceNode {
+		kept = append(kept, nodes.Content...)
+	}
+	setMapValue(cfg, "modelPolicies", &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: kept})
+	out, err := patch.encode()
+	return out, err
 }

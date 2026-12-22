@@ -111,10 +111,12 @@ settings
 settings.adminBind
 settings.adminPort
 settings.adminUsername
+settings.allowTailscale
 settings.autostart
 settings.bodiesRetentionHours
 settings.captureBodies
 settings.captureResponses
+settings.compactAtTokens
 settings.lowWrite
 settings.lowWrite.enabled
 settings.lowWrite.memoryMB

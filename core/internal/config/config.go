@@ -205,6 +205,13 @@ type Settings struct {
 	// AllowTailscale lets Remote PCs live on Tailscale addresses
 	// (100.64.0.0/10), which are otherwise refused as not local-network.
 	AllowTailscale bool `json:"allowTailscale,omitempty"`
+	// CompactAtTokens starts client auto-compaction earlier when the session
+	// context reaches this many tokens (0 = client default). Client configs
+	// (opencode Setup, DSH Set up) are written from it.
+	CompactAtTokens int `json:"compactAtTokens,omitempty"`
+	// CompactAtTokensModels overrides CompactAtTokens per model id (bare or
+	// provider-scoped); a model with no entry follows the global value.
+	CompactAtTokensModels map[string]int `json:"compactAtTokensModels,omitempty"`
 	// MachineCheckSec is how often the web UI re-checks Remote PCs while
 	// the page is open, in seconds. 0 means never (only Check now). Nil
 	// means the default (60); a pointer keeps 0 apart from "not set".
@@ -572,6 +579,9 @@ type Machine struct {
 	// HeaderTimeoutSec is how long opencode on this PC waits for the first
 	// answer; 0 follows the general setting (see PCHeaderTimeoutSec).
 	HeaderTimeoutSec int `json:"headerTimeoutSec,omitempty"`
+	// CompactAtTokens overrides the global early-compaction threshold for
+	// every model on this PC; 0 follows the global/model settings.
+	CompactAtTokens int `json:"compactAtTokens,omitempty"`
 	// DSHUserID is the GoProxy user that DeepSeek Harness (dsh) on this PC
 	// uses; its key is written to the PC's ~/.dsh/.env.
 	DSHUserID string `json:"dshUserID,omitempty"`
@@ -964,9 +974,47 @@ func ValidateOVPN(cfg string) error {
 	return nil
 }
 
+// CompactAtTokensFor resolves the earlier auto-compaction threshold for one
+// model on one PC: a positive per-PC setting wins, then a per-model override
+// (bare or scoped id), then the global setting. 0 means the client default.
+func CompactAtTokensFor(s Settings, m *Machine, model string) int {
+	if m != nil && m.CompactAtTokens > 0 {
+		return m.CompactAtTokens
+	}
+	if len(s.CompactAtTokensModels) > 0 {
+		if v := s.CompactAtTokensModels[model]; v > 0 {
+			return v
+		}
+		bare := model
+		if i := strings.LastIndex(bare, "/"); i >= 0 {
+			bare = bare[i+1:]
+		}
+		if v := s.CompactAtTokensModels[bare]; v > 0 {
+			return v
+		}
+	}
+	if s.CompactAtTokens > 0 {
+		return s.CompactAtTokens
+	}
+	return 0
+}
+
 func (c *Config) Validate() error {
 	if t := c.Settings.ProxyToken; t != "" && len(t) < MinProxyTokenLen {
 		return fmt.Errorf("proxyToken must be at least %d characters when set", MinProxyTokenLen)
+	}
+	if c.Settings.CompactAtTokens < 0 {
+		return fmt.Errorf("compactAtTokens must not be negative")
+	}
+	for model, v := range c.Settings.CompactAtTokensModels {
+		if v < 0 {
+			return fmt.Errorf("compactAtTokensModels[%q] must not be negative", model)
+		}
+	}
+	for _, m := range c.Machines {
+		if m.CompactAtTokens < 0 {
+			return fmt.Errorf("machine %s compactAtTokens must not be negative", m.ID)
+		}
 	}
 	if lw := c.Settings.LowWrite; lw != nil && lw.MemoryMB != 0 && (lw.MemoryMB < MinLowWriteMemoryMB || lw.MemoryMB > MaxLowWriteMemoryMB) {
 		return fmt.Errorf("lowWrite.memoryMB %d out of range [%d, %d]", lw.MemoryMB, MinLowWriteMemoryMB, MaxLowWriteMemoryMB)
@@ -1461,6 +1509,12 @@ func cloneConfig(c *Config) *Config {
 	if c.Settings.MCP != nil {
 		m := *c.Settings.MCP
 		cp.Settings.MCP = &m
+	}
+	if len(c.Settings.CompactAtTokensModels) > 0 {
+		cp.Settings.CompactAtTokensModels = make(map[string]int, len(c.Settings.CompactAtTokensModels))
+		for k, v := range c.Settings.CompactAtTokensModels {
+			cp.Settings.CompactAtTokensModels[k] = v
+		}
 	}
 	if c.Settings.MachineCheckSec != nil {
 		v := *c.Settings.MachineCheckSec
