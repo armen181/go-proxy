@@ -11,7 +11,7 @@ import (
 // never its text (AGENTS.md: no prompts in logs). It lets a failing request
 // be compared with the ones that work and reported to the provider.
 func requestShape(body []byte) string {
-	parts := []string{fmt.Sprintf("body %d KB", (len(body)+1023)/1024), fmt.Sprintf("est ~%d tokens", estimateInputTokens(body))}
+	parts := []string{fmt.Sprintf("body %d KB", (len(body)+1023)/1024), fmt.Sprintf("est ~%d tokens", estimateBodyTokens(body))}
 	var doc struct {
 		Stream          *bool                    `json:"stream"`
 		MaxTokens       *int                     `json:"max_tokens"`
@@ -74,6 +74,50 @@ func requestShape(body []byte) string {
 		parts = append(parts, fmt.Sprintf("stream %v", *doc.Stream))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// estimateBodyTokens approximates a request's input tokens with the context
+// guard's estimator (uncapped), so a failure log says how large the request
+// really was instead of the TPM rate-limit's capped 1000-token placeholder.
+func estimateBodyTokens(body []byte) int {
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		n := estimateTextTokens(string(body)) + perMessageOverhead
+		if n < 1 {
+			n = 1
+		}
+		return n
+	}
+	total := 8
+	if s, ok := doc["instructions"].(string); ok {
+		total += estimateTextTokens(s) + perMessageOverhead
+	}
+	if sys, ok := doc["system"]; ok {
+		if s, ok := sys.(string); ok {
+			total += estimateTextTokens(s) + perMessageOverhead
+		} else {
+			total += jsonValueTokens(sys)
+		}
+	}
+	if msgs, ok := doc["messages"].([]any); ok {
+		for _, m := range msgs {
+			total += estimateJSONTokens(m)
+		}
+	}
+	switch in := doc["input"].(type) {
+	case []any:
+		for _, it := range in {
+			total += estimateJSONTokens(it)
+		}
+	case string:
+		total += estimateTextTokens(in) + perMessageOverhead
+	}
+	if tools, ok := doc["tools"].([]any); ok {
+		for _, t := range tools {
+			total += estimateJSONTokens(t)
+		}
+	}
+	return total
 }
 
 // responseIDs names a provider's ids for a response (Open-Design's
