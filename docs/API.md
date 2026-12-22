@@ -283,16 +283,27 @@ a JSON `data:` line. Keepalive comments arrive every 15 seconds.
 curl -N -H "Authorization: Bearer $TOKEN" "$BASE/api/events"
 ```
 
-Event types: `state`, `request.done`, `quota.updated`, `account.state`,
-`route.changed`, `config.changed`, `models.refreshed`, `group.changed`,
-`all.limited`, `cache.blocked`, `machine.updated` (with `machineId`). The exact
-payloads are in `x-sse-events` of the OpenAPI document.
+Browsers' `EventSource` cannot set an `Authorization` header. Open the stream
+with a one-time ticket instead: `POST /api/auth/sse-ticket` (with the usual
+`Authorization` header) returns `{"ticket": "...", "expiresIn": 60}`, then open
+`GET /api/events?ticket=<ticket>`. A ticket is single use and expires after 60
+seconds. The token is never accepted in the URL as `?token=...` (see
+"Authenticate" above).
+
+Event types: `state`, `request.done`, `quota.updated`, `account.state`
+(with `prevState` when the account's previous state is known), `route.changed`,
+`config.changed`, `models.refreshed`, `group.changed`, `all.limited`,
+`cache.blocked`, `opencode.signin.pending` (with `userCode` and `ip`),
+`machine.updated` (with `machineId`) and `machine.job` (with `machineId`,
+`jobId`, and `done`/`ok` on the end). `opencode.signin.pending` goes to web
+sessions and the operator token only; a device token never receives it. The
+exact payloads are in `x-sse-events` of the OpenAPI document.
 
 Mobile tips:
 
 - Most mobile HTTP clients can set the `Authorization` header on an SSE request.
-  If yours cannot (for example a browser `EventSource`), pass the token as
-  `?token=...`, but note it then appears in URLs and logs.
+  If yours cannot, fetch a one-time ticket first and open the stream with
+  `?ticket=...` (above).
 - After a reconnect, call `GET /api/state` again to resync, as the web UI does.
 
 ## 5. Errors

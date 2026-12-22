@@ -9455,6 +9455,21 @@
         "type": "cache.blocked",
         "payload": "{type, time, accountId, state: blocked, message}",
         "when": "The cache guard stopped a session"
+      },
+      {
+        "type": "opencode.signin.pending",
+        "payload": "{type, time, userCode, ip}",
+        "when": "An opencode device sign-in started and waits for approval. Web sessions and the operator token only; device tokens never receive it"
+      },
+      {
+        "type": "machine.updated",
+        "payload": "{type, time, machineId}",
+        "when": "A Remote PC action or status check finished"
+      },
+      {
+        "type": "machine.job",
+        "payload": "{type, time, machineId, jobId, done?, ok?}",
+        "when": "Each output line of a Remote PC job and once when it ends (done, ok); the output lines themselves are not sent, fetch GET /api/machines/{id}/jobs/{jobId}"
       }
     ]
   }
