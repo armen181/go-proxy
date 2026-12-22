@@ -985,7 +985,7 @@ func TestWebUIAlignedCardsAndCheckInterval(t *testing.T) {
 		"machineCheckOptions(",
 		"checkMachine(id, true)",
 		"machineAutoTick",
-		"autoCheckPage(",
+		"refreshMachinePage(",
 		"paintMachineStatus",
 		"document.hidden",
 	} {
