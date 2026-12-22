@@ -330,7 +330,19 @@ systemctl --user restart goproxy.service
   too, so a fast-forward can fail: stop and ask.
 - Rollback: `cp --remove-destination core/goproxyd.bak-<stamp> core/goproxyd
   && systemctl --user restart goproxy.service`. Recent backups exist for
-  each deploy of 2026-12-19…21.
+  each deploy of 2026-12-19…21. Swap only the binary, never the checkout: the
+  current `goproxy.sh` works with older binaries too.
+- Rolling back to `7113dfb` or older, which know only a plaintext web UI
+  password:
+  - They start on the migrated `admin-credentials.json` as it is. Its
+    `password` value (`rollback-only-…`) is then the web UI login. To keep the
+    old password instead, before the restart:
+    `cp -p ~/.config/goproxy/admin-credentials.json.bak ~/.config/goproxy/admin-credentials.json`
+    (the `.bak` exists until the password is changed). Updating again later
+    brings the real login back.
+  - With an encrypted config they need the password passed to them.
+    `goproxy.sh run` does that; the unit in `packaging/systemd` and Docker do
+    not (set `GOPROXY_PASSWORD` there).
 - A restart cuts in-flight requests; opencode retries.
 
 ### 6.3 Other machines

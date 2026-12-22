@@ -77,7 +77,20 @@ A reference unit is in `packaging/systemd/goproxy.service`.
 
 The web UI login is stored hash-only in `admin-credentials.json`; on first start
 the generated password is in `admin-initial-password.txt` (mode 0600) until the
-first password change removes it.
+first password change removes it. A file from an older version, with the
+password in plaintext, is migrated at the first start; the old file stays as
+`admin-credentials.json.bak` until the password is changed (a warning in
+Settings says so). The `password` value left in the new file
+(`rollback-only-…`) is no login here: versions up to `7113dfb` refuse to start
+without one, and after a rollback to them it is the login.
+
+**Config file safety.** Every save that changes something keeps the previous
+file as `config.json.bak` and as one of five `config.json.bak-<time>`. A damaged
+`config.json` is replaced with `config.json.bak` at the start and kept as
+`config.json.corrupt-<time>`. When that backup cannot be used either, or when
+`config.json` is missing while copies exist, the daemon stops and changes
+nothing; the last log line gives the `cp` command for the newest copy that
+opens. It starts with an empty config only when no copy is left in the folder.
 
 The daemon log (`<data-dir>/goproxyd.log`) is rotated on start at 10 MB, keeping
 `.log.1` … `.log.5` (override the size with `GOPROXY_LOG_MAX_BYTES`). The

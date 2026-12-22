@@ -301,6 +301,9 @@ func run() error {
 			out = append(out, "the initial admin password is in "+config.AdminInitialPasswordFile+"; sign in, change it, and the file is removed")
 		}
 		return out
+		if _, err := os.Stat(filepath.Join(*dataDir, config.AdminCredentialsBackup)); err == nil {
+			out = append(out, "the admin password from before the update is in plaintext in "+config.AdminCredentialsBackup+"; change the password and the file is removed")
+		}
 	}
 	st, err := store.New(*dataDir)
 	if err != nil {
