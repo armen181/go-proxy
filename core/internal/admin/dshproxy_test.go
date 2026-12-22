@@ -48,6 +48,7 @@ func (f *fakeDSH) restart() {
 	f.restarts++
 	f.mu.Unlock()
 	f.srv.CloseClientConnections()
+	time.Sleep(20 * time.Millisecond) // a real start takes seconds: GoProxy sees the end first
 }
 
 // now is s as it is since the last restart.

@@ -57,11 +57,35 @@ func (e *activeEntry) snapshot() ActiveRequest {
 }
 
 type activeRegistry struct {
-	mu   sync.Mutex
-	byID map[string]*activeEntry
+	mu    sync.Mutex
+	byID  map[string]*activeEntry
+	ended map[string]time.Time // user id -> when the user's last request ended
 }
 
-func newActiveRegistry() *activeRegistry { return &activeRegistry{byID: map[string]*activeEntry{}} }
+func newActiveRegistry() *activeRegistry {
+	return &activeRegistry{byID: map[string]*activeEntry{}, ended: map[string]time.Time{}}
+}
+
+// UserWork says what an API user's program is doing: how many requests are
+// open and since when, and when the last one ended (zero: none since GoProxy
+// started).
+func (s *Server) UserWork(userID string) (open int, since, ended time.Time) {
+	if s == nil || s.active == nil || userID == "" {
+		return 0, time.Time{}, time.Time{}
+	}
+	s.active.mu.Lock()
+	defer s.active.mu.Unlock()
+	for _, e := range s.active.byID {
+		if e.req.UserID != userID {
+			continue
+		}
+		open++
+		if since.IsZero() || e.req.Time.Before(since) {
+			since = e.req.Time
+		}
+	}
+	return open, since, s.active.ended[userID]
+}
 
 // activeTrack is a request's handle into the active registry.
 type activeTrack struct {
@@ -190,6 +214,9 @@ func (t *activeTrack) end() {
 		e.req.Phase = "done"
 		snap.Phase = "done"
 		delete(t.s.active.byID, t.id)
+		if e.req.UserID != "" {
+			t.s.active.ended[e.req.UserID] = time.Now()
+		}
 		ok = true
 	}
 	t.s.active.mu.Unlock()

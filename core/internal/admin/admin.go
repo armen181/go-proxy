@@ -348,6 +348,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/mcp", s.authWeb(s.handleMCP))
 	mux.HandleFunc("/api/mcp/keys", s.authWeb(s.handleMCPKeys))
 	mux.HandleFunc("/api/mcp/keys/{id}", s.authWeb(s.handleMCPKeyItem))
+	mux.HandleFunc("/api/machines/update-all", s.authWeb(s.handleMachinesUpdateAll))
 	mux.HandleFunc("/api/machines/{id}", s.machinesRoute(s.handleMachineGet, s.handleMachineWrite))
 	mux.HandleFunc("/api/machines/{id}/hostkey", s.authWeb(s.handleMachineHostKey))
 	mux.HandleFunc("/api/machines/{id}/install-key", s.authWeb(s.handleMachineInstallKey))
@@ -362,7 +363,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/machines/{id}/dsh/login", s.authWeb(s.handleMachineDSHLogin))
 	mux.HandleFunc("/api/machines/{id}/dsh/open", s.authWeb(s.handleMachineDSHOpen))
 	mux.HandleFunc("/api/machines/{id}/webui/password", s.authWeb(s.handleMachineWebUIPassword))
-	mux.HandleFunc("/api/machines/{id}/jobs/{jobId}", s.authWeb(s.handleMachineJob))
+	mux.HandleFunc("/api/machines/{id}/jobs/{jobId}", s.authWeb(s.handleMachineJobs))
 	// Terminal: the ticket is issued after a password re-check (web login or
 	// operator token). The websocket takes only the one-time ticket.
 	mux.HandleFunc("/api/machines/{id}/terminal-ticket", s.authWeb(s.handleTerminalTicket))

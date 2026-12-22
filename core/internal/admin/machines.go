@@ -47,6 +47,14 @@ type machineJSON struct {
 	// PC (0 = not opened yet).
 	DSHGatewayPort int        `json:"dshGatewayPort,omitempty"`
 	Status         statusJSON `json:"status"`
+	// OpencodeUpdate and DSHUpdate are newer versions than the PC has;
+	// DSHSkipVersion is the one it went back from. Work says what a restart
+	// would interrupt now, Job which action runs or waits on the PC.
+	OpencodeUpdate string           `json:"opencodeUpdate,omitempty"`
+	DSHUpdate      string           `json:"dshUpdate,omitempty"`
+	DSHSkipVersion string           `json:"dshSkipVersion,omitempty"`
+	Work           *machineWorkJSON `json:"work,omitempty"`
+	Job            *machineJobJSON  `json:"job,omitempty"`
 	// MCPMachines are the Remote PCs this PC's opencode may use through its
 	// own MCP key (Setup OpenCode); ids only, never the key.
 	MCPMachines []string `json:"mcpMachines,omitempty"`
@@ -94,8 +102,12 @@ type statusJSON struct {
 	DSHConnected bool   `json:"dshConnected"`
 	// DSHOverridden: DSH's own web settings define a provider named goproxy
 	// that replaces GoProxy's, so DSH cannot use GoProxy.
-	DSHOverridden bool       `json:"dshOverridden,omitempty"`
-	DSHLastUsed   *time.Time `json:"dshLastUsed,omitempty"`
+	DSHOverridden bool `json:"dshOverridden,omitempty"`
+	// DSHPrevious is the other DSH version kept on the PC. DSHStopsAtLogout:
+	// the web UI ends when the PC's user logs out.
+	DSHPrevious      string     `json:"dshPrevious,omitempty"`
+	DSHStopsAtLogout bool       `json:"dshStopsAtLogout,omitempty"`
+	DSHLastUsed      *time.Time `json:"dshLastUsed,omitempty"`
 }
 
 type activityJSON struct {
@@ -130,6 +142,13 @@ func machineView(v machines.View) machineJSON {
 		HeaderTimeoutSec: v.HeaderTimeoutSec, Status: statusOf(v.Status),
 		DSHUserID: v.DSHUserID, DSHPort: v.DSHPort, DSHLocalOnly: v.DSHLocalOnly,
 		DSHGatewayPort: v.DSHGatewayPort,
+		OpencodeUpdate: v.OpencodeUpdate, DSHUpdate: v.DSHUpdate, DSHSkipVersion: v.DSHSkipVersion,
+	}
+	if v.OpencodeWork != nil || v.DSHWork != nil {
+		m.Work = &machineWorkJSON{Opencode: workOf(v.OpencodeWork), DSH: workOf(v.DSHWork)}
+	}
+	if v.Job != nil {
+		m.Job = &machineJobJSON{ID: v.Job.ID, Action: string(v.Job.Action), Started: v.Job.Started, Waiting: v.Job.Waiting}
 	}
 	if m.DSHPort == 0 {
 		m.DSHPort = machines.DSHDefaultPort
@@ -150,6 +169,7 @@ func statusOf(st machines.Status) statusJSON {
 		Connected:      st.Connected, WebUIHost: st.WebUIHost, WebUIPort: st.WebUIPort, WebUIOn: st.WebUIOn,
 		DSHVersion: st.DSHVersion, DSHNode: st.DSHNode, DSHService: st.DSHService, DSHListen: st.DSHListen,
 		DSHWebOn: st.DSHWebOn, DSHConnected: st.DSHConnected, DSHOverridden: st.DSHOverridden,
+		DSHPrevious: st.DSHPrevious, DSHStopsAtLogout: st.DSHStopsAtLogout,
 	}
 	if !st.LastUsed.IsZero() {
 		u := st.LastUsed
@@ -235,7 +255,9 @@ func (s *Server) handleMachinesList(w http.ResponseWriter, r *http.Request) {
 			nextCheckAt = t.UTC().Format(time.RFC3339)
 		}
 	}
+	newest := s.opts.Machines.Newest()
 	writeJSON(w, http.StatusOK, map[string]any{"machines": out, "publicKey": key,
+		"newest":    map[string]string{"opencode": newest.Opencode, "dsh": newest.DSH},
 		"checkedAt": checkedAt, "nextCheckAt": nextCheckAt})
 }
 
@@ -494,6 +516,7 @@ func (s *Server) handleMachineCheck(w http.ResponseWriter, r *http.Request) {
 
 // jobJSON is a PC job as the API shows it: its output lines, never a secret.
 type jobJSON struct {
+	Waiting   bool       `json:"waiting,omitempty"` // for an idle PC
 	ID        string     `json:"id"`
 	MachineID string     `json:"machineId"`
 	Action    string     `json:"action"`
@@ -517,7 +540,9 @@ func (s *Server) publishMachineJob(machineID, jobID string, done, ok bool) {
 }
 
 // handleMachineAction implements POST /api/machines/{id}/actions/{action}
-// for install, update, connect and disconnect. It answers 202 with the job id.
+// {whenIdle?} for install, update, connect, disconnect and update-all. It
+// answers 202 with the job id. whenIdle waits while the action would interrupt
+// work on the PC.
 func (s *Server) handleMachineAction(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w, http.MethodPost)
@@ -536,17 +561,22 @@ func (s *Server) handleMachineAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch a {
-	case machines.ActionInstall, machines.ActionUpdate, machines.ActionConnect, machines.ActionDisconnect:
+	case machines.ActionInstall, machines.ActionUpdate, machines.ActionConnect, machines.ActionDisconnect, machines.ActionUpdateAll:
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "unknown action"})
 		return
 	}
-	s.startMachineJob(w, r.PathValue("id"), a, machines.ActionParams{})
+	idle, ok := whenIdle(w, r)
+	if !ok {
+		return
+	}
+	s.startMachineJob(w, r.PathValue("id"), a, machines.ActionParams{WhenIdle: idle})
 }
 
-// handleMachineDSHAction implements POST /actions/dsh-setup|dsh-update|
-// dsh-restart|dsh-disconnect. Setup and restart take {port, localOnly};
-// setup also {defaultModel}.
+// handleMachineDSHAction implements POST /actions/dsh-*: setup, update,
+// restart, rollback, linger, refresh, disconnect. Setup and restart take
+// {port, localOnly}; setup also {defaultModel}; all but setup and disconnect
+// {whenIdle}.
 func (s *Server) handleMachineDSHAction(w http.ResponseWriter, r *http.Request, a machines.Action) {
 	var body struct {
 		Port           int       `json:"port"`
@@ -555,6 +585,7 @@ func (s *Server) handleMachineDSHAction(w http.ResponseWriter, r *http.Request, 
 		MCPMachines    *[]string `json:"mcpMachines"`
 		MCPAllMachines bool      `json:"mcpAllMachines"`
 		AdminPassword  string    `json:"adminPassword"`
+		WhenIdle       bool      `json:"whenIdle"`
 	}
 	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
@@ -576,8 +607,15 @@ func (s *Server) handleMachineDSHAction(w http.ResponseWriter, r *http.Request, 
 	}
 	id := r.PathValue("id")
 	p := machines.ActionParams{Port: body.Port, LocalOnly: body.LocalOnly, DefaultModel: body.DefaultModel}
-	if a != machines.ActionDSHSetup && a != machines.ActionDSHRestart {
+	switch a {
+	case machines.ActionDSHSetup:
+	case machines.ActionDSHRestart:
+		p.DefaultModel = ""
+	default:
 		p = machines.ActionParams{}
+	}
+	if a != machines.ActionDSHSetup && a != machines.ActionDSHDisconnect {
+		p.WhenIdle = body.WhenIdle
 	}
 	switch {
 	case a == machines.ActionDSHDisconnect:
@@ -949,13 +987,14 @@ func (s *Server) handleMachineWebUI(w http.ResponseWriter, r *http.Request) {
 		Port           int    `json:"port"`
 		RotatePassword bool   `json:"rotatePassword"`
 		Password       string `json:"password"`
+		WhenIdle       bool   `json:"whenIdle"`
 	}
 	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 		return
 	}
 	s.startMachineJob(w, r.PathValue("id"), machines.ActionWebUI, machines.ActionParams{
-		LAN: body.LAN, Port: body.Port, RotatePassword: body.RotatePassword, Password: body.Password,
+		LAN: body.LAN, Port: body.Port, RotatePassword: body.RotatePassword, Password: body.Password, WhenIdle: body.WhenIdle,
 	})
 }
 
@@ -972,8 +1011,8 @@ func (s *Server) startMachineJob(w http.ResponseWriter, id string, a machines.Ac
 // writeJobStartErr answers a job that could not start: 409 when the PC is
 // busy.
 func writeJobStartErr(w http.ResponseWriter, err error) {
-	if errors.Is(err, machines.ErrBusy) {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": machines.ErrBusy.Error()})
+	if errors.Is(err, machines.ErrBusy) || errors.Is(err, machines.ErrWaiting) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
 	machineErr(w, err)
@@ -994,7 +1033,7 @@ func (s *Server) handleMachineJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := jobJSON{
-		ID: j.ID, MachineID: j.MachineID, Action: string(j.Action), Started: j.Started,
+		Waiting: j.Waiting, ID: j.ID, MachineID: j.MachineID, Action: string(j.Action), Started: j.Started,
 		Done: j.Done, OK: j.OK, Error: j.Error, Lines: j.Lines,
 	}
 	if out.Lines == nil {

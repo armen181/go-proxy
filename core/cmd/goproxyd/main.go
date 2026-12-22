@@ -577,6 +577,7 @@ func run() error {
 		Live:    live,
 		Save:    saveConfig,
 		Comment: "goproxy@" + hostname,
+		Newest:  machines.PublicNewestURLs,
 	})
 	machineSvc.SetOpencodeDeps(machines.OpencodeDeps{
 		Users:         userReg,
@@ -587,6 +588,10 @@ func run() error {
 		HeaderTimeout: headerTimeout,
 		DSHModels: func(ctx context.Context, userID string) []console.Model {
 			return consoleDeps.ModelsFor(ctx, userID, live.Get().Settings.Opencode.Resolved())
+		},
+		Work: func(userID string) (w machines.Work) {
+			w.Open, w.Since, w.Ended = proxySrv.UserWork(userID)
+			return w
 		},
 		Offered: func(ctx context.Context, userID string) []string {
 			var ids []string

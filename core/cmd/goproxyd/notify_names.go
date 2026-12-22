@@ -21,6 +21,10 @@ var jobNames = map[machines.Action]string{
 	machines.ActionDSHUpdate:     "Update DSH",
 	machines.ActionDSHRestart:    "Restart the DSH web UI",
 	machines.ActionDSHDisconnect: "Disconnect DSH",
+	machines.ActionDSHRollback:   "Change the DSH version",
+	machines.ActionDSHLinger:     "Keep DSH running after logout",
+	machines.ActionDSHRefresh:    "Bring DSH up to date with GoProxy",
+	machines.ActionUpdateAll:     "Update everything",
 }
 
 // notifyNames gives the notifications the owner's names for ids. A session

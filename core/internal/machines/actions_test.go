@@ -70,7 +70,7 @@ case "$*" in
   "api GET /api/config"*)
     if [ -f "$CTL/loaded" ]; then printf '[{"type":"document","info":{"policies":[],"providers":{"goproxy":{"name":"GoProxy","settings":{"headerTimeout":%s}}}}},{"type":"directory","path":"/home/x/.config/opencode"}]\n' "$(cat "$CTL/served_timeout" 2>/dev/null || echo 600000)"; else echo '[]'; fi
     exit 0 ;;
-  upgrade*) exit 0 ;;
+  upgrade*) [ ! -f "$CTL/upgrade-fails" ]; exit $? ;;
 esac
 exit 1
 `

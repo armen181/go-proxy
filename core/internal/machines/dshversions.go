@@ -56,9 +56,12 @@ func (s *Service) dshUpdate(ctx context.Context, m config.Machine, emit func(str
 		return err
 	}
 	defer func() { _ = c.Close() }()
-	old, err := dshInstalled(ctx, c)
+	was, err := s.readStatus(ctx, c)
 	if err != nil {
 		return err
+	}
+	if was.DSHVersion == "" {
+		return errDSHMissing
 	}
 	if err := s.dshInstall(ctx, c, emit); err != nil {
 		return err
@@ -70,13 +73,14 @@ func (s *Service) dshUpdate(ctx context.Context, m config.Machine, emit func(str
 	if err := s.dshRefresh(ctx, c, m, st, emit); err != nil {
 		return err
 	}
-	if st.DSHListen != "" {
+	changed := st.DSHVersion != was.DSHVersion || st.DSHNode != was.DSHNode
+	if st.DSHListen != "" && (changed || st.DSHService != "active") {
 		emit("Restarting the web UI")
 		if err := s.dshRestartOn(ctx, c, m, emit); err != nil {
-			if st.DSHVersion == old {
+			if st.DSHVersion == was.DSHVersion {
 				return err
 			}
-			return s.dshGoBack(ctx, c, m, old, st.DSHVersion, err, emit)
+			return s.dshGoBack(ctx, c, m, was.DSHVersion, st.DSHVersion, err, emit)
 		}
 	}
 	s.Check(ctx, m.ID)

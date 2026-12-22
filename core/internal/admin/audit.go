@@ -112,6 +112,8 @@ var auditTexts = map[string]string{
 	"POST /api/machines/{id}/install-key":      "Installed GoProxy's key on PC {pc}",
 	"POST /api/machines/{id}/check":            "",
 	"POST /api/machines/{id}/actions/{action}": "Started {action} on PC {pc}",
+	"POST /api/machines/{id}/jobs/{jobId}":     "Ended the wait of an action on PC {pc}",
+	"POST /api/machines/update-all":            "Started an update of every PC",
 	"POST /api/machines/{id}/dsh/open":         "Opened DSH on PC {pc}",
 	"POST /api/machines/{id}/dsh/login":        "Opened DSH on PC {pc}",
 	"POST /api/machines/{id}/webui":            "Changed the opencode web UI of PC {pc}",

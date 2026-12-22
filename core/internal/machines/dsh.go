@@ -33,12 +33,17 @@ const (
 	ActionDSHDisconnect Action = "dsh-disconnect"
 	// ActionDSHRollback changes to the other dsh copy on the PC (dshversions.go).
 	ActionDSHRollback Action = "dsh-rollback"
+	// ActionDSHLinger keeps the web UI running after the PC's user logs out.
+	ActionDSHLinger Action = "dsh-linger"
+	// ActionDSHRefresh writes GoProxy's part again, without a restart
+	// (dshpart.go).
+	ActionDSHRefresh Action = "dsh-refresh"
 )
 
 // IsDSHAction reports the dsh actions.
 func IsDSHAction(a Action) bool {
 	switch a {
-	case ActionDSHSetup, ActionDSHUpdate, ActionDSHRestart, ActionDSHDisconnect, ActionDSHRollback:
+	case ActionDSHSetup, ActionDSHUpdate, ActionDSHRestart, ActionDSHDisconnect, ActionDSHRollback, ActionDSHLinger, ActionDSHRefresh:
 		return true
 	}
 	return false
@@ -106,6 +111,7 @@ if [ -f "$GP_D/npm/lib/node_modules/@deepseek-ai/dsh/package.json" ]; then
     [ "$(readlink "$GP_D/npm" 2>/dev/null)" = "versions/$GP_V" ] || echo "dsh_previous=$GP_V"
   done
 fi
+[ -f "$GP_D/goproxy.rev" ] && echo "dsh_rev=$(head -n 1 "$GP_D/goproxy.rev")"
 GP_K=$(sed -n 's/^GOPROXY_API_KEY=//p' "$HOME/.dsh/.env" 2>/dev/null | tail -n 1)
 if [ -n "$GP_K" ]; then
   echo "dsh_key_sha=$(printf '%s' "$GP_K" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -d' ' -f1)"
@@ -119,6 +125,7 @@ if [ -f "$GP_U" ]; then
     if launchctl print "gui/$(id -u)/ai.goproxy.dsh" >/dev/null 2>&1; then echo "dsh_service=active"; else echo "dsh_service=inactive"; fi
   else
     echo "dsh_service=$(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user is-active goproxy-dsh.service 2>/dev/null)"
+    echo "dsh_linger=$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)"
   fi
 fi
 `
@@ -507,6 +514,10 @@ func (s *Service) executeDSH(ctx context.Context, m config.Machine, a Action, p 
 		return s.dshDisconnect(ctx, m, emit)
 	case ActionDSHRollback:
 		return s.dshRollback(ctx, m, emit)
+	case ActionDSHLinger:
+		return s.dshLinger(ctx, m)
+	case ActionDSHRefresh:
+		return s.dshRefreshNow(ctx, m, emit)
 	}
 	return errors.New("unknown action")
 }
@@ -533,7 +544,7 @@ func (s *Service) dshSetup(ctx context.Context, m config.Machine, p ActionParams
 	if err != nil {
 		return err
 	}
-	if p.Port > 0 || p.LocalOnly != nil {
+	if p.Port > 0 || p.LocalOnly != nil || p.DefaultModel != "" {
 		if err := s.updateMachine(m.ID, func(x *config.Machine) { applyDSHParams(x, p) }); err != nil {
 			return err
 		}
@@ -570,9 +581,6 @@ func (s *Service) dshSetup(ctx context.Context, m config.Machine, p ActionParams
 	}
 
 	if err := s.dshWriteMCP(ctx, c, pcIP, p, emit); err != nil {
-		return err
-	}
-	if err := s.dshInstallPlugin(ctx, c, emit); err != nil {
 		return err
 	}
 
@@ -641,7 +649,7 @@ func (s *Service) dshConnect(ctx context.Context, c *sshx.Client, m config.Machi
 	if wantDefault == "" {
 		wantDefault = m.DefaultModel
 	}
-	return m, s.dshWritePatch(ctx, c, m, pcIP, uid, wantDefault, emit)
+	return m, s.dshWritePart(ctx, c, m, pcIP, uid, wantDefault, emit)
 }
 
 // dshRetainShare is the part of the threshold dsh keeps as it is after
@@ -682,44 +690,6 @@ func dshCompactionPolicies(settings config.Settings, m config.Machine, models []
 	return out
 }
 
-// dshWritePatch writes GoProxy's provider, with the models GoProxy offers
-// the PC's dsh user, and the default model into the PC's home patch. dsh
-// reads the change on its next request.
-func (s *Service) dshWritePatch(ctx context.Context, c *sshx.Client, m config.Machine, pcIP net.IP, uid, wantDefault string, emit func(string)) error {
-	d := s.opencodeDeps()
-	server := d.Server(pcIP)
-	if !serverRe.MatchString(server) {
-		return errors.New(invalidServerText)
-	}
-	models := d.DSHModels(ctx, uid)
-	if len(models) == 0 {
-		return errors.New("GoProxy offers no models to this PC; choose some in its Models list")
-	}
-	files, err := readHomeFiles(ctx, c, ".dsh", "cordis.patch.yml")
-	if err != nil {
-		return err
-	}
-	def := dshDefaultFor(wantDefault, models)
-	wait := config.PCHeaderTimeoutSec(s.live.Get().Settings.Opencode, m)
-	patch, err := editDSHPatch(files["cordis.patch.yml"], dshProviderFor(strings.TrimSuffix(server, "/console")+"/v1", models, wait), def)
-	if err != nil {
-		return err
-	}
-	patch, err = editDSHCompaction(patch, dshCompactionPolicies(s.live.Get().Settings, m, models))
-	if err != nil {
-		return err
-	}
-	script, err := sshx.WriteHomeFileScript(".dsh/cordis.patch.yml", patch, "600")
-	if err != nil {
-		return errors.New("could not write ~/.dsh/cordis.patch.yml")
-	}
-	if err := runOK(ctx, c, script, "could not write ~/.dsh/cordis.patch.yml"); err != nil {
-		return err
-	}
-	emit(fmt.Sprintf("DSH lists %s; the default is %s", countOf(len(models), "GoProxy model"), def.Model))
-	return nil
-}
-
 // dshApplyModels gives a connected dsh the PC's saved model list and default
 // (Models section). A PC whose dsh is not set up is left alone.
 func (s *Service) dshApplyModels(ctx context.Context, m config.Machine, emit func(string)) error {
@@ -749,6 +719,9 @@ func (s *Service) dshApplyModels(ctx context.Context, m config.Machine, emit fun
 // applyDSHParams stores the web UI settings an action was given; what was
 // not given stays.
 func applyDSHParams(x *config.Machine, p ActionParams) {
+	if p.DefaultModel != "" {
+		x.DefaultModel = p.DefaultModel
+	}
 	if p.Port > 0 {
 		x.DSHPort = p.Port
 	}
@@ -880,6 +853,40 @@ func dshLoginLink(ctx context.Context, c *sshx.Client) (string, error) {
 	return link, nil
 }
 
+// dshRefreshNow runs dshRefresh by itself.
+func (s *Service) dshRefreshNow(ctx context.Context, m config.Machine, emit func(string)) error {
+	c, err := s.connect(ctx, m)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	st, err := s.readStatus(ctx, c)
+	if err != nil {
+		return err
+	}
+	if err := s.dshRefresh(ctx, c, m, st, emit); err != nil {
+		return err
+	}
+	s.CheckAuto(ctx, m.ID)
+	return nil
+}
+
+// dshLinger turns systemd lingering on for the PC's user, so the web UI also
+// runs while nobody is logged in.
+func (s *Service) dshLinger(ctx context.Context, m config.Machine) error {
+	c, err := s.connect(ctx, m)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	if err := runOK(ctx, c, "loginctl enable-linger \"$(id -un)\" >/dev/null 2>&1\n",
+		"this PC wants its administrator for that. Press Open terminal and run once: sudo loginctl enable-linger "+m.User); err != nil {
+		return err
+	}
+	s.Check(ctx, m.ID)
+	return nil
+}
+
 // dshRestart applies the web UI settings (port, this PC only) and restarts it.
 func (s *Service) dshRestart(ctx context.Context, m config.Machine, p ActionParams, emit func(string)) error {
 	if err := s.updateMachine(m.ID, func(x *config.Machine) { applyDSHParams(x, p) }); err != nil {
@@ -921,10 +928,7 @@ func (s *Service) dshRefresh(ctx context.Context, c *sshx.Client, m config.Machi
 	if err != nil {
 		return err
 	}
-	if err := s.dshWritePatch(ctx, c, m, pcIP, m.DSHUserID, m.DefaultModel, emit); err != nil {
-		return err
-	}
-	return s.dshInstallPlugin(ctx, c, emit)
+	return s.dshWritePart(ctx, c, m, pcIP, m.DSHUserID, m.DefaultModel, emit)
 }
 
 func (s *Service) dshRestartOn(ctx context.Context, c *sshx.Client, m config.Machine, emit func(string)) error {

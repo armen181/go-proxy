@@ -766,7 +766,10 @@ func (rt dshRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	send := func() (*http.Response, int, error) {
 		out := req.Clone(req.Context())
 		if body != nil {
-			out.Body = io.NopCloser(bytes.NewReader(body))
+			// With GetBody the transport also replaces a kept connection that
+			// ended in the restart.
+			out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+			out.Body, _ = out.GetBody()
 		}
 		n := rt.ps.address(out)
 		resp, err := rt.ps.transport.RoundTrip(out)

@@ -7638,11 +7638,23 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started, waiting?} (the action that runs or waits on the PC)."
                       }
                     },
                     "publicKey": {
                       "type": "string"
+                    },
+                    "newest": {
+                      "type": "object",
+                      "description": "The newest published versions, asked once a day; empty = not known",
+                      "properties": {
+                        "opencode": {
+                          "type": "string"
+                        },
+                        "dsh": {
+                          "type": "string"
+                        }
+                      }
                     },
                     "checkedAt": {
                       "type": ["string", "null"],
@@ -7716,7 +7728,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started, waiting?} (the action that runs or waits on the PC)."
                     }
                   }
                 }
@@ -7812,6 +7824,72 @@
         }
       }
     },
+    "/api/machines/update-all": {
+      "post": {
+        "summary": "Update opencode and DeepSeek Harness on every PC",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_update_all",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Starts one update-all job per PC that is confirmed, online and has opencode or DeepSeek Harness. With whenIdle a PC with open requests waits first. Web login or operator token only.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "whenIdle": {
+                    "type": "boolean",
+                    "description": "Wait while the update would interrupt open requests on the PC."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Every PC with its job, or why there is none",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "machines": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "jobId": {
+                            "type": "string"
+                          },
+                          "skipped": {
+                            "type": "string",
+                            "description": "not confirmed, offline, nothing installed, or why the job did not start"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/machines/{id}": {
       "get": {
         "summary": "One remote PC with its activity log",
@@ -7845,7 +7923,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started, waiting?} (the action that runs or waits on the PC)."
                     },
                     "activity": {
                       "type": "array",
@@ -7943,7 +8021,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started, waiting?} (the action that runs or waits on the PC)."
                     }
                   }
                 }
@@ -8139,7 +8217,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started, waiting?} (the action that runs or waits on the PC)."
                     }
                   }
                 }
@@ -8249,7 +8327,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started, waiting?} (the action that runs or waits on the PC)."
                     }
                   }
                 }
@@ -8410,7 +8488,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Starts install, update, connect, disconnect or setup (opencode), or dsh-setup, dsh-update, dsh-restart or dsh-disconnect (DeepSeek Harness), as a background job on this PC and answers 202 with its jobId. dsh-setup installs a private Node 24 and DeepSeek Harness under ~/.local/share/goproxy/dsh when missing (about 1.1 GB), gives dsh its own GoProxy user and key (~/.dsh/.env), adds GoProxy's provider and default model to ~/.dsh/cordis.patch.yml, and runs the dsh web UI as a user service on 127.0.0.1 when localOnly is true (what a PC added now starts with) or on the PC's local-network address over plain HTTP when localOnly is false. dsh-restart applies port and localOnly. dsh-disconnect stops the web UI, removes GoProxy's provider, default and key, and revokes the key; dsh itself stays. setup does everything in one go: it installs OpenCode 2 or updates to it, connects opencode to GoProxy, and turns on its web UI on the local network with the given password (empty keeps the current one; 8 to 128 printable ASCII characters otherwise). One action runs per PC at a time (409 otherwise). Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
+        "description": "Starts install, update, connect, disconnect or setup (opencode), dsh-setup, dsh-update, dsh-restart, dsh-rollback, dsh-linger, dsh-refresh or dsh-disconnect (DeepSeek Harness), or update-all (opencode and DeepSeek Harness), as a background job on this PC and answers 202 with its jobId. dsh-setup installs a private Node 24 and DeepSeek Harness under ~/.local/share/goproxy/dsh when missing (about 1.1 GB), gives dsh its own GoProxy user and key (~/.dsh/.env), adds GoProxy's provider and default model to ~/.dsh/cordis.patch.yml, and runs the dsh web UI as a user service on 127.0.0.1 when localOnly is true (what a PC added now starts with) or on the PC's local-network address over plain HTTP when localOnly is false. dsh-restart applies port and localOnly. dsh-disconnect stops the web UI, removes GoProxy's provider, default and key, and revokes the key; dsh itself stays. dsh-update installs the newest version beside the running one and goes back by itself when the new one does not start. dsh-rollback switches to the other version kept on the PC (status.dshPrevious). dsh-linger keeps the web UI running after the PC's user logs out. dsh-refresh writes GoProxy's part (provider, models, limits, quota plugin) again without a restart; GoProxy does this by itself when its part changed. update-all updates opencode, then DeepSeek Harness, skips what is already the newest version, and skips the DSH version the PC went back from. setup does everything in one go: it installs OpenCode 2 or updates to it, connects opencode to GoProxy, and turns on its web UI on the local network with the given password (empty keeps the current one; 8 to 128 printable ASCII characters otherwise). One action runs per PC at a time (409 otherwise). With whenIdle an action that would interrupt open requests waits until the PC has been idle for 5 minutes (24 hours at most; the job has waiting: true); one action can wait per PC (409 otherwise), and a waiting one is lost when GoProxy restarts. Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
         "parameters": [
           {
             "name": "id",
@@ -8435,7 +8513,11 @@
                 "dsh-setup",
                 "dsh-update",
                 "dsh-restart",
-                "dsh-disconnect"
+                "dsh-rollback",
+                "dsh-linger",
+                "dsh-refresh",
+                "dsh-disconnect",
+                "update-all"
               ]
             }
           }
@@ -8489,12 +8571,16 @@
         },
         "requestBody": {
           "required": false,
-          "description": "Only for setup, dsh-setup and dsh-restart.",
+          "description": "whenIdle works for every action except setup, dsh-setup and dsh-disconnect; the rest is only for setup, dsh-setup and dsh-restart.",
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
                 "properties": {
+                  "whenIdle": {
+                    "type": "boolean",
+                    "description": "Wait while the action would interrupt open requests on the PC."
+                  },
                   "localOnly": {
                     "type": "boolean",
                     "description": "dsh-setup, dsh-restart: true = the dsh web UI listens on 127.0.0.1 only (a PC added now starts with it); false = the PC's local-network address (plain HTTP, opt-in); absent keeps the PC's setting."
@@ -8772,6 +8858,10 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "whenIdle": {
+                    "type": "boolean",
+                    "description": "Wait while the action would interrupt open requests on the PC."
+                  },
                   "lan": {
                     "type": "boolean",
                     "description": "Listen on the local network instead of this PC only"
@@ -9001,6 +9091,10 @@
                         "error": {
                           "type": "string"
                         },
+                        "waiting": {
+                          "type": "boolean",
+                          "description": "The action waits for an idle PC; see POST."
+                        },
                         "lines": {
                           "type": "array",
                           "items": {
@@ -9016,6 +9110,94 @@
           },
           "404": {
             "description": "Unknown PC or job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Run or cancel a waiting PC job",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_jobs_jobId",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "For a job that waits for an idle PC (waiting: true). now runs it at once and may interrupt open requests; cancel ends it without a change on the PC. Web login or operator token only.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "do"
+                ],
+                "properties": {
+                  "do": {
+                    "type": "string",
+                    "enum": [
+                      "now",
+                      "cancel"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "do is not now or cancel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The job does not wait (any more)",
             "content": {
               "application/json": {
                 "schema": {
@@ -9321,6 +9503,10 @@
                   "headerTimeoutSec"
                 ],
                 "properties": {
+                  "whenIdle": {
+                    "type": "boolean",
+                    "description": "Wait while the action would interrupt open requests on the PC."
+                  },
                   "headerTimeoutSec": {
                     "type": "integer",
                     "nullable": true,
@@ -9491,6 +9677,10 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "whenIdle": {
+                    "type": "boolean",
+                    "description": "Wait while the action would interrupt open requests on the PC."
                   },
                   "default": {
                     "type": "string"

@@ -73,9 +73,13 @@ type Status struct {
 	// DSHOverridden: DSH's own web-profile patch defines a provider named
 	// goproxy, which replaces GoProxy's (dshOverrideSh).
 	DSHOverridden bool
+	// DSHStopsAtLogout: the PC does not keep the web UI running when its user
+	// logs out (systemd lingering is off).
+	DSHStopsAtLogout bool
 	// DSHLastUsed is when dsh's GoProxy user last made a request.
 	DSHLastUsed time.Time
 	dshKeySHA   string
+	dshRev      string // the state of GoProxy's part on the PC (dshpart.go)
 }
 
 // Activity is one line of a PC's log. Detail never includes secrets.
@@ -93,6 +97,12 @@ type View struct {
 	Confirmed   bool
 	Status      Status
 	PendingKey  *sshx.HostKeyError
+	// OpencodeWork and DSHWork say what a restart would interrupt now (nil:
+	// nothing). Job is the action that runs or waits on the PC (nil: none).
+	OpencodeWork, DSHWork *Work
+	// OpencodeUpdate and DSHUpdate are the newer versions there are ("" = none).
+	OpencodeUpdate, DSHUpdate string
+	Job                       *Job
 }
 
 // Options configures a Service.
@@ -101,7 +111,8 @@ type Options struct {
 	Save    func() error
 	Resolve sshx.Resolver // nil = default
 	Now     func() time.Time
-	Comment string // key comment, "goproxy@<hostname>"
+	Comment string     // key comment, "goproxy@<hostname>"
+	Newest  NewestURLs // where to ask for the newest versions (zero: nowhere)
 }
 
 // Service manages the remote PCs. It is safe for concurrent use.
@@ -130,6 +141,13 @@ type Service struct {
 	// grants is the temporary SSH access given to MCP keys.
 	grants *grantStore
 
+	newestFrom NewestURLs
+	// newest and newestNext (the next time to ask) are guarded by mu, as is
+	// partTries, by PC id.
+	newest     Newest
+	newestNext time.Time
+	partTries  map[string]dshPartTry
+
 	// tunnels are the SSH connections used for dsh web UIs (dshtunnel.go),
 	// guarded by mu.
 	tunnels map[string]*dshTunnel
@@ -138,17 +156,19 @@ type Service struct {
 // New returns a Service over the live config.
 func New(o Options) *Service {
 	s := &Service{
-		live:      o.Live,
-		save:      o.Save,
-		resolve:   o.Resolve,
-		now:       o.Now,
-		comment:   o.Comment,
-		status:    map[string]Status{},
-		activity:  map[string][]Activity{},
-		act:       newActions(),
-		webUIWait: 30 * time.Second,
-		liveWait:  30 * time.Second,
-		grants:    newGrantStore(),
+		live:       o.Live,
+		save:       o.Save,
+		resolve:    o.Resolve,
+		now:        o.Now,
+		comment:    o.Comment,
+		status:     map[string]Status{},
+		activity:   map[string][]Activity{},
+		partTries:  map[string]dshPartTry{},
+		newestFrom: o.Newest,
+		act:        newActions(),
+		webUIWait:  30 * time.Second,
+		liveWait:   30 * time.Second,
+		grants:     newGrantStore(),
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -227,7 +247,9 @@ func (s *Service) viewOf(m config.Machine) View {
 	pk := pendingKeyOf(m)
 
 	st = s.signInStatus(m, st)
-	v := View{Machine: m, Confirmed: m.HostKey != "", Status: st, PendingKey: pk}
+	v := View{Machine: m, Confirmed: m.HostKey != "", Status: st, PendingKey: pk,
+		OpencodeWork: s.work(m.ConsoleUserID), DSHWork: s.work(m.DSHUserID), Job: s.currentJob(m.ID)}
+	v.OpencodeUpdate, v.DSHUpdate = s.updatesOf(st)
 	switch {
 	case m.HostKey != "":
 		v.Fingerprint = fingerprintOf(m.HostKey)

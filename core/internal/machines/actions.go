@@ -36,6 +36,8 @@ const (
 	// ActionHeaderTimeout restarts opencode with the saved wait for the first
 	// answer (header_timeout.go).
 	ActionHeaderTimeout Action = "headertimeout"
+	// ActionUpdateAll updates opencode and dsh (newest.go).
+	ActionUpdateAll Action = "update-all"
 )
 
 const (
@@ -90,6 +92,11 @@ type ActionParams struct {
 	MCPKey string
 	// MCPRemove (setup only) takes that access away again.
 	MCPRemove bool
+	// WhenIdle waits until the program that the action restarts has nothing to
+	// do (idle.go).
+	WhenIdle bool
+	// Quiet marks a job GoProxy starts by itself: its end is no notification.
+	Quiet bool
 }
 
 // Job is one action run on a PC. Lines holds the last 100 output lines with
@@ -102,6 +109,10 @@ type Job struct {
 	Done, OK      bool
 	Error         string
 	Lines         []string
+	Waiting       bool // for an idle PC; it has not started yet
+
+	endWait chan bool // the owner ends the wait: true runs the job now
+	quiet   bool
 }
 
 // OpencodeDeps connects the action code to GoProxy's sign-in and settings.
@@ -123,6 +134,8 @@ type OpencodeDeps struct {
 	// DSHModels lists the models GoProxy offers dsh on a PC, signed in as
 	// userID (nil: dsh cannot be connected).
 	DSHModels func(ctx context.Context, userID string) []console.Model
+	// Work says what the program signed in as userID is doing (nil: unknown).
+	Work func(userID string) Work
 }
 
 // actions holds the job table and the per-PC busy marks.
@@ -161,7 +174,7 @@ func (s *Service) Start(id string, a Action, p ActionParams) (string, error) {
 	}
 	switch a {
 	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup, ActionModels, ActionHeaderTimeout,
-		ActionDSHSetup, ActionDSHUpdate, ActionDSHRestart, ActionDSHDisconnect, ActionDSHRollback:
+		ActionDSHSetup, ActionDSHUpdate, ActionDSHRestart, ActionDSHDisconnect, ActionDSHRollback, ActionDSHLinger, ActionDSHRefresh, ActionUpdateAll:
 	default:
 		return "", errors.New("unknown action")
 	}
@@ -183,13 +196,24 @@ func (s *Service) Start(id string, a Action, p ActionParams) (string, error) {
 		return "", err
 	}
 
+	wait := p.WhenIdle && s.interrupts(m, a)
+	job := &Job{ID: jobID, MachineID: id, Action: a, Started: s.now(), Waiting: wait, endWait: make(chan bool, 1), quiet: p.Quiet}
 	s.act.mu.Lock()
-	if _, busy := s.act.busy[id]; busy {
-		s.act.mu.Unlock()
-		return "", ErrBusy
+	if wait {
+		for _, j := range s.act.jobs {
+			if j.MachineID == id && j.Waiting {
+				s.act.mu.Unlock()
+				return "", ErrWaiting
+			}
+		}
+		job.Lines = []string{"Waiting until this PC's program has nothing to do for 5 minutes"}
+	} else {
+		if _, busy := s.act.busy[id]; busy {
+			s.act.mu.Unlock()
+			return "", ErrBusy
+		}
+		s.act.busy[id] = jobID
 	}
-	job := &Job{ID: jobID, MachineID: id, Action: a, Started: s.now()}
-	s.act.busy[id] = jobID
 	s.act.jobs[jobID] = job
 	s.act.pruneLocked()
 	s.act.mu.Unlock()
@@ -199,8 +223,9 @@ func (s *Service) Start(id string, a Action, p ActionParams) (string, error) {
 }
 
 // SetJobHook registers fn to run after each output line a job keeps and once
-// when the job ends (done is set, ok says how it ended). It runs without the
-// service lock held. Pass nil to remove it.
+// when the job ends (done is set, ok says how it ended). The end of a quiet or
+// cancelled job is no news: done stays false. It runs without the service lock
+// held. Pass nil to remove it.
 func (s *Service) SetJobHook(fn func(machineID, jobID string, done, ok bool)) {
 	s.act.mu.Lock()
 	defer s.act.mu.Unlock()
@@ -254,6 +279,16 @@ func (a *actions) pruneLocked() {
 }
 
 func (s *Service) runJob(m config.Machine, job *Job, p ActionParams) {
+	if job.Waiting {
+		err := s.waitIdle(context.Background(), job)
+		if err == nil {
+			m, err = s.findOrErr(job.MachineID) // it may have changed
+		}
+		if err != nil {
+			s.finishJob(job, err)
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeoutOf(job.Action))
 	defer cancel()
 	err := s.execute(ctx, m, job, p)
@@ -272,6 +307,8 @@ func timeoutOf(a Action) time.Duration {
 		return modelsActionTimeout
 	case ActionDSHSetup, ActionDSHUpdate:
 		return dshInstallTimeout + 2*dshLoginWait + 3*shortActionTimeout
+	case ActionUpdateAll:
+		return timeoutOf(ActionUpdate) + timeoutOf(ActionDSHUpdate)
 	case ActionDSHRestart, ActionDSHRollback:
 		return dshLoginWait + 2*shortActionTimeout
 	default:
@@ -301,6 +338,12 @@ func actionTitle(a Action) string {
 		return "Restarted the DSH web UI"
 	case ActionDSHRollback:
 		return "Changed the DSH version"
+	case ActionDSHLinger:
+		return "Kept DSH running after logout"
+	case ActionDSHRefresh:
+		return "Brought DSH up to date with GoProxy"
+	case ActionUpdateAll:
+		return "Updated everything"
 	case ActionDSHDisconnect:
 		return "Disconnected DSH"
 	default:
@@ -311,17 +354,20 @@ func actionTitle(a Action) string {
 func (s *Service) finishJob(job *Job, err error) {
 	s.record(job.MachineID, actionTitle(job.Action), resultOf(err), "")
 	s.act.mu.Lock()
-	job.Done = true
+	job.Done, job.Waiting = true, false
 	job.OK = err == nil
 	job.Finished = s.now()
 	if err != nil {
 		job.Error = err.Error()
 	}
-	delete(s.act.busy, job.MachineID)
+	if s.act.busy[job.MachineID] == job.ID {
+		delete(s.act.busy, job.MachineID)
+	}
 	hook := s.act.hook
 	s.act.mu.Unlock()
 	if hook != nil {
-		hook(job.MachineID, job.ID, true, job.OK)
+		news := !job.quiet && !errors.Is(err, errWaitCancelled)
+		hook(job.MachineID, job.ID, news, news && job.OK)
 	}
 }
 
@@ -351,6 +397,8 @@ func (s *Service) execute(ctx context.Context, m config.Machine, job *Job, p Act
 	switch job.Action {
 	case ActionInstall, ActionUpdate:
 		return s.installOrUpdate(ctx, m, job.Action, emit)
+	case ActionUpdateAll:
+		return s.updateAll(ctx, m, emit)
 	case ActionConnect:
 		return s.connectPC(ctx, m, emit)
 	case ActionDisconnect:

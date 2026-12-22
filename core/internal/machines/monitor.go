@@ -95,6 +95,7 @@ func (m *Monitor) Run(ctx context.Context) {
 }
 
 func (m *Monitor) runOnce(ctx context.Context) {
+	m.svc.refreshNewest(ctx)
 	for _, before := range m.svc.List() {
 		if ctx.Err() != nil {
 			return
@@ -114,6 +115,7 @@ func (m *Monitor) runOnce(ctx context.Context) {
 			continue // removed meanwhile
 		}
 		m.evaluate(after)
+		m.svc.keepDSHPart(ctx, after)
 		if FactsChanged(before.Status, after.Status) && m.onUpdate != nil {
 			m.onUpdate(after.ID, before.Status, after.Status)
 		}
