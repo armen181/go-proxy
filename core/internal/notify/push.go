@@ -86,7 +86,7 @@ func (p *Pusher) Watch(ctx context.Context, bus *proxy.EventBus) {
 		return
 	}
 	p.bus = bus
-	ch, cancel := bus.Subscribe()
+	ch, cancel := bus.Watch()
 	defer cancel()
 	for {
 		select {
@@ -221,8 +221,8 @@ func (p *Pusher) jobEnded(ev proxy.Event) {
 }
 
 // requestDone re-arms the "all limited" alert when an account served, and
-// alerts for a request that failed on more than one try. A cancel by the user
-// (499) is no failure, and a usage limit (429) has its own alert.
+// alerts for a request that failed on more than one account. A usage limit
+// (429) has its own alert.
 func (p *Pusher) requestDone(rec store.RequestRecord) {
 	p.mu.Lock()
 	if rec.Status >= 200 && rec.Status < 400 && rec.AccountID != "" {
@@ -231,7 +231,7 @@ func (p *Pusher) requestDone(rec store.RequestRecord) {
 	}
 	p.mu.Unlock()
 	p.endWait(rec.SessionID, "")
-	if !rec.Failed() || len(rec.Tries) < 2 || rec.Status == 499 || rec.Status == http.StatusTooManyRequests {
+	if !rec.Failed() || rec.Failovers() == 0 || rec.Status == http.StatusTooManyRequests {
 		return
 	}
 	msg := fmt.Sprintf("%s failed after %d tries", rec.Model, len(rec.Tries))

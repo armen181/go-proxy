@@ -246,3 +246,41 @@ func TestDocsServesStaleOnError(t *testing.T) {
 		t.Fatalf("page fetched %d times during back-off, want 0", n)
 	}
 }
+
+// A fetch that ends after the docs address changed belongs to the old address:
+// it neither fills the cache nor answers a request for the new one.
+func TestDocsFromAnOldAddressAreDropped(t *testing.T) {
+	old := DocsURL()
+	ResetGoDocsCacheForTest()
+	t.Cleanup(func() { SetDocsURL(old); ResetGoDocsCacheForTest() })
+	fixture := docsFixture(t)
+	asked, release := make(chan struct{}), make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(asked)
+		<-release
+		_, _ = w.Write(fixture)
+	}))
+	defer slow.Close()
+	SetDocsURL(slow.URL)
+	client, ended := &Client{}, make(chan struct{})
+	go func() {
+		defer close(ended)
+		_, _ = client.GoDocs(context.Background())
+	}()
+	<-asked
+
+	gone := httptest.NewServer(http.NotFoundHandler())
+	defer gone.Close()
+	SetDocsURL(gone.URL)
+	ResetGoDocsCacheForTest()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if docs, err := client.GoDocs(ctx); docs != nil || err == nil || ctx.Err() != nil {
+		t.Errorf("the new address answers 404, but got %v, %v", docs != nil, err)
+	}
+	close(release)
+	<-ended
+	if CachedGoDocs() != nil {
+		t.Error("the old address filled the cache")
+	}
+}

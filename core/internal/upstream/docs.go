@@ -65,6 +65,7 @@ type ModelInfo struct {
 
 // GoDocs is the parsed catalog: model id → info, in no particular order.
 type GoDocs struct {
+	from      string               // the address it was fetched from
 	FetchedAt time.Time            `json:"fetchedAt"`
 	Models    map[string]ModelInfo `json:"models"`
 }
@@ -154,7 +155,8 @@ func PeekGoDocs() (*GoDocs, bool) {
 // fetchGoDocs fetches and parses the docs page. Fetches are rate-limited to
 // one in-flight request (a concurrent refresh waits on the in-flight one).
 func fetchGoDocs(ctx context.Context) (*GoDocs, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, DocsURL(), nil)
+	from := DocsURL()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, from, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -176,11 +178,13 @@ func fetchGoDocs(ctx context.Context) (*GoDocs, error) {
 		return nil, err
 	}
 	docs.FetchedAt = time.Now()
+	docs.from = from
 	return docs, nil
 }
 
 // docsFlight is one in-progress docs fetch that concurrent callers join.
 type docsFlight struct {
+	from string // the address asked
 	done chan struct{}
 	docs *GoDocs
 	err  error
@@ -236,7 +240,8 @@ func refreshGoDocs(ctx context.Context) (*GoDocs, error) {
 	}
 
 	sfMu.Lock()
-	if f := sfFlight; f != nil {
+	from := DocsURL()
+	if f := sfFlight; f != nil && f.from == from {
 		sfMu.Unlock()
 		select {
 		case <-f.done:
@@ -251,7 +256,7 @@ func refreshGoDocs(ctx context.Context) (*GoDocs, error) {
 		}
 		return nil, f.err
 	}
-	f := &docsFlight{done: make(chan struct{})}
+	f := &docsFlight{done: make(chan struct{}), from: from}
 	sfFlight = f
 	sfMu.Unlock()
 
@@ -266,7 +271,9 @@ func refreshGoDocs(ctx context.Context) (*GoDocs, error) {
 	}
 	f.docs, f.err = docs, err
 	sfMu.Lock()
-	sfFlight = nil
+	if sfFlight == f {
+		sfFlight = nil
+	}
 	sfMu.Unlock()
 	close(f.done)
 
@@ -279,9 +286,13 @@ func refreshGoDocs(ctx context.Context) (*GoDocs, error) {
 	return nil, err
 }
 
+// The result of a fetch from an address that is no longer in use is dropped.
 func setGoDocsCache(docs *GoDocs) {
 	docsMu.Lock()
 	defer docsMu.Unlock()
+	if docs.from != DocsURL() {
+		return
+	}
 	docsData = docs
 	docsAt = time.Now()
 	docsFailUntil = time.Time{}

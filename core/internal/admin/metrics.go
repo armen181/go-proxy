@@ -200,7 +200,7 @@ func (t *metricsTotals) add(rec *store.RequestRecord) {
 	default:
 		t.cacheUnknown++
 	}
-	if rec.Status < 200 || rec.Status >= 400 {
+	if rec.Failed() {
 		t.errors++
 	}
 	if rec.ReplayID != "" {
@@ -212,9 +212,7 @@ func (t *metricsTotals) add(rec *store.RequestRecord) {
 		// Time on hold is not a slow first token, as in the statistics.
 		t.firstToken.add(max(rec.FirstTokenMS-rec.PausedMS, 0))
 	}
-	if len(rec.Tries) > 1 {
-		t.failovers += len(rec.Tries) - 1
-	}
+	t.failovers += rec.Failovers()
 }
 
 // requestMetrics keeps the counters while the daemon runs.
@@ -357,7 +355,7 @@ func (t *metricsTotals) text(in metricsInput) string {
 	}
 
 	errs := add("goproxy_errors_total",
-		"Non-2xx request outcomes since GoProxy started.", "counter")
+		"Failed requests since GoProxy started (not those the client ended).", "counter")
 	errs.samples = append(errs.samples, promLine("goproxy_errors_total", nil, strconv.Itoa(t.errors)))
 
 	replaysF := add("goproxy_replays_total",
@@ -376,7 +374,7 @@ func (t *metricsTotals) text(in metricsInput) string {
 	ft.samples = t.firstToken.samples("goproxy_first_token_ms")
 
 	fo := add("goproxy_failovers_total",
-		"Upstream failover attempts beyond the first try since GoProxy started.", "counter")
+		"Requests moved on to another account since GoProxy started.", "counter")
 	fo.samples = append(fo.samples, promLine("goproxy_failovers_total", nil, strconv.Itoa(t.failovers)))
 
 	// Runtime gauges.

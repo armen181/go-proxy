@@ -24,7 +24,7 @@ type ActiveRequest struct {
 	Phase        string    `json:"phase"` // preparing | paused_peak | quota_wait | uploading | waiting_first_token | streaming
 	Detail       string    `json:"detail,omitempty"`
 	Since        time.Time `json:"since"`
-	Until        time.Time `json:"until,omitempty"`
+	Until        time.Time `json:"until,omitzero"`
 	InputTokens  int       `json:"inputTokens,omitempty"`
 	BodyBytes    int       `json:"bodyBytes,omitempty"`
 	ExpectedTTFT int64     `json:"expectedFirstTokenMs,omitempty"`

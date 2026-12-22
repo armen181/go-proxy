@@ -88,8 +88,8 @@ type EventBus struct {
 	mu   sync.Mutex
 	next int64
 	subs map[int64]chan Event
-	// subCount is an atomic mirror of len(subs) for lock-free reads (poller
-	// fast-mode detection).
+	// subCount is the number of clients (Subscribe) for lock-free reads
+	// (poller fast-mode detection).
 	subCount atomic.Int64
 }
 
@@ -117,14 +117,20 @@ func (b *EventBus) Publish(e Event) {
 // Subscribe registers a subscriber and returns a receive channel plus a
 // cancel function. The channel is buffered (256) — events are dropped when the
 // consumer falls behind.
-func (b *EventBus) Subscribe() (<-chan Event, func()) {
+func (b *EventBus) Subscribe() (<-chan Event, func()) { return b.subscribe(1) }
+
+// Watch is Subscribe for GoProxy's own watchers (notifications). They are
+// always there, so Subscribers does not count them.
+func (b *EventBus) Watch() (<-chan Event, func()) { return b.subscribe(0) }
+
+func (b *EventBus) subscribe(clients int64) (<-chan Event, func()) {
 	ch := make(chan Event, 256)
 	b.mu.Lock()
 	id := b.next
 	b.next++
 	b.subs[id] = ch
 	b.mu.Unlock()
-	b.subCount.Add(1)
+	b.subCount.Add(clients)
 
 	var once sync.Once
 	cancel := func() {
@@ -132,14 +138,14 @@ func (b *EventBus) Subscribe() (<-chan Event, func()) {
 			b.mu.Lock()
 			delete(b.subs, id)
 			b.mu.Unlock()
-			b.subCount.Add(-1)
+			b.subCount.Add(-clients)
 			close(ch)
 		})
 	}
 	return ch, cancel
 }
 
-// Subscribers returns the current number of SSE subscribers (used by the
+// Subscribers returns the current number of clients (used by the
 // poller's fast-mode detection).
 func (b *EventBus) Subscribers() int {
 	return int(b.subCount.Load())

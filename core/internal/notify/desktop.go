@@ -32,7 +32,7 @@ func newDesktop(enabled func() bool, run func(context.Context, string, ...string
 
 // Watch notifies for bus events until ctx ends.
 func (d *Desktop) Watch(ctx context.Context, bus *proxy.EventBus) {
-	ch, cancel := bus.Subscribe()
+	ch, cancel := bus.Watch()
 	defer cancel()
 	for {
 		select {

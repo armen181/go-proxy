@@ -1726,6 +1726,14 @@ func cloneConfig(c *Config) *Config {
 		v := *c.Settings.MachineCheckSec
 		cp.Settings.MachineCheckSec = &v
 	}
+	if c.Settings.MachineAlertMinutes != nil {
+		v := *c.Settings.MachineAlertMinutes
+		cp.Settings.MachineAlertMinutes = &v
+	}
+	if c.Settings.LowWrite != nil {
+		v := *c.Settings.LowWrite
+		cp.Settings.LowWrite = &v
+	}
 	if c.Settings.QuotaWaitHours != nil {
 		v := *c.Settings.QuotaWaitHours
 		cp.Settings.QuotaWaitHours = &v

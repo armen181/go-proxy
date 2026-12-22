@@ -16,6 +16,7 @@ full record.
 ### Fixed
 - A provider's reply that broke off could reach the client as a complete answer, or as unreadable half events, and complete answers could be marked as broken. GoProxy now follows every stream to its real end, in all formats: before the first text it asks the next account without the client noticing (also for translated requests, Command Code and requests without streaming); after it, the client gets one clean error and retries.
 - Phone notifications come only for what needs you: a rejected key, no account left (once per outage), a long wait, a Remote PC in trouble, an ended PC job, a real failure. They use names, not ids. A Remote PC counts as offline only after the time you set, and never before you confirmed it; both that time and the job notifications have controls in Settings → Phone notifications.
+- Without an open web UI, GoProxy asks the providers for your usage at the interval you set. It asked every 15 seconds all the time, because its own notifications counted as an open web UI.
 - Push addresses and tokens are no longer shown by the API or in an export, and an import keeps them.
 - What you type on a Remote PC page stays when the PC updates.
 - The forecast uses the real usage, and the dashboard says when all accounts will be out and until when. Account messages no longer show a wrong "next" time.

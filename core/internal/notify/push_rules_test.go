@@ -1,6 +1,8 @@
 package notify
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -78,7 +80,7 @@ func accountEvent(state string) proxy.Event {
 func done(model string, status, tries int) proxy.Event {
 	rec := &store.RequestRecord{Model: model, Status: status, AccountID: "acc_2", SessionID: "ses_1"}
 	for range tries {
-		rec.Tries = append(rec.Tries, store.RequestTry{AccountID: "acc_1", Status: 502})
+		rec.Tries = append(rec.Tries, store.RequestTry{AccountID: fmt.Sprintf("acc_%d", len(rec.Tries)+1), Status: 502})
 	}
 	return proxy.Event{Type: proxy.EventRequestDone, Request: rec}
 }
@@ -279,5 +281,55 @@ func TestTheWaitAlertCanBeTurnedOff(t *testing.T) {
 		p.Handle(active("r1", "ses_1", "quota_wait", time.Now().Add(time.Hour)))
 		time.Sleep(time.Hour)
 		p.want(t)
+	})
+}
+
+// A second try on the same account is a retry, not a failover.
+func TestARetryOnTheSameAccountIsNoFailover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPhone(config.PushSettings{})
+		ev := done("m1", 502, 3)
+		for i := range ev.Request.Tries {
+			ev.Request.Tries[i].AccountID = "acc_1"
+		}
+		p.Handle(ev)
+		if got := p.hist.List(10); len(got) != 0 {
+			t.Errorf("alerts: %+v", got)
+		}
+		p.Handle(done("m1", 502, 2))
+		if got := p.hist.List(10); len(got) != 1 {
+			t.Errorf("%d alerts for a failed failover, want 1", len(got))
+		}
+	})
+}
+
+// GoProxy's own watchers are always there; they must not look like an open web
+// UI, for which the providers are polled every 15 seconds.
+func TestWatchersAreNoOpenWebUI(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		bus := proxy.NewEventBus()
+		p := newPhone(config.PushSettings{})
+		go p.Watch(ctx, bus)
+		go NewDesktop(func() bool { return false }).Watch(ctx, bus)
+		synctest.Wait()
+		if n := bus.Subscribers(); n != 0 {
+			t.Errorf("%d subscribers without a web UI", n)
+		}
+		bus.Publish(accountEvent("invalid"))
+		synctest.Wait()
+		if got := p.hist.List(10); len(got) != 1 {
+			t.Errorf("the watcher got %d events, want 1", len(got))
+		}
+		_, leave := bus.Subscribe()
+		if n := bus.Subscribers(); n != 1 {
+			t.Errorf("%d subscribers with one web UI", n)
+		}
+		leave()
+		cancel()
+		synctest.Wait()
+		if n := bus.Subscribers(); n != 0 {
+			t.Errorf("%d subscribers at the end", n)
+		}
 	})
 }

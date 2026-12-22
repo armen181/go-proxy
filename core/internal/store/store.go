@@ -218,6 +218,18 @@ func (r *RequestRecord) Sent() time.Time {
 	return r.SentAt
 }
 
+// Failovers is how often the request went on to another account. A second try
+// on the same account is none.
+func (r *RequestRecord) Failovers() int {
+	n := 0
+	for i := 1; i < len(r.Tries); i++ {
+		if r.Tries[i].AccountID != r.Tries[i-1].AccountID {
+			n++
+		}
+	}
+	return n
+}
+
 // StatusClientLeft is the status of a request that ended before its answer
 // because the client went away or somebody pressed Cancel. It is neither a
 // success nor a failure.

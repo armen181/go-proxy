@@ -846,7 +846,7 @@ alert is something to act on or to wait for:
 | Account key rejected | the provider does not accept an account's key |
 | All accounts limited | no account can serve; once, until an account serves again, with the time it goes on |
 | Session waiting | a request is held for peak hours or quota longer than the time set in the card (default 10 minutes) |
-| Request failed after failover | a request failed on more than one try. A request you stopped and a usage limit do not count |
+| Request failed after failover | a request failed on more than one account. A request you stopped and a usage limit do not count |
 | Remote PC offline | a PC has not answered the automatic check for the time set in the card (`settings.machineAlertMinutes`, default 5 minutes). Only the automatic check decides this. A PC whose host key is not confirmed, or has changed, is never reported as offline |
 | Remote PC disk almost full | the home disk is 90 % full |
 | DeepSeek Harness stopped | its service failed on a PC |

@@ -301,7 +301,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			})
 		}
 		if s.opts.Bus != nil {
-			s.opts.Bus.Publish(Event{Type: EventSessionWaiting, SessionID: rec.SessionID, Message: "paused for peak hours until " + end.UTC().Format(time.RFC3339)})
+			s.opts.Bus.Publish(Event{Type: EventSessionWaiting, SessionID: rec.SessionID, Until: end, Message: "paused for peak hours"})
 		}
 		held := time.Now()
 		hw.held = true
@@ -341,7 +341,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			})
 		}
 		if s.opts.Bus != nil {
-			s.opts.Bus.Publish(Event{Type: EventSessionWaiting, SessionID: rec.SessionID, Message: "paused for peak hours until " + end.UTC().Format(time.RFC3339)})
+			s.opts.Bus.Publish(Event{Type: EventSessionWaiting, SessionID: rec.SessionID, Until: end, Message: "paused for peak hours"})
 		}
 		held := time.Now()
 		ok := s.waitForOffPeak(ctx, end)
