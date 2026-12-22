@@ -523,9 +523,19 @@
       }).catch(function (err2) {
         var msg = 'Invalid username or password.';
         var data = err2 && err2.data;
-        if (err2 && err2.status === 429) {
+        if (!err2 || !err2.status) {
+          msg = 'Cannot reach GoProxy. Is the daemon running?';
+        } else if (err2.status === 429) {
           var retry = (data && data.error && data.error.retryAfterSecs) || 600;
           msg = 'Too many failed attempts. Try again in ' + fmtLockout(retry) + '.';
+        } else if (err2.status === 403) {
+          msg = 'Login refused: this page is not allowed to sign in to GoProxy (origin not allowed).';
+        } else if (err2.status === 421) {
+          msg = 'Login refused: this address is not allowed to reach GoProxy (host not allowed).';
+        } else if (err2.status === 400) {
+          msg = 'Login failed: GoProxy could not read the login request.';
+        } else if (err2.status >= 500) {
+          msg = 'Login failed: GoProxy returned a server error (' + err2.status + ').';
         }
         err.textContent = msg;
         err.hidden = false;
