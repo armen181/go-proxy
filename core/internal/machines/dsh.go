@@ -31,12 +31,14 @@ const (
 	ActionDSHUpdate     Action = "dsh-update"
 	ActionDSHRestart    Action = "dsh-restart"
 	ActionDSHDisconnect Action = "dsh-disconnect"
+	// ActionDSHRollback changes to the other dsh copy on the PC (dshversions.go).
+	ActionDSHRollback Action = "dsh-rollback"
 )
 
 // IsDSHAction reports the dsh actions.
 func IsDSHAction(a Action) bool {
 	switch a {
-	case ActionDSHSetup, ActionDSHUpdate, ActionDSHRestart, ActionDSHDisconnect:
+	case ActionDSHSetup, ActionDSHUpdate, ActionDSHRestart, ActionDSHDisconnect, ActionDSHRollback:
 		return true
 	}
 	return false
@@ -98,6 +100,11 @@ const dshStatusSh = dshOverrideSh + `GP_D="$HOME/.local/share/goproxy/dsh"
 if [ -f "$GP_D/npm/lib/node_modules/@deepseek-ai/dsh/package.json" ]; then
   echo "dsh_version=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$GP_D/npm/lib/node_modules/@deepseek-ai/dsh/package.json" | head -n 1)"
   echo "dsh_node=$("$GP_D/node/bin/node" -v 2>/dev/null | sed 's/^v//')"
+  for GP_V in "$GP_D"/versions/*/.goproxy-ok; do
+    [ -f "$GP_V" ] || continue
+    GP_V=${GP_V%/.goproxy-ok}; GP_V=${GP_V##*/}
+    [ "$(readlink "$GP_D/npm" 2>/dev/null)" = "versions/$GP_V" ] || echo "dsh_previous=$GP_V"
+  done
 fi
 GP_K=$(sed -n 's/^GOPROXY_API_KEY=//p' "$HOME/.dsh/.env" 2>/dev/null | tail -n 1)
 if [ -n "$GP_K" ]; then
@@ -117,9 +124,10 @@ fi
 `
 
 // dshInstallSh downloads Node 24 (checked against nodejs.org's SHASUMS256),
-// installs or updates dsh with that Node's npm, and writes ~/.local/bin/dsh
-// unless the owner has a dsh of their own there.
-const dshInstallSh = `GP_D="$HOME/.local/share/goproxy/dsh"
+// installs the newest dsh with that Node's npm beside the copy in use, changes
+// to it, and writes ~/.local/bin/dsh unless the owner has a dsh of their own
+// there.
+const dshInstallSh = dshVersionsSh + `GP_D="$HOME/.local/share/goproxy/dsh"
 command -v curl >/dev/null 2>&1 || { echo "curl is missing on this PC" >&2; exit 4; }
 case "$(uname -s)" in Linux) GP_OS=linux;; Darwin) GP_OS=darwin;; *) echo "this system is not supported" >&2; exit 4;; esac
 case "$(uname -m)" in x86_64|amd64) GP_A=x64;; aarch64|arm64) GP_A=arm64;; *) echo "this processor ($(uname -m)) is not supported" >&2; exit 4;; esac
@@ -143,10 +151,28 @@ else
   mv node.new node || exit 1
   rm -rf node.old
 fi
-echo "Installing DeepSeek Harness with npm (this takes a few minutes)"
-PATH="$GP_D/node/bin:$PATH" "$GP_D/node/bin/npm" install -g --prefix "$GP_D/npm" "@deepseek-ai/dsh@latest" --no-fund --no-audit --loglevel=error </dev/null || { echo "npm could not install DeepSeek Harness" >&2; exit 1; }
-[ -x "$GP_D/npm/bin/dsh" ] || { echo "npm did not install the dsh program" >&2; exit 1; }
-` + dshWrapperSh + `echo "DeepSeek Harness $(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$GP_D/npm/lib/node_modules/@deepseek-ai/dsh/package.json" | head -n 1) is installed"
+PATH="$GP_D/node/bin:$PATH"; export PATH
+GP_NEW=$("$GP_D/node/bin/npm" view "@deepseek-ai/dsh@latest" version --loglevel=error </dev/null | tail -n 1)
+case "$GP_NEW" in [0-9]*) ;; *) echo "npm did not say which DeepSeek Harness version is the newest" >&2; exit 1;; esac
+case "$GP_NEW" in *[!0-9A-Za-z.+-]*) echo "npm answered with an unusable version" >&2; exit 1;; esac
+gp_keep_old_layout || exit 1
+GP_NOW=$(gp_version npm)
+if [ "$GP_NOW" = "$GP_NEW" ]; then
+  echo "DeepSeek Harness $GP_NEW is the newest version"
+else
+  if [ ! -f "versions/$GP_NEW/.goproxy-ok" ]; then
+    echo "Installing DeepSeek Harness $GP_NEW with npm (this takes a few minutes)"
+    rm -rf "versions/$GP_NEW" && mkdir -p "versions/$GP_NEW" || exit 1
+    "$GP_D/node/bin/npm" install -g --prefix "$GP_D/versions/$GP_NEW" "@deepseek-ai/dsh@$GP_NEW" --no-fund --no-audit --loglevel=error </dev/null || { rm -rf "versions/$GP_NEW"; echo "npm could not install DeepSeek Harness" >&2; exit 1; }
+    "versions/$GP_NEW/bin/dsh" --version </dev/null >/dev/null 2>&1 || { rm -rf "versions/$GP_NEW"; echo "DeepSeek Harness $GP_NEW does not run on this PC" >&2; exit 1; }
+    : > "versions/$GP_NEW/.goproxy-ok" || exit 1
+  fi
+  gp_use "$GP_NEW" || exit 1
+  for GP_V in versions/*; do
+    case "$GP_V" in "versions/$GP_NEW"|"versions/$GP_NOW") ;; *) rm -rf "$GP_V";; esac
+  done
+fi
+` + dshWrapperSh + `echo "DeepSeek Harness $(gp_version npm) is installed"
 `
 
 // dshWrapperSh writes ~/.local/bin/dsh, which runs GoProxy's dsh copy with
@@ -479,6 +505,8 @@ func (s *Service) executeDSH(ctx context.Context, m config.Machine, a Action, p 
 		return s.dshRestart(ctx, m, p, emit)
 	case ActionDSHDisconnect:
 		return s.dshDisconnect(ctx, m, emit)
+	case ActionDSHRollback:
+		return s.dshRollback(ctx, m, emit)
 	}
 	return errors.New("unknown action")
 }
@@ -850,34 +878,6 @@ func dshLoginLink(ctx context.Context, c *sshx.Client) (string, error) {
 		return "", nil
 	}
 	return link, nil
-}
-
-// dshUpdate updates Node and dsh, then restarts a web UI that was set up.
-func (s *Service) dshUpdate(ctx context.Context, m config.Machine, emit func(string)) error {
-	c, err := s.connect(ctx, m)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-	if _, err := dshInstalled(ctx, c); err != nil {
-		return err
-	}
-	if err := s.dshInstall(ctx, c, emit); err != nil {
-		return err
-	}
-	st, err := s.readStatus(ctx, c)
-	if err != nil {
-		return err
-	}
-	if err := s.dshRefresh(ctx, c, m, st, emit); err != nil {
-		return err
-	}
-	if st.DSHListen == "" {
-		s.Check(ctx, m.ID)
-		return nil
-	}
-	emit("Restarting the web UI")
-	return s.dshRestartOn(ctx, c, m, emit)
 }
 
 // dshRestart applies the web UI settings (port, this PC only) and restarts it.

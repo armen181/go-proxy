@@ -64,6 +64,7 @@ type Status struct {
 	// this PC's dsh user's (DSHConnected; the status script prints only the
 	// key's hash, dshKeySHA).
 	DSHVersion   string
+	DSHPrevious  string // the other complete dsh copy on the PC, to go back to ("" = none)
 	DSHNode      string
 	DSHService   string
 	DSHListen    string

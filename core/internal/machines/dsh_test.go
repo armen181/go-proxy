@@ -295,6 +295,7 @@ func buildFakeNodeTarball(t *testing.T) []byte {
 	}
 	add("node-v24.99.0-linux-x64/bin/node", "#!/bin/sh\necho v24.99.0\n", 0o755)
 	add("node-v24.99.0-linux-x64/bin/npm", `#!/bin/sh
+[ "$1" = view ] && { echo 0.3.1; exit 0; }
 P=
 while [ $# -gt 0 ]; do [ "$1" = --prefix ] && P=$2; shift; done
 mkdir -p "$P/bin" "$P/lib/node_modules/@deepseek-ai/dsh"

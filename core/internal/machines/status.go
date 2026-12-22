@@ -74,6 +74,8 @@ func ParseStatus(stdout []byte) Status {
 			}
 		case "dsh_version":
 			st.DSHVersion = dshVersionOK(value)
+		case "dsh_previous":
+			st.DSHPrevious = dshVersionOK(value)
 		case "dsh_node":
 			st.DSHNode = dshVersionOK(value)
 		case "dsh_service":

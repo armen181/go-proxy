@@ -161,7 +161,7 @@ func (s *Service) Start(id string, a Action, p ActionParams) (string, error) {
 	}
 	switch a {
 	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup, ActionModels, ActionHeaderTimeout,
-		ActionDSHSetup, ActionDSHUpdate, ActionDSHRestart, ActionDSHDisconnect:
+		ActionDSHSetup, ActionDSHUpdate, ActionDSHRestart, ActionDSHDisconnect, ActionDSHRollback:
 	default:
 		return "", errors.New("unknown action")
 	}
@@ -272,7 +272,7 @@ func timeoutOf(a Action) time.Duration {
 		return modelsActionTimeout
 	case ActionDSHSetup, ActionDSHUpdate:
 		return dshInstallTimeout + 2*dshLoginWait + 3*shortActionTimeout
-	case ActionDSHRestart:
+	case ActionDSHRestart, ActionDSHRollback:
 		return dshLoginWait + 2*shortActionTimeout
 	default:
 		return shortActionTimeout
@@ -299,6 +299,8 @@ func actionTitle(a Action) string {
 		return "Updated DSH"
 	case ActionDSHRestart:
 		return "Restarted the DSH web UI"
+	case ActionDSHRollback:
+		return "Changed the DSH version"
 	case ActionDSHDisconnect:
 		return "Disconnected DSH"
 	default:

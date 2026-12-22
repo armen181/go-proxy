@@ -659,6 +659,9 @@ type Machine struct {
 	// DSHMCPKeyID is the MCP key Set up DSH made for dsh on this PC (AI
 	// access to the Remote PCs); "" when it has none.
 	DSHMCPKeyID string `json:"dshMCPKeyID,omitempty"`
+	// DSHSkipVersion is the dsh version this PC went back from. "Update
+	// everything" leaves it alone; the PC's own Update DSH does not.
+	DSHSkipVersion string `json:"dshSkipVersion,omitempty"`
 	// MCPKeyID is the MCP key Setup made for opencode on this PC (AI access
 	// to the Remote PCs); "" when it has none.
 	MCPKeyID string `json:"mcpKeyID,omitempty"`
