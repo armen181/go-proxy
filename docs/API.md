@@ -108,6 +108,13 @@ curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/j
 curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions/<session-id>/resume"
 ```
 
+`GET /api/sessions/{id}/timeline` lists the requests of a session, oldest first
+(context, cache %, first token, pauses), and its totals: `contextEnd` (the
+context of the last step), `totalPausedMs`, `avgFirstTokenMs` and
+`estimatedCompactionSavingMs` (the first-token time spent on input above
+`compactAtTokens`). First-token times leave out the time on hold. A row with
+another `sessionId` belongs to a subagent and is not in the totals.
+
 ### Failed requests
 
 ```bash

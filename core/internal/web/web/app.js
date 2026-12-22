@@ -10578,14 +10578,18 @@
         '<span><strong>Context now</strong> ' + FMT.compact(res.contextEnd || 0) + ' tokens</span>' +
         '<span><strong>Pauses</strong> ' + FMT.latency(res.totalPausedMs || 0) + '</span>' +
         '<span><strong>Avg first token</strong> ' + FMT.latency(res.avgFirstTokenMs || 0) + '</span>' +
-        '<span><strong>Compacting would save</strong> ~' + ((res.estimatedCompactionSavingMs || 0) / 1000).toFixed(1) + ' s</span></div>';
+        (res.estimatedCompactionSavingMs > 0 ? '<span title="First-token time spent on the tokens above that size, at 13 s per 100K">' +
+          '<strong>Compacting at ' + FMT.compact(res.compactAtTokens) + ' would save</strong> ~' +
+          FMT.latency(res.estimatedCompactionSavingMs) + '</span>' : '') + '</div>';
       if (!pts.length) {
         holder.innerHTML = summary + '<div class="dlg-empty">No requests recorded for this session.</div>';
         return;
       }
       var rows = pts.map(function (pt) {
+        // A subagent has its own context and is not in the numbers above.
+        var sub = pt.sessionId !== sessionId ? ' <span class="badge badge-grey">subagent</span>' : '';
         return '<tr><td>' + escapeHtml(new Date(pt.time).toLocaleTimeString()) + '</td>' +
-          '<td>' + escapeHtml(state.bareModel(pt.model || '')) + '</td>' +
+          '<td>' + escapeHtml(state.bareModel(pt.model || '')) + sub + '</td>' +
           '<td class="num">' + FMT.compact(pt.contextTokens || pt.inputTokens || 0) + '</td>' +
           '<td class="num">' + Math.round(pt.cachePercent || 0) + '%</td>' +
           '<td class="num">' + FMT.latency(pt.firstTokenMs || 0) + '</td>' +

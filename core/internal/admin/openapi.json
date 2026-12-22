@@ -3984,12 +3984,59 @@
     "/api/sessions/{id}/timeline": {
       "get": {
         "summary": "Per-session request timeline",
-        "description": "Context growth, cache %, first-token time, pauses, context-guard cuts and the estimated first-token time earlier compaction would save.",
+        "description": "The requests of a session and of its subagents, oldest first: context, cache %, first-token time, pauses and context-guard cuts. The totals count the session's own requests only.",
         "tags": ["sessions"],
         "operationId": "get_api_sessions_timeline",
         "security": [{"bearerAuth": []}],
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
-        "responses": {"200": {"description": "Timeline."}, "404": {"description": "Unknown session"}}
+        "responses": {
+          "200": {
+            "description": "Timeline.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "session": {"type": "object", "description": "The session as in GET /api/sessions"},
+                    "timeline": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "time": {"type": "string", "format": "date-time"},
+                          "model": {"type": "string"},
+                          "accountId": {"type": "string"},
+                          "userId": {"type": "string"},
+                          "sessionId": {"type": "string", "description": "Another id than the asked one: a request of a subagent"},
+                          "status": {"type": "integer"},
+                          "inputTokens": {"type": "integer"},
+                          "cachedTokens": {"type": "integer"},
+                          "outputTokens": {"type": "integer"},
+                          "contextTokens": {"type": "integer", "description": "Input and output tokens of this step"},
+                          "cachePercent": {"type": "number"},
+                          "firstTokenMs": {"type": "integer", "description": "Without pausedMs"},
+                          "latencyMs": {"type": "integer", "description": "The whole request, pausedMs included"},
+                          "pausedMs": {"type": "integer", "description": "Time on hold for peak hours or quota"},
+                          "guardCut": {"type": "boolean"},
+                          "guardDroppedMsgs": {"type": "integer"},
+                          "guardEstBefore": {"type": "integer"},
+                          "guardEstAfter": {"type": "integer"}
+                        }
+                      }
+                    },
+                    "contextEnd": {"type": "integer", "description": "Context of the last step that reported tokens"},
+                    "totalInputTokens": {"type": "integer"},
+                    "totalPausedMs": {"type": "integer"},
+                    "avgFirstTokenMs": {"type": "integer", "description": "Without the time on hold"},
+                    "estimatedCompactionSavingMs": {"type": "integer", "description": "First-token time spent on the input above compactAtTokens (13 s per 100k tokens, never more than a turn took)"},
+                    "compactAtTokens": {"type": "integer", "description": "The context size the saving is computed for: the PC's, the model's or the general compactAtTokens, 200000 when none is set"}
+                  }
+                }
+              }
+            }
+          },
+          "404": {"description": "Session tracking is off"}
+        }
       }
     },
     "/api/sessions": {
