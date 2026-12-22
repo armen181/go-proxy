@@ -58,7 +58,7 @@ func TestSnapshotIsTheMoment(t *testing.T) {
 		if err := s.SaveState(StateSnapshot{Preferred: "a1"}); err != nil {
 			t.Fatal(err)
 		}
-		for range 3 { // the buffer in memory now has room for one more
+		for range 5 { // the buffer in memory then has room for one more
 			add("first", time.Now().Add(-2*time.Hour))
 		}
 		if err := s.SaveStateThrottled(StateSnapshot{Preferred: "a2"}); err != nil {
@@ -94,11 +94,11 @@ func TestSnapshotIsTheMoment(t *testing.T) {
 		if !strings.Contains(got["state.json"], `"a2"`) {
 			t.Errorf("low=%v: the waiting state is not in it: %s", low, got["state.json"])
 		}
-		if !strings.Contains(got["usage-ledger.json"], `"requests":3`) || !strings.Contains(got["usage-hours.jsonl"], `"requests":3`) {
+		if !strings.Contains(got["usage-ledger.json"], `"requests":5`) || !strings.Contains(got["usage-hours.jsonl"], `"requests":5`) {
 			t.Errorf("low=%v: totals = %s, %s", low, got["usage-ledger.json"], got["usage-hours.jsonl"])
 		}
-		if n := s.TotalRequests(); n != 4 {
-			t.Errorf("low=%v: %d requests in total, want 4", low, n)
+		if n := s.TotalRequests(); n != 6 {
+			t.Errorf("low=%v: %d requests in total, want 6", low, n)
 		}
 		// Low-write mode keeps the request list off the disk; a backup does too.
 		if b, _ := os.ReadFile(filepath.Join(dir, "requests.log")); low && len(b) != 0 {
