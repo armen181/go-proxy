@@ -70,6 +70,7 @@ var auditTexts = map[string]string{
 	"POST /api/accounts/{id}/test":           "",
 
 	"POST /api/actions/encrypt-config":  "Encrypted the config file",
+	"POST /api/actions/fix-permissions": "Made GoProxy's files private",
 	"POST /api/actions/aging/purge":     "Deleted old tool results",
 	"POST /api/actions/clear-errors":    "Cleared the errors",
 	"POST /api/actions/pause":           "Paused routing",

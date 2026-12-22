@@ -124,6 +124,8 @@ type Server struct {
 	// announced (publishAllLimited).
 	limitedMu sync.Mutex
 	limited   map[string]bool
+	// clockOffset is set by noteClock (nil until a provider has answered).
+	clockOffset atomic.Pointer[time.Duration]
 	// shutdownCh is closed by BeginShutdown so held streams can end with a
 	// retryable error during graceful shutdown.
 	shutdownOnce sync.Once

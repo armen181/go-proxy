@@ -3435,6 +3435,51 @@
         }
       }
     },
+    "/api/selfcheck": {
+      "get": {
+        "summary": "What is wrong with this GoProxy, in plain words",
+        "description": "Checks files, disk, clock, accounts, VPN tunnels, phone tokens and Remote PCs, the worst first. It uses what GoProxy knows already and asks no provider or PC.",
+        "tags": ["settings"],
+        "operationId": "get_api_selfcheck",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The result.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "problems": {"type": "integer", "description": "Rows that are not ok"},
+            "checkedAt": {"type": "string", "format": "date-time"},
+            "checks": {"type": "array", "items": {"type": "object", "properties": {
+              "level": {"type": "string", "enum": ["error", "warn", "ok"]},
+              "title": {"type": "string"}, "detail": {"type": "string"},
+              "page": {"type": "string", "description": "Web UI page where it is put right: settings, accounts, machines/<id>"},
+              "action": {"type": "string", "description": "Name under /api/actions/ of the button that solves it"}
+            }}}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
+    "/api/actions/fix-permissions": {
+      "post": {
+        "summary": "Make GoProxy's files readable for their owner only (web login)",
+        "description": "Sets mode 0600 on the files in the data folder and answers with the new self-check.",
+        "tags": ["actions"],
+        "operationId": "post_api_actions_fix_permissions",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The result.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "problems": {"type": "integer", "description": "Rows that are not ok"},
+            "checkedAt": {"type": "string", "format": "date-time"},
+            "checks": {"type": "array", "items": {"type": "object", "properties": {
+              "level": {"type": "string", "enum": ["error", "warn", "ok"]},
+              "title": {"type": "string"}, "detail": {"type": "string"},
+              "page": {"type": "string", "description": "Web UI page where it is put right: settings, accounts, machines/<id>"},
+              "action": {"type": "string", "description": "Name under /api/actions/ of the button that solves it"}
+            }}}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"},
+          "403": {"description": "Web login required"}
+        }
+      }
+    },
     "/api/requests/active": {
       "get": {
         "summary": "Requests that are open right now (Now panel)",

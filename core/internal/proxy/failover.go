@@ -405,6 +405,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if err != nil {
 				tr.Error = clipLog(err.Error())
 			} else {
+				s.noteClock(resp.Header.Get("Date"), sent, time.Now())
 				tr.Status = resp.StatusCode
 				tr.RequestID = responseIDs(resp)
 				if resp.StatusCode >= 400 {

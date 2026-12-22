@@ -336,6 +336,15 @@ const (
 	stateRecentMax = 1000
 )
 
+// warnings are the start's and the current ones, never nil.
+func (s *Server) warnings() []string {
+	out := append([]string{}, s.opts.Warnings...)
+	if s.opts.LiveWarnings != nil {
+		out = append(out, s.opts.LiveWarnings()...)
+	}
+	return out
+}
+
 // buildState assembles the full snapshot (Section 5.6 GET /api/state).
 //
 // It never waits on the network: catalogs are read from their caches, and a
@@ -365,17 +374,13 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 		reqList = reqList[:50]
 	}
 	rs := s.opts.Router.Snapshot()
-	warnings := append([]string{}, s.opts.Warnings...)
-	if s.opts.LiveWarnings != nil {
-		warnings = append(warnings, s.opts.LiveWarnings()...)
-	}
 	catalogStale := s.kickCatalogRefresh()
 	odModels, odFresh := s.openDesignCached()
 	if !odFresh {
 		catalogStale = true
 	}
 	state := map[string]any{
-		"warnings":   warnings,
+		"warnings":   s.warnings(),
 		"cacheGuard": s.cacheGuardState(cfg),
 		"sessions":   s.sessionsSummary(),
 		"version":    s.opts.Version,

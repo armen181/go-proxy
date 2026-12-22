@@ -169,6 +169,8 @@ type Server struct {
 	// eventsEnd is closed by EndEvents.
 	eventsEnd     chan struct{}
 	eventsEndOnce sync.Once
+	// saveErr is why the last save of the config failed (nil: it worked).
+	saveErr atomic.Pointer[error]
 	// audit is the history of changes (audit.go; nil without a data folder).
 	audit    *auditLog
 	sessions *sessionStore
@@ -387,6 +389,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/metrics", s.auth(s.handleMetrics))
 	mux.HandleFunc("/api/logs", s.authWeb(s.handleLogs))
 	mux.HandleFunc("/api/audit", s.auth(s.handleAudit))
+	mux.HandleFunc("/api/selfcheck", s.auth(s.handleSelfCheck))
+	mux.HandleFunc("/api/actions/fix-permissions", s.authWeb(s.handleFixPermissions))
 	mux.HandleFunc("/api/tokens", s.auth(s.handleTokens))
 	mux.HandleFunc("/api/tokens/", s.auth(s.handleTokenItem))
 	// The API description carries no secrets, so it is served without auth.
@@ -654,7 +658,13 @@ func (s *Server) persistConfig() error {
 	if s.opts.Save == nil {
 		return nil
 	}
-	return s.opts.Save()
+	err := s.opts.Save()
+	if err != nil {
+		s.saveErr.Store(&err)
+	} else {
+		s.saveErr.Store(nil)
+	}
+	return err
 }
 
 func (s *Server) publish(eventType, accountID, msg string) {
