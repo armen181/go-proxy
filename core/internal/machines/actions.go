@@ -538,7 +538,7 @@ func (s *Service) connectPC(ctx context.Context, m config.Machine, emit func(str
 	if d.Users == nil || d.Devices == nil || d.Server == nil || d.Workspace == nil || d.SeedModels == nil {
 		return errors.New("OpenCode sign-in is not set up")
 	}
-	pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	pcIP, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return err
 	}

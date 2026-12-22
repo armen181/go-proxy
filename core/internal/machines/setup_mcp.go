@@ -34,7 +34,7 @@ func (s *Service) writeMCPAccess(ctx context.Context, m config.Machine, p Action
 		if d.Server == nil {
 			return errors.New("OpenCode sign-in is not set up")
 		}
-		pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+		pcIP, err := s.checkAddress(ctx, m.Host)
 		if err != nil {
 			return err
 		}

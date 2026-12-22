@@ -248,12 +248,12 @@ func (s *Service) Add(ctx context.Context, name, host string, port int, user str
 	if port < 1 || port > 65535 {
 		return View{}, errors.New("port must be between 1 and 65535")
 	}
-	ip, err := sshx.CheckAddress(ctx, host, s.resolve)
+	ip, err := s.checkAddress(ctx, host)
 	if err != nil {
 		return View{}, err
 	}
 	pctx, cancel := context.WithTimeout(ctx, connectTimeout)
-	_, line, err := sshx.ProbeHostKey(pctx, ip, port)
+	_, line, err := sshx.ProbeHostKeyOpts(pctx, ip, port, s.allowTailscale())
 	cancel()
 	if err != nil {
 		return View{}, errors.New(failureText(ctx, err, "could not connect"))
@@ -342,9 +342,9 @@ func (s *Service) EnsurePending(ctx context.Context, id string) (View, bool) {
 		return View{}, false
 	}
 	if m.HostKey == "" && m.PendingHostKey == "" {
-		if ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve); err == nil {
+		if ip, err := s.checkAddress(ctx, m.Host); err == nil {
 			pctx, cancel := context.WithTimeout(ctx, connectTimeout)
-			_, line, err := sshx.ProbeHostKey(pctx, ip, m.Port)
+			_, line, err := sshx.ProbeHostKeyOpts(pctx, ip, m.Port, s.allowTailscale())
 			cancel()
 			if err == nil {
 				if _, err := s.live.Update(func(c *config.Config) error {
@@ -383,7 +383,7 @@ func (s *Service) installKey(ctx context.Context, m config.Machine, password str
 	if m.HostKey == "" {
 		return errors.New("host key not confirmed")
 	}
-	ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	ip, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return err
 	}
@@ -424,7 +424,7 @@ func (s *Service) installKey(ctx context.Context, m config.Machine, password str
 // dial connects with the pinned host key. After a changed key it probes the
 // new key so that the user can confirm it.
 func (s *Service) dial(ctx context.Context, m config.Machine, ip net.IP, auth ...ssh.AuthMethod) (*sshx.Client, error) {
-	c, err := sshx.Dial(ctx, sshx.Target{IP: ip, Port: m.Port, User: m.User, HostKey: m.HostKey}, auth...)
+	c, err := sshx.Dial(ctx, sshx.Target{IP: ip, Port: m.Port, User: m.User, HostKey: m.HostKey, AllowTailscale: s.allowTailscale()}, auth...)
 	var hk *sshx.HostKeyError
 	if err != nil && errors.As(err, &hk) && hk.Changed {
 		s.refreshPending(ctx, m, ip)
@@ -435,7 +435,7 @@ func (s *Service) dial(ctx context.Context, m config.Machine, ip net.IP, auth ..
 func (s *Service) refreshPending(ctx context.Context, m config.Machine, ip net.IP) {
 	pctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	_, line, err := sshx.ProbeHostKey(pctx, ip, m.Port)
+	_, line, err := sshx.ProbeHostKeyOpts(pctx, ip, m.Port, s.allowTailscale())
 	if err != nil {
 		return
 	}
@@ -460,7 +460,7 @@ func (s *Service) connect(ctx context.Context, m config.Machine) (*sshx.Client, 
 		// The typed error maps to the same text as before ("host key not confirmed").
 		return nil, &sshx.HostKeyError{}
 	}
-	ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	ip, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return nil, err
 	}
@@ -695,6 +695,22 @@ func (s *Service) redactDetail(detail string) string {
 	}
 	st.RedactEnabled = true
 	return config.NewRedactor(st).Redact(detail)
+}
+
+// checkAddress runs the Remote PC address policy, including the opt-in
+// Tailscale peer range from the live settings.
+func (s *Service) allowTailscale() bool {
+	if s.live == nil {
+		return false
+	}
+	if cfg := s.live.Get(); cfg != nil {
+		return cfg.Settings.AllowTailscale
+	}
+	return false
+}
+
+func (s *Service) checkAddress(ctx context.Context, host string) (net.IP, error) {
+	return sshx.CheckAddressOpts(ctx, host, s.resolve, s.allowTailscale())
 }
 
 func (s *Service) record(id, action, result, detail string) {

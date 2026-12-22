@@ -501,7 +501,7 @@ func (s *Service) dshInstall(ctx context.Context, c *sshx.Client, emit func(stri
 // dshSetup takes a PC to a running, connected dsh web UI. Finished steps are
 // skipped, so it can be run again.
 func (s *Service) dshSetup(ctx context.Context, m config.Machine, p ActionParams, emit func(string)) error {
-	pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	pcIP, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return err
 	}
@@ -875,7 +875,7 @@ func (s *Service) dshRefresh(ctx context.Context, c *sshx.Client, m config.Machi
 	if u, ok := reg.Get(m.DSHUserID); !ok || u.TokenHash != st.dshKeySHA {
 		return nil
 	}
-	pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	pcIP, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return err
 	}
@@ -901,7 +901,7 @@ func (s *Service) dshRefresh(ctx context.Context, c *sshx.Client, m config.Machi
 }
 
 func (s *Service) dshRestartOn(ctx context.Context, c *sshx.Client, m config.Machine, emit func(string)) error {
-	pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	pcIP, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return err
 	}

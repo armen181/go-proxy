@@ -198,6 +198,9 @@ type Settings struct {
 	AdminBind       string  `json:"adminBind,omitempty"`
 	SwitchThreshold float64 `json:"switchThreshold"`
 	PollIntervalSec int     `json:"pollIntervalSec"`
+	// AllowTailscale lets Remote PCs live on Tailscale addresses
+	// (100.64.0.0/10), which are otherwise refused as not local-network.
+	AllowTailscale bool `json:"allowTailscale,omitempty"`
 	// MachineCheckSec is how often the web UI re-checks Remote PCs while
 	// the page is open, in seconds. 0 means never (only Check now). Nil
 	// means the default (60); a pointer keeps 0 apart from "not set".

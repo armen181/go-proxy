@@ -89,7 +89,7 @@ func (s *Service) DSHTarget(ctx context.Context, id string) (string, error) {
 	if st, ok := s.lastStatus(id); ok && st.DSHListen != "" {
 		return st.DSHListen, nil
 	}
-	pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	pcIP, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return "", err
 	}

@@ -97,7 +97,7 @@ func ParseStatus(stdout []byte) Status {
 // webUIOn reports whether the PC's web UI port accepts a TCP connection from
 // GoProxy, dialled at the PC's checked IP with a 2 s timeout.
 func (s *Service) webUIOn(ctx context.Context, m config.Machine, port int) bool {
-	ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	ip, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return false
 	}

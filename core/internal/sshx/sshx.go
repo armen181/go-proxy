@@ -77,6 +77,11 @@ func Signer(privatePEM string) (ssh.Signer, error) {
 // authentication. It returns the SHA256 fingerprint and the authorized_keys
 // form of the key.
 func ProbeHostKey(ctx context.Context, ip net.IP, port int) (fingerprint, authorizedKey string, err error) {
+	return ProbeHostKeyOpts(ctx, ip, port, false)
+}
+
+// ProbeHostKeyOpts is ProbeHostKey with the Tailscale peer range allowed.
+func ProbeHostKeyOpts(ctx context.Context, ip net.IP, port int, allowTailscale bool) (fingerprint, authorizedKey string, err error) {
 	var got ssh.PublicKey
 	cfg := &ssh.ClientConfig{
 		User:              "goproxy-probe",
@@ -87,7 +92,7 @@ func ProbeHostKey(ctx context.Context, ip net.IP, port int) (fingerprint, author
 			return errProbeDone
 		},
 	}
-	_, err = connect(ctx, ip, port, cfg)
+	_, err = connect(ctx, ip, port, cfg, allowTailscale)
 	if got == nil {
 		if err == nil {
 			err = errors.New("no host key presented")
@@ -102,10 +107,11 @@ var errProbeDone = errors.New("probe complete")
 
 // Target is a PC to dial. HostKey is the pinned key in authorized_keys form.
 type Target struct {
-	IP      net.IP
-	Port    int
-	User    string
-	HostKey string
+	IP             net.IP
+	Port           int
+	User           string
+	HostKey        string
+	AllowTailscale bool
 }
 
 // Result is the outcome of a remote script run.
@@ -165,7 +171,7 @@ func Dial(ctx context.Context, t Target, auth ...ssh.AuthMethod) (*Client, error
 			return mismatch
 		},
 	}
-	sc, err := connect(ctx, t.IP, t.Port, cfg)
+	sc, err := connect(ctx, t.IP, t.Port, cfg, t.AllowTailscale)
 	if err != nil {
 		if mismatch != nil {
 			return nil, mismatch
@@ -177,8 +183,8 @@ func Dial(ctx context.Context, t Target, auth ...ssh.AuthMethod) (*Client, error
 
 // connect dials the already-checked IP and runs the SSH handshake. Cancelling
 // ctx closes the socket.
-func connect(ctx context.Context, ip net.IP, port int, cfg *ssh.ClientConfig) (*ssh.Client, error) {
-	if !allowedIP(ip) {
+func connect(ctx context.Context, ip net.IP, port int, cfg *ssh.ClientConfig, allowTailscale bool) (*ssh.Client, error) {
+	if !allowedIP(ip, allowTailscale) {
 		return nil, ErrAddressNotAllowed
 	}
 	if port <= 0 {

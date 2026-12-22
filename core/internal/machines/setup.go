@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
-	"github.com/goproxy/goproxy-core/internal/sshx"
 )
 
 // webUIUser is the user name opencode's web UI expects.
@@ -158,7 +157,7 @@ func (s *Service) opencodeState(ctx context.Context, m config.Machine) (version 
 // waitForWebUI waits until the PC's web UI accepts the login from GoProxy's
 // side of the network, which is what the owner's browser will do.
 func (s *Service) waitForWebUI(ctx context.Context, m config.Machine, port int) error {
-	ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	ip, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return err
 	}

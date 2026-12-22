@@ -6667,7 +6667,9 @@
       '<div class="setting-label">Check Remote PCs' +
       '<span class="setting-sub">How often the open Remote PC pages refresh their status. Checks run only while the tab is visible.</span></div>' +
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-machine-check">' +
-      machineCheckOptions(mcSec) + '</select></div></div></div>');
+      machineCheckOptions(mcSec) + '</select></div></div></div>' +
+      settingsSwitchRow('set-allow-tailscale', 'Allow Tailscale peers',
+        'Accept Remote PCs on Tailscale addresses (100.64.0.0/10). Only turn this on when your PCs are on your tailnet.', !!s.allowTailscale));
     html += settingsCard('AI access to Remote PCs (MCP)', 'network',
       '<p class="setting-note">AI tools with a key can run commands on the PCs you choose.</p>' +
       '<p class="setting-note mcp-warn">Whoever has a key can do what the PC\'s user can do, and text that a model reads can trick it. ' +
@@ -7377,6 +7379,10 @@
     if (mcSel) mcSel.addEventListener('change', function () {
       var v = parseInt(mcSel.value, 10);
       if (!isNaN(v)) saveSettings({ machineCheckSec: v });
+    });
+    var tsAllow = $('#set-allow-tailscale');
+    if (tsAllow) tsAllow.addEventListener('change', function () {
+      saveSettings({ allowTailscale: !!tsAllow.checked });
     });
 
     // --- re-check quotas ---
