@@ -80,14 +80,16 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	var sent time.Time
 
 	// successResult is the outcome of relaying a 2xx response. retry is true when
-	// the upstream stream failed before any byte reached the client (nothing
-	// was written), so the failover chain can try the next account silently.
+	// the reply failed before any of it reached the client (nothing was
+	// written; reply holds it), so the failover chain can try the next account
+	// silently.
 	type successResult struct {
 		status int
 		acctID string
 		err    error
 		tokens store.Tokens
 		retry  bool
+		reply  *attemptWriter
 	}
 	// finishSuccess relays a successful upstream response to the client
 	// (responses<->chat translation, passive rate-limit harvesting) and returns
@@ -102,67 +104,32 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// cool the account down without waiting for the next poll or a 429
 		// (zero extra requests).
 		s.harvestRateLimits(acctID, resp.Header)
-		if resp.Body != nil {
-			resp.Body = newStallReadCloser(resp.Body, upstreamStreamStall)
-		}
 		aw := newAttemptWriter(w)
-		// A responses→chat auto-translation must be undone downstream: the
-		// client speaks responses and cannot parse a chat reply. Opencode
-		// accounts convert directly; Command Code accounts go through the
-		// gateway first and then back to responses (pipeCommandAsResponses).
-		if translatedToChat {
-			if backendFor(acct.Provider).GatewayReply() {
-				tokens := s.pipeCommandAsResponses(aw, resp, streaming, model)
-				return successResult{status: resp.StatusCode, acctID: acctID, tokens: tokens}
-			}
-			tokens := s.pipeChatAsResponses(aw, resp, streaming, model)
-			return successResult{status: resp.StatusCode, acctID: acctID, tokens: tokens}
-		}
-		// A chat→responses auto-translation (muse-spark) must be undone the
-		// same way: the client speaks chat. Command Code replies come back
-		// in the gateway shape, so they are rendered as responses first
-		// (buffered) and then re-read as chat.
-		if translatedToResponses {
-			if backendFor(acct.Provider).GatewayReply() {
-				buf := &bufferedResponse{}
-				s.pipeCommandAsResponses(buf, resp, streaming, model)
-				status := buf.status
-				if status == 0 {
-					status = http.StatusOK
+		if resp.Body != nil {
+			resp.Body = newStallReadCloser(resp.Body, func() time.Duration {
+				if streaming && !aw.committed {
+					return min(upstreamStreamStall, time.Until(sent.Add(upstreamFirstContent)))
 				}
-				replay := &http.Response{
-					StatusCode: status,
-					Header:     buf.Header(),
-					Body:       io.NopCloser(strings.NewReader(buf.body.String())),
-				}
-				tokens := s.pipeResponsesAsChat(aw, replay, streaming, model)
-				return successResult{status: resp.StatusCode, acctID: acctID, tokens: tokens}
-			}
-			tokens := s.pipeResponsesAsChat(aw, resp, streaming, model)
-			return successResult{status: resp.StatusCode, acctID: acctID, tokens: tokens}
+				return upstreamStreamStall
+			})
 		}
-		// A responses-protocol model served by the Command Code gateway: the
-		// request was translated to the chat envelope per account, so the
-		// NDJSON reply must come back in the responses shape.
-		if path == "/v1/responses" && backendFor(acct.Provider).GatewayReply() {
-			tokens := s.pipeCommandAsResponses(aw, resp, streaming, model)
-			return successResult{status: resp.StatusCode, acctID: acctID, tokens: tokens}
+		tokens, copyErr := s.pipeReply(aw, resp, acct, path, model, streaming, translatedToChat, translatedToResponses)
+		err := aw.failure(copyErr)
+		if err != nil && (ctx.Err() != nil || aw.writeErr != nil) {
+			err = errClientLeft
 		}
-		tokens, copyErr := s.pipeResponse(aw, resp, backendFor(acct.Provider).GatewayReply(), streaming, model)
-		if copyErr != nil && ctx.Err() != nil {
-			copyErr = errClientLeft
+		res := successResult{status: resp.StatusCode, acctID: acctID, err: err, tokens: tokens}
+		switch {
+		case err == nil:
+			aw.finish()
+		case errors.Is(err, errClientLeft):
+		case aw.committed:
+			aw.abort(path, err)
+		default:
+			// The client has seen nothing: another account may answer.
+			res.retry, res.reply = true, aw
 		}
-		if copyErr != nil && !aw.committed && aw.writeErr == nil && ctx.Err() == nil {
-			// The stream broke before a single byte reached the client: the
-			// failover chain may try another account without the client noticing.
-			return successResult{err: copyErr, retry: true}
-		}
-		if copyErr != nil && aw.committed && aw.writeErr == nil && ctx.Err() == nil {
-			// Mid-stream failure after the client has content: tell it in its
-			// own SSE protocol so it retries instead of accepting a cut answer.
-			writeStreamErrorEvent(aw, path, copyErr)
-		}
-		return successResult{status: resp.StatusCode, acctID: acctID, err: copyErr, tokens: tokens}
+		return res
 	}
 
 	// sawLimit records that at least one candidate was skipped or benched for a
@@ -340,7 +307,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				classFails[acct.Provider]++
 				lastErr = r.err
 				if hasMore(i) {
+					keepNetFailure(acctID, r.err, *acct)
 					return 0, acctID, r.err, store.Tokens{}, true
+				}
+				if r.reply.deliverOwnError() {
+					return r.reply.status, acctID, r.err, r.tokens, false
 				}
 				writeBadGateway(w, r.err)
 				return http.StatusBadGateway, acctID, r.err, store.Tokens{}, false
@@ -410,6 +381,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if errors.Is(err, errEgressUnavailable) {
 				lastErr = err
 				if hasMore(i) {
+					keepNetFailure(acctID, err, acct)
 					continue
 				}
 				writeBadGateway(w, err)
@@ -636,6 +608,46 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	}
 	writeBadGateway(w, lastErr)
 	return http.StatusBadGateway, "", lastErr, store.Tokens{}
+}
+
+// pipeReply writes a successful reply to aw in the format the client speaks.
+func (s *Server) pipeReply(aw *attemptWriter, resp *http.Response, acct *accounts.Account, path, model string, streaming, translatedToChat, translatedToResponses bool) (store.Tokens, error) {
+	gateway := backendFor(acct.Provider).GatewayReply()
+	switch {
+	// A responses→chat auto-translation must be undone downstream: the client
+	// speaks responses and cannot parse a chat reply. Opencode accounts
+	// convert directly; Command Code accounts go through the gateway first
+	// and then back to responses (pipeCommandAsResponses).
+	case translatedToChat && gateway:
+		return s.pipeCommandAsResponses(aw, resp, streaming, model), nil
+	case translatedToChat:
+		return s.pipeChatAsResponses(aw, resp, streaming, model), nil
+	// A chat→responses auto-translation (muse-spark) must be undone the same
+	// way: the client speaks chat. Command Code replies come back in the
+	// gateway shape, so they are rendered as responses first (buffered) and
+	// then re-read as chat.
+	case translatedToResponses && gateway:
+		buf := &bufferedResponse{}
+		s.pipeCommandAsResponses(buf, resp, streaming, model)
+		status := buf.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		resp = &http.Response{
+			StatusCode: status,
+			Header:     buf.Header(),
+			Body:       io.NopCloser(strings.NewReader(buf.body.String())),
+		}
+		return s.pipeResponsesAsChat(aw, resp, streaming, model), nil
+	case translatedToResponses:
+		return s.pipeResponsesAsChat(aw, resp, streaming, model), nil
+	// A responses-protocol model served by the Command Code gateway: the
+	// request was translated to the chat envelope per account, so the NDJSON
+	// reply must come back in the responses shape.
+	case path == "/v1/responses" && gateway:
+		return s.pipeCommandAsResponses(aw, resp, streaming, model), nil
+	}
+	return s.pipeResponse(aw, resp, gateway, streaming, model)
 }
 
 // harvestRateLimits reads the upstream's rate-limit headers from a successful

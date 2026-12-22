@@ -743,6 +743,19 @@ limit that resets later than that, for example a weekly window, is answered at
 once with the reset time. The kill switch never waits. The time a request waited
 is left out of the first-token time in Statistics and on the dashboard.
 
+## 4a2. When a provider's reply breaks off
+
+| What the client has seen so far | What GoProxy does |
+|---|---|
+| Nothing but headers, keep-alives or the start of a message | Asks the next account; the client notices nothing. The try is listed in the request's details. Without another account: the provider's own error, or a 502. |
+| Text, reasoning or a tool call | Ends the stream with one error event in the client's own format ("upstream stream interrupted"), so the client retries instead of taking half an answer as complete. |
+| The end of the answer (`finish_reason`, `[DONE]`, `message_stop`, `response.completed`) | Nothing: the answer is complete, whatever happens after it. |
+
+To make the first line possible, a stream is held until its first content, for
+at most 60 seconds; a reply without streaming is held until it is complete (up
+to 4 MB). A provider that sends no content within 4 minutes, or goes silent for
+5 minutes in the middle of an answer, counts as broken off.
+
 ## 4b. Low-write mode and the daemon log
 
 Low-write mode keeps writes to the disk low, for an SD card or

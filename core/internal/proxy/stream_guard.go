@@ -6,152 +6,60 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// upstreamStreamStall is how long an upstream reply may go silent (after the
-// response headers arrived) before the attempt is aborted. A silent stream is
-// indistinguishable from a dead connection; aborting it lets the client retry
-// instead of hanging forever.
-var upstreamStreamStall = 5 * time.Minute
+var (
+	// upstreamStreamStall is how long an upstream reply may go silent (after
+	// the response headers arrived) before the attempt is aborted. A silent
+	// stream is indistinguishable from a dead connection; aborting it lets the
+	// client retry instead of hanging forever.
+	upstreamStreamStall = 5 * time.Minute
+	// upstreamFirstContent limits the whole wait for a stream's first
+	// content, from the moment the request was sent. opencode leaves after 5
+	// minutes without headers, so the limit is shorter; the longest prefill
+	// seen (1M tokens) takes a little over 2 minutes.
+	upstreamFirstContent = 240 * time.Second
+)
 
 // errUpstreamStreamStalled marks a body read stopped by the stall watchdog.
 var errUpstreamStreamStalled = errors.New("upstream stream stalled")
 
 // errUpstreamStreamTruncated marks an SSE reply that ended (clean EOF or a
-// transport error) without its finish event ([DONE], message_stop or a final
-// response event).
+// transport error) without the end of the answer.
 var errUpstreamStreamTruncated = errors.New("upstream stream ended before completion")
 
-// stallReadCloser aborts a response body that produces no data for a while.
-// The timer is re-armed on every successful read. When it fires, the body is
-// closed and the next Read returns an error wrapping errUpstreamStreamStalled.
+// stallReadCloser aborts a reply whose provider goes silent. The timer runs
+// only while a read waits for the provider, so a slow client is never taken
+// for a silent provider. When it fires, the body is closed and the read
+// returns an error wrapping errUpstreamStreamStalled.
 type stallReadCloser struct {
-	rc      io.ReadCloser
-	timeout time.Duration
-	mu      sync.Mutex
-	timer   *time.Timer
-	closed  bool
+	rc io.ReadCloser
+	// limit is how long the next read may wait.
+	limit   func() time.Duration
 	stalled atomic.Bool
 }
 
-func newStallReadCloser(rc io.ReadCloser, timeout time.Duration) *stallReadCloser {
-	s := &stallReadCloser{rc: rc, timeout: timeout}
-	if timeout > 0 {
-		s.arm()
-	}
-	return s
-}
-
-func (s *stallReadCloser) arm() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.timeout <= 0 {
-		return
-	}
-	if s.timer == nil {
-		s.timer = time.AfterFunc(s.timeout, s.onStall)
-	} else {
-		s.timer.Reset(s.timeout)
-	}
-}
-
-func (s *stallReadCloser) onStall() {
-	s.stalled.Store(true)
-	_ = s.rc.Close()
+func newStallReadCloser(rc io.ReadCloser, limit func() time.Duration) *stallReadCloser {
+	return &stallReadCloser{rc: rc, limit: limit}
 }
 
 func (s *stallReadCloser) Read(p []byte) (int, error) {
+	limit := s.limit()
+	timer := time.AfterFunc(max(limit, 0), func() {
+		s.stalled.Store(true)
+		_ = s.rc.Close()
+	})
 	n, err := s.rc.Read(p)
-	if n > 0 {
-		s.arm()
-	}
-	if err != nil {
-		s.stop()
-		if s.stalled.Load() {
-			return n, fmt.Errorf("%w (no data for %s)", errUpstreamStreamStalled, s.timeout)
-		}
+	timer.Stop()
+	if err != nil && s.stalled.Load() {
+		return n, fmt.Errorf("%w (waited %s)", errUpstreamStreamStalled, limit.Round(time.Millisecond))
 	}
 	return n, err
 }
 
-func (s *stallReadCloser) stop() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
-	if s.timer != nil {
-		s.timer.Stop()
-	}
-}
-
-func (s *stallReadCloser) Close() error {
-	s.stop()
-	return s.rc.Close()
-}
-
-// attemptWriter stages a response's headers and status until the first body
-// bytes are written. A try that fails before any content therefore leaves
-// the client untouched and can fail over silently to the next account. It also
-// remembers a failure writing to the client, so that is not mistaken for an
-// upstream stream failure.
-type attemptWriter struct {
-	w         http.ResponseWriter
-	hdr       http.Header
-	status    int
-	committed bool
-	writeErr  error
-}
-
-func newAttemptWriter(w http.ResponseWriter) *attemptWriter {
-	return &attemptWriter{w: w, hdr: make(http.Header)}
-}
-
-func (a *attemptWriter) Header() http.Header { return a.hdr }
-
-func (a *attemptWriter) WriteHeader(code int) {
-	if a.status == 0 {
-		a.status = code
-	}
-}
-
-func (a *attemptWriter) commit() {
-	if a.committed {
-		return
-	}
-	if a.status == 0 {
-		a.status = http.StatusOK
-	}
-	dst := a.w.Header()
-	for k, vv := range a.hdr {
-		dst[k] = append([]string(nil), vv...)
-	}
-	a.w.WriteHeader(a.status)
-	a.committed = true
-}
-
-func (a *attemptWriter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	a.commit()
-	n, err := a.w.Write(p)
-	if err != nil && a.writeErr == nil {
-		a.writeErr = err
-	}
-	return n, err
-}
-
-func (a *attemptWriter) Flush() {
-	if !a.committed {
-		return
-	}
-	if f, ok := a.w.(http.Flusher); ok {
-		f.Flush()
-	}
-}
+func (s *stallReadCloser) Close() error { return s.rc.Close() }
 
 // writeStreamErrorEvent writes a protocol-native SSE error event after the
 // response was committed, so the client retries instead of accepting a
@@ -216,11 +124,6 @@ func writeHoldKeepAlive(w io.Writer, protocol, model string, now time.Time) erro
 		_, err := fmt.Fprintf(w, "data: %s\n\n", b)
 		return err
 	}
-}
-
-// isSSEResponse reports whether an upstream response is an event stream.
-func isSSEResponse(resp *http.Response) bool {
-	return strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 }
 
 // writeShutdownStreamError tells a client whose stream is already committed

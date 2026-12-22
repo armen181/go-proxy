@@ -218,7 +218,7 @@ opencode request
         GoUsageLimitError      → mark window exhausted (resetsAt from retry-after), retry next account (max = #accounts)
         401 AuthError          → mark account invalid, retry next, surface in UI
         429 other / 5xx        → retry next account up to maxRetries=2 per class, else return error as-is
-  → after first byte sent upstream → pure byte-pipe (Flush every chunk), no more retries
+  → after the first content reached the client → byte-pipe (Flush every chunk), no more retries
   → on completion: record outcome (model, account, latency, status, usage if parseable) → store + SSE event
 ```
 
@@ -280,7 +280,8 @@ Base: `http://127.0.0.1:4881` (separate port; token-authenticated with a session
 | All accounts limited | Return `429 GoUsageLimitError` to opencode with `retry-after` = earliest reset; dashboard red; tray red + optional desktop notification |
 | 401 on an account mid-selection | Mark `invalid` (UI warns), skip, try next |
 | 5xx / network error | Retry next account (≤2 extra attempts), then surface original error |
-| Stream breaks mid-flight | Pass error through (cannot retry safely); logged |
+| Stream breaks before its first content | Retry next account (nothing was sent to the client) |
+| Stream breaks after content | End with an error event in the client's format, so the client retries; logged |
 | Config password forgotten | Reset file (accounts lost) — documented; keys also live only there |
 | Core port busy | Bind fails → admin API reports → UI suggests port+1 |
 | Clock skew | Use upstream `resetsAt` as-is; never compute resets locally |
