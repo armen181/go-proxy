@@ -452,11 +452,7 @@ func TestDSHGatewayPerPCHasOwnOrigins(t *testing.T) {
 	base, _ := strconv.Atoi(strings.TrimPrefix(ln.Addr().String(), "127.0.0.1:"))
 	_ = ln.Close()
 	f.srv.SetDSHGateway(base)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		f.srv.ShutdownDSHGateways(ctx)
-	})
+	t.Cleanup(f.srv.CloseDSHGateways)
 	session := f.passwordLogin(t)
 	openURL := func(id string) string {
 		code, out := f.call(t, http.MethodPost, "/api/machines/"+id+"/dsh/open", session, nil)
@@ -487,14 +483,8 @@ func gatewayServer(t *testing.T, live *config.LiveConfig, base int, saved *int) 
 	srv := New(Options{Token: testToken, Live: live, Version: "test", DSHGatewayPerPC: true, DSHGatewayBind: "127.0.0.1",
 		Save: func() error { *saved++; return nil }})
 	srv.SetDSHGateway(base)
-	t.Cleanup(func() { stopGateways(srv) })
+	t.Cleanup(srv.CloseDSHGateways)
 	return srv
-}
-
-func stopGateways(srv *Server) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	srv.ShutdownDSHGateways(ctx)
 }
 
 func gatewayLive(ids ...string) *config.LiveConfig {
@@ -545,7 +535,7 @@ func TestDSHGatewayPortIsFixedPerPC(t *testing.T) {
 	if p1 == p2 || saved == 0 {
 		t.Fatalf("ports %d and %d, saved %d times; want two ports, saved", p1, p2, saved)
 	}
-	stopGateways(first)
+	first.CloseDSHGateways()
 
 	second := gatewayServer(t, live, base, &saved)
 	second.StartDSHGateways()
@@ -563,7 +553,7 @@ func TestDSHGatewayPortStaysReserved(t *testing.T) {
 	live, saved := gatewayLive("pc1", "pc2"), 0
 	srv := gatewayServer(t, live, freeBase(t), &saved)
 	p1 := mustGateway(t, srv, "pc1")
-	stopGateways(srv)
+	srv.CloseDSHGateways()
 	if got := mustGateway(t, srv, "pc2"); got == p1 {
 		t.Fatalf("pc2 got pc1's port %d", p1)
 	}
@@ -575,7 +565,7 @@ func TestDSHGatewayPortTakenByAnotherProgram(t *testing.T) {
 	live, saved := gatewayLive("pc1"), 0
 	srv := gatewayServer(t, live, freeBase(t), &saved)
 	p1 := mustGateway(t, srv, "pc1")
-	stopGateways(srv)
+	srv.CloseDSHGateways()
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p1)))
 	if err != nil {
 		t.Fatal(err)
@@ -597,7 +587,7 @@ func TestDSHGatewayClosesWithThePC(t *testing.T) {
 	f.srv.opts.DSHGatewayPerPC = true
 	f.srv.opts.DSHGatewayBind = "127.0.0.1"
 	f.srv.SetDSHGateway(freeBase(t))
-	t.Cleanup(func() { stopGateways(f.srv) })
+	t.Cleanup(f.srv.CloseDSHGateways)
 	port := mustGateway(t, f.srv, "pc1")
 	other := mustGateway(t, f.srv, "pc2")
 	if code, out := f.call(t, http.MethodGet, "/api/machines/pc1", testToken, nil); code != http.StatusOK || !strings.Contains(fmt.Sprint(out), fmt.Sprintf("dshGatewayPort:%d", port)) {

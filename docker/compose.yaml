@@ -17,6 +17,8 @@ services:
       target: core
     image: goproxy:local
     restart: unless-stopped
+    # Open requests may finish (10 s) and the VPN containers are removed.
+    stop_grace_period: 30s
     network_mode: host
     # Only /data (./data next to this file) is writable. /tmp is a tmpfs.
     read_only: true

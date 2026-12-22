@@ -18,7 +18,7 @@ func TestActiveRegistryTracksPhasesAndCancel(t *testing.T) {
 	if list := s.ActiveRequests(); len(list) != 1 || list[0].Phase != "preparing" || list[0].Model != "m" {
 		t.Fatalf("initial active = %+v", list)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 	tr.setCancel(cancel)
 	tr.update(func(a *ActiveRequest) {
 		a.Phase = "streaming"

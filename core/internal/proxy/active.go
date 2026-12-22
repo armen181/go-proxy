@@ -40,7 +40,7 @@ type activeEntry struct {
 	req         ActiveRequest
 	first, last time.Time // of the reply's tokens
 	outputChars int
-	cancel      context.CancelFunc
+	cancel      context.CancelCauseFunc
 }
 
 // snapshot adds the live token count, which is estimated from the text, and the
@@ -87,8 +87,8 @@ func (s *Server) activeBegin(rec *store.RequestRecord) *activeTrack {
 	return &activeTrack{s: s, id: id}
 }
 
-// setCancel lets the Now panel's Cancel action stop this request.
-func (t *activeTrack) setCancel(cancel context.CancelFunc) {
+// setCancel makes the request's context stoppable (CancelActive, CutRequests).
+func (t *activeTrack) setCancel(cancel context.CancelCauseFunc) {
 	if t == nil || cancel == nil {
 		return
 	}
@@ -218,14 +218,14 @@ func (s *Server) ActiveRequest(id string) (ActiveRequest, bool) {
 	return e.snapshot(), true
 }
 
-// CancelActive cancels the request's context so its upstream call / hold ends.
+// CancelActive ends one request for the Cancel action, in whatever phase it is.
 func (s *Server) CancelActive(id string) bool {
 	if s == nil || s.active == nil {
 		return false
 	}
 	s.active.mu.Lock()
 	e := s.active.byID[id]
-	var cancel context.CancelFunc
+	var cancel context.CancelCauseFunc
 	if e != nil {
 		cancel = e.cancel
 	}
@@ -233,8 +233,20 @@ func (s *Server) CancelActive(id string) bool {
 	if cancel == nil {
 		return false
 	}
-	cancel()
+	cancel(errCancelledInGoProxy)
 	return true
+}
+
+// CutRequests ends every open request, so that its client sends it again. It is
+// the last step of a shutdown.
+func (s *Server) CutRequests() {
+	s.active.mu.Lock()
+	defer s.active.mu.Unlock()
+	for _, e := range s.active.byID {
+		if e.cancel != nil {
+			e.cancel(errRestarting)
+		}
+	}
 }
 
 // activeUpdateByID is the registry-level update used by quotaWait.

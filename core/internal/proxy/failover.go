@@ -156,8 +156,8 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		case err == nil:
 			aw.finish()
 			s.modelServed(model)
-		case errors.Is(err, errClientLeft), errors.Is(err, errCancelledInGoProxy):
-			res.status = store.StatusClientLeft
+		case leftStatus(err) != 0:
+			res.status = leftStatus(err)
 		case aw.committed:
 			aw.abort(clientStreamProtocol(path), err)
 		default:

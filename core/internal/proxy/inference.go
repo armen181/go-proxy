@@ -244,7 +244,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	ctx, cancelReq := context.WithCancelCause(ctx)
 	defer cancelReq(nil)
-	active.setCancel(func() { cancelReq(errCancelledInGoProxy) })
+	active.setCancel(cancelReq)
 	hw := &holdableWriter{ResponseWriter: w, protocol: protocol}
 	w = hw
 
@@ -629,7 +629,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				continue
 			}
 			if ctx.Err() != nil {
-				status, finalErr = store.StatusClientLeft, leftError(ctx)
+				finalErr = leftError(ctx)
+				status = leftStatus(finalErr)
 				break
 			}
 			if qw.answerShutdown() {
@@ -647,9 +648,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		break
 	}
 	rec.PausedMS += qw.waitedMS()
-	if errors.Is(finalErr, errCancelledInGoProxy) {
-		writeCancelled(hw)
-	}
+	answerLeft(hw, finalErr)
 	rec.AccountID = accountID
 	// Record which provider group served the request (the picked account's
 	// owning group; "" when the request resolved through flat routing).

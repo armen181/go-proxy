@@ -166,7 +166,10 @@ type Server struct {
 	// sseSlots is the SSE subscriber semaphore (created on first use).
 	sseOnce  sync.Once
 	sseSlots chan struct{}
-	sessions *sessionStore
+	// eventsEnd is closed by EndEvents.
+	eventsEnd     chan struct{}
+	eventsEndOnce sync.Once
+	sessions      *sessionStore
 	// od tracks Open-Design "Sign in for usage" flows (od_login.go).
 	odOnce sync.Once
 	od     *odLogins
@@ -184,7 +187,7 @@ func New(opts Options) *Server {
 	if opts.Logger == nil {
 		opts.Logger = log.Default()
 	}
-	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore()}
+	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore(), eventsEnd: make(chan struct{})}
 	s.handler = netguard.Guard(gzipJSON(s.routes()), netguard.AllowLocal(s.allowedHosts))
 	// A new opencode sign-in is announced on the event bus (SSE) so the admin
 	// UI can offer to approve it.
@@ -609,6 +612,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.eventsEnd:
+			return
 		case <-tk.C:
 			_, _ = fmt.Fprintf(w, ": keepalive\n\n")
 			flusher.Flush()
@@ -621,6 +626,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+// EndEvents closes all event streams, which would otherwise keep the server
+// from shutting down. The web UI, the tray and the phone app connect again.
+func (s *Server) EndEvents() { s.eventsEndOnce.Do(func() { close(s.eventsEnd) }) }
 
 func sendSSE(w http.ResponseWriter, event string, payload any) {
 	data, err := json.Marshal(payload)

@@ -435,15 +435,26 @@ func (s *Store) pushRecent(rec RequestRecord) {
 	s.recentMu.Unlock()
 }
 
+// Flush writes the usage totals and the state that wait for their interval.
+func (s *Store) Flush() {
+	if s.Ledger != nil {
+		if err := s.Ledger.Flush(); err != nil {
+			log.Printf("store: usage ledger flush: %v", err)
+		}
+	}
+	if err := s.Hours.Flush(); err != nil {
+		log.Printf("store: usage hours flush: %v", err)
+	}
+	if err := s.flushStatePending(); err != nil {
+		log.Printf("store: state flush: %v", err)
+	}
+}
+
 // Close flushes the ledger and any pending state snapshot, then closes both
 // logs. Memory-held log records are not written; they are lost on restart by
 // design in low-write mode.
 func (s *Store) Close() error {
-	if s.Ledger != nil {
-		_ = s.Ledger.Flush()
-	}
-	_ = s.Hours.Flush()
-	_ = s.flushStatePending()
+	s.Flush()
 	_ = s.Log.Close()
 	return s.Bodies.Close()
 }

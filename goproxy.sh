@@ -424,8 +424,10 @@ cmd_stop() {
   fi
   echo "[goproxy] stopping (PID $pid)..."
   kill -TERM "$pid" 2>/dev/null || true
+  # The daemon lets open requests finish for 10 s and then stops its VPN
+  # containers, so it gets 30 s before it is killed.
   local i
-  for i in $(seq 1 20); do
+  for i in $(seq 1 60); do
     if ! kill -0 "$pid" 2>/dev/null; then
       break
     fi

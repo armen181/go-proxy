@@ -816,6 +816,20 @@ number is an estimate from the text (4 characters per token).
 A request is priced, and counted in the provider's usage window, at the time it
 was sent (`sentAt`), not at the time it arrived.
 
+## 4a5. What happens at a stop or restart
+
+1. GoProxy writes the usage totals and the state to disk.
+2. Requests that wait for peak hours or quota end with "GoProxy is restarting;
+   retry", which clients send again. Open web UI, tray and DSH pages are closed
+   and connect again by themselves.
+3. Answers that are being written may finish, for up to 10 seconds. What is still
+   open then ends with the same retry error (status 503 in the request log).
+4. GoProxy writes the totals and the state again and removes its VPN containers.
+
+`goproxy.sh stop` and `docker/compose.yaml` wait 30 seconds before they kill the
+daemon. A container started before this setting existed gets it at the next
+`docker/goproxy-docker.sh up`.
+
 ## 4b. Low-write mode and the daemon log
 
 Low-write mode keeps writes to the disk low, for an SD card or

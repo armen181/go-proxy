@@ -101,15 +101,22 @@ type dshPerPCListener struct {
 	ln     net.Listener
 }
 
-// ShutdownDSHGateways closes the per-PC DSH listeners.
-func (s *Server) ShutdownDSHGateways(ctx context.Context) {
+// close frees the port and ends the open pages. The listener is closed on its
+// own too: the server does not know it before Serve has started.
+func (l *dshPerPCListener) close() {
+	_ = l.server.Close()
+	_ = l.ln.Close()
+}
+
+// CloseDSHGateways closes the per-PC DSH listeners and their connections. An
+// open DSH page keeps a stream open and connects again, so nothing is awaited.
+func (s *Server) CloseDSHGateways() {
 	s.dshPerPCMu.Lock()
 	listeners := s.dshPerPC
 	s.dshPerPC = nil
 	s.dshPerPCMu.Unlock()
 	for _, l := range listeners {
-		_ = l.server.Shutdown(ctx)
-		_ = l.ln.Close()
+		l.close()
 	}
 }
 
@@ -266,7 +273,7 @@ func (s *Server) closeStaleDSHGateways() {
 	defer s.dshPerPCMu.Unlock()
 	for id, l := range s.dshPerPC {
 		if !known[id] {
-			_ = l.server.Close()
+			l.close()
 			delete(s.dshPerPC, id)
 		}
 	}

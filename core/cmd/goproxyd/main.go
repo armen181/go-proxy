@@ -717,6 +717,8 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	adminHTTP.RegisterOnShutdown(adminSrv.EndEvents)
+
 	errCh := make(chan error, 3)
 	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
 	go func() { errCh <- adminHTTP.Serve(adminLn) }()
@@ -778,17 +780,18 @@ func run() error {
 		}
 	}
 
-	// Held streams get a retryable error and in-flight requests drain for up to
-	// 10 s before connections are closed.
+	// Save first: if the daemon is killed while it drains, only the requests
+	// that end meanwhile are missing. Held streams get a retryable error at
+	// once, the others may finish.
+	save := func() {
+		saveState(st, reg, rtr)
+		st.Flush()
+	}
+	save()
 	proxySrv.BeginShutdown()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = proxyHTTP.Shutdown(shutdownCtx)
-	_ = adminHTTP.Shutdown(shutdownCtx)
-	adminSrv.ShutdownDSHGateways(shutdownCtx)
-	_ = proxyLn.Close()
-	_ = adminLn.Close()
-	saveState(st, reg, rtr)
+	adminSrv.CloseDSHGateways()
+	drain(drainTime, cutTime, proxySrv.CutRequests, proxyHTTP.Shutdown, adminHTTP.Shutdown)
+	save()
 	vpnMgr.Close()
 	dockerMgr.Close()
 	log.Printf("bye")
