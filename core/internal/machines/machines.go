@@ -128,6 +128,8 @@ type Service struct {
 
 	// grants is the temporary SSH access given to MCP keys.
 	grants *grantStore
+	// jobLocks lets one job start, or the jobs of a key end, at a time per PC.
+	jobLocks pcLocks
 
 	// tunnels are the SSH connections used for dsh web UIs (dshtunnel.go),
 	// guarded by mu.
@@ -619,7 +621,7 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 			return err
 		}
 	} else {
-		s.RevokeAccess("", id)
+		s.EndAccess("", id)
 	}
 	if err := s.dshRevoke(m); err != nil {
 		return err
@@ -666,6 +668,7 @@ func (s *Service) removeKey(ctx context.Context, m config.Machine) error {
 	if err := s.removeAllGrantLines(rctx, c, m.ID); err != nil {
 		return err
 	}
+	s.endJobsBeforeRemoval(rctx, c, m.ID)
 	res, err := c.Run(rctx, removeKeyScriptFor(line))
 	if err != nil {
 		return errors.New(failureText(rctx, err, "could not remove key"))

@@ -41,7 +41,7 @@ var errAccessEnded = errors.New("access ended")
 type grantStore struct {
 	mu      sync.Mutex
 	byID    map[string]mcpGrant
-	locks   map[string]*sync.Mutex
+	locks   pcLocks
 	cleaned map[string]bool
 	// retry is the pause between tries to reach a PC that is off.
 	retry time.Duration
@@ -49,7 +49,7 @@ type grantStore struct {
 
 func newGrantStore() *grantStore {
 	return &grantStore{
-		byID: map[string]mcpGrant{}, locks: map[string]*sync.Mutex{}, cleaned: map[string]bool{},
+		byID: map[string]mcpGrant{}, cleaned: map[string]bool{},
 		retry: time.Minute,
 	}
 }
@@ -142,15 +142,7 @@ func (s *Service) GrantAccess(ctx context.Context, id string, by Actor, publicKe
 // authorized_keys. Two changes at once could lose lines, and with them the
 // owner's own way in. It returns the unlock function.
 func (s *Service) lockKeys(machineID string) func() {
-	s.grants.mu.Lock()
-	l := s.grants.locks[machineID]
-	if l == nil {
-		l = &sync.Mutex{}
-		s.grants.locks[machineID] = l
-	}
-	s.grants.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	return s.grants.locks.lock(machineID)
 }
 
 // forgetEndedLocked stops tracking grants that have ended. Their lines go at
