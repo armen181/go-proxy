@@ -245,6 +245,12 @@ of the features built since 2026-12-15), `docs/releases/`, `CHANGELOG.md`,
   `GET /api/vpn/countries`, NordVPN API, cached a day). With a country set,
   no fallback to other countries; containers carry `goproxy.vpn.country` and
   are replaced when it changes.
+- A tunnel counts as connected only once `tun0` is up; until then its account
+  is "connecting" and gets no requests. A reconciler looks every 30 s and
+  replaces dead containers, waiting longer after each failure (30 s to 10 min).
+  Containers have no docker restart policy: docker would publish a new port that
+  GoProxy does not know. No docker call or wait may run under `m.mu`: every
+  proxied request takes that lock.
 - The NetNS code path is legacy.
 
 ### 4.8 Other
