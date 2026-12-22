@@ -117,11 +117,13 @@ type Server struct {
 	ocModels opencodeModelCache
 	// shrink keeps the shrunk screenshots (settings.shrinkImages) in memory.
 	shrink *imageshrink.Cache
-	// odSlots caps in-flight Open-Design requests per account and queues the
-	// rest briefly, so the membership concurrency limit is not hit (and
-	// mistaken for a quota limit).
-	odSlotsMu sync.Mutex
-	odSlots   map[string]chan struct{}
+	// odSlots caps in-flight Open-Design requests per account; requests above
+	// the cap wait here for a free account (concurrency.go).
+	odSlots slotPool
+	// limited holds the models whose accounts are all out of quota, as already
+	// announced (publishAllLimited).
+	limitedMu sync.Mutex
+	limited   map[string]bool
 	// shutdownCh is closed by BeginShutdown so held streams can end with a
 	// retryable error during graceful shutdown.
 	shutdownOnce sync.Once

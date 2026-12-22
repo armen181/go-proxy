@@ -48,6 +48,7 @@ type quotaWait struct {
 	stream, chatClient bool
 	model, routeModel  string
 	path               string
+	start              time.Time // when the request arrived
 	until              time.Time // the latest moment the request may still wait
 	waited             time.Duration
 	noticed            bool
@@ -61,8 +62,19 @@ type quotaWait struct {
 	activeID string
 }
 
-func (q *quotaWait) shutdownInterrupted() bool {
-	return q != nil && q.shutdown
+// answerShutdown tells the client of a wait that ended because GoProxy is
+// shutting down to repeat the request: as an event on a stream that already
+// started, else as a 503. It reports whether it did.
+func (q *quotaWait) answerShutdown() bool {
+	if q == nil || !q.shutdown {
+		return false
+	}
+	if q.hw.held {
+		writeShutdownStreamError(q.hw.ResponseWriter, clientStreamProtocol(q.path, q.chatClient))
+	} else {
+		writeShutdownRetry(q.hw)
+	}
+	return true
 }
 
 // newQuotaWait returns the request's quota wait, or nil when waiting is off.
@@ -74,7 +86,7 @@ func (s *Server) newQuotaWait(snap *config.Config, hw *holdableWriter, stream, c
 	if max <= 0 {
 		return nil
 	}
-	return &quotaWait{s: s, hw: hw, stream: stream, chatClient: chatClient, model: model, routeModel: routeModel, path: path, until: start.Add(max)}
+	return &quotaWait{s: s, hw: hw, stream: stream, chatClient: chatClient, model: model, routeModel: routeModel, path: path, start: start, until: start.Add(max)}
 }
 
 // waitedMS is the time spent waiting, for the request record (PausedMS, which
@@ -88,16 +100,49 @@ func (q *quotaWait) waitedMS() int64 {
 	return ms
 }
 
-// publishAllLimited tells the web UI and the desktop notifications that no
-// account could take a request.
-func (s *Server) publishAllLimited(model string, e *upstream.Error) {
-	if s.opts.Bus != nil {
-		s.opts.Bus.Publish(Event{
-			Type:    EventAllLimited,
-			Message: "all accounts limited: " + e.Message,
-			Request: &store.RequestRecord{Model: model},
-		})
+// waitLimit is when the wait ends at the latest. A request without streaming
+// has a client that sees nothing and leaves after 5 minutes, so everything it
+// waited for counts, from its start.
+func (q *quotaWait) waitLimit() time.Time {
+	if q.stream {
+		return q.until
 	}
+	return minTime(q.until, q.start.Add(quotaHoldMax))
+}
+
+// publishAllLimited tells the web UI and the notifications that no account can
+// take a request for the model: once, until an account serves the model again.
+// Accounts that are only busy with other requests are nothing to report.
+func (s *Server) publishAllLimited(model string, e *upstream.Error) {
+	if s.opts.Bus == nil || e.Cause == causeBusy {
+		return
+	}
+	s.limitedMu.Lock()
+	known := s.limited[model]
+	if s.limited == nil {
+		s.limited = map[string]bool{}
+	}
+	s.limited[model] = true
+	s.limitedMu.Unlock()
+	if known {
+		return
+	}
+	ev := Event{
+		Type:    EventAllLimited,
+		Message: "all accounts limited: " + e.Message,
+		Request: &store.RequestRecord{Model: model},
+	}
+	if e.RetryAfterSecs > 0 {
+		ev.Until = time.Now().Add(time.Duration(e.RetryAfterSecs) * time.Second)
+	}
+	s.opts.Bus.Publish(ev)
+}
+
+// modelServed ends the all-limited state of a model.
+func (s *Server) modelServed(model string) {
+	s.limitedMu.Lock()
+	delete(s.limited, model)
+	s.limitedMu.Unlock()
 }
 
 func quotaWaitFrom(ctx context.Context) *quotaWait {
@@ -132,13 +177,22 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 		return false
 	}
 	started := time.Now()
+	limit := q.waitLimit()
+	if started.After(limit) {
+		return false // several short waits (busy accounts) used the time up
+	}
+	q.s.publishAllLimited(q.model, e)
 	back := started.Add(time.Duration(e.RetryAfterSecs) * time.Second)
 	if q.activeID != "" {
 		q.s.activeUpdateByID(q.activeID, func(a *ActiveRequest) {
 			a.Phase = "quota_wait"
 			a.Since = started
 			a.Until = back
-			a.Detail = fmt.Sprintf("waiting for quota (%s) until %s", e.Cause, back.UTC().Format("15:04"))
+			a.Detail = "waiting for quota until " + back.UTC().Format("15:04") + " UTC"
+			if e.Cause == causeBusy {
+				a.Until = time.Time{}
+				a.Detail = "waiting for a free account"
+			}
 			a.CanResume = false
 			a.CanCancel = true
 		})
@@ -151,10 +205,7 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 		})
 	}
 	defer func() { q.waited += time.Since(started) }()
-	limit := q.until
-	if !q.stream {
-		limit = minTime(limit, started.Add(quotaHoldMax))
-	} else if !q.startStream(back) {
+	if q.stream && !q.startStream(back) {
 		return false
 	}
 	recheck := time.NewTicker(quotaRecheck)
@@ -166,12 +217,6 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 			return false
 		case <-q.s.ShutdownCh():
 			q.shutdown = true
-			if q.stream {
-				writeShutdownStreamError(q.hw.ResponseWriter, clientStreamProtocol(q.path, q.chatClient))
-				if f, ok := q.hw.ResponseWriter.(http.Flusher); ok {
-					f.Flush()
-				}
-			}
 			return false
 		case <-recheck.C:
 		}
@@ -236,15 +281,16 @@ func (q *quotaWait) keepAlive() bool {
 // wording follows the real cause: a concurrency limit is not an exhausted
 // quota.
 func quotaNotice(cause string, back, now time.Time) string {
+	if cause == causeBusy {
+		return "\u23f3 GoProxy: all accounts are busy with other requests (concurrency limit). " +
+			"This reply waits for a free one and then continues by itself \u2014 no need to type anything.\n\n"
+	}
 	at := back.Local().Format("15:04")
 	if back.Local().Format("2006-01-02") != now.Local().Format("2006-01-02") {
 		at = back.Local().Format("Mon 15:04")
 	}
 	what := "all accounts are out of quota"
-	switch cause {
-	case "concurrency_limit":
-		what = "all accounts are at their concurrency limit (busy with other requests)"
-	case "rate_limit":
+	if cause == causeRateLimit {
 		what = "all accounts are rate-limited"
 	}
 	return fmt.Sprintf("\u23f3 GoProxy: %s. The first one is free again at %s (%s UTC, in %s). "+

@@ -743,6 +743,16 @@ limit that resets later than that, for example a weekly window, is answered at
 once with the reset time. The kill switch never waits. The time a request waited
 is left out of the first-token time in Statistics and on the dashboard.
 
+The note in opencode names the real reason: out of quota, rate-limited, or busy.
+Busy means that every Open-Design account has 10 requests running, which is all
+the plan allows at once. GoProxy takes the first account that is free, waits up
+to 30 seconds for one, then asks other providers' accounts, and after that waits
+as above. A request without streaming gets `429` with `Retry-After: 5`. Being
+busy never benches an account and never raises the "all accounts limited" alert.
+
+That alert (web UI, desktop, phone) comes when the wait starts, once per model,
+and again only after an account has served the model in between.
+
 ## 4a2. When a provider's reply breaks off
 
 | What the client has seen so far | What GoProxy does |

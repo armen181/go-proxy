@@ -568,14 +568,14 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	for {
 		pick = s.opts.Router.PickForSession(routeModel, rec.SessionID)
 		if pick.AccountID == "" {
+			if pick.Error != nil {
+				s.nameLimitCause(pick.Error, model, s.opts.Router.Candidates(routeModel), false)
+			}
 			if pick.Error != nil && qw.wait(ctx, pick.Error) {
 				continue
 			}
 			rec.PausedMS += qw.waitedMS()
-			if qw.shutdownInterrupted() {
-				if !qw.stream {
-					writeShutdownRetry(hw)
-				}
+			if qw.answerShutdown() {
 				rec.Status = http.StatusServiceUnavailable
 				rec.Error = "shutdown: request interrupted; retry"
 				s.finish(*rec, start)
@@ -667,10 +667,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			if qw.wait(ctx, e) {
 				continue
 			}
-			if qw.shutdownInterrupted() {
-				if !qw.stream {
-					writeShutdownRetry(hw)
-				}
+			if qw.answerShutdown() {
 				rec.Status = http.StatusServiceUnavailable
 				rec.Error = "shutdown: request interrupted; retry"
 				s.finish(*rec, start)

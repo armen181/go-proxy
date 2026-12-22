@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -122,6 +123,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		switch {
 		case err == nil:
 			aw.finish()
+			s.modelServed(model)
 		case errors.Is(err, errClientLeft):
 		case aw.committed:
 			aw.abort(path, err)
@@ -136,9 +138,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// quota/rate limit: when the chain runs out, the client gets one clear
 	// "all accounts exhausted" error instead of a raw upstream limit body.
 	sawLimit := false
-	sawQuotaLimit := false
-	sawRateLimit := false
-	sawConcurrencyLimit := false
+	// busy records that all Open-Design accounts stayed at their concurrency
+	// cap; they are left alone for the rest of this pass.
+	busy := false
 	lastAcct := ""
 	// An account already benched anywhere in the chain counts: the chain is
 	// rotated so the router's pick leads, so a benched pinned account may
@@ -172,7 +174,8 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 	// re-checked against the live registry here.
 	hasMore := func(i int) bool {
 		for _, id := range candidates[i+1:] {
-			if a, ok := s.opts.Accounts.Get(id); ok && eligibleForFailover(a, time.Now()) && canServe(a) && !overBudget(a.Provider) {
+			if a, ok := s.opts.Accounts.Get(id); ok && eligibleForFailover(a, time.Now()) && canServe(a) && !overBudget(a.Provider) &&
+				!(busy && a.Provider == config.ProviderOpenDesign) {
 				return true
 			}
 		}
@@ -253,16 +256,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 
 	exhausted := func() (int, string, error, store.Tokens) {
 		e := s.opts.Router.ExhaustedError(model, candidates)
-		if !sawQuotaLimit && sawConcurrencyLimit && !sawRateLimit {
-			e.Cause = "concurrency_limit"
-			if i := strings.Index(e.Message, " Next available:"); i >= 0 {
-				e.Message = fmt.Sprintf("All accounts for %q are busy (concurrency limit).", model) + e.Message[i:]
-			} else {
-				e.Message = fmt.Sprintf("All accounts for %q are busy (concurrency limit).", model)
-			}
-		} else if !sawQuotaLimit && sawRateLimit && !sawConcurrencyLimit {
-			e.Cause = "rate_limit"
-		}
+		s.nameLimitCause(e, model, candidates, busy)
 		if q := quotaWaitFrom(ctx); q.mayWait(e) {
 			q.pending = e
 			return e.StatusCode, lastAcct, errQuotaWait, store.Tokens{}
@@ -272,7 +266,13 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		return e.StatusCode, lastAcct, e, store.Tokens{}
 	}
 
-	for i, acctID := range candidates {
+	candidates = slices.Clone(candidates)
+	// free returns the concurrency slot of the account asked last.
+	free := func() {}
+	defer func() { free() }()
+	for i := 0; i < len(candidates); i++ {
+		acctID := candidates[i]
+		free()
 		// The client went away (cancel or disconnect): nothing left to
 		// deliver, so no further account is tried and nothing is written.
 		if ctx.Err() != nil {
@@ -291,8 +291,37 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			}
 			continue
 		}
-		if !canServe(acct) || overBudget(acct.Provider) {
+		if !canServe(acct) || overBudget(acct.Provider) || (busy && acct.Provider == config.ProviderOpenDesign) {
 			continue
+		}
+		if acct.Provider == config.ProviderOpenDesign {
+			// Any idle account of the provider will do: the first one that is
+			// free moves to this place in the chain.
+			var ids []string
+			for _, id := range candidates[i:] {
+				if a, ok := s.opts.Accounts.Get(id); ok && a.Provider == acct.Provider && eligibleForFailover(a, time.Now()) {
+					ids = append(ids, id)
+				}
+			}
+			id, release, err := s.odSlots.take(ctx, ids, openDesignQueueWait)
+			if ctx.Err() != nil {
+				if release != nil {
+					release()
+				}
+				return clientCanceled(acctID)
+			}
+			if err != nil {
+				s.logf("%d Open-Design accounts stayed busy for %s", len(ids), openDesignQueueWait)
+				busy, sawLimit = true, true
+				continue
+			}
+			free = release
+			if id != acctID {
+				j := slices.Index(candidates, id)
+				candidates = slices.Insert(slices.Delete(candidates, j, j+1), i, id)
+				acctID = id
+				acct, _ = s.opts.Accounts.Get(id)
+			}
 		}
 		lastAcct = acctID
 		useSuccess := func(resp *http.Response, acctID string, acct *accounts.Account) (int, string, error, store.Tokens, bool) {
@@ -365,17 +394,6 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				writeMalformedBody(w, err)
 				return http.StatusBadRequest, acctID, err, store.Tokens{}
 			}
-			// Local Open-Design concurrency queue timed out: try the next
-			// account; not an upstream failure (no bench).
-			if errors.Is(err, ErrConcurrencyBusy) {
-				s.logf("account %s: %s", acctID, err.Error())
-				lastErr = err
-				if hasMore(i) {
-					continue
-				}
-				writeBadGateway(w, err)
-				return http.StatusBadGateway, acctID, err, store.Tokens{}
-			}
 			// Tunnel down: fail closed on this account and move on. It is not
 			// a transport retry, so the class-retry budget is untouched.
 			if errors.Is(err, errEgressUnavailable) {
@@ -419,7 +437,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			if repaired, action, ok := backendFor(acct.Provider).Repair(sendBody, errBody); ok {
 				s.logf("open-design reasoning effort repair for %s: %s (retrying once)", model, action)
 				sent = time.Now()
-				if resp2, err2 := s.forwardWithTransportRetry(ctx, &acct, repaired, path, method, style); err2 == nil {
+				if resp2, err2 := s.forwardWithTransportRetry(ctx, &acct, repaired, path, method, acctStyle); err2 == nil {
 					resp = resp2
 					if resp.StatusCode < 400 {
 						status, aid, err, tok, retry := useSuccess(resp, acctID, &acct)
@@ -490,16 +508,12 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			reason := "rate limited"
 			var limitName quota.WindowName
 			if kind == upstream.LimitQuota {
-				sawQuotaLimit = true
 				reason = "quota exhausted"
 				if name, named := limitWindowFor(uerr); named {
 					limitName = name
 				}
 			} else if upstream.IsConcurrencyLimit(uerr) {
-				sawConcurrencyLimit = true
 				reason = "concurrency limit"
-			} else {
-				sawRateLimit = true
 			}
 			s.opts.Accounts.MarkBenched(acctID, until, limitName, reason)
 			s.logf("account %s %s (HTTP %d): benched until %s, failing over", acctID, reason, resp.StatusCode, until.UTC().Format(time.RFC3339))
@@ -743,28 +757,7 @@ func (s *Server) doForwardMethod(ctx context.Context, acct *accounts.Account, bo
 	if err != nil {
 		return nil, err
 	}
-	var release func()
-	if acct.Provider == config.ProviderOpenDesign {
-		release, err = s.acquireOpenDesignSlot(ctx, acct.ID)
-		if err != nil {
-			return nil, err
-		}
-	}
-	resp, err := s.send(req, acct)
-	if err != nil {
-		if release != nil {
-			release()
-		}
-		return nil, err
-	}
-	if release != nil {
-		if resp.Body != nil {
-			resp.Body = &releaseReadCloser{ReadCloser: resp.Body, release: release}
-		} else {
-			release()
-		}
-	}
-	return resp, nil
+	return s.send(req, acct)
 }
 
 // limitWindowFor returns the quota window a usage-limit error is attributed

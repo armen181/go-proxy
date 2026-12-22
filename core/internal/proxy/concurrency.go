@@ -3,9 +3,10 @@ package proxy
 import (
 	"context"
 	"errors"
-	"io"
 	"sync"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
 // Open-Design's Go membership allows 10 concurrent streaming requests per
@@ -18,67 +19,100 @@ var (
 	openDesignQueueWait      = 30 * time.Second
 )
 
-// ErrConcurrencyBusy is returned when an account stayed at its local
-// concurrency cap for the whole queue wait.
-var ErrConcurrencyBusy = errors.New("the account is at its concurrency limit; the queue wait timed out")
+// errAllBusy is returned when every account a request may use stayed at its
+// local concurrency cap for the whole queue wait.
+var errAllBusy = errors.New("all accounts are at their concurrency limit")
 
-func (s *Server) odSlot(accountID string) chan struct{} {
-	s.odSlotsMu.Lock()
-	defer s.odSlotsMu.Unlock()
-	if s.odSlots == nil {
-		s.odSlots = map[string]chan struct{}{}
-	}
-	ch := s.odSlots[accountID]
-	if ch == nil {
-		ch = make(chan struct{}, openDesignConcurrencyCap)
-		s.odSlots[accountID] = ch
-	}
-	return ch
+// busyRetryAfter is the Retry-After of a request that found every account
+// busy. A slot can be free at any moment, unlike a limit with a reset time.
+const busyRetryAfter = 5
+
+// slotPool counts the requests in flight per account.
+type slotPool struct {
+	mu    sync.Mutex
+	inUse map[string]int
+	freed chan struct{} // closed when a slot is returned; nil when nobody waits
 }
 
-// acquire waits for one Open-Design in-flight slot for the account. The
-// returned release is idempotent and must be called when the response body
-// finishes (or the attempt fails).
-func (s *Server) acquireOpenDesignSlot(ctx context.Context, accountID string) (func(), error) {
-	ch := s.odSlot(accountID)
-	select {
-	case ch <- struct{}{}:
-	default:
-		timer := time.NewTimer(openDesignQueueWait)
-		defer timer.Stop()
+// take gets a slot of the first account in ids that has one free. When all are
+// busy it waits, for at most wait, until any of them has. The returned release
+// must be called when the request is over; calling it again does nothing.
+func (p *slotPool) take(ctx context.Context, ids []string, wait time.Duration) (id string, release func(), err error) {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		p.mu.Lock()
+		for _, id := range ids {
+			if p.inUse[id] < openDesignConcurrencyCap {
+				if p.inUse == nil {
+					p.inUse = map[string]int{}
+				}
+				p.inUse[id]++
+				p.mu.Unlock()
+				return id, sync.OnceFunc(func() { p.free(id) }), nil
+			}
+		}
+		if p.freed == nil {
+			p.freed = make(chan struct{})
+		}
+		freed := p.freed
+		p.mu.Unlock()
 		select {
-		case ch <- struct{}{}:
+		case <-freed:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return "", nil, ctx.Err()
 		case <-timer.C:
-			return nil, ErrConcurrencyBusy
+			return "", nil, errAllBusy
 		}
 	}
-	var once sync.Once
-	return func() { once.Do(func() { <-ch }) }, nil
 }
 
-// releaseReadCloser returns the concurrency slot when the response body is
-// closed or finishes, whichever comes first.
-type releaseReadCloser struct {
-	io.ReadCloser
-	release func()
-	once    sync.Once
-}
-
-func (r *releaseReadCloser) Done() {
-	r.once.Do(r.release)
-}
-
-func (r *releaseReadCloser) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
-	if err != nil {
-		r.Done()
+func (p *slotPool) free(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inUse[id]--; p.inUse[id] <= 0 {
+		delete(p.inUse, id)
 	}
-	return n, err
+	if p.freed != nil {
+		close(p.freed)
+		p.freed = nil
+	}
 }
 
-func (r *releaseReadCloser) Close() error {
-	r.Done()
-	return r.ReadCloser.Close()
+// Causes of an all-accounts-limited error, for the wording of the wait notice.
+// The empty cause is an exhausted quota.
+const (
+	causeBusy      = "concurrency_limit"
+	causeRateLimit = "rate_limit"
+)
+
+// nameLimitCause fills in why the model's accounts cannot take a request, from
+// the reasons they are benched for. busy means that accounts are free of
+// limits but all at their concurrency cap: a slot can be free any moment.
+func (s *Server) nameLimitCause(e *upstream.Error, model string, candidates []string, busy bool) {
+	if busy {
+		e.Cause = causeBusy
+		e.RetryAfterSecs = busyRetryAfter
+		e.Message = "All accounts for \"" + model + "\" are busy with other requests (concurrency limit). Try again in a few seconds."
+		return
+	}
+	cause, benched := "", 0
+	for _, id := range candidates {
+		a, ok := s.opts.Accounts.Get(id)
+		if !ok || !a.Enabled || a.Invalid || !time.Now().Before(a.CooldownUntil) {
+			continue
+		}
+		c := ""
+		switch a.CooldownReason {
+		case "concurrency limit":
+			c = causeBusy
+		case "rate limited":
+			c = causeRateLimit
+		}
+		if benched++; benched > 1 && c != cause {
+			return // mixed reasons keep the general wording
+		}
+		cause = c
+	}
+	e.Cause = cause
 }
