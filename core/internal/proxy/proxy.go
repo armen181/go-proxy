@@ -633,18 +633,26 @@ func (s *Server) handleInference(style upstream.AuthStyle, _ bool) http.HandlerF
 // model id (provider-scoped, used for routing so opencode and commandcode
 // resolve to different accounts) and the normalized body for forwarding.
 func extractModel(body []byte) (original string, normalized string, out []byte) {
+	original, normalized, out, _ = extractModelInfo(body)
+	return original, normalized, out
+}
+
+// extractModelInfo is extractModel plus the request's stream flag, read from
+// the same envelope parse so the body is not unmarshalled again per stage.
+func extractModelInfo(body []byte) (original string, normalized string, out []byte, stream bool) {
 	env, err := parseEnvelope(body)
 	if err != nil {
-		return "", "", body
+		return "", "", body, false
 	}
+	stream = env.Stream
 	original = env.Model
 	normalized = normalizeModel(original)
 	if normalized != original {
 		if err := env.Set("model", normalized); err == nil {
-			return original, normalized, env.Bytes()
+			return original, normalized, env.Bytes(), stream
 		}
 	}
-	return original, normalized, body
+	return original, normalized, body, stream
 }
 
 // normalizeModel strips known provider prefixes from the model id.

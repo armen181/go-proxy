@@ -72,7 +72,7 @@ const retryClassMax = 2
 // (inference is POST; /v1/usage is GET; replays reuse the captured method).
 // When the response was successful, *sentAt (if non-nil) is set to the time
 // the winning upstream attempt was sent, after any peak or quota hold.
-func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind, sentAt *time.Time) (int, string, error, store.Tokens) {
+func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind, streaming bool, sentAt *time.Time) (int, string, error, store.Tokens) {
 	var lastErr error
 	// classFails counts 5xx / network failures per provider for this request.
 	classFails := map[config.ProviderKind]int{}
@@ -106,7 +106,6 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			resp.Body = newStallReadCloser(resp.Body, upstreamStreamStall)
 		}
 		aw := newAttemptWriter(w)
-		streaming := requestIsStreaming(body)
 		// A responses→chat auto-translation must be undone downstream: the
 		// client speaks responses and cannot parse a chat reply. Opencode
 		// accounts convert directly; Command Code accounts go through the

@@ -48,7 +48,7 @@ func TestForwardRetryReportsSendTime(t *testing.T) {
 	rec := httptest.NewRecorder()
 	status, _, err, _ := h.srv.forwardWithRetryMethod(context.Background(), rec, []byte(chatReq),
 		"/v1/chat/completions", http.MethodPost, upstream.AuthBearer,
-		[]string{"od1"}, "deepseek-v4.1-flash", false, false, config.ProviderOpenDesign, &sentAt)
+		[]string{"od1"}, "deepseek-v4.1-flash", false, false, config.ProviderOpenDesign, false, &sentAt)
 	if status != 200 || err != nil {
 		t.Fatalf("forward: status=%d err=%v", status, err)
 	}

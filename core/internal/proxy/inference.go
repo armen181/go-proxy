@@ -90,7 +90,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		start = time.Now()
 		rec.Time = start.UTC()
 	}
-	routeModel, model, body := extractModel(body)
+	routeModel, model, body, stream := extractModelInfo(body)
 	rec.Model = model
 	var sentAt time.Time
 	// Cache guard: identify the session and fingerprint the history as the
@@ -106,7 +106,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	if sc != nil {
 		rec.SessionID, rec.ParentSessionID = sc.id, sc.parent
 	}
-	rec.Stream = requestIsStreaming(body)
+	rec.Stream = stream
 	var guard *cacheGuardTurn
 	// Title requests carry the session id but different messages; they
 	// would reset the cache guard's turn-to-turn comparison.
@@ -233,7 +233,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// off-peak. The request is held just under opencode's header timeout,
 	// then answered 429 + Retry-After; opencode retries by itself. If the
 	// window ends during the hold, the request simply goes through.
-	if paused, end := s.peakPaused(sc, model, time.Now()); paused && requestIsStreaming(body) {
+	if paused, end := s.peakPaused(sc, model, time.Now()); paused && rec.Stream {
 		// Streaming (opencode's main requests): hold the connection open
 		// until the pause ends, then forward on the same response.
 		chatClient := (path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat
@@ -438,7 +438,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	_, peakHeld := w.(*committedSSE)
 	hw := &holdableWriter{ResponseWriter: w, held: peakHeld}
 	w = hw
-	qw := s.newQuotaWait(snap, hw, requestIsStreaming(body),
+	qw := s.newQuotaWait(snap, hw, rec.Stream,
 		(path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat, model, routeModel, path, start)
 	if qw != nil {
 		ctx = context.WithValue(ctx, quotaWaitKey{}, qw)
@@ -506,7 +506,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 		rec.BestEffort = pick.BestEffort
 		var sendAt time.Time
-		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel), &sendAt)
+		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel), rec.Stream, &sendAt)
 		if !sendAt.IsZero() {
 			sentAt = sendAt
 		}
