@@ -28,6 +28,32 @@
   --rail-grad: linear-gradient(180deg, #0F172A 0%, #1E293B 100%);
 }
 
+/* Dark theme (data-theme is set from localStorage or prefers-color-scheme). */
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0B1220;
+  --surface: #131C2E;
+  --surface-2: #1B2740;
+  --border: #2A3854;
+  --primary: #64B5F6;
+  --primary-soft: #17263E;
+  --text: #E6EDF7;
+  --muted: #93A4BE;
+  --green: #66BB6A;
+  --amber: #FFB74D;
+  --red: #EF6C6C;
+  --blueGrey: #90A4AE;
+  --indigo: #9FA8DA;
+  --teal: #4DB6AC;
+  --deepPurple: #B39DDB;
+  --shadow: 0 1px 3px rgba(0, 0, 0, .45);
+  --shadow-lift: 0 4px 14px rgba(0, 0, 0, .55);
+  --rail-grad: linear-gradient(180deg, #070C16 0%, #111A2E 100%);
+}
+html[data-theme="dark"] .btn-primary:hover { background: #7CC0F8; }
+html[data-theme="dark"] .btn-primary { color: #06111F; }
+html[data-theme="dark"] img, html[data-theme="dark"] .login-logo { filter: none; }
+
 * { box-sizing: border-box; }
 
 html, body { height: 100%; }

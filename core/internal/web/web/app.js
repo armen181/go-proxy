@@ -434,6 +434,37 @@
   }
 
   // ------------------------------------------------------------------
+  // Theme: system preference by default, with a Light/Dark/System toggle in
+  // Settings (localStorage key goproxy.theme).
+  // ------------------------------------------------------------------
+  function applyTheme() {
+    var pref = 'system';
+    try { pref = localStorage.getItem('goproxy.theme') || 'system'; } catch (e) {}
+    if (pref !== 'light' && pref !== 'dark') pref = 'system';
+    var dark = pref === 'dark';
+    if (pref === 'system' && window.matchMedia) {
+      dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    }
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', dark ? '#0B1220' : '#1565C0');
+    var sel = document.getElementById('set-theme');
+    if (sel && sel.value !== pref) sel.value = pref;
+    return pref;
+  }
+  applyTheme();
+  if (window.matchMedia) {
+    var themeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    var onSystemTheme = function () {
+      var pref = 'system';
+      try { pref = localStorage.getItem('goproxy.theme') || 'system'; } catch (e) {}
+      if (pref === 'system') applyTheme();
+    };
+    if (themeQuery.addEventListener) themeQuery.addEventListener('change', onSystemTheme);
+    else if (themeQuery.addListener) themeQuery.addListener(onSystemTheme);
+  }
+
+  // ------------------------------------------------------------------
   // Boot
   // ------------------------------------------------------------------
   function boot() {
@@ -6631,6 +6662,18 @@
       '<div class="mono-hint" id="set-baseurl-hint">&quot;baseURL&quot;: &quot;http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '&quot;' +
       '<button class="icon-btn mono-copy" data-copy="http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '" title="Copy base URL" aria-label="Copy base URL">' + icon('copy', 14) + '</button></div>');
 
+    // Appearance: System / Light / Dark (localStorage, applied immediately).
+    var themePref = 'system';
+    try { themePref = localStorage.getItem('goproxy.theme') || 'system'; } catch (e) {}
+    html += settingsCard('Appearance', 'eye',
+      '<div class="setting-row"><div class="setting-label">Theme' +
+      '<span class="setting-sub">Follow the system theme or force Light / Dark on this browser.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-theme">' +
+      '<option value="system"' + (themePref === 'system' ? ' selected' : '') + '>System</option>' +
+      '<option value="light"' + (themePref === 'light' ? ' selected' : '') + '>Light</option>' +
+      '<option value="dark"' + (themePref === 'dark' ? ' selected' : '') + '>Dark</option>' +
+      '</select></div></div></div>');
+
     // Screenshots (Connection group on phones): shrink images before they are
     // sent. settings.shrinkImages: "" off, "medium" 1024 px, "small" 768 px.
     var shrinkMode = (s.shrinkImages === 'medium' || s.shrinkImages === 'small') ? s.shrinkImages : '';
@@ -7942,6 +7985,13 @@
         reader.readAsText(file);
       });
     }
+
+    // --- theme toggle ---
+    var themeSel = $('#set-theme');
+    if (themeSel) themeSel.addEventListener('change', function () {
+      try { localStorage.setItem('goproxy.theme', themeSel.value); } catch (e) {}
+      applyTheme();
+    });
 
     // --- one-click config encryption ---
     var encBtn = $('#set-encrypt-config');
