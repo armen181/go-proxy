@@ -154,6 +154,14 @@
     return fmtMoney((p / 100) * allow) + '/' + fmtMoney(allow);
   }
 
+  // fmtDateTime: "2026-12-23 00:07", all of it in local time; em-dash for none.
+  function fmtDateTime(iso) {
+    var d = new Date(iso || NaN);
+    if (isNaN(d.getTime()) || d.getFullYear() < 1971) return '\u2014';
+    var p = function (x) { return (x < 10 ? '0' : '') + x; };
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
   // fmtSpeed: "68 tok/s", "3.5 tok/s", em-dash when it was not measured. GoProxy
   // measures it (output tokens from the first to the last token); nothing here
   // divides by a request's whole time.
@@ -180,6 +188,7 @@
   }
 
   window.FMT = {
+    dateTime: fmtDateTime,
     speed: fmtSpeed,
     firstToken: fmtFirstToken,
     reply: fmtReply,

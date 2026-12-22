@@ -6350,12 +6350,7 @@
     });
   }
 
-  function fmtDateTime(iso) {
-    if (!iso) return '\u2014';
-    var d = new Date(iso);
-    if (isNaN(d.getTime()) || d.getTime() === 0) return '\u2014';
-    return d.toISOString().slice(0, 10) + ' ' + fmtPad2(d.getHours()) + ':' + fmtPad2(d.getMinutes());
-  }
+  function fmtDateTime(iso) { return FMT.dateTime(iso); }
   function fmtPad2(x) { return (x < 10 ? '0' : '') + x; }
 
   // openAddUserDialog: name + monthly budget → POST → one-time token dialog.

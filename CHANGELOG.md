@@ -24,6 +24,7 @@ full record.
 - Prometheus counters no longer go down while GoProxy runs. They start at 0 with GoProxy.
 - The request log finds accounts, users and sessions by name.
 - Dark mode: readable tags, links, buttons and charts. On a phone, all settings cards are under their headings.
+- Dates in the web UI (phone tokens, users, MCP keys) showed the day in UTC with the local time, so a wrong day around midnight.
 - New in Settings: **Self-check** says in plain words what is wrong (files other users can read, a full disk, a wrong clock, a refused key, a VPN that is down, a forgotten phone token, a Remote PC in trouble) and where to put it right. **History of changes** lists who changed what and when, with failed logins; names only, never values.
 - Cancel (the "Now" list) ends a request properly: opencode, Claude Code and Codex show "This request was cancelled in GoProxy" and do not send it again. Before, the client got an empty answer, a cut stream or an "out of quota" error with a wait, and tried again.
 - Requests you stop yourself no longer count as failed in Statistics.

@@ -287,7 +287,7 @@
     var w = opts.width || 640, h = opts.height || 220;
     var layers = opts.layers || [];
     var fmt = opts.format || function (v) { return String(v); };
-    var tfmt = opts.timeFormat || function (d) { return d.toISOString().slice(11, 16); };
+    var tfmt = opts.timeFormat || function (d) { return d.toTimeString().slice(0, 5); };
     var bucketMs = opts.bucketMs || 0;
     var padL = 52, padR = 10, padT = 10, padB = 24;
     var innerW = Math.max(1, w - padL - padR), innerH = Math.max(1, h - padT - padB);

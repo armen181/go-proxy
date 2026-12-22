@@ -83,3 +83,18 @@ test('the speed of a reply comes from GoProxy, and is a dash when it was not mea
   assert.strictEqual(FMT.reply({ status: 502, speedTps: 10, firstTokenMs: 5 }), '')
   assert.strictEqual(FMT.reply({}), '')
 })
+
+test('date and time are both local', () => {
+  const tz = process.env.TZ
+  process.env.TZ = 'Asia/Tokyo' // 9 hours ahead: just after midnight is still the day before in UTC
+  try {
+    assert.strictEqual(FMT.dateTime('2026-12-22T15:07:00Z'), '2026-12-23 00:07')
+    assert.strictEqual(FMT.dateTime('2026-12-31T23:30:00Z'), '2027-01-01 08:30')
+    assert.strictEqual(FMT.dateTime('0001-01-01T00:00:00Z'), '\u2014')
+    assert.strictEqual(FMT.dateTime(''), '\u2014')
+    assert.strictEqual(FMT.dateTime('nonsense'), '\u2014')
+  } finally {
+    if (tz === undefined) delete process.env.TZ
+    else process.env.TZ = tz
+  }
+})
