@@ -192,3 +192,31 @@ func (s *Server) handleAgingPurge(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- backup / export / import ---
+
+// handleEncryptConfig implements POST /api/actions/encrypt-config: encrypts
+// config.json with a generated password (stored in config-password for
+// goproxy.sh) and keeps a plaintext backup. Needs a recent admin password.
+func (s *Server) handleEncryptConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireRecentPassword(w, r, "") {
+		return
+	}
+	if s.opts.EncryptConfig == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "config encryption is not available in this build"})
+		return
+	}
+	if s.opts.ConfigEncrypted != nil && s.opts.ConfigEncrypted() {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "already": true})
+		return
+	}
+	path, err := s.opts.EncryptConfig()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "passwordFile": path})
+}

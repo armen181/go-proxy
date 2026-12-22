@@ -117,12 +117,14 @@ More in [`docs/docker.md`](docs/docker.md), also how to build the image yourself
 ## First sign-in
 
 1. Open `http://127.0.0.1:4881/`.
-2. On the first start GoProxy makes a random password and writes it to
-   `admin-credentials.json` in the data folder (mode 0600). Sign in with it. You
-   must then choose a new password.
+2. On the first start GoProxy makes a random password and writes it once to
+   `admin-initial-password.txt` in the data folder (mode 0600); only its hash is
+   stored in `admin-credentials.json`. Sign in with it and choose a new password
+   (the initial-password file is then removed).
 3. Go to **Accounts** and add an account. Each account has a provider, a key and
-   an on/off switch. Keys are stored encrypted when you set a config password
-   (see `SECURITY.md`).
+   an on/off switch. Use **Settings → Config encryption → Encrypt config** (or
+   `./goproxy.sh encrypt`) to encrypt `config.json`; keys are then encrypted at
+   rest (see `SECURITY.md`).
 
 Five wrong passwords in 15 minutes lock the sign-in for 15 minutes.
 

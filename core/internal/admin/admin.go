@@ -129,6 +129,13 @@ type Options struct {
 	// PC's session. DSHGatewayBind is the address those listeners bind.
 	DSHGatewayPerPC bool
 	DSHGatewayBind  string
+	// LiveWarnings are dynamic startup/settings warnings (plaintext config,
+	// initial admin password file) shown in /api/state and the Settings card.
+	LiveWarnings func() []string
+	// ConfigEncrypted reports whether config.json is encrypted, and
+	// EncryptConfig performs the one-click migration to an encrypted config.
+	ConfigEncrypted func() bool
+	EncryptConfig   func() (string, error)
 }
 
 // Server is the admin HTTP server.
@@ -338,6 +345,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/actions/clear-errors", s.auth(s.handleClearErrors))
 	mux.HandleFunc("/api/actions/resume", s.auth(s.handleResume))
 	mux.HandleFunc("/api/actions/aging/purge", s.auth(s.handleAgingPurge))
+	mux.HandleFunc("/api/actions/encrypt-config", s.authWeb(s.handleEncryptConfig))
 	mux.HandleFunc("/api/export/config", s.auth(s.handleExportConfig))
 	// Importing replaces accounts, users and the admin login: a device token
 	// must not be able to plant its own.

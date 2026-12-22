@@ -117,6 +117,7 @@ settings.bodiesRetentionHours
 settings.captureBodies
 settings.captureResponses
 settings.compactAtTokens
+settings.configEncrypted
 settings.lowWrite
 settings.lowWrite.enabled
 settings.lowWrite.memoryMB

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/argon2"
@@ -104,10 +105,14 @@ func TestEnsureAdminAuthCreatesFileAndHash(t *testing.T) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		t.Fatalf("credentials file invalid JSON: %v", err)
 	}
-	if f.Password == "" {
-		t.Fatalf("generated password is empty")
+	if f.Password != "" {
+		t.Fatalf("credentials file stores a plaintext password")
 	}
-	if !VerifyPassword(f.Password, cfg.AdminAuth.PasswordHash, cfg.AdminAuth.Salt) {
+	pw, err := os.ReadFile(dir + "/" + AdminInitialPasswordFile)
+	if err != nil {
+		t.Fatalf("initial password file: %v", err)
+	}
+	if !VerifyPassword(strings.TrimSpace(string(pw)), cfg.AdminAuth.PasswordHash, cfg.AdminAuth.Salt) {
 		t.Fatalf("file password does not verify against the hash")
 	}
 	if err := cfg.Validate(); err != nil {

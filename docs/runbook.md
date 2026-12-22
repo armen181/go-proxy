@@ -67,9 +67,17 @@ Recommended, through the helper script (it reads secrets from files, never argv)
 
 `goproxy.sh run` is the foreground entry point used by the systemd unit. It
 never builds: run `./goproxy.sh build` after a code change, then restart the
-service. `./goproxy.sh install` copies the built daemon to `~/.local/bin/goproxyd`
+service. `./goproxy.sh encrypt` creates `config-password` (0600); the next
+start/restart migrates a plaintext `config.json` to encrypted and keeps the old
+file as `config.json.bak`. The same one-click action is in **Settings → Config
+encryption** (it needs a recent admin password and writes the same file).
+`./goproxy.sh install` copies the built daemon to `~/.local/bin/goproxyd`
 and keeps the previous five binaries as `goproxyd.1` … `goproxyd.5`.
 A reference unit is in `packaging/systemd/goproxy.service`.
+
+The web UI login is stored hash-only in `admin-credentials.json`; on first start
+the generated password is in `admin-initial-password.txt` (mode 0600) until the
+first password change removes it.
 
 The daemon log (`<data-dir>/goproxyd.log`) is rotated on start at 10 MB, keeping
 `.log.1` … `.log.5` (override the size with `GOPROXY_LOG_MAX_BYTES`). The

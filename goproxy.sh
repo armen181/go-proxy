@@ -48,6 +48,7 @@ DEF_DATA_DIR="${GOPROXY_DATA_DIR:-$HOME/.config/goproxy}"
 PID_FILE="$DEF_DATA_DIR/goproxyd.pid"
 LOG_FILE="$DEF_DATA_DIR/goproxyd.log"
 TOKEN_FILE="$DEF_DATA_DIR/admin-token"
+CONFIG_PASSWORD_FILE="$DEF_DATA_DIR/config-password"
 # Optional Open Design control-plane key written by scripts/open-design-login.sh.
 OD_CONTROL_KEY_FILE="$DEF_DATA_DIR/open-design-control-key"
 # The tray is its own program. It talks to any GoProxy over HTTP and reads a
@@ -182,6 +183,28 @@ daemon_secret_args() {
     tighten_secret_file "$OD_CONTROL_KEY_FILE"
     SECRET_ARGS+=(--open-design-control-api-key-file "$OD_CONTROL_KEY_FILE")
   fi
+  if [[ -z "${GOPROXY_PASSWORD:-}" && -f "$CONFIG_PASSWORD_FILE" ]]; then
+    tighten_secret_file "$CONFIG_PASSWORD_FILE"
+    SECRET_ARGS+=(--password-file "$CONFIG_PASSWORD_FILE")
+  fi
+}
+
+# cmd_encrypt creates the config encryption password file (0600). The daemon
+# migrates the plaintext config on the next start/restart, keeping a backup.
+cmd_encrypt() {
+  mkdir -p "$DEF_DATA_DIR"
+  if [[ -f "$CONFIG_PASSWORD_FILE" ]]; then
+    echo "[goproxy] config password already exists at $CONFIG_PASSWORD_FILE"
+  else
+    umask 077
+    local pw
+    pw="$(od -An -N32 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [[ ${#pw} -ge 32 ]] || die "[goproxy] could not generate a config password"
+    printf '%s\n' "$pw" > "$CONFIG_PASSWORD_FILE"
+    chmod 600 "$CONFIG_PASSWORD_FILE"
+    echo "[goproxy] wrote $CONFIG_PASSWORD_FILE (mode 0600)"
+  fi
+  echo "[goproxy] restart the daemon (./goproxy.sh restart) to encrypt config.json; the plaintext backup is kept as config.json.bak"
 }
 
 # True when a usable systemd user instance exists AND the goproxy unit is
@@ -698,6 +721,7 @@ Commands:
   build             Build goproxyd (go vet + go build)
   run               Run in foreground (for systemd ExecStart); never builds, run `build` first
   install           Copy the built goproxyd to ~/.local/bin/goproxyd
+  encrypt           Create the config encryption password file (next start encrypts config.json)
   start             Start the daemon (restarts if already running); waits for /healthz
   stop              Stop the daemon (SIGTERM → SIGKILL fallback)
   restart           Stop then start
@@ -725,6 +749,7 @@ case "${1:-help}" in
   build)    cmd_build ;;
   run)      cmd_run ;;
   install)  cmd_install ;;
+  encrypt)  cmd_encrypt ;;
   start)    cmd_start ;;
   stop)     cmd_stop ;;
   restart)  cmd_restart ;;

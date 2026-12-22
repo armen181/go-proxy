@@ -339,6 +339,9 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 	}
 	rs := s.opts.Router.Snapshot()
 	warnings := append([]string{}, s.opts.Warnings...)
+	if s.opts.LiveWarnings != nil {
+		warnings = append(warnings, s.opts.LiveWarnings()...)
+	}
 	catalogStale := s.kickCatalogRefresh()
 	odModels, odFresh := s.openDesignCached()
 	if !odFresh {
@@ -374,6 +377,7 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 				"adminUsername":        cfg.AdminAuthUsername(),
 				"allowTailscale":       cfg.Settings.AllowTailscale,
 				"compactAtTokens":      cfg.Settings.CompactAtTokens,
+				"configEncrypted":      s.opts.ConfigEncrypted != nil && s.opts.ConfigEncrypted(),
 			}
 			if cfg.Settings.GlobalVPN != nil {
 				m["globalVpn"] = map[string]any{

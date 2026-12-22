@@ -1439,6 +1439,20 @@ func LoadOrCreate(path, password string) (*Config, bool, error) {
 		return cfg, true, nil
 	}
 	cfg, err := Load(path, password)
+	if err != nil && password != "" && strings.Contains(err.Error(), "not encrypted but a password was provided") {
+		// Turning encryption on over an existing plaintext config: load the
+		// plaintext, keep a backup of it (Save does .bak + timestamped
+		// snapshots), and replace it with the encrypted file.
+		plain, perr := Load(path, "")
+		if perr != nil {
+			return nil, false, perr
+		}
+		if serr := plain.Save(path, password); serr != nil {
+			return nil, false, serr
+		}
+		log.Printf("config: encrypted the plaintext config with the supplied password (plaintext backup kept as %s.bak)", path)
+		return plain, false, nil
+	}
 	return cfg, false, err
 }
 

@@ -44,6 +44,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -123,6 +124,13 @@ func run() error {
 		return err
 	}
 	*password = configPassword
+	var configPwMu sync.RWMutex
+	configPw := configPassword
+	currentConfigPassword := func() string {
+		configPwMu.RLock()
+		defer configPwMu.RUnlock()
+		return configPw
+	}
 	odAPIKey, _, err := resolveSecret("od-api-key", *openDesignAPIKey, *openDesignAPIKeyFile, "OD_API_TOKEN")
 	if err != nil {
 		return err
@@ -158,7 +166,7 @@ func run() error {
 			return err
 		}
 	}
-	cfg, created, err := config.LoadOrCreate(*configPath, *password)
+	cfg, created, err := config.LoadOrCreate(*configPath, currentConfigPassword())
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -174,8 +182,8 @@ func run() error {
 			log.Print(w)
 		}
 	}
-	if *password == "" {
-		log.Printf("WARN config is stored in plaintext; pass --password-file (or GOPROXY_PASSWORD) to encrypt it")
+	if currentConfigPassword() == "" {
+		log.Printf("WARN config is stored in plaintext; pass --password-file (or GOPROXY_PASSWORD), or use Encrypt config in the web UI")
 	}
 	// Open-Design runtime wiring: base URL + API token (flag, else the
 	// OD_API_TOKEN env) mirrored onto the runtime config. Both fields are
@@ -198,7 +206,7 @@ func run() error {
 	if err := cfg.EnsureAdminAuth(*dataDir); err != nil {
 		return fmt.Errorf("admin credentials: %w", err)
 	}
-	if err := cfg.Save(*configPath, *password); err != nil {
+	if err := cfg.Save(*configPath, currentConfigPassword()); err != nil {
 		return fmt.Errorf("config save: %w", err)
 	}
 	// SBC low-RAM: cap caches to 16 MiB when operator left defaults.
@@ -260,6 +268,40 @@ func run() error {
 	openDesignControlClient := upstream.NewOpenDesignControlClient(cfg.OpenDesignControlUpstream, cfg.OpenDesignControlKey)
 	openDesignClient.SetControlClient(openDesignControlClient)
 	live := config.NewLiveConfig(cfg)
+	// One-click encryption: generate a password, store it in config-password
+	// (read by goproxy.sh), and save the current config encrypted with it. The
+	// previous plaintext file is kept as config.json.bak by Config.Save.
+	encryptConfig := func() (string, error) {
+		configPwMu.Lock()
+		defer configPwMu.Unlock()
+		if configPw != "" {
+			return filepath.Join(*dataDir, config.ConfigPasswordFile), nil
+		}
+		pw, err := config.RandomPassword(32)
+		if err != nil {
+			return "", err
+		}
+		path, err := config.WriteConfigPassword(*dataDir, pw)
+		if err != nil {
+			return "", err
+		}
+		if err := live.Get().Save(*configPath, pw); err != nil {
+			_ = os.Remove(path)
+			return "", err
+		}
+		configPw = pw
+		return path, nil
+	}
+	liveWarnings := func() []string {
+		var out []string
+		if currentConfigPassword() == "" {
+			out = append(out, "config.json is stored in plaintext; encrypt it from Settings")
+		}
+		if _, err := os.Stat(filepath.Join(*dataDir, config.AdminInitialPasswordFile)); err == nil {
+			out = append(out, "the initial admin password is in "+config.AdminInitialPasswordFile+"; sign in, change it, and the file is removed")
+		}
+		return out
+	}
 	st, err := store.New(*dataDir)
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
@@ -338,7 +380,7 @@ func run() error {
 			return err
 		}
 		c := live.Get()
-		if err := c.Save(*configPath, *password); err != nil {
+		if err := c.Save(*configPath, currentConfigPassword()); err != nil {
 			return err
 		}
 		// Registry changes also need the router rebuilt.
@@ -610,6 +652,9 @@ func run() error {
 		DataDir:         *dataDir,
 		DSHGatewayPerPC: true,
 		DSHGatewayBind:  adminBind,
+		LiveWarnings:    liveWarnings,
+		ConfigEncrypted: func() bool { return currentConfigPassword() != "" },
+		EncryptConfig:   encryptConfig,
 		VPN:             vpnMgr,
 		DockerVPN:       dockerMgr,
 		Version:         Version,

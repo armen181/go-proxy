@@ -9,43 +9,80 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/goproxy/goproxy-core/internal/atomicfile"
 )
 
 // AdminCredentialsFile is the per-machine file (in the data directory) that
-// holds the web UI login credentials in plaintext (0600). The config itself
-// only ever stores the Argon2id hash. There are NO compiled-in default
-// credentials: on first start a random password is generated and written
-// here; editing the file and restarting changes the login.
-const AdminCredentialsFile = "admin-credentials.json"
+// holds the web UI login username and Argon2id password hash/salt (0600).
+// Older files with a plaintext "password" field are migrated on load. There
+// are NO compiled-in default credentials: on first start a random password
+// is generated, only its hash is stored, and the one-time plaintext goes to
+// AdminInitialPasswordFile until the password is changed.
+const (
+	AdminCredentialsFile     = "admin-credentials.json"
+	AdminInitialPasswordFile = "admin-initial-password.txt"
+	ConfigPasswordFile       = "config-password"
+)
 
-// adminCredentialsFile is the shape of AdminCredentialsFile.
+// adminCredentialsFile is the shape of AdminCredentialsFile. Password is only
+// read from legacy plaintext files and is never written.
 type adminCredentialsFile struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Username     string `json:"username"`
+	PasswordHash []byte `json:"passwordHash,omitempty"`
+	Salt         []byte `json:"salt,omitempty"`
+	MustChange   bool   `json:"mustChange,omitempty"`
+	Password     string `json:"password,omitempty"`
 }
 
-// WriteAdminCredentials persists the given username/password to
-// <dataDir>/admin-credentials.json (0600). Used by handleChangePassword.
+// WriteAdminCredentials persists the given username/password hash to
+// <dataDir>/admin-credentials.json (0600) and removes the one-time initial
+// password file. Used by handleChangePassword and the container first start.
 func WriteAdminCredentials(dataDir, username, password string) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
 	}
-	payload, err := json.MarshalIndent(adminCredentialsFile{Username: username, Password: password}, "", "  ")
+	hash, salt, err := HashPassword(password)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dataDir, AdminCredentialsFile), payload, 0o600)
+	payload, err := json.MarshalIndent(adminCredentialsFile{Username: username, PasswordHash: hash, Salt: salt}, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := atomicfile.WriteFile(filepath.Join(dataDir, AdminCredentialsFile), payload, 0o600); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(dataDir, AdminInitialPasswordFile))
+	return nil
 }
 
+// WriteConfigPassword writes the config encryption password to
+// <dataDir>/config-password (0600) and returns its path. goproxy.sh passes
+// this file to the daemon with --password-file.
+func WriteConfigPassword(dataDir, password string) (string, error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dataDir, ConfigPasswordFile)
+	if err := atomicfile.WriteFile(path, []byte(password+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// RandomPassword returns an n-character random password (for one-click
+// encryption and first-run admin credentials).
+func RandomPassword(n int) (string, error) { return randomPassword(n) }
+
 // EnsureAdminAuth guarantees the config has a web UI login, sourced from
-// <dataDir>/admin-credentials.json ({"username": "...", "password": "..."},
-// mode 0600). The file is the single source of truth: it is re-hashed into
-// AdminAuth on every start, so editing the file + restart changes the login.
-// When the file does not exist, a random 24-character password is generated
-// and written to it (the plaintext exists only there; the config stores the
-// hash). MustChange is set for a freshly generated password and for a file
-// whose password is still the default "admin"; a user-chosen password leaves
-// it unset.
+// <dataDir>/admin-credentials.json. The file now stores only the Argon2id
+// hash + salt (username, passwordHash, salt, mustChange); a legacy plaintext
+// file is migrated in place with the old bytes kept as .bak. On first start a
+// random 24-character password is generated and written once to
+// <dataDir>/admin-initial-password.txt (0600); the credential file itself
+// never contains plaintext. MustChange is true for a generated password and
+// for one still equal to the old default "admin".
 func (c *Config) EnsureAdminAuth(dataDir string) error {
 	path := filepath.Join(dataDir, AdminCredentialsFile)
 	var creds adminCredentialsFile
@@ -56,40 +93,64 @@ func (c *Config) EnsureAdminAuth(dataDir string) error {
 		if jerr := json.Unmarshal(data, &creds); jerr != nil {
 			return fmt.Errorf("admin credentials file %s: invalid JSON (%w) — fix or delete the file", path, jerr)
 		}
+		if creds.Password != "" { // legacy plaintext file: migrate it
+			pw := creds.Password
+			creds.Password = ""
+			hash, salt, herr := HashPassword(pw)
+			if herr != nil {
+				return herr
+			}
+			creds.PasswordHash, creds.Salt = hash, salt
+			creds.MustChange = creds.MustChange || pw == defaultAdminPassword
+			if berr := atomicfile.WriteFile(path+".bak", data, 0o600); berr != nil {
+				return fmt.Errorf("back up admin credentials file: %w", berr)
+			}
+			payload, merr := json.MarshalIndent(creds, "", "  ")
+			if merr != nil {
+				return merr
+			}
+			if werr := atomicfile.WriteFile(path, payload, 0o600); werr != nil {
+				return fmt.Errorf("migrate admin credentials file: %w", werr)
+			}
+			log.Printf("admin credentials migrated to hash-only (old file kept as %s.bak)", path)
+		}
 	case errors.Is(err, os.ErrNotExist):
 		pw, perr := randomPassword(firstRunPasswordLen)
 		if perr != nil {
 			return perr
 		}
-		creds = adminCredentialsFile{Username: "admin", Password: pw}
-		payload, err := json.MarshalIndent(creds, "", "  ")
-		if err != nil {
-			return err
+		hash, salt, herr := HashPassword(pw)
+		if herr != nil {
+			return herr
 		}
-		if err := os.MkdirAll(dataDir, 0o700); err != nil {
-			return err
+		creds = adminCredentialsFile{Username: "admin", PasswordHash: hash, Salt: salt, MustChange: true}
+		payload, merr := json.MarshalIndent(creds, "", "  ")
+		if merr != nil {
+			return merr
 		}
-		if err := os.WriteFile(path, payload, 0o600); err != nil {
-			return fmt.Errorf("write admin credentials file: %w", err)
+		if werr := atomicfile.WriteFile(path, payload, 0o600); werr != nil {
+			return fmt.Errorf("write admin credentials file: %w", werr)
+		}
+		if werr := atomicfile.WriteFile(filepath.Join(dataDir, AdminInitialPasswordFile), []byte(pw+"\n"), 0o600); werr != nil {
+			return fmt.Errorf("write initial admin password file: %w", werr)
 		}
 		created = true
-		log.Printf("admin credentials written to %s", path)
+		log.Printf("admin credentials written to %s (the initial password is in %s; it will be removed after the first password change)", path, filepath.Join(dataDir, AdminInitialPasswordFile))
 	default:
 		return fmt.Errorf("admin credentials file: %w", err)
 	}
 
-	if strings.TrimSpace(creds.Username) == "" || creds.Password == "" {
-		return fmt.Errorf("admin credentials file %s must contain non-empty username and password", path)
+	if strings.TrimSpace(creds.Username) == "" || len(creds.PasswordHash) == 0 || len(creds.Salt) == 0 {
+		return fmt.Errorf("admin credentials file %s must contain a username and password hash (delete it to reset)", path)
 	}
-	hash, salt, err := HashPassword(creds.Password)
-	if err != nil {
-		return err
+	if len(creds.PasswordHash) != argonKeyLen || len(creds.Salt) != passwordSaltLen {
+		return fmt.Errorf("admin credentials file %s has an invalid password hash", path)
 	}
 	c.AdminAuth = &AdminAuth{
 		Username:     strings.TrimSpace(creds.Username),
-		PasswordHash: hash,
-		Salt:         salt,
-		MustChange:   created || creds.Password == defaultAdminPassword,
+		PasswordHash: creds.PasswordHash,
+		Salt:         creds.Salt,
+		MustChange:   created || creds.MustChange,
 	}
 	return nil
 }

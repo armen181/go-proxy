@@ -1373,6 +1373,28 @@
         }
       }
     },
+    "/api/actions/encrypt-config": {
+      "post": {
+        "summary": "Encrypt config.json with a generated password (one click)",
+        "description": "Encrypts the live config with a generated password stored in <data-dir>/config-password (0600); the previous plaintext file is kept as config.json.bak. Needs a web login with the admin password entered recently (or the operator token).",
+        "tags": ["actions"],
+        "operationId": "post_api_actions_encrypt_config",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Encrypted (or already encrypted).",
+            "content": {"application/json": {"schema": {"type": "object", "properties": {
+              "ok": {"type": "boolean"},
+              "already": {"type": "boolean"},
+              "passwordFile": {"type": "string"}
+            }}}}
+          },
+          "401": {"description": "Missing credential or password required"},
+          "403": {"description": "Device token (web login required)"},
+          "503": {"description": "Encryption not available"}
+        }
+      }
+    },
     "/api/actions/aging/purge": {
       "post": {
         "summary": "Purge aged tool results (dry run unless yes=1)",

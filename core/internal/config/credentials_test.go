@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -24,11 +25,21 @@ func TestEnsureAdminAuthGeneratesRandomPassword(t *testing.T) {
 		if err := json.Unmarshal(data, &f); err != nil {
 			t.Fatalf("credentials JSON: %v", err)
 		}
+		if f.Password != "" || strings.Contains(string(data), `"password"`) {
+			t.Fatalf("credentials file still stores plaintext: %s", data)
+		}
+		if len(f.PasswordHash) == 0 || len(f.Salt) == 0 {
+			t.Fatalf("credentials file has no hash/salt")
+		}
+		pw, err := os.ReadFile(filepath.Join(dir, AdminInitialPasswordFile))
+		if err != nil {
+			t.Fatalf("read initial password: %v", err)
+		}
 		fi, err := os.Stat(filepath.Join(dir, AdminCredentialsFile))
 		if err != nil {
 			t.Fatalf("stat: %v", err)
 		}
-		return f.Password, fi, cfg
+		return strings.TrimSpace(string(pw)), fi, cfg
 	}
 	p1, fi, cfg := read(t.TempDir())
 	p2, _, _ := read(t.TempDir())
@@ -77,5 +88,31 @@ func TestExistingCustomPasswordNotForcedToChange(t *testing.T) {
 	}
 	if cfg.AdminAuth.MustChange {
 		t.Fatalf("custom password must not set MustChange")
+	}
+}
+
+// A legacy plaintext file is migrated to hash-only with a backup, preserving
+// the password and the custom-password (no forced change) behavior.
+func TestLegacyPlaintextCredentialsMigrateToHashOnly(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, AdminCredentialsFile)
+	if err := os.WriteFile(path, []byte(`{"username":"admin","password":"old-plaintext-pw"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := New()
+	cfg.Normalize()
+	if err := cfg.EnsureAdminAuth(dir); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	if strings.Contains(string(raw), "old-plaintext-pw") {
+		t.Fatalf("plaintext remained in %s", raw)
+	}
+	if !VerifyPassword("old-plaintext-pw", cfg.AdminAuth.PasswordHash, cfg.AdminAuth.Salt) {
+		t.Fatal("migrated password does not verify")
+	}
+	bak, err := os.ReadFile(path + ".bak")
+	if err != nil || !strings.Contains(string(bak), "old-plaintext-pw") {
+		t.Fatalf("legacy backup missing: %v %q", err, bak)
 	}
 }

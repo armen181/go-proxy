@@ -6457,6 +6457,7 @@
     var html = '<div class="view-header">' +
       '<div><h2>Settings</h2>' +
       '<p class="view-sub">Core daemon configuration \u2014 changes apply immediately (except the proxy port)</p></div></div>';
+    html += '<div id="set-warnings">' + warningsBannerInner(d) + '</div>';
     html += '<div class="settings-grid">';
 
     html += '<h3 class=\"set-group\" data-grp="conn">Connection</h3>';
@@ -6604,6 +6605,14 @@
       '</div>');
 
     // 10. Backup
+    var encOn = !!s.configEncrypted;
+    html += settingsCard('Config encryption', 'shield',
+      '<div class="setting-row"><div class="setting-label">' + (encOn ? 'Config is encrypted' : 'Config is stored in plaintext') +
+      '<span class="setting-sub">' + (encOn
+        ? 'The password is in config-password (0600); goproxy.sh passes it to the daemon.'
+        : 'Encrypts config.json with a generated password saved in config-password (0600); the old plaintext file is kept as a .bak backup.') +
+      '</span></div>' + (encOn ? '' : '<div class="setting-control"><button class="btn btn-primary btn-sm" id="set-encrypt-config">' +
+        icon('lock', 13) + ' Encrypt config</button></div>') + '</div>');
     html += settingsCard('Backup', 'download', '<div class="backup-list">' +
       backupBtn('set-export-config', 'Export config', 'Accounts, routing, settings, prices (no keys)', 'download') +
       backupBtn('set-export-config-keys', 'Export config with keys', 'Full restore: includes account keys', 'eye') +
@@ -7772,6 +7781,32 @@
         reader.readAsText(file);
       });
     }
+
+    // --- one-click config encryption ---
+    var encBtn = $('#set-encrypt-config');
+    if (encBtn) encBtn.addEventListener('click', function () {
+      encBtn.disabled = true;
+      encBtn.classList.add('is-loading');
+      var runEncrypt = function () {
+        return api.post('/api/actions/encrypt-config', {}).then(function (r) {
+          toast(r && r.already ? 'Config is already encrypted' : 'Config encrypted; plaintext backup kept as config.json.bak', 'success');
+          return state.refresh();
+        });
+      };
+      runEncrypt().catch(function (err) {
+        if (err && err.status === 401 && err.data && err.data.error === 'password required') {
+          return mcpAskPassword('Encrypt config', 'Enter the admin password to encrypt config.json.', function (pw) {
+            return api.post('/api/auth/verify-password', { password: pw }, { quiet: true });
+          }).then(function () { return runEncrypt(); });
+        }
+        throw err;
+      }).catch(function (err) {
+        var msg = (err && err.data && err.data.error) || (err && err.message) || 'error';
+        toast('Encrypt failed: ' + msg, 'error');
+      }).finally(function () {
+        if (encBtn) { encBtn.disabled = false; encBtn.classList.remove('is-loading'); }
+      });
+    });
 
     // --- backup: export request log + stats ---
     var expReq = $('#set-export-requests');
