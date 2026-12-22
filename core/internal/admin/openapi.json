@@ -4565,7 +4565,7 @@
                   },
                   "machineCheckSec": {
                     "type": "integer",
-                    "description": "How often the web UI re-checks open Remote PCs, in seconds: 0 (never, only Check now) or 15 to 3600. Default 60. Returned as the effective value."
+                    "description": "How often GoProxy checks the confirmed Remote PCs, in seconds: 0 (never, only Check now, and no PC alerts) or 15 to 3600. Default 60. Returned as the effective value."
                   },
                   "notifications": {
                     "type": "boolean"

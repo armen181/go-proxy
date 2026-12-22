@@ -65,34 +65,32 @@ func (m *Monitor) LastCheckedAt() time.Time {
 	return m.last
 }
 
-// Run checks the PCs until ctx ends.
+// Run checks the PCs until ctx ends, each round one interval after the last.
+// It looks at the interval every few seconds, so a new one applies at once.
 func (m *Monitor) Run(ctx context.Context) {
 	if m == nil || m.svc == nil {
 		return
 	}
+	last := time.Now()
 	for {
-		wait := m.interval()
+		wait, next := 5*time.Second, time.Time{}
+		if every := m.interval(); every > 0 {
+			next = last.Add(every)
+			wait = min(wait, time.Until(next))
+		}
+		m.mu.Lock()
+		m.next = next
+		m.mu.Unlock()
 		if wait <= 0 {
-			m.mu.Lock()
-			m.next = time.Time{}
-			m.mu.Unlock()
-			wait = 30 * time.Second // re-read the setting soon
-		} else {
-			m.mu.Lock()
-			m.next = time.Now().Add(wait)
-			m.mu.Unlock()
-		}
-		t := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-t.C:
-		}
-		if m.interval() <= 0 {
+			m.runOnce(ctx)
+			last = time.Now()
 			continue
 		}
-		m.runOnce(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
 }
 

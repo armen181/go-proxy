@@ -1,8 +1,11 @@
 package machines
 
 import (
+	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
@@ -103,4 +106,43 @@ func TestFactsChangedIgnoresWhatAlwaysMoves(t *testing.T) {
 	if !FactsChanged(a, b) {
 		t.Fatal("the web UI going on is not a change")
 	}
+}
+
+// A new interval in Settings counts from the last round at once: the page no
+// longer checks on its own, so waiting out an old 15 minutes would show.
+func TestMonitorAppliesANewIntervalAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var every atomic.Int64
+		every.Store(int64(15 * time.Minute))
+		m := NewMonitor(New(Options{Live: config.NewLiveConfig(config.New())}),
+			func() time.Duration { return time.Duration(every.Load()) }, nil, nil, nil, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		go m.Run(ctx)
+		start := time.Now()
+		time.Sleep(14 * time.Minute)
+		if !m.LastCheckedAt().IsZero() {
+			t.Fatal("a round ran before the interval passed")
+		}
+		if got := m.NextCheckAt().Sub(start); got != 15*time.Minute {
+			t.Fatalf("next round after %v, want 15m", got)
+		}
+		every.Store(int64(30 * time.Second))
+		time.Sleep(6 * time.Second)
+		last := m.LastCheckedAt()
+		if last.IsZero() {
+			t.Fatal("no round after the interval went to 30 s")
+		}
+		time.Sleep(time.Minute)
+		if n := m.LastCheckedAt(); n.Sub(last) != time.Minute {
+			t.Fatalf("last round %v after the first, want 1m (every 30 s)", n.Sub(last))
+		}
+		every.Store(0)
+		time.Sleep(6 * time.Second)
+		last = m.LastCheckedAt()
+		time.Sleep(time.Hour)
+		if !m.LastCheckedAt().Equal(last) || !m.NextCheckAt().IsZero() {
+			t.Fatal("the monitor checks although it is off")
+		}
+		cancel()
+	})
 }

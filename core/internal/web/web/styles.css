@@ -2344,6 +2344,7 @@ input[type="range"].range::-moz-range-thumb {
   border-radius: var(--radius);
   font-size: 13.5px;
 }
+.machine-alert[hidden] { display: none; }
 .machine-alert strong { color: var(--red); }
 .machine-alert-info { background: var(--primary-soft); border-color: var(--border); }
 .machine-alert-info strong { color: var(--text); }
