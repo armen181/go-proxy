@@ -175,13 +175,17 @@ Device tokens expire after 90 days without use. They cannot:
 - **Web UI on the local network.** Turning it on lets anyone on the LAN who has
   the password run commands on that PC as the user that runs opencode. Keep it off
   unless needed, and rotate the password when it is no longer needed.
+- **Newest versions.** With Remote PCs, GoProxy asks `opencode.ai` and
+  `registry.npmjs.org` once a day for the newest version of opencode and DSH. The
+  request carries no name, address, key or version of yours. It installs nothing
+  by itself.
 - **DeepSeek Harness (DSH) on a PC.** Set up DSH installs Node and DSH under
   `~/.local/share/goproxy/dsh` without sudo, after checking Node against
   nodejs.org's checksums. DSH gets its own GoProxy user; the key is written only
   as file content (`~/.dsh/.env`, mode 600) through the SSH session's script,
   never on a command line, and GoProxy keeps only its hash. The status check
-  prints only that hash. DSH's web UI listens on the PC's local-network address
-  (or 127.0.0.1) and is protected by DSH's own token: anyone with the login link
+  prints only that hash. DSH's web UI listens on 127.0.0.1 (or, when you turn it
+  on, on the PC's local-network address) and is protected by DSH's own token: anyone with the login link
   can run commands on the PC as that user. GoProxy reads the link from the PC
   only when asked (`POST /api/machines/{id}/dsh/login` or `/dsh/open`, web
   login and the admin password re-check), never stores or logs it. Disconnect

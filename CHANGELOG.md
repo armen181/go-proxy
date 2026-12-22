@@ -11,6 +11,12 @@ full record.
 
 - Open DSH: every Remote PC has its own GoProxy port (4882, 4883, …), so one PC's DSH page cannot control another PC's DSH. A PC keeps its port, also after a restart, and an open DSH tab works again once GoProxy is back. A firewall must allow one port per PC. API: `dshGatewayPort` in the PC JSON.
 - A Remote PC added now starts with its DSH web UI on "this PC only"; Open DSH reaches it over SSH. PCs you already have stay as they are.
+- Remote PCs: before GoProxy restarts opencode or DSH on a PC that is working, it asks: do it now, or when the PC is idle (it then starts by itself after 5 minutes without a request). Before, a restart stopped a running answer without a word.
+- Remote PCs: **Update everything** updates opencode and DSH on all PCs that are online, with one progress line per PC. The list shows which PCs have an older version.
+- DSH updates are installed beside the running version. When the new one does not start, GoProxy goes back by itself, and **Go back** returns to the previous version later. The previous version needs about 1 GB on the PC.
+- A connected DSH gets GoProxy's new models, limits and quota display by itself, without a restart.
+- DSH: when the web UI would stop at logout, the PC page says so and **Keep it running** changes it. An open DSH page signs in again by itself after DSH restarted.
+- The page of a Remote PC shows which programs work right now, and follows a running action also after a reload or from another browser.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
@@ -24,6 +30,7 @@ full record.
 - Prometheus counters no longer go down while GoProxy runs. They start at 0 with GoProxy.
 - The request log finds accounts, users and sessions by name.
 - Dark mode: readable tags, links, buttons and charts. On a phone, all settings cards are under their headings.
+- The "Now" list on the dashboard no longer shows a row with "?" for a moment each time a request moves on.
 - Dates in the web UI (phone tokens, users, MCP keys) showed the day in UTC with the local time, so a wrong day around midnight.
 - New in Settings: **Self-check** says in plain words what is wrong (files other users can read, a full disk, a wrong clock, a refused key, a VPN that is down, a forgotten phone token, a Remote PC in trouble) and where to put it right. **History of changes** lists who changed what and when, with failed logins; names only, never values.
 - Cancel (the "Now" list) ends a request properly: opencode, Claude Code and Codex show "This request was cancelled in GoProxy" and do not send it again. Before, the client got an empty answer, a cut stream or an "out of quota" error with a wait, and tried again.

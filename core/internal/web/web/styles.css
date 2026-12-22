@@ -2462,6 +2462,13 @@ input[type="range"].range::-moz-range-thumb {
 .machine-spin { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -2px; border: 2px solid var(--border); border-top-color: var(--primary); border-radius: 50%; animation: spin .7s linear infinite; }
 .machine-job-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .machine-job-state { display: inline-flex; align-items: center; gap: 10px; }
+.machine-prog { color: var(--muted); }
+#mach-job-holder { scroll-margin-top: 72px; }
+.upd-list + .setting-note { margin: 14px 0; }
+.upd-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.upd-list li { overflow-wrap: anywhere; }
+.upd-list li + li { border-top: 1px solid var(--border); padding-top: 12px; }
+.upd-busy { color: var(--muted); }
 .machine-job-log { margin: 10px 0 0; max-height: 240px; overflow: auto; padding: 10px 12px; background: #0F172A; color: #E2E8F0; border-radius: 6px; font: 12px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .machine-pw { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .machine-pw .machine-label { margin: 0; }

@@ -543,10 +543,11 @@ section next to opencode.
    input and reasoning levels) and the default model to `~/.dsh/cordis.patch.yml`,
    the file DSH's own Settings write; your other entries and comments stay.
 3. Runs the web UI as the user service `goproxy-dsh.service` (systemd; on macOS
-   the LaunchAgent `ai.goproxy.dsh`, untested) on the PC's local-network address,
-   port 3080 by default, or on 127.0.0.1 with "reachable from the local network"
-   off. It turns on lingering when the PC allows it, so the web UI also runs
-   after a reboot without a login; otherwise the job says the one command to run.
+   the LaunchAgent `ai.goproxy.dsh`, untested) on 127.0.0.1, port 3080 by
+   default, or on the PC's local-network address with "reachable from the local
+   network" on. It turns on lingering when the PC allows it, so the web UI also
+   runs after a reboot without a login. Where lingering is off, the section says
+   that the web UI stops at logout, with the button **Keep it running**.
 4. Waits for DSH's login line and checks that the web UI answers.
 
 **Open DSH** (on the PC page and in the PC list) shows DSH's web UI through
@@ -611,10 +612,23 @@ page updates DSH); and a wait of 12 h 30 min between two parts of a reply
 a paused streaming request up to 12 hours) or by the wait for quota is not
 ended by DSH.
 
-**Keeping DSH up to date:** Set up DSH (Connect to GoProxy), Update DSH,
-Restart web UI and saving the PC's Models or wait all write GoProxy's current
-DSH settings and quota plugin when DSH is connected to this GoProxy, so a new
-GoProxy reaches DSH through any of them, with no manual edit.
+**GoProxy's part stays up to date by itself:** the models, limits, compaction
+settings and the quota plugin that GoProxy writes carry a mark on the PC
+(`~/.local/share/goproxy/dsh/goproxy.rev`). When a check of a connected PC finds
+another mark than this GoProxy would write (a new GoProxy, a changed setting or
+model list), GoProxy writes its part again ("Brought DSH up to date with
+GoProxy" in the Activity). It restarts nothing: DSH reads the settings on its
+next request, and a new quota plugin with its next start. When this fails, it
+tries again after an hour. Every DSH button writes the same part.
+
+**Versions and going back:** *Update DSH* installs the new version in a folder
+of its own (`~/.local/share/goproxy/dsh/versions/<version>`) while the old one
+goes on running, then switches (`npm` is a link to the one in use) and restarts
+the web UI. When the new one does not start, GoProxy goes back to the old one and
+the job says so. The previous version stays on the PC (about 1 GB):
+*Go back to <version>* (single steps) uses it again. GoProxy remembers the version
+you went back from, and Update everything leaves it out until you press *Use
+<version> again* or a newer one comes out.
 
 **Sessions:** DSH sends no session id (measured with 0.3.0), so GoProxy shows
 all DSH traffic of one PC as one session, "DeepSeek Harness on <PC>", with its
@@ -626,7 +640,8 @@ each click, never stored, logged or shown, and needs the admin password again
 after 10 minutes, as the terminal does.
 
 **Single steps:** *Restart web UI* applies a new port or the local-network
-switch. *Update DSH* updates Node 24 and DSH and restarts the web UI.
+switch. *Update DSH* updates Node 24 and DSH and restarts the web UI; when both
+are the newest already, nothing restarts.
 *Disconnect* stops the web UI, removes GoProxy's provider, default and key, and
 revokes the key; DSH, its sessions and your own settings stay.
 
@@ -646,8 +661,36 @@ name.
 
 API: `POST /api/machines/{id}/actions/dsh-setup` (`{port, localOnly,
 defaultModel}`), `dsh-update`, `dsh-restart` (`{port, localOnly}`),
-`dsh-disconnect`; `GET /api/machines/{id}/dsh` (status);
+`dsh-rollback`, `dsh-linger`, `dsh-refresh`, `dsh-disconnect`;
+`GET /api/machines/{id}/dsh` (status);
 `POST /api/machines/{id}/dsh/login` (`{password?}`, the link). See `docs/API.md`.
+
+### Restarts, updates and work on the PC
+
+A restart of opencode or DSH stops the answer that is running there. GoProxy
+knows which requests each program has open, so before an action that restarts
+one (update, web UI settings, Models, the wait, Disconnect, the DSH steps) it
+asks when that program works or had a request in the last 5 minutes:
+
+- **When idle:** the action waits and starts by itself after 5 minutes without
+  a request, within 24 hours. The PC's page shows it with **Do it now** and
+  **Cancel**. Other actions can run meanwhile; one action can wait per PC. A
+  waiting action is lost when GoProxy restarts.
+- **Do it now:** the restart happens at once.
+
+The setups and Disconnect DSH cannot wait. Only requests through GoProxy
+count: a tool that runs longer than 5 minutes without a request looks idle.
+
+**Update everything** (the PC list) shows for every PC what would change, then
+updates opencode and DSH on all PCs that are online, side by side, with one
+progress line per PC. What is the newest already is not touched. The list and
+the PC page show "<version> available" when there is a newer one. GoProxy asks
+for the newest versions once a day, at `opencode.ai` and `registry.npmjs.org`,
+when it has Remote PCs; the request carries nothing about you or your PCs.
+
+API: `whenIdle: true` in the action's body; `work`, `job` and `waitingJob` in
+`GET /api/machines/{id}`; `POST /api/machines/{id}/jobs/{jobId}` with
+`{"do": "now"}` or `{"do": "cancel"}`; `POST /api/machines/update-all`.
 
 ### Wait for the first answer
 

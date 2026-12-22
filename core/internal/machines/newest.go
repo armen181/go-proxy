@@ -35,7 +35,7 @@ type Newest struct {
 
 const (
 	newestEvery = 24 * time.Hour
-	newestRetry = time.Hour // after a failed try
+	newestRetry = 10 * time.Minute // after a failed try
 )
 
 // Newest returns the newest versions as last asked.
@@ -164,6 +164,17 @@ func (s *Service) updateAll(ctx context.Context, m config.Machine, emit func(str
 		emit("DeepSeek Harness stays at " + st.DSHVersion + ": this PC went back from " + newest.DSH)
 	default:
 		errs = append(errs, s.dshUpdate(ctx, m, emit))
+	}
+	st = s.CheckAuto(ctx, m.ID)
+	var has []string
+	if st.OpencodeVersion != "" {
+		has = append(has, "opencode "+st.OpencodeVersion)
+	}
+	if st.DSHVersion != "" {
+		has = append(has, "DSH "+st.DSHVersion)
+	}
+	if len(has) > 0 {
+		emit("Now " + strings.Join(has, ", "))
 	}
 	return errors.Join(errs...)
 }

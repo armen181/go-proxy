@@ -2530,7 +2530,10 @@
     dashActive.list = list;
     if (CURRENT_VIEW === 'dashboard') patchActivePanel();
   }
-  state.onActive = updateActiveFromEvent;
+  state.onActive = function (ev) {
+    updateActiveFromEvent(ev && ev.active);
+    machineWorkChanged(ev && ev.active);
+  };
   function fetchActiveRequests(force) {
     if (CURRENT_VIEW !== 'dashboard') return Promise.resolve();
     if (!force && Date.now() - dashActive.at < 2000) return Promise.resolve();
@@ -2630,13 +2633,26 @@
     return [st.os, st.arch, st.osVersion].filter(Boolean).join(' ');
   }
 
-  function machineOpencodeHTML(st) {
+  function machineOpencodeHTML(v) {
+    var st = v.status || {};
     if (!st.online) return '<span class="muted">—</span>';
     if (!st.opencodeVersion) return '<span class="muted">not installed</span>';
     var h = '<span class="mono">' + escapeHtml(st.opencodeVersion) + '</span>';
     if (st.opencodeTooOld) h += ' <span class="badge badge-amber">too old</span>';
     else if (st.opencodeUntested) h += ' <span class="badge badge-amber">untested version</span>';
-    return h;
+    return h + newVersionHTML(v.opencodeUpdate);
+  }
+
+  function machineDSHHTML(v) {
+    var st = v.status || {};
+    if (!st.online) return '<span class="muted">—</span>';
+    if (!st.dshVersion) return '<span class="muted">not installed</span>';
+    return '<span class="mono">' + escapeHtml(st.dshVersion) + '</span>' + newVersionHTML(v.dshUpdate);
+  }
+
+  // newVersionHTML says that a newer version exists ('' = none known).
+  function newVersionHTML(version) {
+    return version ? ' <span class="badge badge-blueGrey">' + escapeHtml(version) + ' available</span>' : '';
   }
 
   function machineCheckedText(st) {
@@ -2670,7 +2686,7 @@
   // ---- list ----
 
   var MACHINE_HEAD = '<div class="machine-head" aria-hidden="true"><span>PC</span><span>Status</span>' +
-    '<span>System</span><span>opencode</span><span>Last checked</span><span></span></div>';
+    '<span>System</span><span>opencode, DSH</span><span>Last checked</span><span></span></div>';
 
   // machineChecksHTML shows the two setup facts under the status badge, once
   // the PC has been checked.
@@ -2722,7 +2738,8 @@
         '<span class="machine-addr">' + escapeHtml(machineAddress(v)) + '</span></div>' +
       '<div class="machine-cell machine-status">' + machineBadgeHTML(v) + machineChecksHTML(st) + err + '</div>' +
       '<div class="machine-cell machine-os"><span class="machine-label">System</span>' + escapeHtml(machineOSText(st)) + '</div>' +
-      '<div class="machine-cell machine-oc"><span class="machine-label">opencode</span>' + machineOpencodeHTML(st) + '</div>' +
+      '<div class="machine-cell machine-oc"><div><span class="machine-prog">opencode</span> ' + machineOpencodeHTML(v) + '</div>' +
+        '<div><span class="machine-prog">DSH</span> ' + machineDSHHTML(v) + '</div></div>' +
       '<div class="machine-cell machine-checked"><span class="machine-label">Last checked</span>' + escapeHtml(machineCheckedText(st)) + '</div>' +
       '<div class="machine-cell machine-actions"><button class="btn btn-term btn-sm" data-term="' + escapeHtml(v.id) + '"' +
         (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
@@ -2778,13 +2795,109 @@
     var el = $('#mach-body', viewEl);
     if (!el || CURRENT_VIEW !== 'machines' || machineIdFromHash()) return;
     el.innerHTML = machinesListHTML(mach.list || []);
+    $('#mach-update-all', viewEl).hidden = !(mach.list || []).some(function (v) { return v.confirmed; });
     wireMachinesList();
+  }
+
+  // ---- Update everything ----
+
+  // updatePlan says what Update everything does on one PC: a text for each
+  // program, and whether anything is newer (null: the newest is not known).
+  function updatePlan(v) {
+    var st = v.status || {}, newest = mach.newest || {}, lines = [], news = false;
+    if (!st.online) return { lines: ['Offline: left out'], news: false };
+    [['opencode', st.opencodeVersion, v.opencodeUpdate, newest.opencode], ['DSH', st.dshVersion, v.dshUpdate, newest.dsh]].forEach(function (x) {
+      if (!x[1]) return;
+      if (x[0] === 'DSH' && x[2] && x[2] === v.dshSkipVersion) lines.push('DSH stays at ' + x[1] + ': you went back from ' + x[2]);
+      else if (x[2]) { lines.push(x[0] + ' ' + x[1] + ' \u2192 ' + x[2]); news = true; }
+      else if (x[3]) lines.push(x[0] + ' ' + x[1] + ' is the newest');
+      else { lines.push(x[0] + ' ' + x[1] + ' (the newest version is not known yet)'); news = true; }
+    });
+    if (!lines.length) lines.push('Neither opencode nor DSH is installed: left out');
+    return { lines: lines, news: news };
+  }
+
+  // openUpdateAll updates opencode and DSH on every PC that is online, and
+  // shows each PC's progress. Closing the dialog stops nothing.
+  function openUpdateAll() {
+    loadMachines().then(function (list) {
+      list = list.filter(function (v) { return v.confirmed; });
+      var plans = list.map(updatePlan);
+      var any = plans.some(function (p) { return p.news; });
+      var busy = list.some(function (v) { return v.work; });
+      var wrap = document.createElement('div');
+      var timer = null;
+      var dlg = openModal('Update everything', wrap, { onClose: function () { clearInterval(timer); readMachineView(); } });
+      wrap.innerHTML = '<ul class="upd-list">' + list.map(function (v, i) {
+        return '<li><strong>' + escapeHtml(v.name) + '</strong>' + plans[i].lines.map(function (l) { return '<div>' + escapeHtml(l) + '</div>'; }).join('') +
+          (v.work && (v.status || {}).online ? '<div class="upd-busy">Working now: ' + escapeHtml(machineWorkText(v)) + '</div>' : '') + '</li>';
+      }).join('') + '</ul>' +
+        '<p class="setting-note">' + (any ? 'An updated program restarts, and a running answer stops.' + (busy ? ' When idle lets each PC finish first: it starts after 5 minutes without a request.' : '') :
+          'Every PC that is online has the newest versions.') + '</p>' +
+        '<div class="modal-footer"><button class="btn" data-upd="close">' + (any ? 'Cancel' : 'Close') + '</button>' +
+        (any ? '<button class="btn ' + (busy ? 'btn-danger' : 'btn-primary') + '" data-upd="now">' + (busy ? 'Update now' : 'Update') + '</button>' : '') +
+        (any && busy ? '<button class="btn btn-primary" data-upd="idle">When idle</button>' : '') + '</div>';
+      wrap.addEventListener('click', function (e) {
+        var b = e.target.closest('[data-upd]');
+        if (!b) return;
+        var what = b.getAttribute('data-upd');
+        if (what === 'close') { dlg.close(); return; }
+        $$('[data-upd]', wrap).forEach(function (x) { x.disabled = true; });
+        api.post('/api/machines/update-all', { whenIdle: what === 'idle' }).then(function (res) {
+          timer = showUpdateProgress(wrap, res.machines || []);
+        }).catch(function (e) {
+          dlg.close();
+          toast(machineErrText(e, 'Could not start the updates.'), 'error');
+        });
+      });
+    }).catch(function (e) { toast(machineErrText(e, 'Could not load Remote PCs.'), 'error'); });
+  }
+
+  // showUpdateProgress draws one row per PC and reads its job every 2 s until
+  // all have ended. It returns the timer.
+  function showUpdateProgress(wrap, rows) {
+    wrap.innerHTML = '<ul class="upd-list">' + rows.map(function (r) {
+      return '<li><strong>' + escapeHtml(r.name) + '</strong><div class="upd-state" role="status"></div></li>';
+    }).join('') + '</ul><p class="setting-note">You can close this window; the updates go on. Each PC\u2019s page shows its log.</p>' +
+      '<div class="modal-footer"><button class="btn btn-primary" data-upd="close">Close</button></div>';
+    var cells = $$('.upd-state', wrap);
+    function draw(i, html) { if (cells[i].innerHTML !== html) cells[i].innerHTML = html; }
+    function read() {
+      rows.forEach(function (r, i) {
+        if (!r.jobId || r.done) return;
+        api.get(machinePath(r.id, '/jobs/' + encodeURIComponent(r.jobId)), { quiet: true }).then(function (res) {
+          var j = res.job, last = (j.lines || [])[(j.lines || []).length - 1] || 'Starting';
+          r.done = j.done;
+          if (j.done) draw(i, j.ok ? '<span class="badge badge-green">Done</span> ' + escapeHtml(last) : '<span class="badge badge-red">Failed</span> ' + escapeHtml(j.error || last));
+          else if (j.waiting) draw(i, '<span class="badge badge-amber">Waits for an idle PC</span> <button class="btn btn-secondary btn-sm" data-wait="now">Do it now</button> <button class="btn btn-secondary btn-sm" data-wait="cancel">Cancel</button>');
+          else draw(i, '<span class="machine-spin" aria-hidden="true"></span> ' + escapeHtml(last));
+        }).catch(function () {});
+      });
+    }
+    cells.forEach(function (c, i) {
+      var r = rows[i];
+      if (!r.jobId) draw(i, '<span class="badge badge-grey">Left out</span> ' + escapeHtml(r.skipped || ''));
+      c.addEventListener('click', function (e) {
+        var b = e.target.closest('[data-wait]');
+        if (!b) return;
+        b.disabled = true;
+        api.post(machinePath(r.id, '/jobs/' + encodeURIComponent(r.jobId)), { 'do': b.getAttribute('data-wait') }, { quiet: true })
+          .catch(function (e) { jobStartError(e, 'Could not do that.'); }).then(read);
+      });
+    });
+    read();
+    var timer = setInterval(function () {
+      if (rows.every(function (r) { return !r.jobId || r.done; })) { clearInterval(timer); return; }
+      read();
+    }, 2000);
+    return timer;
   }
 
   function loadMachines() {
     return api.get('/api/machines').then(function (res) {
       mach.list = (res && res.machines) || [];
       mach.publicKey = (res && res.publicKey) || '';
+      mach.newest = (res && res.newest) || {};
       return mach.list;
     });
   }
@@ -2810,15 +2923,21 @@
   function refreshMachinePage(id, redraw) {
     return api.get(machinePath(id), { quiet: true }).then(function (res) {
       if (CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id || !mach.page || mach.page.id !== id) return;
-      mach.stale = mach.stale || redraw;
+      var m = mach.page.machine, now = res.machine;
+      var moved = jobKey(m) !== jobKey(now);
+      mach.stale = mach.stale || redraw || moved;
       if (mach.stale && !machineTyping()) {
-        mach.page = { id: id, machine: res.machine, activity: res.activity || [] };
+        mach.page = { id: id, machine: now, activity: res.activity || [] };
         paintMachinePage();
         return;
       }
       // The buttons on the page hold this machine object: update it in place.
-      mach.page.machine.status = res.machine.status;
+      m.status = now.status;
+      m.work = now.work;
+      m.job = now.job;
+      m.waitingJob = now.waitingJob;
       paintMachineStatus();
+      if (moved) { adoptJob(m); paintJobPanel(); }
     }).catch(function () {});
   }
 
@@ -2945,10 +3064,12 @@
     if (id) { renderMachinePage(id); return; }
     viewEl.innerHTML = '<div class="view-header"><div><h2>Remote PCs</h2>' +
       '<p class="view-sub">Linux and macOS computers on your local network. GoProxy reaches them over SSH.</p></div>' +
-      '<div class="view-actions"><button class="btn btn-primary" id="mach-add">' + icon('plus', 16) + ' Add PC</button></div></div>' +
+      '<div class="view-actions"><button class="btn btn-secondary" id="mach-update-all" hidden>Update everything</button>' +
+      '<button class="btn btn-primary" id="mach-add">' + icon('plus', 16) + ' Add PC</button></div></div>' +
       '<div id="mach-body">' + (mach.list ? machinesListHTML(mach.list) : '<div class="setting-sub">Loading…</div>') + '</div>';
     wireMachinesList();
     $('#mach-add', viewEl).addEventListener('click', openAddMachine);
+    $('#mach-update-all', viewEl).addEventListener('click', openUpdateAll);
     var firstLoad = !mach.timer;
     startMachinesTimer();
     mach.lastRead = Date.now();
@@ -2987,6 +3108,7 @@
     var v = mach.page.machine;
     var st = v.status || {};
     var needs = machineNeedsKey(v);
+    adoptJob(v);
     var acts = mach.page.activity.slice().sort(function (a, b) {
       return Date.parse(b.time) - Date.parse(a.time);
     });
@@ -3063,6 +3185,8 @@
     // One handler on the holder: the panel inside is redrawn while a job runs.
     $('#mach-job-holder', el).addEventListener('click', function (e) {
       if (e.target.closest('[data-job-close]')) closeJobPanel();
+      var w = e.target.closest('[data-wait]');
+      if (w) endJobWait(v.id, v.waitingJob, w);
     });
     var c = $('#mach-check', el);
     if (c) c.addEventListener('click', function () { checkNow(v.id, c); });
@@ -3084,7 +3208,9 @@
     var st = v.status || {};
     return machineFact('Status', machineBadgeHTML(v)) +
       machineFact('System', escapeHtml(machineOSText(st))) +
-      machineFact('opencode', machineOpencodeHTML(st)) +
+      machineFact('opencode', machineOpencodeHTML(v)) +
+      machineFact('DSH', machineDSHHTML(v)) +
+      (st.online ? machineFact('Working now', escapeHtml(machineWorkText(v))) : '') +
       machineFact('Last checked', escapeHtml(machineCheckedText(st))) +
       machineFact('Host key', '<span class="mono">' + escapeHtml(machineFingerprint(v)) + '</span>');
   }
@@ -3210,9 +3336,12 @@
     return null;
   }
 
-  // machineBusy is true while a job on this PC has not ended.
+  // machineBusy is true while a job runs on this PC. One that waits for the PC
+  // to be idle does not keep other actions from running.
   function machineBusy(v) {
-    return !!(mach.job && mach.job.machineId === v.id && !mach.job.done);
+    var j = mach.job;
+    if (j && j.machineId === v.id && !j.done) return true;
+    return !!v.job && !(j && j.jobId === v.job.id);
   }
 
   // machineHostPart is the PC's address as a URL host (IPv6 in brackets).
@@ -3222,21 +3351,151 @@
 
   // ---- jobs ----
 
+  var MODELS_JOB = 'Save models';
+  var WAIT_JOB = 'Save wait for the first answer';
+
+  // PC_JOBS names the actions of core/internal/machines, for a job that was
+  // started somewhere else, and says which programs each one restarts.
+  var PC_JOBS = {
+    install: ['Install opencode'],
+    update: ['Update opencode', 'opencode'],
+    connect: ['Connect to GoProxy'],
+    disconnect: ['Disconnect from GoProxy', 'opencode'],
+    webui: ['Apply web UI settings', 'opencode'],
+    setup: ['Setup OpenCode', 'opencode'],
+    models: [MODELS_JOB, 'opencode'],
+    headertimeout: [WAIT_JOB, 'opencode'],
+    'dsh-setup': ['Set up DSH', 'dsh'],
+    'dsh-update': ['Update DSH', 'dsh'],
+    'dsh-restart': ['Restart the DSH web UI', 'dsh'],
+    'dsh-rollback': ['Change the DSH version', 'dsh'],
+    'dsh-disconnect': ['Disconnect DSH', 'dsh'],
+    'dsh-linger': ['Keep DSH running after logout'],
+    'dsh-refresh': ['Bring DSH up to date with GoProxy'],
+    'update-all': ['Update everything', 'opencode', 'dsh']
+  };
+  var SAVED_FOR_LATER = 'Saved in GoProxy. It goes live when opencode on this PC is idle.';
+  var PC_PROGRAMS = { opencode: 'opencode', dsh: 'DSH' };
+
+  function jobName(action) { return (PC_JOBS[action] || [action])[0]; }
+
+  // jobStops lists the programs an action restarts.
+  function jobStops(action) { return (PC_JOBS[action] || []).slice(1); }
+
+  function workText(w) {
+    if (!w.open) return 'last request ' + agoText(w.ended);
+    return w.open + (w.open === 1 ? ' open request' : ' open requests') + ', the oldest started ' + agoText(w.since);
+  }
+
+  // machineWorkText says which programs work with GoProxy right now.
+  function machineWorkText(v) {
+    var work = v.work || {};
+    return Object.keys(PC_PROGRAMS).filter(function (k) { return work[k]; }).map(function (k) {
+      return PC_PROGRAMS[k] + ': ' + workText(work[k]);
+    }).join(' · ') || 'nothing';
+  }
+
+  // askWhenBusy reads what the PC is doing and, when the action would stop it,
+  // asks the owner first. It answers what the call needs in its body ({} or
+  // {whenIdle: true}), or null for Cancel. canWait is false for the actions
+  // GoProxy only runs at once.
+  function askWhenBusy(v, action, canWait) {
+    return api.get(machinePath(v.id), { quiet: true }).then(function (res) {
+      var work = (res.machine || {}).work || {};
+      var busy = jobStops(action).filter(function (k) { return work[k]; });
+      if (!busy.length) return {};
+      return new Promise(function (resolve) {
+        var box = document.createElement('div');
+        box.innerHTML = busy.map(function (k) {
+          return '<p class="confirm-text"><strong>' + PC_PROGRAMS[k] + ' on ' + escapeHtml(v.name) + ' is working</strong> (' +
+            escapeHtml(workText(work[k])) + ').</p>';
+        }).join('') + '<p class="setting-note">This action restarts it: a running answer stops.' +
+          (canWait ? ' When idle starts it by itself after 5 minutes without a request.' : '') + '</p>';
+        var actions = [
+          { label: 'Cancel', onClick: function () { resolve(null); } },
+          { label: 'Do it now', variant: 'btn-danger', onClick: function () { resolve({}); } }
+        ];
+        if (canWait) actions.push({ label: 'When idle', variant: 'btn-primary', onClick: function () { resolve({ whenIdle: true }); } });
+        openModal(jobName(action), box, { actions: actions, onClose: function () { resolve(null); } });
+      });
+    });
+  }
+
   // startMachineJob asks the API to run one action and follows the job it
   // answers with. A second action on the same PC is refused (409).
   function startMachineJob(v, path, body, label) {
     if (machineBusy(v)) { toast('Another action is running on this PC.', 'error'); return Promise.resolve(); }
-    return api.post(machinePath(v.id, path), body || {}).then(function (res) {
-      followNewJob(v, res, label);
-    }).catch(function (e) {
-      if (e && e.status === 409) toast('Another action is running on this PC.', 'error');
-      else toast(machineErrText(e, 'Could not start this action.'), 'error');
-    });
+    var action = path.replace(/^\/(actions\/)?/, '');
+    return askWhenBusy(v, action, action !== 'dsh-disconnect').then(function (wait) {
+      if (!wait) return;
+      return api.post(machinePath(v.id, path), Object.assign({}, body, wait)).then(function (res) {
+        if (wait.whenIdle) jobWaits(v, label);
+        else followNewJob(v, res, label);
+      });
+    }).catch(function (e) { jobStartError(e, 'Could not start this action.'); });
+  }
+
+  function jobStartError(e, fallback) {
+    toast(e && e.status === 409 && e.data && e.data.error ? capitalize(e.data.error) + '.' : machineErrText(e, fallback), 'error');
+  }
+
+  function capitalize(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+
+  // jobWaits shows an action that starts by itself later.
+  function jobWaits(v, label) {
+    toast(label + ' starts when the PC is idle.', 'success');
+    return refreshMachinePage(v.id, true).then(function () { showJobCard(label); });
+  }
+
+  // showJobCard scrolls to the job the owner just started. The two Save
+  // buttons show their result beside themselves.
+  function showJobCard(label) {
+    var card = $('#mach-job-holder', viewEl);
+    if (!card || label === MODELS_JOB || label === WAIT_JOB) return;
+    var top = card.getBoundingClientRect().top;
+    if (top < 60 || top > window.innerHeight - 120) card.scrollIntoView({ block: 'start' });
+  }
+
+  // machineWorkChanged reads the open PC again when a request of one of its
+  // programs starts, moves on or ends, at most once in half a second.
+  function machineWorkChanged(a) {
+    var v = CURRENT_VIEW === 'machines' && mach.page && mach.page.machine;
+    if (!v || !a || !a.userId || (a.userId !== v.consoleUserID && a.userId !== v.dshUserID) || mach.workTimer) return;
+    mach.workTimer = setTimeout(function () {
+      mach.workTimer = null;
+      if (CURRENT_VIEW === 'machines' && machineIdFromHash() === v.id) refreshMachinePage(v.id, false);
+    }, 500);
+  }
+
+  function endJobWait(id, job, btn) {
+    if (!job) return Promise.resolve();
+    btn.disabled = true;
+    return api.post(machinePath(id, '/jobs/' + encodeURIComponent(job.id)), { 'do': btn.getAttribute('data-wait') }, { quiet: true })
+      .catch(function (e) { jobStartError(e, 'Could not do that.'); })
+      .then(function () { return refreshMachinePage(id, true); });
+  }
+
+  // jobKey changes when another job runs or waits on the PC.
+  function jobKey(v) { return [(v.job || {}).id, (v.waitingJob || {}).id].join(); }
+
+  // adoptJob follows the job that runs on the open PC when this page did not
+  // start it: after a reload, from another browser, or by GoProxy itself.
+  function adoptJob(v) {
+    var j = v.job;
+    if (!j || (mach.job && mach.job.machineId === v.id && (mach.job.jobId === j.id || !mach.job.done))) return;
+    mach.job = newJob(v.id, j.id, jobName(j.action));
+    startJobPoll();
+    followJob();
+  }
+
+  function newJob(machineId, jobId, label) {
+    return { machineId: machineId, jobId: jobId, label: label, lines: [], done: false, ok: false, error: '' };
   }
 
   function followNewJob(v, res, label) {
-    mach.job = { machineId: v.id, jobId: res.jobId, label: label, lines: [], done: false, ok: false, error: '' };
+    mach.job = newJob(v.id, res.jobId, label);
     paintMachinePage();
+    showJobCard(label);
     startJobPoll();
     followJob();
   }
@@ -3252,15 +3511,14 @@
         followNewJob(v, res, 'Setup OpenCode');
       });
     };
-    go(body).catch(function (e) {
+    askWhenBusy(v, 'setup', false).then(function (ok) { return ok && go(body); }).catch(function (e) {
       if (e && e.status === 401 && e.data && e.data.error === 'password required') {
         machineAskAdminPassword(v, 'Setup OpenCode', function (pw) {
           return go(Object.assign({}, body, { adminPassword: pw }));
         });
         return;
       }
-      if (e && e.status === 409) toast('Another action is running on this PC.', 'error');
-      else toast(machineErrText(e, 'Could not start this action.'), 'error');
+      jobStartError(e, 'Could not start this action.');
     });
   }
 
@@ -3323,7 +3581,21 @@
     }, JOB_POLL_MS);
   }
 
-  function machJobHTML() {
+  // machWaitingHTML is the card of an action that waits for the PC to be idle.
+  function machWaitingHTML() {
+    var j = mach.page && mach.page.machine.waitingJob;
+    if (!j) return '';
+    var who = jobStops(j.action).map(function (k) { return PC_PROGRAMS[k]; }).join(' and ');
+    return '<section class="card machine-section" id="mach-waiting"><div class="card-header machine-job-head"><h3>' + escapeHtml(jobName(j.action)) + '</h3>' +
+      '<span class="badge badge-amber">Waits for an idle PC</span></div>' +
+      '<p class="machine-state">Starts after 5 minutes without a request from ' + escapeHtml(who) + ' on this PC, within 24 hours. You can close this page. If GoProxy restarts before that, start the action again.</p>' +
+      '<div class="machine-btns"><button class="btn btn-secondary btn-sm" data-wait="now">Do it now</button>' +
+      '<button class="btn btn-secondary btn-sm" data-wait="cancel">Cancel</button></div></section>';
+  }
+
+  function machJobHTML() { return machWaitingHTML() + machRunningHTML(); }
+
+  function machRunningHTML() {
     var j = mach.job;
     if (!j || !mach.page || j.machineId !== mach.page.id) return '';
     var status = j.done ?
@@ -3385,7 +3657,7 @@
     var setup = btn('mach-oc-setup', 'Setup OpenCode', up, ready ? '' : 'btn-primary');
     return '<section class="card machine-section" id="mach-oc"><div class="card-header"><h3>opencode</h3></div>' +
       '<p class="machine-state">' + escapeHtml(machOpencodeLine(v)) +
-      (st.opencodeUntested && !st.opencodeTooOld ? ' <span class="badge badge-amber">untested version</span>' : '') + '</p>' +
+      (st.opencodeUntested && !st.opencodeTooOld ? ' <span class="badge badge-amber">untested version</span>' : '') + newVersionHTML(v.opencodeUpdate) + '</p>' +
       '<p class="setting-note">Setup OpenCode installs or updates opencode, connects it to GoProxy, sets its default model and turns on its web UI with your password.</p>' +
       '<div class="machine-btns">' + setup + '</div>' +
       '<details class="machine-more"' + (mach.moreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' + btns + '</div></details>' +
@@ -3526,9 +3798,18 @@
         '<div>~/.dsh/profiles/web/cordis.patch.yml on ' + escapeHtml(v.name) + ' defines a provider named goproxy, so DSH cannot use GoProxy. ' +
         'Rename or remove that provider there (GoProxy does not change that file), then use Restart web UI.</div></div>';
     }
+    if (st.dshStopsAtLogout) {
+      warn += '<div class="machine-alert machine-alert-info"><strong>The DSH web UI stops when ' + escapeHtml(v.user) + ' logs out of this PC.</strong>' +
+        '<div>Keep it running lets the services of this user run without a login (systemd lingering).</div>' +
+        '<div class="machine-alert-actions">' + btn('mach-dsh-linger', 'Keep it running', up) + '</div></div>';
+    }
+    var prev = st.dshPrevious || '';
+    var wentBack = !!v.dshSkipVersion && v.dshSkipVersion === prev;
+    var newer = v.dshUpdate && v.dshUpdate === v.dshSkipVersion ?
+      ' <span class="badge badge-blueGrey">' + escapeHtml(v.dshUpdate) + ' available, you went back from it</span>' : newVersionHTML(v.dshUpdate);
     return '<section class="card machine-section" id="mach-dsh"><div class="card-header"><h3>DeepSeek Harness (DSH) ' +
       '<span class="badge badge-amber" title="DeepSeek says its settings may change between versions">preview</span></h3></div>' +
-      '<p class="machine-state">' + escapeHtml(machDSHLine(v)) + '</p>' + warn +
+      '<p class="machine-state">' + escapeHtml(machDSHLine(v)) + newer + '</p>' + warn +
       '<p class="setting-note">Set up DSH installs DeepSeek Harness with its own Node in your user folder on the PC (about 1.1 GB; no sudo, other programs stay as they are), connects it to GoProxy with its own key, makes a GoProxy model its default (the Models list above applies to it too), adds GoProxy\'s quota to DSH\'s composer bar and runs its web UI, also after a reboot.</p>' +
       '<label class="sess-switch machine-switch"><span class="switch"><input type="checkbox" id="mach-dsh-lan"' +
       (v.dshLocalOnly === false ? ' checked' : '') + dis + ' aria-label="Web UI reachable from the local network"><span class="track"></span></span>' +
@@ -3545,6 +3826,7 @@
       btn('mach-dsh-copy', 'Copy login link', !!st.online && !machineNeedsKey(v) && st.dshService === 'active') +
       btn('mach-dsh-restart', 'Restart web UI', up && installed) +
       btn('mach-dsh-update', 'Update DSH', up && installed) +
+      (prev ? btn('mach-dsh-rollback', (wentBack ? 'Use ' + prev + ' again' : 'Go back to ' + prev), up) : '') +
       btn('mach-dsh-disconnect', 'Disconnect', up && installed && (st.dshConnected || !!st.dshService)) +
       '</div></details>' +
       '<p class="setting-note">Open DSH shows its web UI through GoProxy, signed in, so it also works with the web UI on that PC only.' +
@@ -3578,15 +3860,14 @@
         followNewJob(v, res, 'Set up DSH');
       });
     };
-    go(body).catch(function (e) {
+    askWhenBusy(v, 'dsh-setup', false).then(function (ok) { return ok && go(body); }).catch(function (e) {
       if (e && e.status === 401 && e.data && e.data.error === 'password required') {
         machineAskAdminPassword(v, 'Set up DSH', function (pw) {
           return go(Object.assign({}, body, { adminPassword: pw }));
         });
         return;
       }
-      if (e && e.status === 409) toast('Another action is running on this PC.', 'error');
-      else toast(machineErrText(e, 'Could not start this action.'), 'error');
+      jobStartError(e, 'Could not start this action.');
     });
   }
 
@@ -3608,6 +3889,18 @@
     return { port: port, localOnly: !!(lan && !lan.checked) };
   }
 
+  function confirmDSHRollback(v) {
+    var st = v.status || {}, prev = st.dshPrevious;
+    var again = v.dshSkipVersion === prev;
+    confirmDialog('DSH on ' + v.name + ' changes from ' + st.dshVersion + ' to ' + prev + ' and its web UI restarts. ' +
+      (again ? '' : 'Update everything then leaves ' + st.dshVersion + ' out. ') + 'Sessions and settings stay.', {
+      title: again ? 'Use DSH ' + prev + ' again' : 'Go back to DSH ' + prev,
+      confirmLabel: again ? 'Use ' + prev : 'Go back'
+    }).then(function (ok) {
+      if (ok) startMachineJob(v, '/actions/dsh-rollback', {}, jobName('dsh-rollback'));
+    });
+  }
+
   function confirmDSHDisconnect(v) {
     confirmDialog('This stops the DSH web UI on ' + v.name + ', removes GoProxy from its models and its GoProxy key, and the old key stops working at once. DeepSeek Harness, its sessions and your own settings stay.', {
       title: 'Disconnect DSH',
@@ -3623,8 +3916,6 @@
   // attachMachModels puts the Models section back after a repaint. It is its
   // own node, so a live update never throws away unsaved choices or the
   // search text.
-  var MODELS_JOB = 'Save models';
-
   function attachMachModels(v, focused) {
     var slot = $('#mach-models-slot', viewEl);
     if (!slot) return;
@@ -3662,7 +3953,7 @@
 
   function paintMachModels(mm) {
     mm.node.innerHTML = '<div class="card-header"><h3>Models</h3></div>' +
-      '<p class="setting-note">Only these models show up in opencode on this PC. Each is listed once: GoProxy picks the provider and changes it when one runs out. The default is the model opencode starts with. Saving restarts opencode on this PC, so the change is live right away; a prompt that is running there stops.</p>' +
+      '<p class="setting-note">Only these models show up in opencode on this PC. Each is listed once: GoProxy picks the provider and changes it when one runs out. The default is the model opencode starts with. Saving restarts opencode on this PC, so the change is live right away. If opencode is working, GoProxy asks first.</p>' +
       '<input class="field-input" id="mm-q" type="search" placeholder="Search models" aria-label="Search models" value="' + escapeHtml(mm.q) + '">' +
       '<div class="mm-list" id="mm-list"></div>' +
       '<div class="machine-dlg-err" id="mm-err" hidden></div>' +
@@ -3738,14 +4029,15 @@
 
   function saveMachModels(mm) {
     var ids = mm.rows.filter(function (r) { return mm.on[r.id]; }).map(function (r) { return r.id; });
-    api.put(machinePath(mm.machineId, '/models'), { models: ids, 'default': mm.def }).then(function (res) {
-      mm.dirty = false;
-      mm.set = true;
-      mm.result = null;
-      mach.job = { machineId: mm.machineId, jobId: res.jobId, label: MODELS_JOB, lines: [], done: false, ok: false, error: '' };
-      paintMachinePage();
-      startJobPoll();
-      followJob();
+    askWhenBusy(mm.v, 'models', true).then(function (wait) {
+      if (!wait) return;
+      return api.put(machinePath(mm.machineId, '/models'), Object.assign({ models: ids, 'default': mm.def }, wait)).then(function (res) {
+        mm.dirty = false;
+        mm.set = true;
+        mm.result = wait.whenIdle ? { ok: true, text: SAVED_FOR_LATER } : null;
+        if (wait.whenIdle) jobWaits(mm.v, MODELS_JOB);
+        else followNewJob(mm.v, res, MODELS_JOB);
+      });
     }).catch(function (e) { errShow('mm-err', mm.node, machineErrText(e, 'Could not save the models.')); });
   }
 
@@ -3754,7 +4046,6 @@
   // The wait opencode gives the first answer, per PC: the same choices as the
   // Settings card, with "Same as Settings" first. It is its own node, so a
   // live repaint keeps a value the owner picked but has not saved.
-  var WAIT_JOB = 'Save wait for the first answer';
   var WAIT_DEFAULT_SEC = 600;
   var WAIT_CHOICES_SEC = [300, 600, 900, 1200, 1800];
 
@@ -3848,14 +4139,15 @@
   }
 
   function saveMachWait(mw) {
-    api.put(machinePath(mw.machineId, '/header-timeout'), { headerTimeoutSec: mw.picked }).then(function (res) {
-      mw.stored = mw.picked;
-      mw.dirty = false;
-      mw.result = null;
-      mach.job = { machineId: mw.machineId, jobId: res.jobId, label: WAIT_JOB, lines: [], done: false, ok: false, error: '' };
-      paintMachinePage();
-      startJobPoll();
-      followJob();
+    askWhenBusy(mw.v, 'headertimeout', true).then(function (wait) {
+      if (!wait) return;
+      return api.put(machinePath(mw.machineId, '/header-timeout'), Object.assign({ headerTimeoutSec: mw.picked }, wait)).then(function (res) {
+        mw.stored = mw.picked;
+        mw.dirty = false;
+        mw.result = wait.whenIdle ? { ok: true, text: SAVED_FOR_LATER } : null;
+        if (wait.whenIdle) jobWaits(mw.v, WAIT_JOB);
+        else followNewJob(mw.v, res, WAIT_JOB);
+      });
     }).catch(function (e) { errShow('mw-err', mw.node, machineErrText(e, 'Could not save the wait.')); });
   }
 
@@ -4194,6 +4486,8 @@
       if (p) startMachineJob(v, '/actions/dsh-restart', p, 'Restart the DSH web UI');
     });
     on('mach-dsh-update', function () { startMachineJob(v, '/actions/dsh-update', {}, 'Update DSH'); });
+    on('mach-dsh-rollback', function () { confirmDSHRollback(v); });
+    on('mach-dsh-linger', function () { startMachineJob(v, '/actions/dsh-linger', {}, jobName('dsh-linger')); });
     on('mach-dsh-copy', function () { copyDSHLink(v); });
     on('mach-dsh-disconnect', function () { confirmDSHDisconnect(v); });
     var dshMore = $('#mach-dsh .machine-more', el);
@@ -4783,7 +5077,10 @@
     else if (!ev || !ev.machineId || ev.machineId === id) refreshMachinePage(id, true);
   };
   state.onMachineJob = function (ev) {
-    if (ev && mach.job && ev.jobId === mach.job.jobId) followJob();
+    if (!ev) return;
+    if (mach.job && ev.jobId === mach.job.jobId) { followJob(); return; }
+    // Started somewhere else, or its wait ended: the open page picks it up.
+    if (CURRENT_VIEW === 'machines' && ev.machineId === machineIdFromHash()) refreshMachinePage(ev.machineId, false);
   };
 
   registerView('machines', renderMachinesView);
@@ -9569,6 +9866,7 @@
     if (root.matches && root.matches('.machine-section, .settings-card')) secs.unshift(root);
     secs.forEach(function (sec) {
       if (sec.querySelector(':scope > .sec-body') || sec.querySelector(':scope > .kill-switch')) return;
+      if (sec.closest('#mach-job-holder')) return; // what runs now is always open
       var header = sec.querySelector(':scope > .card-header') || sec.querySelector(':scope > h3');
       var h3 = header && (header.tagName === 'H3' ? header : header.querySelector('h3'));
       if (!h3) return;

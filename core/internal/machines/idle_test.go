@@ -61,8 +61,8 @@ func TestActionWaitsUntilIdle(t *testing.T) {
 		t.Fatalf("job %+v", j)
 	}
 	v, _ := af.svc.Get(af.machineID)
-	if v.Job == nil || v.Job.ID != id || !v.Job.Waiting || v.DSHWork == nil || v.DSHWork.Open != 1 {
-		t.Fatalf("view: job %+v, work %+v", v.Job, v.DSHWork)
+	if v.Job != nil || v.WaitingJob == nil || v.WaitingJob.ID != id || v.DSHWork == nil || v.DSHWork.Open != 1 {
+		t.Fatalf("view: job %+v, waiting %+v, work %+v", v.Job, v.WaitingJob, v.DSHWork)
 	}
 	if job := af.run(t, ActionDSHLinger, ActionParams{}); !job.OK {
 		t.Fatalf("the PC is blocked: %+v", job)
@@ -84,7 +84,7 @@ func TestActionWaitsUntilIdle(t *testing.T) {
 	if j := waitJob(t, af.svc, af.machineID, id); !j.OK || j.Waiting {
 		t.Fatalf("job %+v", j)
 	}
-	if v, _ := af.svc.Get(af.machineID); v.Job != nil || v.DSHWork != nil {
+	if v, _ := af.svc.Get(af.machineID); v.Job != nil || v.WaitingJob != nil || v.DSHWork != nil {
 		t.Fatalf("after the end: job %+v, work %+v", v.Job, v.DSHWork)
 	}
 }
@@ -233,4 +233,31 @@ func TestQuietJobs(t *testing.T) {
 	if e, _ := got(); e != 1 {
 		t.Fatalf("%d ends for one job of the owner", e)
 	}
+}
+
+// The page shows both: the action that runs and the one that waits.
+func TestRunningAndWaitingJob(t *testing.T) {
+	af, w, uid := newIdleFixture(t)
+	w.set(uid, Work{Open: 1})
+	waits, err := af.svc.Start(af.machineID, ActionDSHRestart, ActionParams{WhenIdle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	af.writeCtl(t, "slow", "x")
+	runs, err := af.svc.Start(af.machineID, ActionWebUI, ActionParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, _ := af.svc.Get(af.machineID)
+	if v.Job == nil || v.Job.ID != runs || v.WaitingJob == nil || v.WaitingJob.ID != waits {
+		t.Fatalf("job %+v, waiting %+v", v.Job, v.WaitingJob)
+	}
+	waitJob(t, af.svc, af.machineID, runs)
+	if v, _ = af.svc.Get(af.machineID); v.Job != nil || v.WaitingJob == nil {
+		t.Fatalf("after it: job %+v, waiting %+v", v.Job, v.WaitingJob)
+	}
+	if err := af.svc.EndWait(af.machineID, waits, false); err != nil {
+		t.Fatal(err)
+	}
+	waitJob(t, af.svc, af.machineID, waits)
 }

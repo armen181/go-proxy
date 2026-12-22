@@ -99,6 +99,10 @@ func TestUpdateAll(t *testing.T) {
 	if _, use := af.versions(t); use != "0.3.1" || !strings.Contains(out, "is the newest version") {
 		t.Fatalf("in use %q\n%s", use, out)
 	}
+	// The end says what the PC has now: the page shows the last line.
+	if last := job.Lines[len(job.Lines)-1]; last != "Now opencode 2.5.1, DSH 0.3.1" {
+		t.Fatalf("last line %q", last)
+	}
 	if strings.Contains(af.calls(t), "upgrade") {
 		t.Fatal("upgraded an opencode that is the newest")
 	}
@@ -161,7 +165,7 @@ func TestMonitorKeepsGoProxysPartUpToDate(t *testing.T) {
 		t.Helper()
 		m.runOnce(context.Background())
 		deadline := time.Now().Add(10 * time.Second)
-		for af.svc.currentJob(af.machineID) != nil {
+		for r, _ := af.svc.openJobs(af.machineID); r != nil; r, _ = af.svc.openJobs(af.machineID) {
 			if time.Now().After(deadline) {
 				t.Fatal("the job does not end")
 			}

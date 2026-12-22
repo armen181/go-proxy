@@ -127,7 +127,7 @@ type dshPartTry struct {
 // GoProxy's part than this GoProxy writes. It restarts nothing. A PC where it
 // does not work is tried again after an hour.
 func (s *Service) keepDSHPart(ctx context.Context, v View) {
-	if !v.Status.Online || !v.Status.DSHConnected || (v.Job != nil && !v.Job.Waiting) {
+	if !v.Status.Online || !v.Status.DSHConnected || v.Job != nil {
 		return
 	}
 	pcIP, err := s.checkAddress(ctx, v.Host)

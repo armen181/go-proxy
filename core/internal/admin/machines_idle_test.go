@@ -37,8 +37,8 @@ func TestMachineActionWhenIdle(t *testing.T) {
 
 	path := "/api/machines/" + id
 	jobID := f.startJob(t, path+"/actions/update", map[string]any{"whenIdle": true})
-	job, _ := pc()["job"].(map[string]any)
-	if job["id"] != jobID || job["waiting"] != true || job["action"] != "update" {
+	job, _ := pc()["waitingJob"].(map[string]any)
+	if job["id"] != jobID || job["action"] != "update" || pc()["job"] != nil {
 		t.Fatalf("job of the PC = %v", job)
 	}
 	if code, out := f.call(t, http.MethodPost, path+"/webui", testToken, map[string]any{"whenIdle": true}); code != http.StatusConflict || out["error"] != machines.ErrWaiting.Error() {
@@ -50,7 +50,7 @@ func TestMachineActionWhenIdle(t *testing.T) {
 	if code, out := f.call(t, http.MethodPost, path+"/jobs/"+jobID, testToken, map[string]any{"do": "cancel"}); code != http.StatusOK {
 		t.Fatalf("cancel: %d %v", code, out)
 	}
-	if j := f.waitJob(t, id, jobID); j["ok"] != false || pc()["job"] != nil {
+	if j := f.waitJob(t, id, jobID); j["ok"] != false || pc()["waitingJob"] != nil {
 		t.Fatalf("cancelled job = %v", j)
 	}
 

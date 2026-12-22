@@ -119,15 +119,22 @@ func (s *Service) take(job *Job) bool {
 	return true
 }
 
-// currentJob returns the PC's running job, else its waiting one (nil: none).
-func (s *Service) currentJob(id string) *Job {
+// openJobs returns the PC's running job and the one that waits (nil: none).
+func (s *Service) openJobs(id string) (running, waiting *Job) {
 	s.act.mu.Lock()
 	defer s.act.mu.Unlock()
 	jobID := s.act.busy[id]
 	for _, j := range s.act.jobs {
-		if j.ID == jobID || (jobID == "" && j.MachineID == id && j.Waiting) {
-			return &Job{ID: j.ID, MachineID: id, Action: j.Action, Started: j.Started, Waiting: j.Waiting}
+		if j.MachineID != id {
+			continue
+		}
+		c := &Job{ID: j.ID, MachineID: id, Action: j.Action, Started: j.Started, Waiting: j.Waiting}
+		switch {
+		case j.ID == jobID:
+			running = c
+		case j.Waiting:
+			waiting = c
 		}
 	}
-	return nil
+	return running, waiting
 }

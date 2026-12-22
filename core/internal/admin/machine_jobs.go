@@ -22,12 +22,18 @@ type workJSON struct {
 	Ended *time.Time `json:"ended,omitempty"` // when the last request ended
 }
 
-// machineJobJSON is the action that runs or waits on the PC.
+// machineJobJSON is an action that runs or waits on the PC.
 type machineJobJSON struct {
 	ID      string    `json:"id"`
 	Action  string    `json:"action"`
 	Started time.Time `json:"started"`
-	Waiting bool      `json:"waiting,omitempty"`
+}
+
+func openJobOf(j *machines.Job) *machineJobJSON {
+	if j == nil {
+		return nil
+	}
+	return &machineJobJSON{ID: j.ID, Action: string(j.Action), Started: j.Started}
 }
 
 func workOf(w *machines.Work) *workJSON {

@@ -49,12 +49,14 @@ type machineJSON struct {
 	Status         statusJSON `json:"status"`
 	// OpencodeUpdate and DSHUpdate are newer versions than the PC has;
 	// DSHSkipVersion is the one it went back from. Work says what a restart
-	// would interrupt now, Job which action runs or waits on the PC.
+	// would interrupt now, Job which action runs on the PC and WaitingJob which
+	// one waits for it to be idle.
 	OpencodeUpdate string           `json:"opencodeUpdate,omitempty"`
 	DSHUpdate      string           `json:"dshUpdate,omitempty"`
 	DSHSkipVersion string           `json:"dshSkipVersion,omitempty"`
 	Work           *machineWorkJSON `json:"work,omitempty"`
 	Job            *machineJobJSON  `json:"job,omitempty"`
+	WaitingJob     *machineJobJSON  `json:"waitingJob,omitempty"`
 	// MCPMachines are the Remote PCs this PC's opencode may use through its
 	// own MCP key (Setup OpenCode); ids only, never the key.
 	MCPMachines []string `json:"mcpMachines,omitempty"`
@@ -147,9 +149,7 @@ func machineView(v machines.View) machineJSON {
 	if v.OpencodeWork != nil || v.DSHWork != nil {
 		m.Work = &machineWorkJSON{Opencode: workOf(v.OpencodeWork), DSH: workOf(v.DSHWork)}
 	}
-	if v.Job != nil {
-		m.Job = &machineJobJSON{ID: v.Job.ID, Action: string(v.Job.Action), Started: v.Job.Started, Waiting: v.Job.Waiting}
-	}
+	m.Job, m.WaitingJob = openJobOf(v.Job), openJobOf(v.WaitingJob)
 	if m.DSHPort == 0 {
 		m.DSHPort = machines.DSHDefaultPort
 	}

@@ -98,11 +98,12 @@ type View struct {
 	Status      Status
 	PendingKey  *sshx.HostKeyError
 	// OpencodeWork and DSHWork say what a restart would interrupt now (nil:
-	// nothing). Job is the action that runs or waits on the PC (nil: none).
+	// nothing). Job is the action that runs on the PC, WaitingJob the one that
+	// waits for it to be idle (nil: none).
 	OpencodeWork, DSHWork *Work
+	Job, WaitingJob       *Job
 	// OpencodeUpdate and DSHUpdate are the newer versions there are ("" = none).
 	OpencodeUpdate, DSHUpdate string
-	Job                       *Job
 }
 
 // Options configures a Service.
@@ -248,7 +249,8 @@ func (s *Service) viewOf(m config.Machine) View {
 
 	st = s.signInStatus(m, st)
 	v := View{Machine: m, Confirmed: m.HostKey != "", Status: st, PendingKey: pk,
-		OpencodeWork: s.work(m.ConsoleUserID), DSHWork: s.work(m.DSHUserID), Job: s.currentJob(m.ID)}
+		OpencodeWork: s.work(m.ConsoleUserID), DSHWork: s.work(m.DSHUserID)}
+	v.Job, v.WaitingJob = s.openJobs(m.ID)
 	v.OpencodeUpdate, v.DSHUpdate = s.updatesOf(st)
 	switch {
 	case m.HostKey != "":
