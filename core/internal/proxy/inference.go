@@ -180,6 +180,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// every chat body before forwarding.
 	guardRatio := s.contextRatio(model)
 	ctxEstimate := 0
+	var guardRec *store.ContextGuardRecord
 	switch path {
 	case "/v1/chat/completions":
 		if nb, changed := sanitizeChatBody(body, model); changed {
@@ -194,12 +195,17 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		nb, trunc, over, est := enforceChatContextLimitFactsRatio(body, model, facts, guardRatio)
 		ctxEstimate = est
 		if over != nil {
+			guardRec = &store.ContextGuardRecord{EstBefore: over.Estimated, Limit: over.Limit, Budget: over.Budget, Overflow: true}
+			rec.ContextGuard = guardRec
 			writeContextOverflow(w, path, model, over)
 			rec.Status = http.StatusBadRequest
 			rec.Error = over.Error()
 			s.finish(*rec, start)
 			return
 		} else if trunc != nil && trunc.Truncated {
+			guardRec = &store.ContextGuardRecord{EstBefore: trunc.EstBefore, EstAfter: trunc.EstAfter, Limit: trunc.Limit, Budget: trunc.Budget,
+				DroppedMsgs: trunc.DroppedMsgs, DroppedUnits: trunc.DroppedUnits}
+			rec.ContextGuard = guardRec
 			log.Printf("proxy: context guard truncated chat for model %s: est ~%d->~%d tokens (limit %d, budget ~%d, dropped %d msgs in %d turns)",
 				model, trunc.EstBefore, trunc.EstAfter, trunc.Limit, trunc.Budget, trunc.DroppedMsgs, trunc.DroppedUnits)
 			w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("msgs-dropped=%d est-before=%d est-after=%d limit=%d", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
@@ -211,12 +217,17 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		nb, trunc, over, est := enforceResponsesContextLimitFactsRatio(body, model, facts, guardRatio)
 		ctxEstimate = est
 		if over != nil {
+			guardRec = &store.ContextGuardRecord{EstBefore: over.Estimated, Limit: over.Limit, Budget: over.Budget, Overflow: true}
+			rec.ContextGuard = guardRec
 			writeContextOverflow(w, path, model, over)
 			rec.Status = http.StatusBadRequest
 			rec.Error = over.Error()
 			s.finish(*rec, start)
 			return
 		} else if trunc != nil && trunc.Truncated {
+			guardRec = &store.ContextGuardRecord{EstBefore: trunc.EstBefore, EstAfter: trunc.EstAfter, Limit: trunc.Limit, Budget: trunc.Budget,
+				DroppedMsgs: trunc.DroppedMsgs, DroppedUnits: trunc.DroppedUnits}
+			rec.ContextGuard = guardRec
 			log.Printf("proxy: context guard truncated responses input for model %s: est ~%d->~%d tokens (limit %d, budget ~%d, dropped %d items in %d turns)",
 				model, trunc.EstBefore, trunc.EstAfter, trunc.Limit, trunc.Budget, trunc.DroppedMsgs, trunc.DroppedUnits)
 			w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("items-dropped=%d est-before=%d est-after=%d limit=%d", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
@@ -604,7 +615,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			})
 		}
 		var sendAt time.Time
-		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel), rec.Stream, &sendAt)
+		var tries []store.RequestTry
+		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel), rec.Stream, &sendAt, &tries)
+		rec.Tries = tries
 		if !sendAt.IsZero() {
 			sentAt = sendAt
 		}
@@ -631,6 +644,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 				return
 			}
 			if trunc != nil && trunc.Truncated && string(nb) != string(body) {
+				guardRec = &store.ContextGuardRecord{EstBefore: trunc.EstBefore, EstAfter: trunc.EstAfter, Limit: trunc.Limit, Budget: trunc.Budget,
+					DroppedMsgs: trunc.DroppedMsgs, DroppedUnits: trunc.DroppedUnits, Retried: true}
+				rec.ContextGuard = guardRec
 				log.Printf("proxy: upstream context-length 400 for %s; tightened cut to est ~%d, dropping %d more",
 					model, trunc.EstAfter, trunc.DroppedMsgs)
 				body = nb

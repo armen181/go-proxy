@@ -46,11 +46,15 @@ func TestForwardRetryReportsSendTime(t *testing.T) {
 	before := time.Now()
 	var sentAt time.Time
 	rec := httptest.NewRecorder()
+	var tries []store.RequestTry
 	status, _, err, _ := h.srv.forwardWithRetryMethod(context.Background(), rec, []byte(chatReq),
 		"/v1/chat/completions", http.MethodPost, upstream.AuthBearer,
-		[]string{"od1"}, "deepseek-v4.1-flash", false, false, config.ProviderOpenDesign, false, &sentAt)
+		[]string{"od1"}, "deepseek-v4.1-flash", false, false, config.ProviderOpenDesign, false, &sentAt, &tries)
 	if status != 200 || err != nil {
 		t.Fatalf("forward: status=%d err=%v", status, err)
+	}
+	if len(tries) != 1 || tries[0].AccountID != "od1" || tries[0].Status != 200 {
+		t.Fatalf("tries = %+v, want one successful od1 try", tries)
 	}
 	if sentAt.Before(before) || sentAt.After(time.Now()) {
 		t.Fatalf("sentAt = %v, want between %v and now", sentAt, before)

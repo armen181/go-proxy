@@ -85,6 +85,28 @@ type StateAccount struct {
 	NoApiAccess bool `json:"noApiAccess,omitempty"`
 }
 
+// RequestTry is one upstream attempt for a request.
+type RequestTry struct {
+	AccountID  string `json:"accountId,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Status     int    `json:"status,omitempty"`
+	Error      string `json:"error,omitempty"`
+	RequestID  string `json:"requestId,omitempty"`
+	DurationMS int64  `json:"durationMs,omitempty"`
+}
+
+// ContextGuardRecord describes what the context guard did for a request.
+type ContextGuardRecord struct {
+	EstBefore    int  `json:"estBefore,omitempty"`
+	EstAfter     int  `json:"estAfter,omitempty"`
+	Limit        int  `json:"limit,omitempty"`
+	Budget       int  `json:"budget,omitempty"`
+	DroppedMsgs  int  `json:"droppedMsgs,omitempty"`
+	DroppedUnits int  `json:"droppedUnits,omitempty"`
+	Overflow     bool `json:"overflow,omitempty"`
+	Retried      bool `json:"retried,omitempty"`
+}
+
 // RequestRecord is one proxied request outcome. It never contains prompt
 // bodies or keys; request bodies are captured separately in the bodies log
 // (request_bodies.log) keyed by [RequestRecord.ID] when capture is enabled
@@ -160,6 +182,12 @@ type RequestRecord struct {
 	// Count is how many requests a summary record stands for (hourly
 	// totals, see History). 0 means 1; request-list records never set it.
 	Count int `json:"count,omitempty"`
+	// Tries are the upstream attempts made for this request (account, status,
+	// duration, response ids and error), for the request drill-down.
+	Tries []RequestTry `json:"tries,omitempty"`
+	// ContextGuard records an estimator cut (or a tighten-and-retry after an
+	// upstream context-length 400), when one happened.
+	ContextGuard *ContextGuardRecord `json:"contextGuard,omitempty"`
 	// ErrorCleared marks a failure from before the operator's "Clear errors"
 	// (Store.SetErrorsClearedAt). It is set on the copies the store hands out
 	// and never saved; see Failed.

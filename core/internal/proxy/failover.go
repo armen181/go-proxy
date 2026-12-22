@@ -72,7 +72,7 @@ const retryClassMax = 2
 // (inference is POST; /v1/usage is GET; replays reuse the captured method).
 // When the response was successful, *sentAt (if non-nil) is set to the time
 // the winning upstream attempt was sent, after any peak or quota hold.
-func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind, streaming bool, sentAt *time.Time) (int, string, error, store.Tokens) {
+func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWriter, body []byte, path, method string, style upstream.AuthStyle, candidates []string, model string, translatedToChat, translatedToResponses bool, home config.ProviderKind, streaming bool, sentAt *time.Time, tries *[]store.RequestTry) (int, string, error, store.Tokens) {
 	var lastErr error
 	// classFails counts 5xx / network failures per provider for this request.
 	classFails := map[config.ProviderKind]int{}
@@ -331,6 +331,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		useSuccess := func(resp *http.Response, acctID string, acct *accounts.Account) (int, string, error, store.Tokens, bool) {
 			r := finishSuccess(resp, acctID, acct)
 			if r.retry {
+				if tries != nil && len(*tries) > 0 {
+					last := &(*tries)[len(*tries)-1]
+					last.Status = http.StatusBadGateway
+					last.Error = "stream failed before content: " + clipLog(r.err.Error())
+				}
 				s.logf("account %s: upstream stream failed before content: %s", acctID, clipLog(r.err.Error()))
 				classFails[acct.Provider]++
 				lastErr = r.err
@@ -362,6 +367,19 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		acctStyle := backendFor(acct.Provider).StyleFor(path, style)
 		sent = time.Now()
 		resp, err := s.forwardWithTransportRetry(ctx, &acct, sendBody, path, method, acctStyle)
+		if tries != nil {
+			tr := store.RequestTry{AccountID: acctID, Provider: string(acct.Provider), DurationMS: time.Since(sent).Milliseconds()}
+			if err != nil {
+				tr.Error = clipLog(err.Error())
+			} else {
+				tr.Status = resp.StatusCode
+				tr.RequestID = responseIDs(resp)
+				if resp.StatusCode >= 400 {
+					tr.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+				}
+			}
+			*tries = append(*tries, tr)
+		}
 		if err != nil {
 			// A canceled client is not an account failure: no failover, no
 			// cooldown, no 502 written to a connection that is gone.

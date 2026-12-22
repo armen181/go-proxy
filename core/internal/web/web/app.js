@@ -1546,6 +1546,11 @@
     if (r.error) html += '<div class="dlg-err">' + escapeHtml(r.error) + '</div>';
     row.innerHTML = html;
 
+    var det = document.createElement('button');
+    det.className = 'btn btn-ghost btn-sm replay-btn';
+    det.innerHTML = icon('search', 13) + ' Details';
+    det.addEventListener('click', function () { openRequestDetails(r); });
+    row.appendChild(det);
     if (r.id && state.data && state.data.settings && state.data.settings.captureResponses) {
       var ib = document.createElement('button');
       ib.className = 'btn btn-ghost btn-sm replay-btn';
@@ -1570,6 +1575,62 @@
       row.appendChild(btn);
     }
     return row;
+  }
+
+  // requestReportText builds the copyable drill-down report for one request:
+  // phases (pause, upload/first token, generation), guard cut and each
+  // upstream attempt with its response ids.
+  function requestReportText(r) {
+    var lines = [];
+    lines.push('GoProxy request report');
+    lines.push('time: ' + (r.time || ''));
+    lines.push('status: ' + (r.status || ''));
+    lines.push('model: ' + (r.model || ''));
+    if (r.provider) lines.push('provider: ' + r.provider);
+    if (r.accountId) lines.push('account: ' + r.accountId);
+    if (r.sessionId) lines.push('session: ' + r.sessionId);
+    if (r.userId) lines.push('user: ' + (r.userName || r.userId));
+    lines.push('latencyMs: ' + (r.latencyMs || 0));
+    lines.push('pausedMs: ' + (r.pausedMs || 0));
+    lines.push('firstTokenMs: ' + (r.firstTokenMs || 0));
+    lines.push('phasest: pause=' + (r.pausedMs || 0) + 'ms, upload/prefill=' + (r.firstTokenMs || 0) +
+      'ms, generation=' + Math.max(0, (Number(r.latencyMs) || 0) - (Number(r.firstTokenMs) || 0)) + 'ms');
+    if (r.tokens && r.tokens.reported) {
+      lines.push('tokens: input=' + (r.tokens.input || 0) + ', cached=' + (r.tokens.cached || 0) +
+        ', output=' + (r.tokens.output || 0) + ', cacheWrite=' + (r.tokens.cacheWrite || 0));
+    }
+    if (r.estimatedCost) lines.push('estimatedCostUSD: ' + r.estimatedCost);
+    if (r.contextGuard) {
+      var g = r.contextGuard;
+      lines.push('contextGuard: ' + (g.overflow ? 'overflow ' : 'cut ') +
+        (g.estBefore || '?') + ' -> ' + (g.estAfter || '?') + ' tokens (limit ' + (g.limit || '?') +
+        ', budget ' + (g.budget || '?') + ', dropped ' + (g.droppedMsgs || 0) + ' msgs/' + (g.droppedUnits || 0) +
+        ' units' + (g.retried ? ', retried after upstream 400' : '') + ')');
+    }
+    var tries = r.tries || [];
+    if (tries.length) {
+      lines.push('tries (' + tries.length + '):');
+      tries.forEach(function (t, i) {
+        lines.push('  ' + (i + 1) + '. account=' + (t.accountId || '?') + (t.provider ? ' (' + t.provider + ')' : '') +
+          ' status=' + (t.status || 0) + ' duration=' + (t.durationMs || 0) + 'ms' +
+          (t.requestId ? ' ids=' + t.requestId : '') + (t.error ? ' error=' + t.error : ''));
+      });
+    }
+    if (r.error) lines.push('error: ' + r.error);
+    return lines.join('\n');
+  }
+
+  function openRequestDetails(r) {
+    var report = requestReportText(r);
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="inspect-pane"><div class="inspect-head">Request drill-down' +
+      ' <button class="btn btn-secondary btn-sm" id="report-copy">' + icon('copy', 12) + ' Copy report for Open-Design</button></div>' +
+      '<pre class="inspect-pre">' + escapeHtml(report) + '</pre></div>';
+    openModal('Request details \u00b7 ' + (r && r.model ? state.bareModel(r.model) : 'request'), holder, { width: '640px' });
+    var btn = $('#report-copy', holder);
+    if (btn) btn.addEventListener('click', function () {
+      navigator.clipboard.writeText(report).then(function () { toast('Report copied', 'success'); });
+    });
   }
 
   // prettyJSON formats a JSON string (or raw text) for display; returns the
