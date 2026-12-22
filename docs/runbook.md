@@ -246,6 +246,7 @@ and connect with `?ticket=`. Tokens in the URL are not accepted.
 | `/api/cache-guard`, `/api/cache-guard/{id}` | cache guard |
 | `/api/sessions`, `/api/sessions/defaults`, `/api/sessions/{id}` | sessions, pause defaults, per-session pause |
 | `/api/requests`, `/api/requests/{id}` | request log |
+| `/api/audit` | history of changes: who, what, when (`audit.log` in the data folder; at most 1 MB and one year; names, never values) |
 | `/api/users`, `/api/users/{id}` | API users (proxy keys) |
 | `/api/users/{id}/console-revoke` | revoke opencode sign-in tokens (web login only) |
 | `/api/opencode/signins`, `/api/opencode/signins/approve`, `/api/opencode/signins/deny`, `/api/opencode/connect` | opencode sign-in approval and connect command (web login only; device tokens get 403, see `docs/API.md`) |

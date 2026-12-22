@@ -169,6 +169,8 @@ type Server struct {
 	// eventsEnd is closed by EndEvents.
 	eventsEnd     chan struct{}
 	eventsEndOnce sync.Once
+	// audit is the history of changes (audit.go; nil without a data folder).
+	audit *auditLog
 	sessions      *sessionStore
 	// od tracks Open-Design "Sign in for usage" flows (od_login.go).
 	odOnce sync.Once
@@ -188,7 +190,8 @@ func New(opts Options) *Server {
 		opts.Logger = log.Default()
 	}
 	s := &Server{opts: opts, log: opts.Logger, sessions: newSessionStore(), eventsEnd: make(chan struct{})}
-	s.handler = netguard.Guard(gzipJSON(s.routes()), netguard.AllowLocal(s.allowedHosts))
+	s.audit = openAudit(opts.DataDir, opts.Logger)
+	s.handler = netguard.Guard(gzipJSON(s.audited(s.routes())), netguard.AllowLocal(s.allowedHosts))
 	// A new opencode sign-in is announced on the event bus (SSE) so the admin
 	// UI can offer to approve it.
 	if s.opts.Devices != nil && s.opts.Bus != nil {
@@ -380,6 +383,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/export/stats.json", s.auth(s.handleExportStats))
 	mux.HandleFunc("/api/metrics", s.auth(s.handleMetrics))
 	mux.HandleFunc("/api/logs", s.authWeb(s.handleLogs))
+	mux.HandleFunc("/api/audit", s.auth(s.handleAudit))
 	mux.HandleFunc("/api/tokens", s.auth(s.handleTokens))
 	mux.HandleFunc("/api/tokens/", s.auth(s.handleTokenItem))
 	// The API description carries no secrets, so it is served without auth.
@@ -423,6 +427,7 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		// (a non-mutating POST that EventSource needs).
 		if s.opts.Live != nil {
 			if dev, ok := s.opts.Live.FindAPIToken(tok); ok {
+				auditNoteOf(r).who = "phone token " + dev.Name
 				read := r.Method == http.MethodGet || r.Method == http.MethodHead ||
 					(r.Method == http.MethodPost && r.URL.Path == "/api/auth/sse-ticket")
 				if dev.ReadOnly && !read {
@@ -463,7 +468,8 @@ func (s *Server) authWeb(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if s.opts.Live != nil {
-			if _, ok := s.opts.Live.MatchAPIToken(tok); ok {
+			if dev, ok := s.opts.Live.FindAPIToken(tok); ok {
+				auditNoteOf(r).who = "phone token " + dev.Name
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "web login required"})
 				return
 			}
@@ -481,6 +487,7 @@ func (s *Server) authWeb(next http.HandlerFunc) http.HandlerFunc {
 func (s *Server) requireKeyAccess(w http.ResponseWriter, r *http.Request) bool {
 	tok := bearer(r.Header.Get("Authorization"))
 	if s.opts.Token != "" && equal(tok, s.opts.Token) {
+		auditNoteOf(r).showKeys = true
 		return true
 	}
 	info, ok := s.sessions.lookup(tok)
@@ -503,6 +510,7 @@ func (s *Server) requireKeyAccess(w http.ResponseWriter, r *http.Request) bool {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "password required"})
 		return false
 	}
+	auditNoteOf(r).showKeys = true
 	return true
 }
 
@@ -694,6 +702,12 @@ const (
 type callerKey struct{}
 
 func withCaller(r *http.Request, k callerKind) *http.Request {
+	switch k {
+	case callerOperator:
+		auditNoteOf(r).who = "admin token"
+	case callerSession:
+		auditNoteOf(r).who = "web login"
+	}
 	return r.WithContext(context.WithValue(r.Context(), callerKey{}, k))
 }
 

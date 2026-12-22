@@ -3396,6 +3396,28 @@
         "responses": {"200": {"description": "Cancelled"}, "404": {"description": "No such open request"}, "409": {"description": "Cannot be cancelled"}}
       }
     },
+    "/api/audit": {
+      "get": {
+        "summary": "History of the changes made in GoProxy",
+        "description": "Who changed what and when, newest first: logins, settings, accounts, tokens, Remote PCs. Names only, never values, keys or passwords. Kept for a year, at most 1 MB.",
+        "tags": ["settings"],
+        "operationId": "get_api_audit",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "default": 200, "maximum": 1000}}],
+        "responses": {
+          "200": {"description": "Changes.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "entries": {"type": "array", "items": {"type": "object", "properties": {
+              "time": {"type": "string", "format": "date-time"},
+              "who": {"type": "string", "description": "web login, admin token or phone token <name>; missing for a login that failed"},
+              "from": {"type": "string", "description": "The caller's address"},
+              "action": {"type": "string", "description": "For example: Changed settings: pollIntervalSec"},
+              "status": {"type": "integer", "description": "HTTP status of the answer; from 400 on the change was refused or failed"}
+            }}}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
     "/api/requests/active": {
       "get": {
         "summary": "Requests that are open right now (Now panel)",
