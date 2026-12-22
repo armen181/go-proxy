@@ -25,7 +25,7 @@ func (s *Server) handleActiveRequests(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleActiveRequestItem implements POST /api/requests/active/{id}/resume
-// and /cancel. Both changes need a web login or operator token.
+// and /cancel. The phone app may do both with its own token.
 func (s *Server) handleActiveRequestItem(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/requests/active/")
 	id, action, _ := strings.Cut(rest, "/")

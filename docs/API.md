@@ -34,13 +34,13 @@ Authorization: Bearer gpx_...
 A missing or wrong token returns `401`. Revoke a token in Settings → API tokens
 (the list shows the name, when it was created, when it was last used and its prefix).
 
-> A device token is **read-only**: it can read every screen and open the live
-> event stream, and it expires after 90 days without use. Any change
-> (`POST`/`PUT`/`PATCH`/`DELETE`, except the one-time SSE ticket) answers 403
-> `{"error":"device tokens are read-only; web login required"}`. Changes need a
-> web login or the operator admin token. Keep the token secret, do not put it in
-> screenshots or shared logs, and revoke the token of a lost or retired phone
-> right away.
+> A device token can read every screen, open the live event stream and make
+> changes: accounts, routing, settings, users, sessions, pause. It expires after
+> 90 days without use. A token created with `"readOnly": true` cannot change
+> anything: every `POST`/`PUT`/`PATCH`/`DELETE` except the one-time SSE ticket
+> answers 403 `{"error":"this device token is read-only; web login required"}`.
+> Keep the token secret, do not put it in screenshots or shared logs, and revoke
+> the token of a lost or retired phone right away.
 >
 > Raw provider keys are never available to a device token. `GET
 > /api/state?showKeys=1` and `GET /api/export/config?keys=1` need a web login
@@ -53,8 +53,9 @@ A missing or wrong token returns `401`. Revoke a token in Settings → API token
 > `"web login required"`: importing a config, everything that changes or opens
 > a remote PC, opencode sign-in approvals and the daemon log. See `SECURITY.md`.
 
-Set `BASE=http://192.168.1.20:4881`, `TOKEN=gpx_...` (device token, read-only)
-and `WEB=<web-session-or-operator-token>` (for changes) in the examples below.
+Set `BASE=http://192.168.1.20:4881`, `TOKEN=gpx_...` (device token)
+in the examples below; `WEB_TOKEN` is a web session (or the operator token),
+for the few calls that need one.
 
 ## 3. Main screens (curl examples)
 
@@ -98,10 +99,10 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/stats?hours=24&userId=u1"
 # list sessions
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions"
 # pause a session during peak hours (a change: web login or operator token)
-curl -s -X PUT -H "Authorization: Bearer $WEB" -H "Content-Type: application/json" \
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"pausePeak": true}' "$BASE/api/sessions/<session-id>"
 # resume it for the current peak window
-curl -s -X POST -H "Authorization: Bearer $WEB" "$BASE/api/sessions/<session-id>/resume"
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/sessions/<session-id>/resume"
 ```
 
 ### Failed requests
@@ -128,9 +129,9 @@ many there are in the window.
 
 ```bash
 # clear: the reply gives the new mark and the one before it
-curl -s -X POST -H "Authorization: Bearer $WEB" "$BASE/api/actions/clear-errors"
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/actions/clear-errors"
 # undo: send the previous mark back ("" = no mark)
-curl -s -X POST -H "Authorization: Bearer $WEB" -H "Content-Type: application/json" \
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"until": ""}' "$BASE/api/actions/clear-errors"
 ```
 
@@ -138,9 +139,9 @@ curl -s -X POST -H "Authorization: Bearer $WEB" -H "Content-Type: application/js
 
 ```bash
 # pause routing
-curl -s -X POST -H "Authorization: Bearer $WEB" "$BASE/api/actions/pause"
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/actions/pause"
 # resume routing
-curl -s -X POST -H "Authorization: Bearer $WEB" "$BASE/api/actions/resume"
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/actions/resume"
 ```
 
 ### Global VPN exit country
@@ -150,7 +151,7 @@ curl -s -X POST -H "Authorization: Bearer $WEB" "$BASE/api/actions/resume"
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/vpn/countries"
 # exits in Germany ("" = NordVPN's recommended servers); a save without
 # "country" keeps the saved one. Running VPNs reconnect through the new country.
-curl -s -X PUT -H "Authorization: Bearer $WEB" -H "Content-Type: application/json" \
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"globalVpn": {"enabled": true, "authUser": "<service user>", "country": "DE"}}' "$BASE/api/settings"
 ```
 
@@ -161,21 +162,19 @@ another country.
 
 ### Device tokens
 
-A device token is read-only and expires after 90 days without use. Creating
-and revoking tokens needs a web login or the operator token.
+A device token expires after 90 days without use (then it answers 401 like a
+revoked one). `readOnly` is optional; without it the token can make changes.
+The list and the create answer carry `readOnly`.
 
 ```bash
 # create (the token is returned only in this response)
-curl -s -X POST -H "Authorization: Bearer $WEB" -H "Content-Type: application/json" \
-  -d '{"name": "My phone"}' "$BASE/api/tokens"
-# list (no secrets; a device token may read this too)
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "My phone", "readOnly": false}' "$BASE/api/tokens"
+# list (no secrets)
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/tokens"
 # revoke
-curl -s -X DELETE -H "Authorization: Bearer $WEB" "$BASE/api/tokens/<token-id>"
+curl -s -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/api/tokens/<token-id>"
 ```
-
-A read-only token that changes nothing still needs the token to be valid: a
-token unused for more than 90 days answers 401 like a revoked one.
 
 ### Remote PCs
 

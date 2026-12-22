@@ -314,7 +314,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/settings", s.auth(s.handleSettings))
 	mux.HandleFunc("/api/requests", s.auth(s.handleRequests))
 	mux.HandleFunc("/api/requests/active", s.auth(s.handleActiveRequests))
-	mux.HandleFunc("/api/requests/active/", s.authWeb(s.handleActiveRequestItem))
+	mux.HandleFunc("/api/requests/active/", s.auth(s.handleActiveRequestItem))
 	mux.HandleFunc("/api/requests/", s.auth(s.handleRequestItem))
 	mux.HandleFunc("/api/users", s.auth(s.handleUsers))
 	mux.HandleFunc("/api/users/", s.auth(s.handleUserItem))
@@ -413,18 +413,18 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			next(w, withCaller(r, callerSession))
 			return
 		}
-		// Device tokens (phone app) are read-only: reads and the SSE ticket
-		// (a non-mutating POST EventSource needs) work, changes need a web
-		// login or the operator token.
+		// Device tokens (phone app) make changes like a session, except on the
+		// authWeb routes. One created read-only gets reads and the SSE ticket
+		// (a non-mutating POST that EventSource needs).
 		if s.opts.Live != nil {
-			if id, ok := s.opts.Live.MatchAPIToken(tok); ok {
-				readOnly := r.Method == http.MethodGet || r.Method == http.MethodHead ||
+			if dev, ok := s.opts.Live.FindAPIToken(tok); ok {
+				read := r.Method == http.MethodGet || r.Method == http.MethodHead ||
 					(r.Method == http.MethodPost && r.URL.Path == "/api/auth/sse-ticket")
-				if !readOnly {
-					writeJSON(w, http.StatusForbidden, map[string]any{"error": "device tokens are read-only; web login required"})
+				if dev.ReadOnly && !read {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "this device token is read-only; web login required"})
 					return
 				}
-				if s.opts.Live.TouchAPIToken(id, time.Now().UTC()) {
+				if s.opts.Live.TouchAPIToken(dev.ID, time.Now().UTC()) {
 					if err := s.persistConfig(); err != nil {
 						s.log.Printf("admin: persist config: %v", err)
 					}

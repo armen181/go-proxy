@@ -59,17 +59,17 @@ Out of scope: a compromised user account on the same machine (it can read
     default, must be changed at the next login.
   - Sessions expire after 24 hours, or after 2 hours without use.
   - Live updates (SSE) use a one-time ticket that expires after 60 seconds.
-- **Device API tokens** (phone app) are **read-only**: they can read the API
-  and open the event stream, but every change needs a web session or the
-  operator token. They expire after 90 days without use. They can be listed and
+- **Device API tokens** (phone app) can read the API and make changes, except
+  for the list below. A token can be created **read-only**: then every change
+  answers 403. Tokens expire after 90 days without use. They can be listed and
   revoked from the web UI or `/api/tokens`. Treat them like a password.
 
 ### What phone (device) tokens cannot do
 
-Device tokens are read-only and expire after 90 days without use. They cannot:
+Device tokens expire after 90 days without use. They cannot:
 
-- change anything (`POST`/`PUT`/`PATCH`/`DELETE`, except the one-time SSE
-  ticket), including accounts, routing, settings, users and routing pause;
+- change anything when they were created read-only (`POST`/`PUT`/`PATCH`/`DELETE`,
+  except the one-time SSE ticket), also not create another token;
 - read raw provider keys (`/api/state?showKeys=1`, `/api/export/config?keys=1`
   need a web login whose admin password was entered in the last 10 minutes,
   or the operator token);
@@ -141,7 +141,7 @@ Device tokens are read-only and expire after 90 days without use. They cannot:
 - **Local network only.** Addresses must be loopback, private or link-local.
   A hostname that resolves to any other address is refused, and nothing is dialled.
   Remote scripts run with `sh -s` and never contain user input in the command line.
-- **Device tokens are read-only here.** A phone (device) token can list PCs and
+- **Device tokens only read here.** A phone (device) token can list PCs and
   read their status and activity. Adding, confirming, installing a key, checking,
   renaming and removing a PC need a web login.
 - **Terminal access.** A PC's terminal is a full login shell, so it is the

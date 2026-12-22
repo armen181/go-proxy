@@ -203,37 +203,98 @@ func TestAPITokenSurvivesConfigImport(t *testing.T) {
 	}
 }
 
-// Device tokens are read-only: reads and the SSE ticket work, changes get 403.
-func TestDeviceTokenReadOnly(t *testing.T) {
+// deviceTokenWrites are changes the phone app makes with its own token.
+var deviceTokenWrites = []struct {
+	method, path string
+	body         any
+}{
+	{http.MethodPut, "/api/settings", map[string]any{"opencode": map[string]any{"workspaceName": "X"}}},
+	{http.MethodPost, "/api/actions/pause", map[string]any{}},
+	{http.MethodPost, "/api/actions/resume", map[string]any{}},
+	{http.MethodPost, "/api/actions/clear-errors", map[string]any{}},
+	{http.MethodPost, "/api/users", map[string]any{"name": "from-phone"}},
+	{http.MethodPut, "/api/sessions/ses_phone", map[string]any{"pausePeak": true}},
+	{http.MethodPost, "/api/requests/active/r1/resume", nil},
+	{http.MethodPost, "/api/requests/active/r1/cancel", nil},
+}
+
+// A device token can make changes: the phone app pauses routing, clears
+// errors and manages API users with it, without asking for the password.
+func TestDeviceTokenCanMakeChanges(t *testing.T) {
 	srv, _, _, _, _, _ := buildAdmin(t)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	_, token := createAPIToken(t, ts.URL, "phone")
+	for _, c := range deviceTokenWrites {
+		resp := authReq(t, c.method, ts.URL+c.path, token, c.body)
+		body := bodyOf(t, resp)
+		// This fixture has no users, sessions or open requests, so those
+		// answer 404 or 503; what counts is that the token is not refused.
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+			t.Errorf("%s %s with a device token = %d %s, want it allowed", c.method, c.path, resp.StatusCode, body)
+		}
+	}
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/actions/pause", token, map[string]any{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pause with a device token = %d, want 200", resp.StatusCode)
+	}
+}
 
-	resp := authReq(t, http.MethodGet, ts.URL+"/api/state", token, nil)
+// A token created with readOnly: true reads and opens the live stream; every
+// change answers 403, also making itself a token that can write.
+func TestReadOnlyDeviceToken(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	resp := authReq(t, http.MethodPost, ts.URL+"/api/tokens", testToken, map[string]any{"name": "wall display", "readOnly": true})
+	var created struct {
+		Token    string `json:"token"`
+		ReadOnly bool   `json:"readOnly"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || !created.ReadOnly {
+		t.Fatalf("create read-only token = %d readOnly %v, want 201 true", resp.StatusCode, created.ReadOnly)
+	}
+
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/state", created.Token, nil)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/state = %d, want 200", resp.StatusCode)
 	}
-	resp = authReq(t, http.MethodPost, ts.URL+"/api/auth/sse-ticket", token, nil)
+	resp = authReq(t, http.MethodPost, ts.URL+"/api/auth/sse-ticket", created.Token, nil)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/auth/sse-ticket = %d, want 200 (needed for EventSource)", resp.StatusCode)
 	}
-	for _, c := range []struct {
+	writes := append(deviceTokenWrites[:len(deviceTokenWrites):len(deviceTokenWrites)], struct {
 		method, path string
 		body         any
-	}{
-		{http.MethodPut, "/api/settings", map[string]any{"opencode": map[string]any{"workspaceName": "X"}}},
-		{http.MethodPost, "/api/actions/pause", nil},
-		{http.MethodPost, "/api/actions/resume", nil},
-		{http.MethodPut, "/api/sessions/some", map[string]any{"pausePeak": true}},
-	} {
-		resp := authReq(t, c.method, ts.URL+c.path, token, c.body)
+	}{http.MethodPost, "/api/tokens", map[string]any{"name": "escalate"}})
+	for _, c := range writes {
+		resp := authReq(t, c.method, ts.URL+c.path, created.Token, c.body)
 		body := bodyOf(t, resp)
 		if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "read-only") {
-			t.Fatalf("%s %s with device token = %d %s, want 403 read-only", c.method, c.path, resp.StatusCode, body)
+			t.Errorf("%s %s with a read-only token = %d %s, want 403 read-only", c.method, c.path, resp.StatusCode, body)
 		}
+	}
+
+	// The list says which tokens are read-only.
+	createAPIToken(t, ts.URL, "phone")
+	resp = authReq(t, http.MethodGet, ts.URL+"/api/tokens", testToken, nil)
+	var list []struct {
+		Name     string `json:"name"`
+		ReadOnly bool   `json:"readOnly"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(list) != 2 || !list[0].ReadOnly || list[1].ReadOnly {
+		t.Fatalf("token list = %+v, want the first read-only and the second not", list)
 	}
 }
 

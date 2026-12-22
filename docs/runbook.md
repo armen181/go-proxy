@@ -213,8 +213,9 @@ delete the profile directory.
 
 All routes are under the admin listener. Send `Authorization: Bearer <admin-token>`,
 a web session token (from `POST /api/auth/login`), or a device API token. A
-device token is read-only (reads and the SSE ticket only) and expires after 90
-days without use; changes and raw provider keys need a web session or the
+device token expires after 90 days without use; one created with
+`readOnly: true` gets reads and the SSE ticket only. Raw provider keys, Remote
+PC changes, config import and sign-in approvals need a web session or the
 operator token. SSE clients get a one-time ticket from `POST /api/auth/sse-ticket`
 and connect with `?ticket=`. Tokens in the URL are not accepted.
 

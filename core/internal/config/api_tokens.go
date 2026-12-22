@@ -25,6 +25,9 @@ type APIToken struct {
 	Hash       string    `json:"hash"`
 	CreatedAt  time.Time `json:"createdAt"`
 	LastUsedAt time.Time `json:"lastUsedAt,omitempty"`
+	// ReadOnly limits the token to reads and the SSE ticket. Off by default:
+	// the phone app makes its changes with its own token.
+	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
 // HashAPIToken returns the hex SHA-256 digest used to store a device token.
@@ -52,20 +55,31 @@ func (l *LiveConfig) MatchAPIToken(token string) (string, bool) {
 
 // MatchAPITokenAt is MatchAPIToken with an explicit clock (tests).
 func (l *LiveConfig) MatchAPITokenAt(token string, now time.Time) (string, bool) {
+	t, ok := l.findAPITokenAt(token, now)
+	return t.ID, ok
+}
+
+// FindAPIToken returns the stored entry of a valid device token (its access
+// and name), with the same rules as MatchAPIToken.
+func (l *LiveConfig) FindAPIToken(token string) (APIToken, bool) {
+	return l.findAPITokenAt(token, time.Now().UTC())
+}
+
+func (l *LiveConfig) findAPITokenAt(token string, now time.Time) (APIToken, bool) {
 	if token == "" {
-		return "", false
+		return APIToken{}, false
 	}
 	want := []byte(HashAPIToken(token))
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	match := ""
+	var match APIToken
 	found := false
 	for _, t := range l.cfg.APITokens {
 		if t.Expired(now) {
 			continue
 		}
 		if subtle.ConstantTimeCompare(want, []byte(t.Hash)) == 1 {
-			match = t.ID
+			match = t
 			found = true
 		}
 	}

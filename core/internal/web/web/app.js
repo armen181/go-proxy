@@ -6919,7 +6919,7 @@
 
     // 11b. API tokens (phone app) — list/create/revoke via /api/tokens.
     html += settingsCard('API tokens (phone app)', 'network', '<div class="setting-note">' +
-      'A token can read this API and open the live event stream; changes need a web login. It expires after 90 days without use. Keep it secret; revoke a lost phone.</div>' +
+      'A token lets the phone app read GoProxy and make changes (pause, routing, accounts, users). Keys, Remote PCs and sign-ins still need the admin password. A read-only token can only look. A token ends after 90 days without use; revoke a lost phone.</div>' +
       '<div id="set-api-tokens" class="api-token-list"><div class="setting-sub">Loading…</div></div>' +
       '<div class="api-token-actions">' +
       '<button class="btn btn-primary btn-sm" id="set-api-token-create">' + icon('plus', 13) + ' Create token</button>' +
@@ -7045,7 +7045,9 @@
     createBtn.addEventListener('click', function () {
       var holder = document.createElement('div');
       holder.innerHTML = '<div class="field"><label class="field-label">Device name</label>' +
-        '<input type="text" class="field-input" id="api-token-name" maxlength="64" placeholder="e.g. My phone"></div>';
+        '<input type="text" class="field-input" id="api-token-name" maxlength="64" placeholder="e.g. My phone"></div>' +
+        '<label class="machine-check"><input type="checkbox" id="api-token-readonly"> ' +
+        '<span>Read-only: this device can look, but not change anything</span></label>';
       var dlg = openModal('Create API token', holder, {
         width: '420px',
         actions: [
@@ -7053,10 +7055,11 @@
           { label: 'Create', variant: 'btn-primary', onClick: function () {
             var name = $('#api-token-name', holder).value.trim();
             if (!name) return false;
-            api.post('/api/tokens', { name: name }).then(function (created) {
+            var readOnly = $('#api-token-readonly', holder).checked;
+            api.post('/api/tokens', { name: name, readOnly: readOnly }).then(function (created) {
               dlg.close();
               load();
-              showPhoneTokenDialog(created && created.token, created && created.name);
+              showPhoneTokenDialog(created && created.token, created && created.name, created && created.readOnly);
             }).catch(function (err) {
               toast('Create failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
             });
@@ -7079,6 +7082,7 @@
     el.innerHTML = tokens.map(function (t) {
       return '<div class="dl-row api-token-row">' +
         '<span class="dl-label">' + escapeHtml(t.name || '') +
+        (t.readOnly ? ' <span class="badge badge-grey">Read-only</span>' : '') +
         '<span class="setting-sub">' + escapeHtml(t.prefix || '') + '… · created ' + escapeHtml(fmtDateTime(t.createdAt)) +
         ' · last used ' + escapeHtml(t.lastUsedAt ? fmtDateTime(t.lastUsedAt) : 'never') + '</span></span>' +
         '<button class="btn btn-danger btn-sm" data-revoke-token="' + escapeHtml(t.id) + '" data-token-name="' + escapeHtml(t.name || '') + '">Revoke</button></div>';
@@ -7086,11 +7090,12 @@
   }
 
   // showPhoneTokenDialog shows the plaintext token exactly once.
-  function showPhoneTokenDialog(token, name) {
+  function showPhoneTokenDialog(token, name, readOnly) {
     var holder = document.createElement('div');
     holder.innerHTML = '<p class="wiz-hint">' + (name ? 'Device: ' + escapeHtml(name) + '<br>' : '') +
       '<strong>This token will not be shown again.</strong> Enter it in the phone app. ' +
-      'It is read-only and expires after 90 days without use; revoke it here if the phone is lost.</p>' +
+      (readOnly ? 'It is read-only. ' : 'It can change settings, accounts and routing. ') +
+      'It ends after 90 days without use; revoke it here if the phone is lost.</p>' +
       '<div class="token-dialog"><div class="token-value mono">' + escapeHtml(token || '') + '</div>' +
       '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
     openModal('API token created', holder, { width: '480px', dismissible: false });

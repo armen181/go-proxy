@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -107,5 +108,38 @@ func TestAPITokenExpiresAfterIdle90Days(t *testing.T) {
 	live = NewLiveConfig(cfg)
 	if _, ok := live.MatchAPITokenAt(tok, now); ok {
 		t.Fatal("token last used 91 days ago still matched")
+	}
+}
+
+// Tokens stored before the readOnly option existed keep write access, and the
+// option survives a save and load.
+func TestAPITokenReadOnlyStored(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := New()
+	now := time.Now().UTC()
+	cfg.APITokens = []APIToken{
+		{ID: "old", Name: "phone", Hash: HashAPIToken("gpx_old-test"), CreatedAt: now},
+		{ID: "ro", Name: "display", Hash: HashAPIToken("gpx_ro-test"), CreatedAt: now, ReadOnly: true},
+	}
+	if err := cfg.Save(path, ""); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(raw), "readOnly"); n != 1 {
+		t.Fatalf("readOnly written %d times, want once (omitempty)", n)
+	}
+	loaded, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := NewLiveConfig(loaded)
+	if tok, ok := live.FindAPIToken("gpx_old-test"); !ok || tok.ReadOnly {
+		t.Fatalf("old token = %+v %v, want write access", tok, ok)
+	}
+	if tok, ok := live.FindAPIToken("gpx_ro-test"); !ok || !tok.ReadOnly {
+		t.Fatalf("read-only token = %+v %v, want readOnly", tok, ok)
 	}
 }

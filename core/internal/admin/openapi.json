@@ -5847,6 +5847,10 @@
                       "prefix": {
                         "type": "string",
                         "description": "First 8 characters of the token"
+                      },
+                      "readOnly": {
+                        "type": "boolean",
+                        "description": "true: reads and the SSE ticket only"
                       }
                     }
                   }
@@ -5886,7 +5890,7 @@
           "tokens"
         ],
         "operationId": "post_api_tokens",
-        "description": "Device tokens are read-only (reads and the SSE ticket work; changes need a web login) and expire after 90 days without use. Raw keys need a web login with a recent admin password. Keep them secret; revoke a lost phone with DELETE.",
+        "description": "A device token can read and make changes; with readOnly: true it gets reads and the SSE ticket only (changes answer 403). It expires after 90 days without use. Raw keys need a web login with a recent admin password. Keep them secret; revoke a lost phone with DELETE.",
         "requestBody": {
           "required": true,
           "content": {
@@ -5897,6 +5901,10 @@
                   "name": {
                     "type": "string",
                     "description": "Device name, max 64 characters"
+                  },
+                  "readOnly": {
+                    "type": "boolean",
+                    "description": "Optional. true: the token can read, but every change answers 403. Default false."
                   }
                 },
                 "required": [
@@ -5927,6 +5935,9 @@
                     },
                     "token": {
                       "type": "string"
+                    },
+                    "readOnly": {
+                      "type": "boolean"
                     },
                     "createdAt": {
                       "type": "string",
