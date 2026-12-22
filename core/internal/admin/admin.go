@@ -124,6 +124,11 @@ type Options struct {
 	// DaemonLog is the in-memory daemon log served by GET /api/logs (nil: no
 	// lines).
 	DaemonLog *logbuf.Buffer
+	// DSHGatewayPerPC gives every Remote PC its own DSH gateway listener (and
+	// therefore its own origin), so one PC's DSH page cannot reach another
+	// PC's session. DSHGatewayBind is the address those listeners bind.
+	DSHGatewayPerPC bool
+	DSHGatewayBind  string
 }
 
 // Server is the admin HTTP server.
@@ -139,8 +144,11 @@ type Server struct {
 	dshOnce        sync.Once
 	dshProxy       *dshProxyState
 	dshTestBackend dshBackend
-	// dshGatewayPort is the port of the DSH gateway listener (0 = none).
+	// dshGatewayPort is the port of the DSH gateway listener (0 = none);
+	// with DSHGatewayPerPC it is the first port of the per-PC range.
 	dshGatewayPort atomic.Int32
+	dshPerPCMu     sync.Mutex
+	dshPerPC       map[string]*dshPerPCListener
 	// sseSlots is the SSE subscriber semaphore (created on first use).
 	sseOnce  sync.Once
 	sseSlots chan struct{}

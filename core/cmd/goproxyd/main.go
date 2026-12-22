@@ -585,35 +585,37 @@ func run() error {
 	})
 	proxySrv.SetMCP(mcpHandler)
 	adminSrv := admin.New(admin.Options{
-		ODControl:      openDesignControlClient,
-		Machines:       machineSvc,
-		MCP:            mcpHandler,
-		OpencodeModels: proxySrv.OpencodeModels,
-		Terminals:      terminal.NewManager(4, 30*time.Minute),
-		CacheWatch:     cacheWatch,
-		Sessions:       sessionReg,
-		PeakSchedule:   peakSchedule,
-		Token:          token,
-		Registry:       reg,
-		Router:         rtr,
-		Client:         client,
-		Command:        commandClient,
-		OpenDesign:     openDesignClient,
-		Users:          userReg,
-		Devices:        devices,
-		Store:          st,
-		Bus:            bus,
-		Poller:         poller,
-		Live:           live,
-		Proxy:          proxySrv,
-		Save:           saveConfig,
-		DataDir:        *dataDir,
-		VPN:            vpnMgr,
-		DockerVPN:      dockerMgr,
-		Version:        Version,
-		Warnings:       bindWarnings,
-		Aging:          agingState,
-		Vision:         visionBridge,
+		ODControl:       openDesignControlClient,
+		Machines:        machineSvc,
+		MCP:             mcpHandler,
+		OpencodeModels:  proxySrv.OpencodeModels,
+		Terminals:       terminal.NewManager(4, 30*time.Minute),
+		CacheWatch:      cacheWatch,
+		Sessions:        sessionReg,
+		PeakSchedule:    peakSchedule,
+		Token:           token,
+		Registry:        reg,
+		Router:          rtr,
+		Client:          client,
+		Command:         commandClient,
+		OpenDesign:      openDesignClient,
+		Users:           userReg,
+		Devices:         devices,
+		Store:           st,
+		Bus:             bus,
+		Poller:          poller,
+		Live:            live,
+		Proxy:           proxySrv,
+		Save:            saveConfig,
+		DataDir:         *dataDir,
+		DSHGatewayPerPC: true,
+		DSHGatewayBind:  adminBind,
+		VPN:             vpnMgr,
+		DockerVPN:       dockerMgr,
+		Version:         Version,
+		Warnings:        bindWarnings,
+		Aging:           agingState,
+		Vision:          visionBridge,
 		// Embedded static web UI (phase 2): served on the admin port, same
 		// origin as /api (no CORS). Gzip wraps the SPA handler so static
 		// assets and the index fallback are served compressed (cached per
@@ -655,18 +657,11 @@ func run() error {
 	// their own port, so a PC's page never shares an origin with the admin UI.
 	// A busy port turns only Open DSH off.
 	var dshHTTP *http.Server
+	// Each PC gets its own gateway port/origin (DSHGatewayPerPC); the
+	// listener is started when Open DSH is first used for that PC. With
+	// per-PC origins no shared listener on the base port is opened.
 	if gw := cfg.Settings.EffectiveDSHGatewayPort(); gw > 0 {
-		if ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", adminBind, gw)); err != nil {
-			log.Printf("WARN DSH gateway %s:%d: %v (Open DSH is off; set settings.dshGatewayPort)", adminBind, gw, err)
-		} else {
-			dshHTTP = &http.Server{
-				Handler:           adminSrv.DSHGatewayHandler(),
-				ReadHeaderTimeout: 10 * time.Second,
-				IdleTimeout:       120 * time.Second,
-			}
-			go func() { errCh <- dshHTTP.Serve(ln) }()
-			adminSrv.SetDSHGateway(gw)
-		}
+		adminSrv.SetDSHGateway(gw)
 	}
 	log.Printf("goproxyd %s: proxy on %s:%d, admin on %s:%d, accounts=%d, poll=%ds",
 		Version, proxyBind, cfg.Settings.ProxyPort, adminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec)
@@ -706,6 +701,7 @@ func run() error {
 	if dshHTTP != nil {
 		_ = dshHTTP.Shutdown(shutdownCtx)
 	}
+	adminSrv.ShutdownDSHGateways(shutdownCtx)
 	_ = proxyLn.Close()
 	_ = adminLn.Close()
 	saveState(st, reg, rtr)

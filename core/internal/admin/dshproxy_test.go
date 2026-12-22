@@ -437,3 +437,44 @@ func TestDSHProxyServesQuota(t *testing.T) {
 		t.Fatalf("without GoProxy's cookie = %d, want 401", code)
 	}
 }
+
+// Each PC's DSH gets its own gateway port/origin, so one PC's page cannot
+// reach another PC's DSH session by sharing the origin.
+func TestDSHGatewayPerPCHasOwnOrigins(t *testing.T) {
+	f := newDSHProxyFixture(t)
+	f.srv.opts.DSHGatewayPerPC = true
+	f.srv.opts.DSHGatewayBind = "127.0.0.1"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, _ := strconv.Atoi(strings.TrimPrefix(ln.Addr().String(), "127.0.0.1:"))
+	_ = ln.Close()
+	f.srv.SetDSHGateway(base)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		f.srv.ShutdownDSHGateways(ctx)
+	})
+	session := f.passwordLogin(t)
+	openURL := func(id string) string {
+		code, out := f.call(t, http.MethodPost, "/api/machines/"+id+"/dsh/open", session, nil)
+		if code != http.StatusOK {
+			t.Fatalf("open %s = %d %v", id, code, out)
+		}
+		u, _ := out["url"].(string)
+		return u
+	}
+	u1, u2 := openURL("pc1"), openURL("pc2")
+	p1, _ := url.Parse(u1)
+	p2, _ := url.Parse(u2)
+	if p1.Port() == p2.Port() {
+		t.Fatalf("pc1 and pc2 share the gateway port %s", p1.Port())
+	}
+	b := browser(t)
+	for _, u := range []string{u1, u2} {
+		if code, body := get(t, b, u); code != http.StatusOK || !strings.Contains(body, "DeepSeek Harness") {
+			t.Fatalf("GET %s = %d %q", u, code, body)
+		}
+	}
+}

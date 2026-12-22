@@ -89,8 +89,101 @@ func (s *Server) dshBackend() dshBackend {
 
 func dshPrefix(id string) string { return "/pc/" + url.PathEscape(id) + "/dsh" }
 
-// SetDSHGateway records the port the DSH gateway listens on (0 = none).
+// SetDSHGateway records the port the DSH gateway listens on (0 = none);
+// with DSHGatewayPerPC it is the first port per-PC listeners try.
 func (s *Server) SetDSHGateway(port int) { s.dshGatewayPort.Store(int32(port)) }
+
+type dshPerPCListener struct {
+	port   int
+	server *http.Server
+	ln     net.Listener
+}
+
+// ShutdownDSHGateways closes the per-PC DSH listeners.
+func (s *Server) ShutdownDSHGateways(ctx context.Context) {
+	s.dshPerPCMu.Lock()
+	listeners := s.dshPerPC
+	s.dshPerPC = nil
+	s.dshPerPCMu.Unlock()
+	for _, l := range listeners {
+		_ = l.server.Shutdown(ctx)
+		_ = l.ln.Close()
+	}
+}
+
+// DSHGatewayHandlerFor serves only one PC's DSH on its own origin (port).
+func (s *Server) DSHGatewayHandlerFor(id string) http.Handler {
+	mux := http.NewServeMux()
+	prefix := dshPrefix(id)
+	path := "/pc/{id}/dsh"
+	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("id") != id {
+			http.NotFound(w, r)
+			return
+		}
+		s.handleDSHProxy(w, r)
+	})
+	mux.HandleFunc(path+"/", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("id") != id {
+			http.NotFound(w, r)
+			return
+		}
+		s.handleDSHProxy(w, r)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, prefix) {
+			http.NotFound(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	return netguard.Guard(mux, netguard.AllowLocal(s.allowedHosts))
+}
+
+// ensureDSHGatewayListener starts (once) the dedicated listener for a PC and
+// returns its port. Ports are tried from the configured gateway base upward.
+func (s *Server) ensureDSHGatewayListener(id string) (int, error) {
+	base := int(s.dshGatewayPort.Load())
+	if base <= 0 {
+		return 0, errors.New("the DSH gateway is not running (settings.dshGatewayPort)")
+	}
+	s.dshPerPCMu.Lock()
+	defer s.dshPerPCMu.Unlock()
+	if s.dshPerPC == nil {
+		s.dshPerPC = make(map[string]*dshPerPCListener)
+	}
+	if l, ok := s.dshPerPC[id]; ok {
+		return l.port, nil
+	}
+	bind := s.opts.DSHGatewayBind
+	if bind == "" {
+		bind = "127.0.0.1"
+	}
+	var lastErr error
+	for off := 0; off < 128; off++ {
+		port := base + off
+		if port > 65535 {
+			break
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(port)))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		srv := &http.Server{
+			Handler:           s.DSHGatewayHandlerFor(id),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		s.dshPerPC[id] = &dshPerPCListener{port: port, server: srv, ln: ln}
+		go func() { _ = srv.Serve(ln) }()
+		return port, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no free DSH gateway port")
+	}
+	return 0, fmt.Errorf("could not start the DSH gateway for %s: %w", id, lastErr)
+}
 
 // DSHGatewayHandler serves the DSH gateway listener: only /pc/{id}/dsh/, behind
 // the same Host and Origin guard as the admin listener.
@@ -146,6 +239,14 @@ func (s *Server) handleMachineDSHOpen(w http.ResponseWriter, r *http.Request) {
 	if port == 0 {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "the DSH gateway is not running (settings.dshGatewayPort); see GoProxy's log"})
 		return
+	}
+	if s.opts.DSHGatewayPerPC {
+		var err error
+		port, err = s.ensureDSHGatewayListener(id)
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error()})
+			return
+		}
 	}
 	session := bearer(r.Header.Get("Authorization"))
 	if callerOf(r) == callerOperator {
