@@ -657,6 +657,7 @@ func (c *CommandClient) NewGenerateRequest(ctx context.Context, body []byte, key
 	req.Header.Set("x-co-flag", "false")
 	if threadID != "" {
 		req.Header.Set("x-session-id", threadID)
+		req.Header.Set("CommandCode-Session-Id", threadID)
 	}
 	if len(nameRestore) > 0 {
 		req = req.WithContext(context.WithValue(req.Context(), toolNameRestoreKey{}, nameRestore))
