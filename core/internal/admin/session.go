@@ -127,6 +127,11 @@ func (s *sessionStore) createSession(mustChange bool) string {
 	tok := hex.EncodeToString(b)
 	s.mu.Lock()
 	now := s.now()
+	for old, info := range s.sessions { // nobody asks for these again
+		if now.After(info.exp) || now.Sub(info.lastSeen) > sessionIdle {
+			delete(s.sessions, old)
+		}
+	}
 	s.sessions[tok] = sessionInfo{exp: now.Add(sessionTTL), lastSeen: now, mustChange: mustChange}
 	s.mu.Unlock()
 	return tok

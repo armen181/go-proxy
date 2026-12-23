@@ -89,7 +89,7 @@ func BenchmarkServeInferencePipeline(b *testing.B) {
 		req.Header.Set("Authorization", "Bearer sk-test-client")
 		w := httptest.NewRecorder()
 		var rec store.RequestRecord
-		srv.serveInference(w, req, "/v1/chat/completions", http.MethodPost, upstream.AuthBearer, body, &rec)
+		srv.serveInference(req.Context(), w, req, "/v1/chat/completions", http.MethodPost, upstream.AuthBearer, body, &rec)
 		if w.Code != http.StatusOK {
 			b.Fatalf("status = %d: %s", w.Code, w.Body.String())
 		}

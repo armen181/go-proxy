@@ -77,7 +77,7 @@ func TestIntegrationRedactCapture(t *testing.T) {
 	if !got.Redacted {
 		t.Fatalf("stored body not flagged as redacted")
 	}
-	if _, err := srv.ReplayRequest(got); !errors.Is(err, store.ErrBodyRedacted) {
+	if _, err := srv.ReplayRequest(t.Context(), got); !errors.Is(err, store.ErrBodyRedacted) {
 		t.Fatalf("ReplayRequest error = %v, want ErrBodyRedacted", err)
 	}
 }

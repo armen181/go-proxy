@@ -35,6 +35,7 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- Request inspector: a replay ends when its page is closed. Before, it could wait hours for an account and use quota for nobody.
 - **Long sessions keep their history.** A client that allows very long replies (DeepSeek Harness: 384,000 tokens) made GoProxy drop old messages that would have fitted. It now lowers the reply limit first, keeps your first message (the task) when it must cut, and still knows after a restart how a model counts tokens.
 - Tool-result aging runs before the size check, and one result that cannot be kept no longer cancels the shortening of all others.
 - Requests with source code no longer grow when GoProxy repairs or translates them: `<`, `>` and `&` were written as six characters each.

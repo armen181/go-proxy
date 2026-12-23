@@ -74,14 +74,14 @@ func (s *Server) routeInferencePinned(w http.ResponseWriter, r *http.Request, pa
 	if pin != "" {
 		body = pinModel(body, pin)
 	}
-	s.serveInference(w, r, path, r.Method, style, body, &rec)
+	s.serveInference(r.Context(), w, r, path, r.Method, style, body, &rec)
 }
 
 // serveInference runs the full request lifecycle over an explicit body +
 // method + path, filling in rec (the caller seeds Time and, for replays,
 // ReplayID). It is the shared path for live requests (routeInference),
 // admin-initiated replays (M2).
-func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, method string, style upstream.AuthStyle, body []byte, rec *store.RequestRecord) {
+func (s *Server) serveInference(ctx context.Context, w http.ResponseWriter, r *http.Request, path, method string, style upstream.AuthStyle, body []byte, rec *store.RequestRecord) {
 	// One settings snapshot per request: every live-setting read below uses
 	// it, so a mid-request settings change cannot split the request's view.
 	snap := s.liveCfg()
@@ -254,9 +254,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	body = fitMaxOutput(body, facts, int(float64(ctxEstimate)*guardRatio))
 	// Attach the incoming headers to the context for upstream forwarding.
-	ctx := context.Background()
 	if r != nil {
-		ctx = r.Context()
 		ctx = context.WithValue(ctx, incomingHeadersKey{}, r.Header)
 	}
 	ctx, cancelReq := context.WithCancelCause(ctx)

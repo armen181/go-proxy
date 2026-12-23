@@ -118,7 +118,7 @@ func TestIntegrationReplayReplaysCapturedBody(t *testing.T) {
 	}
 
 	body, _ := st.GetBody(orig.ID)
-	replayed, err := srv.ReplayRequest(body)
+	replayed, err := srv.ReplayRequest(t.Context(), body)
 	if err != nil {
 		t.Fatalf("ReplayRequest: %v", err)
 	}

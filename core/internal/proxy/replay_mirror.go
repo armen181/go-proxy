@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -12,8 +13,8 @@ import (
 // ReplayRequest replays a captured request body (M2). It returns the replayed
 // request's outcome record (already stored + published) or an error when the
 // body is missing. Replays are attributed to the original record's user (or
-// "admin" when unknown) and carry ReplayID=<original id>.
-func (s *Server) ReplayRequest(body store.BodyRecord) (*store.RequestRecord, error) {
+// "admin" when unknown) and carry ReplayID=<original id>. It ends with ctx.
+func (s *Server) ReplayRequest(ctx context.Context, body store.BodyRecord) (*store.RequestRecord, error) {
 	if body.Redacted {
 		return nil, store.ErrBodyRedacted
 	}
@@ -41,7 +42,7 @@ func (s *Server) ReplayRequest(body store.BodyRecord) (*store.RequestRecord, err
 	// the original record. Use a synthetic request-less context via a
 	// recorder writer: the caller streams the real response out.
 	recw := &replayWriter{}
-	s.serveInference(recw, nil, body.Path, body.Method, s.styleForPath(body.Path), replayBody(body), rec)
+	s.serveInference(ctx, recw, nil, body.Path, body.Method, s.styleForPath(body.Path), replayBody(body), rec)
 	return rec, nil
 }
 
@@ -64,12 +65,11 @@ func replayBody(body store.BodyRecord) []byte {
 	return out
 }
 
-// replayWriter is the minimal ResponseWriter for a replay: the upstream
-// response is captured (not streamed to a client).
+// replayWriter is the minimal ResponseWriter for a replay: only the outcome
+// counts, the answer itself is dropped.
 type replayWriter struct {
 	status  int
 	header  http.Header
-	body    []byte
 	flushed bool
 }
 
@@ -88,7 +88,6 @@ func (w *replayWriter) Write(p []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	w.body = append(w.body, p...)
 	return len(p), nil
 }
 

@@ -274,7 +274,7 @@ func (s *Server) handleReplayRequest(w http.ResponseWriter, r *http.Request, id 
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "proxy not wired"})
 		return
 	}
-	rec, err := s.opts.Proxy.ReplayRequest(body)
+	rec, err := s.opts.Proxy.ReplayRequest(r.Context(), body)
 	if errors.Is(err, store.ErrBodyRedacted) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
