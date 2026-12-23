@@ -84,7 +84,9 @@ func (f *fakeDocker) exec(_ context.Context, args ...string) ([]byte, error) {
 		f.port[name] = 40000 + f.starts
 		return []byte("cid"), nil
 	case "rm":
-		delete(f.running, name)
+		for _, n := range args[1:] {
+			delete(f.running, n)
+		}
 	case "port":
 		return []byte(fmt.Sprintf("127.0.0.1:%d\n", f.port[args[1]])), nil
 	case "exec":

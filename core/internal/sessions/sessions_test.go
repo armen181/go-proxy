@@ -279,3 +279,30 @@ func TestSnapshotWritesNothing(t *testing.T) {
 		t.Errorf("Flush after a snapshot wrote nothing: %v", err)
 	}
 }
+
+// A write that failed is made up for by the next round, even when no request
+// came in between.
+func TestFailedSaveIsTriedAgain(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root may write anywhere")
+	}
+	dir := t.TempDir()
+	r := New(filepath.Join(dir, "sessions.json"))
+	r.Observe(Request{ID: "ses_a", Time: time.Now()})
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if r.Flush() == nil {
+		t.Fatal("a write into a folder that takes no files counts as done")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "sessions.json")); !strings.Contains(string(b), "ses_a") {
+		t.Errorf("file = %s", b)
+	}
+}

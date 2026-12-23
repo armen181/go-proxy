@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/guard"
 )
 
 // dockerImage is the VPN factory image built from core/internal/vpn/Dockerfile.
@@ -195,6 +196,14 @@ func (m *DockerManager) GlobalVPNEnabled() bool {
 	return m.globalVPN != nil && m.globalVPN.Enabled
 }
 
+// Time limits for docker commands whose caller sets none.
+var (
+	dockerExecMax   = time.Minute
+	dockerBuildMax  = 15 * time.Minute
+	dockerCloseMax  = 10 * time.Second // removing the tunnels at a stop
+	dockerWaitDelay = 5 * time.Second  // for the output after the command was ended
+)
+
 func (m *DockerManager) dockerExec(ctx context.Context, args ...string) ([]byte, error) {
 	return m.dockerExecIn(ctx, nil, args...)
 }
@@ -204,7 +213,18 @@ func (m *DockerManager) dockerExecIn(ctx context.Context, stdin []byte, args ...
 	if m.execFn != nil {
 		return m.execFn(ctx, args...)
 	}
+	if _, limited := ctx.Deadline(); !limited {
+		// A Docker that hangs must not hold the caller for good.
+		limit := dockerExecMax
+		if len(args) > 0 && (args[0] == "build" || args[0] == "pull") {
+			limit = dockerBuildMax
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limit)
+		defer cancel()
+	}
 	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.WaitDelay = dockerWaitDelay
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -1018,7 +1038,7 @@ func (m *DockerManager) EgressIP(ctx context.Context, accountID string) (string,
 
 func fetchIPViaProxy(ctx context.Context, proxyURL *url.URL) string {
 	proxyFn := http.ProxyURL(proxyURL)
-	tr := &http.Transport{Proxy: proxyFn}
+	tr := &http.Transport{Proxy: proxyFn, DisableKeepAlives: true}
 	cli := &http.Client{Transport: tr, Timeout: 6 * time.Second}
 	ctx2, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
@@ -1077,7 +1097,7 @@ func (m *DockerManager) StartReconciler(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				m.ReconcileOnce(ctx)
+				guard.Do("vpn reconciler", func() { m.ReconcileOnce(ctx) })
 			}
 		}
 	}()
@@ -1196,7 +1216,14 @@ func (m *DockerManager) Close() {
 	m.status = make(map[string]*Status)
 	m.restart = map[string]*restartState{}
 	m.mu.Unlock()
-	for _, id := range ids {
-		_, _ = m.dockerExec(context.Background(), "rm", "-f", containerNameFor(id))
+	if len(ids) == 0 {
+		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), dockerCloseMax)
+	defer cancel()
+	args := []string{"rm", "-f"}
+	for _, id := range ids {
+		args = append(args, containerNameFor(id))
+	}
+	_, _ = m.dockerExec(ctx, args...)
 }

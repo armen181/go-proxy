@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -13,9 +14,10 @@ import (
 // hoursFileName holds the hourly usage totals inside the data dir.
 const hoursFileName = "usage-hours.jsonl"
 
-// hoursCompactBytes: on open, a file larger than this is rewritten once with
-// one row per key. Rows older than ledgerRetainDays are dropped at the same time.
-const hoursCompactBytes = 1 << 20
+// hoursCompactBytes: a file larger than this is rewritten with one row per key,
+// at the start and while running (see flushLocked). Rows older than
+// ledgerRetainDays are dropped at the same time.
+var hoursCompactBytes int64 = 1 << 20
 
 // HourKey is one hourly accounting bucket: a UTC hour and the user, account,
 // provider and model that served it. Hour is Unix seconds, so the key compares
@@ -70,6 +72,8 @@ type HourLog struct {
 	needNL     bool // the file ends in a torn line: start a new line before appending
 	flushEvery time.Duration
 	lastFlush  time.Time
+	size       int64                                   // of the file, and
+	compacted  int64                                   // after it was last written anew
 	write      func(f *os.File, b []byte) (int, error) // tests only; nil writes to f
 }
 
@@ -203,14 +207,36 @@ func openHourLog(path string, seed func() []RequestRecord, now time.Time) (*Hour
 		v.add(HourValue{Requests: ln.Requests, Failed: ln.Failed, Input: ln.Input, Output: ln.Output,
 			CacheRead: ln.CacheRead, CacheWrite: ln.CacheWrite, Cost: ln.Cost})
 	}
-	if stale || len(data) > hoursCompactBytes {
-		if err := writeFileAtomic(path, h.encodeRowsLocked()); err != nil {
-			return nil, err
+	if stale || int64(len(data)) > hoursCompactBytes {
+		err := h.compactLocked(now)
+		if err == nil {
+			return h, nil
 		}
-		return h, nil
+		// A full disk must not keep GoProxy down: the rows are loaded, and the
+		// file is still good.
+		log.Printf("WARN store: %s stays as it is: %v", filepath.Base(path), err)
 	}
-	h.needNL = data[len(data)-1] != '\n'
+	h.size = int64(len(data))
+	h.needNL = len(data) > 0 && data[len(data)-1] != '\n'
 	return h, nil
+}
+
+// compactLocked rewrites the file with one line per row and without the rows
+// past the retention window. Pending rows are in rows, too.
+func (h *HourLog) compactLocked(now time.Time) error {
+	cutoff := now.UTC().AddDate(0, 0, -ledgerRetainDays).Unix()
+	for k := range h.rows {
+		if k.Hour < cutoff {
+			delete(h.rows, k)
+		}
+	}
+	data := h.encodeRowsLocked()
+	if err := writeFileAtomic(h.path, data); err != nil {
+		return err
+	}
+	h.size, h.compacted = int64(len(data)), int64(len(data))
+	h.pending, h.needNL, h.lastFlush = map[HourKey]*HourValue{}, false, now
+	return nil
 }
 
 func (h *HourLog) addLocked(key HourKey, val HourValue) {
@@ -279,6 +305,14 @@ func (h *HourLog) flushLocked(now time.Time) error {
 	if len(h.pending) == 0 {
 		return nil
 	}
+	// Every flush adds a line per active model. The file is written anew when
+	// it has grown to several times what it needs.
+	if h.size > hoursCompactBytes && h.size > 4*h.compacted {
+		if err := h.compactLocked(now); err == nil {
+			return nil
+		}
+		h.compacted = h.size // no room now: append, and try again much later
+	}
 	var buf bytes.Buffer
 	if h.needNL {
 		buf.WriteByte('\n')
@@ -321,6 +355,7 @@ func (h *HourLog) flushLocked(now time.Time) error {
 		return werr
 	}
 	h.needNL = false
+	h.size += int64(buf.Len())
 	h.pending = map[HourKey]*HourValue{}
 	h.lastFlush = now
 	return nil

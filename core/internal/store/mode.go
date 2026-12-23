@@ -11,6 +11,8 @@ import (
 	"log"
 	"os"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/guard"
 )
 
 // StorageMode says where the store keeps its data and how often it writes.
@@ -87,6 +89,21 @@ func (s *Store) SetMode(m StorageMode) error {
 	return errors.Join(errs...)
 }
 
+// flushDue writes what is due now.
+func (s *Store) flushDue(now time.Time) {
+	if s.Ledger != nil {
+		if err := s.Ledger.flushIfDue(now); err != nil {
+			log.Printf("store: usage ledger flush: %v", err)
+		}
+	}
+	if err := s.Hours.flushIfDue(now); err != nil {
+		log.Printf("store: usage hours flush: %v", err)
+	}
+	if err := s.flushStateDue(now); err != nil {
+		log.Printf("store: state flush: %v", err)
+	}
+}
+
 // StartFlusher writes whatever is due (the usage ledger, a throttled state
 // snapshot) until ctx ends. Close flushes everything regardless.
 func (s *Store) StartFlusher(ctx context.Context) {
@@ -98,17 +115,7 @@ func (s *Store) StartFlusher(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				if s.Ledger != nil {
-					if err := s.Ledger.flushIfDue(now); err != nil {
-						log.Printf("store: usage ledger flush: %v", err)
-					}
-				}
-				if err := s.Hours.flushIfDue(now); err != nil {
-					log.Printf("store: usage hours flush: %v", err)
-				}
-				if err := s.flushStateDue(now); err != nil {
-					log.Printf("store: state flush: %v", err)
-				}
+				guard.Do("store flusher", func() { s.flushDue(now) })
 			}
 		}
 	}()

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/atomicfile"
+	"github.com/goproxy/goproxy-core/internal/guard"
 
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
@@ -1360,9 +1361,11 @@ func (s *Store) StartRetention(ctx context.Context, every time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if err := s.Prune(); err != nil {
-					log.Printf("store: retention prune: %v", err)
-				}
+				guard.Do("store retention", func() {
+					if err := s.Prune(); err != nil {
+						log.Printf("store: retention prune: %v", err)
+					}
+				})
 			}
 		}
 	}()

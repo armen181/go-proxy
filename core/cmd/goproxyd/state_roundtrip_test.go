@@ -13,7 +13,7 @@ import (
 )
 
 // M7: the bench fields must survive the real save (saveState) → state.json →
-// load (restoreAccountState) round trip, not just the store struct.
+// load (restoreState) round trip, not just the store struct.
 func TestStateRoundTripKeepsBenchFields(t *testing.T) {
 	st, err := store.New(t.TempDir())
 	if err != nil {
@@ -44,7 +44,7 @@ func TestStateRoundTripKeepsBenchFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored := newReg()
-	restoreAccountState(restored, snap)
+	restoreState(restored, router.New(), snap)
 
 	a1, _ := restored.Get("a1")
 	if !a1.CooldownUntil.Equal(until) || a1.CooldownReason != "quota exhausted" {

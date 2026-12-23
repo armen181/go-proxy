@@ -27,6 +27,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/logbuf"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/mcp"
@@ -604,7 +605,7 @@ func (b *bgRefresh) start(key string, fn func()) {
 			delete(b.running, key)
 			b.mu.Unlock()
 		}()
-		fn()
+		guard.Do("background "+key, fn)
 	}()
 }
 
@@ -646,8 +647,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	// receives opencode.signin.pending.
 	device := callerOf(r) == callerDevice
 
+	// A browser that takes nothing any more is let go.
+	rc := http.NewResponseController(w)
+	soon := func() { _ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second)) }
+
 	// Initial full snapshot.
-	sendSSE(w, "state", s.buildState(false))
+	state := s.buildState(false)
+	soon()
+	sendSSE(w, "state", state)
 	flusher.Flush()
 
 	// Keepalive ticker.
@@ -661,12 +668,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-s.eventsEnd:
 			return
 		case <-tk.C:
+			soon()
 			_, _ = fmt.Fprintf(w, ": keepalive\n\n")
 			flusher.Flush()
 		case e := <-ch:
 			if device && e.Type == proxy.EventOpencodeSigninPending {
 				continue
 			}
+			soon()
 			sendSSE(w, e.Type, e)
 			flusher.Flush()
 		}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/store"
 )
@@ -353,7 +354,7 @@ func (p *Pusher) record(e Entry) Entry {
 func (p *Pusher) emit(e Entry) {
 	e = p.record(e)
 	if ps := p.pushSettings(); ps.PushEnabled() {
-		go p.push(ps, e)
+		go guard.Do("push notification", func() { p.push(ps, e) })
 	}
 }
 

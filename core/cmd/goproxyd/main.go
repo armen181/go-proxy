@@ -57,6 +57,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/logbuf"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/mcp"
@@ -227,7 +228,12 @@ func run() error {
 		return fmt.Errorf("admin credentials: %w", err)
 	}
 	if err := cfg.Save(*configPath, currentConfigPassword()); err != nil {
-		return fmt.Errorf("config save: %w", err)
+		if created {
+			return fmt.Errorf("config save: %w", err)
+		}
+		// The config was read fine. A full disk must not keep GoProxy down.
+		log.Printf("WARN config save: %v; going on with the config as it was read", err)
+		startWarnings = append(startWarnings, "the config could not be saved at the start: "+err.Error())
 	}
 	// SBC low-RAM: cap caches to 16 MiB when operator left defaults.
 	applySBCCacheCaps(cfg)
@@ -250,6 +256,36 @@ func run() error {
 	if token == "" && !inContainer {
 		return fmt.Errorf("no --admin-token provided and stdin is a terminal; pass --admin-token or pipe it via stdin")
 	}
+
+	// Auth-aware binds: a non-loopback listener needs configured auth, else it
+	// falls back to loopback with a warning (never a crash-loop). Admin auth is
+	// the admin credentials (not must-change), the admin token or a device token.
+	proxyAuthConfigured := cfg.Settings.ProxyToken != "" || usersEnabled(cfg)
+	proxyBind, proxyBindWarn := config.EffectiveBind(cfg.Settings.ProxyBind, proxyAuthConfigured)
+	adminAuthConfigured := (cfg.AdminAuth != nil && !cfg.AdminAuth.MustChange) || token != "" || len(cfg.APITokens) > 0
+	adminBind, adminBindWarn := config.EffectiveAdminBind(cfg.Settings.AdminBind, adminAuthConfigured)
+	for _, w := range []string{proxyBindWarn, adminBindWarn} {
+		if w != "" {
+			log.Printf("ERROR: %s", w)
+			startWarnings = append(startWarnings, w)
+		}
+	}
+
+	// Listeners: the proxy binds to ProxyBind and the admin API / web UI to
+	// AdminBind (both default 127.0.0.1; 0.0.0.0/:: for LAN access). They open
+	// before anything else happens: a second daemon on the same data folder ends
+	// here, before it asks providers or writes files. Until Serve, a client waits
+	// instead of being refused.
+	proxyLn, err := net.Listen("tcp", net.JoinHostPort(proxyBind, strconv.Itoa(cfg.Settings.ProxyPort)))
+	if err != nil {
+		return fmt.Errorf("proxy %s:%d: %w", proxyBind, cfg.Settings.ProxyPort, err)
+	}
+	defer func() { _ = proxyLn.Close() }()
+	adminLn, err := listenAdmin(net.JoinHostPort(adminBind, strconv.Itoa(cfg.Settings.AdminPort)))
+	if err != nil {
+		return fmt.Errorf("admin %s:%d: %w", adminBind, cfg.Settings.AdminPort, err)
+	}
+	defer func() { _ = adminLn.Close() }()
 
 	// --- wiring ---
 	// VPN Docker factory (host untouched, no ip netns/iptables on host).
@@ -291,11 +327,16 @@ func run() error {
 	openDesignControlClient := upstream.NewOpenDesignControlClient(cfg.OpenDesignControlUpstream, cfg.OpenDesignControlKey)
 	openDesignClient.SetControlClient(openDesignControlClient)
 	live := config.NewLiveConfig(cfg)
+	// saveMu makes saves of the config wait for each other. Without it, one that
+	// read the config earlier could write it last.
+	var saveMu sync.Mutex
 	// One-click encryption: generate a password, store it in config-password
 	// (read at every start, see resolveConfigPassword), and save the current
 	// config encrypted with it. The previous plaintext file is kept as
 	// config.json.bak by Config.Save.
 	encryptConfig := func() (string, error) {
+		saveMu.Lock() // before configPwMu, as in saveConfig
+		defer saveMu.Unlock()
 		configPwMu.Lock()
 		defer configPwMu.Unlock()
 		if configPw != "" {
@@ -371,7 +412,7 @@ func run() error {
 	if snap, err := st.LoadState(); err != nil {
 		log.Printf("WARN state: %v; starting from an empty snapshot", err)
 	} else {
-		restoreAccountState(reg, snap)
+		restoreState(reg, rtr, snap)
 		st.SetErrorsClearedAt(snap.ErrorsClearedAt)
 	}
 
@@ -397,6 +438,8 @@ func run() error {
 	peakSchedule := func() peak.Schedule { return peak.FromSettings(live.Get().Settings.PeakHours) }
 
 	saveConfig := func() error {
+		saveMu.Lock()
+		defer saveMu.Unlock()
 		// Keep the live config's Accounts/Users in sync with the registries
 		// BEFORE saving: otherwise a newly created account is on disk and in
 		// the registry but not in live's in-memory Accounts, so the next
@@ -494,20 +537,6 @@ func run() error {
 	var agingState *aging.State
 	if cfg.Settings.ToolResultAging != nil && cfg.Settings.ToolResultAging.RetentionTTLDays > 0 {
 		agingState = aging.NewState(filepath.Join(*dataDir, "retained-tool-results"), cfg.Settings.ToolResultAging.RetentionTTLDays)
-	}
-
-	// Auth-aware binds: a non-loopback listener needs configured auth, else it
-	// falls back to loopback with a warning (never a crash-loop). Admin auth is
-	// the admin credentials (not must-change), the admin token or a device token.
-	proxyAuthConfigured := cfg.Settings.ProxyToken != "" || userReg.HasEnabled()
-	proxyBind, proxyBindWarn := config.EffectiveBind(cfg.Settings.ProxyBind, proxyAuthConfigured)
-	adminAuthConfigured := (cfg.AdminAuth != nil && !cfg.AdminAuth.MustChange) || token != "" || len(cfg.APITokens) > 0
-	adminBind, adminBindWarn := config.EffectiveAdminBind(cfg.Settings.AdminBind, adminAuthConfigured)
-	for _, w := range []string{proxyBindWarn, adminBindWarn} {
-		if w != "" {
-			log.Printf("ERROR: %s", w)
-			startWarnings = append(startWarnings, w)
-		}
 	}
 
 	proxySrv := proxy.New(proxy.Options{
@@ -755,18 +784,6 @@ func run() error {
 		PersistState: func() { saveState(st, reg, rtr) },
 		DaemonLog:    daemonLog,
 	})
-	// Listeners: the proxy binds to ProxyBind and the admin API / web UI to
-	// AdminBind (both default 127.0.0.1; 0.0.0.0/:: for LAN access).
-	proxyLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", proxyBind, cfg.Settings.ProxyPort))
-	if err != nil {
-		return fmt.Errorf("proxy %s:%d: %w", proxyBind, cfg.Settings.ProxyPort, err)
-	}
-	adminLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", adminBind, cfg.Settings.AdminPort))
-	if err != nil {
-		_ = proxyLn.Close()
-		return fmt.Errorf("admin %s:%d: %w", adminBind, cfg.Settings.AdminPort, err)
-	}
-
 	proxyHTTP := &http.Server{
 		Handler:           proxySrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -798,6 +815,9 @@ func run() error {
 	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	ctx, stopWork := context.WithCancel(signals)
 	defer stopWork()
+	background := func(name string, fn func(context.Context)) { go guard.Loop(ctx, name, fn) }
+	background("log rotation", func(ctx context.Context) { watchLogSize(ctx, os.Stderr) })
+	startWatchdog(ctx, proxyLn, func() { reg.List(); live.Get(); rtr.Snapshot() })
 	// Keep VPN containers alive without the status page open: a dead tunnel
 	// is restarted every 30 s with backoff.
 	dockerMgr.StartReconciler(ctx)
@@ -810,22 +830,25 @@ func run() error {
 	st.StartFlusher(ctx)
 	// Desktop notification when the cache guard stops a session
 	// (settings.notifications, default on; best effort via notify-send).
-	go notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() }).Watch(ctx, bus)
+	desktop := notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() })
+	background("desktop notifications", func(ctx context.Context) { desktop.Watch(ctx, bus) })
 	// Push notifications (ntfy/Gotify/webhook) and the bell's event history.
-	go pcMonitor.Run(ctx)
+	background("PC monitor", pcMonitor.Run)
 	pusher := notify.NewPusher(func() config.Settings { return live.Get().Settings }, notifHistory,
 		notifyNames(reg, machineSvc, sessionReg))
-	go pusher.Watch(ctx, bus)
+	background("push notifications", func(ctx context.Context) { pusher.Watch(ctx, bus) })
 	// Open-Design's public price list (no key is sent), for exact plan credits.
-	go openDesignClient.WatchPrices(ctx, time.Hour, func() bool {
-		for _, a := range live.Get().Accounts {
-			if a.Provider == config.ProviderOpenDesign && a.Enabled {
-				return true
+	background("Open-Design prices", func(ctx context.Context) {
+		openDesignClient.WatchPrices(ctx, time.Hour, func() bool {
+			for _, a := range live.Get().Accounts {
+				if a.Provider == config.ProviderOpenDesign && a.Enabled {
+					return true
+				}
 			}
-		}
-		return false
+			return false
+		})
 	})
-	go nightly.Run(ctx)
+	background("nightly backup", nightly.Run)
 	defer stop()
 	restart := false
 	select {
@@ -847,6 +870,9 @@ func run() error {
 	save := func() {
 		saveState(st, reg, rtr)
 		st.Flush()
+		if err := sessionReg.Flush(); err != nil {
+			log.Printf("sessions: %v", err)
+		}
 	}
 	save()
 	proxySrv.BeginShutdown()
@@ -1156,7 +1182,15 @@ func lanIPv4() string {
 	return ""
 }
 
-func restoreAccountState(reg *accounts.Registry, snap store.StateSnapshot) {
+func restoreState(reg *accounts.Registry, rtr *router.Router, snap store.StateSnapshot) {
+	// The owner's choices first: restoring the accounts writes the state again.
+	rtr.SetPaused(snap.Paused)
+	if snap.Paused {
+		log.Printf("WARN routing is paused since before the start: requests are refused until you resume it on the dashboard")
+	}
+	if err := rtr.SetPreferred(snap.Preferred); err != nil {
+		log.Printf("preferred account of the last run: %v; none is preferred now", err)
+	}
 	restore := make([]accounts.SnapshotAccount, 0, len(snap.Accounts))
 	for _, a := range snap.Accounts {
 		restore = append(restore, accounts.SnapshotAccount{
@@ -1184,6 +1218,13 @@ func saveStateThrottled(st *store.Store, reg *accounts.Registry, rtr *router.Rou
 	if err := st.SaveStateThrottled(stateSnapshot(reg, rtr)); err != nil {
 		log.Printf("goproxyd: save state: %v", err)
 	}
+}
+
+// usersEnabled reports whether an API user can sign requests in.
+func usersEnabled(cfg *config.Config) bool {
+	r := users.NewRegistry()
+	r.ApplyConfig(cfg)
+	return r.HasEnabled()
 }
 
 // stateSnapshot builds the non-secret state the store writes.

@@ -50,6 +50,7 @@ type checkFacts struct {
 	warnings  []string // those of /api/state
 	openFiles []string // names of files others can read
 	saveErr   error    // of the last save of the config
+	unwatched bool     // runs as a service whose file is from before the watchdog
 	// freeBytes and totalBytes are the data folder's disk (0: unknown).
 	freeBytes, totalBytes int64
 	clockOffset           time.Duration
@@ -89,6 +90,12 @@ func selfCheck(f checkFacts) []CheckRow {
 	group("Changes are saved", func() {
 		if f.saveErr != nil {
 			add(levelError, "settings", "The last change could not be saved", "It is lost at the next restart: "+f.saveErr.Error())
+		}
+	})
+	group("GoProxy is started again when it stops working", func() {
+		if f.unwatched {
+			add(levelWarn, "", "systemd does not notice when GoProxy hangs",
+				"The service file is from an older GoProxy. Run ./goproxy.sh autostart on in its folder, then restart GoProxy.")
 		}
 	})
 	group("Only you can read GoProxy's files", func() {
@@ -274,7 +281,8 @@ func openDataFiles(dir string) []string {
 }
 
 func (s *Server) checkFacts() checkFacts {
-	f := checkFacts{now: time.Now(), encrypted: s.opts.ConfigEncrypted != nil && s.opts.ConfigEncrypted(), warnings: s.warnings()}
+	cgroup, _ := os.ReadFile("/proc/self/cgroup")
+	f := checkFacts{now: time.Now(), unwatched: unwatchedService(string(cgroup), os.Getenv), encrypted: s.opts.ConfigEncrypted != nil && s.opts.ConfigEncrypted(), warnings: s.warnings()}
 	if e := s.saveErr.Load(); e != nil {
 		f.saveErr = *e
 	}
@@ -341,4 +349,10 @@ func (s *Server) handleFixPermissions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.writeSelfCheck(w)
+}
+
+// unwatchedService tells whether this process is the systemd service of GoProxy
+// (cgroup is its /proc/self/cgroup) and systemd was not told to watch it.
+func unwatchedService(cgroup string, getenv func(string) string) bool {
+	return strings.HasSuffix(strings.TrimSpace(cgroup), "/goproxy.service") && getenv("WATCHDOG_USEC") == ""
 }

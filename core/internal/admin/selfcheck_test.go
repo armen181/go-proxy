@@ -68,6 +68,7 @@ func TestSelfCheckFindsProblems(t *testing.T) {
 		"warning":          {func(f *checkFacts) { f.warnings = []string{"the proxy token is short; set a longer one"} }, "warn", "The proxy token is short", "settings"},
 		"readable files":   {func(f *checkFacts) { f.openFiles = []string{"config.json", "state.json"} }, "error", "Other users of this computer can read 2 files of GoProxy", ""},
 		"last save failed": {func(f *checkFacts) { f.saveErr = errors.New("no space left on device") }, "error", "The last change could not be saved", "settings"},
+		"no watchdog":      {func(f *checkFacts) { f.unwatched = true }, "warn", "systemd does not notice when GoProxy hangs", ""},
 		"disk low":         {func(f *checkFacts) { f.freeBytes = 900 << 20 }, "warn", "Only 900 MB are free on the disk", ""},
 		"disk full":        {func(f *checkFacts) { f.freeBytes = 90 << 20 }, "error", "Only 90 MB are free on the disk", ""},
 		"clock fast":       {func(f *checkFacts) { f.clockOffset = 3 * time.Minute }, "warn", "The clock of this computer is 3 min fast", ""},
@@ -176,5 +177,24 @@ func TestSelfCheckRoute(t *testing.T) {
 	_ = srv.persistConfig()
 	if problems, _ = get("GET", "/api/selfcheck"); problems != 0 {
 		t.Error("a later save that worked did not clear it")
+	}
+}
+
+func TestUnwatchedService(t *testing.T) {
+	const service = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/goproxy.service\n"
+	env := func(v string) func(string) string { return func(string) string { return v } }
+	for _, c := range []struct {
+		cgroup, usec string
+		want         bool
+	}{
+		{service, "", true},
+		{service, "180000000", false},
+		{"0::/user.slice/user-1000.slice/user@1000.service/app.slice/konsole.scope\n", "", false}, // from a terminal
+		{"0::/\n", "", false}, // in a container
+		{"", "", false},       // not Linux
+	} {
+		if got := unwatchedService(c.cgroup, env(c.usec)); got != c.want {
+			t.Errorf("cgroup %q, watchdog %q: %v", c.cgroup, c.usec, got)
+		}
 	}
 }

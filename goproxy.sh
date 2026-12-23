@@ -599,12 +599,19 @@ _autostart_write_systemd() {
 Description=GoProxy daemon (proxy + web UI at http://127.0.0.1:4881/)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=$ROOT_DIR/goproxy.sh run
 Restart=always
 RestartSec=5s
+# Open requests may finish and everything is saved. Some systems give a service
+# only 10 s for that.
+TimeoutStopSec=45s
+# GoProxy reports to systemd while it works. When it hangs, systemd restarts it.
+WatchdogSec=180s
+NotifyAccess=main
 UMask=0077
 # Keep the daemon log where ./goproxy.sh logs expects it (journald would
 # otherwise capture it and leave the log file stale).

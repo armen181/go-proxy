@@ -17,6 +17,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/sshx"
 	"github.com/goproxy/goproxy-core/internal/users"
 )
@@ -291,7 +292,8 @@ func (s *Service) runJob(m config.Machine, job *Job, p ActionParams) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeoutOf(job.Action))
 	defer cancel()
-	err := s.execute(ctx, m, job, p)
+	err := errors.New("internal error, see the log of GoProxy")
+	guard.Do("PC action "+string(job.Action), func() { err = s.execute(ctx, m, job, p) })
 	s.finishJob(job, err)
 }
 

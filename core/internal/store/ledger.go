@@ -64,6 +64,7 @@ type UsageLedger struct {
 	entries   map[LedgerKey]*LedgerValue
 	dirty     bool
 	lastFlush time.Time
+	writeMu   sync.Mutex // one write of the file at a time; taken before mu
 	// flushEvery is how often the store's flusher may rewrite the file (see
 	// SetFlushInterval). Close always flushes.
 	flushEvery time.Duration
@@ -231,11 +232,12 @@ func (l *UsageLedger) flushIfDue(now time.Time) error {
 		return nil
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if !l.dirty || now.Sub(l.lastFlush) < l.flushEvery {
+	due := l.dirty && now.Sub(l.lastFlush) >= l.flushEvery
+	l.mu.Unlock()
+	if !due {
 		return nil
 	}
-	return l.flushLocked()
+	return l.Flush()
 }
 
 // Flush writes the ledger to its file (atomically, owner-only). A no-op for an
@@ -244,26 +246,14 @@ func (l *UsageLedger) Flush() error {
 	if l == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.flushLocked()
-}
-
-// flushLocked writes the file when dirty. Days past the retention window are
-// dropped here too, so the file stays bounded.
-func (l *UsageLedger) flushLocked() error {
-	if l.path == "" || !l.dirty {
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+	f, dirty := l.takeDirty()
+	if !dirty {
 		return nil
 	}
-	cutoff := ledgerCutoffDay(time.Now())
-	f := ledgerFile{Version: 1}
-	for k, v := range l.entries {
-		if k.Day < cutoff {
-			delete(l.entries, k)
-			continue
-		}
-		f.Entries = append(f.Entries, ledgerEntry{Day: k.Day, UserID: k.UserID, AccountID: k.AccountID, Model: k.Model, LedgerValue: *v})
-	}
+	// Written without l.mu: every request that ends needs it, and the disk may
+	// be slow.
 	sort.Slice(f.Entries, func(i, j int) bool {
 		a, b := f.Entries[i], f.Entries[j]
 		if a.Day != b.Day {
@@ -278,15 +268,41 @@ func (l *UsageLedger) flushLocked() error {
 		return a.Model < b.Model
 	})
 	data, err := json.Marshal(f)
+	if err == nil {
+		err = ledgerWrite(l.path, data)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if err != nil {
+		l.dirty = true
 		return err
 	}
-	if err := writeFileAtomic(l.path, data); err != nil {
-		return err
-	}
-	l.dirty = false
 	l.lastFlush = time.Now()
 	return nil
+}
+
+// ledgerWrite writes the ledger's file; tests replace it.
+var ledgerWrite = writeFileAtomic
+
+// takeDirty copies the entries for the file and marks them as written. Days
+// past the retention window are dropped here too, so the file stays bounded.
+func (l *UsageLedger) takeDirty() (ledgerFile, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.path == "" || !l.dirty {
+		return ledgerFile{}, false
+	}
+	l.dirty = false
+	cutoff := ledgerCutoffDay(time.Now())
+	f := ledgerFile{Version: 1}
+	for k, v := range l.entries {
+		if k.Day < cutoff {
+			delete(l.entries, k)
+			continue
+		}
+		f.Entries = append(f.Entries, ledgerEntry{Day: k.Day, UserID: k.UserID, AccountID: k.AccountID, Model: k.Model, LedgerValue: *v})
+	}
+	return f, true
 }
 
 // writeFileAtomic writes data to a temp file in the same directory, syncs it,

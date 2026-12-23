@@ -79,7 +79,7 @@ func TestPurgeDropsWaitingBodies(t *testing.T) {
 	defer s.Close()
 	started, release := make(chan struct{}), make(chan struct{})
 	queueBody(s, "now", func(*BodyRecord) { close(started); <-release })
-	queueBody(s, "waits", nil)
+	queueBody(s, "waits", func(*BodyRecord) { t.Error("a body to be removed was still worked on") })
 	<-started
 	time.AfterFunc(50*time.Millisecond, func() { close(release) })
 	if err := s.PurgeBodies(); err != nil {

@@ -77,6 +77,29 @@ Docker, the reference unit and a direct start work after encryption too.
 and keeps the previous five binaries as `goproxyd.1` … `goproxyd.5`.
 A reference unit is in `packaging/systemd/goproxy.service`.
 
+The service is made for running all the time:
+
+- systemd starts it again 5 seconds after any end, without giving up.
+- **Watchdog:** goproxyd reports to systemd every 45 seconds, but only while its
+  own `/healthz` answers and the locks that every request needs are free. After
+  3 minutes without a report systemd ends it (the log then shows where it hung)
+  and starts it again. A unit from before this has no watchdog; Self-check says
+  so. `./goproxy.sh autostart on` writes the new one, which counts from the next
+  restart.
+- **Stop:** everything is saved first. Open requests get 7 seconds to end, then
+  they are cut with an error that clients try again. VPN containers are removed
+  last, with a limit of 10 seconds. The unit allows 45 seconds in all
+  (`TimeoutStopSec`), because some systems (CachyOS) allow only 10.
+- **Restart:** paused routing and the preferred account stay as they were.
+- **Ports first:** a second goproxyd ends at once when its ports are taken,
+  before it writes a file or calls a provider.
+- **Full disk:** GoProxy starts and works; Self-check and the log say what could
+  not be saved.
+- **Log:** `goproxyd.log` over 10 MB is moved to `goproxyd.log.1` … `.5`, at the
+  start and every hour.
+- A bug in a background task (usage readings, PC checks, notifications, backups)
+  is written to the log with "panic", and the task goes on with its next round.
+
 The web UI login is stored hash-only in `admin-credentials.json`; on first start
 the generated password is in `admin-initial-password.txt` (mode 0600) until the
 first password change removes it. A file from an older version, with the
@@ -987,7 +1010,7 @@ was sent (`sentAt`), not at the time it arrived.
 2. Requests that wait for peak hours or quota end with "GoProxy is restarting;
    retry", which clients send again. Open web UI, tray and DSH pages are closed
    and connect again by themselves.
-3. Answers that are being written may finish, for up to 10 seconds. What is still
+3. Answers that are being written may finish, for up to 7 seconds. What is still
    open then ends with the same retry error (status 503 in the request log).
 4. GoProxy writes the totals and the state again and removes its VPN containers.
 

@@ -7,6 +7,8 @@ full record.
 ## Unreleased
 
 ### New
+- **GoProxy watches itself when it runs as a service.** When it hangs, systemd restarts it after 3 minutes, and it is started again however often that takes. A stop has 45 seconds, so that everything is saved. An existing install gets this with `./goproxy.sh autostart on` and a restart; Self-check tells you.
+- `goproxyd.log` is kept below 10 MB while GoProxy runs, not only at a start.
 - Settings → Versions says when a newer GoProxy release exists, and shows the health and version of GoProxys on other computers of your network, for example an Orange Pi.
 - A PC with Windows is refused with a clear reason when you add it, instead of a "check failed" later.
 - **Statistics:** the chart and the Sessions card come first. Totals, provider limits, models and users below them show only their title and one line until you open them; the browser remembers which ones you opened.
@@ -33,6 +35,14 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- **Paused routing and the preferred account survive a restart.** They were saved but never read, so requests went out again after a crash or an update.
+- **A full disk no longer keeps GoProxy from starting**, and the hourly statistics file no longer grows without end.
+- A bug in a background task (usage readings, PC checks, notifications, backups) no longer ends GoProxy.
+- A second goproxyd with the same ports ends before it writes files or asks providers.
+- Two changes of the settings at the same moment could leave the older one on the disk.
+- Open-Design: when the plan usage cannot be read, the last reading counts for an hour, so an account near its limit is not used up. An account that was benched because its plan was full comes back when a reading shows room, and one with a refused key as soon as the key works.
+- After an internet outage the usage readings are back within a minute (before: up to 12).
+- Remote PCs: a check that was cut off because the page was closed no longer shows the PC as offline.
 - **Large requests start faster when "Save request bodies" is on.** The search for secrets and the writing now run behind the request. Before, a request of 1.2 MB waited 1.1 seconds in GoProxy, one of 3 MB 3 seconds (now 0.1 to 0.2).
 - **Short outages no longer end a request.** A connection that breaks before the answer, a provider that is down for a minute, an internet line that is gone for a while and a VPN tunnel that is still starting are waited out: GoProxy sends the request again by itself, also with a single account. Before, the client got a 502 at once.
 - **Requests that take longer than 5 minutes to begin** are no longer given up by opencode and DSH: after 2 minutes a stream gets its headers and an empty event now and then. A slow upload no longer counts for the 4 minutes a provider has for its first content.

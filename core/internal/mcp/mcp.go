@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/machines"
 )
 
@@ -492,7 +493,8 @@ const statusAge = 2 * time.Minute
 // once, so that "online" means something. A PC that does not answer in time
 // keeps its old status.
 func (h *Handler) refreshStatus(ctx context.Context, caller Caller) {
-	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	// The cause is not a timeout, so a slow PC is not taken for one that is off.
+	cctx, cancel := context.WithTimeoutCause(ctx, 8*time.Second, context.Canceled)
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, v := range h.d.Machines.List() {
@@ -502,7 +504,7 @@ func (h *Handler) refreshStatus(ctx context.Context, caller Caller) {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			h.d.Machines.CheckAuto(cctx, id)
+			guard.Do("PC check", func() { h.d.Machines.CheckAuto(cctx, id) })
 		}(v.ID)
 	}
 	wg.Wait()

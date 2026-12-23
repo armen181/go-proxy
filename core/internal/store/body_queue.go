@@ -2,8 +2,9 @@ package store
 
 import (
 	"log"
-	"runtime/debug"
 	"sync"
+
+	"github.com/goproxy/goproxy-core/internal/guard"
 )
 
 // bodyQueueMax bounds the request bodies that wait to be stored, in bytes.
@@ -80,17 +81,14 @@ func (s *Store) storeBodies() {
 }
 
 func (s *Store) storeBody(job bodyJob) {
-	defer func() {
-		if p := recover(); p != nil {
-			log.Printf("store: request body not kept: panic: %v\n%s", p, debug.Stack())
+	guard.Do("saving a request body", func() {
+		if job.prepare != nil {
+			job.prepare(&job.rec)
 		}
-	}()
-	if job.prepare != nil {
-		job.prepare(&job.rec)
-	}
-	if err := s.AppendBody(job.rec); err != nil {
-		log.Printf("store: capture request body: %v", err)
-	}
+		if err := s.AppendBody(job.rec); err != nil {
+			log.Printf("store: capture request body: %v", err)
+		}
+	})
 }
 
 // wait returns when every body queued so far is stored.

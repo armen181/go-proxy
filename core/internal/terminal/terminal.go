@@ -21,6 +21,8 @@ import (
 
 	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/goproxy/goproxy-core/internal/guard"
 )
 
 // Close codes sent to the browser, in addition to 1000 (shell exited) and
@@ -195,8 +197,8 @@ func (m *Manager) Start(client *ssh.Client, o Options) (*Shell, error) {
 		m.kept = append(m.kept, s)
 		m.mu.Unlock()
 	}
-	go s.read(stdout)
-	go s.watch()
+	go s.guarded(func() { s.read(stdout) })
+	go s.guarded(s.watch)
 	return s, nil
 }
 
@@ -308,8 +310,8 @@ func (s *Shell) Attach(ctx context.Context, ws *websocket.Conn, cols, rows int) 
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	var out, in sync.WaitGroup
-	out.Go(func() { s.pumpOut(runCtx, v, again, replay) })
-	in.Go(func() { s.pumpIn(runCtx, v) })
+	out.Go(func() { s.guarded(func() { s.pumpOut(runCtx, v, again, replay) }) })
+	in.Go(func() { s.guarded(func() { s.pumpIn(runCtx, v) }) })
 	stop := context.AfterFunc(ctx, func() {
 		if s.keep {
 			s.leave(v, websocket.StatusGoingAway, "session ended")
@@ -433,31 +435,59 @@ func (s *Shell) read(stdout io.Reader) {
 	buf := make([]byte, bufSize)
 	for {
 		n, err := stdout.Read(buf)
-		s.mu.Lock()
-		if n > 0 {
-			for !s.ended && s.view != nil && s.out.end()-s.view.pos >= maxLag {
-				s.cond.Wait()
-			}
-			s.out.add(buf[:n])
-			s.last = time.Now()
-		}
-		var over *endReason
-		if err != nil {
-			over = &endReason{websocket.StatusInternalError, "ssh error"}
-			if errors.Is(err, io.EOF) {
-				over = &endReason{websocket.StatusNormalClosure, "shell exited"}
-			}
-			s.eof = over
-		}
-		alone := s.view == nil
-		s.cond.Broadcast()
-		s.mu.Unlock()
+		alone, over := s.took(buf[:n], err)
 		if over != nil {
 			if alone { // else pumpOut sends the last words first
 				s.finish(over.code, over.reason)
 			}
 			return
 		}
+	}
+}
+
+// took keeps output that was read, and why reading ended. alone tells that no
+// browser is there.
+func (s *Shell) took(data []byte, err error) (alone bool, over *endReason) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(data) > 0 {
+		for !s.ended && s.view != nil && s.out.end()-s.view.pos >= maxLag {
+			s.cond.Wait()
+		}
+		s.out.add(data)
+		s.last = time.Now()
+	}
+	if err != nil {
+		over = &endReason{websocket.StatusInternalError, "ssh error"}
+		if errors.Is(err, io.EOF) {
+			over = &endReason{websocket.StatusNormalClosure, "shell exited"}
+		}
+		s.eof = over
+	}
+	s.cond.Broadcast()
+	return s.view == nil, over
+}
+
+// next waits for output that v has not got yet. more is false when v is done
+// with this shell; no data means that the shell ended, for the reason over.
+func (s *Shell) next(v *view) (data []byte, over *endReason, more bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for !v.gone && !s.ended && s.eof == nil && v.pos == s.out.end() {
+		s.cond.Wait()
+	}
+	if v.gone || s.ended {
+		return nil, nil, false
+	}
+	data, v.pos = s.out.from(v.pos, bufSize)
+	s.cond.Broadcast()
+	return data, s.eof, true
+}
+
+// guarded runs one of the shell's goroutines. A panic ends this shell only.
+func (s *Shell) guarded(fn func()) {
+	if !guard.Do("terminal", fn) {
+		s.finish(websocket.StatusInternalError, "internal error")
 	}
 }
 
@@ -479,19 +509,10 @@ func (s *Shell) pumpOut(ctx context.Context, v *view, again bool, replay []byte)
 		}
 	}
 	for {
-		s.mu.Lock()
-		for !v.gone && !s.ended && s.eof == nil && v.pos == s.out.end() {
-			s.cond.Wait()
-		}
-		if v.gone || s.ended {
-			s.mu.Unlock()
+		data, over, more := s.next(v)
+		if !more {
 			return
 		}
-		data, pos := s.out.from(v.pos, bufSize)
-		v.pos = pos
-		over := s.eof
-		s.cond.Broadcast()
-		s.mu.Unlock()
 		if len(data) == 0 {
 			s.finish(over.code, over.reason)
 			return

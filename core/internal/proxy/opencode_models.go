@@ -12,6 +12,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/pricing"
 )
 
@@ -85,7 +86,9 @@ func (s *Server) OpencodeModels(ctx context.Context) []console.Model {
 func (s *Server) rebuildOpencodeModels(parent context.Context, done chan struct{}) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), opencodeModelsBuildTimeout)
 	defer cancel()
-	models, complete := s.buildOpencodeModels(ctx)
+	var models []console.Model
+	var complete bool
+	guard.Do("opencode model list", func() { models, complete = s.buildOpencodeModels(ctx) })
 
 	c := &s.ocModels
 	c.mu.Lock()

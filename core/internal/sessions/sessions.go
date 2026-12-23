@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/goproxy/goproxy-core/internal/atomicfile"
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/peak"
 )
 
@@ -401,11 +402,25 @@ func (r *Registry) Flush() error {
 	b, err := r.encodeLocked()
 	r.dirty = false
 	r.mu.Unlock()
-	if err != nil {
-		return err
+	if err == nil {
+		_ = atomicfile.Backup(r.path)
+		err = atomicfile.WriteFile(r.path, b, 0o600)
 	}
-	_ = atomicfile.Backup(r.path)
-	return atomicfile.WriteFile(r.path, b, 0o600)
+	if err != nil {
+		r.mu.Lock()
+		r.dirty = true // the next round tries again
+		r.mu.Unlock()
+	}
+	return err
+}
+
+// flushLogged is Flush for the flusher. A panic does not end it.
+func (r *Registry) flushLogged() {
+	guard.Do("sessions flusher", func() {
+		if err := r.Flush(); err != nil {
+			log.Printf("sessions: not saved: %v", err)
+		}
+	})
 }
 
 // encodeLocked is the content of the file.
@@ -461,10 +476,15 @@ func (r *Registry) RunFlusher(stop <-chan struct{}, every time.Duration) {
 	for {
 		select {
 		case <-stop:
-			_ = r.Flush()
+			r.flushLogged()
 			return
 		case <-tick:
-			_ = r.Flush()
+			r.mu.Lock()
+			on := r.flushEvery > 0 // it may have been turned off since the tick
+			r.mu.Unlock()
+			if on {
+				r.flushLogged()
+			}
 		case <-wake:
 			r.mu.Lock()
 			d := r.flushEvery

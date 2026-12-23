@@ -8,10 +8,11 @@ import (
 )
 
 // How long a stop may take: open requests get drainTime to finish, then they
-// are cut and get cutTime to tell their clients. goproxy.sh and
-// docker/compose.yaml kill the daemon only well after that.
+// are cut and get cutTime to tell their clients. Together they stay below the
+// 10 s that some distributions give a user service to stop: a unit written
+// before TimeoutStopSec was in it is killed then.
 const (
-	drainTime = 10 * time.Second
+	drainTime = 7 * time.Second
 	cutTime   = 2 * time.Second
 )
 
