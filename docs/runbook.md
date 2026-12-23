@@ -86,6 +86,9 @@ The service is made for running all the time:
   and starts it again. A unit from before this has no watchdog; Self-check says
   so. `./goproxy.sh autostart on` writes the new one, which counts from the next
   restart.
+  **Going back to a version from before the watchdog** needs the old unit, too
+  (`./goproxy.sh autostart on` of that version): it does not report, and systemd
+  would restart it every 3 minutes.
 - **Stop:** everything is saved first. Open requests get 7 seconds to end, then
   they are cut with an error that clients try again. VPN containers are removed
   last, with a limit of 10 seconds. The unit allows 45 seconds in all
