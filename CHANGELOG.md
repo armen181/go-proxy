@@ -33,6 +33,9 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- **Short outages no longer end a request.** A connection that breaks before the answer, a provider that is down for a minute, an internet line that is gone for a while and a VPN tunnel that is still starting are waited out: GoProxy sends the request again by itself, also with a single account. Before, the client got a 502 at once.
+- **Requests that take longer than 5 minutes to begin** are no longer given up by opencode and DSH: after 2 minutes a stream gets its headers and an empty event now and then. A slow upload no longer counts for the 4 minutes a provider has for its first content.
+- Remote PC terminal: a slow browser and long lines of output could end the whole GoProxy.
 - Settings: the Revoke button of an API token or MCP key stays inside its card.
 - MCP: a PC that does not answer no longer blocks the quick tools (files, jobs, lists) for the other PCs.
 - VPN: saving the settings while an account was out of quota removed its tunnel, and nothing started it again. A tunnel that no longer passes traffic (for example after the computer slept) is found within about two minutes and replaced.

@@ -16,10 +16,12 @@ var (
 	// stream is indistinguishable from a dead connection; aborting it lets the
 	// client retry instead of hanging forever.
 	upstreamStreamStall = 5 * time.Minute
-	// upstreamFirstContent limits the whole wait for a stream's first
-	// content, from the moment the request was sent. opencode leaves after 5
-	// minutes without headers, so the limit is shorter; the longest prefill
-	// seen (1M tokens) takes a little over 2 minutes.
+	// upstreamFirstContent limits the wait for a stream's first content, from
+	// the moment the provider answered with the headers. The upload does not
+	// count: over a slow line it can take minutes, and cutting the reply off
+	// then would only start it again. The longest prefill seen (1M tokens)
+	// takes a little over 2 minutes. A provider without headers is given up
+	// after the transport's own limit (upstream.NewTransport).
 	upstreamFirstContent = 240 * time.Second
 )
 

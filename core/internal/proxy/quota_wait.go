@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
@@ -205,6 +206,7 @@ func (q *quotaWait) wait(ctx context.Context, e *upstream.Error) bool {
 		})
 	}
 	defer func() { q.waited += time.Since(started) }()
+	q.hw.quiet() // this wait writes its own events
 	if q.stream && !q.startStream(back) {
 		return false
 	}
@@ -331,9 +333,22 @@ type holdableWriter struct {
 	held     bool
 	failed   bool
 	sent     bool // the client has the headers
+
+	// mu guards the writes of the sign of life (sign_of_life.go) against those
+	// of the request: beat is its timer, nil once the request itself writes.
+	mu   sync.Mutex
+	beat *time.Timer
+}
+
+// Header is asked for by everyone who is about to answer, so it ends the sign
+// of life.
+func (h *holdableWriter) Header() http.Header {
+	h.quiet()
+	return h.ResponseWriter.Header()
 }
 
 func (h *holdableWriter) WriteHeader(code int) {
+	h.quiet()
 	if !h.held {
 		h.sent = true
 		h.ResponseWriter.WriteHeader(code)
@@ -345,6 +360,7 @@ func (h *holdableWriter) WriteHeader(code int) {
 }
 
 func (h *holdableWriter) Write(p []byte) (int, error) {
+	h.quiet()
 	h.sent = true
 	if !h.held || !h.failed {
 		return h.ResponseWriter.Write(p)
@@ -375,6 +391,7 @@ func (h *holdableWriter) Write(p []byte) (int, error) {
 }
 
 func (h *holdableWriter) Flush() {
+	h.quiet()
 	if f, ok := h.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}

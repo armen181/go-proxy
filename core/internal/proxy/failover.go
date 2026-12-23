@@ -88,6 +88,8 @@ type forwardRequest struct {
 	// active and meter follow the request for the Now panel and its record.
 	active *activeTrack
 	meter  *replyMeter
+	// outage lets the request wait for a provider that cannot be reached.
+	outage *outageWait
 
 	// Results, kept over several rounds of the same request:
 
@@ -138,10 +140,11 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		// (zero extra requests).
 		s.harvestRateLimits(acctID, resp.Header)
 		aw := newAttemptWriter(ctx, w, f.meter)
+		answered := time.Now()
 		if resp.Body != nil {
 			resp.Body = newStallReadCloser(resp.Body, func() time.Duration {
 				if f.streaming && !aw.committed {
-					return min(upstreamStreamStall, time.Until(sent.Add(upstreamFirstContent)))
+					return min(upstreamStreamStall, time.Until(answered.Add(upstreamFirstContent)))
 				}
 				return upstreamStreamStall
 			})
@@ -281,12 +284,20 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		haveKeep = true
 	}
 	writeKept := func() (int, string, error, store.Tokens) {
-		if keepNetErr != nil {
-			writeBadGateway(w, keepNetErr)
-			return http.StatusBadGateway, keepAcct, keepNetErr, store.Tokens{}
+		var provider config.ProviderKind
+		if a, ok := s.opts.Accounts.Get(keepAcct); ok {
+			provider = a.Provider
 		}
-		resp := &http.Response{StatusCode: keepStatus, Header: keepHeader}
-		writeUpstreamError(w, resp, keepUerr, keepBody)
+		if keepNetErr != nil {
+			return f.giveUp(provider, http.StatusBadGateway, keepAcct, keepNetErr, func() { writeBadGateway(w, keepNetErr) })
+		}
+		write := func() {
+			writeUpstreamError(w, &http.Response{StatusCode: keepStatus, Header: keepHeader}, keepUerr, keepBody)
+		}
+		if isOutageStatus(keepStatus) && !upstream.IsTransientUpstream(keepUerr) {
+			return f.giveUp(provider, keepStatus, keepAcct, keepUerr, write)
+		}
+		write()
 		return keepStatus, keepAcct, keepUerr, store.Tokens{}
 	}
 
@@ -375,8 +386,8 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				if r.reply.deliverOwnError() {
 					return r.reply.status, acctID, r.err, r.tokens, false
 				}
-				writeBadGateway(w, r.err)
-				return http.StatusBadGateway, acctID, r.err, store.Tokens{}, false
+				status, aid, err, tok := f.giveUp(acct.Provider, http.StatusBadGateway, acctID, r.err, func() { writeBadGateway(w, r.err) })
+				return status, aid, err, tok, false
 			}
 			return r.status, acctID, r.err, r.tokens, false
 		}
@@ -441,8 +452,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 					keepNetFailure(acctID, err, acct)
 					continue
 				}
-				writeBadGateway(w, err)
-				return http.StatusBadGateway, acctID, err, store.Tokens{}
+				return f.giveUp(acct.Provider, http.StatusBadGateway, acctID, err, func() { writeBadGateway(w, err) })
 			}
 			// Network-level failure: treat like 5xx.
 			s.logf("account %s request failed: %s", acctID, clipLog(err.Error()))
@@ -452,8 +462,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 				keepNetFailure(acctID, err, acct)
 				continue
 			}
-			writeBadGateway(w, err)
-			return http.StatusBadGateway, acctID, err, store.Tokens{}
+			return f.giveUp(acct.Provider, http.StatusBadGateway, acctID, err, func() { writeBadGateway(w, err) })
 		}
 
 		// Success (or stream): pass through, no further retries.
@@ -633,6 +642,8 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 			// 5xx by themselves, while a 400 makes them stop.
 			if upstream.IsTransientUpstream(uerr) {
 				resp.StatusCode = http.StatusBadGateway
+			} else if isOutageStatus(resp.StatusCode) {
+				return f.giveUp(acct.Provider, resp.StatusCode, acctID, uerr, func() { writeUpstreamError(w, resp, uerr, errBody) })
 			}
 			writeUpstreamError(w, resp, uerr, errBody)
 			return resp.StatusCode, acctID, uerr, store.Tokens{}
@@ -756,7 +767,8 @@ func isDialError(err error) bool {
 // account up to twice, with a short backoff (250 ms, then 750 ms), but only
 // for dial-phase errors (isDialError): nothing was sent, so repeating is
 // safe. Any other transport error (reset, header timeout, egress down, client
-// cancel) returns at once so the failover chain decides. Every error returned
+// cancel) returns at once so the failover chain decides: another account, or
+// the same one again after a pause (outage_wait.go). Every error returned
 // by doForwardMethod happens before any response bytes reach the client.
 func (s *Server) forwardWithTransportRetry(ctx context.Context, acct *accounts.Account, body []byte, path, method string, style upstream.AuthStyle) (*http.Response, error) {
 	resp, err := s.doForwardMethod(ctx, acct, body, path, method, style)

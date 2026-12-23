@@ -951,6 +951,23 @@ do not repeat; the request log has status 499 and "cancelled in GoProxy". No
 account is benched for it. A client that leaves by itself is a 499 too. Neither
 counts as a failed request.
 
+**Short outages.** When the connection breaks before any part of the answer
+arrived, when the provider answers 502 to 504 (or Cloudflare's 520 to 530), when
+the internet is gone, or when an account's VPN tunnel is still starting, GoProxy
+sends the request again by itself: after 1, 5, 15 and then every 30 seconds.
+Without any connection it keeps trying for 10 minutes (2 minutes for a tunnel; a
+request without streaming for less than 5 minutes in all). A provider that had
+received the request is asked four times more. After that the client gets the
+real error. The Now list says "could not be reached; trying again", the request
+log lists every try, and after 30 seconds the chat shows one line about it.
+
+**Slow answers.** opencode and DSH give up 5 minutes after they sent a request
+when no answer has begun. A streaming request that waits longer than 2 minutes
+gets its headers and an empty event every 15 seconds until the answer begins. An
+error after that arrives as an event in the stream, not as an HTTP status. An
+upload may take as long as it needs; a provider that has begun to answer has 4
+minutes for the first content.
+
 **Speed** is output tokens divided by the time from the first to the last token
 of the answer, in every place that shows it. The wait for the first token is a
 number of its own and leaves out time held for peak hours or quota. An answer

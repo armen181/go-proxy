@@ -71,7 +71,10 @@ func answerLeft(hw *holdableWriter, err error) {
 }
 
 // started reports whether the client has the headers.
-func (h *holdableWriter) started() bool { return h.held || h.sent }
+func (h *holdableWriter) started() bool {
+	h.quiet() // it may be sending them right now
+	return h.held || h.sent
+}
 
 // streams reports whether the started reply is an event stream. In any other
 // one there is no place for an error: half a JSON body is refused as it is.

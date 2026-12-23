@@ -562,7 +562,12 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		streaming: rec.Stream, translatedToChat: translatedToChat, translatedToResponses: translatedToResponses,
 		holdTooLong: ctxEstimate > 0, active: active, meter: &replyMeter{active: active},
 	}
+	fwd.outage = s.newOutageWait(hw, active, model, rec.Stream, start)
+	defer hw.quiet()
 	for {
+		if rec.Stream && rec.ReplayID == "" {
+			hw.keepOpen(model, start)
+		}
 		pick = s.opts.Router.PickForSession(routeModel, rec.SessionID)
 		if pick.AccountID == "" {
 			if pick.Error != nil {
@@ -647,9 +652,19 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			writeSynthesizedLimit(hw, e)
 			status, finalErr = e.StatusCode, e
 		}
+		if errors.Is(finalErr, errOutageWait) {
+			if fwd.outage.wait(ctx) {
+				continue
+			}
+			finalErr = errRestarting
+			if ctx.Err() != nil {
+				finalErr = leftError(ctx)
+			}
+			status = leftStatus(finalErr)
+		}
 		break
 	}
-	rec.PausedMS += qw.waitedMS()
+	rec.PausedMS += qw.waitedMS() + fwd.outage.waitedMS()
 	answerLeft(hw, finalErr)
 	rec.AccountID = accountID
 	// Record which provider group served the request (the picked account's
