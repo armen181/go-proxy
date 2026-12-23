@@ -477,46 +477,6 @@ func TestRetryAfterHTTPDate(t *testing.T) {
 	}
 }
 
-func TestCommandModelsProbe(t *testing.T) {
-	var mu struct {
-		sync bool
-	}
-	_ = mu
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/alpha/generate" {
-			t.Fatalf("path = %q", r.URL.Path)
-		}
-		var gb struct {
-			Params struct {
-				Model string `json:"model"`
-			} `json:"params"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&gb)
-		switch gb.Params.Model {
-		case "deepseek/deepseek-v4-flash":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"type":"start"}` + "\n" + `{"type":"finish","finishReason":"end_turn"}` + "\n"))
-		case "gpt-5.6-terra":
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"error":{"message":"MODEL_NOT_IN_PLAN"}}`))
-		default:
-			// All other catalog slugs: plan-gated → 403.
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"error":{"message":"Model/provider not recognized"}}`))
-		}
-	}))
-	defer srv.Close()
-
-	c := NewCommandClientWithClient(srv.URL, &http.Client{})
-	models, err := c.ModelsForce(context.Background(), "k")
-	if err != nil {
-		t.Fatalf("ModelsForce: %v", err)
-	}
-	if len(models) != 1 || models[0].ID != "deepseek/deepseek-v4-flash" {
-		t.Fatalf("models = %+v (want only the flash model)", models)
-	}
-}
-
 func TestMapModelToSlug(t *testing.T) {
 	c := NewCommandClient("")
 	cases := map[string]string{

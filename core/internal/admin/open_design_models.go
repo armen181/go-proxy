@@ -126,12 +126,21 @@ func priceAge(force bool) time.Duration {
 // enabledKey returns the key of the first enabled account of provider p, or
 // "" when there is none. The key is used for upstream calls only.
 func enabledKey(accts []config.Account, p config.ProviderKind) string {
-	for _, a := range accts {
-		if a.Provider == p && a.Enabled && a.Key != "" {
-			return a.Key
-		}
+	if keys := enabledKeys(accts, p); len(keys) > 0 {
+		return keys[0]
 	}
 	return ""
+}
+
+// enabledKeys returns the keys of every enabled account of provider p.
+func enabledKeys(accts []config.Account, p config.ProviderKind) []string {
+	var out []string
+	for _, a := range accts {
+		if a.Provider == p && a.Enabled && a.Key != "" {
+			out = append(out, a.Key)
+		}
+	}
+	return out
 }
 
 // buildOpenDesignModelViews maps the Open-Design catalog onto the Coding Plan

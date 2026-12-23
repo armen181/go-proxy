@@ -72,7 +72,7 @@ func (s *Server) handleRefreshModels(w http.ResponseWriter, r *http.Request) {
 		od.Error = odErr.Error()
 	}
 
-	// Command Code (probe every catalog slug with the first enabled key).
+	// Command Code (its model list, a request that costs nothing).
 	cc := providerRefresh{}
 	if n, ccErr := s.commandModelsRefresh(ctx); ccErr != nil {
 		cc.Error = ccErr.Error()
@@ -100,21 +100,20 @@ func (s *Server) handleRefreshModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, body)
 }
 
-// commandModelsRefresh force-probes the Command Code catalog with the first
-// enabled Command Code account's key and returns how many models probed.
+// commandModelsRefresh reads Command Code's model list with the enabled
+// accounts' keys and returns how many models it offers.
 func (s *Server) commandModelsRefresh(ctx context.Context) (int, error) {
 	if s.opts.Command == nil || s.opts.Live == nil {
 		return 0, errors.New("commandcode provider not configured")
 	}
-	key := enabledKey(s.opts.Live.Get().Accounts, config.ProviderCommandCode)
-	if key == "" {
+	keys := enabledKeys(s.opts.Live.Get().Accounts, config.ProviderCommandCode)
+	if len(keys) == 0 {
 		return 0, errors.New("no enabled commandcode account")
 	}
-	models, err := s.opts.Command.ModelsForce(ctx, key)
-	if err != nil {
+	if err := s.opts.Command.RefreshCatalog(ctx, keys); err != nil {
 		return 0, err
 	}
-	return len(models), nil
+	return len(s.opts.Command.CommandCatalog()), nil
 }
 
 // handleRefreshCatalog implements POST /api/actions/refresh-catalog: it forces

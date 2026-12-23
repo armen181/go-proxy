@@ -521,6 +521,15 @@ func (s *Server) kickCatalogRefresh() bool {
 			_, _ = s.opts.Client.GoDocs(ctx)
 		})
 	}
+	if c := s.opts.Command; c != nil && c.CatalogDue() {
+		if keys := enabledKeys(s.opts.Live.Get().Accounts, config.ProviderCommandCode); len(keys) > 0 {
+			s.refresh.start("commandcode", func() {
+				ctx, cancel := context.WithTimeout(context.Background(), backgroundRefreshTimeout)
+				defer cancel()
+				_ = c.RefreshCatalog(ctx, keys)
+			})
+		}
+	}
 	return !modelsFresh || !docsFresh
 }
 

@@ -160,6 +160,7 @@ func mergeFacts(dst *Facts, src Facts, label string) {
 	}
 	if len(dst.Protocols) == 0 {
 		dst.Protocols = src.Protocols
+		dst.Unsupported = dst.Unsupported || src.Unsupported
 	}
 	if len(dst.Efforts) == 0 {
 		dst.Efforts = src.Efforts

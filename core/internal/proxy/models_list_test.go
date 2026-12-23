@@ -39,7 +39,7 @@ func TestCommandModelRows(t *testing.T) {
 	}
 	pricing, _ := v41["pricing"].(map[string]any)
 	if pricing == nil || pricing["input"] != 0.15 || pricing["output"] != 0.60 ||
-		pricing["monthly_credits"] != float64(60) {
+		pricing["monthly_credits"] != float64(100) {
 		t.Fatalf("v4.1 pricing = %v", pricing)
 	}
 }

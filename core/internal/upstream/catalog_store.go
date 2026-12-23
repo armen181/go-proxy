@@ -127,6 +127,14 @@ func (s *CatalogStore) Peek() (*Catalog, bool) {
 	return s.cur, !s.cur.Stale && time.Since(s.cur.FetchedAt) < s.ttl
 }
 
+// due reports whether Get would fetch now.
+func (s *CatalogStore) due() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	return now.After(s.failUntil) && (s.cur == nil || s.cur.Stale || now.Sub(s.cur.FetchedAt) >= s.ttl)
+}
+
 // Refresh fetches now (joining an in-flight refresh when there is one). On
 // failure it returns the held catalog, marked Stale, together with the error;
 // the error is nil only when the fetch succeeded.

@@ -137,9 +137,9 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 				if cm.Output == 0 {
 					cm.Output = m.MaxOutput
 				}
-				if row, ok := prices[m.ID]; ok {
-					cm.InputUSD, cm.OutputUSD = row.In, row.Out
-					cm.CacheReadUSD, cm.CacheWriteUSD = row.CacheRead, row.CacheWrite
+				if p, ok := pricing.SheetFor(config.ProviderOpenCode, m.ID, prices); ok {
+					cm.InputUSD, cm.OutputUSD = p.In, p.Out
+					cm.CacheReadUSD, cm.CacheWriteUSD = p.CacheRead, p.CacheWrite
 				}
 				out = append(out, cm)
 			}
@@ -147,6 +147,9 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 	}
 
 	if s.opts.Command != nil {
+		if keys := s.commandKeys(); len(keys) > 0 && s.opts.Command.CatalogDue() {
+			_ = s.opts.Command.RefreshCatalog(ctx, keys) // logged there; the last list stays
+		}
 		for _, e := range s.opts.Command.CommandCatalog() {
 			name := e.Name
 			if name == "" {

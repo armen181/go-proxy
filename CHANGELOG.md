@@ -27,6 +27,10 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- Command Code: the models are the ones your account really has, read from its own list. Prices, monthly allowances and context sizes are those published on 2026-12-23 (DeepSeek V4.1 Flash: $100 a month, Gemini 3.7 Flash twice the old price). Before, GoProxy showed a fixed list of 39 models from October.
+- Command Code: **Refresh catalog** and **Test** no longer send a paid request to every model. The list is read for free; Test sends one tiny request.
+- Requests to a `commandcode/…` model are counted at the model's price. They got a flat estimate, because the price was not found.
+- opencode gets OpenCode Go's current prices, not those of a fixed table.
 - A provider's reply that broke off could reach the client as a complete answer, or as unreadable half events, and complete answers could be marked as broken. GoProxy now follows every stream to its real end, in all formats: before the first text it asks the next account without the client noticing (also for translated requests, Command Code and requests without streaming); after it, the client gets one clean error and retries.
 - Phone notifications come only for what needs you: a rejected key, no account left (once per outage), a long wait, a Remote PC in trouble, an ended PC job, a real failure. They use names, not ids. A Remote PC counts as offline only after the time you set, and never before you confirmed it; both that time and the job notifications have controls in Settings → Phone notifications.
 - Without an open web UI, GoProxy asks the providers for your usage at the interval you set. It asked every 15 seconds all the time, because its own notifications counted as an open web UI.

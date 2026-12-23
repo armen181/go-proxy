@@ -132,7 +132,7 @@ func TestDeepSeekV41CatalogRow(t *testing.T) {
 		}
 		found = true
 		if m.Input != 0.15 || m.Output != 0.60 || m.CacheRead != 0.003 ||
-			m.Monthly != 60 || m.PeakInput != 0.30 || m.PeakOutput != 1.20 || !m.Vision {
+			m.Monthly != 100 || m.PeakInput != 0.30 || m.PeakOutput != 1.20 || !m.Vision {
 			t.Fatalf("v4.1 row = %+v", m)
 		}
 	}

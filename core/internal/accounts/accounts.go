@@ -590,8 +590,8 @@ func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
 		if command == nil {
 			return pr, fmt.Errorf("commandcode provider not configured")
 		}
-		if _, err := command.Models(ctx, key); err != nil {
-			return pr, fmt.Errorf("catalog probe failed: %w", err)
+		if err := command.Ping(ctx, key); err != nil {
+			return pr, fmt.Errorf("test request failed: %w", err)
 		}
 		// Also refresh the entitlement (plan) memory so the account view
 		// reflects the current plan, and apply the decision to the account.

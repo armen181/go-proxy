@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -60,6 +61,7 @@ func factsOfModel(m CatalogModel, label string) config.Facts {
 		f.Vision = &v
 	}
 	if len(m.APIs) == 0 {
+		f.Unsupported = len(m.Endpoints) > 0 && !slices.ContainsFunc(m.Endpoints, chatEndpoint)
 		return f
 	}
 	seen := map[config.ModelProtocol]bool{}
@@ -80,6 +82,13 @@ func factsOfModel(m CatalogModel, label string) config.Facts {
 	}
 	f.Unsupported = len(f.Protocols) == 0
 	return f
+}
+
+// chatEndpoint reports whether a "supported_endpoints" entry (Command Code) is
+// one that answers a conversation.
+func chatEndpoint(e string) bool {
+	return strings.HasSuffix(e, "/chat/completions") || strings.HasSuffix(e, "/responses") || strings.HasSuffix(e, "/messages") ||
+		e == "chat/completions" || e == "responses" || e == "messages"
 }
 
 // setLiveFactsSink returns the onUpdate callback of a catalog store: every
@@ -130,15 +139,9 @@ func CommandBuiltinFacts() config.FactsSource { return commandBuiltinFacts{} }
 
 // Facts implements config.FactsSource. Slugs match on the normalized name.
 func (commandBuiltinFacts) Facts(model string) (config.Facts, bool) {
-	key := NormalizeModelName(model)
-	for _, e := range commandCatalog {
-		if NormalizeModelName(e.Slug) != key {
-			continue
-		}
-		f := config.Facts{ContextWindow: goatContextWindows[e.Slug], Source: "builtin"}
-		v := catalogVision(e.Slug)
-		f.Vision = &v
-		return f, true
+	if m, ok := goatByName[NormalizeModelName(model)]; ok {
+		v := catalogVision(m.Slug)
+		return config.Facts{ContextWindow: m.Context, Vision: &v, Unsupported: m.Decision, Source: "builtin"}, true
 	}
 	return config.Facts{}, false
 }

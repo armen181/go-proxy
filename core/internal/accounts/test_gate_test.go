@@ -208,8 +208,8 @@ func TestTestCommandCodeNotEntitled(t *testing.T) {
 	}
 }
 
-// TestTestCommandCodeCatalogFailure: when no model streams, the catalog probe
-// fails and the test reports it.
+// TestTestCommandCodeCatalogFailure: when the test request is not answered, the
+// test reports it.
 func TestTestCommandCodeCatalogFailure(t *testing.T) {
 	srv := fakeCommandUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
@@ -218,8 +218,8 @@ func TestTestCommandCodeCatalogFailure(t *testing.T) {
 	acct := reg.AddKnown("CC", "sk-test-cc", true, config.ProviderCommandCode)
 
 	_, err := reg.Test(context.Background(), acct.ID)
-	if err == nil || !strings.Contains(err.Error(), "catalog probe failed") {
-		t.Fatalf("Test err = %v, want catalog probe failed", err)
+	if err == nil || !strings.Contains(err.Error(), "test request failed") {
+		t.Fatalf("Test err = %v, want test request failed", err)
 	}
 }
 

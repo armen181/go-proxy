@@ -464,6 +464,20 @@ func (s *Server) openDesignKey() string {
 	return ""
 }
 
+// commandKeys are the keys of the enabled Command Code accounts.
+func (s *Server) commandKeys() []string {
+	if s.opts.Accounts == nil {
+		return nil
+	}
+	var out []string
+	for _, a := range s.opts.Accounts.List() {
+		if a.Provider == config.ProviderCommandCode && a.Enabled && a.Key != "" {
+			out = append(out, a.Key)
+		}
+	}
+	return out
+}
+
 // pinModel prefixes the request body's model with the provider-scoped prefix
 // (unless it already carries one) so the router resolves that provider's
 // accounts. The body keeps the bare id — each upstream maps it itself.

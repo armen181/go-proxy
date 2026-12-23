@@ -17,9 +17,10 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
 )
 
@@ -31,9 +32,6 @@ const CommandBaseURL = "https://api.commandcode.ai"
 // upgrade_required). Kept in lockstep with the installed Command Code CLI.
 const CommandVersion = "1.74.0"
 
-// commandModelsCacheTTL is how long the probed model catalog is cached.
-const commandModelsCacheTTL = 4 * time.Hour
-
 // CommandClient talks to one Command Code gateway base URL.
 type CommandClient struct {
 	baseURL   string
@@ -41,10 +39,10 @@ type CommandClient struct {
 	http      *http.Client
 	// infer sends inference requests, each on its own connection.
 	infer *http.Client
-	// modelsMu guards modelsByKey: probed catalogs keyed by key fingerprint
-	// (never the key itself). Empty results are never stored.
-	modelsMu    sync.RWMutex
-	modelsByKey map[string]cmdModelsEntry
+	// catalog is the account's own model list; models is what it makes
+	// GoProxy offer (nil: the built-in list).
+	catalog *CatalogStore
+	models  atomic.Pointer[commandList]
 	// plan is the per-key entitlement (plan) memory (command_plan.go):
 	// SHA-256 key fingerprints → remembered /provider/v1 entitlement.
 	plan *planCache
@@ -68,13 +66,15 @@ func NewCommandClientWithDialContext(baseURL string, dialFn func(ctx context.Con
 		tr.DialContext = dialFn
 	}
 	hc := &http.Client{Transport: tr}
-	return &CommandClient{
-		baseURL:   baseURL,
-		transport: tr,
-		http:      hc,
-		infer:     inferenceClient(hc, tr),
-		plan:      newPlanCache(),
-	}
+	return newCommandClient(baseURL, tr, hc)
+}
+
+func newCommandClient(baseURL string, tr *http.Transport, hc *http.Client) *CommandClient {
+	c := &CommandClient{baseURL: baseURL, transport: tr, http: hc, infer: inferenceClient(hc, tr), plan: newPlanCache()}
+	c.catalog = NewCatalogStore(config.ProviderCommandCode, commandCatalogTTL, "", func(cat *Catalog) {
+		c.models.Store(liveCommandList(cat))
+	})
+	return c
 }
 
 // Transport returns the underlying http.Transport (for VPN per-provider cloning).
@@ -425,103 +425,6 @@ func (c *CommandClient) Whoami(ctx context.Context, key string) (string, error) 
 	return doc.User.ID, nil
 }
 
-// cmdModelsEntry is one key's probed catalog and when it was probed.
-type cmdModelsEntry struct {
-	models []Model
-	at     time.Time
-}
-
-// ErrNoCommandModels is returned by ModelsForce when no catalog slug probed
-// successfully (every probe failed, or the plan exposes none). Such a result
-// is never cached, so the next call probes again.
-var ErrNoCommandModels = errors.New("commandcode: no catalog model probed successfully")
-
-// Models returns the cached probed model catalog for key, probing on demand
-// when the cache is older than 4h (or on demand via ModelsForce).
-func (c *CommandClient) Models(ctx context.Context, key string) ([]Model, error) {
-	fp := keyFingerprint(key)
-	c.modelsMu.RLock()
-	e, ok := c.modelsByKey[fp]
-	c.modelsMu.RUnlock()
-	if ok && time.Since(e.at) < commandModelsCacheTTL {
-		return e.models, nil
-	}
-	return c.ModelsForce(ctx, key)
-}
-
-// commandCatalog is the Command Code model catalog used for probing and for
-// the app's price view. It is now GOAT-plan only (per the user's requirement)
-// with official per-1M-token prices and monthly credit allowances from
-// https://commandcode.ai/docs/plans/goat (see command_goat.go). The gateway
-// decides availability per account/plan at probe time (403 = plan-gated or not
-// recognized); only slugs that stream successfully are registered.
-var commandCatalog = goatCatalog
-
-// CommandCatalogEntry is one model of the GOAT-plan Command Code catalog:
-// gateway slug, display name, per-1M-token USD prices and the embedded
-// monthly credit allowance.
-type CommandCatalogEntry struct {
-	Slug       string  `json:"slug"`
-	Name       string  `json:"name"`
-	Input      float64 `json:"input"`
-	Output     float64 `json:"output"`
-	CacheRead  float64 `json:"cacheRead"`
-	CacheWrite float64 `json:"cacheWrite,omitempty"`
-	// Monthly is the USD credit allowance embedded per model on the GOAT plan.
-	Monthly float64 `json:"monthly,omitempty"`
-	// PeakInput/PeakOutput are the DeepSeek peak-hour rates (0 = none).
-	PeakInput  float64 `json:"peakInput,omitempty"`
-	PeakOutput float64 `json:"peakOutput,omitempty"`
-	// Vision is true when the model accepts image input. Static catalog
-	// metadata (see visionModels in command_goat.go); a probe can refine it
-	// later.
-	Vision bool `json:"vision,omitempty"`
-	// ContextWindow is the upstream context window in tokens (0 = unknown);
-	// verified against the live provider catalog.
-	ContextWindow int `json:"contextWindow,omitempty"`
-	// MaxOutput is the default max_tokens this proxy sends when the caller
-	// omits one (the gateway has no default of its own).
-	MaxOutput int `json:"maxOutput,omitempty"`
-}
-
-// CommandCatalog returns the full GOAT-plan Command Code model catalog (all
-// slugs + display names + prices), regardless of per-account availability.
-// The app uses it to show the provider's complete price table.
-func (c *CommandClient) CommandCatalog() []CommandCatalogEntry {
-	out := make([]CommandCatalogEntry, 0, len(commandCatalog))
-	for _, m := range commandCatalog {
-		out = append(out, CommandCatalogEntry{
-			Slug:          m.Slug,
-			Name:          m.Name,
-			Input:         m.Input,
-			Output:        m.Output,
-			CacheRead:     m.CacheRead,
-			CacheWrite:    m.CacheWrite,
-			Monthly:       m.Monthly,
-			PeakInput:     m.PeakInput,
-			PeakOutput:    m.PeakOutput,
-			Vision:        catalogVision(m.Slug),
-			ContextWindow: goatContextWindows[m.Slug],
-			MaxOutput:     defaultMaxOutputTokens,
-		})
-	}
-	return out
-}
-
-// MapModelToSlug maps a bare model id ("deepseek-v4-flash") to the matching
-// Command Code gateway slug ("deepseek/deepseek-v4-flash") by normalized name
-// (vendor prefix stripped, lowercase, non-alphanumerics removed). It returns
-// the model unchanged when no GOAT catalog entry matches.
-func (c *CommandClient) MapModelToSlug(model string) string {
-	target := NormalizeModelName(model)
-	for _, m := range commandCatalog {
-		if NormalizeModelName(m.Slug) == target {
-			return m.Slug
-		}
-	}
-	return model
-}
-
 // NormalizeModelName canonicalizes a model id for cross-provider matching:
 // strips any vendor prefix (after the last "/"), lowercases and removes
 // non-alphanumerics, so "deepseek-v4-flash" matches
@@ -550,87 +453,6 @@ func NormalizeModelName(s string) string {
 		}
 	}
 	return string(b)
-}
-
-// ModelsForce probes every catalog slug via /alpha/generate (max_tokens: 1,
-// stream) and returns the slugs whose stream completed with a finish event.
-// This mirrors the opencode plugin's availability probe: 200-with-finish means
-// the account's plan can use the model. When no probe succeeds it returns
-// ErrNoCommandModels and caches nothing.
-func (c *CommandClient) ModelsForce(ctx context.Context, key string) ([]Model, error) {
-	var mu sync.Mutex
-	available := make([]Model, 0, len(commandCatalog))
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 10) // 10 concurrent probes, like the plugin
-	for _, entry := range commandCatalog {
-		wg.Add(1)
-		go func(slug string) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			if c.probeModel(ctx, key, slug) {
-				mu.Lock()
-				available = append(available, Model{ID: slug})
-				mu.Unlock()
-			}
-		}(entry.Slug)
-	}
-	wg.Wait()
-
-	// Sort for determinism.
-	// (commandCatalogSlugs is already ordered; concurrent appends need a sort.)
-	for i := 1; i < len(available); i++ {
-		for j := i; j > 0 && available[j-1].ID > available[j].ID; j-- {
-			available[j-1], available[j] = available[j], available[j-1]
-		}
-	}
-
-	if len(available) == 0 {
-		return nil, ErrNoCommandModels
-	}
-	c.modelsMu.Lock()
-	if c.modelsByKey == nil {
-		c.modelsByKey = map[string]cmdModelsEntry{}
-	}
-	c.modelsByKey[keyFingerprint(key)] = cmdModelsEntry{models: available, at: time.Now()}
-	c.modelsMu.Unlock()
-	return available, nil
-}
-
-// probeModel sends one /alpha/generate probe and reports whether the model
-// streamed a finish event.
-func (c *CommandClient) probeModel(ctx context.Context, key, slug string) bool {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-
-	openAIBody := []byte(fmt.Sprintf(
-		`{"model":%q,"messages":[{"role":"user","content":"ping"}],"max_tokens":1,"stream":true}`, slug,
-	))
-	req, err := c.NewGenerateRequest(ctx, openAIBody, key)
-	if err != nil {
-		return false
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return false
-	}
-	// A model is available only when the stream contains a finish event
-	// (filters out 200-with-error streams).
-	conv := &CommandStreamConverter{}
-	_, _ = ScanLines(resp.Body, func(line string) bool {
-		conv.FeedLine(line)
-		return conv.Finished()
-	})
-	return conv.Finished()
 }
 
 // NewGenerateRequest converts an OpenAI chat.completions body into the
@@ -759,5 +581,5 @@ func NewCommandClientWithClient(baseURL string, hc *http.Client) *CommandClient 
 	if ht, ok := hc.Transport.(*http.Transport); ok {
 		tr = ht
 	}
-	return &CommandClient{baseURL: baseURL, transport: tr, http: hc, infer: inferenceClient(hc, tr), plan: newPlanCache()}
+	return newCommandClient(baseURL, tr, hc)
 }

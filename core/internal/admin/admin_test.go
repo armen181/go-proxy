@@ -1457,9 +1457,10 @@ func TestAdminStateCommandCatalog(t *testing.T) {
 	if !found {
 		t.Fatalf("deepseek/deepseek-v4-flash missing from commandCatalog: %v", cc)
 	}
-	// GOAT catalog count (only GOAT-plan models are supported).
-	if len(cc) != 39 {
-		t.Fatalf("commandCatalog count = %d, want 39 (GOAT only)", len(cc))
+	// Until the account's own list was read: the plan's models whose id is
+	// known.
+	if len(cc) != 35 {
+		t.Fatalf("commandCatalog count = %d, want 35", len(cc))
 	}
 }
 

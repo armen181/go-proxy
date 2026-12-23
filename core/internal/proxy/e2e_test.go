@@ -799,7 +799,7 @@ func TestE2EDualProviderFullJourney(t *testing.T) {
 			}
 		case "deepseek/deepseek-v4.1-flash":
 			foundV41 = true
-			if m["input"] != 0.15 || m["output"] != 0.60 || m["monthly"] != float64(60) {
+			if m["input"] != 0.15 || m["output"] != 0.60 || m["monthly"] != float64(100) {
 				t.Fatalf("deepseek v4.1 GOAT row wrong: %v", m)
 			}
 			if m["vision"] != true {

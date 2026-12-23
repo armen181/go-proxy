@@ -287,6 +287,7 @@ func run() error {
 	openDesignClient := upstream.NewOpenDesignClient(cfg.OpenDesignUpstream, cfg.OpenDesignAPIKey)
 	client.SetCatalogDir(*dataDir)
 	openDesignClient.SetCatalogDir(*dataDir)
+	commandClient.SetCatalogDir(*dataDir)
 	openDesignControlClient := upstream.NewOpenDesignControlClient(cfg.OpenDesignControlUpstream, cfg.OpenDesignControlKey)
 	openDesignClient.SetControlClient(openDesignControlClient)
 	live := config.NewLiveConfig(cfg)
@@ -464,9 +465,6 @@ func run() error {
 		vbEngine, vbEffort, vbLocal = vb.Engine, vb.Effort, vb.Local
 		vbProvider, vbVisionModel = vb.Provider, vb.VisionModel
 	}
-	// Command Code vision and context come from the GOAT builtin layer until a
-	// live Command catalog is installed (facts registry, Task 29).
-	config.SetBuiltinFacts(config.ProviderCommandCode, upstream.CommandBuiltinFacts())
 	visionBridge := vision.NewBridge(vision.Options{
 		Enabled:     vb != nil && vb.Enabled,
 		Engine:      vbEngine,
