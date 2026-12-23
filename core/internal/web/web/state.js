@@ -45,6 +45,9 @@
 
   // --- core reachability ---
   state.markUnreachable = function () {
+    // Once is enough: the pages are drawn again, and what they fetch then
+    // fails, too.
+    if (!state.live) return;
     state.live = false;
     emit('full');
   };
@@ -216,12 +219,13 @@
       // A dead session token makes /api/events 401 forever and the native
       // EventSource just keeps retrying silently. After a few consecutive
       // failures, probe the session: invalid → surface the login screen
-      // (onUnauthorized); core unreachable → keep the reconnecting pill.
+      // (onUnauthorized); core unreachable → say so in the top bar.
       failures++;
       if (failures >= 3) {
         failures = 0;
         api.probeSession().then(function (r) {
-          if (!r.valid && !r.unreachable) api.onUnauthorized();
+          if (r.unreachable) api.onUnreachable();
+          else if (!r.valid) api.onUnauthorized();
         });
       }
     });
@@ -235,6 +239,18 @@
       state.eventSource = null;
     }
   };
+
+  // A browser opens at most 6 connections to GoProxy, and the event stream of
+  // every open tab takes one: six tabs would leave none for anything else. A tab
+  // that nobody has looked at for a minute gives its stream back and reads
+  // everything again when it is shown.
+  state.hiddenAfter = 60000;
+  var hiddenTimer = null;
+  document.addEventListener('visibilitychange', function () {
+    clearTimeout(hiddenTimer);
+    if (document.hidden) hiddenTimer = setTimeout(state.disconnect, state.hiddenAfter);
+    else if (!state.eventSource && api.getSession()) state.connect();
+  });
 
   // --- helpers for views ---
   state.accountById = function (id) {

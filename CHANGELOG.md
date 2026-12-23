@@ -35,6 +35,9 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- **Web UI for days on end.** The login page emptied the password while you typed when Statistics was open before; six open tabs blocked each other; while GoProxy was down some pages asked it hundreds of times a minute, and the top bar still said it was running.
+- Web UI: what you typed in Settings or on a PC's page no longer disappears when something changes elsewhere.
+- Web UI: a new .ovpn file is saved, accounts can be dragged into a new order, Copy works on a phone over http, a double click no longer creates two users or tokens, and Escape puts the AI access switch back.
 - **Paused routing and the preferred account survive a restart.** They were saved but never read, so requests went out again after a crash or an update.
 - **A full disk no longer keeps GoProxy from starting**, and the hourly statistics file no longer grows without end.
 - A bug in a background task (usage readings, PC checks, notifications, backups) no longer ends GoProxy.

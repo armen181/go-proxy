@@ -103,8 +103,15 @@
         b.className = 'btn ' + (a.variant || '');
         b.textContent = a.label;
         b.addEventListener('click', function () {
-          if (a.onClick && a.onClick() === false) return; // keep open
-          closeModal();
+          var done = a.onClick && a.onClick();
+          if (done === false) return; // keep open
+          if (!done || !done.then) { closeModal(); return; }
+          // The button waits for the answer: a second click would do it twice.
+          b.disabled = true;
+          done.then(function (ok) {
+            b.disabled = false;
+            if (ok !== false) closeModal();
+          }, function () { b.disabled = false; });
         });
         footer.appendChild(b);
       });
@@ -154,6 +161,7 @@
       holder.appendChild(p);
       openModal(opts.title || 'Confirm', holder, {
         dismissible: true,
+        onClose: function () { resolve(false); }, // Escape, x: no (after a button this does nothing)
         actions: [
           { label: 'Cancel', onClick: function () { resolve(false); } },
           {
@@ -355,6 +363,12 @@
   // note says why the login is needed, in place of the usual line.
   function showLogin(note) {
     termDispose();
+    // A page that reads again and again would get a 401 each time, and that
+    // leads back here: the password would be emptied while it is typed.
+    stopStatsRefresh();
+    stopSessionsRefresh();
+    stopDashTimer();
+    stopMachinesTimer();
     $('.login-sub').textContent = note || 'Sign in with your username and password';
     appShell.hidden = true;
     loginScreen.hidden = false;
@@ -452,6 +466,7 @@
 
   // 401 from any API call: session expired/invalid.
   function onUnauthorized() {
+    if (!api.getSession()) return; // the login is shown already
     api.clearSession();
     state.disconnect();
     state.data = null;
@@ -684,7 +699,16 @@
         (ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT') ||
         (ae.tagName === 'INPUT' && ae.type !== 'checkbox' && ae.type !== 'radio')
       )) return;
-      renderView(false);
+      if (CURRENT_VIEW === 'machines' && $('#mach-page', viewEl)) {
+        refreshMachinePage(machineIdFromHash(), true); // keeps what is typed and opened
+      } else if (CURRENT_VIEW === 'settings') {
+        if (!settingsUnsaved()) redrawSettings();
+      } else {
+        renderView(false);
+      }
+    });
+    ['input', 'change'].forEach(function (type) {
+      viewEl.addEventListener(type, function (e) { markUnsaved(e.target, true); }, true);
     });
 
     // patchCurrentView applies an in-place update for the active view. Views
@@ -743,7 +767,11 @@
       '<div class="field"><label class="field-label">New password</label><input type="password" id="force-new" class="field-input" placeholder="At least 12 characters, not \'admin\'" autocomplete="new-password"></div>' +
       '<div class="field"><label class="field-label">Confirm new password</label><input type="password" id="force-confirm" class="field-input" placeholder="Repeat new password" autocomplete="new-password"></div>' +
       '<div class="field-error" id="force-error" hidden></div>';
-    var m = openModal('Change password', holder, { dismissible: false, width: '420px' });
+    var given = function () {};
+    var m = openModal('Change password', holder, {
+      dismissible: false, width: '420px',
+      onClose: function () { forceChangeOpen = false; given(); }
+    });
     var errEl = $('#force-error', holder);
     function submitForceChange() {
       var np = $('#force-new', holder).value;
@@ -756,7 +784,6 @@
       if (np !== cp) { errEl.textContent = 'Passwords do not match.'; errEl.hidden = false; return Promise.resolve(false); }
       return api.post('/api/auth/change-password', { currentPassword: curPw, newPassword: np }).then(function () {
         m.close();
-        forceChangeOpen = false;
         localStorage.setItem('goproxy.user', username);
         $('#login-password').value = '';
         return state.refresh().then(function () { state.connect(); showApp(); toast('Password changed', 'success'); });
@@ -777,7 +804,8 @@
     footer.appendChild(btn);
     // Allow Enter to submit.
     holder.addEventListener('keydown', function (e) { if (e.key === 'Enter') submitForceChange(); });
-    return new Promise(function () {}); // block login chain — modal owns the flow
+    // The login waits until the dialog is closed, one way or the other.
+    return new Promise(function (resolve) { given = resolve; });
   }
 
   function fmtLockout(secs) {
@@ -814,6 +842,12 @@
         document.body.removeChild(ta);
       }
     });
+  }
+
+  // copyAndTell copies text and says how it went.
+  function copyAndTell(text, done) {
+    copyText(text).then(function () { toast(done || 'Copied', 'success'); },
+      function () { toast('Copy failed. Mark the text and copy it by hand.', 'error'); });
   }
 
   // --- Phase 3 stub views (full renderers land in later phases) ---
@@ -1687,7 +1721,7 @@
     openModal('Request details \u00b7 ' + (r && r.model ? state.bareModel(r.model) : 'request'), holder, { width: '640px' });
     var btn = $('#report-copy', holder);
     if (btn) btn.addEventListener('click', function () {
-      navigator.clipboard.writeText(report).then(function () { toast('Report copied', 'success'); });
+      copyAndTell(report, 'Report copied');
     });
   }
 
@@ -1732,7 +1766,9 @@
         '</div>';
       if (okResp) {
         var respText = '';
-        try { respText = atob(resp.body); } catch (e) { respText = String(resp.body); }
+        try {
+          respText = new TextDecoder().decode(Uint8Array.from(atob(resp.body), function (c) { return c.charCodeAt(0); }));
+        } catch (e) { respText = String(resp.body); }
         paneResp += '<pre class="inspect-pre">' + escapeHtml(prettyJSON(respText)) + '</pre>';
       } else {
         paneResp += '<div class="dlg-empty">Response not captured (enable "Capture responses (Inspect)")</div>';
@@ -1745,7 +1781,7 @@
         btn.addEventListener('click', function () {
           var pre = btn.closest('.inspect-pane').querySelector('.inspect-pre');
           if (pre) {
-            navigator.clipboard.writeText(pre.textContent).then(function () { toast('Copied', 'success'); });
+            copyAndTell(pre.textContent);
           }
         });
       });
@@ -5340,7 +5376,7 @@
   function stampAccountRows(d) {
     var list = $('[data-role="account-list"]', viewEl);
     if (!list) return;
-    var accs = (d && d.accounts) || [];
+    var accs = ungroupedAccounts(d);
     var preferred = (d && d.routing && d.routing.preferred) || '';
     $$('.account-row', list).forEach(function (row, i) {
       if (accs[i]) row._fp = accountRow(accs[i], i, preferred);
@@ -5356,7 +5392,7 @@
     if (accountsPane !== 'providers') return false; // users pane has no live data
     var list = $('[data-role="account-list"]', viewEl);
     if (!list) return false;
-    var accs = (d && d.accounts) || [];
+    var accs = ungroupedAccounts(d); // the others are in their group's card
     var preferred = (d && d.routing && d.routing.preferred) || '';
     var rows = $$('.account-row', list);
     var domIds = rows.map(function (r) { return r.getAttribute('data-id'); });
@@ -5837,9 +5873,7 @@
       body.innerHTML = html;
       var copy = body.querySelector('[data-od="copy"]');
       if (copy && url) copy.addEventListener('click', function () {
-        (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject())
-          .then(function () { toast('Link copied', 'success'); })
-          .catch(function () { toast('Copy failed', 'error'); });
+        copyAndTell(url, 'Link copied');
       });
       var retry = body.querySelector('[data-od="retry"]');
       if (retry) retry.addEventListener('click', function () { modal.close(); signInForUsage(acct); });
@@ -6019,8 +6053,8 @@
       // back into the full priority order (grouped accounts keep their
       // positions). SetOrder requires every account id exactly once.
       var visible = rows.map(function (r) { return r.getAttribute('data-id'); });
-      visible.splice(to, 1);
-      visible.splice(from, 0, providerDragId);
+      visible.splice(from, 1);
+      visible.splice(to, 0, providerDragId);
       saveVisibleOrder(visible, 'Priority order saved');
     });
   }
@@ -6313,7 +6347,7 @@
         if (!hasExisting && !hasNew) { errEl.textContent = 'OVPN file is required when VPN is enabled'; errEl.hidden = false; return; }
       }
       var payload = { id: acct.id, vpn: { enabled: enabled } };
-      if (ovpnText != null) payload.vpn.ovpn = ovvpnText;
+      if (ovpnText != null) payload.vpn.ovpn = ovpnText;
       if (authUser) payload.vpn.authUser = authUser;
       if (authPass) payload.vpn.authPass = authPass;
       // When no new OVPN was picked, omit ovpn so backend preserves the stored value (merge).
@@ -6351,11 +6385,7 @@
           '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
         var copyBtn = $('.token-copy', holder);
         if (copyBtn) copyBtn.addEventListener('click', function () {
-          navigator.clipboard.writeText(key).then(function () {
-            toast('Copied', 'success');
-          }).catch(function () {
-            toast('Copy failed', 'error');
-          });
+          copyAndTell(key);
         });
       }).catch(function (err) {
         if (err && err.status === 401 && err.data && err.data.error === 'password required') {
@@ -6884,7 +6914,7 @@
           if (!name) return false;
           var budget = parseFloat($('#new-user-budget').value);
           if (isNaN(budget) || budget < 0) budget = 0;
-          api.post('/api/users', { name: name, monthlyBudget: budget }).then(function (created) {
+          return api.post('/api/users', { name: name, monthlyBudget: budget }).then(function (created) {
             toast('User created', 'success');
             state.refreshQuiet();
             showTokenDialog(created && created.token, 'User created \u2014 save the token', created && created.name);
@@ -6892,7 +6922,6 @@
             toast('Create failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
             return false;
           });
-          return false; // dialog closes only after the POST resolves
         } }
       ]
     });
@@ -6909,11 +6938,7 @@
     openModal(title || 'One-time token', holder, { width: '480px', dismissible: false });
     var copyBtn = $('.token-copy', holder);
     if (copyBtn) copyBtn.addEventListener('click', function () {
-      navigator.clipboard.writeText(token || '').then(function () {
-        toast('Token copied', 'success');
-      }).catch(function () {
-        toast('Copy failed', 'error');
-      });
+      copyAndTell(token || '', 'Token copied');
     });
   }
 
@@ -7031,6 +7056,30 @@
   // Settings (Phase 6): all sections save via PUT /api/settings with the
   // full current settings object (state.data.settings) as the base.
   // ------------------------------------------------------------------
+  // Most settings are saved when they are changed. Some cards have a Save button
+  // (data-card-save): unsavedCards are those with something typed in and not
+  // saved. The page is not drawn again before that is saved or the page is left.
+  var unsavedCards = [];
+
+  function markUnsaved(el, unsaved) {
+    var card = el && el.closest && el.closest('.settings-card');
+    if (!card || !$('[data-card-save]', card)) return;
+    unsavedCards = unsavedCards.filter(function (c) { return c !== card; });
+    if (unsaved) unsavedCards.push(card);
+  }
+
+  function settingsUnsaved() {
+    unsavedCards = unsavedCards.filter(function (c) { return viewEl.contains(c); });
+    return unsavedCards.length > 0;
+  }
+
+  // redrawSettings draws the page again and opens what was open.
+  function redrawSettings() {
+    var open = $$('details[open][id]', viewEl).map(function (el) { return el.id; });
+    renderView(false);
+    open.forEach(function (id) { var el = $('#' + id, viewEl); if (el) el.open = true; });
+  }
+
   function renderSettingsView(d) {
     var s = (d && d.settings) || {};
     var accounts = (d && d.accounts) || [];
@@ -7087,7 +7136,7 @@
       '<div class="setting-control"><input type="password" class="field-input" id="set-globalvpn-pass" autocomplete="new-password" placeholder="' + (gvHasAuth ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved)' : '') + '"></div></div>' +
       '<div class="setting-row"><div class="setting-label">Exit country<span class="setting-sub">Where the accounts\' traffic leaves NordVPN. Any uses NordVPN\'s recommended servers.</span></div>' +
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-globalvpn-country">' + vpnCountryOptions(gv.country || '') + '</select></div></div></div>' +
-      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-globalvpn-save">' + icon('check', 13) + ' Save VPN</button><span class="setting-sub ml-8" id="set-globalvpn-hint">' + (gvHasAuth ? 'Credentials saved' : 'Enter service credentials and enable') + '</span></div>');
+      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-globalvpn-save" data-card-save>' + icon('check', 13) + ' Save VPN</button><span class="setting-sub ml-8" id="set-globalvpn-hint">' + (gvHasAuth ? 'Credentials saved' : 'Enter service credentials and enable') + '</span></div>');
 
     // 2. Quota. The switch threshold and waiting for quota are on the Routing page.
     html += settingsCard('Quota', 'refresh', '<div class="setting-row">' +
@@ -7125,7 +7174,7 @@
       alertMinuteOptions(alertMin) + '</select></div></div></div>' +
       settingsSwitchRow('set-push-jobs', 'Tell me when a Remote PC job ends', 'Off: only the bell lists it.', !push.skipJobs) +
       '<div class="setting-row"><div class="setting-label"></div><div class="setting-control">' +
-      '<button class="btn btn-primary btn-sm" id="set-push-save">Save notifications</button></div></div>');
+      '<button class="btn btn-primary btn-sm" id="set-push-save" data-card-save>Save notifications</button></div></div>');
 
     html += '<h3 class=\"set-group\" data-grp="storage">Storage</h3>';
     // 5. Request capture
@@ -7275,7 +7324,7 @@
       '<span class="setting-sub">How long opencode waits for a reply to start before it gives up. Raise it when requests are large, for example with many screenshots. opencode reads it when it starts.</span></div>' +
       '<div class="setting-control"><select class="field-select wait-select" id="set-oc-wait" aria-label="Wait for the first answer">' +
       waitOptionsHTML(oc.headerTimeoutSec || WAIT_DEFAULT_SEC, false, 0) + '</select></div></div>' +
-      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-oc-save">' + icon('check', 13) + ' Save opencode settings</button></div>' +
+      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-oc-save" data-card-save>' + icon('check', 13) + ' Save opencode settings</button></div>' +
       '<div class="oc-connect"><div class="setting-label">Connect opencode by hand' +
       '<span class="setting-sub">Run this in a terminal on the other PC</span></div>' +
       '<div class="oc-command mono-hint" id="set-oc-command">Loading\u2026</div>' +
@@ -7463,14 +7512,14 @@
             var name = $('#api-token-name', holder).value.trim();
             if (!name) return false;
             var readOnly = $('#api-token-readonly', holder).checked;
-            api.post('/api/tokens', { name: name, readOnly: readOnly }).then(function (created) {
+            return api.post('/api/tokens', { name: name, readOnly: readOnly }).then(function (created) {
               dlg.close();
               load();
               showPhoneTokenDialog(created && created.token, created && created.name, created && created.readOnly);
             }).catch(function (err) {
               toast('Create failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+              return false;
             });
-            return false; // stay open until the POST resolves
           } }
         ]
       });
@@ -7733,15 +7782,15 @@
             var name = $('#mcp-name', holder).value.trim();
             if (!name) { errShow('mcp-form-err', holder, 'Enter a name for the key.'); return false; }
             var all = mcpAllOn(holder, 'mcp-all-in');
-            mcpSend('post', '/api/mcp/keys', { name: name, allMachines: all, machines: all ? [] : mcpChecked(holder) }, 'Create key',
+            return mcpSend('post', '/api/mcp/keys', { name: name, allMachines: all, machines: all ? [] : mcpChecked(holder) }, 'Create key',
               'Creating a key needs the admin password.').then(function (res) {
               reload();
               showMcpKeyView(dlg, res, url);
+              return false; // stays open: the key is shown in this dialog
             }, function (e) {
-              if (e && e.cancelled) return;
-              errShow('mcp-form-err', holder, termErrText(e, 'Could not create the key.'));
+              if (!e || !e.cancelled) errShow('mcp-form-err', holder, termErrText(e, 'Could not create the key.'));
+              return false;
             });
-            return false; // stays open: the key is shown in this dialog
           }
         }
       ]
@@ -8095,7 +8144,8 @@
   function wireSettingsView(d) {
     var s = (d && d.settings) || {};
 
-    function saveSettings(patch) {
+    // from is the field or button of a card with a Save button (markUnsaved).
+    function saveSettings(patch, from) {
       var next = {};
       Object.keys(patch).forEach(function (k) { next[k] = patch[k]; });
       return api.put('/api/settings', next).then(function () {
@@ -8106,6 +8156,7 @@
         try {
           if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
         } catch (_) {}
+        markUnsaved(from, false);
         return state.refresh();
       }).then(function () {
         toast('Saved', 'success');
@@ -8294,7 +8345,7 @@
         }
         var value = country.value;
         try { country.blur(); } catch (_) {}
-        saveSettings({ globalVpn: { enabled: !!cur.enabled, authUser: cur.authUser, country: value } });
+        saveSettings({ globalVpn: { enabled: !!cur.enabled, authUser: cur.authUser, country: value } }, country);
       });
       if (save) save.addEventListener('click', function () {
         var enabled = en ? !!en.checked : false;
@@ -8309,7 +8360,7 @@
         else if (cur.authUser) gv.authUser = cur.authUser;
         if (p) gv.authPass = p;
         // blank pass + hasAuth → omit so server preserves
-        saveSettings({ globalVpn: gv }).then(function () {
+        saveSettings({ globalVpn: gv }, save).then(function () {
           if (hint) hint.textContent = 'Saved';
           if (pass) { pass.value = ''; }
         });
@@ -8344,7 +8395,7 @@
         if (p) gv.authPass = p;
         // blank pass → omit so server preserves saved secret (disable must
         // not require re-typing)
-        saveSettings({ globalVpn: gv });
+        saveSettings({ globalVpn: gv }, en);
       });
     })();
 
@@ -8479,11 +8530,7 @@
     $$('#view .mono-copy, #view [data-copy]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var val = btn.getAttribute('data-copy') || '';
-        navigator.clipboard.writeText(val).then(function () {
-          toast('Copied', 'success');
-        }).catch(function () {
-          toast('Copy failed', 'error');
-        });
+        copyAndTell(val);
       });
     });
     // --- backup: export config (Blob download) ---
@@ -8550,7 +8597,7 @@
           skipJobs: !$('#set-push-jobs').checked
         },
         machineAlertMinutes: Number($('#set-push-offline').value)
-      });
+      }, pushSave);
     });
     $$('[data-push-remove]', viewEl).forEach(function (b) {
       b.addEventListener('click', function () {
@@ -8892,7 +8939,7 @@
         passphraseFields('nightly', n.passphraseSet) +
         '<p class="setting-note">' + escapeHtml(PASSPHRASE_HINT) + '</p>' + statusHTML() +
         '<div class="machine-dlg-err" id="nightly-err" role="alert" hidden></div>' +
-        '<div class="log-tools"><button class="btn btn-primary btn-sm" id="set-nightly-save">' + icon('check', 13) + ' Save</button></div></div>';
+        '<div class="log-tools"><button class="btn btn-primary btn-sm" id="set-nightly-save" data-card-save>' + icon('check', 13) + ' Save</button></div></div>';
       $('#set-nightly', box).addEventListener('change', function () {
         $('#set-nightly-form', box).hidden = !this.checked;
         // Off needs no form; on waits for Save, which has the passphrase.
@@ -8915,6 +8962,7 @@
       withPassword('Nightly backup', 'Enter the admin password to change the backup.', function () {
         return api.put('/api/backup/nightly', change, { quiet: true });
       }).then(function (res) {
+        markUnsaved(box, false);
         show(res);
         toast(done, 'success');
         // The first backup is made at once: show how it went.
@@ -8947,7 +8995,7 @@
           modelsSet: !!cur.modelsSet,
           headerTimeoutSec: parseInt($('#set-oc-wait').value, 10)
         }
-      });
+      }, save);
     });
 
     var cmd = $('#set-oc-command');
