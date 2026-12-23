@@ -123,6 +123,18 @@ generated user unit runs with `UMask=0077`, so state and logs stay owner-only.
 
 Open the web UI at `http://127.0.0.1:4881/` (default admin listener).
 
+**Slow uploads on a line that loses packets.** With long sessions most of the
+time to the first word is the upload. Linux slows down for every lost packet;
+`bbr` does not. To try it until the next restart of the computer:
+
+```bash
+sudo modprobe tcp_bbr
+sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
+```
+
+Compare "first token" under Statistics before and after. `cubic` instead of
+`bbr` in the second line goes back.
+
 ### Direct invocation
 
 ```bash
