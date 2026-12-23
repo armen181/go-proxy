@@ -9,9 +9,14 @@ import (
 	"unicode/utf8"
 )
 
-// historyKeep is how much output a shell remembers for the next browser, at
-// least; it holds up to twice as much.
-const historyKeep = 128 << 10
+// historyKeep is about how much output a shell remembers for the next browser;
+// it holds up to twice as much. A cut may go up to lineSearch further to begin
+// at a line. What is left always holds everything the slowest browser still
+// needs: it is less than maxLag behind before a block of bufSize is added.
+const (
+	historyKeep = 128 << 10
+	lineSearch  = historyKeep - maxLag - bufSize
+)
 
 // history is the last output of a shell: the bytes base to end() of all it has
 // printed, and the terminal modes that were set before them.
@@ -30,7 +35,7 @@ func (h *history) add(p []byte) {
 	}
 	// Start at a line, or at least at a whole character.
 	cut := len(h.buf) - historyKeep
-	if nl := bytes.IndexByte(h.buf[cut:], '\n'); nl >= 0 && nl < historyKeep/2 {
+	if nl := bytes.IndexByte(h.buf[cut:], '\n'); nl >= 0 && nl < lineSearch {
 		cut += nl + 1
 	} else {
 		for i := 0; i < utf8.UTFMax && cut > 0 && !utf8.RuneStart(h.buf[cut]); i++ {
@@ -42,10 +47,13 @@ func (h *history) add(p []byte) {
 	h.buf = slices.Clone(h.buf[cut:])
 }
 
-// from returns a copy of the output from pos on, at most limit bytes.
-func (h *history) from(pos int64, limit int) []byte {
+// from returns a copy of the output from pos on, at most limit bytes, and the
+// position after it. Output that is no longer there is left out.
+func (h *history) from(pos int64, limit int) ([]byte, int64) {
+	pos = max(pos, h.base)
 	b := h.buf[pos-h.base:]
-	return slices.Clone(b[:min(len(b), limit)])
+	b = b[:min(len(b), limit)]
+	return slices.Clone(b), pos + int64(len(b))
 }
 
 // replay is what brings an empty terminal to where the shell's is.

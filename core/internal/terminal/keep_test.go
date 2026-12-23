@@ -392,7 +392,7 @@ func TestHistory(t *testing.T) {
 	if h.altScreen() {
 		t.Error("the alternate screen is off")
 	}
-	if got := h.from(h.end()-3, 2); string(got) != "49" {
+	if got, _ := h.from(h.end()-3, 2); string(got) != "49" {
 		t.Errorf("from the middle: %q", got)
 	}
 

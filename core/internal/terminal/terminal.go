@@ -487,8 +487,8 @@ func (s *Shell) pumpOut(ctx context.Context, v *view, again bool, replay []byte)
 			s.mu.Unlock()
 			return
 		}
-		data := s.out.from(v.pos, bufSize)
-		v.pos += int64(len(data))
+		data, pos := s.out.from(v.pos, bufSize)
+		v.pos = pos
 		over := s.eof
 		s.cond.Broadcast()
 		s.mu.Unlock()
