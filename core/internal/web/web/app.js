@@ -3804,7 +3804,7 @@
       '<span>Web UI reachable from the local network (not recommended)</span></label>' +
       '<div class="machine-alert" id="mach-dsh-lan-warn"' + (v.dshLocalOnly === false ? '' : ' hidden') + '>' +
       '<strong>LAN access is plain HTTP.</strong> Anyone on your network who has the login link can run commands as that user on ' + escapeHtml(v.name) + '. ' +
-      'With this off, Open DSH still works (GoProxy reaches the web UI over SSH), but the phone app cannot open DSH directly.</div>' +
+      'With this off, Open DSH still works, here and in the current codeview app: GoProxy reaches the web UI over SSH.</div>' +
       machineField('mach-dsh-port', 'Web UI port', 'number', String(v.dshPort || DSH_PORT), '') +
       dshMCPHTML(v) +
       '<div class="machine-dlg-err" id="mach-dsh-err" hidden></div>' +

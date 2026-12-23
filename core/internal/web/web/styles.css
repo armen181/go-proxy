@@ -2025,6 +2025,9 @@ input[type="range"].range::-moz-range-thumb {
 /* API tokens (phone app) settings card */
 .api-token-list { margin-top: 10px; }
 .api-token-row .setting-sub { display: block; margin-top: 2px; }
+/* The text wraps; the button stays inside the card. */
+.api-token-row .dl-label { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.api-token-row .btn { flex: none; }
 .api-token-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 
 /* AI access to Remote PCs (MCP) settings card and key dialogs */

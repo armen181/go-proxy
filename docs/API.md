@@ -128,6 +128,14 @@ comes back by itself, and 503 (`NoAccountAvailable`) with the reasons when one d
 not: all accounts are turned off, their keys are refused, or your settings keep them
 away from the model.
 
+### Versions
+
+`GET /api/about` (device token: read) answers `{"version", "newest"?,
+"newestUrl"?, "others"}`: this GoProxy's version, a newer release when there is
+one, and the GoProxys in `settings.otherGoProxies`
+(`{name, address, online, version?, uptime?, accounts?, error?}`). GitHub is
+asked at most once a day.
+
 ### Statistics
 
 ```bash

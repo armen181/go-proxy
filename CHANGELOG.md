@@ -33,6 +33,7 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- Settings: the Revoke button of an API token or MCP key stays inside its card.
 - MCP: a PC that does not answer no longer blocks the quick tools (files, jobs, lists) for the other PCs.
 - VPN: saving the settings while an account was out of quota removed its tunnel, and nothing started it again. A tunnel that no longer passes traffic (for example after the computer slept) is found within about two minutes and replaced.
 - Open DSH and the PC's apps hung when the connection to the PC had died silently (sleep, other network). Now GoProxy checks it, connects again by itself, and an app that does not answer no longer disturbs the others.

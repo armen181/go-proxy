@@ -229,7 +229,7 @@
     var p = o.price;
     var html = '<div class="dl-section"><div class="dl-section-label">' + escapeHtml((PROV[o.provider] || {}).name || o.provider) + '</div>';
     if (!o.usable) html += '<p class="dl-note">Not used: ' + escapeHtml(o.why) + '.</p>';
-    html += line('Only this provider first', '<code>' + escapeHtml(o.id) + '</code>', o.id);
+    html += line('This provider first', '<code>' + escapeHtml(o.id) + '</code>', o.id);
     html += line('Price', priceText(o) + (o.cheapest ? ' <span class="badge badge-green">cheapest</span>' : ''));
     if (p && !o.free) {
       if (p.cacheRead || p.cacheWrite) html += line('Cached input', escapeHtml(FMT.price(p.cacheRead) + ' read' + (p.cacheWrite ? ' \u00b7 ' + FMT.price(p.cacheWrite) + ' write' : '')));
