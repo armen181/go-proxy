@@ -72,7 +72,7 @@ func (r *Router) explain(s *snapshot, model string, crossOff bool) (out []Accoun
 		if a.outForGood() != "" {
 			state, why, _ = a.out()
 		} else if s.lacksModel(id, model) && s.mayServe(id, model, crossOff) {
-			state, why = "no_model", providerTitle(a.provider)+" does not have this model"
+			state, why = "no_model", ProviderTitle(a.provider)+" does not have this model"
 		}
 		add(id, 0, state, why, time.Time{})
 	}
@@ -130,7 +130,7 @@ func (s *snapshot) whyFirst(c choice, list []choice, model string) string {
 	case c.fallback && s.ruleFor(model) != nil:
 		return "no account in " + exception(s.ruleFor(model).Model) + " can serve now, so another one helps out"
 	case c.fallback && pinned && first.provider != home:
-		return "no " + providerTitle(home) + " account can serve now, so another provider helps out"
+		return "no " + ProviderTitle(home) + " account can serve now, so another provider helps out"
 	case c.fallback:
 		return "no account of the model's group can serve now"
 	case able == 1:
@@ -152,7 +152,7 @@ func helpsOut(first choice, model string) string {
 		return "helps out when the accounts of the exception are out"
 	}
 	if home, pinned := providerForModel(model); pinned {
-		return "helps out when no " + providerTitle(home) + " account can serve"
+		return "helps out when no " + ProviderTitle(home) + " account can serve"
 	}
 	return "helps out when no account of the model's group can serve"
 }
@@ -172,7 +172,7 @@ func (s *snapshot) whyNot(id, model string) string {
 		return "its group does not serve this model"
 	}
 	home, _ := providerForModel(model)
-	return "the model id names " + providerTitle(home) + ", and other providers may not help out"
+	return "the model id names " + ProviderTitle(home) + ", and other providers may not help out"
 }
 
 // mayServe reports whether the user's settings let an account serve a model.
@@ -188,7 +188,8 @@ func exception(model string) string {
 	return "your exception for " + model
 }
 
-func providerTitle(p config.ProviderKind) string {
+// ProviderTitle is the name of a provider the user knows.
+func ProviderTitle(p config.ProviderKind) string {
 	switch p {
 	case config.ProviderCommandCode:
 		return "Command Code"

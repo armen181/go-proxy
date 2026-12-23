@@ -81,6 +81,7 @@ var auditTexts = map[string]string{
 
 	"PUT /api/settings":       "Changed settings: {settings}",
 	"PUT /api/routing":        "Changed the routing rules",
+	"PUT /api/models/pin":     "Changed the pinned models",
 	"POST /api/groups":        "Added group {name}",
 	"PUT /api/groups":         "Changed group {group}",
 	"DELETE /api/groups/{id}": "Deleted group {group}",

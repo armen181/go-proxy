@@ -94,6 +94,16 @@ func FactsFor(p ProviderKind, model string) Facts {
 	return out
 }
 
+// CanChat reports whether GoProxy can hold a conversation with a model of a
+// provider: not with embedding or decision models, or one that is served only
+// over an API GoProxy does not speak.
+func CanChat(p ProviderKind, model string) bool {
+	if _, has, known := ModelIDOn(p, model); known {
+		return has
+	}
+	return !FactsFor(p, model).Unsupported
+}
+
 // VisionCapable reports whether a model on one provider accepts image input.
 func VisionCapable(p ProviderKind, model string) bool {
 	v := FactsFor(p, model).Vision

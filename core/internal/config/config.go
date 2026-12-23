@@ -284,6 +284,9 @@ type Settings struct {
 	// machine's own addresses and hostname. Rejected names are logged once per
 	// hour so you can add them here.
 	AllowedHosts []string `json:"allowedHosts,omitempty"`
+	// PinnedModels are the models the Models page always shows first, by their
+	// ModelKey.
+	PinnedModels []string `json:"pinnedModels,omitempty"`
 	// ExactAccountOrder: the first account in the account order that can serve
 	// does. Without it (default) the order counts between providers, and within
 	// one the account whose quota resets first leads.
@@ -1853,6 +1856,7 @@ func cloneConfig(c *Config) *Config {
 	}
 	cp.Settings.Opencode.Models = append([]string(nil), c.Settings.Opencode.Models...)
 	cp.Settings.AllowedHosts = append([]string(nil), c.Settings.AllowedHosts...)
+	cp.Settings.PinnedModels = append([]string(nil), c.Settings.PinnedModels...)
 	cp.Settings.RedactPatterns = append([]string(nil), c.Settings.RedactPatterns...)
 	if c.Settings.Notifications != nil {
 		v := *c.Settings.Notifications

@@ -142,6 +142,12 @@ func (c *OpenDesignClient) SetCatalogDir(dir string) {
 	c.catalog = NewCatalogStore(config.ProviderOpenDesign, openDesignModelsCacheTTL, filepath.Join(dir, "catalog", string(config.ProviderOpenDesign)+".json"), setLiveFactsSink(config.ProviderOpenDesign))
 }
 
+// Catalog returns the list held now, or nil. It is shared: do not change it.
+func (c *OpenDesignClient) Catalog() *Catalog {
+	cat, _ := c.catalog.Peek()
+	return cat
+}
+
 // Models returns the cached model catalog (a projection of CatalogStore.Get),
 // refreshing it when expired. key may be empty — the client's default token is
 // used then.

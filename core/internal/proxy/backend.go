@@ -75,10 +75,10 @@ func withModel(body []byte, name func(model string) string) []byte {
 	return env.Bytes()
 }
 
-// wireModel is the id a provider's API takes for the model a client named,
+// WireModel is the id a provider's API takes for the model a client named,
 // maybe in another provider's way: the one in the provider's own list, else the
 // bare name.
-func wireModel(p config.ProviderKind, model string) string {
+func WireModel(p config.ProviderKind, model string) string {
 	id, has, known := config.ModelIDOn(p, model)
 	if !has {
 		id = model[strings.LastIndexByte(model, '/')+1:]

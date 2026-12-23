@@ -4096,6 +4096,133 @@
         }
       }
     },
+    "/api/models": {
+      "get": {
+        "summary": "All models, one row per model, grouped by family",
+        "description": "The providers' own lists joined: what each provider calls the model, its limits and the prices requests are billed at, how often you used it, and the account the router would choose now. Families and models come most used first; `popular` marks the ones to show before \"Show all models\".",
+        "tags": ["routing"],
+        "operationId": "get_api_models",
+        "security": [{"bearerAuth": []}],
+        "parameters": [
+          {"name": "days", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 90, "default": 30}, "description": "Count the requests of this many days"}
+        ],
+        "responses": {
+          "200": {
+            "description": "The model list.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "days": {"type": "integer"},
+                    "families": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {"type": "string"},
+                          "requests": {"type": "integer"},
+                          "models": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "key": {"type": "string", "description": "The model's identity, whatever a provider calls it"},
+                                "id": {"type": "string", "description": "What a client writes"},
+                                "name": {"type": "string"},
+                                "family": {"type": "string"},
+                                "requests": {"type": "integer"},
+                                "lastUsed": {"type": "string", "format": "date-time"},
+                                "pinned": {"type": "boolean"},
+                                "popular": {"type": "boolean"},
+                                "context": {"type": "integer", "description": "Largest context a usable provider offers, in tokens"},
+                                "maxOutput": {"type": "integer"},
+                                "vision": {"type": "boolean"},
+                                "offers": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "provider": {"type": "string"},
+                                      "id": {"type": "string", "description": "With the provider in front: requests go there first"},
+                                      "build": {"type": "string", "description": "Month and day of the build served, for example 1214"},
+                                      "context": {"type": "integer"},
+                                      "maxOutput": {"type": "integer", "description": "Left out when the provider publishes none"},
+                                      "vision": {"type": "boolean"},
+                                      "free": {"type": "boolean"},
+                                      "price": {
+                                        "type": "object",
+                                        "description": "USD per 1M tokens, as billed; left out when the provider publishes none",
+                                        "properties": {
+                                          "input": {"type": "number"},
+                                          "output": {"type": "number"},
+                                          "cacheRead": {"type": "number"},
+                                          "cacheWrite": {"type": "number"},
+                                          "peakInput": {"type": "number", "description": "Left out when peak hours cost nothing extra"},
+                                          "peakOutput": {"type": "number"},
+                                          "long": {"type": "array", "description": "Prices of requests with more context than `over` tokens", "items": {"type": "object", "properties": {"over": {"type": "integer"}, "input": {"type": "number"}, "output": {"type": "number"}}}}
+                                        }
+                                      },
+                                      "cheapest": {"type": "boolean"},
+                                      "monthlyUsd": {"type": "number", "description": "Command Code: what the plan allows for this model in a month"},
+                                      "plans": {"type": "object", "additionalProperties": {"type": "number"}, "description": "OpenCode Go: the same, per plan"},
+                                      "planShare": {"type": "number", "description": "Open-Design: the part of the list price that counts against the plan"},
+                                      "accounts": {"type": "integer", "description": "Accounts of this provider that are turned on"},
+                                      "usable": {"type": "boolean"},
+                                      "why": {"type": "string", "description": "Why it is not usable"}
+                                    }
+                                  }
+                                },
+                                "next": {"type": "object", "description": "The account the router would choose, as in /api/routing/preview"},
+                                "because": {"type": "string"},
+                                "unavailable": {"type": "string", "description": "Why no account can serve it now"},
+                                "opencodeIds": {"type": "array", "items": {"type": "string"}},
+                                "inOpencode": {"type": "boolean"}
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"description": "days is not 1 to 90"},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
+    "/api/models/pin": {
+      "put": {
+        "summary": "Always show a model first, or no longer",
+        "tags": ["routing"],
+        "operationId": "put_api_models_pin",
+        "security": [{"bearerAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "model": {"type": "string", "description": "Any name of the model"},
+                  "pinned": {"type": "boolean"}
+                },
+                "required": ["model", "pinned"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {"description": "Saved."},
+          "400": {"description": "model is missing"},
+          "401": {"description": "Missing or invalid credential"},
+          "404": {"description": "No provider has this model"}
+        }
+      }
+    },
     "/api/routing/preview": {
       "get": {
         "summary": "Preview which account would serve a model right now",

@@ -77,6 +77,30 @@ figure). `GET /api/routing` and
 next un-pinned request (`accountId`, `accountName`, `provider`, `groupId`,
 `bestEffort`) or a `note` when it depends on the model or routing is paused.
 
+### Models
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/models?days=30"
+# always show a model first (pinned: false = no longer)
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -d '{"model":"glm-5.2","pinned":true}' "$BASE/api/models/pin"
+```
+
+`families[]` comes ready to show: the most used family first, in it the pinned and
+the most used models. Show the models with `popular: true`, and the rest under "Show
+all models". A model has `id` (what a client writes), `name`, `requests` and
+`lastUsed` of the last `days` days, `context`, `maxOutput`, `vision`, and `next` with
+`because`: the account the router would choose now (`unavailable` when there is none).
+`offers[]` has one entry per provider that has the model: `id`, `build` (`1214` = the
+build of December 14), limits, `price` (USD per 1M tokens, the one requests are billed
+at, with peak and long-context prices), `cheapest`, and what the plan allows:
+`monthlyUsd` (Command Code), `plans` (OpenCode Go) or `planShare` (Open-Design).
+`usable: false` comes with the reason in `why`. A field that a provider does not
+publish is left out. Embedding and decision models are not listed: they cannot answer
+a conversation.
+
+`/api/state` still has the older lists (`models`, `commandCatalog`,
+`openDesignModels`, `modelCatalog`, `prices`).
+
 ### Routing preview
 
 ```bash

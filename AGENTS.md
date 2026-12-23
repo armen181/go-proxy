@@ -104,7 +104,7 @@ Gateway for the pages of a PC (admin bind, one port per page from
 a one-time ticket. The separate ports keep these pages off the admin UI's origin,
 whose localStorage holds the login, and apart from each other.
 The route table is in `core/internal/admin/admin.go`. The groups are:
-`/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/routing`,
+`/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/models*`, `/api/routing*`,
 `/api/groups*`, `/api/settings`, `/api/sessions*`, `/api/cache-guard*`,
 `/api/requests*`, `/api/users*`, `/api/opencode/*`, `/api/tokens*`, `/api/stats*`,
 `/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/backup*`, `/api/machines*`, `/api/mcp*` (state, keys, history), `/api/vpn/status`,

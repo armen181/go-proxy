@@ -83,6 +83,11 @@ func PlainModelName(id string) string {
 	return id[:i]
 }
 
+// ModelKey is a model's identity across providers and builds:
+// "zai-org/GLM-5.2" and "glm-5.2" are one model, and so are a plain id and its
+// dated build.
+func ModelKey(id string) string { return bareModelKey(PlainModelName(id)) }
+
 // bareModelKey is a model's identity across providers: without the vendor
 // prefix, in lower case, letters and digits only.
 func bareModelKey(id string) string {

@@ -190,7 +190,8 @@ type Server struct {
 	// odCatalog caches the Open-Design model list for /api/state (hourly).
 	odCatalog openDesignCatalog
 	// odCounts is GoProxy's own credit count per Open-Design window.
-	odCounts openDesignCounts
+	odCounts  openDesignCounts
+	modelUses modelUseCache
 	// refresh runs the background catalog and VPN refreshes that /api/state
 	// starts instead of waiting on them (at most one per key).
 	refresh bgRefresh
@@ -335,6 +336,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/accounts/order", s.auth(s.handleOrder))
 	mux.HandleFunc("/api/routing", s.auth(s.handleRouting))
 	mux.HandleFunc("/api/routing/preview", s.auth(s.handleRoutingPreview))
+	mux.HandleFunc("/api/models", s.auth(s.handleModels))
+	mux.HandleFunc("/api/models/pin", s.auth(s.handleModelPin))
 	mux.HandleFunc("/api/groups", s.auth(s.handleGroups))
 	mux.HandleFunc("/api/groups/", s.auth(s.handleGroupItem))
 	mux.HandleFunc("/api/settings", s.auth(s.handleSettings))

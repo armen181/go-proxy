@@ -215,6 +215,12 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	return modelsFromCatalog(cat), nil
 }
 
+// Catalog returns the list held now, or nil. It is shared: do not change it.
+func (c *Client) Catalog() *Catalog {
+	cat, _ := c.catalog.Peek()
+	return cat
+}
+
 // CachedModels returns the model list held in the catalog without touching the
 // network, and whether that list is fresh. A nil list means no catalog is held
 // yet. Callers that need a refresh start one in the background (see Models).

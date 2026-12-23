@@ -196,7 +196,7 @@ func (openDesignBackend) Normalize(model string, body []byte) ([]byte, string) {
 func (openDesignBackend) WireBody(body []byte) []byte { return prepareOpenDesignBody(body) }
 
 func prepareOpenDesignBody(body []byte) []byte {
-	return withModel(body, func(m string) string { return wireModel(config.ProviderOpenDesign, m) })
+	return withModel(body, func(m string) string { return WireModel(config.ProviderOpenDesign, m) })
 }
 
 func (openDesignBackend) StyleFor(_ string, style upstream.AuthStyle) upstream.AuthStyle {
