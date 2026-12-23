@@ -51,6 +51,8 @@ type Server struct {
 	Bin     string
 	// NoForwarding is AllowTcpForwarding no.
 	NoForwarding atomic.Bool
+	// Refused counts the tries of keys that are not in authorized_keys.
+	Refused atomic.Int32
 	// Forwarding, when set, runs before a forwarded connection is opened.
 	Forwarding atomic.Pointer[func(addr string)]
 
@@ -205,10 +207,7 @@ func (s *Server) acceptLoop() {
 }
 
 func (s *Server) keyAuthorized(key ssh.PublicKey) bool {
-	data, err := os.ReadFile(filepath.Join(s.Home, ".ssh", "authorized_keys"))
-	if err != nil {
-		return false
-	}
+	data, _ := os.ReadFile(filepath.Join(s.Home, ".ssh", "authorized_keys")) // no file, no keys
 	for len(data) > 0 {
 		pub, _, _, rest, err := ssh.ParseAuthorizedKey(data)
 		if err != nil {
@@ -225,6 +224,7 @@ func (s *Server) keyAuthorized(key ssh.PublicKey) bool {
 		}
 		data = rest
 	}
+	s.Refused.Add(1)
 	return false
 }
 

@@ -685,7 +685,7 @@ func TestEndOfAccessEndsJobs(t *testing.T) {
 // owner has given the access back: what the key does since is not touched.
 func TestAccessGivenBackKeepsNewJobs(t *testing.T) {
 	f, v := jobFixture(t)
-	f.svc.grants.retry = 300 * time.Millisecond
+	f.svc.grants.retry = 4 * time.Second // both jobs start before the second try
 	other := Actor{ID: "other", Name: "other"}
 	f.setKeys(t, true, testActor, other)
 	keys, away := filepath.Join(f.srv.Home, ".ssh", "authorized_keys"), filepath.Join(f.srv.Home, "away")
@@ -693,8 +693,14 @@ func TestAccessGivenBackKeepsNewJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.setKeys(t, false, testActor, other)
+	before := f.srv.Refused.Load()
 	f.svc.EndAccess("")
-	time.Sleep(100 * time.Millisecond) // the first try
+	for end := time.Now().Add(20 * time.Second); f.srv.Refused.Load() == before; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("GoProxy did not try to end the jobs")
+		}
+	}
+	f.svc.jobLocks.lock(v.ID)() // until this try is over
 	f.setKeys(t, true, testActor)
 	if err := os.Rename(away, keys); err != nil {
 		t.Fatal(err)

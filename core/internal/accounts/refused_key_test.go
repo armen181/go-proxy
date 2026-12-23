@@ -118,3 +118,23 @@ func TestBenchEndIsAWallClockTime(t *testing.T) {
 	a, _ = reg.Get(id)
 	check("a refused key", a.InvalidRetryAt)
 }
+
+// Open-Design: the plan reading uses another key, but the account's own is
+// checked along with it. When that works again, the account is back at once.
+func TestOwnKeyCheckedWithAPlanReading(t *testing.T) {
+	reg := NewRegistry(upstream.New(""), nil)
+	reg.AddKnown("a", "sk-test-a", true, config.ProviderOpenDesign)
+	id := reg.List()[0].ID
+	for _, u := range []quota.Usage{{Advisory: true}, {Advisory: true, Unsupported: true}} {
+		reg.MarkInvalid(id, "bad key")
+		reg.ApplyUsage(id, u)
+		if a, _ := reg.Get(id); !a.Invalid {
+			t.Error("a reading that did not try the key cleared the flag")
+		}
+		u.KeyWorks = true
+		reg.ApplyUsage(id, u)
+		if a, _ := reg.Get(id); a.Invalid || a.State != quota.StateOK {
+			t.Errorf("the key works, but the account is refused: %+v", a)
+		}
+	}
+}

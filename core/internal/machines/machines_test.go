@@ -436,3 +436,27 @@ func TestCheckAutoStoresStatusWithoutActivity(t *testing.T) {
 		t.Fatalf("Check logged %d Checked entries, want 1", n)
 	}
 }
+
+// A check that was given up because the page was closed says nothing about the
+// PC. One that ran out of time does.
+func TestCancelledCheckKeepsTheStatus(t *testing.T) {
+	f := newFixture(t, sshtest.Options{Password: testPassword}, nil)
+	v := f.addAndConfirm(t)
+	if err := f.svc.InstallKey(context.Background(), v.ID, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.svc.CheckAuto(context.Background(), v.ID); !st.Online {
+		t.Fatalf("status = %+v", st)
+	}
+	online := func() bool { got, _ := f.svc.Get(v.ID); return got.Status.Online }
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if st := f.svc.CheckAuto(gone, v.ID); !st.Online || !online() {
+		t.Errorf("cancelled check: %+v, stored online %v", st, online())
+	}
+	late, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if st := f.svc.CheckAuto(late, v.ID); st.Online || online() {
+		t.Errorf("check without an answer in time: %+v, stored online %v", st, online())
+	}
+}

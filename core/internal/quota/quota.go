@@ -51,6 +51,9 @@ type Usage struct {
 	// (Open-Design Coding Plan). Nil for the ordinary single-credential
 	// providers, so their payloads are unchanged.
 	Control *ControlPlan `json:"control,omitempty"`
+	// KeyWorks tells that the provider accepted the account's own key for this
+	// reading, just now. An advisory reading alone does not say so.
+	KeyWorks bool `json:"-"`
 }
 
 // ControlPlan is the Open-Design control-plane allowance detail. The window

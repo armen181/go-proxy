@@ -547,6 +547,13 @@ func (s *Service) check(ctx context.Context, id string, log bool) Status {
 	}
 	st := s.statusOf(ctx, m)
 	st.Checked = s.now()
+	if st.Error != "" && errors.Is(context.Cause(ctx), context.Canceled) {
+		// Whoever asked is gone (a closed page, a stop). That says nothing about
+		// the PC, which would be shown as offline.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.status[id]
+	}
 	s.mu.Lock()
 	s.status[id] = st
 	s.mu.Unlock()

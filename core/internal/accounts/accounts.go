@@ -814,8 +814,9 @@ func (r *Registry) ApplyUsage(id string, u quota.Usage) (quota.State, quota.Stat
 	// A successful poll ends the failure streak and clears the stale flag.
 	a.PollFailures = 0
 	a.Stale = false
-	// An Open-Design plan reading is made with another key.
-	if !u.Advisory && !u.Unsupported {
+	// An Open-Design plan reading is made with another key; KeyWorks says that
+	// the account's own was tried, too.
+	if u.KeyWorks || !u.Advisory && !u.Unsupported {
 		a.keyWorks(r.threshold)
 	}
 	// Every reading classifies the account, an Open-Design control-plane one
@@ -846,6 +847,11 @@ func (r *Registry) ApplyUsage(id string, u quota.Usage) (quota.State, quota.Stat
 			a.CooldownUntil = time.Time{}
 			a.CooldownReason = ""
 			a.CooldownLimit = ""
+		}
+		// A bench that came from a reading ends with a reading: the window was
+		// reset early, or the plan was changed.
+		if a.CooldownReason == benchFullReason && !a.CooldownManual && !u.HardLimited() {
+			a.CooldownUntil, a.CooldownReason, a.CooldownLimit = time.Time{}, "", ""
 		}
 		benchWhenFull(a, u)
 	}

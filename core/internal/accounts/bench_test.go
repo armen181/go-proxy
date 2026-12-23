@@ -204,3 +204,39 @@ func TestFullReadingBenchesUntilReset(t *testing.T) {
 		}
 	}
 }
+
+// The bench that came from a reading ends with a reading that shows room again
+// (the provider reset the window early, or the plan was changed). A refusal by
+// the provider itself and the owner's own pause stay.
+func TestReadingEndsItsOwnBench(t *testing.T) {
+	full := quota.Usage{Advisory: true, Weekly: quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: time.Now().Add(48 * time.Hour)}}
+	room := quota.Usage{Advisory: true, Weekly: quota.Window{Status: "ok", Percent: 95, ResetsAt: time.Now().Add(48 * time.Hour)}}
+	reg := newBenchRegistry()
+	id := reg.AddKnown("acct", "sk-test-a", true, config.ProviderOpenDesign).ID
+	get := func() Account { a, _ := reg.Get(id); return a }
+
+	reg.ApplyUsage(id, full)
+	reg.ApplyUsage(id, room)
+	if a := get(); !a.CooldownUntil.IsZero() || a.CooldownReason != "" {
+		t.Errorf("still benched until %v (%s)", a.CooldownUntil, a.CooldownReason)
+	}
+	reg.ApplyUsage(id, full)
+	reg.ApplyUsage(id, quota.Usage{Advisory: true, Unsupported: true})
+	if get().CooldownUntil.IsZero() {
+		t.Error("a reading that failed ended the bench")
+	}
+	reg.ApplyUsage(id, room)
+	reg.MarkBenched(id, time.Now().Add(time.Hour), "", "quota exhausted")
+	reg.ApplyUsage(id, room)
+	if a := get(); a.CooldownReason != "quota exhausted" {
+		t.Errorf("the provider's refusal was lifted: %+v", a)
+	}
+	until := time.Now().Add(time.Hour)
+	if _, err := reg.Update(id, UpdatePatch{Cooldown: &until}); err != nil {
+		t.Fatal(err)
+	}
+	reg.ApplyUsage(id, room)
+	if a := get(); !a.CooldownManual || a.CooldownUntil.IsZero() {
+		t.Errorf("the owner's pause was lifted: %+v", a)
+	}
+}

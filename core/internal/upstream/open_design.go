@@ -233,41 +233,45 @@ func (c *OpenDesignClient) Control() *OpenDesignControlClient { return c.control
 // control-plane failure — the runtime account must not be demoted by a plane
 // the requests never touch.
 func (c *OpenDesignClient) UsageFor(ctx context.Context, acct quota.AccountRef) (quota.Usage, error) {
-	if err := c.validateKey(ctx, acct.Key); err != nil {
+	asked, err := c.checkKey(ctx, acct.Key)
+	if err != nil {
 		// A rejected runtime key is a real account failure.
 		return quota.Usage{}, err
 	}
-	if c.control == nil {
-		return quota.Usage{Advisory: true, Unsupported: true}, nil
+	u := quota.Usage{Advisory: true, Unsupported: true}
+	if c.control != nil {
+		u, err = c.control.UsageFor(ctx, acct)
 	}
-	return c.control.UsageFor(ctx, acct)
+	u.KeyWorks = asked
+	return u, err
 }
 
-// validateKey checks one account's own key against GET /v1/models, cached per
-// key for openDesignKeyValidTTL. It never reads the shared catalog cache: a
-// revoked key must not pass because another key warmed that cache.
-func (c *OpenDesignClient) validateKey(ctx context.Context, key string) error {
+// checkKey checks one account's own key against GET /v1/models, cached per key
+// for openDesignKeyValidTTL; asked tells whether the provider was asked now. It
+// never reads the shared catalog cache: a revoked key must not pass because
+// another key warmed that cache.
+func (c *OpenDesignClient) checkKey(ctx context.Context, key string) (asked bool, err error) {
 	token := c.keyFor(key)
 	fp := openDesignKeyFingerprint(token)
 	c.validMu.Lock()
 	at, ok := c.valid[fp]
 	c.validMu.Unlock()
 	if ok && time.Since(at) < openDesignKeyValidTTL {
-		return nil
+		return false, nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiURL("/v1/models"), nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return ParseError(resp, body)
+		return true, ParseError(resp, body)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<20))
 	c.validMu.Lock()
@@ -276,7 +280,7 @@ func (c *OpenDesignClient) validateKey(ctx context.Context, key string) error {
 	}
 	c.valid[fp] = time.Now()
 	c.validMu.Unlock()
-	return nil
+	return true, nil
 }
 
 // NewInferenceRequest builds an outbound OpenAI-compatible request for the
