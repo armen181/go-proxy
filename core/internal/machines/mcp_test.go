@@ -244,9 +244,15 @@ func TestGrantAccessWritesRestrictedLine(t *testing.T) {
 		t.Fatalf("existing bytes changed:\n%s", ak)
 	}
 	fields := strings.Fields(client)
-	wantExp := g.Expires.Unix()
+	// The PC counts the hour from its own clock, a moment after GoProxy did.
+	_, tail, _ := strings.Cut(ak, "goproxy-mcp:"+g.ID+":")
+	secs, _, _ := strings.Cut(tail, ":")
+	wantExp, _ := strconv.ParseInt(secs, 10, 64)
+	if late := wantExp - g.Expires.Unix(); late < 0 || late > 30 {
+		t.Fatalf("the access ends %d s after the time GoProxy names\n%s", late, ak)
+	}
 	wantTag := "goproxy-mcp:" + g.ID + ":" + itoa(wantExp) + ":laptop"
-	wantLine := `restrict,pty,expiry-time="` + g.Expires.Local().Format("20060102150405") + `",command="$HOME/.ssh/goproxy-mcp-` + g.ID + `.sh" ` + fields[0] + " " + fields[1] + " " + wantTag
+	wantLine := `restrict,pty,expiry-time="` + time.Unix(wantExp, 0).Local().Format("20060102150405") + `",command="$HOME/.ssh/goproxy-mcp-` + g.ID + `.sh" ` + fields[0] + " " + fields[1] + " " + wantTag
 	if !strings.Contains(ak, wantLine+"\n") {
 		t.Fatalf("line missing.\nwant %s\nfile:\n%s", wantLine, ak)
 	}
