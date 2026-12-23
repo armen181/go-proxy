@@ -74,7 +74,7 @@ client-side derivation): `name` (`rolling`/`weekly`/`monthly`), `label`
 the requests GoProxy itself sent in the window (`used` is Open-Design's own
 figure). `GET /api/routing` and
 `/api/state` also include `routing.next`: the account expected to serve the
-next un-pinned request (`accountId`, `accountName`, `provider`, `groupId`,
+next request for a model without an exception (`accountId`, `accountName`, `provider`, `groupId`,
 `bestEffort`) or a `note` when it depends on the model or routing is paused.
 
 ### Models

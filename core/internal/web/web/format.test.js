@@ -16,6 +16,12 @@ test('fmtMoney keeps small prices and trims trailing zeros', () => {
   assert.strictEqual(FMT.money(0.0028), '$0.0028')
 })
 
+test('fmtPrice shows a price as published', () => {
+  for (const [v, want] of [[0, '$0'], [0.0028, '$0.0028'], [0.435, '$0.435'], [0.5, '$0.50'], [1.1, '$1.10'], [4, '$4'], [undefined, '$0']]) {
+    assert.strictEqual(FMT.price(v), want)
+  }
+})
+
 test('fmtCompact rounds to short units', () => {
   assert.strictEqual(FMT.compact(1234), '1.2K')
   assert.strictEqual(FMT.compact(3400000), '3.4M')

@@ -47,6 +47,18 @@ func TestRoutingOptions(t *testing.T) {
 		t.Errorf("turned on: %v, %q", st["exactAccountOrder"], because())
 	}
 
+	// The Routing page reads both choices from the state.
+	inState := func() map[string]any {
+		return call(http.MethodGet, "/api/state", nil, 200)["settings"].(map[string]any)
+	}
+	if st := inState(); st["exactAccountOrder"] != true || st["crossProviderFailover"] != true {
+		t.Errorf("state = %v, %v, want both true", st["exactAccountOrder"], st["crossProviderFailover"])
+	}
+	call(http.MethodPut, "/api/settings", map[string]any{"crossProviderFailover": false}, 200)
+	if st := inState(); st["crossProviderFailover"] != false {
+		t.Error("the state does not show that other providers may not help out")
+	}
+
 	order := func() []string { return srv.opts.Router.Candidates("m") }
 	if want := []string{"oc3", "oc2", "oc1"}; !slices.Equal(order(), want) {
 		t.Errorf("order = %v, want %v", order(), want)

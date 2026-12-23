@@ -864,6 +864,31 @@ the switch and the PC lists live in `config.json`; a restart keeps them.
 Checks: `POST /mcp` with a wrong key gives 401 (server on or off); a GET gives 405;
 after a key is deleted its requests give 401.
 
+## 4a0. Routing and Models pages
+
+**Routing** has everything that decides which account answers:
+
+- **Who is next?** Choose a model. The router says which account gets the next
+  request and why, and gives every other account its place and reason. The same
+  answer is on the Models page and in `GET /api/routing/preview`.
+- **My order.** *Use up what expires first* (the default): the order says which
+  provider goes first; of a provider's accounts the one whose quota resets first is
+  used first. *Exactly my order*: always the first account that has quota
+  (`settings.exactAccountOrder`). *Use first* puts one account before all others.
+- **Exceptions for a model.** The accounts for one model (or for all models without
+  their own exception), top first, and what happens when these are out: use the other
+  accounts, or stop. An exception counts for every name of the model: with a provider
+  or a maker in front, and for a dated build such as `-1214`. Provider groups are
+  shown here too and are changed on the Accounts page.
+- **When quota runs low.** The switch threshold, whether other providers may help out
+  (`settings.crossProviderFailover`), and how long a request waits.
+
+**Models** shows each model once, by family, the most used of the last 30 days first,
+the rest behind **Show all models** or the search. A star keeps a model on top. Each
+provider's line has its price per 1M tokens (the one GoProxy counts with), peak price
+and build date. A click opens the limits, the plan's allowance, the address and id for
+a client, and **Show in opencode**. The list comes from `GET /api/models`.
+
 ## 4a1. When all accounts are out of quota
 
 GoProxy normally moves to the next account or provider. When none is left, a
@@ -873,7 +898,7 @@ back at …", an SSE comment every 15 seconds keeps the connection open, and the
 request is sent when an account can take it again. A request without streaming
 waits up to 280 seconds and then gets `429` with `Retry-After`.
 
-The longest wait is **Settings → Switching → When all accounts are out of quota**
+The longest wait is **Routing → When quota runs low → When all accounts are out of quota**
 (`settings.quotaWaitHours`, 1 to 72 hours, default 12; 0 answers at once). A
 limit that resets later than that, for example a weekly window, is answered at
 once with the reset time. The kill switch never waits. The time a request waited

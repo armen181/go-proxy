@@ -7,6 +7,8 @@ full record.
 ## Unreleased
 
 ### New
+- **Routing page:** choose a model and read which account is next and why, with every other account and its reason. Your order, exceptions for single models, the switch threshold, help from other providers and waiting for quota are on this one page, in plain words.
+- **Models page:** each model once, by family, the most used first and the rest behind "Show all models". Search on every screen, a star to keep a model on top, all providers' prices with peak hours and build date, output limits, and the account that is next. `GET /api/models` gives the same list to the phone app.
 - Routing: `GET /api/routing/preview` says why an account is next, and gives every other account with its place and reason, from the router itself. An exception for a model can let your other accounts help out when its accounts are out (`useOthers`); `settings.exactAccountOrder` uses the accounts exactly in your order.
 - **Full backup and restore** (Settings → Backup): one encrypted file with everything (accounts and keys, users, Remote PCs, settings, sessions, statistics, history and the login), protected by a passphrase. Restore shows what is in a file before it changes anything, then GoProxy restarts by itself with the backup; the replaced files are kept. A new, empty GoProxy offers it on its first page. API: `/api/backup/*`.
 - **Nightly backup** (off by default): one encrypted file every night, the newest 7 are kept, in the data folder or a folder you choose. A failed one sends a notification and shows in Self-check. API: `PUT /api/backup/nightly`.
@@ -28,6 +30,8 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- The Models page showed embedding and decision models that cannot chat, no output limits, prices other than the ones requests are counted with, and a serving account worked out by rules of its own.
+- An exception (routing rule) or a group's model list now also counts for a dated build of the model, such as `deepseek-v4.1-flash-1214`.
 - An account whose key the provider refused once was out until you entered the key again, also when only the provider's sign-in had a short problem. A good usage reading, a good **Test** or a good answer now brings it back, and after 5 minutes it is asked again when no other account is left.
 - With all accounts turned off or their keys refused, clients were told "out of quota" and waited, up to 12 hours. They now get the reason at once (503).
 - Two limits at the same time: the shorter one could replace the longer one, or end a pause you set yourself.

@@ -254,41 +254,12 @@
     return null;
   };
 
-  // groupsForModel: the provider groups whose model allow-list permits a
-  // model (normalized match; unrestricted groups always match).
-  state.groupsForModel = function (model) {
-    var groups = (state.data && state.data.groups) || [];
-    var norm = normalizeModel(model);
-    return groups.filter(function (g) {
-      if (!g.models || !g.models.length) return true;
-      return g.models.some(function (m) { return normalizeModel(m) === norm; });
-    });
-  };
-
   state.userById = function (id) {
     var users = (state.data && state.data.users) || [];
     for (var i = 0; i < users.length; i++) {
       if (users[i].id === id) return users[i];
     }
     return null;
-  };
-
-  // priceFor(model): the price row for a model id. For Command Code slugs
-  // the GOAT catalog entry wins; otherwise the docs catalog's first tier,
-  // then the flat price table.
-  state.priceFor = function (model) {
-    var d = state.data;
-    if (!d) return null;
-    var target = normalizeModel(model);
-    var i;
-    if (d.commandCatalog) {
-      for (i = 0; i < d.commandCatalog.length; i++) {
-        if (normalizeModel(d.commandCatalog[i].slug) === target) return d.commandCatalog[i];
-      }
-    }
-    var mc = d.modelCatalog || {};
-    if (mc[model] && mc[model].tiers && mc[model].tiers.length) return mc[model].tiers[0];
-    return (d.prices && d.prices[model]) || null;
   };
 
   // bareModel: strips the vendor prefix (after the last "/").
@@ -308,18 +279,17 @@
     return account.quota[name];
   };
 
-  // routingSummary(state) → the routing summary line (same wording as the
-  // Flutter app): "Routes all un-pinned models (global order)" / "Pinned:
-  // … · default: global order".
+  // routingSummary says in one line what the Routing page is set to.
   state.routingSummary = function (d) {
     d = d || state.data;
     if (!d || !d.routing) return '';
     var r = d.routing;
-    var rules = (r.rules || []).filter(function (x) { return x.model && x.model !== '*'; });
-    if (!rules.length) return 'Routes all un-pinned models (global order)';
-    var names = rules.map(function (x) { return bareModel(x.model); }).join(', ');
-    var def = (r.preferred && state.accountById(r.preferred)) ? state.accountById(r.preferred).name : 'global order';
-    return 'Pinned: ' + names + ' \u00b7 default: ' + def;
+    var first = r.preferred && state.accountById(r.preferred);
+    var text = first ? first.name + ' is used first' : 'Your order decides';
+    var names = (r.rules || []).filter(function (x) { return x.model !== '*'; }).map(function (x) { return bareModel(x.model); });
+    if ((r.rules || []).some(function (x) { return x.model === '*'; })) names.push('all other models');
+    if (!names.length) return text;
+    return text + ', with exceptions for ' + names.slice(0, 3).join(', ') + (names.length > 3 ? ' and ' + (names.length - 3) + ' more' : '');
   };
 
   // --- per-account VPN helpers (T6) ---

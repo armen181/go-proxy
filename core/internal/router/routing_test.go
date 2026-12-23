@@ -84,6 +84,22 @@ func TestRuleCountsForEveryNameOfTheModel(t *testing.T) {
 	}
 }
 
+// A dated build is the same model: the Models page shows both as one.
+func TestRulesAndGroupsCountForADatedBuild(t *testing.T) {
+	usage := map[string]quota.Usage{"oc1": okUsage(1), "od1": okUsage(1)}
+	r, _ := provRouter(t, []config.RoutingRule{{Model: "deepseek-v4.1-flash", Chain: []string{"od1"}}}, nil, usage, ocAcct("oc1"), odAcct("od1"))
+	wantOrder(t, r, "deepseek-v4.1-flash-1214", "", "od1")
+	wantOrder(t, r, "open-design/deepseek-v4.1-flash-1214", "", "od1")
+	r, _ = provRouter(t, []config.RoutingRule{{Model: "open-design/deepseek-v4.1-flash-1214", Chain: []string{"od1"}}}, nil, usage, ocAcct("oc1"), odAcct("od1"))
+	wantOrder(t, r, "open-design/deepseek-v4.1-flash", "", "od1")
+
+	groups := []config.ProviderGroup{{ID: "g", Name: "g", Enabled: true, Accounts: []string{"od1"}, Models: []string{"deepseek-v4.1-flash-1214"}}}
+	r, _ = provRouter(t, nil, groups, usage, ocAcct("oc1"), odAcct("od1"))
+	if got := r.Pick("deepseek-v4.1-flash").AccountID; got != "od1" {
+		t.Errorf("the group's model goes to %q", got)
+	}
+}
+
 // "Use my other accounts" when the rule's accounts are out.
 func TestRuleWithOtherAccounts(t *testing.T) {
 	rules := []config.RoutingRule{{Model: "m", Chain: []string{"oc2", "cc1"}, UseOthers: true}}

@@ -22,7 +22,7 @@
 2. **Multiple OpenCode Go subscriptions (accounts/API keys)** managed in one app.
 3. **Live quota visibility:** per account show used %, remaining %, and reset time for the **5-hour (rolling)**, **weekly**, and **monthly** windows — in a popup opened from a tray (clock) icon.
 4. **Automatic switching:** when an account reaches a configurable threshold (default **98%** in any window) or the upstream rejects with `GoUsageLimitError`, traffic moves to the next healthy account **transparently** (request retried on the next account).
-5. **Per-model routing:** pin specific models to specific accounts with an ordered fallback chain; un-pinned models use the global ordered account list.
+5. **Per-model routing:** an exception gives a model its own accounts, in order, and says whether the other accounts help out; all other models use the account order.
 6. **Cross-platform single-user desktop app** (Windows/macOS/Linux) + single Go binary proxy core.
 7. **Zero data collection.** Everything local. Keys stored in an AES-GCM encrypted JSON file.
 
@@ -236,7 +236,7 @@ Streaming pass-through requirements: `http.Flusher`, disable response buffering,
   { "model": "*",              "chain": ["acct-a", "acct-b", "acct-c"] }   // default = global order
 ]
 ```
-- Resolution: exact model match → wildcard `*` → global order.
+- Resolution: the model's rule (any name of the model, dated builds too) → `*` → the account order. With `useOthers` the next step follows when a rule's accounts are out.
 - **Switch threshold** (user decision): an account is skipped once **any** window ≥ 98% (`switchThreshold: 0.98`, configurable 0.50–1.00). Hard-limited accounts (status `rate-limited` or `GoUsageLimitError` seen) are in cooldown until that window's `resetsAt`.
 - Concurrency-safe picker (atomic snapshot of state); no per-request locks on the data path.
 

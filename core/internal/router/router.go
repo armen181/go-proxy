@@ -246,13 +246,13 @@ func (r *Router) SetPaused(paused bool) {
 }
 
 // groupAllows reports whether a group's model allow-list permits the model
-// (normalized match). An empty allow-list is unrestricted.
-func (s *snapshot) groupAllows(g config.ProviderGroup, norm string) bool {
+// (by its config.ModelKey). An empty allow-list is unrestricted.
+func (s *snapshot) groupAllows(g config.ProviderGroup, key string) bool {
 	if len(g.Models) == 0 {
 		return true
 	}
 	for _, m := range g.Models {
-		if upstream.NormalizeModelName(m) == norm {
+		if config.ModelKey(m) == key {
 			return true
 		}
 	}

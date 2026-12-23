@@ -343,26 +343,23 @@ func buildOf(ids ...string) string {
 	return ""
 }
 
-// markCheapest marks the usable offer with the lowest price, when another one
+// markCheapest marks the usable offers with the lowest price, when another one
 // costs more.
 func markCheapest(offers []modelOffer) {
-	best, more := -1, false
-	sum := func(i int) float64 { return offers[i].Price.Input + offers[i].Price.Output }
-	for i, o := range offers {
-		if !o.Usable || o.Price == nil {
-			continue
-		}
-		switch {
-		case best < 0:
-			best = i
-		case sum(i) < sum(best)-0.001:
-			best, more = i, true
-		case sum(i) > sum(best)+0.001:
-			more = true
+	const same = 0.001
+	var sums []float64
+	counts := func(o modelOffer) bool { return o.Usable && o.Price != nil }
+	sum := func(o modelOffer) float64 { return o.Price.Input + o.Price.Output }
+	for _, o := range offers {
+		if counts(o) {
+			sums = append(sums, sum(o))
 		}
 	}
-	if more {
-		offers[best].Cheapest = true
+	if len(sums) == 0 || slices.Max(sums)-slices.Min(sums) < same {
+		return
+	}
+	for i, o := range offers {
+		offers[i].Cheapest = counts(o) && sum(o)-slices.Min(sums) < same
 	}
 }
 

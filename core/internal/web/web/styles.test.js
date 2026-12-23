@@ -52,9 +52,11 @@ const contrast = (a, b) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a),
 // surface below.
 test('the dark theme is readable', () => {
   const rows = [
-    [4.5, '.winner-od', 'color', '', '--surface'],
-    [4.5, '.dual-price .dp-tag.od', 'color', '--surface', '--surface'],
-    [4.5, '.models-legend .dp-tag.od', 'color', '--bg', '--bg'],
+    [4.5, '.prov-tag.oc', 'color', '--surface-2', '--surface'],
+    [4.5, '.prov-tag.cc', 'color', '--surface-2', '--surface'],
+    [4.5, '.prov-tag.od', 'color', '--surface-2', '--surface'],
+    [4.5, '.md-note', 'color', '--surface-2', '--surface'],
+    [4.5, '.md-none', 'color', '--surface-2', '--surface'],
     [4.5, '.btn-link', 'color', '--surface', '--surface'],
     [4.5, '.btn-link', 'color', '--surface-2', '--surface'],
     [4.5, '.btn-primary', 'color', '', '--surface'],

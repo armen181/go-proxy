@@ -119,6 +119,8 @@ settings.captureBodies
 settings.captureResponses
 settings.compactAtTokens
 settings.configEncrypted
+settings.crossProviderFailover
+settings.exactAccountOrder
 settings.lowWrite
 settings.lowWrite.enabled
 settings.lowWrite.memoryMB

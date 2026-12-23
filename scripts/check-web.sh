@@ -13,8 +13,8 @@ if ! command -v "$NODE" >/dev/null 2>&1; then
     exit 0
   fi
 fi
-for f in app.js api.js state.js format.js charts.js icons.js; do
-  "$NODE" --check "$WEB/$f"
+for f in "$WEB"/*.js; do
+  "$NODE" --check "$f"
 done
 "$NODE" - "$WEB/app.js" <<'JS'
 const fs = require('fs')

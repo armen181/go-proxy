@@ -173,6 +173,7 @@
 
   // Register a view: name, title, render(data) → sets innerHTML of #view.
   function registerView(name, render) { views[name] = render; }
+  var liveViews = {}; // see ui.onLive
 
   var CURRENT_VIEW = null;
   // The pages behind the phone tab bar's "More" tab (the rest of the drawer).
@@ -683,16 +684,14 @@
     });
 
     // patchCurrentView applies an in-place update for the active view. Views
-    // without live content (routing, settings, models) are simply skipped —
-    // their data is unaffected by request/quota/account events. Returns true
-    // when a patch was applied.
+    // without live content (settings) are skipped.
     function patchCurrentView() {
       switch (CURRENT_VIEW) {
         case 'dashboard': return patchDashboard(state.data);
         case 'accounts': return patchAccounts(state.data);
         case 'statistics': return patchStatistics();
         case 'sessions': return patchSessions(false);
-        default: return false;
+        default: if (liveViews[CURRENT_VIEW]) liveViews[CURRENT_VIEW]();
       }
     }
 
@@ -1385,17 +1384,17 @@
   function renderDashboard(d) {
     var accounts0 = (d && d.accounts) || [];
     var preferred = (d && d.routing && d.routing.preferred) || '';
-    var prefOptions = '<option value="">Auto (health + order)</option>' +
+    var prefOptions = '<option value="">Use first: automatic</option>' +
       accounts0.map(function (a) {
         return '<option value="' + escapeHtml(a.id) + '"' +
           (a.id === preferred ? ' selected' : '') + '>' +
-          escapeHtml(a.name) + ' [' + escapeHtml(a.provider || 'opencode') + ']</option>';
+          'Use first: ' + escapeHtml(a.name) + '</option>';
       }).join('');
     var html = '<div class="view-header">' +
       '<div><h2>Dashboard</h2>' +
       '<p class="view-sub">Live quota overview for your provider accounts</p></div>' +
       '<div class="view-actions dash-actions">' +
-      '<select class="field-select dash-pref" id="dash-preferred" title="Preferred account for un-pinned models">' + prefOptions + '</select>' +
+      '<select class="field-select dash-pref" id="dash-preferred" aria-label="Account to use first" title="Goes before all others, for every model without an exception">' + prefOptions + '</select>' +
       '<button class="btn btn-secondary dash-recheck" id="dash-recheck"><span>' + icon('refresh', 15) + '</span> Re-check</button>' +
       '</div></div>' +
       '<div id="dash-warnings">' + warningsBannerInner(d) + '</div>';
@@ -1489,11 +1488,8 @@
       nextHTML + ' <a class="routing-link" href="#/routing">Open Routing \u2192</a>';
   }
 
-  // nextAccountFor estimates which account serves the next un-pinned request,
-  // mirroring the router's flat order: the preferred account first, then the
-  // global order. Strict pass = healthy and under the switch threshold; the
-  // fallback pass accepts an over-threshold account that is not hard-limited.
-  // Returns null when it cannot be known from the state.
+  // nextAccountFor says which account serves the next request for a model
+  // without an exception, as the router told the server.
   function nextAccountFor(d) {
     var r = d && d.routing;
     if (!r) return null;
@@ -1503,37 +1499,7 @@
       return { name: r.next.accountName || r.next.accountId, provider: prov,
         note: r.next.bestEffort ? '(over the switch threshold)' : '' };
     }
-    if (r.paused) return { name: '', note: 'routing is paused, requests are refused' };
-    var groups = (d.groups || []).filter(function (g) { return g.enabled && !g.paused; });
-    if (groups.length) return { name: '', note: 'depends on the model (provider groups decide)' };
-    var accs = d.accounts || [];
-    var byId = {};
-    accs.forEach(function (a) { byId[a.id] = a; });
-    var chain = [];
-    var seen = {};
-    var push = function (id) { if (byId[id] && !seen[id]) { seen[id] = true; chain.push(byId[id]); } };
-    if (r.preferred) push(r.preferred);
-    (r.order || []).forEach(push);
-    accs.forEach(function (a) { push(a.id); });
-    var hardOff = function (a) {
-      if (!a.enabled || a.invalid || a.noApiAccess) return true;
-      if (a.cooldownUntil && Date.parse(a.cooldownUntil) > Date.now()) return true;
-      return false;
-    };
-    var pick = null, soft = false;
-    for (var i = 0; i < chain.length && !pick; i++) {
-      var a = chain[i];
-      if (hardOff(a) || a.state === 'rate-limited') continue;
-      if (a.state === 'ok' || a.state === 'unknown' || !a.state) pick = a;
-    }
-    if (!pick) {
-      for (var j = 0; j < chain.length && !pick; j++) {
-        if (!hardOff(chain[j]) && chain[j].state !== 'rate-limited') { pick = chain[j]; soft = true; }
-      }
-    }
-    if (!pick) return { name: '', note: 'no account can serve right now (all out of quota or benched)' };
-    var prov = pick.provider === 'commandcode' ? 'Command Code' : (pick.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go');
-    return { name: pick.name, provider: prov, note: soft ? '(over the switch threshold)' : '' };
+    return null;
   }
 
   // liveRow renders one request line. The first row is the newest — it gets
@@ -2155,9 +2121,9 @@
       api.put('/api/routing', { rules: rules, preferred: v }).then(function () {
         return state.refresh();
       }).then(function () {
-        toast(v ? 'Preferred set' : 'Preferred cleared \u2014 auto', 'success');
+        toast(v ? accountName({ accountId: v }) + ' is used first' : 'Back to your order', 'success');
       }).catch(function (e) {
-        toast('Preferred failed: ' + ((e && e.data && e.data.error) || 'error'), 'error');
+        toast('Not saved: ' + ((e && e.data && e.data.error) || 'error'), 'error');
       });
     });
     var recheck = $('#dash-recheck');
@@ -5338,9 +5304,7 @@
   registerView('statistics', renderStatisticsView);
   registerView('sessions', renderSessionsView);
   registerView('accounts', renderAccountsView);
-  registerView('routing', renderRoutingView);
   registerView('settings', renderSettingsView);
-  registerView('models', renderModelsView);
   registerView('opencode-approve', renderApproveView);
 
   // ------------------------------------------------------------------
@@ -5962,7 +5926,7 @@
       }
     }
     if (preferredId && preferredId === a.id) {
-      chips += '<span class="chip chip-green chip-state">preferred</span>';
+      chips += '<span class="chip chip-green chip-state">used first</span>';
     }
     var st = accountStatus(a);
     if (st === 'rate-limited') chips += '<span class="chip chip-red chip-state">rate-limited</span>';
@@ -6899,7 +6863,6 @@
   }
 
   function fmtDateTime(iso) { return FMT.dateTime(iso); }
-  function fmtPad2(x) { return (x < 10 ? '0' : '') + x; }
 
   // openAddUserDialog: name + monthly budget → POST → one-time token dialog.
   function openAddUserDialog() {
@@ -7061,255 +7024,6 @@
   }
 
   // ------------------------------------------------------------------
-  // Routing (Phase 5): pin models to ordered account chains.
-  // ------------------------------------------------------------------
-  function renderRoutingView(d) {
-    var r = (d && d.routing) || {};
-    var rules = r.rules || [];
-    var paused = !!r.paused;
-    var wildcard = null;
-    var specific = [];
-    rules.forEach(function (rule) {
-      if (rule.model === '*') wildcard = rule;
-      else specific.push(rule);
-    });
-    specific.sort(function (a, b) { return a.model < b.model ? -1 : a.model > b.model ? 1 : 0; });
-
-    var html = '<div class="view-header">' +
-      '<div><h2>Model routing</h2><p class="view-sub">(pin models to account chains)</p></div>' +
-      '<div class="view-actions">' +
-      '<label class="pause-toggle" title="Pause / resume all routing">' +
-      '<span class="pause-label">' + (paused ? 'Paused' : 'Pause') + '</span>' +
-      '<span class="switch"><input type="checkbox" id="routing-pause"' + (paused ? ' checked' : '') + '><span class="track"></span></span>' +
-      '</label>' +
-      '<button class="btn btn-secondary" id="routing-refresh"><span>' + icon('refresh', 15) + '</span> Refresh catalog</button>' +
-      '<button class="btn btn-primary" id="routing-add"><span>' + icon('plus', 15) + '</span> Add rule</button>' +
-      '</div></div>';
-
-    if (!rules.length) {
-      html += '<div class="empty-state"><div class="empty-icon">' + icon('route', 28) + '</div>' +
-        '<h3>No routing rules</h3>' +
-        '<p>All models use the global account order. Add a rule to pin a model to an ordered chain.</p></div>';
-    } else {
-      html += '<div class="rule-list">';
-      html += ruleRow(wildcard || { model: '*', chain: [] }, true);
-      specific.forEach(function (rule) {
-        html += ruleRow(rule, false);
-      });
-      html += '</div>';
-    }
-    viewEl.innerHTML = html;
-    wireRoutingView(d);
-  }
-
-  function ruleRow(rule, isWildcard) {
-    var d = state.data;
-    var model = rule.model;
-    var protocol = isWildcard ? null : (((d && d.modelProtocols) || {})[model] || 'chat');
-    var protoCls = protocol === 'responses' ? 'proto-indigo' : protocol === 'messages' ? 'proto-amber' : 'proto-blueGrey';
-    var names = {};
-    ((d && d.accounts) || []).forEach(function (a) { names[a.id] = a.name; });
-    var chainLabel = rule.chain && rule.chain.length
-      ? rule.chain.map(function (id) { return names[id] || id; }).join(' \u2192 ')
-      : 'global account order';
-    // Show provider groups covering this model (group-managed pools).
-    var groups = state.groupsForModel ? state.groupsForModel(model) : [];
-    var groupLabel = groups.length
-      ? ' <span class="muted">\u00b7 groups: ' + groups.map(function (g) { return escapeHtml(g.name); }).join(', ') + '</span>'
-      : '';
-
-    return '<div class="rule-row" data-model="' + escapeHtml(model) + '">' +
-      '<span class="rule-icon">' + icon(isWildcard ? 'infinity' : 'route', 18) + '</span>' +
-      '<div class="rule-main">' +
-      '<div class="rule-title">' + escapeHtml(isWildcard ? '* (default)' : model) +
-      (protocol ? ' <span class="protocol-chip ' + protoCls + '">' + escapeHtml(protocol) + '</span>' : '') + '</div>' +
-      '<div class="rule-sub">' + escapeHtml(isWildcard ? 'Default chain: ' : 'Chain: ') + escapeHtml(chainLabel) + groupLabel + '</div>' +
-      '</div>' +
-      '<div class="ar-actions">' +
-      '<button class="icon-btn" data-action="edit" data-model="' + escapeHtml(model) + '" title="Edit rule">' + icon('edit', 16) + '</button>' +
-      '<button class="icon-btn" data-action="delete" data-model="' + escapeHtml(model) + '" title="Delete rule">' + icon('trash', 16) + '</button>' +
-      '</div></div>';
-  }
-
-  function wireRoutingView(d) {
-    var r = (d && d.routing) || {};
-
-    var pause = $('#routing-pause');
-    if (pause) pause.addEventListener('change', function () {
-      var target = pause.checked ? '/api/actions/pause' : '/api/actions/resume';
-      api.post(target).then(function () {
-        state.refreshQuiet();
-        toast(pause.checked ? 'Routing paused' : 'Routing resumed', 'success');
-      }).catch(function () {
-        toast('Pause toggle failed', 'error');
-        pause.checked = !pause.checked;
-      });
-    });
-
-    var refresh = $('#routing-refresh');
-    if (refresh) refresh.addEventListener('click', function () {
-      refresh.classList.add('is-loading');
-      refresh.disabled = true;
-      api.post('/api/actions/refresh-models').then(function (res) {
-        state.refreshQuiet();
-        toast(catalogRefreshSummary(res), 'success');
-      }).catch(function (err) {
-        toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-      }).finally(function () {
-        refresh.classList.remove('is-loading');
-        refresh.disabled = false;
-      });
-    });
-
-    var add = $('#routing-add');
-    if (add) add.addEventListener('click', function () { openRuleDialog(null, false, d); });
-
-    $$('.rule-row [data-action]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var model = btn.getAttribute('data-model');
-        var action = btn.getAttribute('data-action');
-        var rules = (d.routing && d.routing.rules) || [];
-        var rule = null;
-        rules.forEach(function (x) { if (x.model === model) rule = x; });
-        if (action === 'edit') openRuleDialog(rule, model === '*', d);
-        else if (action === 'delete') {
-          var next = rules.filter(function (x) { return x.model !== model; });
-          api.put('/api/routing', { rules: next, preferred: (d.routing && d.routing.preferred) || '' })
-            .then(function () {
-              state.refreshQuiet();
-              toast('Rule removed', 'success');
-            }).catch(function (err) {
-              toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-            });
-        }
-      });
-    });
-  }
-
-  // openRuleDialog: model dropdown (hidden for wildcard) + ordered chain of
-  // all accounts with checkboxes; Save disabled when the chain is empty.
-  function openRuleDialog(rule, isWildcard, d) {
-    d = d || state.data;
-    var models = (d && d.models) || [];
-    var accounts = (d && d.accounts) || [];
-    var rules = (d && d.routing && d.routing.rules) || [];
-    var preferred = (d && d.routing && d.routing.preferred) || '';
-    var editing = !!rule;
-
-    var st = {
-      model: rule ? rule.model : '',
-      chain: (rule && rule.chain) ? rule.chain.slice() : [],
-      included: {},
-      dirty: false
-    };
-    (rule && rule.chain || []).forEach(function (id) { st.included[id] = true; });
-
-    var holder = document.createElement('div');
-    holder.className = 'rule-dialog';
-    var dlg = openModal(isWildcard ? 'Default chain (*)' : (editing ? 'Edit rule' : 'Add rule'), holder, { width: '480px' });
-
-    function render() {
-      var html = '';
-      if (!isWildcard) {
-        html += '<div class="field"><label class="field-label">Model</label>' +
-          '<div class="select-wrap"><select class="field-select" id="rule-model">' +
-          '<option value="">Select a model\u2026</option>' +
-          models.map(function (m) {
-            return '<option value="' + escapeHtml(m) + '"' + (m === st.model ? ' selected' : '') + '>' + escapeHtml(m) + '</option>';
-          }).join('') + '</select></div></div>';
-      }
-      html += '<div class="field"><label class="field-label">Ordered chain (checked, top = preferred)</label>' +
-        '<div class="chain-list" id="chain-list">' +
-        accounts.map(function (a, i) {
-          var on = !!st.included[a.id];
-          return '<div class="chain-row' + (on ? ' checked' : '') + '" data-id="' + escapeHtml(a.id) + '">' +
-            '<label class="chain-check"><input type="checkbox" data-id="' + escapeHtml(a.id) + '"' + (on ? ' checked' : '') + '><span></span></label>' +
-            '<span class="chain-name">' + escapeHtml(a.name) + '</span>' +
-            '<span class="chain-actions">' +
-            '<button class="icon-btn chain-up" data-id="' + escapeHtml(a.id) + '" title="Move up">' + icon('chevron-up', 14) + '</button>' +
-            '<button class="icon-btn chain-down" data-id="' + escapeHtml(a.id) + '" title="Move down">' + icon('chevron-down', 14) + '</button>' +
-            '</span></div>';
-        }).join('') + '</div></div>';
-      holder.innerHTML = html;
-
-      var footer = document.createElement('div');
-      footer.className = 'modal-footer';
-      var cancel = document.createElement('button');
-      cancel.className = 'btn';
-      cancel.textContent = 'Cancel';
-      cancel.addEventListener('click', dlg.close);
-      footer.appendChild(cancel);
-      var save = document.createElement('button');
-      save.className = 'btn btn-primary';
-      save.textContent = 'Save';
-      save.disabled = st.chain.length === 0;
-      save.addEventListener('click', function () {
-        var model = isWildcard ? '*' : ($('#rule-model').value || st.model);
-        if (!model) { toast('Pick a model', 'error'); return; }
-        var next = rules.filter(function (x) { return x.model !== (editing ? rule.model : model); });
-        if (isWildcard) next = next.filter(function (x) { return x.model !== '*'; });
-        var specific = next.filter(function (x) { return x.model !== '*'; });
-        specific.push({ model: model, chain: st.chain });
-        specific.sort(function (a, b) { return a.model < b.model ? -1 : a.model > b.model ? 1 : 0; });
-        var wildcards = next.filter(function (x) { return x.model === '*'; });
-        if (isWildcard) wildcards = [{ model: '*', chain: st.chain }];
-        var full = specific.concat(wildcards);
-        api.put('/api/routing', { rules: full, preferred: preferred }).then(function () {
-          dlg.close();
-          state.refreshQuiet();
-          toast('Routing saved', 'success');
-        }).catch(function (err) {
-          toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-        });
-      });
-      footer.appendChild(save);
-
-      // Replace the previous footer (the chain list re-renders in place).
-      var oldFooter = $('.modal-footer', dlg.body);
-      if (oldFooter) oldFooter.remove();
-      dlg.body.appendChild(footer);
-
-      // Wire chain interactions.
-      $$('.chain-check input', holder).forEach(function (cb) {
-        cb.addEventListener('change', function () {
-          var id = cb.getAttribute('data-id');
-          st.included[id] = cb.checked;
-          if (cb.checked) {
-            if (st.chain.indexOf(id) < 0) st.chain.push(id);
-          } else {
-            st.chain = st.chain.filter(function (x) { return x !== id; });
-          }
-          render();
-        });
-      });
-      $$('.chain-up', holder).forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          moveChain(btn.getAttribute('data-id'), -1);
-        });
-      });
-      $$('.chain-down', holder).forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          moveChain(btn.getAttribute('data-id'), 1);
-        });
-      });
-    }
-
-    // moveChain reorders st.chain by one step (only among checked rows).
-    function moveChain(id, dir) {
-      var idx = st.chain.indexOf(id);
-      if (idx < 0) return;
-      var target = idx + dir;
-      if (target < 0 || target >= st.chain.length) return;
-      var tmp = st.chain[idx];
-      st.chain[idx] = st.chain[target];
-      st.chain[target] = tmp;
-      render();
-    }
-
-    render();
-  }
-
-  // ------------------------------------------------------------------
   // Settings (Phase 6): all sections save via PUT /api/settings with the
   // full current settings object (state.data.settings) as the base.
   // ------------------------------------------------------------------
@@ -7371,27 +7085,17 @@
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-globalvpn-country">' + vpnCountryOptions(gv.country || '') + '</select></div></div></div>' +
       '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-globalvpn-save">' + icon('check', 13) + ' Save VPN</button><span class="setting-sub ml-8" id="set-globalvpn-hint">' + (gvHasAuth ? 'Credentials saved' : 'Enter service credentials and enable') + '</span></div>');
 
-    // 2. Switching
-    var pct = Math.round((s.switchThreshold != null ? s.switchThreshold : 0.8) * 100);
-    html += settingsCard('Switching', 'refresh', '<div class="slider-row">' +
-      '<div class="slider-head"><span class="th-label">Switch threshold</span>' +
-      '<span class="th-value" id="set-threshold-val">' + pct + '%</span></div>' +
-      '<input type="range" class="range" id="set-threshold" min="0.50" max="1.00" step="0.01" ' +
-      'value="' + escapeHtml(String(s.switchThreshold != null ? s.switchThreshold : 0.8)) + '"></div>' +
-      '<div class="setting-note">An account is skipped once any quota window reaches this percentage.</div>' +
-      '<div class="setting-row mt-8">' +
+    // 2. Quota. The switch threshold and waiting for quota are on the Routing page.
+    html += settingsCard('Quota', 'refresh', '<div class="setting-row">' +
       '<div class="setting-label">Quota poll interval</div>' +
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-poll-interval">' +
       pollOptions(s.pollIntervalSec || 60) + '</select></div></div></div>' +
       '<div class="setting-row">' +
-      '<div class="setting-label">When all accounts are out of quota' +
-      '<span class="setting-sub">opencode\'s reply waits until the first account is back, shows when, and then continues by itself. Longer waits are answered at once with the reset time.</span></div>' +
-      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-quota-wait">' +
-      quotaWaitOptions(typeof s.quotaWaitHours === 'number' ? s.quotaWaitHours : 12) + '</select></div></div></div>' +
-      '<div class="setting-row">' +
       '<div class="setting-label">Refresh account quotas now</div>' +
       '<button class="btn btn-secondary btn-sm" id="set-recheck"><span>' + icon('bolt', 14) + '</span> Re-check quotas</button>' +
-      '</div>');
+      '</div>' +
+      '<div class="setting-row"><div class="setting-label">When to change accounts, and what to do when all are out of quota</div>' +
+      '<a class="routing-link" href="#/routing">Open Routing \u2192</a></div>');
 
     html += '<h3 class=\"set-group\" data-grp="advanced">Advanced</h3>';
     // 3. Startup
@@ -7627,7 +7331,7 @@
     discloseSections(viewEl, 'set', {
       'set:proxy': String(proxyPort),
       'set:global-vpn': onOff(gv.enabled),
-      'set:switching': pct + '%',
+      'set:quota': 'checked every ' + (s.pollIntervalSec || 60) + ' s',
       'set:startup': onOff(s.autostart),
       'set:notifications': onOff(s.notifications),
       'set:request-capture': onOff(s.captureBodies),
@@ -8425,23 +8129,6 @@
       });
     });
 
-    // --- switch threshold slider (save on release) ---
-    var slider = $('#set-threshold');
-    if (slider) {
-      var thVal = $('#set-threshold-val');
-      slider.addEventListener('input', function () {
-        var p = Math.round(parseFloat(slider.value) * 100);
-        slider.style.setProperty('--range-pct', ((parseFloat(slider.value) - 0.50) / 0.50 * 100) + '%');
-        if (thVal) thVal.textContent = p + '%';
-      });
-      slider.addEventListener('change', function () {
-        var v = parseFloat(slider.value);
-        if (isFinite(v)) saveSettings({ switchThreshold: v });
-      });
-      // set the initial fill
-      slider.style.setProperty('--range-pct', ((parseFloat(slider.value) - 0.50) / 0.50 * 100) + '%');
-    }
-
     // --- poll interval ---
     var shrinkSel = $('#set-shrink-images');
     if (shrinkSel) shrinkSel.addEventListener('change', function () {
@@ -8471,12 +8158,6 @@
     });
 
     // --- re-check quotas ---
-    var qwSel = $('#set-quota-wait');
-    if (qwSel) qwSel.addEventListener('change', function () {
-      var v = parseInt(qwSel.value, 10);
-      if (!isNaN(v)) saveSettings({ quotaWaitHours: v });
-    });
-
     var recheck = $('#set-recheck');
     if (recheck) recheck.addEventListener('click', function () {
       recheck.classList.add('is-loading');
@@ -9242,782 +8923,8 @@
   }
 
   // ------------------------------------------------------------------
-  // Models (Phase 6): Best Price | OpenCode Go | Command Code views.
+  // opencode: approve view, sign-in toast
   // ------------------------------------------------------------------
-  var modelsPane = 'best'; // 'best' | 'opencode' | 'commandcode' | 'opendesign'
-
-  var MODEL_DISPLAY_NAMES = {
-    'grok-4.5': 'Grok 4.5', 'gpt-5.6-luna': 'GPT 5.6 Luna', 'glm-5.3': 'GLM-5.3',
-    'glm-5.2': 'GLM-5.2', 'glm-5.1': 'GLM-5.1', 'glm-5': 'GLM-5',
-    'kimi-k3': 'Kimi K3', 'kimi-k2.7-code': 'Kimi K2.7 Code', 'kimi-k2.6': 'Kimi K2.6',
-    'kimi-k2.5': 'Kimi K2.5', 'deepseek-v4-pro': 'DeepSeek V4 Pro',
-    'deepseek-v4-flash': 'DeepSeek V4 Flash', 'deepseek-v4.1-flash': 'DeepSeek V4.1 Flash',
-    'glm-5.3-flash': 'GLM-5.3 Flash',
-    'mimo-v2.5': 'MiMo V2.5', 'mimo-v2.5-pro': 'MiMo V2.5 Pro', 'mimo-v2.6-pro': 'MiMo V2.6 Pro',
-    'minimax-m3': 'MiniMax M3',
-    'minimax-m2.7': 'MiniMax M2.7', 'minimax-m2.5': 'MiniMax M2.5',
-    'qwen3.8-max': 'Qwen3.8 Max', 'qwen3.7-max': 'Qwen3.7 Max',
-    'qwen3.7-plus': 'Qwen3.7 Plus', 'qwen3.6-plus': 'Qwen3.6 Plus', 'hy3': 'Hy3'
-  };
-
-  function modelDisplayName(model) {
-    return MODEL_DISPLAY_NAMES[model] || model;
-  }
-
-  // modelProtocol: the upstream protocol for a model id.
-  function modelProtocol(model) {
-    var d = state.data;
-    if (!d) return 'chat';
-    var mc = (d.modelCatalog || {})[model];
-    if (mc && mc.protocol) return mc.protocol;
-    return (d.modelProtocols && d.modelProtocols[model]) || 'chat';
-  }
-
-  // modelEndpoint: the docs catalog upstream endpoint for a model, or the
-  // protocol-derived default.
-  function modelEndpoint(model, protocol) {
-    var d = state.data;
-    var mc = d && d.modelCatalog && d.modelCatalog[model];
-    if (mc && mc.endpoint) return mc.endpoint;
-    var paths = { responses: '/v1/responses', chat: '/v1/chat/completions', messages: '/v1/messages' };
-    return 'https://opencode.ai/zen/go' + (paths[protocol] || paths.chat);
-  }
-
-  function modelSdkPackage(model) {
-    var d = state.data;
-    var mc = d && d.modelCatalog && d.modelCatalog[model];
-    return (mc && mc.sdkPackage) || null;
-  }
-
-  // openPriceFor: the OpenCode price row for a model id (docs first tier
-  // wins, then the flat table).
-  function openPriceFor(model) {
-    var d = state.data;
-    if (!d) return null;
-    var mc = d.modelCatalog && d.modelCatalog[model];
-    if (mc && mc.tiers && mc.tiers.length) {
-      var t = mc.tiers[0];
-      return { input: t.in, output: t.out, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, u: t.u };
-    }
-    return (d.prices && d.prices[model]) || null;
-  }
-
-  // ccEntryFor: the Command Code catalog entry for a slug.
-  function ccEntryFor(slug) {
-    var d = state.data;
-    var list = (d && d.commandCatalog) || [];
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].slug === slug) return list[i];
-    }
-    return null;
-  }
-
-  // ccPriceFor: the Command Code price as a {input,output,cacheRead,u} row
-  // (null when the model is unpriced, e.g. the free tier).
-  function ccPriceFor(slug) {
-    var e = ccEntryFor(slug);
-    if (!e || (e.input <= 0 && e.output <= 0)) return null;
-    return { input: e.input, output: e.output, cacheRead: e.cacheRead, cacheWrite: e.cacheWrite || 0, u: e.monthly };
-  }
-
-  // ccSlugForOpen: normalized-name match of an OpenCode id to a CC slug.
-  function ccSlugForOpen(openModel) {
-    var d = state.data;
-    var list = (d && d.commandCatalog) || [];
-    var target = state.normalizeModel(openModel);
-    for (var i = 0; i < list.length; i++) {
-      if (state.normalizeModel(list[i].slug) === target) return list[i].slug;
-    }
-    return null;
-  }
-
-  // openModelForCommand: normalized-name match of a CC slug to an OpenCode id.
-  function openModelForCommand(slug) {
-    var d = state.data;
-    var models = (d && d.models) || [];
-    var target = state.normalizeModel(slug);
-    for (var i = 0; i < models.length; i++) {
-      if (state.normalizeModel(models[i]) === target) return models[i];
-    }
-    return null;
-  }
-
-  // odEntryFor: the Open-Design catalog entry for a model id (normalized
-  // match, so "open-design/DeepSeek-V4.1 Flash" finds "deepseek-v4.1-flash").
-  function odEntryFor(id) {
-    var d = state.data;
-    var list = (d && d.openDesignModels) || [];
-    var target = state.normalizeModel(id);
-    for (var i = 0; i < list.length; i++) {
-      if (state.normalizeModel(list[i].id) === target) return list[i];
-    }
-    return null;
-  }
-
-  // odPriceFor: the Open-Design list price as a {input,output,cacheRead,u}
-  // row (null when GoProxy has no price for the model). Open-Design bills in
-  // credits, so there is no monthly dollar allowance (u = 0).
-  function odPriceFor(id) {
-    var e = odEntryFor(id);
-    if (!e || e.priceIn === null || e.priceIn === undefined) return null;
-    return { input: e.priceIn, output: e.priceOut, cacheRead: e.priceCacheRead, cacheWrite: 0, u: 0 };
-  }
-
-  // winnerFor picks the cheapest provider among the priced ones: lower
-  // input+output wins; a tie goes to the higher monthly allowance. Returns
-  // 'oc' | 'cc' | 'od' or null when nothing is priced.
-  function winnerFor(prices) {
-    var best = null;
-    var bestSum = Infinity;
-    var bestU = -1;
-    ['oc', 'cc', 'od'].forEach(function (p) {
-      var pr = prices[p];
-      if (!pr) return;
-      var sum = Number(pr.input) + Number(pr.output);
-      var u = Number(pr.u) || 0;
-      if (best === null || sum < bestSum - 0.001 || (Math.abs(sum - bestSum) <= 0.001 && u > bestU)) {
-        best = p;
-        bestSum = sum;
-        bestU = u;
-      }
-    });
-    return best;
-  }
-
-  // routingForModel: the routing rule for a model id (exact or normalized
-  // match, with the wildcard fallback) → {pinned, chainNames, wildcard}.
-  function routingForModel(model, d) {
-    d = d || state.data;
-    var rules = (d && d.routing && d.routing.rules) || [];
-    var names = {};
-    ((d && d.accounts) || []).forEach(function (a) { names[a.id] = a.name; });
-    var groups = state.groupsForModel ? state.groupsForModel(model) : [];
-    var wildcard = null;
-    var pinned = null;
-    var target = state.normalizeModel(model);
-    rules.forEach(function (r) {
-      if (r.model === '*') wildcard = r;
-      else if (r.model === model || state.normalizeModel(r.model) === target) pinned = r;
-    });
-    if (pinned && pinned.chain && pinned.chain.length) {
-      return {
-        pinned: true,
-        chain: pinned.chain.map(function (id) { return names[id] || id; }),
-        label: 'Pinned to: ' + pinned.chain.map(function (id) { return names[id] || id; }).join(', '),
-        wildcard: false,
-        groups: groups
-      };
-    }
-    if (groups.length) {
-      return {
-        pinned: false,
-        chain: [],
-        label: 'Provider group: ' + groups.map(function (g) { return g.name; }).join(', '),
-        wildcard: !!wildcard,
-        groups: groups
-      };
-    }
-    return {
-      pinned: false,
-      chain: [],
-      label: wildcard ? 'Global order (*)' : 'Global order',
-      wildcard: !!wildcard,
-      groups: []
-    };
-  }
-
-  // servingAccountFor: the account currently serving a model (first healthy
-  // candidate of a pinned chain; else the first healthy account of the
-  // provider groups covering the model; else preferred, else global order).
-  function servingAccountFor(model, d) {
-    d = d || state.data;
-    var rules = (d && d.routing && d.routing.rules) || [];
-    var pinned = null;
-    var target = state.normalizeModel(model);
-    rules.forEach(function (r) {
-      if (r.model !== '*' && (r.model === model || state.normalizeModel(r.model) === target)) pinned = r;
-    });
-    var healthy = function (id) {
-      var a = state.accountById(id);
-      return a && a.enabled && !a.invalid && a.state !== 'rate-limited';
-    };
-    if (pinned && pinned.chain && pinned.chain.length) {
-      for (var i = 0; i < pinned.chain.length; i++) {
-        if (healthy(pinned.chain[i])) {
-          var ac = state.accountById(pinned.chain[i]);
-          return ac ? (ac.name || ac.id) : pinned.chain[i];
-        }
-      }
-      var first = state.accountById(pinned.chain[0]);
-      return first ? (first.name || first.id) : pinned.chain[0];
-    }
-    // Provider groups: the first healthy member of the first matching group.
-    var groups = state.groupsForModel ? state.groupsForModel(model) : [];
-    for (var g = 0; g < groups.length; g++) {
-      var members = (groups[g].accounts || []);
-      for (var k = 0; k < members.length; k++) {
-        if (healthy(members[k])) {
-          var ga = state.accountById(members[k]);
-          return ga ? (ga.name || ga.id) : members[k];
-        }
-      }
-    }
-    var pref = d && d.routing && d.routing.preferred;
-    if (pref) {
-      var p = state.accountById(pref);
-      if (p) return p.name || p.id;
-    }
-    var order = (d && d.routing && d.routing.order) || [];
-    for (var j = 0; j < order.length; j++) {
-      var a2 = state.accountById(order[j]);
-      if (a2) return a2.name || a2.id;
-    }
-    return null;
-  }
-
-  // configHintFor: the "How to configure" column text.
-  function configHintFor(model, d) {
-    var r = routingForModel(model, d);
-    if (r.pinned) return 'pinned \u2192 ' + r.chain.join(', ');
-    return r.label === 'Global order (*)' ? 'global order (*)' : 'global order';
-  }
-
-  // fmtPrice: $2.00 / $15 / $0.0028 / — (zero or missing).
-  function fmtPrice(v) {
-    var x = Number(v);
-    if (!isFinite(x) || x <= 0) return '\u2014';
-    if (x % 1 === 0 && x < 100) return '$' + x;
-    if (x < 0.01) return '$' + x;
-    return '$' + x.toFixed(2);
-  }
-
-  // PROV_NAME / PROV_TAG: the three providers shown on the Models page.
-  var PROV_NAME = { oc: 'OpenCode Go', cc: 'Command Code', od: 'Open-Design' };
-  var PROV_TAG = { oc: 'OC', cc: 'CC', od: 'OD' };
-
-  // noPriceHtml / notOfferedHtml: the muted placeholders that replace a bare
-  // dash, each with a tooltip saying why the cell is empty.
-  function noPriceHtml(why) {
-    return '<span class="np" title="' + escapeHtml(why || 'No price for this model') + '">no price</span>';
-  }
-  function notOfferedHtml(prov) {
-    return '<span class="np" title="' + escapeHtml(prov + ' does not offer this model') + '">not offered</span>';
-  }
-
-  // priceHtml renders one per-1M value, or the "no price" placeholder.
-  function priceHtml(v, why) {
-    var x = Number(v);
-    if (!isFinite(x) || x <= 0) return noPriceHtml(why);
-    return escapeHtml(fmtPrice(x));
-  }
-
-  // hasODAccount: whether any open-design account is configured.
-  function hasODAccount(d) {
-    return ((d && d.accounts) || []).some(function (a) { return a.provider === 'open-design'; });
-  }
-
-  // providerGroups joins the three catalogs by normalized model name. Each
-  // group holds the OpenCode id, the Command Code slug and the Open-Design id
-  // (each null when that provider does not serve the model).
-  function providerGroups(d) {
-    var groups = {};
-    var order = [];
-    function slot(k) {
-      if (!groups[k]) {
-        groups[k] = { key: k, oc: null, cc: null, od: null };
-        order.push(k);
-      }
-      return groups[k];
-    }
-    ((d && d.models) || []).forEach(function (m) {
-      var g = slot(state.normalizeModel(m));
-      if (!g.oc) g.oc = m;
-    });
-    ((d && d.commandCatalog) || []).forEach(function (e) {
-      if (!e || !e.slug) return;
-      var g = slot(state.normalizeModel(e.slug));
-      if (!g.cc) g.cc = e.slug;
-    });
-    ((d && d.openDesignModels) || []).forEach(function (e) {
-      if (!e || !e.id) return;
-      // Open-Design build suffixes (deepseek-v4.1-flash-1214) are the same
-      // model GoProxy serves for the plain id, so they join its row.
-      var g = slot(state.normalizeModel(e.id.replace(/-\d{4}$/, '')));
-      if (!g.od) g.od = e.id;
-    });
-    return order.map(function (k) { return groups[k]; });
-  }
-
-  // groupCount is how many providers serve a group.
-  function groupCount(g) {
-    return (g.oc ? 1 : 0) + (g.cc ? 1 : 0) + (g.od ? 1 : 0);
-  }
-
-  // rowFromGroup turns a provider group into one table row: the member
-  // prices, the winner (Best Price) and the id used for the detail dialog.
-  function rowFromGroup(g) {
-    var members = {
-      oc: g.oc ? { id: g.oc, price: openPriceFor(g.oc) } : null,
-      cc: g.cc ? { slug: g.cc, price: ccPriceFor(g.cc), entry: ccEntryFor(g.cc) } : null,
-      od: g.od ? { id: g.od, price: odPriceFor(g.od), entry: odEntryFor(g.od) } : null
-    };
-    var prices = {
-      oc: members.oc && members.oc.price,
-      cc: members.cc && members.cc.price,
-      od: members.od && members.od.price
-    };
-    return {
-      key: g.key,
-      model: g.oc || g.cc || g.od,
-      members: members,
-      shared: groupCount(g) >= 2,
-      winner: winnerFor(prices),
-      anyPrice: !!(prices.oc || prices.cc || prices.od)
-    };
-  }
-
-  // buildModelRows assembles the sorted rows for the active pane. Rows on
-  // two or more providers come first, then single-provider rows.
-  function buildModelRows(d) {
-    d = d || state.data;
-    var groups = providerGroups(d);
-    var byKey = function (a, b) { return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0); };
-    var shared = groups.filter(function (g) { return groupCount(g) >= 2; }).sort(byKey);
-    var single = groups.filter(function (g) { return groupCount(g) === 1; }).sort(byKey);
-    var ordered = shared.concat(single);
-
-    var pick = function (prov) {
-      return ordered.filter(function (g) { return g[prov]; }).map(rowFromGroup);
-    };
-    if (modelsPane === 'opencode') return pick('oc');
-    if (modelsPane === 'commandcode') return pick('cc');
-    if (modelsPane === 'opendesign') {
-      return groups.filter(function (g) { return g.od; }).sort(byKey).map(rowFromGroup);
-    }
-    // Best Price: shared rows (with at least one price), then single-provider
-    // rows grouped OC, CC, OD.
-    var out = shared.map(rowFromGroup).filter(function (r) { return r.anyPrice; });
-    ['oc', 'cc', 'od'].forEach(function (prov) {
-      single.filter(function (g) { return g[prov]; }).forEach(function (g) {
-        out.push(rowFromGroup(g));
-      });
-    });
-    return out;
-  }
-
-  // rowName is the display name of a row (OpenCode docs name first).
-  function rowName(row) {
-    var mem = row.members;
-    if (mem.oc && mem.oc.id && modelCatalogName(mem.oc.id)) return modelCatalogName(mem.oc.id);
-    if (mem.cc && mem.cc.entry && mem.cc.entry.name) return mem.cc.entry.name;
-    if (mem.od && mem.od.entry && mem.od.entry.name) return mem.od.entry.name;
-    if (mem.oc) return modelDisplayName(mem.oc.id);
-    if (mem.cc) return modelDisplayName(state.bareModel(mem.cc.slug));
-    return mem.od ? mem.od.id : row.model;
-  }
-
-  function modelCatalogName(id) {
-    var d = state.data;
-    var mc = d && d.modelCatalog && d.modelCatalog[id];
-    return (mc && mc.displayName) || '';
-  }
-
-  // rowFacts renders the context / vision / tier chips of a row.
-  function rowFacts(row) {
-    var mem = row.members;
-    var mc = mem.oc && state.data && state.data.modelCatalog ? state.data.modelCatalog[mem.oc.id] : null;
-    var ctx = (mc && mc.contextWindow) || (mem.cc && mem.cc.entry && mem.cc.entry.contextWindow) ||
-      (mem.od && mem.od.entry && mem.od.entry.contextWindow) || 0;
-    var vision = (mc && mc.vision) || (mem.cc && mem.cc.entry && mem.cc.entry.vision) || false;
-    var html = '';
-    if (ctx) html += '<span class="tier-chip chip-muted">' + escapeHtml(fmtCtx(ctx)) + ' ctx</span>';
-    if (vision) html += '<span class="tier-chip chip-muted">vision</span>';
-    return html;
-  }
-
-  // metricHtml renders one provider's value for a metric key (input, output,
-  // cacheRead, or u = monthly allowance). Open-Design shows its credit
-  // multiplier in the monthly column.
-  function metricHtml(prov, mem, metric) {
-    if (prov === 'od' && metric === 'u') {
-      var e = mem.entry;
-      var mult = e ? e.multiplier : 1;
-      return '<span title="Share of the list price that counts against your Open-Design plan">×' + escapeHtml(String(mult)) + ' credits</span>';
-    }
-    var why = prov === 'od' ? 'GoProxy has no price for this model yet' : 'No public price for this model';
-    if (!mem.price) return noPriceHtml(why);
-    return priceHtml(mem.price[metric], why);
-  }
-
-  // multiCell renders the stacked per-provider values of a Best Price cell:
-  // the winner is bold, losers struck through, absent providers "not offered".
-  function multiCell(row, metric) {
-    var lines = '';
-    ['oc', 'cc', 'od'].forEach(function (prov) {
-      var mem = row.members[prov];
-      if (!mem && !row.shared) return;
-      var cls;
-      var val;
-      if (!mem) {
-        cls = 'dp-none';
-        val = notOfferedHtml(PROV_NAME[prov]);
-      } else {
-        var priced = prov === 'od' && metric === 'u' ? true : !!mem.price;
-        cls = !priced ? 'dp-none' : (row.winner === prov ? 'dp-win' : 'dp-lose');
-        val = metricHtml(prov, mem, metric);
-      }
-      lines += '<span class="dp-row ' + cls + '"><span class="dp-tag ' + prov + '">' + PROV_TAG[prov] + '</span>' + val + '</span>';
-    });
-    return '<div class="dual-price">' + lines + '</div>';
-  }
-
-  // singleCell renders a single-provider value with an optional peak sub-line.
-  function singleCell(valHtml, peak) {
-    var peakLine = (peak > 0) ? '<span class="sp-peak">peak ' + escapeHtml(fmtPrice(peak)) + '</span>' : '';
-    return '<div class="single-price"><span class="sp-val">' + valHtml + '</span>' + peakLine + '</div>';
-  }
-
-  // Models search text and legend state (phones). modelsQuery filters the
-  // rows by name and id; it survives redraws.
-  var modelsQuery = '';
-  var modelsLegendOpen = false;
-
-  // modelsFilter keeps the rows whose name or id contains the search text
-  // (phones only: the search field is hidden on desktop).
-  function modelsFilter(rows) {
-    var q = isPhone() ? modelsQuery.trim().toLowerCase() : '';
-    if (!q) return rows;
-    return rows.filter(function (row) {
-      var mem = row.members;
-      var hay = [rowName(row), row.model, mem.oc && mem.oc.id, mem.cc && mem.cc.slug, mem.od && mem.od.id]
-        .filter(Boolean).join(' ').toLowerCase();
-      return hay.indexOf(q) >= 0;
-    });
-  }
-
-  // modelsBodyHTML is the list under the header for the active pane: the
-  // table (cards on phones), or the empty states.
-  function modelsBodyHTML(d) {
-    var all = buildModelRows(d);
-    var rows = modelsFilter(all);
-    var noMatch = '<div class="empty-state"><h3>No model matches “' + escapeHtml(modelsQuery.trim()) + '”</h3></div>';
-    if (modelsPane === 'opendesign') {
-      return openDesignPaneHtml(d, all, rows, noMatch);
-    }
-    if (!all.length) {
-      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
-        '<h3>No models in the catalog yet</h3>' +
-        '<p>Refresh the catalog to load model pricing data.</p></div>';
-    }
-    if (!rows.length) return noMatch;
-    var html = '<div class="price-table-wrap"><table class="price-table m-cards">' +
-      '<thead><tr>' +
-      '<th>Model</th>' +
-      '<th class="num">Input $/1M</th>' +
-      '<th class="num">Output $/1M</th>' +
-      '<th class="num">Cache $/1M</th>' +
-      '<th class="num">Monthly</th>' +
-      '<th>Routing</th>' +
-      '<th class="oc-col">Show in opencode</th>' +
-      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th>' +
-      '</tr></thead><tbody>';
-    rows.forEach(function (row) {
-      html += modelRowHtml(row, d);
-    });
-    return html + '</tbody></table></div>';
-  }
-
-  // renderModelsView: the Models tab with the four-view toggle.
-  function renderModelsView(d) {
-    var rows = buildModelRows(d);
-    var paneSub = {
-      best: 'cheapest per model across OpenCode Go, Command Code and Open-Design',
-      opencode: 'opencode.ai/zen/go pricing',
-      commandcode: 'api.commandcode.ai GOAT pricing',
-      opendesign: 'Open-Design models on your Go plan (credit multipliers)'
-    };
-    var paneNames = [['best', 'Best Price'], ['opencode', 'OpenCode Go'], ['commandcode', 'Command Code'], ['opendesign', 'Open-Design']];
-
-    var html = '<div class="view-header">' +
-      '<div><h2>Models &amp; pricing · ' + rows.length + ' models</h2>' +
-      '<p class="view-sub">' + escapeHtml(paneSub[modelsPane] || '') + '</p></div>' +
-      '<div class="view-actions">' +
-      '<button class="btn btn-secondary" id="models-refresh"><span>' + icon('refresh', 15) + '</span> Refresh catalog</button>' +
-      '</div></div>' +
-      '<div class="pane-toggle models-seg" data-role="models-pane">' +
-      '<button class="pane-btn' + (modelsPane === 'best' ? ' active' : '') + '" data-pane="best">Best Price</button>' +
-      '<button class="pane-btn' + (modelsPane === 'opencode' ? ' active' : '') + '" data-pane="opencode">OpenCode Go</button>' +
-      '<button class="pane-btn' + (modelsPane === 'commandcode' ? ' active' : '') + '" data-pane="commandcode">Command Code</button>' +
-      '<button class="pane-btn' + (modelsPane === 'opendesign' ? ' active' : '') + '" data-pane="opendesign">Open-Design</button>' +
-      '</div>' +
-      '<label class="m-pane-label"><span class="sr-only">Price list</span>' +
-      '<select class="field-select m-pane-select" id="models-pane-select">' + paneNames.map(function (p) {
-        return '<option value="' + p[0] + '"' + (modelsPane === p[0] ? ' selected' : '') + '>' + escapeHtml(p[1]) + '</option>';
-      }).join('') + '</select></label>' +
-      '<label class="m-search"><span class="sr-only">Search models</span>' +
-      '<input type="search" class="field-input" id="models-search" placeholder="Search models by name or id" ' +
-      'autocomplete="off" value="' + escapeHtml(modelsQuery) + '"></label>' +
-      '<button type="button" class="m-legend-toggle" id="models-legend-toggle" aria-expanded="' + (modelsLegendOpen ? 'true' : 'false') +
-      '" aria-controls="models-legend">What do the prices mean?</button>' +
-      '<p class="models-legend muted' + (modelsLegendOpen ? ' is-open' : '') + '" id="models-legend">' +
-      '<span class="dp-tag oc">OC</span> OpenCode Go · ' +
-      '<span class="dp-tag cc">CC</span> Command Code · <span class="dp-tag od">OD</span> Open-Design · ' +
-      'prices are USD per 1M tokens · <span class="np">not offered</span> = that provider does not serve the model · ' +
-      '<span class="np">no price</span> = served but not priced yet</p>' +
-      '<div id="models-body">' + modelsBodyHTML(d) + '</div>';
-    viewEl.innerHTML = html;
-    wireModelsView(d);
-  }
-
-  // openDesignPaneHtml renders the Open-Design tab: the Coding Plan models
-  // with their Go-plan membership, credit multiplier and GoProxy's list price.
-  function openDesignPaneHtml(d, all, rows, noMatch) {
-    if (!hasODAccount(d)) {
-      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
-        '<h3>No Open-Design account yet</h3>' +
-        '<p>Add an Open-Design account in Accounts to see the models your Go plan includes here.</p></div>';
-    }
-    if (!all.length) {
-      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
-        '<h3>Open-Design catalog not loaded</h3>' +
-        '<p>The model list is fetched from Open-Design hourly. Refresh the catalog to load it now.</p></div>';
-    }
-    if (!rows.length) return noMatch;
-    var html = '<div class="price-table-wrap"><table class="price-table m-cards">' +
-      '<thead><tr>' +
-      '<th>Model</th>' +
-      '<th class="num">Input $/1M</th>' +
-      '<th class="num">Output $/1M</th>' +
-      '<th class="num">Cache $/1M</th>' +
-      '<th class="num" title="Share of the list price that counts against your plan">Plan share</th>' +
-      '<th class="oc-col">Show in opencode</th>' +
-      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th>' +
-      '</tr></thead><tbody>';
-    rows.forEach(function (row) {
-      var e = row.members.od.entry || {};
-      var p = row.members.od.price;
-      var odName = e.name || row.members.od.id;
-      var plan = e.inGoPlan
-        ? '<span class="tier-chip plan-badge">In your Go plan</span>'
-        : '<span class="tier-chip chip-muted" title="Not in the Coding Plan list">not in Go plan</span>';
-      var mult = '×' + (e.multiplier || 1);
-      var why = 'GoProxy has no price for this model yet';
-      var cell = function (k) { return p ? priceHtml(p[k], why) : noPriceHtml(why); };
-      var key = 'md|od|' + row.key;
-      html += '<tr class="od-row m-card' + cardOpenClass(key) + '">' +
-        '<td class="m-title"><div class="pm-cell"><div><div class="pm-name">' + escapeHtml(odName) + '</div>' +
-        '<div class="pm-id">' + escapeHtml(row.members.od.id) + '</div></div>' +
-        '<div class="pm-chips">' + plan + rowFacts(row) + '</div></div></td>' +
-        '<td class="num" data-label="Input $/1M" data-prio="1">' + cell('input') + '</td>' +
-        '<td class="num" data-label="Output $/1M" data-prio="2">' + cell('output') + '</td>' +
-        '<td class="num" data-label="Cache $/1M" data-prio="3">' + cell('cacheRead') + '</td>' +
-        '<td class="num" data-label="Plan share" data-prio="more">' + escapeHtml(mult) + '</td>' +
-        ocCellHtml(row) + cardToggleCell(key) +
-        '</tr>';
-    });
-    html += '</tbody></table></div>';
-    return html;
-  }
-
-  // modelRowHtml renders one table row for the active pane.
-  function modelRowHtml(row, d) {
-    var d2 = d || state.data;
-    var mem = row.members;
-    var isBest = modelsPane === 'best';
-    var isCc = modelsPane === 'commandcode';
-    // The detail dialog is OpenCode/Command Code only: the id it receives
-    // follows the pane (a Command Code pane passes the slug).
-    var clickable = modelsPane !== 'opendesign' && !!(mem.oc || mem.cc);
-    var rowModel = isCc ? mem.cc.slug : (modelsPane === 'opencode' ? mem.oc.id : row.model);
-    var hintModel = isCc ? mem.cc.slug : (mem.oc ? mem.oc.id : row.model);
-    var hasPrice = isBest ? row.anyPrice : !!(isCc ? (mem.cc && mem.cc.price) : (mem.oc && mem.oc.price));
-    var hint = configHintFor(hintModel, d2);
-
-    var badge = '';
-    if (isBest && row.shared && row.winner) {
-      badge = '<span class="winner-' + row.winner + '">' + PROV_TAG[row.winner] + '</span>';
-    }
-    var tierCount = (mem.oc && d2.modelCatalog && d2.modelCatalog[mem.oc.id])
-      ? (d2.modelCatalog[mem.oc.id].tiers || []).length : 0;
-    var tiersChip = (tierCount > 1) ? '<span class="tier-chip">' + tierCount + ' tiers</span>' : '';
-
-    var cardKey = 'md|' + modelsPane + '|' + row.key;
-    var html = '<tr class="m-card' + cardOpenClass(cardKey) + '"' + (clickable ? ' data-model="' + escapeHtml(rowModel) + '" data-pane="' + modelsPane + '"' : '') + '>' +
-      '<td class="m-title"><div class="pm-cell">' +
-      '<div><div class="pm-name">' + escapeHtml(rowName(row)) + '</div>' +
-      '<div class="pm-id">' + escapeHtml(row.model) + '</div></div>' +
-      badge + tiersChip + rowFacts(row) + '</div></td>';
-
-    var priceCols = { input: 'Input $/1M', output: 'Output $/1M', cacheRead: 'Cache $/1M' };
-    ['input', 'output', 'cacheRead'].forEach(function (key, i) {
-      var attr = ' data-label="' + priceCols[key] + '" data-prio="' + (i + 1) + '"';
-      if (isBest) {
-        html += '<td class="num"' + attr + '>' + multiCell(row, key) + '</td>';
-      } else if (isCc) {
-        var peak = key === 'input' ? (mem.cc.entry && mem.cc.entry.peakInput || 0)
-          : key === 'output' ? (mem.cc.entry && mem.cc.entry.peakOutput || 0) : 0;
-        var why = 'No public price for this model';
-        var v = mem.cc.price ? priceHtml(mem.cc.price[key], why) : noPriceHtml(why);
-        html += '<td class="num"' + attr + '>' + singleCell(v, peak) + '</td>';
-      } else {
-        var ov = mem.oc.price ? priceHtml(mem.oc.price[key], 'No public price for this model') : noPriceHtml('No public price for this model');
-        html += '<td class="num"' + attr + '>' + ov + '</td>';
-      }
-    });
-
-    if (isBest) {
-      html += '<td class="num" data-label="Monthly" data-prio="more">' + multiCell(row, 'u') + '</td>';
-    } else if (isCc) {
-      var mv = (mem.cc.entry && mem.cc.entry.monthly) || 0;
-      html += '<td class="num" data-label="Monthly" data-prio="more">' + (mv > 0 ? escapeHtml(fmtPrice(mv)) : noPriceHtml('No monthly allowance')) + '</td>';
-    } else {
-      var uv = (mem.oc.price && mem.oc.price.u) || 0;
-      html += '<td class="num" data-label="Monthly" data-prio="more">' + (uv > 0 ? escapeHtml(fmtPrice(uv)) : noPriceHtml('No monthly allowance')) + '</td>';
-    }
-
-    var hintText = hasPrice ? hint : hint + ' · no public pricing';
-    html += '<td class="hint-cell" data-label="Routing" data-prio="more">' + escapeHtml(hintText) + '</td>';
-    html += ocCellHtml(row) + cardToggleCell(cardKey);
-    html += '</tr>';
-    return html;
-  }
-
-  // wireModelsView binds the pane toggle, the phone pane select and search,
-  // the refresh button and the row clicks.
-  function wireModelsView(d) {
-    $$('.pane-toggle[data-role="models-pane"] .pane-btn').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        modelsPane = btn.getAttribute('data-pane');
-        renderView();
-      });
-    });
-    var paneSel = $('#models-pane-select');
-    if (paneSel) paneSel.addEventListener('change', function () {
-      modelsPane = paneSel.value;
-      renderView();
-    });
-    var search = $('#models-search');
-    if (search) search.addEventListener('input', function () {
-      modelsQuery = search.value;
-      var body = $('#models-body');
-      if (body) body.innerHTML = modelsBodyHTML(d || state.data);
-      wireModelRows();
-    });
-    var legendBtn = $('#models-legend-toggle');
-    if (legendBtn) legendBtn.addEventListener('click', function () {
-      modelsLegendOpen = !modelsLegendOpen;
-      legendBtn.setAttribute('aria-expanded', modelsLegendOpen ? 'true' : 'false');
-      var lg = $('#models-legend');
-      if (lg) lg.classList.toggle('is-open', modelsLegendOpen);
-    });
-
-    var refresh = $('#models-refresh');
-    if (refresh) refresh.addEventListener('click', function () {
-      refresh.classList.add('is-loading');
-      refresh.disabled = true;
-      api.post('/api/actions/refresh-models').then(function (res) {
-        var summary = catalogRefreshSummary(res);
-        return state.refresh().then(function () { toast(summary, 'success'); });
-      }).catch(function (err) {
-        toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-      }).finally(function () {
-        refresh.classList.remove('is-loading');
-        refresh.disabled = false;
-      });
-    });
-
-    wireModelRows();
-  }
-
-  // wireModelRows binds the row clicks (detail dialog) and the Show-in-opencode
-  // boxes of the list. Called again after the list is redrawn by a search.
-  function wireModelRows() {
-    $$('#view .price-table tbody tr[data-model]').forEach(function (row) {
-      row.addEventListener('click', function () {
-        openModelDetail(row.getAttribute('data-model'), row.getAttribute('data-pane'));
-      });
-    });
-
-    // The Show-in-opencode cell never opens the model detail dialog.
-    $$('#view .oc-col').forEach(function (cell) {
-      cell.addEventListener('click', function (e) { e.stopPropagation(); });
-    });
-    $$('#view .oc-toggle').forEach(function (box) {
-      box.addEventListener('change', function () {
-        toggleOcModels(JSON.parse(box.getAttribute('data-ids') || '[]'), box.checked);
-      });
-    });
-  }
-
-  // ------------------------------------------------------------------
-  // opencode: Show in opencode, approve view, sign-in toast
-  // ------------------------------------------------------------------
-  // ocRowIds: the ids opencode would see for a Models row: the OpenCode id, the
-  // Command Code id (commandcode/<slug>) and the Open-Design id (open-design/<id>).
-  function ocRowIds(row) {
-    var m = row.members;
-    var ids = [];
-    if (m.oc) ids.push(m.oc.id);
-    if (m.cc) ids.push('commandcode/' + m.cc.slug);
-    if (m.od) ids.push('open-design/' + m.od.id);
-    return ids;
-  }
-
-  // ocAllIds: every id opencode could be offered, in catalog order.
-  function ocAllIds() {
-    var d = state.data || {};
-    var ids = [];
-    (d.models || []).forEach(function (m) { if (String(m).indexOf('embed') < 0) ids.push(m); });
-    (d.commandCatalog || []).forEach(function (e) { if (e && e.slug) ids.push('commandcode/' + e.slug); });
-    (d.openDesignModels || []).forEach(function (e) { if (e && e.id) ids.push('open-design/' + e.id); });
-    return ids;
-  }
-
-  // ocShown: whether opencode is offered this id. Until the owner first chooses
-  // (modelsSet false) every model is offered.
-  function ocShown(id) {
-    var oc = state.opencode || {};
-    if (!oc.modelsSet) return true;
-    return (oc.models || []).indexOf(id) >= 0;
-  }
-
-  function ocCellHtml(row) {
-    var ids = ocRowIds(row);
-    var on = ids.length > 0 && ids.every(ocShown);
-    return '<td class="num oc-col" data-label="Show in opencode" data-prio="more"><label class="oc-check"><input type="checkbox" class="oc-toggle"' +
-      (on ? ' checked' : '') + ' data-ids="' + escapeHtml(JSON.stringify(ids)) +
-      '" aria-label="Show in opencode"></label></td>';
-  }
-
-  // toggleOcModels saves the Show-in-opencode list. The first change writes the
-  // full list of offered ids with modelsSet true.
-  function toggleOcModels(ids, on) {
-    var oc = state.opencode || {};
-    var current = ocAllIds().filter(ocShown);
-    var next;
-    if (on) {
-      next = current.concat(ids.filter(function (i) { return current.indexOf(i) < 0; }));
-    } else {
-      next = current.filter(function (i) { return ids.indexOf(i) < 0; });
-    }
-    api.put('/api/settings', {
-      opencode: {
-        publicURL: oc.publicURL || '',
-        providerID: oc.providerID || '',
-        workspaceName: oc.workspaceName || '',
-        models: next,
-        modelsSet: true
-      }
-    }).then(function () {
-      return state.refresh();
-    }).then(function () {
-      toast('Saved', 'success');
-    }).catch(function (err) {
-      toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-      state.refreshQuiet();
-    });
-  }
-
   // wireOpencodeCard binds the Settings → opencode card: save, the by-hand
   // command (with Copy) and the pending sign-in count.
   function wireOpencodeCard(saveSettings) {
@@ -10199,203 +9106,6 @@
     return String(n);
   }
 
-  // openModelDetail renders the model detail dialog: one tab per provider when
-  // the model exists on both sides (their configuration differs), each tab a
-  // complete property sheet — scoped id, protocol, input context, max output,
-  // vision, pricing, routing and copyable configuration (WEB_UI_SPEC §6.6).
-  function openModelDetail(model, pane) {
-    var d = state.data || {};
-    var proxyPort = (d.settings && d.settings.proxyPort) || 4880;
-    var isCcPane = pane === 'commandcode';
-
-    var entry = ccEntryFor(model);
-    var ocCandidate = (d.modelCatalog && d.modelCatalog[model]) ? model : null;
-    var ocId = null;
-    var ccSlug = null;
-    if (isCcPane) {
-      ccSlug = entry ? entry.slug : null;
-      ocId = openModelForCommand(model) || ocCandidate;
-    } else {
-      ocId = ocCandidate || openModelForCommand(model) || model;
-      ccSlug = ccSlugForOpen(model) || (entry ? entry.slug : null);
-    }
-    var ocInfo = (ocId && d.modelCatalog) ? d.modelCatalog[ocId] : null;
-    var hasCc = !!ccSlug;
-    var hasOc = !!ocId && (!!ocInfo || !hasCc);
-    if (!hasCc && !hasOc) { ocId = model; hasOc = true; }
-
-    var displayName = (entry && entry.name) || (ocInfo && ocInfo.displayName) ||
-      modelDisplayName(ocId || model) || model;
-
-    var tokenSet = !!(d.settings && d.settings.proxyTokenSet);
-    var openaiBase = 'http://127.0.0.1:' + proxyPort + '/v1';
-    var authText = tokenSet ? 'Bearer <your proxy token>' : 'Bearer any-value (no proxy token set)';
-    var copyBtn = function (text) {
-      return '<button class="btn btn-ghost btn-sm dl-copy-btn" type="button" data-copy-text="' +
-        escapeHtml(text) + '">' + icon('copy', 12) + ' Copy</button>';
-    };
-    var blockBtn = '<button class="btn btn-ghost btn-sm dl-copy-btn" type="button">' +
-      icon('copy', 12) + ' Copy</button>';
-
-    // paneHtml builds the complete property sheet for one provider.
-    function paneHtml(kind) {
-      var isCc = kind === 'cc';
-      var scopedId = isCc ? ('commandcode/' + ccSlug) : ('opencode-go/' + ocId);
-      var providerKey = isCc ? 'commandcode' : 'opencode-go';
-      var proto = isCc ? 'chat' : modelProtocol(ocId);
-      var endpointPath = proto === 'responses' ? 'responses' : proto === 'messages' ? 'messages' : 'chat/completions';
-      var upstream = isCc
-        ? 'https://api.commandcode.ai/alpha/generate'
-        : (modelEndpoint(ocId, proto) || '\u2014');
-      var ctx = isCc ? (entry && entry.contextWindow) : (ocInfo && ocInfo.contextWindow);
-      var vision = isCc ? !!(entry && entry.vision) : !!(ocInfo && ocInfo.vision);
-      var maxOut = isCc ? (entry && entry.maxOutput) : 0;
-      var sdk = isCc ? null : modelSdkPackage(ocId);
-      var routing = routingForModel(scopedId, d);
-      var serving = servingAccountFor(scopedId, d);
-      var price = isCc ? ccPriceFor(ccSlug) : openPriceFor(ocId);
-      var tiers = isCc ? [] : ((ocInfo && ocInfo.tiers) || []);
-
-      var p = '';
-      // Properties: ids, protocol, limits and vision in one place.
-      p += '<div class="dl-section"><div class="dl-section-label">Properties</div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Provider</span><span class="dl-value">' +
-        (isCc ? 'Command Code' : 'OpenCode Go') + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Model id</span>' +
-        '<span class="dl-value mono">' + escapeHtml(scopedId) + ' ' + copyBtn(scopedId) + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Protocol</span><span class="dl-value">' +
-        escapeHtml(proto) + (sdk ? ' <span class="tier-chip chip-muted">' + escapeHtml(sdk) + '</span>' : '') +
-        '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Input context</span><span class="dl-value">' +
-        (ctx ? fmtCtx(ctx) + ' tokens' : '\u2014') + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Max output</span><span class="dl-value">' +
-        (maxOut ? fmtCtx(maxOut) + ' tokens (proxy default)' : 'client sets max_tokens') + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Vision</span><span class="dl-value">' +
-        (vision ? 'yes \u2014 accepts image input' : 'no') + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Upstream</span>' +
-        '<span class="dl-value mono dl-endpoint">' + escapeHtml(upstream) + '</span></div></div>';
-
-      // Pricing.
-      p += '<div class="dl-section"><div class="dl-section-label">Pricing</div>';
-      if (tiers && tiers.length) {
-        p += '<div class="detail-tier-table">';
-        tiers.forEach(function (t) {
-          var label = t.label || 'Default';
-          var isPeak = label.toLowerCase() === 'peak';
-          var peakNote = isPeak
-            ? ' \u00b7 peak hours 01:00\u201304:00 &amp; 06:00\u201310:00 UTC' : '';
-          p += '<div class="detail-tier">' +
-            '<div class="dt-head"><span class="dt-label">' + escapeHtml(label) + '</span>' +
-            '<span class="dt-price">in ' + fmtPrice(t.in) + ' / out ' + fmtPrice(t.out) + '</span></div>' +
-            ((t.cacheRead > 0 || t.cacheWrite > 0)
-              ? '<div class="dt-sub">cache read ' + fmtPrice(t.cacheRead) + ' \u00b7 cache write ' + fmtPrice(t.cacheWrite) + ' / 1M</div>' : '') +
-            (peakNote ? '<div class="dt-sub">' + peakNote + '</div>' : '') +
-            '</div>';
-        });
-        p += '</div>';
-        var u = (tiers[0] && tiers[0].u) || 0;
-        p += '<div class="dl-row dl-em-row dl-em-divider">' +
-          '<span class="dl-label">Monthly usage allowance</span>' +
-          '<span class="dl-value dl-em">' + fmtPrice(u) + '</span></div>';
-      } else if (price) {
-        p += '<div class="dl-row"><span class="dl-label">Input</span><span class="dl-value">' + fmtPrice(price.input) + '</span></div>' +
-          '<div class="dl-row"><span class="dl-label">Output</span><span class="dl-value">' + fmtPrice(price.output) + '</span></div>' +
-          '<div class="dl-row"><span class="dl-label">Cache read</span><span class="dl-value">' + fmtPrice(price.cacheRead) + '</span></div>' +
-          '<div class="dl-row"><span class="dl-label">Cache write</span><span class="dl-value">' + fmtPrice(price.cacheWrite) + '</span></div>' +
-          '<div class="dl-row dl-em-row dl-em-divider">' +
-          '<span class="dl-label">Monthly usage allowance</span>' +
-          '<span class="dl-value dl-em">' + fmtPrice(price.u) + '</span></div>';
-      } else {
-        p += '<div class="dl-note">No documented public pricing.</div>';
-      }
-      p += '</div>';
-
-      // Configuration: copy-ready snippets for opencode and any
-      // OpenAI-compatible agent, using the provider-scoped id.
-      var providerBase = 'http://127.0.0.1:' + proxyPort + (isCc ? '/commandcode/v1' : '/opencode-go/v1');
-      var opencodeCfg = '{\n  "provider": {\n    "' + providerKey + '": {\n      "options": {\n        "baseURL": "' + providerBase + '"\n      }\n    }\n  }\n}';
-      var payload = proto === 'responses'
-        ? '{"model":"' + scopedId + '","input":"hi","stream":true}'
-        : proto === 'messages'
-          ? '{"model":"' + scopedId + '","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
-          : '{"model":"' + scopedId + '","messages":[{"role":"user","content":"hi"}],"stream":true}';
-      var authHeader = proto === 'messages'
-        ? '  -H "x-api-key: $GOPROXY_TOKEN" \\\n  -H "anthropic-version: 2023-06-01" \\'
-        : '  -H "Authorization: Bearer $GOPROXY_TOKEN" \\';
-      var curlCfg = '# Base URL: ' + openaiBase + '   (Authorization: ' + authText + ')\n' +
-        'curl ' + openaiBase + '/' + endpointPath + ' \\\n' +
-        '  -H "Content-Type: application/json" \\\n' +
-        authHeader + '\n' +
-        "  -d '" + payload + "'";
-      p += '<div class="dl-section"><div class="dl-section-label">Configuration</div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Base URL</span>' +
-        '<span class="dl-value mono">' + escapeHtml(openaiBase) + ' ' + copyBtn(openaiBase) + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">API key</span><span class="dl-value">' +
-        escapeHtml(tokenSet ? 'Your proxy token (set in Settings)' : 'Any value \u2014 no proxy token is set') + '</span></div>' +
-        '<div class="dl-section-label dl-label-gap">opencode</div>' +
-        '<div class="code-block-wrap">' + blockBtn + '<pre class="code-block">' + escapeHtml(opencodeCfg) + '</pre></div>' +
-        '<div class="dl-note">Pick <code class="inline-code">' + escapeHtml(scopedId) + '</code> in opencode.</div>' +
-        '<div class="dl-section-label dl-label-gap">Any OpenAI-compatible agent</div>' +
-        '<div class="code-block-wrap">' + blockBtn + '<pre class="code-block">' + escapeHtml(curlCfg) + '</pre></div></div>';
-
-      // Routing (per scoped id, so each provider tab is precise).
-      p += '<div class="dl-section"><div class="dl-section-label">Routing</div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Route</span>' +
-        '<span class="dl-value">' + escapeHtml(routing.label) + '</span></div>' +
-        (serving ? '<div class="dl-row row-flat"><span class="dl-label">Currently served by</span>' +
-          '<span class="dl-value">' + escapeHtml(serving) + '</span></div>' : '') + '</div>';
-      return p;
-    }
-
-    var showTabs = hasOc && hasCc;
-    var holder = document.createElement('div');
-    holder.className = 'detail-dlg';
-    var html = '<div class="dl-title-row">' +
-      '<span class="dl-model-name">' + escapeHtml(displayName) + '</span>' +
-      '<span class="dl-model-id">' + escapeHtml(showTabs ? model + ' \u00b7 both providers'
-        : (hasCc ? ('commandcode/' + ccSlug) : ('opencode-go/' + ocId))) + '</span></div>';
-    if (showTabs) {
-      var active = isCcPane ? 'cc' : 'oc';
-      html += '<div class="dl-tabs" role="tablist">' +
-        '<button class="dl-tab' + (active === 'oc' ? ' active' : '') + '" type="button" data-tab="oc">OpenCode Go</button>' +
-        '<button class="dl-tab' + (active === 'cc' ? ' active' : '') + '" type="button" data-tab="cc">Command Code</button>' +
-        '</div>' +
-        '<div class="dl-pane" data-pane="oc"' + (active === 'oc' ? '' : ' hidden') + '>' + paneHtml('oc') + '</div>' +
-        '<div class="dl-pane" data-pane="cc"' + (active === 'cc' ? '' : ' hidden') + '>' + paneHtml('cc') + '</div>';
-    } else {
-      html += paneHtml(hasCc ? 'cc' : 'oc');
-    }
-
-    holder.innerHTML = html;
-    // Tab switching between the two provider property sheets.
-    $$('.dl-tab', holder).forEach(function (tab) {
-      tab.addEventListener('click', function () {
-        var target = tab.getAttribute('data-tab');
-        $$('.dl-tab', holder).forEach(function (t) { t.classList.toggle('active', t === tab); });
-        $$('.dl-pane', holder).forEach(function (pn) {
-          pn.hidden = pn.getAttribute('data-pane') !== target;
-        });
-      });
-    });
-    // Wire copy buttons: data-copy-text for value rows, or the sibling <pre>
-    // for code blocks.
-    $$('.dl-copy-btn', holder).forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var text = btn.getAttribute('data-copy-text');
-        if (text === null) {
-          var pre = btn.parentElement ? btn.parentElement.querySelector('pre.code-block') : null;
-          text = pre ? pre.textContent : '';
-        }
-        copyText(text).then(function () {
-          toast('Copied to clipboard', 'success');
-        }).catch(function () {
-          toast('Copy failed', 'error');
-        });
-      });
-    });
-    openModal(displayName, holder, { width: '620px' });
-  }
-
   // ------------------------------------------------------------------
   // Statistics: summary cards, activity chart, sessions / models / users.
   // Data: GET /api/stats (aggregates) + GET /api/stats/series (chart), both
@@ -10535,7 +9245,7 @@
     var tr = e.target.closest('tr.m-card');
     if (!tr) return false;
     var btn = e.target.closest('.m-toggle');
-    if (!btn && e.target.closest('.m-title,button,a,input,select,textarea,label,.oc-col')) return false;
+    if (!btn && e.target.closest('.m-title,button,a,input,select,textarea,label')) return false;
     var tb = btn || tr.querySelector('.m-toggle');
     if (!tb) return false;
     var key = tb.getAttribute('data-m-toggle');
@@ -11616,5 +10326,32 @@
   }
 
   // ------------------------------------------------------------------
+  // What the pages in their own files (models.js, routing.js) use.
+  // ------------------------------------------------------------------
+  // patch draws html into el only when it changed, and puts the focus back on
+  // the control (by its data-f) that had it.
+  function patch(el, html) {
+    if (!el || el.__html === html) return;
+    var active = document.activeElement;
+    var focus = active && el.contains(active) && active.getAttribute('data-f');
+    el.__html = html;
+    el.innerHTML = html;
+    var again = focus && $$('[data-f]', el).filter(function (x) { return x.getAttribute('data-f') === focus; })[0];
+    if (again) again.focus();
+  }
+
+  window.ui = {
+    $: $, $$: $$, escapeHtml: escapeHtml, patch: patch, registerView: registerView,
+    // onLive runs fn when a request, a quota or an account changed while the
+    // view is open.
+    onLive: function (name, fn) { liveViews[name] = fn; },
+    openModal: openModal, confirm: confirmDialog, toast: toast,
+    copy: function (text) {
+      copyText(text).then(function () { toast('Copied', 'success'); }, function () { toast('Copy failed', 'error'); });
+    },
+    errText: function (err) { return (err && err.data && err.data.error) || 'GoProxy did not answer'; },
+    fmtCtx: fmtCtx, catalogRefreshSummary: catalogRefreshSummary, quotaWaitOptions: quotaWaitOptions
+  };
+
   document.addEventListener('DOMContentLoaded', boot);
 })();

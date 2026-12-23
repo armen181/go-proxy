@@ -370,6 +370,8 @@ Accounts tab."
 
 ### 6.4 Routing (`#view-routing`)
 
+> Replaced on 2026-12-23: see `docs/runbook.md` section 4a0. The text below describes the first version.
+
 - Header: "Model routing (pin models to account chains)" + **Refresh
   catalog** (`POST /api/actions/refresh-models` → toast "Catalog refreshed:
   N models") + **Add rule**.
@@ -387,8 +389,8 @@ Accounts tab."
 
 - **Proxy**: port field (1–65535, "Requires a core restart") + monospace
   `"baseURL": "http://127.0.0.1:{port}"` hint with copy.
-- **Switching**: switch-threshold slider 0.50–1.00 (save on release) +
-  "Re-check quotas"; poll interval select 15s/30s/60s/2min/5min.
+- **Quota**: "Re-check quotas"; poll interval select 15s/30s/60s/2min/5min. The
+  switch threshold is on the Routing page.
 - **Startup**: "Launch at login" switch (Linux autostart .desktop; on web
   this is a no-op for the browser but still controls the daemon setting —
   keep, since the daemon writes the file).
@@ -420,6 +422,8 @@ preservation semantics as the Flutter app: empty webhookSecret keeps current,
 absent proxyToken keeps current).
 
 ### 6.6 Models (`#view-models`)
+
+> Replaced on 2026-12-23: see `docs/runbook.md` section 4a0. The text below describes the first version.
 
 - Header: "Models & pricing · {N} models" + **Refresh catalog**; view
   toggle: **Best Price | OpenCode Go | Command Code**.

@@ -332,17 +332,20 @@ func TestCheapestOffer(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		offers []modelOffer
-		want   int
+		want   []bool
 	}{
-		{[]modelOffer{offer(2, true), offer(1, true)}, 1},
-		{[]modelOffer{offer(2, true), offer(1, false), offer(3, true)}, 0},
-		{[]modelOffer{offer(1, true), offer(1, true)}, -1}, // the same everywhere
-		{[]modelOffer{offer(1, true)}, -1},
-		{[]modelOffer{{Usable: true}, offer(1, true)}, -1},
+		{[]modelOffer{offer(2, true), offer(1, true)}, []bool{false, true}},
+		{[]modelOffer{offer(2, true), offer(1, false), offer(3, true)}, []bool{true, false, false}},
+		{[]modelOffer{offer(1, true), offer(1, true)}, []bool{false, false}}, // the same everywhere
+		{[]modelOffer{offer(1, true), offer(1, true), offer(2, true)}, []bool{true, true, false}},
+		{[]modelOffer{offer(1, true)}, []bool{false}},
+		{[]modelOffer{{Usable: true}, offer(1, true), offer(2, true)}, []bool{false, true, false}},
 	} {
 		markCheapest(tc.offers)
-		if got := slices.IndexFunc(tc.offers, func(o modelOffer) bool { return o.Cheapest }); got != tc.want {
-			t.Errorf("%+v: cheapest %d, want %d", tc.offers, got, tc.want)
+		for i, o := range tc.offers {
+			if o.Cheapest != tc.want[i] {
+				t.Errorf("%+v: cheapest %d = %v", tc.offers, i, o.Cheapest)
+			}
 		}
 	}
 }

@@ -159,7 +159,7 @@ func TestWebUIE2E(t *testing.T) {
 				t.Fatalf("shell missing login form element %q", want)
 			}
 		}
-		for _, script := range []string{"/app.js", "/api.js", "/state.js", "/format.js", "/charts.js", "/icons.js"} {
+		for _, script := range []string{"/app.js", "/api.js", "/state.js", "/format.js", "/charts.js", "/icons.js", "/models.js", "/routing.js"} {
 			if !strings.Contains(body, `src="`+script+`"`) {
 				t.Fatalf("shell missing script tag %q", script)
 			}
@@ -468,7 +468,7 @@ func TestWebUIShellMarkers(t *testing.T) {
 	}
 }
 
-// TestWebUIMobileM2Markers guards the phone layout of statistics, models and
+// TestWebUIMobileM2Markers guards the phone layout of statistics and
 // sessions (M2): the card tables, the phone-only controls and the single
 // phone breakpoint in mobile.css.
 func TestWebUIMobileM2Markers(t *testing.T) {
@@ -488,23 +488,26 @@ func TestWebUIMobileM2Markers(t *testing.T) {
 		t.Fatalf("app.js = %d", resp.StatusCode)
 	}
 	for _, m := range []string{
-		"m-cards",        // statistics, models and sessions tables as cards
+		"m-cards",        // statistics and sessions tables as cards
 		"data-prio=",     // visible values and the ones behind Show details
 		"m-toggle",       // Details button of a card (aria-expanded)
 		"cardOpenState",  // open cards survive a live redraw
 		"stats-sort-key", // Sort by select of the Sessions card
-		"models-search",  // search field of the models list
-		"models-pane-select",
-		"models-legend-toggle",
 	} {
 		if !strings.Contains(js, m) {
 			t.Fatalf("app.js missing M2 marker %q", m)
 		}
 	}
-	// CSP: no inline style or handler attributes in the phone markup.
-	for _, bad := range []string{` style="`, ` onclick="`} {
-		if strings.Contains(js, bad) {
-			t.Fatalf("app.js contains inline %q", bad)
+	// CSP: no inline style or handler attributes in the markup.
+	for _, file := range []string{"/app.js", "/models.js", "/routing.js"} {
+		resp, js := webUIReq(t, ts, http.MethodGet, file, nil, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s = %d", file, resp.StatusCode)
+		}
+		for _, bad := range []string{` style="`, ` onclick="`} {
+			if strings.Contains(js, bad) {
+				t.Fatalf("%s contains inline %q", file, bad)
+			}
 		}
 	}
 }
@@ -624,13 +627,15 @@ func TestWebUIOpencodeSignin(t *testing.T) {
 			"Address opencode uses to reach GoProxy",
 			"Provider name in opencode",
 			"Workspace name",
-			"Show in opencode", // Models checkbox
 			"Revoke",           // Users revoke
 			"wants to sign in", // toast on the SSE event
 		} {
 			if !strings.Contains(appJS, want) {
 				t.Fatalf("app.js missing %q", want)
 			}
+		}
+		if _, js := webUIReq(t, ts, http.MethodGet, "/models.js", nil, ""); !strings.Contains(js, "Show in opencode") {
+			t.Fatal("models.js has no Show in opencode")
 		}
 		_, apiJS := webUIReq(t, ts, http.MethodGet, "/api.js", nil, "")
 		if !strings.Contains(apiJS, "opencode.signin.pending") {

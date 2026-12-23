@@ -187,7 +187,15 @@
     return fmtSpeed(r.speedTps) + (first ? ' \u00b7 ' + first : '');
   }
 
+  // fmtPrice: a price per 1M tokens, not rounded to cents: "$0.0028", "$0.435",
+  // "$1.10", "$4". Unlike fmtMoney a zero is a price.
+  function fmtPrice(x) {
+    var v = Number(x) || 0;
+    return '$' + (v % 1 === 0 ? String(v) : v.toFixed(4).replace(/0{1,2}$/, ''));
+  }
+
   window.FMT = {
+    price: fmtPrice,
     dateTime: fmtDateTime,
     speed: fmtSpeed,
     firstToken: fmtFirstToken,

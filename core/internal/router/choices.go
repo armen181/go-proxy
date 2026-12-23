@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/goproxy/goproxy-core/internal/config"
-	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
 // How an account is chosen. The accounts that may serve a model form tiers,
@@ -124,11 +123,11 @@ func (s *snapshot) ruleFor(model string) *config.RoutingRule {
 		return rule
 	}
 	home, pinned := providerForModel(model)
-	norm := upstream.NormalizeModelName(model)
+	key := config.ModelKey(model)
 	var general *config.RoutingRule
 	for i := range s.rules {
 		rule := &s.rules[i]
-		if rule.Model == "*" || upstream.NormalizeModelName(rule.Model) != norm {
+		if rule.Model == "*" || config.ModelKey(rule.Model) != key {
 			continue
 		}
 		p, scoped := providerForModel(rule.Model)
@@ -211,9 +210,9 @@ func (s *snapshot) byProvider(ids []string, like tier) []tier {
 // groupMembers returns the accounts of the groups that serve the model, in
 // group order, and the accounts outside every group.
 func (s *snapshot) groupMembers(model string) (members, ungrouped []string) {
-	norm := upstream.NormalizeModelName(model)
+	key := config.ModelKey(model)
 	for _, g := range s.groups {
-		if g.Enabled && !g.Paused && s.groupAllows(g, norm) {
+		if g.Enabled && !g.Paused && s.groupAllows(g, key) {
 			members = append(members, g.Accounts...)
 		}
 	}
