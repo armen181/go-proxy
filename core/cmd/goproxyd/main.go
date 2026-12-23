@@ -740,6 +740,7 @@ func run() error {
 		VPN:             vpnMgr,
 		DockerVPN:       dockerMgr,
 		Version:         Version,
+		ReleaseAPI:      admin.ReleaseAPI,
 		Warnings:        startWarnings,
 		Aging:           agingState,
 		Vision:          visionBridge,

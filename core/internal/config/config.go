@@ -287,6 +287,9 @@ type Settings struct {
 	// PinnedModels are the models the Models page always shows first, by their
 	// ModelKey.
 	PinnedModels []string `json:"pinnedModels,omitempty"`
+	// OtherGoProxies are GoProxys on other computers of the network. Settings
+	// shows their health and version, nothing else.
+	OtherGoProxies []OtherGoProxy `json:"otherGoProxies,omitempty"`
 	// ExactAccountOrder: the first account in the account order that can serve
 	// does. Without it (default) the order counts between providers, and within
 	// one the account whose quota resets first leads.
@@ -1198,6 +1201,14 @@ func (c *Config) Validate() error {
 	if mc := c.Settings.MachineCheckSec; mc != nil && *mc != 0 && (*mc < MinMachineCheckSec || *mc > MaxMachineCheckSec) {
 		return fmt.Errorf("machineCheckSec %d must be 0 (never) or %d to %d", *mc, MinMachineCheckSec, MaxMachineCheckSec)
 	}
+	if n := len(c.Settings.OtherGoProxies); n > maxOtherGoProxies {
+		return fmt.Errorf("at most %d other GoProxys", maxOtherGoProxies)
+	}
+	for _, o := range c.Settings.OtherGoProxies {
+		if err := o.validate(); err != nil {
+			return err
+		}
+	}
 	// Every size cap in MB is bounded so a typo cannot ask for an unbounded
 	// in-memory or on-disk ring.
 	for _, mb := range []struct {
@@ -1857,6 +1868,7 @@ func cloneConfig(c *Config) *Config {
 	cp.Settings.Opencode.Models = append([]string(nil), c.Settings.Opencode.Models...)
 	cp.Settings.AllowedHosts = append([]string(nil), c.Settings.AllowedHosts...)
 	cp.Settings.PinnedModels = append([]string(nil), c.Settings.PinnedModels...)
+	cp.Settings.OtherGoProxies = append([]OtherGoProxy(nil), c.Settings.OtherGoProxies...)
 	cp.Settings.RedactPatterns = append([]string(nil), c.Settings.RedactPatterns...)
 	if c.Settings.Notifications != nil {
 		v := *c.Settings.Notifications

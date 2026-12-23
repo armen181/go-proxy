@@ -35,6 +35,8 @@ type Options struct {
 	// command's stdin closes and nothing else happens to it. Without it the
 	// server kills the command, which hides commands that keep running.
 	RealHangup bool
+	// Version is the server's greeting ("" = the ssh package's own).
+	Version string
 }
 
 // WindowSize is a "window-change" request received on a session.
@@ -64,6 +66,7 @@ type Server struct {
 	ended   chan struct{}
 
 	realHangup bool
+	version    string
 }
 
 // Start listens on 127.0.0.1 and stops the server when the test ends.
@@ -103,6 +106,7 @@ func Start(t *testing.T, o Options) *Server {
 		Bin:        bin,
 		password:   o.Password,
 		realHangup: o.RealHangup,
+		version:    o.Version,
 		conns:      map[net.Conn]struct{}{},
 		windows:    make(chan WindowSize, 64),
 		ended:      make(chan struct{}, 64),
@@ -238,6 +242,7 @@ func (s *Server) handle(nc net.Conn) {
 	s.mu.Unlock()
 
 	cfg := &ssh.ServerConfig{
+		ServerVersion: s.version,
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			if s.keyAuthorized(key) {
 				return &ssh.Permissions{}, nil

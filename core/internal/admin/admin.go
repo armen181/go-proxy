@@ -93,6 +93,9 @@ type Options struct {
 	// Save persists the config (called after admin mutations).
 	Save    func() error
 	Version string
+	// ReleaseAPI is where GET /api/about asks for the newest release ("" =
+	// nowhere).
+	ReleaseAPI string
 	// Warnings are startup warnings shown in the web UI (for example a bind
 	// that fell back to loopback because no auth is configured).
 	Warnings []string
@@ -159,6 +162,7 @@ const maxEventSubscribers = 32
 
 type Server struct {
 	opts    Options
+	release release
 	handler http.Handler
 	log     *log.Logger
 	// pageStore holds the tickets and sessions of the PCs' pages (gateway.go);
@@ -417,6 +421,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/logs", s.authWeb(s.handleLogs))
 	mux.HandleFunc("/api/audit", s.auth(s.handleAudit))
 	mux.HandleFunc("/api/selfcheck", s.auth(s.handleSelfCheck))
+	mux.HandleFunc("/api/about", s.auth(s.handleAbout))
 	mux.HandleFunc("/api/actions/fix-permissions", s.authWeb(s.handleFixPermissions))
 	mux.HandleFunc("/api/tokens", s.auth(s.handleTokens))
 	mux.HandleFunc("/api/tokens/", s.auth(s.handleTokenItem))

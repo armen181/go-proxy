@@ -174,6 +174,8 @@ func failureText(ctx context.Context, err error, fallback string) string {
 		return "host key not confirmed"
 	case errors.Is(err, sshx.ErrAddressNotAllowed):
 		return sshx.ErrAddressNotAllowed.Error()
+	case errors.Is(err, sshx.ErrWindows):
+		return sshx.ErrWindows.Error()
 	case ctx.Err() != nil || isTimeout(err):
 		return "timed out"
 	}

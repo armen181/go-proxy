@@ -282,7 +282,11 @@
         dot.className = 'status-dot status-green';
         text.textContent = 'Proxy running :' + (d.settings && d.settings.proxyPort || 4880);
       }
-      versionEl.textContent = 'goproxyd ' + (d.version || '');
+      if (!about.asked) { // once per page, for the note about a newer version
+        about.asked = true;
+        about.load().then(updateTopbar, function () {});
+      }
+      versionEl.textContent = 'goproxyd ' + (d.version || '') + (about.newest ? ' \u00b7 ' + about.newest + ' available' : '');
     } else {
       dot.className = 'status-dot status-red';
       text.textContent = 'Core unreachable';
@@ -7313,6 +7317,8 @@
       '<span class="dl-value mono break-all" id="set-data-dir">' + escapeHtml(dataDirLabel()) + '</span>' +
       '<button class="icon-btn" data-copy="' + escapeHtml(dataDirLabel()) + '" title="Copy data directory" aria-label="Copy data directory">' + icon('copy', 14) + '</button></div>');
 
+    html += settingsCard('Versions', 'download', '<div id="set-about" aria-live="polite"><p class="setting-note">Loading\u2026</p></div>');
+
     // 13. Self-check and the history of changes.
     html += settingsCard('Self-check', 'shield', '<div id="set-check" aria-live="polite"><p class="setting-note">Checking\u2026</p></div>' +
       '<div class="log-tools"><button class="btn btn-secondary btn-sm" id="set-check-again">' + icon('refresh', 13) + ' Check again</button></div>');
@@ -7343,6 +7349,7 @@
     });
     wireSettingsView(d);
     wireSelfCheck();
+    about.wire(function (text) { setDiscValue('set:versions', text); updateTopbar(); });
     wireAudit();
     wireBackup();
     wireApiTokens();

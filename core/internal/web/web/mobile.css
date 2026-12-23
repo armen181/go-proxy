@@ -363,6 +363,7 @@
   .settings-card[data-sec="set:tool-result-aging"] { order: 55; }
   .settings-card[data-sec="set:observability"] { order: 56; }
   .settings-card[data-sec="set:core"] { order: 57; }
+  .settings-card[data-sec="set:versions"] { order: 58; }
   .settings-card > h3 { margin: 0; }
   .settings-card > .sec-body { padding: 0 16px 16px; }
   .settings-card:has(> .kill-switch) .kill-switch { min-height: 44px; }

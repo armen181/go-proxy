@@ -3586,6 +3586,29 @@
         }
       }
     },
+    "/api/about": {
+      "get": {
+        "summary": "This GoProxy's version, a newer release, and other GoProxys on the network",
+        "description": "Asks GitHub for the newest release at most once a day. Every GoProxy in settings.otherGoProxies is asked for its public /healthz, without a key; this takes up to 3 seconds.",
+        "tags": ["settings"],
+        "operationId": "get_api_about",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The versions.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "version": {"type": "string"},
+            "newest": {"type": "string", "description": "Only when a newer release exists"},
+            "newestUrl": {"type": "string", "description": "Page of that release"},
+            "others": {"type": "array", "items": {"type": "object", "properties": {
+              "name": {"type": "string"}, "address": {"type": "string"},
+              "online": {"type": "boolean"}, "version": {"type": "string"},
+              "uptime": {"type": "string"}, "accounts": {"type": "integer", "description": "Accounts that can serve now"},
+              "error": {"type": "string"}
+            }}}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
     "/api/selfcheck": {
       "get": {
         "summary": "What is wrong with this GoProxy, in plain words",

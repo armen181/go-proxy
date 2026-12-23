@@ -203,6 +203,12 @@ Device tokens expire after 90 days without use. They cannot:
 - **Web UI on the local network.** Turning it on lets anyone on the LAN who has
   the password run commands on that PC as the user that runs opencode. Keep it off
   unless needed, and rotate the password when it is no longer needed.
+- **New GoProxy release.** While the web UI is open, GoProxy asks
+  `api.github.com` at most once a day for its newest release. The request carries
+  nothing about you. It never installs anything.
+- **Other GoProxys.** The ones you enter in Settings → Versions are asked for
+  their public `/healthz`: no key, no redirect, addresses of the local network
+  only.
 - **Newest versions.** With Remote PCs, GoProxy asks `opencode.ai` and
   `registry.npmjs.org` once a day for the newest version of opencode and DSH. The
   request carries no name, address, key or version of yours. It installs nothing

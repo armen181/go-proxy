@@ -93,7 +93,7 @@ func ProbeHostKeyOpts(ctx context.Context, ip net.IP, port int, allowTailscale b
 		},
 	}
 	_, err = connect(ctx, ip, port, cfg, allowTailscale)
-	if got == nil {
+	if got == nil || errors.Is(err, ErrWindows) {
 		if err == nil {
 			err = errors.New("no host key presented")
 		}
@@ -181,6 +181,29 @@ func Dial(ctx context.Context, t Target, auth ...ssh.AuthMethod) (*Client, error
 	return &Client{c: sc}, nil
 }
 
+// ErrWindows is the answer for a PC whose SSH server is Windows' own. Every
+// script GoProxy runs on a PC needs a Unix shell.
+var ErrWindows = errors.New("this PC runs Windows; GoProxy can only manage Linux and macOS PCs")
+
+// helloConn keeps the start of what the server sends: its name and version.
+type helloConn struct {
+	net.Conn
+	start []byte
+}
+
+func (c *helloConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if room := 255 - len(c.start); room > 0 {
+		c.start = append(c.start, p[:min(n, room)]...)
+	}
+	return n, err
+}
+
+func (c *helloConn) windows() bool {
+	line, _, _ := bytes.Cut(c.start, []byte("\n"))
+	return bytes.Contains(line, []byte("OpenSSH_for_Windows"))
+}
+
 // connect dials the already-checked IP and runs the SSH handshake. Cancelling
 // ctx closes the socket.
 func connect(ctx context.Context, ip net.IP, port int, cfg *ssh.ClientConfig, allowTailscale bool) (*ssh.Client, error) {
@@ -199,7 +222,11 @@ func connect(ctx context.Context, ip net.IP, port int, cfg *ssh.ClientConfig, al
 	}
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	_ = raw.SetDeadline(time.Now().Add(connectTimeout))
-	conn, chans, reqs, err := ssh.NewClientConn(raw, raw.RemoteAddr().String(), cfg)
+	hello := &helloConn{Conn: raw}
+	conn, chans, reqs, err := ssh.NewClientConn(hello, raw.RemoteAddr().String(), cfg)
+	if hello.windows() {
+		err = ErrWindows
+	}
 	if err != nil {
 		stop()
 		_ = raw.Close()

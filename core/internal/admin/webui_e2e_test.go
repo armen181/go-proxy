@@ -159,7 +159,7 @@ func TestWebUIE2E(t *testing.T) {
 				t.Fatalf("shell missing login form element %q", want)
 			}
 		}
-		for _, script := range []string{"/app.js", "/api.js", "/state.js", "/format.js", "/charts.js", "/icons.js", "/models.js", "/routing.js"} {
+		for _, script := range []string{"/app.js", "/api.js", "/state.js", "/format.js", "/charts.js", "/icons.js", "/models.js", "/routing.js", "/about.js"} {
 			if !strings.Contains(body, `src="`+script+`"`) {
 				t.Fatalf("shell missing script tag %q", script)
 			}
@@ -499,7 +499,7 @@ func TestWebUIMobileM2Markers(t *testing.T) {
 		}
 	}
 	// CSP: no inline style or handler attributes in the markup.
-	for _, file := range []string{"/app.js", "/models.js", "/routing.js"} {
+	for _, file := range []string{"/app.js", "/models.js", "/routing.js", "/about.js"} {
 		resp, js := webUIReq(t, ts, http.MethodGet, file, nil, "")
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s = %d", file, resp.StatusCode)

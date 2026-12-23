@@ -327,6 +327,37 @@ func TestAddRefusesPublicAddress(t *testing.T) {
 	}
 }
 
+// A Windows PC is refused with a clear text before anything is stored. One that
+// is in the list already says the same instead of "check failed".
+func TestWindowsPCIsNotSupported(t *testing.T) {
+	const greeting, want = "SSH-2.0-OpenSSH_for_Windows_9.5", "this PC runs Windows; GoProxy can only manage Linux and macOS PCs"
+	f := newFixture(t, sshtest.Options{Password: testPassword, Version: greeting}, nil)
+	host, port, _ := net.SplitHostPort(f.srv.Addr)
+	n, _ := strconv.Atoi(port)
+	if _, err := f.svc.Add(context.Background(), "Office", host, n, "alice"); err == nil || err.Error() != want {
+		t.Errorf("Add = %v", err)
+	}
+	if n := len(f.svc.List()); n != 0 {
+		t.Errorf("%d PCs stored", n)
+	}
+	key := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(f.srv.HostKey)))
+	if _, err := f.svc.live.Update(func(c *config.Config) error {
+		c.Machines = []config.Machine{{ID: "w1", Name: "Office", Host: host, Port: n, User: "alice", HostKey: key}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.svc.Check(context.Background(), "w1"); st.Online || st.Error != want {
+		t.Errorf("Check = %+v", st)
+	}
+	if err := f.svc.InstallKey(context.Background(), "w1", testPassword); err == nil || err.Error() != want {
+		t.Errorf("InstallKey = %v", err)
+	}
+	if c := f.srv.Commands(); len(c) != 0 {
+		t.Errorf("commands ran on the PC: %q", c)
+	}
+}
+
 func TestMachinesSurviveConfigReload(t *testing.T) {
 	f := newFixture(t, sshtest.Options{Password: testPassword}, nil)
 	v := f.addAndConfirm(t)

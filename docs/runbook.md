@@ -247,6 +247,7 @@ and connect with `?ticket=`. Tokens in the URL are not accepted.
 | `/api/cache-guard`, `/api/cache-guard/{id}` | cache guard |
 | `/api/sessions`, `/api/sessions/defaults`, `/api/sessions/{id}` | sessions, pause defaults, per-session pause |
 | `/api/requests`, `/api/requests/{id}` | request log; the filters `account` and `user` take a name or an id |
+| `/api/about` | this version, a newer release (GitHub is asked at most once a day, when the web UI is opened), and the health and version of the GoProxys in `settings.otherGoProxies` (`[{name, address}]`, at most 8, local network only; asked for `/healthz` without a key) |
 | `/api/selfcheck`, `/api/actions/fix-permissions` | self-check (files, disk, clock, accounts, VPN, phone tokens, Remote PCs) and its Fix button for file modes (web login) |
 | `/api/audit` | history of changes: who, what, when (`audit.log` in the data folder; at most 1 MB and one year; names, never values) |
 | `/api/mcp`, `/api/mcp/keys`, `/api/mcp/keys/{id}` | AI access to Remote PCs: switch, keys (web login only) |
@@ -274,7 +275,8 @@ The authoritative list is the route table in `core/internal/admin/admin.go`
 
 The **Remote PCs** menu in the web UI adds Linux and macOS computers on your
 local network over SSH, so GoProxy can check them and, later, configure them.
-Only Linux and macOS are supported for now; Windows will follow.
+Only Linux and macOS are supported. A PC with Windows' own SSH server is recognised
+by its greeting and refused with that reason; nothing runs on it.
 
 ### Requirements on the PC
 

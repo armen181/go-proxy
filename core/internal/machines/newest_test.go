@@ -17,12 +17,12 @@ func TestOlderVersion(t *testing.T) {
 	up := []string{"0.0.0-beta-9999", "0.0.0-beta-17236", "0.3.0-alpha.1", "0.3.0-rc.4", "0.3.0-rc.10", "0.3.0", "0.3.1", "0.10.0", "2.5.10", "2.6.7", "10.0.0"}
 	for i, a := range up {
 		for j, b := range up {
-			if got := olderVersion(a, b); got != (i < j) {
-				t.Errorf("olderVersion(%s, %s) = %v", a, b, got)
+			if got := OlderVersion(a, b); got != (i < j) {
+				t.Errorf("OlderVersion(%s, %s) = %v", a, b, got)
 			}
 		}
 		// Without both numbers nothing is known.
-		if olderVersion("", a) || olderVersion(a, "") {
+		if OlderVersion("", a) || OlderVersion(a, "") {
 			t.Errorf("an unknown version counts as older or newer than %s", a)
 		}
 	}

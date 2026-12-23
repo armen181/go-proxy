@@ -98,6 +98,7 @@ p { margin: 0; }
   transition: background 150ms var(--ease), border-color 150ms var(--ease),
               box-shadow 150ms var(--ease), transform 150ms var(--ease);
   position: relative;
+  text-decoration: none;
 }
 .btn:hover { transform: translateY(-1px); }
 .btn:disabled { opacity: .6; cursor: default; transform: none; }
@@ -1470,7 +1471,12 @@ input[type="range"].range::-moz-range-thumb {
 .check-row { display: flex; align-items: flex-start; gap: 10px; padding: 7px 0; }
 .check-row + .check-row { border-top: 1px solid var(--border); }
 .check-row > svg { flex: none; margin-top: 2px; }
-.check-row > .btn { flex: none; }
+.check-row > .btn, .check-row > .icon-btn { flex: none; }
+.about-new { display: flex; align-items: center; gap: 10px; margin: 8px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; }
+.about-new > svg, .about-new > .btn { flex: none; }
+.about-h { margin: 14px 0 4px; font-size: 13px; }
+.about-add { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin-top: 10px; }
+.about-add label { flex: 1 1 150px; display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
 .check-ok > svg { color: var(--green); }
 .check-ok .setting-label { font-weight: 400; }
 .check-warn > svg { color: var(--amber); }

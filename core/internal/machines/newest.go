@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -60,8 +61,8 @@ func (s *Service) refreshNewest(ctx context.Context) {
 	}
 	var oc struct{ Version string }
 	var dsh struct{ Latest string }
-	ocErr := getSmallJSON(ctx, s.newestFrom.Opencode, &oc)
-	dshErr := getSmallJSON(ctx, s.newestFrom.DSH, &dsh)
+	ocErr := GetSmallJSON(ctx, s.newestFrom.Opencode, &oc)
+	dshErr := GetSmallJSON(ctx, s.newestFrom.DSH, &dsh)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if opencodeVersionRe.MatchString(oc.Version) {
@@ -76,14 +77,37 @@ func (s *Service) refreshNewest(ctx context.Context) {
 	}
 }
 
-func getSmallJSON(ctx context.Context, url string, v any) error {
+// GetSmallJSON reads a small JSON document from a public address.
+func GetSmallJSON(ctx context.Context, url string, v any) error {
+	return getSmallJSON(ctx, http.DefaultClient, url, v)
+}
+
+// GetSmallJSONFrom is GetSmallJSON from one computer of the local network: it
+// connects to ip, whatever the name in url leads to, without a proxy and
+// without following a redirect.
+func GetSmallJSONFrom(ctx context.Context, ip net.IP, url string, v any) error {
+	c := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			_, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return getSmallJSON(ctx, c, url, v)
+}
+
+func getSmallJSON(ctx context.Context, c *http.Client, url string, v any) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.Do(req)
 	if err != nil {
 		return err
 	}
@@ -91,15 +115,15 @@ func getSmallJSON(ctx context.Context, url string, v any) error {
 	if resp.StatusCode != http.StatusOK {
 		return errors.New(resp.Status)
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(v)
+	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(v)
 }
 
 var versionPartsRe = regexp.MustCompile(`[.-]`)
 
-// olderVersion reports whether version a comes before b. A pre-release
+// OlderVersion reports whether version a comes before b. A pre-release
 // (0.3.0-rc.4) comes before its release; its parts are compared as numbers
 // where both are numbers. False when one is not known.
-func olderVersion(a, b string) bool {
+func OlderVersion(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
@@ -132,10 +156,10 @@ func compareParts(a, b string) int {
 // updatesOf returns the newer versions a PC could have ("" = none known).
 func (s *Service) updatesOf(st Status) (opencode, dsh string) {
 	n := s.Newest()
-	if olderVersion(st.OpencodeVersion, n.Opencode) {
+	if OlderVersion(st.OpencodeVersion, n.Opencode) {
 		opencode = n.Opencode
 	}
-	if olderVersion(st.DSHVersion, n.DSH) {
+	if OlderVersion(st.DSHVersion, n.DSH) {
 		dsh = n.DSH
 	}
 	return opencode, dsh
@@ -152,7 +176,7 @@ func (s *Service) updateAll(ctx context.Context, m config.Machine, emit func(str
 	var errs []error
 	switch {
 	case st.OpencodeVersion == "":
-	case newest.Opencode != "" && !olderVersion(st.OpencodeVersion, newest.Opencode):
+	case newest.Opencode != "" && !OlderVersion(st.OpencodeVersion, newest.Opencode):
 		emit("opencode " + st.OpencodeVersion + " is the newest version")
 	default:
 		emit("Updating opencode " + st.OpencodeVersion)

@@ -44,7 +44,7 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log, opencode setup, DeepSeek Harness setup (`dsh.go`, `dshpatch.go`), MCP command runs and temporary SSH grants (`mcp.go`), long jobs that outlive the connection (`jobs.go`, their shell side `jobscripts.go`), reading and writing files (`files.go`), web apps on the PC's localhost (`apps.go`) |
 | `core/internal/mcp/` | MCP server for Remote PCs on `/mcp`: stateless JSON-RPC, MCP keys, tools `list_pcs`, `run_command`, `get_ssh_access`, `start_job`, `job_status`, `job_output`, `stop_job`, `list_jobs`, `read_file`, `write_file`; 4 commands at a time; saved history of the calls (`history.go`, `mcp-history.log`) |
 | `core/internal/terminal/` | Remote PC terminal: websocket to SSH PTY bridge; shells that go on without a browser (24 h, `history.go` has their last output); limits (8 shells, 30 min idle), no keystroke logging |
-| `core/internal/web/web/` | embedded web UI (vanilla JS, no build step): `app.js` and, in their own files, the Models (`models.js`) and Routing (`routing.js`) pages |
+| `core/internal/web/web/` | embedded web UI (vanilla JS, no build step): `app.js` and, in their own files, the Models (`models.js`) and Routing (`routing.js`) pages and the Versions card (`about.js`) |
 | `core/internal/netguard/` | Host and Origin guard for both listeners |
 | `core/internal/store/` | request log, bodies log (both rings), `state.json` |
 | `core/internal/backup/` | full encrypted backup: file format (`seal.go`, `archive.go`), restore in two halves (`restore.go`: staged while running, put in place at the next start), nightly backup |

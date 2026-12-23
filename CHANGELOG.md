@@ -7,6 +7,8 @@ full record.
 ## Unreleased
 
 ### New
+- Settings → Versions says when a newer GoProxy release exists, and shows the health and version of GoProxys on other computers of your network, for example an Orange Pi.
+- A PC with Windows is refused with a clear reason when you add it, instead of a "check failed" later.
 - **Statistics:** the chart and the Sessions card come first. Totals, provider limits, models and users below them show only their title and one line until you open them; the browser remembers which ones you opened.
 - **Routing page:** choose a model and read which account is next and why, with every other account and its reason. Your order, exceptions for single models, the switch threshold, help from other providers and waiting for quota are on this one page, in plain words.
 - **Models page:** each model once, by family, the most used first and the rest behind "Show all models". Search on every screen, a star to keep a model on top, all providers' prices with peak hours and build date, output limits, and the account that is next. `GET /api/models` gives the same list to the phone app.
