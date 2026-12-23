@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -151,7 +152,9 @@ func TestSelfCheckRoute(t *testing.T) {
 		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s %s = %d, %v", method, path, resp.StatusCode, err)
 		}
-		return out.Problems, out.Checks
+		// How full the disk of this computer is does not matter here.
+		rows = slices.DeleteFunc(out.Checks, func(c CheckRow) bool { return strings.Contains(c.Title, "free on the disk") && c.Level != "ok" })
+		return out.Problems - (len(out.Checks) - len(rows)), rows
 	}
 	problems, rows := get("GET", "/api/selfcheck")
 	if problems != 1 || rows[0].Action != "fix-permissions" || !strings.Contains(rows[0].Detail, "config.json") {
