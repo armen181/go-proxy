@@ -161,18 +161,18 @@ type Server struct {
 	opts    Options
 	handler http.Handler
 	log     *log.Logger
-	// dshProxy holds the DSH web UI tickets and proxy sessions (dshproxy.go);
+	// pageStore holds the tickets and sessions of the PCs' pages (gateway.go);
 	// dshTestBackend replaces the Remote PCs in tests.
-	dshOnce        sync.Once
-	dshProxy       *dshProxyState
+	pageOnce       sync.Once
+	pageStore      *pageState
 	dshTestBackend dshBackend
 	// dshSignInAgainAfter is dshSignInPause (tests shorten it).
 	dshSignInAgainAfter time.Duration
-	// dshGatewayPort is the port of the DSH gateway listener (0 = none);
+	// gatewayBase is the port of the DSH gateway listener (0 = none);
 	// with DSHGatewayPerPC it is the first port of the per-PC range.
-	dshGatewayPort atomic.Int32
-	dshPerPCMu     sync.Mutex
-	dshPerPC       map[string]*dshPerPCListener
+	gatewayBase atomic.Int32
+	gatewayMu   sync.Mutex
+	gateways    map[pageKey]*gatewayListener
 	// sseSlots is the SSE subscriber semaphore (created on first use).
 	sseOnce  sync.Once
 	sseSlots chan struct{}
@@ -374,12 +374,16 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/machines/{id}/dsh", s.auth(s.handleMachineDSH))
 	mux.HandleFunc("/api/machines/{id}/dsh/login", s.authWeb(s.handleMachineDSHLogin))
 	mux.HandleFunc("/api/machines/{id}/dsh/open", s.authWeb(s.handleMachineDSHOpen))
+	mux.HandleFunc("/api/machines/{id}/apps", s.authWeb(s.handleMachineApps))
+	mux.HandleFunc("/api/machines/{id}/apps/{app}", s.authWeb(s.handleMachineApp))
+	mux.HandleFunc("/api/machines/{id}/apps/{app}/open", s.authWeb(s.handleMachineAppOpen))
 	mux.HandleFunc("/api/machines/{id}/webui/password", s.authWeb(s.handleMachineWebUIPassword))
 	mux.HandleFunc("/api/machines/{id}/jobs/{jobId}", s.authWeb(s.handleMachineJobs))
 	// Terminal: the ticket is issued after a password re-check (web login or
 	// operator token). The websocket takes only the one-time ticket.
 	mux.HandleFunc("/api/machines/{id}/terminal-ticket", s.authWeb(s.handleTerminalTicket))
 	mux.HandleFunc("/api/machines/{id}/terminal", s.handleTerminal)
+	mux.HandleFunc("/api/machines/{id}/terminals/{terminal}", s.authWeb(s.handleTerminalEnd))
 	mux.HandleFunc("/api/stats", s.auth(s.handleStats))
 	mux.HandleFunc("/api/stats/timeseries", s.auth(s.handleStatsTimeseries))
 	mux.HandleFunc("/api/stats/series", s.auth(s.handleStatsSeries))

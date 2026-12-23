@@ -649,7 +649,6 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 	if err := s.dshRevoke(m); err != nil {
 		return err
 	}
-	s.CloseDSHTunnel(id)
 	if _, err := s.live.Update(func(c *config.Config) error {
 		kept := c.Machines[:0]
 		for _, x := range c.Machines {
@@ -665,6 +664,8 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 	}); err != nil {
 		return err
 	}
+	s.CloseDSHTunnel(id)
+	s.closeTunnel(appsTunnel(id))
 	if !removeKey {
 		s.endAccess("", []config.Machine{m})
 	}

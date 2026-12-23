@@ -684,6 +684,8 @@ type Machine struct {
 	// DSHGatewayPort is GoProxy's own port for this PC's dsh pages (Open DSH),
 	// kept so links survive a restart. 0 = none given out yet.
 	DSHGatewayPort int `json:"dshGatewayPort,omitempty"`
+	// Apps are web apps on the PC's localhost that GoProxy can open.
+	Apps []PCApp `json:"apps,omitempty"`
 	// DSHMCPKeyID is the MCP key Set up DSH made for dsh on this PC (AI
 	// access to the Remote PCs); "" when it has none.
 	DSHMCPKeyID string `json:"dshMCPKeyID,omitempty"`
@@ -693,6 +695,16 @@ type Machine struct {
 	// MCPKeyID is the MCP key Setup made for opencode on this PC (AI access
 	// to the Remote PCs); "" when it has none.
 	MCPKeyID string `json:"mcpKeyID,omitempty"`
+}
+
+// PCApp is a web app on a PC's localhost, a dev server for example. Port is the
+// app's on the PC; GatewayPort is GoProxy's own port that shows it (0 = none
+// given out yet).
+type PCApp struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Port        int    `json:"port"`
+	GatewayPort int    `json:"gatewayPort,omitempty"`
 }
 
 // SSHIdentity is GoProxy's own SSH key, used to log in to remote PCs.
@@ -1116,6 +1128,13 @@ func (c *Config) Validate() error {
 	for _, m := range c.Machines {
 		if m.CompactAtTokens < 0 {
 			return fmt.Errorf("machine %s compactAtTokens must not be negative", m.ID)
+		}
+		apps := map[string]bool{"": true}
+		for _, a := range m.Apps {
+			if apps[a.ID] || a.Port < 1 || a.Port > 65535 {
+				return fmt.Errorf("machine %s: app %q needs an id of its own and a port from 1 to 65535", m.ID, a.ID)
+			}
+			apps[a.ID] = true
 		}
 	}
 	if lw := c.Settings.LowWrite; lw != nil && lw.MemoryMB != 0 && (lw.MemoryMB < MinLowWriteMemoryMB || lw.MemoryMB > MaxLowWriteMemoryMB) {
@@ -1737,6 +1756,7 @@ func cloneConfig(c *Config) *Config {
 	cp.Machines = append([]Machine(nil), c.Machines...)
 	for i := range cp.Machines {
 		cp.Machines[i].Models = append([]string(nil), c.Machines[i].Models...)
+		cp.Machines[i].Apps = append([]PCApp(nil), c.Machines[i].Apps...)
 	}
 	if c.SSHIdentity != nil {
 		id := *c.SSHIdentity

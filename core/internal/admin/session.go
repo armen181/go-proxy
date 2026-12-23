@@ -181,13 +181,18 @@ func (s *sessionStore) destroy(token string) {
 	}
 }
 
-// destroyAllExcept removes every session except keep.
+// destroyAllExcept removes every session except keep, and ends all terminals
+// but keep's, also those of a session that expired before.
 func (s *sessionStore) destroyAllExcept(keep string) {
 	s.mu.Lock()
 	var ended []context.CancelFunc
 	for tok := range s.sessions {
 		if tok != keep {
 			delete(s.sessions, tok)
+		}
+	}
+	for tok := range s.terminals {
+		if tok != keep {
 			ended = append(ended, s.takeTerminalsLocked(tok)...)
 		}
 	}
@@ -197,8 +202,9 @@ func (s *sessionStore) destroyAllExcept(keep string) {
 	}
 }
 
-// trackTerminal ties an open terminal to the web session that opened it, so
-// logout and a password change end it. The operator token ("") is never
+// trackTerminal ties a terminal to the web session that used it last, so
+// logout and a password change end it. A session that only expires does not: a
+// kept terminal waits for the next login. The operator token ("") is never
 // tied. It returns false when that session has already ended. untrack must
 // be called when the terminal ends.
 func (s *sessionStore) trackTerminal(session string, cancel context.CancelFunc) (untrack func(), ok bool) {
@@ -533,7 +539,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if tok := bearer(r.Header.Get("Authorization")); tok != "" {
 		s.sessions.destroy(tok)
-		s.endDSHSessions(tok)
+		s.endPages(tok)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -670,7 +676,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.sessions.destroyAllExcept(tok)
-	s.endDSHSessionsExcept(tok)
+	s.endPagesExcept(tok)
 	s.sessions.clearMustChange(tok)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

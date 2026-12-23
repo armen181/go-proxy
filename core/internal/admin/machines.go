@@ -57,6 +57,10 @@ type machineJSON struct {
 	Work           *machineWorkJSON `json:"work,omitempty"`
 	Job            *machineJobJSON  `json:"job,omitempty"`
 	WaitingJob     *machineJobJSON  `json:"waitingJob,omitempty"`
+	// Apps are the web apps on the PC's localhost that GoProxy can open.
+	Apps []appJSON `json:"apps,omitempty"`
+	// Terminals are the shells GoProxy keeps open on the PC.
+	Terminals []terminalJSON `json:"terminals,omitempty"`
 	// MCPMachines are the Remote PCs this PC's opencode may use through its
 	// own MCP key (Setup OpenCode); ids only, never the key.
 	MCPMachines []string `json:"mcpMachines,omitempty"`
@@ -123,6 +127,8 @@ type activityJSON struct {
 // PCs of the PC's own MCP key.
 func (s *Server) machineJSONOf(v machines.View) machineJSON {
 	m := machineView(v)
+	m.Apps = appsJSON(v.Apps)
+	m.Terminals = s.terminalsOf(v.ID)
 	for _, k := range s.opts.Live.Get().MCPKeys {
 		if v.MCPKeyID != "" && k.ID == v.MCPKeyID {
 			m.MCPMachines = slices.Clone(k.Machines)
@@ -134,6 +140,30 @@ func (s *Server) machineJSONOf(v machines.View) machineJSON {
 		}
 	}
 	return m
+}
+
+// terminalJSON is a shell GoProxy keeps open. Left is when the last browser
+// went away; Open: one is looking at it.
+type terminalJSON struct {
+	ID      string    `json:"id"`
+	Started time.Time `json:"started"`
+	Left    time.Time `json:"left,omitzero"`
+	Open    bool      `json:"open"`
+}
+
+func (s *Server) terminalsOf(id string) []terminalJSON {
+	if s.opts.Terminals == nil {
+		return nil
+	}
+	var list []terminalJSON
+	for _, i := range s.opts.Terminals.List(id) {
+		t := terminalJSON{ID: i.ID, Started: i.Started.UTC().Truncate(time.Second), Open: i.Open}
+		if !i.Left.IsZero() {
+			t.Left = i.Left.UTC().Truncate(time.Second)
+		}
+		list = append(list, t)
+	}
+	return list
 }
 
 func machineView(v machines.View) machineJSON {
@@ -213,6 +243,10 @@ func (s *Server) machinesRoute(read, write http.HandlerFunc) http.HandlerFunc {
 func machineErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, machines.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "machine not found"})
+		return
+	}
+	if errors.Is(err, machines.ErrNoApp) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -394,7 +428,10 @@ func (s *Server) handleMachineRemove(w http.ResponseWriter, r *http.Request) {
 		machineErr(w, err)
 		return
 	}
-	s.closeStaleDSHGateways()
+	s.closeStaleGateways()
+	if s.opts.Terminals != nil {
+		s.opts.Terminals.EndAll(id)
+	}
 	// The PC's own MCP keys (opencode's and dsh's) go with it.
 	for _, k := range []string{pc.MCPKeyID, pc.DSHMCPKeyID} {
 		if k != "" {

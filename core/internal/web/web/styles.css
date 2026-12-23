@@ -2364,6 +2364,15 @@ input[type="range"].range::-moz-range-thumb {
 .machine-fact:first-child { border-top: none; }
 .machine-fact .machine-label { margin: 0; }
 .machine-fact > span:last-child { text-align: right; overflow-wrap: anywhere; }
+#mach-term-slot, #mach-webui-slot { display: contents; }
+.term-kept { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.app-list { list-style: none; margin: 8px 0 12px; padding: 0; }
+.app-list li { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); font-size: 13.5px; }
+.app-list .app-name { font-weight: 600; overflow-wrap: anywhere; }
+.app-list .machine-btns { margin: 0 0 0 auto; flex: none; }
+.app-found { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 4px; }
+.app-add { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
+.app-add .field { flex: 1 1 140px; margin: 0; }
 .machine-alert {
   display: flex;
   flex-direction: column;

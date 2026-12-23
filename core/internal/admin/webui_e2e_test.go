@@ -792,7 +792,7 @@ func TestWebUIRemotePCs(t *testing.T) {
 		// the password re-check, the panel controls and the close texts.
 		"Open terminal",
 		"data-term=",
-		"Press Enter to connect again",
+		"for a new terminal",
 		"data-job-close",
 		"Search models",
 		"mm-result",
@@ -829,7 +829,12 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"Closed: ",
 		"Shell exited",
 		"Closed after 30 minutes idle",
-		"Too many terminals open (4 max)",
+		"Too many terminals open. End one on its PC's page first",
+		"Back to terminal",
+		"keep: true",
+		"/terminals/",
+		"Apps on this PC",
+		"'/apps/' + encodeURIComponent(app.id) + '/open'",
 		"Couldn't connect",
 		// AI access to Remote PCs (MCP) settings card, key dialogs and the PC page.
 		"AI access to Remote PCs (MCP)",

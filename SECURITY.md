@@ -166,10 +166,28 @@ Device tokens expire after 90 days without use. They cannot:
   browsers cannot set headers there. The websocket upgrade accepts only the
   admin page's own origin.
 - **No keystroke logging.** Keystrokes, command text and terminal output are not
-  logged or stored. The activity log records only "Terminal opened" and "Terminal
-  closed" with the session length.
-- **Terminal limits.** At most 4 terminals open at once; a terminal closes after
-  30 minutes with no traffic in either direction.
+  logged or written to disk. The activity log records only that a terminal was
+  opened, opened again or closed, with the session length.
+- **Kept terminals.** GoProxy keeps a shell without a browser for 24 hours, with its
+  last output (up to 256 KB) in memory. Going back to it needs the same ticket and
+  password re-check as a new one, and any login that may open terminals can do it.
+  Logging out the login that used it last ends it, and so does a new admin password.
+  A login that only expires (2 hours without use) does not end it.
+- **Terminal limits.** At most 8 terminals at once, kept ones included; a window
+  closes after 30 minutes with no traffic in either direction.
+- **Apps on a PC.** An app of the PC's localhost is served on a GoProxy port of its
+  own (admin bind address), behind the Host and Origin guard, to browsers with a
+  cookie for that one app (`gp_app_<id>`, HttpOnly, SameSite=Lax, 12 hours at most),
+  given once per one-time ticket from `POST /api/machines/{id}/apps/{app}/open` (web
+  login, admin password re-check). It ends with that login. GoProxy connects only to
+  the ports in the PC's list, at the PC's localhost. The app's pages run their own
+  scripts, so they get neither the admin UI's origin nor GoProxy's cookies: names
+  with `gp_` go neither to an app nor from it. HttpOnly cookies are kept apart per
+  app; other cookies are shared between the apps, because browsers ignore ports.
+  Requests from another origin and service workers are refused, and
+  Clear-Site-Data, Strict-Transport-Security and Alt-Svc are dropped. Over plain
+  http the traffic between your browser and GoProxy is not encrypted, as with the
+  admin UI.
 - **PC actions need a web login.** Install, update, connect, disconnect, the web
   UI settings, the job log and the web UI password are web login only. Phone
   (device) tokens get 403. Actions run only the fixed scripts GoProxy has, over
@@ -231,7 +249,7 @@ Device tokens expire after 90 days without use. They cannot:
 - To revoke GoProxy's access to a PC, remove its line from `authorized_keys`
   (or use **Remove** with the key option in the web UI).
 - **When a login ends:** logging out, or changing the admin password, closes
-  that login's open terminals and cancels its unused terminal tickets.
+  that login's terminals, DSH and app pages, and cancels its unused tickets.
 - **Unresponsive or hostile PCs:** a command or terminal ends when its time
   limit passes even if the PC never answers, and a PC's command output is cut
   at 4 MiB (8 KiB per line).

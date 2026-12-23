@@ -713,7 +713,7 @@ func run() error {
 		Machines:        machineSvc,
 		MCP:             mcpHandler,
 		OpencodeModels:  proxySrv.OpencodeModels,
-		Terminals:       terminal.NewManager(4, 30*time.Minute),
+		Terminals:       terminal.NewManager(8, 30*time.Minute),
 		CacheWatch:      cacheWatch,
 		Sessions:        sessionReg,
 		PeakSchedule:    peakSchedule,

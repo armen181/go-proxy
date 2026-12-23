@@ -48,6 +48,7 @@ func (c *fakeClock) Advance(d time.Duration) {
 // termFixture is the admin API with a machines service over a loopback SSH
 // server, a terminal manager and an injectable clock.
 type termFixture struct {
+	srv   *Server
 	ts    *httptest.Server
 	ssh   *sshtest.Server
 	svc   *machines.Service
@@ -82,6 +83,7 @@ func newTermFixture(t *testing.T) *termFixture {
 	})
 	clk := &fakeClock{t: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
 	srv.sessions.clock = clk.Now
+	f.srv = srv
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	f.ts, f.svc, f.clock, f.bus = ts, ms, clk, bus

@@ -332,7 +332,7 @@ func TestDSHProxyTicketRules(t *testing.T) {
 		t.Fatalf("ticket used twice = %d, want 401", code)
 	}
 	u = f.open(t, "pc1", session)
-	f.clock.Advance(dshTicketTTL + time.Second)
+	f.clock.Advance(pageTicketTTL + time.Second)
 	if code, _ := get(t, browser(t), u); code != http.StatusUnauthorized {
 		t.Fatalf("old ticket = %d, want 401", code)
 	}
@@ -550,7 +550,7 @@ func freeBase(t *testing.T) int {
 
 func mustGateway(t *testing.T, srv *Server, id string) int {
 	t.Helper()
-	port, err := srv.ensureDSHGatewayListener(id)
+	port, err := srv.ensureGateway(pageKey{machine: id})
 	if err != nil {
 		t.Fatalf("gateway for %s: %v", id, err)
 	}
@@ -572,7 +572,7 @@ func answers(port int) bool {
 func TestDSHGatewayPortIsFixedPerPC(t *testing.T) {
 	live, saved := gatewayLive("pc1", "pc2"), 0
 	first := gatewayServer(t, live, freeBase(t), &saved)
-	base := int(first.dshGatewayPort.Load())
+	base := int(first.gatewayBase.Load())
 	p2, p1 := mustGateway(t, first, "pc2"), mustGateway(t, first, "pc1")
 	if p1 == p2 || saved == 0 {
 		t.Fatalf("ports %d and %d, saved %d times; want two ports, saved", p1, p2, saved)

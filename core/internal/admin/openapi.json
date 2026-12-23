@@ -7789,7 +7789,7 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle)."
+                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                       }
                     },
                     "publicKey": {
@@ -7879,7 +7879,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                     }
                   }
                 }
@@ -8074,7 +8074,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                     },
                     "activity": {
                       "type": "array",
@@ -8172,7 +8172,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                     }
                   }
                 }
@@ -8368,7 +8368,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                     }
                   }
                 }
@@ -8478,7 +8478,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                     }
                   }
                 }
@@ -8841,6 +8841,424 @@
           },
           "404": {
             "description": "Unknown PC"
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/terminals/{terminal}": {
+      "delete": {
+        "summary": "End a kept terminal",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "delete_api_machines_id_terminals_terminal",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Ends a shell GoProxy keeps on the PC, and what runs in it. Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "terminal",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Ended"
+          },
+          "404": {
+            "description": "The terminal has ended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/apps": {
+      "get": {
+        "summary": "Web apps on a remote PC",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get_api_machines_id_apps",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "The saved web apps on the PC's localhost, and other programs that listen there now (found, by one SSH command; findError when the PC did not answer). Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Apps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "apps": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "port": {
+                            "type": "integer",
+                            "description": "The app's port on the PC"
+                          },
+                          "gatewayPort": {
+                            "type": "integer",
+                            "description": "GoProxy's port that shows it; absent until it was opened"
+                          }
+                        }
+                      }
+                    },
+                    "found": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "port": {
+                            "type": "integer"
+                          },
+                          "process": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "findError": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown PC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Add a web app on a remote PC",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_apps",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Saves a port of the PC's localhost as an app that GoProxy can open. Without a name it is called \"Port N\". At most 20 per PC. Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "port"
+                ],
+                "properties": {
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 64
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The app",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "port": {
+                      "type": "integer",
+                      "description": "The app's port on the PC"
+                    },
+                    "gatewayPort": {
+                      "type": "integer",
+                      "description": "GoProxy's port that shows it; absent until it was opened"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad port or name, the port is in the list already, or too many apps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown PC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/apps/{app}": {
+      "delete": {
+        "summary": "Remove a web app from the list",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "delete_api_machines_id_apps_app",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Closes the pages that are open through GoProxy. The app itself goes on. Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "404": {
+            "description": "Unknown PC or app",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/apps/{app}/open": {
+      "post": {
+        "summary": "Open a web app of a remote PC through GoProxy",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_apps_app_open",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "A one-time link (60 s) to the app on a GoProxy port of its own (gatewayPort), on the host of this request. Opening it gives a cookie for this app (HttpOnly, SameSite=Lax, ends with the web login). Requests then go to localhost and the app's port on the PC, over GoProxy's SSH connection. When the web login's last password entry is over 10 minutes old the body must carry the admin password (401 {\"error\":\"password required\"} otherwise). Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One-time link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    },
+                    "expiresIn": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Password required or wrong",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown PC or app",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No free port, or the gateway is not running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -9377,7 +9795,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Issues a one-time ticket (60 s, bound to this PC and the terminal size) for GET /api/machines/{id}/terminal. A web session whose admin password was entered more than 10 minutes ago must send password in the body; a wrong password counts toward the login lockout. The operator token needs no password. Device tokens get 403. The password is never logged or echoed.",
+        "description": "Issues a one-time ticket (60 s, bound to this PC and the terminal size) for GET /api/machines/{id}/terminal. With keep the shell goes on for 24 hours when the websocket goes away; terminal is the id of a kept one to go on with (terminals in the PC). A web session whose admin password was entered more than 10 minutes ago must send password in the body; a wrong password counts toward the login lockout. The operator token needs no password. Device tokens get 403. The password is never logged or echoed.",
         "parameters": [
           {
             "name": "id",
@@ -9410,6 +9828,14 @@
                     "minimum": 1,
                     "maximum": 200,
                     "default": 24
+                  },
+                  "keep": {
+                    "type": "boolean",
+                    "description": "Keep the shell when the websocket goes away"
+                  },
+                  "terminal": {
+                    "type": "string",
+                    "description": "A kept terminal to go on with"
                   }
                 }
               }
@@ -9520,7 +9946,7 @@
           "machines"
         ],
         "operationId": "get_api_machines_id_terminal",
-        "description": "Upgrades to a websocket and bridges it to a login shell on the PC. The one-time ticket from terminal-ticket in ?ticket= is the only credential, and it is spent by this request. Binary frames carry raw terminal bytes both ways. Text frames carry JSON {\"type\":\"resize\",\"cols\":N,\"rows\":N} from the browser. The server closes with 1000 when the shell exits, 4001 after 30 minutes idle, 4002 when 4 terminals are already open, 4003 when the PC's host key changed, 4004 when SSH failed. Origin must be the admin listener's own host. The activity log gets Terminal opened and Terminal closed entries; keystrokes and output are never stored.",
+        "description": "Upgrades to a websocket and bridges it to a login shell on the PC. The one-time ticket from terminal-ticket in ?ticket= is the only credential, and it is spent by this request. Binary frames carry raw terminal bytes both ways. Text frames carry JSON: {\"type\":\"resize\",\"cols\":N,\"rows\":N} and, for a kept shell, {\"type\":\"end\"} from the browser. A kept shell first sends {\"type\":\"terminal\",\"id\":\"…\",\"replay\":bool}; with replay the next binary frame is its last output, and the client must not send its terminal's answers to that frame. The server closes with 1000 when the shell ended, 4001 after 30 minutes idle, 4002 when 8 terminals are open or kept, 4003 when the PC's host key changed, 4004 when SSH failed, 4005 when the terminal was opened somewhere else, 4006 when the kept terminal has ended. Origin must be the admin listener's own host. The activity log gets Terminal opened and Terminal closed entries; keystrokes and output are never stored.",
         "parameters": [
           {
             "name": "id",

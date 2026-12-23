@@ -7,13 +7,16 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/sshx"
 )
 
 // dshTunnel is the SSH connection GoProxy keeps to a PC while its dsh web UI
 // is used through GoProxy (Open DSH). Connections to the web UI are forwarded
-// over it, so the web UI can stay on the PC's loopback.
+// over it, so the web UI can stay on the PC's loopback. The PC's apps have one
+// of their own (appsTunnel).
 type dshTunnel struct {
 	mu      sync.Mutex
 	c       *sshx.Client
@@ -47,26 +50,31 @@ func (c *tunnelConn) Close() error {
 	return err
 }
 
-func (s *Service) tunnel(id string) *dshTunnel {
+// appsTunnel is the name of the connection the PC's apps share.
+func appsTunnel(id string) string { return id + "/apps" }
+
+func (s *Service) tunnel(name string) *dshTunnel {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tunnels == nil {
 		s.tunnels = map[string]*dshTunnel{}
 	}
-	t := s.tunnels[id]
+	t := s.tunnels[name]
 	if t == nil {
 		t = &dshTunnel{}
-		s.tunnels[id] = t
+		s.tunnels[name] = t
 	}
 	return t
 }
 
 // CloseDSHTunnel drops the PC's tunnel (the PC was removed, or its web UI
 // stopped or moved). The next use opens a new one.
-func (s *Service) CloseDSHTunnel(id string) {
+func (s *Service) CloseDSHTunnel(id string) { s.closeTunnel(id) }
+
+func (s *Service) closeTunnel(name string) {
 	s.mu.Lock()
-	t := s.tunnels[id]
-	delete(s.tunnels, id)
+	t := s.tunnels[name]
+	delete(s.tunnels, name)
 	s.mu.Unlock()
 	if t == nil {
 		return
@@ -97,20 +105,29 @@ func (s *Service) DSHTarget(ctx context.Context, id string) (string, error) {
 }
 
 // DSHDial opens a connection to listen (the web UI's host:port) from the PC
-// itself, over GoProxy's SSH connection to it. A broken connection is
-// replaced once.
+// itself, over GoProxy's SSH connection to it.
 func (s *Service) DSHDial(ctx context.Context, id, listen string) (net.Conn, error) {
+	conn, err := s.dialFrom(ctx, id, id, listen)
+	if errors.Is(err, ErrAppDown) {
+		err = errors.New("could not reach the DSH web UI on the PC")
+	}
+	return conn, err
+}
+
+// dialFrom opens a connection to addr from the PC itself, over the SSH
+// connection with that name. A broken one is replaced once.
+func (s *Service) dialFrom(ctx context.Context, id, name, addr string) (net.Conn, error) {
 	m, err := s.findOrErr(id)
 	if err != nil {
 		return nil, err
 	}
-	t := s.tunnel(id)
+	t := s.tunnel(name)
 	for attempt := 0; attempt < 2; attempt++ {
 		c, err := t.client(ctx, s, m)
 		if err != nil {
 			return nil, err
 		}
-		conn, err := c.Raw().DialContext(ctx, "tcp", listen)
+		conn, err := c.Raw().DialContext(ctx, "tcp", addr)
 		if err == nil {
 			t.mu.Lock()
 			t.active++
@@ -121,9 +138,17 @@ func (s *Service) DSHDial(ctx context.Context, id, listen string) (net.Conn, err
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		// The PC itself says no: the SSH connection is fine, and others use it.
+		var no *ssh.OpenChannelError
+		if errors.As(err, &no) {
+			if no.Reason == ssh.Prohibited {
+				return nil, errNoForwarding
+			}
+			return nil, ErrAppDown
+		}
 		t.drop(c)
 	}
-	return nil, errors.New("could not reach the DSH web UI on the PC")
+	return nil, errors.New("the connection to the PC broke off")
 }
 
 func (t *dshTunnel) client(ctx context.Context, s *Service, m config.Machine) (*sshx.Client, error) {

@@ -41,9 +41,9 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/config/` | `Config`, `Settings`, validation, encrypted save/load, price and model facts |
 | `core/internal/admin/` | admin REST, SSE, web login, device tokens, OpenAPI |
 | `core/internal/sshx/` | Remote PCs: GoProxy's SSH identity, local-network address check, host-key pinning, `sh -s` runs |
-| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log, opencode setup, DeepSeek Harness setup (`dsh.go`, `dshpatch.go`), MCP command runs and temporary SSH grants (`mcp.go`), long jobs that outlive the connection (`jobs.go`, their shell side `jobscripts.go`), reading and writing files (`files.go`) |
+| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log, opencode setup, DeepSeek Harness setup (`dsh.go`, `dshpatch.go`), MCP command runs and temporary SSH grants (`mcp.go`), long jobs that outlive the connection (`jobs.go`, their shell side `jobscripts.go`), reading and writing files (`files.go`), web apps on the PC's localhost (`apps.go`) |
 | `core/internal/mcp/` | MCP server for Remote PCs on `/mcp`: stateless JSON-RPC, MCP keys, tools `list_pcs`, `run_command`, `get_ssh_access`, `start_job`, `job_status`, `job_output`, `stop_job`, `list_jobs`, `read_file`, `write_file`; 4 commands at a time; saved history of the calls (`history.go`, `mcp-history.log`) |
-| `core/internal/terminal/` | Remote PC terminal: websocket to SSH PTY bridge, limits (4 open, 30 min idle), no keystroke logging |
+| `core/internal/terminal/` | Remote PC terminal: websocket to SSH PTY bridge; shells that go on without a browser (24 h, `history.go` has their last output); limits (8 shells, 30 min idle), no keystroke logging |
 | `core/internal/web/web/` | embedded web UI (vanilla JS, no build step) |
 | `core/internal/netguard/` | Host and Origin guard for both listeners |
 | `core/internal/store/` | request log, bodies log (both rings), `state.json` |
@@ -96,12 +96,13 @@ Model ids may carry a provider prefix (`opencode-go/`, `commandcode/`,
 upstream call.
 
 Admin listener and web UI (default `127.0.0.1:4881`): `/` (the UI), `/api/*`.
-DSH gateway (admin bind, one port per PC from `settings.dshGatewayPort` on,
-default admin port + 1; stored as the PC's `dshGatewayPort`): only
-`/pc/{id}/dsh/`, that PC's DeepSeek Harness web UI through GoProxy, with its own
-cookie from a one-time ticket (`core/internal/admin/dshproxy.go`). The separate
-ports keep a PC's pages off the admin UI's origin, whose localStorage holds the
-login, and off the other PCs' DSH.
+Gateway for the pages of a PC (admin bind, one port per page from
+`settings.dshGatewayPort` on, default admin port + 1; `core/internal/admin/gateway.go`):
+`/pc/{id}/dsh/` is the PC's DeepSeek Harness web UI (`dshproxy.go`, port in the PC's
+`dshGatewayPort`), and each app on the PC's localhost has a port for itself
+(`pcapps.go`, port in `machines[].apps[].gatewayPort`). Each has its own cookie from
+a one-time ticket. The separate ports keep these pages off the admin UI's origin,
+whose localStorage holds the login, and apart from each other.
 The route table is in `core/internal/admin/admin.go`. The groups are:
 `/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/routing`,
 `/api/groups*`, `/api/settings`, `/api/sessions*`, `/api/cache-guard*`,

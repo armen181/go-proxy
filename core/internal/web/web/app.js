@@ -2744,8 +2744,7 @@
       '<div class="machine-cell machine-oc"><div><span class="machine-prog">opencode</span> ' + machineOpencodeHTML(v) + '</div>' +
         '<div><span class="machine-prog">DSH</span> ' + machineDSHHTML(v) + '</div></div>' +
       '<div class="machine-cell machine-checked"><span class="machine-label">Last checked</span>' + escapeHtml(machineCheckedText(st)) + '</div>' +
-      '<div class="machine-cell machine-actions"><button class="btn btn-term btn-sm" data-term="' + escapeHtml(v.id) + '"' +
-        (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+      '<div class="machine-cell machine-actions">' + termButtonsHTML(v, 'data-term="' + escapeHtml(v.id) + '"', false) +
         machOpenDSHHTML(v, 'btn btn-sm') +
         machOpenWebHTML(v, 'btn btn-primary btn-sm') +
         '<button class="btn btn-secondary btn-sm" data-check="' + escapeHtml(v.id) + '"' +
@@ -2772,7 +2771,7 @@
       btn.addEventListener('click', function (e) {
         e.stopPropagation();
         var v = (mach.list || []).filter(function (x) { return x.id === btn.getAttribute('data-term'); })[0];
-        if (v) termOpen(v);
+        if (v) termOpen(v, (termLast(v) || {}).id);
       });
     });
     $$('[data-check]', viewEl).forEach(function (btn) {
@@ -2937,6 +2936,8 @@
       // The buttons on the page hold this machine object: update it in place.
       m.status = now.status;
       m.work = now.work;
+      m.terminals = now.terminals;
+      m.apps = now.apps;
       m.job = now.job;
       m.waitingJob = now.waitingJob;
       paintMachineStatus();
@@ -3095,6 +3096,7 @@
     viewEl.innerHTML = '<div class="machine-back"><a href="#/machines" class="btn btn-ghost btn-sm">&larr; Remote PCs</a></div>' +
       '<div id="mach-page"><div class="setting-sub">Loading…</div></div>';
     mach.lastRead = Date.now();
+    mach.found = null;
     loadMachinePage(id).then(function (p) {
       paintMachinePage();
       if (firstLoad) checkStaleMachines([p.machine]);
@@ -3129,7 +3131,7 @@
     }
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Overview</h3>' +
-      '<div class="view-actions"><button class="btn btn-term btn-sm" id="mach-term-open"' + (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+      '<div class="view-actions"><span id="mach-term-slot">' + termButtonsHTML(v, 'id="mach-term-open"', true) + '</span>' +
       machOpenDSHHTML(v, 'btn btn-sm') +
       '<span id="mach-webui-slot">' + machOpenWebHTML(v, 'btn btn-primary btn-sm') + '</span>' +
       '<button class="btn btn-secondary btn-sm" id="mach-check"' + (needs ? ' disabled' : '') + '>Check now</button>' +
@@ -3143,6 +3145,7 @@
     html += '<div id="mach-models-slot"></div>';
     html += machWebSectionHTML(v);
     html += machDSHSectionHTML(v);
+    html += machAppsSectionHTML(v);
     html += machUsageSectionHTML(v);
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Activity</h3></div>' +
@@ -3197,10 +3200,19 @@
     $('#mach-remove', el).addEventListener('click', function () { openRemoveMachine(v); });
     var ck = $('#mach-confirm-key', el);
     if (ck) ck.addEventListener('click', function () { confirmMachineKey(v, ck); });
-    var to = $('#mach-term-open', el);
-    if (to) to.addEventListener('click', function () { termOpen(v); });
+    // On the holders: the buttons inside are drawn again with the status.
+    $('#mach-term-slot', el).addEventListener('click', function (e) {
+      if (e.target.closest('[data-term-new]')) termOpen(v);
+      else if (e.target.closest('#mach-term-open')) termOpen(v, (termLast(v) || {}).id);
+    });
+    $('#mach-facts', el).addEventListener('click', function (e) {
+      var go = e.target.closest('[data-term-go]'), end = e.target.closest('[data-term-end]');
+      if (go) termOpen(v, go.getAttribute('data-term-go'));
+      else if (end) termConfirmEnd(v, end.getAttribute('data-term-end'));
+    });
     discloseSections(el, 'pc', {});
     wireMachineSections(v, el);
+    wireApps(v, el);
     putBack();
     if (!mach.usage || mach.usage.machineId !== v.id) loadMachineUsage(v);
   }
@@ -3214,6 +3226,7 @@
       machineFact('opencode', machineOpencodeHTML(v)) +
       machineFact('DSH', machineDSHHTML(v)) +
       (st.online ? machineFact('Working now', escapeHtml(machineWorkText(v))) : '') +
+      ((v.terminals || []).length ? machineFact('Terminals', termKeptHTML(v)) : '') +
       machineFact('Last checked', escapeHtml(machineCheckedText(st))) +
       machineFact('Host key', '<span class="mono">' + escapeHtml(machineFingerprint(v)) + '</span>');
   }
@@ -3238,6 +3251,8 @@
     if (note) note.innerHTML = machStatusNoteHTML(v);
     var slot = $('#mach-webui-slot', el);
     if (slot) slot.innerHTML = machOpenWebHTML(v, 'btn btn-primary btn-sm');
+    var terms = $('#mach-term-slot', el);
+    if (terms) terms.innerHTML = termButtonsHTML(v, 'id="mach-term-open"', true);
     var line = $('#mach-web .machine-state', el);
     if (line) line.textContent = machWebState(v);
     var off = !(!!st.online && !machineNeedsKey(v) && !machineBusy(v)) || !!st.opencodeTooOld;
@@ -4505,18 +4520,135 @@
   }
 
 
+  // ---- Apps on a PC: web apps on its localhost, opened through GoProxy ----
+  // Server: core/internal/admin/pcapps.go. mach.found holds the programs found
+  // on the PC; they are looked for once per visit of the page, and on demand.
+
+  function machAppsSectionHTML(v) {
+    var apps = v.apps || [];
+    var port = apps.map(function (a) { return a.gatewayPort; }).filter(Boolean)[0];
+    return '<section class="card machine-section" id="mach-apps"><div class="card-header"><h3>Apps on this PC</h3></div>' +
+      '<p class="machine-state">Web apps that run on ' + escapeHtml(v.name) + ', such as a dev server. GoProxy opens them in this browser, also when they answer only on the PC itself (localhost).</p>' +
+      (apps.length ? '<ul class="app-list">' + apps.map(function (a) {
+        return '<li><span class="app-name">' + escapeHtml(a.name) + '</span><span class="muted">localhost:' + a.port + '</span>' +
+          '<span class="machine-btns"><button class="btn btn-primary btn-sm" data-app-open="' + escapeHtml(a.id) + '" aria-label="Open ' + escapeHtml(a.name) + '">Open</button>' +
+          '<button class="btn btn-ghost btn-sm" data-app-remove="' + escapeHtml(a.id) + '" aria-label="Remove ' + escapeHtml(a.name) + ' from the list">Remove</button></span></li>';
+      }).join('') + '</ul>' : '') +
+      '<div id="mach-apps-found">' + machFoundHTML(v) + '</div>' +
+      '<div class="app-add">' + machineField('mach-app-port', 'Port', 'number', '', '5173') +
+      machineField('mach-app-name', 'Name (optional)', 'text', '', 'Shop') +
+      '<button class="btn btn-secondary btn-sm" id="mach-app-add">Add and open</button></div>' +
+      '<div class="machine-dlg-err" id="mach-app-err" hidden></div>' +
+      (port ? '<p class="setting-note">Each app opens on a port of GoProxy, for example ' + port + '. If a page does not load on another device, allow its port in the firewall of the computer GoProxy runs on.</p>' : '') +
+      '</section>';
+  }
+
+  function machFoundHTML(v) {
+    var f = mach.found && mach.found.id === v.id ? mach.found : null;
+    if (!f) return '';
+    if (f.loading) return '<p class="muted">Looking for running apps…</p>';
+    var saved = (v.apps || []).map(function (a) { return a.port; });
+    var list = f.list.filter(function (x) { return saved.indexOf(x.port) < 0; });
+    var again = ' <button class="btn btn-ghost btn-sm" id="mach-app-look">Look again</button>';
+    if (f.error) return '<p class="muted">Could not look for running apps: ' + escapeHtml(f.error) + again + '</p>';
+    if (!list.length) return '<p class="muted">No other running app found.' + again + '</p>';
+    return '<p class="muted">Running on the PC. Click one to add and open it.' + again + '</p>' +
+      '<div class="app-found">' + list.map(function (x) {
+        return '<button class="chip" data-app-found="' + x.port + '" data-app-name="' + escapeHtml(x.process || '') + '">' +
+          (x.process ? escapeHtml(x.process) + ' · ' : 'Port ') + x.port + '</button>';
+      }).join('') + '</div>';
+  }
+
+  function paintFound() {
+    var box = $('#mach-apps-found', viewEl);
+    if (box && mach.page) box.innerHTML = machFoundHTML(mach.page.machine);
+  }
+
+  function lookForApps(v) {
+    var f = mach.found = { id: v.id, loading: true, list: [] };
+    paintFound();
+    api.get(machinePath(v.id, '/apps'), { quiet: true }).then(function (res) {
+      f.list = res.found || [];
+      f.error = res.findError || '';
+    }).catch(function (e) {
+      f.error = termErrText(e, 'the PC did not answer');
+    }).then(function () {
+      f.loading = false;
+      if (mach.found === f) paintFound();
+    });
+  }
+
+  function openApp(v, app) {
+    machineRecheck(v, '/apps/' + encodeURIComponent(app.id) + '/open', 'Open ' + app.name + ' on ' + v.name, function (res) {
+      if (!res || !res.url) return;
+      var w = window.open(res.url, '_blank');
+      if (!w) {
+        toast('Your browser blocked the new tab. Allow pop-ups for GoProxy, then click Open again.', 'error');
+        return;
+      }
+      try { w.opener = null; } catch (e) { /* closed already */ }
+    });
+  }
+
+  function wireApps(v, el) {
+    var box = $('#mach-apps', el);
+    function add(port, name) {
+      errShow('mach-app-err', box, '');
+      if (!(port >= 1 && port <= 65535)) { errShow('mach-app-err', box, 'Enter the port of the app, 1 to 65535.'); return; }
+      api.post(machinePath(v.id, '/apps'), { port: port, name: name }, { quiet: true }).then(function (app) {
+        $('#mach-app-port', viewEl).value = $('#mach-app-name', viewEl).value = '';
+        openApp(v, app);
+        return refreshMachinePage(v.id, true);
+      }).catch(function (e) { errShow('mach-app-err', viewEl, termErrText(e, 'Could not add the app.')); });
+    }
+    function addTyped() { add(parseInt($('#mach-app-port', box).value, 10), $('#mach-app-name', box).value.trim()); }
+    box.addEventListener('click', function (e) {
+      var b = e.target.closest('button');
+      if (!b) return;
+      function app(attr) { return (v.apps || []).filter(function (a) { return a.id === b.getAttribute(attr); })[0]; }
+      if (b.id === 'mach-app-add') addTyped();
+      else if (b.id === 'mach-app-look') lookForApps(v);
+      else if (b.hasAttribute('data-app-found')) add(+b.getAttribute('data-app-found'), b.getAttribute('data-app-name'));
+      else if (b.hasAttribute('data-app-open')) openApp(v, app('data-app-open'));
+      else if (b.hasAttribute('data-app-remove')) removeApp(v, app('data-app-remove'));
+    });
+    $$('input', box).forEach(function (f) {
+      f.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); addTyped(); } });
+    });
+    if ((v.status || {}).online && !machineNeedsKey(v) && (!mach.found || mach.found.id !== v.id)) lookForApps(v);
+  }
+
+  function removeApp(v, app) {
+    confirmDialog('Remove ' + app.name + ' from the list? The app itself goes on; pages that are open through GoProxy stop.', {
+      title: 'Remove app', confirmLabel: 'Remove'
+    }).then(function (ok) {
+      if (!ok) return;
+      return api.del(machinePath(v.id, '/apps/' + encodeURIComponent(app.id)), { quiet: true }).then(function () {
+        return refreshMachinePage(v.id, true);
+      });
+    }).catch(function (e) { toast(termErrText(e, 'Could not remove the app.'), 'error'); });
+  }
+
   // ---- PC terminal: xterm.js over the admin websocket ----
   // The ticket route re-checks the admin password when the web login is older
   // than 10 minutes. The socket then carries raw terminal bytes both ways; text
-  // frames from the browser are JSON control messages (resize only).
-  // Server: core/internal/admin/terminal.go.
+  // frames are JSON messages: resize from the browser, and which terminal this
+  // is from GoProxy. GoProxy keeps the shell when the page goes away (a phone
+  // that sleeps); the next page goes on with it and first gets its last output.
+  // Server: core/internal/admin/terminal.go, core/internal/terminal.
   var TERM_CLOSE_TEXT = {
     1000: 'Shell exited',
     4001: 'Closed after 30 minutes idle',
-    4002: 'Too many terminals open (4 max)',
+    1001: 'The GoProxy login ended',
+    4002: "Too many terminals open. End one on its PC's page first",
     4003: "This PC's identity changed",
-    4004: "Couldn't connect"
+    4004: "Couldn't connect",
+    4005: 'Opened in another window or on another device',
+    4006: 'This terminal has ended'
   };
+  // After these the shell still runs, and so it does when the connection is lost.
+  var TERM_STILL_RUNS = { 4001: true, 4005: true };
+  var TERM_RETRY_MS = [500, 1000, 2000, 4000, 8000, 15000];
   var TERM_KEYS = { esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D', ctrlc: '\x03' };
   // Cursor keys switch to SS3 sequences when the shell asks for application mode.
   var TERM_KEYS_APP = { up: '\x1bOA', down: '\x1bOB', right: '\x1bOC', left: '\x1bOD' };
@@ -4540,10 +4672,13 @@
     return { cols: Math.min(500, Math.max(20, cols)), rows: Math.min(200, Math.max(5, rows)) };
   }
 
-  function termTicket(id, size, password) {
-    var body = { cols: size.cols, rows: size.rows };
+  // termTicket: req is {id, addr, cols, rows, terminal}; terminal is a kept one
+  // to go on with.
+  function termTicket(req, password) {
+    var body = { cols: req.cols, rows: req.rows, keep: true };
+    if (req.terminal) body.terminal = req.terminal;
     if (password) body.password = password;
-    return api.post(machinePath(id, '/terminal-ticket'), body, { quiet: true });
+    return api.post(machinePath(req.id, '/terminal-ticket'), body, { quiet: true });
   }
 
   // termErrText shows the API's own message when it sent one.
@@ -4555,30 +4690,30 @@
   // termGetTicket gets a one-time ticket. When the server wants the admin
   // password, the dialog asks for it first. Callbacks run only while the
   // page it was asked on is still open.
-  function termGetTicket(id, addr, size, onTicket, onFail) {
+  function termGetTicket(req, onTicket, onFail) {
     if (termPending) return;
     termPending = true;
     var hash = location.hash;
     function stillHere() { return location.hash === hash; }
-    termTicket(id, size).then(function (res) {
+    termTicket(req).then(function (res) {
       termPending = false;
       if (stillHere()) onTicket(res.ticket);
     }).catch(function (e) {
       termPending = false;
       if (e && e.status === 401 && e.data && e.data.error === 'password required') {
-        if (stillHere()) termAskPassword(id, addr, size, onTicket);
+        if (stillHere()) termAskPassword(req, onTicket);
         return;
       }
-      toast(termErrText(e, 'Could not open the terminal.'), 'error');
-      if (onFail) onFail();
+      if (onFail) onFail(e);
+      else toast(termErrText(e, 'Could not open the terminal.'), 'error');
     });
   }
 
-  function termAskPassword(id, addr, size, onTicket) {
+  function termAskPassword(req, onTicket) {
     var hash = location.hash;
     var body = document.createElement('div');
-    body.innerHTML = '<p class="term-pw-hint">Enter the admin password to open a terminal on ' + escapeHtml(addr) +
-      '. It is asked again after 10 minutes.</p>' +
+    body.innerHTML = '<p class="term-pw-hint">Enter the admin password to ' + (req.terminal ? 'go back to the' : 'open a') +
+      ' terminal on ' + escapeHtml(req.addr) + '. It is asked again after 10 minutes.</p>' +
       machineField('term-pw', 'Admin password', 'password', '', '') +
       '<div class="machine-dlg-err" id="term-pw-err" hidden></div>';
     var dlg = openModal('Open terminal', body, {
@@ -4590,7 +4725,7 @@
           onClick: function () {
             var pw = $('#term-pw', body).value;
             if (!pw) { errShow('term-pw-err', body, 'Enter the admin password.'); return false; }
-            termTicket(id, size, pw).then(function (res) {
+            termTicket(req, pw).then(function (res) {
               dlg.close();
               if (location.hash === hash) onTicket(res.ticket);
             }).catch(function (e) {
@@ -4610,15 +4745,57 @@
     pwIn.focus();
   }
 
-  // termOpen is the "Open terminal" button: ticket first (dialog if needed),
-  // then the panel.
-  function termOpen(v) {
+  // termLast is the PC's kept terminal that was used last, or null.
+  function termLast(v) {
+    function used(k) { return k.open ? Infinity : Date.parse(k.left || k.started); }
+    return (v.terminals || []).reduce(function (a, k) { return !a || used(k) >= used(a) ? k : a; }, null);
+  }
+
+  // termButtonsHTML: with a kept terminal the button goes back to it, and the
+  // PC's page also offers a new one.
+  function termButtonsHTML(v, attrs, more) {
+    var off = machineNeedsKey(v) ? ' disabled title="Confirm this PC first"' : '';
+    var last = termLast(v);
+    return '<button class="btn btn-term btn-sm" ' + attrs + off + '>' + (last ? 'Back to terminal' : 'Open terminal') + '</button>' +
+      (last && more ? '<button class="btn btn-secondary btn-sm" data-term-new' + off + '>New terminal</button>' : '');
+  }
+
+  // termKeptHTML lists the PC's kept terminals in its Overview.
+  function termKeptHTML(v) {
+    return (v.terminals || []).map(function (k) {
+      return '<span class="term-kept"><span>' + (k.open ? 'Open now' : 'Left ' + agoText(k.left || k.started)) +
+        ', started ' + escapeHtml(new Date(k.started).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) + '</span> ' +
+        '<button class="btn btn-ghost btn-sm" data-term-go="' + escapeHtml(k.id) + '">Open</button>' +
+        '<button class="btn btn-ghost btn-sm" data-term-end="' + escapeHtml(k.id) + '">End</button></span>';
+    }).join('');
+  }
+
+  function termConfirmEnd(v, id) {
+    return confirmDialog('End this terminal on ' + v.name + '? What runs in it stops.', {
+      title: 'End terminal', confirmLabel: 'End terminal', danger: true
+    }).then(function (ok) {
+      if (!ok) return false;
+      return api.del(machinePath(v.id, '/terminals/' + encodeURIComponent(id)), { quiet: true }).catch(function (e) {
+        if (!e || e.status !== 404) throw e; // it has ended by itself
+      }).then(function () { return true; });
+    }).catch(function (e) {
+      toast(termErrText(e, 'Could not end the terminal.'), 'error');
+      return false;
+    });
+  }
+
+  // termOpen shows a terminal: the kept one with this id, or a new one. Ticket
+  // first (dialog if needed), then the panel.
+  function termOpen(v, id) {
     if (term && term.ws && term.machineId === v.id) { term.xt.focus(); return; }
     termDispose(); // an ended terminal, or one for another PC
-    termGetTicket(v.id, termAddr(v), termGuessSize(), function (ticket) {
+    var size = termGuessSize();
+    termGetTicket({ id: v.id, addr: termAddr(v), cols: size.cols, rows: size.rows, terminal: id }, function (ticket) {
       if (term) return;
-      var t = termMount(v.id, termAddr(v));
-      if (t) termConnect(t, ticket);
+      var t = termMount(v);
+      if (!t) return;
+      t.id = id || '';
+      termConnect(t, ticket);
     });
   }
 
@@ -4659,7 +4836,8 @@
 
   // termMount builds the terminal window. It lies over the page, outside the
   // view, so redraws, scrolling and the view's animation never touch it.
-  function termMount(id, addr) {
+  function termMount(v) {
+    var addr = termAddr(v);
     var overlay = document.createElement('div');
     overlay.className = 'term-overlay';
     var panel = document.createElement('section');
@@ -4671,7 +4849,8 @@
       '<div class="term-actions">' +
       '<button class="btn btn-secondary btn-sm" id="term-reconnect" disabled>Reconnect</button>' +
       '<button class="btn btn-secondary btn-sm" id="term-full">Full screen</button>' +
-      '<button class="btn btn-ghost btn-sm" id="term-close">Close</button></div></div>' +
+      '<button class="btn btn-secondary btn-sm" id="term-end" disabled title="End the shell and what runs in it">End</button>' +
+      '<button class="btn btn-ghost btn-sm" id="term-close" title="Close this window. The shell goes on for 24 hours.">Close</button></div></div>' +
       '<div class="term-screen" id="term-screen"></div>' +
       '<div class="term-keys" id="term-keys">' +
       '<button class="btn btn-secondary btn-sm" data-key="esc">Esc</button>' +
@@ -4686,7 +4865,12 @@
     overlay.appendChild(panel);
     document.body.appendChild(overlay);
 
-    var t = { machineId: id, addr: addr, hash: location.hash, overlay: overlay, panel: panel, ws: null, ctrl: false, resizeTimer: null, disposed: false };
+    // id names the shell GoProxy keeps ('' = none yet); typed: something was
+    // sent to it; lost: the connection broke off and the shell goes on.
+    var t = {
+      machineId: v.id, addr: addr, hash: location.hash, overlay: overlay, panel: panel, ws: null, ctrl: false, resizeTimer: null, disposed: false,
+      id: '', typed: false, mute: 0, lost: false, tries: 0, retryTimer: null
+    };
     t.sheets = [];
     t.xt = new window.Terminal({
       documentOverride: termDocument(t.sheets),
@@ -4718,7 +4902,15 @@
       termFit(t);
       t.xt.focus();
     });
-    $('#term-close', panel).addEventListener('click', termDispose);
+    $('#term-end', panel).addEventListener('click', function () {
+      termConfirmEnd(v, t.id).then(function (ended) {
+        if (term !== t) return;
+        if (ended) termDispose(); else t.xt.focus();
+      });
+    });
+    $('#term-close', panel).addEventListener('click', function () {
+      if (termDispose()) toast('The terminal goes on. Back to terminal opens it again within 24 hours.', 'info');
+    });
     var keys = $('#term-keys', panel);
     // Keep focus in the terminal so the phone keyboard stays up.
     keys.addEventListener('mousedown', function (e) { e.preventDefault(); });
@@ -4748,23 +4940,63 @@
       termScheduleResize(t);
       t.xt.focus();
     };
+    var replay = false; // the next bytes are the shell's last output
     ws.onmessage = function (e) {
-      if (t.ws !== ws || typeof e.data === 'string') return;
-      t.xt.write(new Uint8Array(e.data));
+      if (t.ws !== ws) return;
+      if (typeof e.data === 'string') {
+        var m = JSON.parse(e.data);
+        if (m.type !== 'terminal') return;
+        t.id = m.id;
+        t.lost = false;
+        t.tries = 0;
+        if (m.replay) { replay = true; t.typed = true; }
+        t.xt.reset(); // what an old connection left on the screen
+        termBtns(t);
+        return;
+      }
+      if (!replay) { t.xt.write(new Uint8Array(e.data)); return; }
+      // Old output may hold questions to the terminal (its colours, the cursor's
+      // place). They were answered then: an answer now would be typed input.
+      replay = false;
+      t.mute++;
+      t.xt.write(new Uint8Array(e.data), function () { t.mute--; });
     };
     ws.onclose = function (e) {
       if (t.ws !== ws) return;
       t.ws = null;
-      termStatus(t, 'Closed: ' + termCloseText(e), true);
-      t.xt.write('\r\n\x1b[0m\x1b[31m' + termCloseText(e) + '.\x1b[0m Press Enter to connect again.\r\n');
-      termBtns(t);
+      if (t.id && !TERM_CLOSE_TEXT[e.code]) { t.lost = true; termRetry(t); return; }
+      if (!TERM_STILL_RUNS[e.code]) { t.id = ''; t.typed = false; }
+      termClosed(t, TERM_CLOSE_TEXT[e.code] || 'Connection lost');
     };
   }
 
-  function termCloseText(e) {
-    if (TERM_CLOSE_TEXT[e.code]) return TERM_CLOSE_TEXT[e.code];
-    return 'Connection lost';
+  function termClosed(t, text) {
+    termStatus(t, 'Closed: ' + text, true);
+    t.xt.write('\r\n\x1b[0m\x1b[31m' + text + '.\x1b[0m Press Enter ' + (t.id ? 'to go on' : 'for a new terminal') + '.\r\n');
+    termBtns(t);
   }
+
+  // termRetry goes back to a shell after a lost connection: a few times by
+  // itself, and again when the page comes back to the front.
+  function termRetry(t) {
+    clearTimeout(t.retryTimer);
+    if (t.tries >= TERM_RETRY_MS.length) { termClosed(t, 'Connection lost'); return; }
+    termStatus(t, 'Connection lost. Connecting again…', true);
+    termBtns(t);
+    if (document.hidden) return;
+    t.retryTimer = setTimeout(function () {
+      if (term === t && !t.ws && !document.hidden) termReconnect(t);
+    }, TERM_RETRY_MS[t.tries++]);
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    var t = term;
+    if (document.hidden || !t) return;
+    if (t.ws) { termScheduleResize(t); return; } // a dead connection shows itself when something is sent
+    if (!t.lost) return;
+    t.tries = 0;
+    termRetry(t);
+  });
 
   function termStatus(t, text, closed) {
     var el = $('#term-status', t.panel);
@@ -4774,22 +5006,29 @@
 
   function termBtns(t) {
     $('#term-reconnect', t.panel).disabled = !!t.ws;
+    $('#term-end', t.panel).disabled = !t.id;
   }
 
   function termReconnect(t) {
     if (t.ws || termPending || term !== t) return;
-    termGetTicket(t.machineId, t.addr, { cols: t.xt.cols, rows: t.xt.rows }, function (ticket) {
-      if (term !== t) return;
-      t.xt.reset(); // the old session may have left colours or a full-screen program behind
+    termGetTicket({ id: t.machineId, addr: t.addr, cols: t.xt.cols, rows: t.xt.rows, terminal: t.id }, function (ticket) {
+      if (term !== t || t.ws) return;
+      if (!t.id) t.xt.reset(); // the old session may have left colours or a full-screen program behind
       termConnect(t, ticket);
-    }, function () { termBtns(t); });
+    }, function (e) {
+      if (term !== t) return;
+      if (t.lost && !(e && e.status)) { termRetry(t); return; } // GoProxy did not answer
+      toast(termErrText(e, 'Could not open the terminal.'), 'error');
+      termBtns(t);
+    });
   }
 
   // termInput sends keystrokes as binary frames. A sticky Ctrl turns the next
   // single key into its control character.
   function termInput(t, s) {
+    if (t.mute) return;
     if (!t.ws) {
-      if (s === '\r') termReconnect(t);
+      if (s === '\r') { t.tries = 0; termReconnect(t); }
       return;
     }
     if (t.ctrl) {
@@ -4861,6 +5100,7 @@
 
   function termSend(t, s) {
     if (!t.ws || t.ws.readyState !== WebSocket.OPEN) return;
+    t.typed = true;
     var bytes = new TextEncoder().encode(s);
     var start = 0;
     while (start < bytes.length) {
@@ -4889,21 +5129,28 @@
     }, 150);
   }
 
-  // termDispose ends the terminal: the socket closes (the SSH session with
-  // it) and the xterm instance is released.
+  // termDispose closes the terminal window. GoProxy keeps the shell, except one
+  // nobody typed into. It returns true when a shell goes on.
   function termDispose() {
     var t = term;
-    if (!t) return;
+    if (!t) return false;
     term = null;
     t.disposed = true;
     clearTimeout(t.resizeTimer);
+    clearTimeout(t.retryTimer);
     t.sizeWatch.disconnect();
     var ws = t.ws;
     t.ws = null;
-    if (ws) { try { ws.close(1000); } catch (e) { /* already closing */ } }
+    if (ws) {
+      try {
+        if (!t.typed && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'end' }));
+        ws.close(1000);
+      } catch (e) { /* already closing */ }
+    }
     try { t.xt.dispose(); } catch (e) { /* already disposed */ }
     document.adoptedStyleSheets = document.adoptedStyleSheets.filter(function (x) { return t.sheets.indexOf(x) < 0; });
     t.overlay.remove();
+    return !!t.id && t.typed;
   }
 
   // ---- add dialog: details, fingerprint, access, done ----

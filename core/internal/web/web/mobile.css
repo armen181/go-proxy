@@ -421,8 +421,16 @@
   .machine-section .disc-btn { padding: 8px 0; font-size: 16px; }
   .machine-section .disc-val { display: none; }
   .machine-section .disc-chev { margin-left: auto; }
-  #mach-webui-slot { display: flex; flex: 1 1 140px; min-width: 0; }
-  #mach-webui-slot .btn { flex: 1; white-space: nowrap; }
+  #mach-webui-slot, #mach-term-slot { display: flex; flex: 1 1 140px; min-width: 0; gap: 8px; }
+  #mach-webui-slot .btn, #mach-term-slot .btn { flex: 1; white-space: nowrap; }
+  #mach-term-slot:has([data-term-new]) { flex-basis: 100%; }
+  .term-kept { justify-content: flex-start; flex-wrap: wrap; }
+  .term-kept .btn { min-height: 44px; min-width: 44px; }
+  .app-list li { flex-wrap: wrap; }
+  .app-list .machine-btns { flex: 1 1 100%; }
+  .app-list .machine-btns .btn { flex: 1; }
+  .app-found .chip { min-height: 44px; font-size: 13px; }
+  .app-add .btn { flex: 1 1 100%; min-height: 44px; }
   .machine-section > .card-header .view-actions { width: 100%; flex-wrap: wrap; gap: 8px; }
   .machine-section > .card-header .view-actions .btn { min-height: 44px; }
 

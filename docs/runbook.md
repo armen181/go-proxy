@@ -721,9 +721,18 @@ longer. The wait is 600 s (10 minutes) by default.
 **Open terminal** (the dark button next to **Check now**, in the list and on a PC's
 page) opens a login shell on that PC in a window over the page, the same as `ssh`
 would. It needs an online PC with a confirmed host key. When the session ends,
-the window says why; press Enter or **Reconnect** to start a new one. Leaving the
-page or signing out closes it.
+the window says why; press Enter or **Reconnect** to start a new one.
 
+- **It goes on without the browser.** Close the window, reload the page or let the
+  phone sleep: GoProxy keeps the shell and what runs in it for 24 hours. **Back to
+  terminal** opens it again, from any browser, with its last output (up to 256 KB).
+  When the connection breaks, the page connects again by itself. One browser at a
+  time: the newest one gets the terminal, the other one says so. The PC's Overview
+  lists the kept terminals.
+- **What ends it:** **End**, `exit`, signing out in the browser that used it last,
+  a new admin password, removing the PC, 24 hours without a browser, and a restart
+  of GoProxy. For work that must survive that too, use `tmux` on the PC. A terminal
+  nobody typed into is not kept.
 - **Password re-check.** A web login must have entered the admin password in the
   last 10 minutes. If it has not, the dialog asks for the password once, then the
   terminal opens. A wrong password is refused and counts toward the same login
@@ -734,19 +743,45 @@ page or signing out closes it.
   other-PC ticket is refused.
 - **Origin.** The browser must load the admin page from the same origin. Other
   origins are refused at the websocket upgrade.
-- **Limits.** At most 4 terminals can be open at once across GoProxy. A fifth
-  closes at once with "Too many terminals open (4 max)". A terminal with no
-  traffic in either direction for 30 minutes closes with "Closed after 30 minutes
-  idle". The shell's `exit` closes the terminal cleanly. Closing the browser tab
-  ends the SSH session too.
+- **Limits.** At most 8 terminals at once across GoProxy, kept ones included; one
+  more says "Too many terminals open". A window with no traffic in either direction
+  for 30 minutes closes with "Closed after 30 minutes idle"; its shell is kept.
 - **Errors.** If the PC's host key has changed, the terminal closes with "This
   PC's identity changed" and nothing is run. If GoProxy cannot connect, it closes
   with "Couldn't connect".
 - **Recorded.** The PC's activity log gets "Terminal opened" and "Terminal closed"
-  with the session length. Keystrokes, command text and output are never logged or
-  stored. The terminal runs as the SSH user set for the PC, not as root.
+  with the session length, and "Terminal opened again". Keystrokes and command text
+  are never logged or stored; the last output of a kept terminal is only in memory.
+  The terminal runs as the SSH user set for the PC, not as root.
 - **Not recorded anywhere else.** The ticket is not logged. The activity log is in
   memory, like the rest of it.
+
+### Apps on a PC
+
+**Apps on this PC** (on the PC's page) opens web apps that run there, such as a dev
+server, in this browser, also when they answer only on the PC itself (`localhost`).
+
+1. GoProxy looks which programs listen on the PC and shows them. Click one, or enter
+   its port and a name, and press **Add and open**. A PC can have 20 apps.
+2. The app opens in a new tab, on a port of GoProxy's own that it keeps (from the
+   same range as Open DSH: `settings.dshGatewayPort` up to 127 ports more). A firewall
+   on GoProxy's machine must allow that port; the card names one.
+3. The admin password is asked again after 10 minutes, as for the terminal. The page
+   ends with the GoProxy login, or when you remove the app.
+
+- To the app, GoProxy looks like a browser on the PC: `Host` and `Origin` are
+  `localhost:<port>`. Live reload (websockets), event streams, cookies and redirects
+  work.
+- **"… is not running"**: nothing on the PC answers on that port. Start the app; the
+  page tries again every 5 seconds.
+- **"… does not allow connections to its programs"**: `AllowTcpForwarding` is off in
+  the PC's `sshd_config`.
+- **Not supported:** apps that only speak https; a page that calls another port of
+  `localhost` from the browser (add that port as an app, or let the dev server proxy
+  it); service workers; and, over plain http from another device, what browsers allow
+  only on https, such as the camera.
+- API: `GET`/`POST /api/machines/{id}/apps`, `DELETE …/apps/{app}`,
+  `POST …/apps/{app}/open`. Config: `machines[].apps`.
 
 ### MCP server (AI access to Remote PCs)
 

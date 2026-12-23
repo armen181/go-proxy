@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -46,6 +47,8 @@ type Server struct {
 	HostKey ssh.PublicKey
 	Home    string
 	Bin     string
+	// NoForwarding is AllowTcpForwarding no.
+	NoForwarding atomic.Bool
 
 	mu       sync.Mutex
 	signer   ssh.Signer
@@ -264,6 +267,10 @@ func (s *Server) handle(nc net.Conn) {
 	go ssh.DiscardRequests(reqs)
 	for nch := range chans {
 		if nch.ChannelType() == "direct-tcpip" {
+			if s.NoForwarding.Load() {
+				_ = nch.Reject(ssh.Prohibited, "open failed")
+				continue
+			}
 			go forwardTCP(nch)
 			continue
 		}
