@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/goproxy/goproxy-core/internal/jsonx"
 )
 
 // VisionReadConcurrency caps the number of concurrent vision-engine reads per
@@ -882,7 +884,7 @@ func replaceResponsesImages(body []byte, n *int, fn func(n int, imageURL string)
 			changed = true
 		}
 		if msgChanged {
-			repl, err := json.Marshal(parts)
+			repl, err := jsonx.Marshal(parts)
 			if err != nil {
 				return nil, err
 			}
@@ -896,12 +898,12 @@ func replaceResponsesImages(body []byte, n *int, fn func(n int, imageURL string)
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, err
 	}
-	items, err := json.Marshal(doc.Input)
+	items, err := jsonx.Marshal(doc.Input)
 	if err != nil {
 		return nil, err
 	}
 	out["input"] = items
-	return json.Marshal(out)
+	return jsonx.Marshal(out)
 }
 
 // responsesImageURL extracts the URL of a Responses input_image part, which
@@ -954,7 +956,7 @@ func replaceImages(body []byte, fn func(n int, imageURL string) string) ([]byte,
 			changed = true
 		}
 		if msgChanged {
-			repl, err := json.Marshal(parts)
+			repl, err := jsonx.Marshal(parts)
 			if err != nil {
 				return nil, err
 			}
@@ -1036,10 +1038,10 @@ func marshalDoc(doc struct {
 	if err := json.Unmarshal(fallback, &out); err != nil {
 		return nil, err
 	}
-	msgs, err := json.Marshal(doc.Messages)
+	msgs, err := jsonx.Marshal(doc.Messages)
 	if err != nil {
 		return nil, err
 	}
 	out["messages"] = msgs
-	return json.Marshal(out)
+	return jsonx.Marshal(out)
 }

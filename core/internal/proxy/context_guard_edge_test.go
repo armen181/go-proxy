@@ -60,14 +60,14 @@ func armenianMessages(n, runes int) []any {
 }
 
 func TestGuardTruncatesNonLatinNearLimit(t *testing.T) {
-	// deepseek-flash: 1,000,000-token window. max_tokens clamps to limit/2,
-	// so the input budget is ~498k tokens.
-	// 300 x 3000 runes: bytes/4 says ~455k (fits, would be forwarded and 400);
-	// rune-aware says ~600k (must truncate).
+	// deepseek-flash: 1,000,000-token window; minOutputReserve is held back
+	// for the reply, so the input budget is ~966k tokens.
+	// 500 x 3000 runes: bytes/4 says ~750k (fits, would be forwarded and 400);
+	// rune-aware says ~1M (must truncate).
 	body, _ := json.Marshal(map[string]any{
 		"model":      "deepseek-flash",
 		"max_tokens": 500000,
-		"messages":   armenianMessages(300, 3000),
+		"messages":   armenianMessages(500, 3000),
 	})
 	nb, trunc, over := enforceChatContextLimit(body, "deepseek-flash")
 	if over != nil {
@@ -84,9 +84,9 @@ func TestGuardTruncatesNonLatinNearLimit(t *testing.T) {
 	}
 
 	// Responses shape, same arithmetic.
-	items := make([]any, 0, 300)
+	items := make([]any, 0, 500)
 	text := strings.Repeat("բ", 3000)
-	for i := 0; i < 300; i++ {
+	for i := 0; i < 500; i++ {
 		role := "user"
 		if i%2 == 1 {
 			role = "assistant"

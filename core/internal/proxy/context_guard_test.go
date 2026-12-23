@@ -148,10 +148,11 @@ func TestEnforceChatTruncatesOldestFirst(t *testing.T) {
 	if last := msgs[len(msgs)-1].(map[string]any); strAny(last["content"]) != "FINAL QUESTION — must survive" {
 		t.Fatalf("newest turn must survive, got %v", last)
 	}
-	// Oldest questions gone, newer ones kept (oldest-first eviction).
+	// Oldest questions gone, newer ones kept (oldest-first eviction). The very
+	// first one is the user's task and stays.
 	joined, _ := json.Marshal(msgs)
-	if strings.Contains(string(joined), "question 0") {
-		t.Fatal("oldest turns must be dropped first")
+	if !strings.Contains(string(joined), `"question 0"`) || strings.Contains(string(joined), `"question 1"`) {
+		t.Fatal("the task must stay and the oldest turns after it be dropped first")
 	}
 	// Tool-flow integrity: the stitched history must already satisfy the
 	// sanitizer (no re-repairs needed) — i.e. truncation never split a

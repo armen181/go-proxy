@@ -63,6 +63,9 @@ type StateSnapshot struct {
 	// ErrorsClearedAt is the operator's "Clear errors" mark: failures from
 	// before it no longer count. Filled in by SaveState from the store.
 	ErrorsClearedAt time.Time `json:"errorsClearedAt,omitzero"`
+	// ContextRatios is what the context guard learned per model: real tokens
+	// per estimated token. Filled in by SaveState from the store.
+	ContextRatios map[string]float64 `json:"contextRatios,omitempty"`
 }
 
 // StateAccount is the persisted non-secret view of one account.
@@ -325,6 +328,9 @@ type Store struct {
 	stateEvery      time.Duration
 	// errorsClearedAt is the "Clear errors" mark in Unix nanoseconds (0 = none).
 	errorsClearedAt atomic.Int64
+
+	ratioMu sync.Mutex
+	ratios  map[string]float64 // by model (see SetContextRatio)
 	// recent is a small in-memory ring of the newest request records (newest
 	// first), so /api/state can read them without re-scanning requests.log.
 	recentMu sync.RWMutex
@@ -603,6 +609,7 @@ func (s *Store) GetBody(id string) (BodyRecord, bool) {
 // SaveState writes the snapshot to state.json (atomic rename) at once.
 func (s *Store) SaveState(snap StateSnapshot) error {
 	snap.ErrorsClearedAt = s.ErrorsClearedAt()
+	snap.ContextRatios = s.contextRatios()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap.SavedAt = time.Now().UTC()

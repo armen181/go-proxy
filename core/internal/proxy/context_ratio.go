@@ -72,6 +72,9 @@ func (s *Server) contextRatio(model, session string) float64 {
 			return st.used
 		}
 	}
+	if s.opts.Store != nil {
+		return s.opts.Store.ContextRatio(model) // learned before the last restart
+	}
 	return 1
 }
 
@@ -91,6 +94,9 @@ func (s *Server) eachContextRatio(model, session string, change func(*contextRat
 			s.ctxRatios[k] = &contextRatioState{}
 		}
 		change(s.ctxRatios[k])
+	}
+	if used := s.ctxRatios[keys[0]].used; used > 0 && s.opts.Store != nil {
+		s.opts.Store.SetContextRatio(model, used)
 	}
 }
 
@@ -121,8 +127,9 @@ func (s *Server) contextTooLong(model, session string, estimated, actual, limit 
 	return s.contextRatio(model, session)
 }
 
-// cutTooLong shortens a request the provider refused as too long. It returns no
-// truncation when nothing could be cut.
+// cutTooLong shortens a request the provider refused as too long: its reply
+// limit when that is enough, else its history (then with a truncation). It
+// returns no body when nothing could be cut.
 func (s *Server) cutTooLong(f *forwardRequest, facts config.Facts, session string, estimated int, err error) ([]byte, *contextTruncation, *contextOverflow, int) {
 	var ue *upstream.Error
 	if !errors.As(err, &ue) || estimated <= 0 {
@@ -130,10 +137,19 @@ func (s *Server) cutTooLong(f *forwardRequest, facts config.Facts, session strin
 	}
 	limit := contextLimitOf(facts)
 	ratio := s.contextTooLong(f.model, session, estimated, tokensInTooLongError(ue, limit), limit)
+	enforce := enforceChatContextLimitFactsRatio
 	if f.path == "/v1/responses" {
-		return enforceResponsesContextLimitFactsRatio(f.body, f.model, facts, ratio)
+		enforce = enforceResponsesContextLimitFactsRatio
 	}
-	return enforceChatContextLimitFactsRatio(f.body, f.model, facts, ratio)
+	body, trunc, over, est := enforce(f.body, f.model, facts, ratio)
+	if over != nil {
+		return nil, nil, over, 0
+	}
+	body = fitMaxOutput(body, facts, int(float64(est)*ratio))
+	if trunc == nil && bytes.Equal(body, f.body) {
+		return nil, nil, nil, 0
+	}
+	return body, trunc, nil, est
 }
 
 // hasPictures reports whether a request carries images. Their tokens are not
@@ -169,12 +185,22 @@ func isContextLengthError(err error) bool {
 	return false
 }
 
-var tokenCounts = regexp.MustCompile(`\b\d{4,8}\b`)
+var (
+	tokenCounts = regexp.MustCompile(`\b\d{4,8}\b`)
+	// promptTokens finds the prompt's own size where the message also counts
+	// the reply limit: "716000 in the messages, 384000 in the completion",
+	// "716000 + 384000 > 1000000".
+	promptTokens = regexp.MustCompile(`\b(\d{4,8})(?: tokens)?(?: in the (?:messages|prompt|input)| \+ \d+ >)`)
+)
 
-// tokensInTooLongError is the size of the refused request as the provider
+// tokensInTooLongError is the size of the refused prompt as the provider
 // states it, or 0. Such a message also names the limit, which is smaller; a
 // single number is the limit alone.
 func tokensInTooLongError(e *upstream.Error, limit int) int {
+	if m := promptTokens.FindStringSubmatch(e.Message); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
 	least, most := 0, 0
 	for _, m := range tokenCounts.FindAllString(e.Message, -1) {
 		n, _ := strconv.Atoi(m)

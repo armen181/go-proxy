@@ -41,6 +41,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/jsonx"
 )
 
 const (
@@ -56,6 +57,13 @@ const (
 	// did not request an explicit max output size (agentic coding turns can
 	// produce long outputs + thinking traces).
 	defaultOutputReserve = 16384
+	// minOutputReserve is the most that is held back for the reply before
+	// history is dropped. A client may allow far longer replies (DSH: 384000
+	// tokens); then fitMaxOutput lowers that limit instead.
+	minOutputReserve = 32_000
+	// taskShare is the part of the budget (1/n) the user's task may take to
+	// stay when the history after it is dropped.
+	taskShare = 8
 	// contextSafetyMargin is extra headroom below the hard window so
 	// estimator-vs-upstream-tokenizer drift cannot push a truncated request
 	// back over the limit.
@@ -198,9 +206,20 @@ func cacheStableKeepFrom(unitTokens []int, minKeepFrom, chunk int) int {
 	return last
 }
 
-// outputReserve reads the client's requested completion budget from the
-// body (chat: max_tokens/max_completion_tokens, responses:
-// max_output_tokens), clamped to [1024, limit/2]; default when absent.
+// fitMaxOutput lowers the reply limit of a request to what the window has left
+// after a prompt of est tokens. Providers refuse a request whose prompt and
+// reply limit together are longer than the window.
+func fitMaxOutput(body []byte, f config.Facts, est int) []byte {
+	if est <= 0 || contextLimitOf(f) <= 0 {
+		return body
+	}
+	return clampMaxOutput(body, max(max(f.ContextWindow, f.InputLimit)-contextSafetyMargin-est, 1024))
+}
+
+// outputReserve is what is held back for the reply: the limit the client set
+// in the body (chat: max_tokens/max_completion_tokens, responses:
+// max_output_tokens) within [1024, minOutputReserve] and at most limit/2;
+// default when absent.
 func outputReserve(doc map[string]any, limit int) int {
 	reserve := 0
 	for _, k := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
@@ -212,9 +231,7 @@ func outputReserve(doc map[string]any, limit int) int {
 	if reserve <= 0 {
 		reserve = defaultOutputReserve
 	}
-	if reserve < 1024 {
-		reserve = 1024
-	}
+	reserve = min(max(reserve, 1024), minOutputReserve)
 	if cap := limit / 2; cap > 0 && reserve > cap {
 		reserve = cap
 	}
@@ -380,6 +397,30 @@ func groupChatUnits(msgs []any) (pinned []any, units []chatUnit) {
 	return pinned, units
 }
 
+// taskUnits counts the leading units that are the user's task: what the user
+// wrote before the first answer. They stay when the history after them is
+// dropped, unless they need more than room tokens. The newest unit is never
+// counted.
+func taskUnits(n int, unit func(int) (first any, items, tokens int), room int) int {
+	k := 0
+	for ; k < n-1; k++ {
+		first, items, tokens := unit(k)
+		m, _ := first.(map[string]any)
+		if items != 1 || strAny(m["role"]) != "user" || tokens > room {
+			break
+		}
+		room -= tokens
+	}
+	return k
+}
+
+// taskRoom is how many tokens the task may take: a part of the budget, and only
+// what the fixed parts and the newest unit leave.
+func taskRoom(rawBudget, fixed, newest int) int {
+	const note = 200 // the note about the dropped messages
+	return min(rawBudget/taskShare, rawBudget-fixed-newest-note)
+}
+
 // enforceChatContextLimitFacts is enforceChatContextLimit with the model's
 // facts already resolved for the provider that will serve the request.
 func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]byte, *contextTruncation, *contextOverflow) {
@@ -461,6 +502,15 @@ func enforceChatContextLimitFactsRatio(body []byte, model string, f config.Facts
 		// budget: there is no history to drop.
 		return nil, nil, &contextOverflow{Model: model, Estimated: scale(estTotal), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
+
+	task := taskUnits(len(units), func(i int) (any, int, int) { return units[i].msgs[0], len(units[i].msgs), units[i].tokens },
+		taskRoom(rawBudget, pinnedTokens+toolsTokens+8, units[len(units)-1].tokens))
+	pinned = append([]any{}, pinned...)
+	for _, u := range units[:task] {
+		pinned = append(pinned, u.msgs...)
+		pinnedTokens += u.tokens
+	}
+	units = units[task:]
 
 	// Suffix-keep from the newest turn backwards; the newest turn is
 	// unconditional (dropping the user's current question to keep older
@@ -673,7 +723,12 @@ func groupRespUnits(items []any) (pinned []any, units []respUnit) {
 				units = append(units, respUnit{items: []any{it}, tokens: estimateJSONTokens(it)})
 			}
 		default:
-			if _, hasRole := mm["role"]; hasRole {
+			if role, hasRole := mm["role"]; hasRole {
+				if len(pendingCalls) > 0 && strAny(role) == "assistant" {
+					// Text between a call and its result belongs to the turn.
+					pendingCalls = append(pendingCalls, it)
+					continue
+				}
 				flushCalls()
 				flushTool()
 				u := respUnit{items: append(append([]any{}, pendingReasoning...), it)}
@@ -770,6 +825,15 @@ func enforceResponsesContextLimitFactsRatio(body []byte, model string, f config.
 		return nil, nil, &contextOverflow{Model: model, Estimated: scale(estTotal), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
 
+	task := taskUnits(len(units), func(i int) (any, int, int) { return units[i].items[0], len(units[i].items), units[i].tokens },
+		taskRoom(rawBudget, instrTokens+pinnedTokens+toolsTokens+8, units[len(units)-1].tokens))
+	pinned = append([]any{}, pinned...)
+	for _, u := range units[:task] {
+		pinned = append(pinned, u.items...)
+		pinnedTokens += u.tokens
+	}
+	units = units[task:]
+
 	keepFrom := len(units) - 1
 	keptTokens := 0
 	if len(units) > 0 {
@@ -810,7 +874,7 @@ func enforceResponsesContextLimitFactsRatio(body []byte, model string, f config.
 		out = append(out, u.items...)
 	}
 	doc["input"] = out
-	nb, err := json.Marshal(doc)
+	nb, err := jsonx.Marshal(doc)
 	if err != nil {
 		return body, nil, nil, 0
 	}
@@ -886,7 +950,7 @@ func encodeChatHistory(env *reqEnvelope, out []any, idx map[uintptr]json.RawMess
 				continue
 			}
 		}
-		b, err := json.Marshal(m)
+		b, err := jsonx.Marshal(m)
 		if err != nil {
 			return nil, err
 		}

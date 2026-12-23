@@ -110,15 +110,15 @@ func TestToolImageSanitizeIsStable(t *testing.T) {
 	}
 }
 
-// TestTextOnlyToolArrayUnchanged pins that text-only arrays keep today's
-// behaviour: the whole array is stringified as JSON.
-func TestTextOnlyToolArrayUnchanged(t *testing.T) {
+// TestTextOnlyToolArrayIsItsText: a text-only array becomes its text, not a
+// string of JSON, and needs no carrier.
+func TestTextOnlyToolArrayIsItsText(t *testing.T) {
 	in := decodeMsgs(t, `[
 		{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},
 		{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"hi"}]}]`)
 	out, _ := sanitizeChatMessages(in, "m")
-	if got := out[1].(map[string]any)["content"]; got != `[{"text":"hi","type":"text"}]` {
-		t.Fatalf("text-only array changed: %#v", got)
+	if got := out[1].(map[string]any)["content"]; got != "hi" {
+		t.Fatalf("text-only array: %#v", got)
 	}
 	if len(out) != 2 {
 		t.Fatalf("no carrier expected for text-only: %s", encodeMsgs(t, out))

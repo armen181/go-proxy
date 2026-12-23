@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/jsonx"
 	"github.com/goproxy/goproxy-core/internal/store"
 )
 
@@ -56,7 +57,7 @@ func replayBody(body store.BodyRecord) []byte {
 		return body.RequestJSON
 	}
 	m["model"] = body.RouteModel
-	out, err := json.Marshal(m)
+	out, err := jsonx.Marshal(m)
 	if err != nil {
 		return body.RequestJSON
 	}

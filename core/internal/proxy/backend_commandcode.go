@@ -171,6 +171,9 @@ func assembleCommandChatCompletion(r io.Reader, model string, toolNames map[stri
 		}
 		return false
 	})
+	if errMsg == "" && readErr == nil && (content.Len() > 0 || reasoningContent.Len() > 0 || len(toolCalls) > 0) && conv.Cut() {
+		errMsg = errUpstreamStreamTruncated.Error()
+	}
 	// Any unconverted remainder is a finish chunk.
 	for _, ev := range conv.Finish() {
 		choices, _ := ev["choices"].([]any)
@@ -367,6 +370,9 @@ func (r *commandToSSEReader) drain() {
 				r.queue(ev)
 			}
 		}
+	}
+	if r.errMsg == "" && r.contentSeen && r.conv.Cut() {
+		r.errMsg = errUpstreamStreamTruncated.Error()
 	}
 	if r.errMsg == "" && !r.contentSeen {
 		// Empty-completion guard: a 200 stream that produced no content would

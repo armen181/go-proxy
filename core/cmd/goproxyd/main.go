@@ -414,6 +414,7 @@ func run() error {
 	} else {
 		restoreState(reg, rtr, snap)
 		st.SetErrorsClearedAt(snap.ErrorsClearedAt)
+		st.SetContextRatios(snap.ContextRatios)
 	}
 
 	bus := proxy.NewEventBus()

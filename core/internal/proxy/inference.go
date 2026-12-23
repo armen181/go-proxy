@@ -172,6 +172,22 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			log.Printf("proxy: translated responses->chat for model %s: %d->%d bytes", model, origLen, len(nb))
 		}
 	}
+	// Tool-result aging (TOOL_RESULT_AGING_REQUIREMENTS.md §3.2): old large
+	// tool results the model already acted on are replaced by compact
+	// receipts, once per request. It runs before the context guard, which
+	// would otherwise drop history that fits afterwards, and before the
+	// vision bridge. The retention state may be nil (retention TTL 0):
+	// MaybeRetain is nil-safe and then reports "no retention needed".
+	if snap != nil {
+		if st := snap.Settings.ToolResultAging; st != nil && st.Enabled {
+			out, ast, changed := aging.MaybeAge(body, aging.Options{MinBytes: st.MinBytes, Frontier: st.Frontier}, s.opts.Aging.MaybeRetain)
+			if changed {
+				body = out
+				rec.ToolResultsAged = ast.Aged
+				rec.ToolResultBytesSaved = ast.BytesSaved
+			}
+		}
+	}
 	// Sanitize native chat histories (and double-guard translated ones): the
 	// upstream (Console Go) rejects any assistant tool_calls that is not
 	// immediately followed by tool messages for EACH tool_call_id with 400
@@ -236,6 +252,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			body = nb
 		}
 	}
+	body = fitMaxOutput(body, facts, int(float64(ctxEstimate)*guardRatio))
 	// Attach the incoming headers to the context for upstream forwarding.
 	ctx := context.Background()
 	if r != nil {
@@ -423,28 +440,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
-	// 3d. Tool-result aging (TOOL_RESULT_AGING_REQUIREMENTS.md §3.2): after
-	// the user checks (a 403/429 must not be preceded by work) and BEFORE the
-	// vision bridge (order per the doc: aging first, bridge second — aged
-	// receipts are plain text, so the bridge sees smaller payloads). When
-	// enabled, old large tool results the model already acted on are replaced
-	// by compact receipts in the forwarded body; the aged body flows through
-	// the retry/failover machinery unchanged (one aging pass per request, not
-	// per candidate). Disabled / never-configured → no-op, body unchanged.
-	// The retention state may be nil (retention TTL 0): MaybeRetain is nil-safe
-	// and then reports "no retention needed", so aging still applies.
-	if snap != nil {
-		st := snap.Settings.ToolResultAging
-		if st != nil && st.Enabled {
-			out, ast, changed := aging.MaybeAge(body, aging.Options{MinBytes: st.MinBytes, Frontier: st.Frontier}, s.opts.Aging.MaybeRetain)
-			if changed {
-				body = out
-				rec.ToolResultsAged = ast.Aged
-				rec.ToolResultBytesSaved = ast.BytesSaved
-			}
-		}
-	}
-
 	// 3f. Capture the request body (M2) when enabled: assign the record a
 	// unique id and write {id, time, method, path, requestJSON} to the bodies
 	// ring. requests.log itself stays content-free. When the M4 redaction
@@ -605,12 +600,16 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		if fwd.writeTooLong != nil {
 			fwd.holdTooLong = false
 			nb, trunc, over, est := s.cutTooLong(fwd, facts, rec.SessionID, ctxEstimate, finalErr)
-			if trunc != nil {
-				rec.ContextGuard = &store.ContextGuardRecord{EstBefore: trunc.EstBefore, EstAfter: trunc.EstAfter, Limit: trunc.Limit, Budget: trunc.Budget,
-					DroppedMsgs: trunc.DroppedMsgs, DroppedUnits: trunc.DroppedUnits, Retried: true}
-				log.Printf("proxy: %s says the request is too long for %s; cut to est ~%d tokens, dropping %d messages",
-					accountID, model, trunc.EstAfter, trunc.DroppedMsgs)
-				w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("msgs-dropped=%d est-before=%d est-after=%d limit=%d retry=true", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
+			if nb != nil {
+				if trunc != nil {
+					rec.ContextGuard = &store.ContextGuardRecord{EstBefore: trunc.EstBefore, EstAfter: trunc.EstAfter, Limit: trunc.Limit, Budget: trunc.Budget,
+						DroppedMsgs: trunc.DroppedMsgs, DroppedUnits: trunc.DroppedUnits, Retried: true}
+					log.Printf("proxy: %s says the request is too long for %s; cut to est ~%d tokens, dropping %d messages",
+						accountID, model, trunc.EstAfter, trunc.DroppedMsgs)
+					w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("msgs-dropped=%d est-before=%d est-after=%d limit=%d retry=true", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
+				} else {
+					log.Printf("proxy: %s says the request is too long for %s; sent again with a lower reply limit", accountID, model)
+				}
 				body, fwd.body, ctxEstimate, fwd.writeTooLong = nb, nb, est, nil
 				continue
 			}
@@ -675,8 +674,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	rec.Tokens = tokens
 	fwd.meter.record(rec, start)
 	if !pictures && tokens.Reported && status >= 200 && status < 300 {
-		// The estimate was made before old tool results were shortened.
-		s.observeContextRatio(model, rec.SessionID, tokens.Input, ctxEstimate-int(rec.ToolResultBytesSaved)/charsPerToken)
+		s.observeContextRatio(model, rec.SessionID, tokens.Input, ctxEstimate)
 	}
 	if guard != nil {
 		s.observeCacheGuard(guard, body, accountID, model, status, tokens)

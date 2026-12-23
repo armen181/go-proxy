@@ -126,6 +126,7 @@ func (s *Store) StartFlusher(ctx context.Context) {
 // waits until the state interval has passed; the flusher or Close writes it.
 func (s *Store) SaveStateThrottled(snap StateSnapshot) error {
 	snap.ErrorsClearedAt = s.ErrorsClearedAt()
+	snap.ContextRatios = s.contextRatios()
 	key := stateKeyOf(snap)
 	s.mu.Lock()
 	defer s.mu.Unlock()

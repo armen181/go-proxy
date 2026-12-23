@@ -10,6 +10,8 @@ package aging
 import (
 	"encoding/json"
 	"strings"
+
+	"github.com/goproxy/goproxy-core/internal/jsonx"
 )
 
 // Defaults (TOOL_RESULT_AGING_REQUIREMENTS.md §2.1).
@@ -199,9 +201,10 @@ func MaybeAge(body []byte, opts Options, retain func(text string) bool) (out []b
 	// When retention is ENABLED but a write fails or the store is at cap,
 	// retain returns false — in that case the receipt must NOT ship, because
 	// the original would be destroyed with no retained copy (R3.3/R3.8: the
-	// eligible result passes through uncompacted). We then return the original
-	// body unchanged. When retention is OFF retain is a no-op returning true.
-	retainOK := true
+	// eligible result passes through uncompacted). The other results are still
+	// shortened: taking all receipts back would change the prompt the provider
+	// has in its cache. When retention is OFF retain is a no-op returning true.
+	aged := make([]bool, len(msgs))
 	for i := range msgs {
 		orig := originals[i]
 		if orig == "" || msgs[i].Role != "tool" {
@@ -209,13 +212,16 @@ func MaybeAge(body []byte, opts Options, retain func(text string) bool) (out []b
 		}
 		after := msgs[i].Content
 		if rcpt, ok := after.(string); ok && rcpt != orig {
-			if !retain(orig) {
-				retainOK = false
+			if aged[i] = retain(orig); !aged[i] {
+				st.Aged--
+				st.BytesBefore -= int64(len(orig))
+				st.BytesAfter -= int64(len(rcpt))
+				st.BytesSaved -= int64(len(orig) - len(rcpt))
 			}
 		}
 	}
-	if !retainOK {
-		return body, st, false // retention on but failed/at-cap → forward unchanged
+	if st.Aged == 0 {
+		return body, st, false
 	}
 	// Only the content of the aged messages is replaced: Message knows a part of
 	// the fields, and dropping the others (reasoning_content, cache_control)
@@ -229,22 +235,22 @@ func MaybeAge(body []byte, opts Options, retain func(text string) bool) (out []b
 		return body, st, false
 	}
 	for i := range msgs {
-		receipt, ok := msgs[i].Content.(string)
-		if !ok || receipt == originals[i] {
+		if !aged[i] {
 			continue
 		}
-		content, err := json.Marshal(receipt)
+		receipt, _ := msgs[i].Content.(string)
+		content, err := jsonx.Marshal(receipt)
 		if err != nil {
 			return body, st, false
 		}
 		raw[i]["content"] = content
 	}
-	msgsJSON, err := json.Marshal(raw)
+	msgsJSON, err := jsonx.Marshal(raw)
 	if err != nil {
 		return body, st, false
 	}
 	top["messages"] = msgsJSON
-	out, err = json.Marshal(top)
+	out, err = jsonx.Marshal(top)
 	if err != nil {
 		return body, st, false
 	}
