@@ -13,3 +13,9 @@ d97e442c63b5a16727eedc0da4428e00b158610e:core/internal/machines/dsh_test.go:gene
 
 # Test value: a made-up Open-Design key (sk-amr-abc12345).
 af06aaf202c90749b78905a8d6a37af101c423d5:core/internal/admin/provider_limits_test.go:generic-api-key:50
+
+# Test values: made-up keys and a made-up proxy token (sk-test-0123456789...,
+# tok-test-rt-1234567890).
+bae661c9e7fc77c576715ec2ddc6cda8e30f868d:core/internal/mcp/history_test.go:generic-api-key:47
+482f886aef384b8de06eacdc9496ce2acae24763:core/internal/machines/files_test.go:generic-api-key:265
+01b0d6388dbc9d3c89fab65bfbd3bf4a154986ce:core/internal/admin/import_merge_test.go:generic-api-key:19

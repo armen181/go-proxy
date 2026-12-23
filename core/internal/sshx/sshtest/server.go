@@ -63,6 +63,8 @@ type Server struct {
 	commands []string
 	ln       net.Listener
 	conns    map[net.Conn]struct{}
+	closed   bool
+	running  sync.WaitGroup // commands that end with their connection
 
 	windows chan WindowSize
 	ended   chan struct{}
@@ -184,13 +186,18 @@ func (s *Server) Commands() []string {
 	return append([]string(nil), s.commands...)
 }
 
+// close ends every connection and waits for its commands: one that still runs
+// writes into Home (a shell saves its history at its end) while the test's
+// clean-up removes that folder.
 func (s *Server) close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.closed = true
 	_ = s.ln.Close()
 	for c := range s.conns {
 		_ = c.Close()
 	}
+	s.mu.Unlock()
+	s.running.Wait()
 }
 
 func (s *Server) acceptLoop() {
@@ -200,6 +207,11 @@ func (s *Server) acceptLoop() {
 			return
 		}
 		s.mu.Lock()
+		if s.closed { // accepted while close was running
+			s.mu.Unlock()
+			_ = nc.Close()
+			return
+		}
 		s.conns[nc] = struct{}{}
 		s.mu.Unlock()
 		go s.handle(nc)
@@ -381,6 +393,16 @@ func (s *Server) shell(ctx context.Context, ch ssh.Channel) {
 }
 
 func (s *Server) run(ctx context.Context, stdin io.Reader, ch ssh.Channel, argv []string) int {
+	if ctx.Done() != nil { // not with RealHangup: those go on without the connection
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return 255
+		}
+		s.running.Add(1)
+		s.mu.Unlock()
+		defer s.running.Done()
+	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = s.Home
 	cmd.Env = []string{"HOME=" + s.Home, "PATH=" + s.Bin + ":/usr/bin:/bin"}
