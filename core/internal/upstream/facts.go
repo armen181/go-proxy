@@ -98,7 +98,19 @@ func setLiveFactsSink(p config.ProviderKind) func(*Catalog) {
 	return func(cat *Catalog) {
 		config.SetLiveFacts(p, FactsFromCatalog(cat))
 		pricing.SetLiveCatalog(p, catalogPrices(cat))
+		config.SetModelNames(p, modelNames(cat))
 	}
+}
+
+// modelNames are the models of a list that can answer a conversation.
+func modelNames(cat *Catalog) []config.ModelName {
+	var out []config.ModelName
+	for _, m := range cat.Models {
+		if m.Type == "chat" && !factsOfModel(m, "").Unsupported && !goatByName[NormalizeModelName(m.ID)].Decision {
+			out = append(out, config.ModelName{ID: m.ID, Canonical: m.CanonicalID})
+		}
+	}
+	return out
 }
 
 // catalogPrices adapts one decoded Catalog to pricing.LiveSource. The request's

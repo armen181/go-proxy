@@ -162,6 +162,9 @@ type User struct {
 type RoutingRule struct {
 	Model string   `json:"model"`
 	Chain []string `json:"chain"`
+	// UseOthers: when the chain's accounts cannot serve, the other accounts
+	// help out. Without it the chain is all there is, and requests stop.
+	UseOthers bool `json:"useOthers,omitempty"`
 }
 
 // ProviderGroup clusters accounts into a named pool that acts as a single
@@ -281,6 +284,10 @@ type Settings struct {
 	// machine's own addresses and hostname. Rejected names are logged once per
 	// hour so you can add them here.
 	AllowedHosts []string `json:"allowedHosts,omitempty"`
+	// ExactAccountOrder: the first account in the account order that can serve
+	// does. Without it (default) the order counts between providers, and within
+	// one the account whose quota resets first leads.
+	ExactAccountOrder bool `json:"exactAccountOrder,omitempty"`
 	// CrossProviderFailover lets a provider-pinned request (/open-design/v1,
 	// /opencode-go/v1, /commandcode/v1) fall back to the SAME model on the
 	// other providers' accounts when every account of the pinned provider is

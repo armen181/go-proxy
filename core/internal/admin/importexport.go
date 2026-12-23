@@ -180,7 +180,7 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 		s.log.Printf("admin: persist config: %v", err)
 	}
 	s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
-	s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
+	s.opts.Router.ApplySettings(cfg.Settings)
 	if s.opts.OnSettingsChanged != nil {
 		s.opts.OnSettingsChanged(cfg.Settings)
 	}

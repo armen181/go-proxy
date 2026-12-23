@@ -4099,7 +4099,7 @@
     "/api/routing/preview": {
       "get": {
         "summary": "Preview which account would serve a model right now",
-        "description": "Read-only. Returns the candidate order, the account the router would pick (with provider, group and bestEffort) or the synthesized limit error, plus paused and threshold.",
+        "description": "Read-only. Returns the candidate order, the account the router would pick for a new session (with provider, group and bestEffort) and why, or the error a client would get, plus paused and threshold. `accounts` lists every account with its place and the reason.",
         "tags": ["routing"],
         "operationId": "get_api_routing_preview",
         "security": [{"bearerAuth": []}],
@@ -4128,7 +4128,24 @@
                         "bestEffort": {"type": "boolean"}
                       }
                     },
-                    "error": {"type": "object", "description": "Synthesized GoUsageLimitError when no account can serve"}
+                    "because": {"type": "string", "description": "Why next is next, to follow \"… goes to <account>, because\""},
+                    "accounts": {
+                      "type": "array",
+                      "description": "All accounts in the order they are asked; the ones that are never asked for this model come last.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {"type": "string"},
+                          "name": {"type": "string"},
+                          "provider": {"type": "string"},
+                          "place": {"type": "integer", "description": "From 1; 0 = not asked for this model"},
+                          "state": {"type": "string", "enum": ["next", "ready", "over", "unread", "waiting", "off", "bad_key", "no_model", "not_used"]},
+                          "because": {"type": "string"},
+                          "until": {"type": "string", "format": "date-time", "description": "When a waiting account is back"}
+                        }
+                      }
+                    },
+                    "error": {"type": "object", "description": "What a client gets when no account can serve: GoUsageLimitError (429, with a wait) or NoAccountAvailable (503, waiting does not help)"}
                   }
                 }
               }
@@ -4163,7 +4180,11 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "properties": {}
+                        "properties": {
+                          "model": {"type": "string"},
+                          "chain": {"type": "array", "items": {"type": "string"}},
+                          "useOthers": {"type": "boolean"}
+                        }
                       }
                     },
                     "paused": {
@@ -4237,21 +4258,13 @@
                     "items": {
                       "type": "object",
                       "properties": {
-                        "model": {
-                          "type": "string"
-                        },
-                        "accountIds": {
-                          "type": "array",
-                          "items": {
-                            "type": "string"
-                          }
-                        },
-                        "groupId": {
-                          "type": "string"
-                        }
+                        "model": {"type": "string", "description": "A model id (counts for the model however a client writes it), an id with a provider in front (only for requests that name it too), or * for all other models"},
+                        "chain": {"type": "array", "items": {"type": "string"}, "description": "Account ids in the order they are asked"},
+                        "useOthers": {"type": "boolean", "description": "true: the other accounts help out when these cannot serve. false: requests stop. Left out: keeps the saved value (false for a new rule)."}
                       }
                     }
-                  }
+                  },
+                  "preferred": {"type": "string", "description": "The account to use first (\"\" = none). Left out: none."}
                 },
                 "required": [
                   "rules"
@@ -4993,7 +5006,12 @@
                     "description": "Desktop notifications"
                   },
                   "crossProviderFailover": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "Other providers may help out for a model id that names its provider (default true)"
+                  },
+                  "exactAccountOrder": {
+                    "type": "boolean",
+                    "description": "true: the first account in the account order that can serve does. false (default): within a provider the account whose quota resets first leads."
                   },
                   "captureBodies": {
                     "type": "boolean"

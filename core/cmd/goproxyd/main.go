@@ -356,7 +356,7 @@ func run() error {
 	devices := console.NewDeviceStore(userReg.AddConsoleToken, time.Now)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
-	rtr.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
+	rtr.ApplySettings(cfg.Settings)
 	rtr.RebuildFull(reg, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
 	reg.SetOnChange(func() {
 		c := live.Get()

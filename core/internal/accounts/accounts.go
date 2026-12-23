@@ -34,13 +34,20 @@ type Account struct {
 	// QuotaAdvisory records that Quota was read with the control-plane key
 	// (Open-Design). It counts for the threshold and the full-limit check, but
 	// such a poll never lifts a bench the provider caused (see ApplyUsage).
-	QuotaAdvisory bool             `json:"quotaAdvisory,omitempty"`
+	QuotaAdvisory bool `json:"quotaAdvisory,omitempty"`
+	// CooldownUntil and InvalidRetryAt are wall clock times (Round(0)): Go's own
+	// clock stands still while the computer sleeps, and a bench would last
+	// longer by that time.
 	CooldownUntil time.Time        `json:"cooldownUntil"`
 	CooldownLimit quota.WindowName `json:"cooldownLimit"`
 	Invalid       bool             `json:"invalid"`
 	InvalidMsg    string           `json:"invalidMsg"`
-	LastChecked   time.Time        `json:"lastChecked"`
-	UpdatedAt     time.Time        `json:"updatedAt"`
+	// InvalidRetryAt is when an account whose key was refused may be asked
+	// again, as a last resort: the provider's sign-in may just have been down.
+	InvalidRetryAt time.Time `json:"-"`
+	invalidTries   int
+	LastChecked    time.Time `json:"lastChecked"`
+	UpdatedAt      time.Time `json:"updatedAt"`
 	// CooldownManual records that the current cooldown was imposed by an
 	// operator (PATCH /api/accounts/{id}) rather than derived from an upstream
 	// 429. Manual cooldowns are never retired automatically by a healthy poll —
@@ -78,6 +85,14 @@ func (a *Account) IsHealthy() bool {
 	}
 	return true
 }
+
+// RefusedKeyWait is how long an account rests after its key was refused; each
+// further refusal doubles it, up to an hour.
+var RefusedKeyWait = 5 * time.Minute
+
+// KeyRefused reports whether the provider refused the account's key so lately
+// that asking again makes no sense.
+func (a *Account) KeyRefused(now time.Time) bool { return a.Invalid && now.Before(a.InvalidRetryAt) }
 
 // MaskKey renders a key as `sk_…abcd` for display.
 func MaskKey(key string) string {
@@ -441,7 +456,7 @@ func (r *Registry) Update(id string, patch UpdatePatch) (*Account, error) {
 		}
 	}
 	if patch.Cooldown != nil {
-		a.CooldownUntil = *patch.Cooldown
+		a.CooldownUntil = patch.Cooldown.Round(0)
 		// An operator cooldown outlives a healthy poll (see ApplyUsage).
 		a.CooldownManual = true
 		a.CooldownReason = "manual"
@@ -632,7 +647,11 @@ func (r *Registry) Test(ctx context.Context, id string) (ProbeResult, error) {
 	}
 	a.LastChecked = time.Now().UTC()
 	a.UpdatedAt = time.Now().UTC()
-	changed := a.Quota != pr.Usage || a.QuotaAdvisory != (pr.Usage.Advisory || pr.Usage.Unsupported)
+	wasInvalid := a.Invalid
+	if a.Key == key {
+		a.keyWorks(r.threshold) // every step above used it
+	}
+	changed := wasInvalid != a.Invalid || a.Quota != pr.Usage || a.QuotaAdvisory != (pr.Usage.Advisory || pr.Usage.Unsupported)
 	if changed {
 		prev := a.State
 		a.Quota = pr.Usage
@@ -671,11 +690,16 @@ func (r *Registry) MarkBenched(id string, until time.Time, limit quota.WindowNam
 	r.lockW()
 	a, ok := r.accounts[id]
 	if ok {
-		a.CooldownUntil = until
-		a.CooldownReason = reason
-		a.CooldownLimit = limit
-		// Upstream-derived: a later healthy poll retires it (ApplyUsage).
-		a.CooldownManual = false
+		// Two requests may bench an account at once: the later end counts. The
+		// user's own pause ends when the user said.
+		running := time.Now().Before(a.CooldownUntil)
+		if !running || (!a.CooldownManual && until.After(a.CooldownUntil)) {
+			a.CooldownUntil = until.Round(0) // wall clock: see CooldownUntil
+			a.CooldownReason = reason
+			a.CooldownLimit = limit
+			// Upstream-derived: a later healthy poll retires it (ApplyUsage).
+			a.CooldownManual = false
+		}
 		// Only an authoritative quota wall (a named window) changes the
 		// account's state. An Open-Design bench or a short rate limit is
 		// carried by CooldownUntil alone: a rate-limited state would outlive
@@ -700,6 +724,8 @@ func (r *Registry) MarkInvalid(id, msg string) {
 	if ok {
 		a.Invalid = true
 		a.InvalidMsg = msg
+		a.InvalidRetryAt = time.Now().Round(0).Add(min(RefusedKeyWait<<min(a.invalidTries, 10), time.Hour))
+		a.invalidTries++
 		a.State = quota.StateRateLimited // excluded from routing
 		a.UpdatedAt = time.Now().UTC()
 	}
@@ -709,17 +735,29 @@ func (r *Registry) MarkInvalid(id, msg string) {
 	}
 }
 
-// ClearInvalid clears the invalid flag (after a successful probe/test).
+// keyWorks ends the refused state: something was read or answered with the
+// account's key. The caller holds the lock.
+func (a *Account) keyWorks(threshold float64) {
+	a.invalidTries = 0
+	if !a.Invalid {
+		return
+	}
+	a.Invalid, a.InvalidMsg, a.InvalidRetryAt = false, "", time.Time{}
+	if a.Quota.Unsupported {
+		a.State = quota.StateOK
+	} else if !a.Quota.HardLimited() {
+		a.State = quota.Classify(a.Quota, threshold)
+	}
+	a.UpdatedAt = time.Now().UTC()
+}
+
+// ClearInvalid clears the invalid flag: the account has a new key, or the
+// provider answered a request with it.
 func (r *Registry) ClearInvalid(id string) {
 	r.lockW()
 	a, ok := r.accounts[id]
-	if ok && a.Invalid {
-		a.Invalid = false
-		a.InvalidMsg = ""
-		if !a.Quota.HardLimited() {
-			a.State = quota.Classify(a.Quota, r.threshold)
-		}
-		a.UpdatedAt = time.Now().UTC()
+	if ok {
+		a.keyWorks(r.threshold)
 	}
 	r.mu.Unlock()
 	if ok {
@@ -776,6 +814,10 @@ func (r *Registry) ApplyUsage(id string, u quota.Usage) (quota.State, quota.Stat
 	// A successful poll ends the failure streak and clears the stale flag.
 	a.PollFailures = 0
 	a.Stale = false
+	// An Open-Design plan reading is made with another key.
+	if !u.Advisory && !u.Unsupported {
+		a.keyWorks(r.threshold)
+	}
 	// Every reading classifies the account, an Open-Design control-plane one
 	// too (signed in for the same plan); only an unreadable allowance does not.
 	if !u.Unsupported {

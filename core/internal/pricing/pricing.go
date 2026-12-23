@@ -160,7 +160,14 @@ func liveFor(p config.ProviderKind, model string, contextTokens int, at time.Tim
 	if src == nil {
 		return LivePrice{}, false
 	}
-	return src(model, contextTokens, at)
+	price, ok := src(model, contextTokens, at)
+	if !ok {
+		// The provider may list the model under another name.
+		if id, has, _ := config.ModelIDOn(p, model); has {
+			return src(id, contextTokens, at)
+		}
+	}
+	return price, ok
 }
 
 // peakFactor is the built-in DeepSeek peak doubling for a provider and model.

@@ -67,9 +67,18 @@ func FactsFor(p ProviderKind, model string) Facts {
 	bi, hasBI := builtinFacts[p]
 	factsMu.RUnlock()
 
+	// The provider may list the model under another name (ModelIDOn).
+	id, has, _ := ModelIDOn(p, model)
+	in := func(s FactsSource) (Facts, bool) {
+		f, ok := s.Facts(model)
+		if !ok && has {
+			f, ok = s.Facts(id)
+		}
+		return f, ok
+	}
 	var out Facts
 	if hasLive {
-		if f, ok := live.Facts(model); ok {
+		if f, ok := in(live); ok {
 			out = f
 			if out.Source == "" {
 				out.Source = "live"
@@ -77,7 +86,7 @@ func FactsFor(p ProviderKind, model string) Facts {
 		}
 	}
 	if hasBI {
-		if f, ok := bi.Facts(model); ok {
+		if f, ok := in(bi); ok {
 			mergeFacts(&out, f, "builtin")
 		}
 	}

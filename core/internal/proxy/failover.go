@@ -156,6 +156,9 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		case err == nil:
 			aw.finish()
 			s.modelServed(model)
+			if acct.Invalid {
+				s.opts.Accounts.ClearInvalid(acctID) // the key works after all
+			}
 		case leftStatus(err) != 0:
 			res.status = leftStatus(err)
 		case aw.committed:
@@ -813,7 +816,7 @@ func quotaWindowName(name string) quota.WindowName {
 // key not rejected, and not benched. It deliberately ignores the usage
 // threshold — over-threshold accounts are the router's best-effort tier.
 func eligibleForFailover(acct accounts.Account, now time.Time) bool {
-	return acct.Enabled && !acct.Invalid && !now.Before(acct.CooldownUntil)
+	return acct.Enabled && !acct.KeyRefused(now) && !now.Before(acct.CooldownUntil)
 }
 
 // maxBench caps any bench: a stated reset months away is more likely bogus

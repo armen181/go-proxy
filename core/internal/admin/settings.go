@@ -89,7 +89,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			s.opts.Store.SetBodiesRetention(time.Duration(cfg.Settings.BodiesRetentionHours) * time.Hour)
 		}
 		if s.opts.Router != nil {
-			s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
+			s.opts.Router.ApplySettings(cfg.Settings)
 		}
 		if s.opts.Poller != nil {
 			s.opts.Poller.SetInterval(time.Duration(cfg.Settings.PollIntervalSec) * time.Second)

@@ -10,8 +10,10 @@
 package router
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,10 +52,14 @@ type account struct {
 	name          string
 	enabled       bool
 	invalid       bool
+	retryAt       time.Time // when an invalid account may be asked again
 	cooldownUntil time.Time
-	quota         quota.Usage
-	state         quota.State
-	provider      config.ProviderKind
+	// cooldownWhy is the reason of the bench, cooldownManual that the user set it.
+	cooldownWhy    string
+	cooldownManual bool
+	quota          quota.Usage
+	state          quota.State
+	provider       config.ProviderKind
 	// quotaUnread marks an account whose allowance cannot be read (Open-Design
 	// without a control key): it has no percentages, so the threshold and
 	// full-limit rules have nothing to judge and it stays eligible.
@@ -70,11 +76,13 @@ type snapshot struct {
 	rules     []config.RoutingRule // exact + wildcard pins
 	groups    []config.ProviderGroup
 	accounts  map[string]account
-	groupOf   map[string]string // account id → owning group id (first group wins)
-	ungrouped []string          // accounts not in any group (global order)
-	preferred string            // manual override for un-pinned models
-	paused    bool
-	builtAt   time.Time
+	// exactOrder: the account order counts as it is, not the reset times.
+	exactOrder bool
+	groupOf    map[string]string // account id → owning group id (first group wins)
+	ungrouped  []string          // accounts not in any group (global order)
+	preferred  string            // manual override for un-pinned models
+	paused     bool
+	builtAt    time.Time
 	// version is the registry version this snapshot was built from. A
 	// rebuild that read an older registry must not replace a newer snapshot.
 	version uint64
@@ -138,12 +146,14 @@ func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule,
 			name:          a.Name,
 			enabled:       a.Enabled,
 			invalid:       a.Invalid,
+			retryAt:       a.InvalidRetryAt,
 			cooldownUntil: a.CooldownUntil,
-			quota:         a.Quota,
-			state:         a.State,
-			provider:      a.Provider,
-			quotaUnread:   a.Quota.Unsupported,
-			stale:         a.Stale,
+			cooldownWhy:   a.CooldownReason, cooldownManual: a.CooldownManual,
+			quota:       a.Quota,
+			state:       a.State,
+			provider:    a.Provider,
+			quotaUnread: a.Quota.Unsupported,
+			stale:       a.Stale,
 		}
 	}
 	// Build the group layer: account → owning group (first group wins).
@@ -183,7 +193,7 @@ func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule,
 			s.preferred = prev.preferred
 		}
 	}
-	s.paused = prev.paused
+	s.paused, s.exactOrder = prev.paused, prev.exactOrder
 	r.cur.Store(s)
 	r.mu.Unlock()
 }
@@ -205,6 +215,24 @@ func (r *Router) SetPreferred(id string) error {
 	s2.preferred = id
 	r.cur.Store(&s2)
 	return nil
+}
+
+// ApplySettings takes over the settings that decide about accounts, except the
+// switch threshold (RebuildFull).
+func (r *Router) ApplySettings(s config.Settings) {
+	r.SetCrossProviderFailover(s.CrossProviderFailoverOn())
+	r.SetExactOrder(s.ExactAccountOrder)
+}
+
+// SetExactOrder makes the account order count as it is
+// (settings.exactAccountOrder): the first account that can serve does. Without
+// it the account whose quota resets first leads within a provider.
+func (r *Router) SetExactOrder(on bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s2 := *r.cur.Load()
+	s2.exactOrder = on
+	r.cur.Store(&s2)
 }
 
 // SetPaused enables/disables the kill-switch: when paused, Pick always fails.
@@ -335,9 +363,9 @@ func (r *Router) eligible(s *snapshot, a account) bool {
 }
 
 // softEligible relaxes the threshold: the account is merely over-threshold
-// but not hard-limited, invalid, or in cooldown.
+// but not hard-limited or in cooldown, and its key was not refused lately.
 func (r *Router) softEligible(s *snapshot, a account) bool {
-	if !a.enabled || a.invalid {
+	if !a.enabled || a.keyRefused() {
 		return false
 	}
 	if !a.cooldownUntil.IsZero() && time.Now().Before(a.cooldownUntil) {
@@ -362,6 +390,8 @@ func exhaustedError(s *snapshot, model string, candidates []string) *upstream.Er
 	now := time.Now()
 	var next time.Time
 	var nextName string
+	back := false // some account comes back by itself
+	var never []string
 	consider := func(t time.Time, name string) {
 		if t.After(now) && (next.IsZero() || t.Before(next)) {
 			next, nextName = t, name
@@ -369,9 +399,14 @@ func exhaustedError(s *snapshot, model string, candidates []string) *upstream.Er
 	}
 	for _, id := range candidates {
 		a, ok := s.accounts[id]
-		if !ok || !a.enabled || a.invalid {
-			continue // never comes back on its own
+		if !ok {
+			continue
 		}
+		if why := a.outForGood(); why != "" {
+			never = append(never, cmp.Or(a.name, id)+": "+why)
+			continue
+		}
+		back = true
 		consider(a.cooldownUntil, a.name)
 		if !a.quotaUnread && a.quota.HardLimited() {
 			// Free again when every full window has reset, not at the soonest
@@ -383,6 +418,10 @@ func exhaustedError(s *snapshot, model string, candidates []string) *upstream.Er
 				consider(a.quota.EarliestReset(), a.name)
 			}
 		}
+	}
+	if !back {
+		// Waiting does not help, so nothing in the reply may suggest it.
+		return unavailable(model, never)
 	}
 	msg := fmt.Sprintf("All accounts for %q are out of quota or rate-limited.", model)
 	secs := 3600
@@ -403,6 +442,33 @@ func exhaustedError(s *snapshot, model string, candidates []string) *upstream.Er
 		LimitName:      "monthly",
 		RetryAfterSecs: secs,
 	}
+}
+
+// unavailable is the error for a request no account can serve, now or later,
+// until the user changes something: why has one entry per account.
+func unavailable(model string, why []string) *upstream.Error {
+	msg := "GoProxy has no account yet. Add one on its Accounts page."
+	if len(why) > 0 {
+		if n := len(why) - 5; n > 0 {
+			why = append(why[:5:5], fmt.Sprintf("and %d more", n))
+		}
+		msg = fmt.Sprintf("No account can serve %q (%s). Change this on GoProxy's Accounts or Routing page.", model, strings.Join(why, "; "))
+	}
+	return &upstream.Error{StatusCode: http.StatusServiceUnavailable, Type: "NoAccountAvailable", Message: msg}
+}
+
+func (a account) keyRefused() bool { return a.invalid && time.Now().Before(a.retryAt) }
+
+// outForGood says why an account stays out until the user does something, or
+// "" when it does not.
+func (a account) outForGood() string {
+	switch {
+	case !a.enabled:
+		return "turned off"
+	case a.invalid:
+		return "the provider refuses its key"
+	}
+	return ""
 }
 
 // humanDuration renders d rounded to the minute without the trailing "0s"
@@ -483,12 +549,17 @@ type NextAccount struct {
 // request: the ordered candidates, the account that would serve it, and the
 // synthesized error when none can.
 type Preview struct {
-	Model      string          `json:"model"`
-	Paused     bool            `json:"paused"`
-	Threshold  float64         `json:"threshold"`
-	Candidates []string        `json:"candidates"`
-	Next       *NextAccount    `json:"next,omitempty"`
-	Error      *upstream.Error `json:"error,omitempty"`
+	Model      string       `json:"model"`
+	Paused     bool         `json:"paused"`
+	Threshold  float64      `json:"threshold"`
+	Candidates []string     `json:"candidates"`
+	Next       *NextAccount `json:"next,omitempty"`
+	// Because says why Next is next: "its quota resets first, in 2 h".
+	Because string `json:"because,omitempty"`
+	// Accounts are all accounts in the order they are asked, each with the
+	// reason; the ones that are never asked for this model come last.
+	Accounts []AccountPlace  `json:"accounts"`
+	Error    *upstream.Error `json:"error,omitempty"`
 }
 
 func nextFromPick(s *snapshot, pr PickResult) *NextAccount {
@@ -518,6 +589,7 @@ func (r *Router) Preview(model string) Preview {
 	if p.Next == nil {
 		p.Error = pr.Error
 	}
+	p.Accounts, p.Because = r.explain(s, model, r.crossOff.Load())
 	return p
 }
 

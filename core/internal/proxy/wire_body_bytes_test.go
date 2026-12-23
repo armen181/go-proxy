@@ -11,11 +11,11 @@ func TestBareModelBodyChangesOnlyModel(t *testing.T) {
 	want := `{"model":"deepseek-v4.1-flash","stream":false,"seed":12345678901234567891,` +
 		`"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"z":{},"a":{}}}}}],` +
 		`"messages":[{"role":"user","content":"a<b & c"}]}`
-	if got := string(bareModelBody([]byte(in))); got != want {
+	if got := string((openCodeBackend{}).WireBody([]byte(in))); got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 	plain := `{"model":"deepseek-v4.1-flash","seed":12345678901234567891}`
-	if got := bareModelBody([]byte(plain)); string(got) != plain {
+	if got := (openCodeBackend{}).WireBody([]byte(plain)); string(got) != plain {
 		t.Fatalf("a bare model id must leave the body untouched: %s", got)
 	}
 }

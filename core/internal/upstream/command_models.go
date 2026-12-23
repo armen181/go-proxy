@@ -122,6 +122,7 @@ func (c *CommandClient) SetCatalogDir(dir string) {
 	c.catalog = NewCatalogStore(config.ProviderCommandCode, commandCatalogTTL, path, func(cat *Catalog) {
 		c.models.Store(liveCommandList(cat))
 		config.SetLiveFacts(config.ProviderCommandCode, FactsFromCatalog(cat))
+		config.SetModelNames(config.ProviderCommandCode, modelNames(cat))
 	})
 }
 
@@ -143,8 +144,11 @@ func (c *CommandClient) CatalogDue() bool { return c.catalog.due() }
 // MapModelToSlug maps a model id ("deepseek-v4-flash") to the gateway's id for
 // it ("deepseek/deepseek-v4-flash"). An unknown model is returned unchanged.
 func (c *CommandClient) MapModelToSlug(model string) string {
-	if slug, ok := c.list().slugs[NormalizeModelName(model)]; ok {
-		return slug
+	slugs := c.list().slugs
+	for _, name := range []string{model, config.PlainModelName(model)} { // a dated build: the plain id is what there is
+		if slug, ok := slugs[NormalizeModelName(name)]; ok {
+			return slug
+		}
 	}
 	return model
 }

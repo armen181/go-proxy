@@ -84,9 +84,25 @@ next un-pinned request (`accountId`, `accountName`, `provider`, `groupId`,
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/routing/preview?model=deepseek-v4-flash"
 ```
 
-The reply has `candidates` (ordered account ids), `next` (the pick with
-provider/group/bestEffort) or the synthesized `error`, plus `paused` and
-`threshold`.
+The reply has `candidates` (ordered account ids), `next` (the pick for a new
+session with provider/group/bestEffort) and `because` (the reason: "its quota
+resets first, in 2 h"), or the `error` a client would get, plus `paused` and
+`threshold`. `accounts` has every account with its `place` (from 1; 0 = not asked
+for this model), its `state` (`next`, `ready`, `over`, `unread`, `waiting`, `off`,
+`bad_key`, `no_model`, `not_used`), the reason in words (`because`) and, for a
+waiting account, `until`. The sentences come from the router itself: show them as
+they are.
+
+`PUT /api/routing` replaces the exceptions (`rules`) and the account to use first
+(`preferred`; left out = none). A rule is `{model, chain, useOthers}`: with
+`useOthers` the other accounts help out when the chain cannot serve, without it
+requests stop. A rule sent back without the field keeps the saved value.
+`settings.exactAccountOrder` makes the account order count as it is.
+
+A request that no account can serve gets 429 with `Retry-After` when an account
+comes back by itself, and 503 (`NoAccountAvailable`) with the reasons when one does
+not: all accounts are turned off, their keys are refused, or your settings keep them
+away from the model.
 
 ### Statistics
 

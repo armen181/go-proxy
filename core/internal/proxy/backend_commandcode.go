@@ -31,28 +31,10 @@ func translateCCResponsesBody(path string, body []byte) ([]byte, error) {
 	return nb, nil
 }
 
-// mapModelToCommandSlug rewrites the request body's model field to the
-// Command Code gateway slug when a matching GOAT catalog entry exists.
-func mapModelToCommandSlug(cmd *upstream.CommandClient, body []byte) ([]byte, error) {
-	var doc struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
-		return body, nil // not JSON / no model — pass through
-	}
-	if doc.Model == "" {
-		return body, nil
-	}
-	slug := cmd.MapModelToSlug(doc.Model)
-	if slug == doc.Model {
-		return body, nil
-	}
-	var m map[string]any
-	if err := json.Unmarshal(body, &m); err != nil {
-		return body, nil
-	}
-	m["model"] = slug
-	return json.Marshal(m)
+// mapModelToCommandSlug puts the gateway's own id of the model into the
+// request body. An unknown model and a body that is no JSON stay as they are.
+func mapModelToCommandSlug(cmd *upstream.CommandClient, body []byte) []byte {
+	return withModel(body, cmd.MapModelToSlug)
 }
 
 // pipeCommandNonStreaming drains the gateway NDJSON stream, converts it to
@@ -524,9 +506,5 @@ func (commandCodeBackend) NewRequest(s *Server, ctx context.Context, acct *accou
 	// Code gateway slug ("deepseek/deepseek-v4-flash") so the gateway
 	// recognizes the model. Models already scoped to commandcode keep
 	// their slug.
-	ccBody, err := mapModelToCommandSlug(s.opts.Command, ccInput)
-	if err != nil {
-		return nil, err
-	}
-	return s.opts.Command.NewGenerateRequest(ctx, ccBody, acct.Key)
+	return s.opts.Command.NewGenerateRequest(ctx, mapModelToCommandSlug(s.opts.Command, ccInput), acct.Key)
 }

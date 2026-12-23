@@ -2,6 +2,7 @@ package router
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -559,13 +560,14 @@ func TestGroupAllowListGatesAccounts(t *testing.T) {
 	}
 	// A model allowed by no group falls through to the UNGROUPED accounts
 	// only (redirection semantics). Here every account is grouped, so an
-	// unhandled model has no candidates → the synthesized 429 path applies.
+	// unhandled model has no candidates, and waiting would not change that.
 	if cands := r.Candidates("kimi-k3"); len(cands) != 0 {
 		t.Fatalf("unhandled model candidates = %v, want empty (all accounts grouped)", cands)
 	}
 	pr := r.Pick("kimi-k3")
-	if pr.AccountID != "" || pr.Error == nil || !pr.Error.IsUsageLimit() {
-		t.Fatalf("Pick = %+v, want synthesized 429 for unhandled model", pr)
+	if pr.AccountID != "" || pr.Error == nil || pr.Error.IsUsageLimit() || pr.Error.StatusCode != http.StatusServiceUnavailable ||
+		!strings.Contains(pr.Error.Message, "a: its group does not serve this model") {
+		t.Fatalf("Pick = %+v, want a 503 that says why", pr)
 	}
 }
 

@@ -240,7 +240,7 @@ and connect with `?ticket=`. Tokens in the URL are not accepted.
 | `/api/state` | snapshot: settings, routing, accounts with quota and cooldowns, `warnings` |
 | `/api/events` | SSE stream (ticket or Authorization header) |
 | `/api/accounts`, `/api/accounts/{id}`, `/api/accounts/{id}/…`, `/api/accounts/order` | account CRUD, probes, ordering |
-| `/api/routing` | pins, preferred account |
+| `/api/routing`, `/api/routing/preview` | exceptions for models, the account to use first; who is next for a model and why |
 | `/api/groups`, `/api/groups/{id}` | provider groups |
 | `/api/settings` | settings (patch semantics; `lowWrite` is section 4b) |
 | `/api/cache-guard`, `/api/cache-guard/{id}` | cache guard |

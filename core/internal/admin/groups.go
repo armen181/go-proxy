@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/goproxy/goproxy-core/internal/config"
@@ -33,22 +34,37 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodPut:
 		var body struct {
-			Rules     []config.RoutingRule `json:"rules"`
-			Preferred string               `json:"preferred"`
+			Rules []struct {
+				config.RoutingRule
+				UseOthers *bool `json:"useOthers"`
+			} `json:"rules"`
+			Preferred string `json:"preferred"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
-			c.Routing = body.Rules
-			return nil
-		})
-		if err != nil {
+		before := s.opts.Router.Snapshot().Preferred
+		if err := s.opts.Router.SetPreferred(body.Preferred); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := s.opts.Router.SetPreferred(body.Preferred); err != nil {
+		cfg, err := s.opts.Live.Update(func(c *config.Config) error {
+			rules := make([]config.RoutingRule, 0, len(body.Rules))
+			for _, in := range body.Rules {
+				rule := in.RoutingRule
+				if in.UseOthers != nil {
+					rule.UseOthers = *in.UseOthers
+				} else if i := slices.IndexFunc(c.Routing, func(o config.RoutingRule) bool { return o.Model == rule.Model }); i >= 0 {
+					rule.UseOthers = c.Routing[i].UseOthers // the client does not know the field
+				}
+				rules = append(rules, rule)
+			}
+			c.Routing = rules
+			return nil
+		})
+		if err != nil {
+			_ = s.opts.Router.SetPreferred(before)
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}

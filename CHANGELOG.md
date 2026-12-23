@@ -7,6 +7,7 @@ full record.
 ## Unreleased
 
 ### New
+- Routing: `GET /api/routing/preview` says why an account is next, and gives every other account with its place and reason, from the router itself. An exception for a model can let your other accounts help out when its accounts are out (`useOthers`); `settings.exactAccountOrder` uses the accounts exactly in your order.
 - **Full backup and restore** (Settings → Backup): one encrypted file with everything (accounts and keys, users, Remote PCs, settings, sessions, statistics, history and the login), protected by a passphrase. Restore shows what is in a file before it changes anything, then GoProxy restarts by itself with the backup; the replaced files are kept. A new, empty GoProxy offers it on its first page. API: `/api/backup/*`.
 - **Nightly backup** (off by default): one encrypted file every night, the newest 7 are kept, in the data folder or a folder you choose. A failed one sends a notification and shows in Self-check. API: `PUT /api/backup/nightly`.
 - Global VPN: choose the exit country in Settings → Global VPN → Exit country (NordVPN's list, with server counts; Any keeps NordVPN's recommendation). Every exit is then in that country; if NordVPN has no server there, the VPN shows an error instead of using another country. Changing it reconnects the running VPNs through the new country. API: `GET /api/vpn/countries`, `settings.globalVpn.country`.
@@ -27,6 +28,14 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- An account whose key the provider refused once was out until you entered the key again, also when only the provider's sign-in had a short problem. A good usage reading, a good **Test** or a good answer now brings it back, and after 5 minutes it is asked again when no other account is left.
+- With all accounts turned off or their keys refused, clients were told "out of quota" and waited, up to 12 hours. They now get the reason at once (503).
+- Two limits at the same time: the shorter one could replace the longer one, or end a pause you set yourself.
+- After the computer slept, an account that was out of quota stayed out longer, by the time it slept.
+- An exception for a model (routing rule) did not count when the client wrote the model with a provider in front (`opencode-go/glm-5.2`, `zai-org/GLM-5.2`).
+- The account you set to be used first now also leads for model ids that name its provider, and with groups.
+- A model goes only to accounts whose provider has it. When a request moves to another provider, the model is sent under that provider's own name: `…-1214` failed on OpenCode Go and Command Code, where the plain id is this build.
+- Command Code: large numbers in a request (such as `seed`) were rounded.
 - Command Code: the models are the ones your account really has, read from its own list. Prices, monthly allowances and context sizes are those published on 2026-12-23 (DeepSeek V4.1 Flash: $100 a month, Gemini 3.7 Flash twice the old price). Before, GoProxy showed a fixed list of 39 models from October.
 - Command Code: **Refresh catalog** and **Test** no longer send a paid request to every model. The list is read for free; Test sends one tiny request.
 - Requests to a `commandcode/…` model are counted at the model's price. They got a flat estimate, because the price was not found.

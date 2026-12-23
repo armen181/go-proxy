@@ -90,8 +90,8 @@ func TestResetTimeDoesNotOverruleTheUser(t *testing.T) {
 	wantOrder(t, r, "m", "s", "od1", "od3", "od2")
 }
 
-// "Use this account" applies to running sessions too, and to unpinned models
-// in flat routing only.
+// "Use this one first" applies to running sessions too, and to model ids that
+// name its provider; a routing rule outranks it.
 func TestPreferredAccountAppliesToRunningSessions(t *testing.T) {
 	use := map[string]quota.Usage{"od1": usageReset(10, in(1)), "od2": usageReset(10, in(4))}
 	accts := []config.Account{odAcct("od1"), odAcct("od2")}
@@ -101,7 +101,7 @@ func TestPreferredAccountAppliesToRunningSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantOrder(t, r, "m", "s", "od2", "od1")
-	wantOrder(t, r, "open-design/m", "", "od1", "od2")
+	wantOrder(t, r, "open-design/m", "", "od2", "od1")
 	// Over the threshold it is no better than any other account.
 	set("od2", usageReset(99, in(4)))
 	wantOrder(t, r, "m", "new", "od1", "od2")

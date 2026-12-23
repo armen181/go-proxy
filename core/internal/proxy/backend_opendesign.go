@@ -20,6 +20,7 @@ import (
 // their own id (deepseek-v4.1-flash-1214, 2026-12-14) and leaves the plain id
 // on the previous build; clients keep the plain id and get the new build.
 // Open-Design only: on OpenCode Go the plain id already serves the 1214 build.
+// It counts while Open-Design's list has the build, or was not read yet.
 var openDesignModelUpgrades = map[string]string{
 	"deepseek-v4.1-flash": "deepseek-v4.1-flash-1214",
 }
@@ -195,29 +196,7 @@ func (openDesignBackend) Normalize(model string, body []byte) ([]byte, string) {
 func (openDesignBackend) WireBody(body []byte) []byte { return prepareOpenDesignBody(body) }
 
 func prepareOpenDesignBody(body []byte) []byte {
-	env, err := parseEnvelope(body)
-	if err != nil {
-		return body
-	}
-	m := env.Model
-	changed := false
-	if i := strings.LastIndex(m, "/"); i >= 0 {
-		m = m[i+1:]
-		if env.Set("model", m) != nil {
-			return body
-		}
-		changed = true
-	}
-	if to, ok := openDesignModelUpgrades[m]; ok {
-		if env.Set("model", to) != nil {
-			return body
-		}
-		changed = true
-	}
-	if !changed {
-		return body
-	}
-	return env.Bytes()
+	return withModel(body, func(m string) string { return wireModel(config.ProviderOpenDesign, m) })
 }
 
 func (openDesignBackend) StyleFor(_ string, style upstream.AuthStyle) upstream.AuthStyle {
