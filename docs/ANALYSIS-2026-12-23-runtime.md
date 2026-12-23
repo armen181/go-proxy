@@ -21,8 +21,21 @@ bodies" on:
 The search for secrets in the saved copy ran before the request was sent. It now
 runs behind it (`store/body_queue.go`).
 
-Time to the first word of a 400k-token request, before the fix: 18.9 to 21.0 s
-directly, 20.5 to 24.9 s through GoProxy. 12 to 15 s of both is the upload. On
+On the running install (5 requests each, from GoProxy's own records) a 400k-token
+request left after 883 to 1039 ms before and after 61 to 86 ms now; 109k tokens
+after 16 to 23 ms, a short question after 0.3 ms.
+
+Time to the first word with the new version, middle of 4 to 13 requests, the
+prompt in the provider's cache:
+
+| Prompt | Directly | Through GoProxy |
+|---|---|---|
+| a short question | 0.89 s | 0.88 s |
+| 109k tokens | 6.7 s | 6.6 s |
+| 400k tokens | 19.9 s (16.5 to 22.1) | 21.4 s (20.8 to 21.5) |
+
+The 400k-token rounds differ by several seconds with either way, so 1.5 s is not
+a measured cost of GoProxy. 12 to 19 s of them is the upload. On
 the measured line 4 to 9.5 % of the large packets to the internet were lost (none
 to the router), so the sender slows down again and again. Open-Design refuses
 compressed requests. GoProxy already opens one connection per request at a time:
