@@ -348,7 +348,7 @@ func (s *Server) handleExportBodies(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(""))
 		return
 	}
-	lines, err := s.opts.Store.Bodies.RecentRaw(n)
+	lines, err := s.opts.Store.RecentBodies(n)
 	if err != nil {
 		_, _ = w.Write([]byte(""))
 		return

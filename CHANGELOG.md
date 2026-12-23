@@ -33,6 +33,7 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- **Large requests start faster when "Save request bodies" is on.** The search for secrets and the writing now run behind the request. Before, a request of 1.2 MB waited 1.1 seconds in GoProxy, one of 3 MB 3 seconds (now 0.1 to 0.2).
 - **Short outages no longer end a request.** A connection that breaks before the answer, a provider that is down for a minute, an internet line that is gone for a while and a VPN tunnel that is still starting are waited out: GoProxy sends the request again by itself, also with a single account. Before, the client got a 502 at once.
 - **Requests that take longer than 5 minutes to begin** are no longer given up by opencode and DSH: after 2 minutes a stream gets its headers and an empty event now and then. A slow upload no longer counts for the 4 minutes a provider has for its first content.
 - Remote PC terminal: a slow browser and long lines of output could end the whole GoProxy.

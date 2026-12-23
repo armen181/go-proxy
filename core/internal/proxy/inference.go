@@ -458,31 +458,22 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	if captureBodies(snap) && !rec.Captured && rec.ID != "" {
 		if s.opts.Store != nil {
-			stored := append([]byte(nil), body...)
-			redacted := false
-			if r := s.redactor(snap); r != nil {
-				if red := r.Redact(string(stored)); red != string(stored) {
-					stored = []byte(red)
-					redacted = true
-				}
-			}
-			// Only append the body once per request (first time we have an ID).
-			// Re-check that we haven't already captured for this ID by seeing
-			// if the body for this ID already exists — but simpler: just append
-			// if we just created the ID and captureBodies is on.
-			if err := s.opts.Store.AppendBody(store.BodyRecord{
+			// The search for secrets takes a second and more for a large
+			// body, so it runs behind the request, on a copy.
+			r := s.redactor(snap)
+			rec.Captured = s.opts.Store.QueueBody(store.BodyRecord{
 				ID:          rec.ID,
 				Time:        start.UTC(),
 				Method:      method,
 				Path:        path,
-				RequestJSON: stored,
+				RequestJSON: append([]byte(nil), body...),
 				RouteModel:  routeModel,
-				Redacted:    redacted,
-			}); err != nil {
-				log.Printf("proxy: capture request body: %v", err)
-			} else {
-				rec.Captured = true
-			}
+			}, func(b *store.BodyRecord) {
+				plain := string(b.RequestJSON)
+				if red := r.Redact(plain); red != plain {
+					b.RequestJSON, b.Redacted = []byte(red), true
+				}
+			})
 		}
 	}
 

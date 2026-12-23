@@ -301,6 +301,7 @@ func (t Tokens) AccountingTotal() int { return t.Input + t.Output }
 type Store struct {
 	Log    *RequestLog
 	Bodies *RequestLog
+	bodyQ  *bodyQueue
 	// Ledger is the durable per-day usage ledger (budgets, local usage
 	// windows). It survives restarts and is flushed on Close.
 	Ledger *UsageLedger
@@ -375,7 +376,7 @@ func New(dataDir string) (*Store, error) {
 		_ = bodies.Close()
 		return nil, err
 	}
-	st := &Store{Log: reqLog, Bodies: bodies, Ledger: ledger, Hours: hours, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention, stateEvery: normalStateEvery}
+	st := &Store{Log: reqLog, Bodies: bodies, bodyQ: newBodyQueue(), Ledger: ledger, Hours: hours, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention, stateEvery: normalStateEvery}
 	if recs, rerr := reqLog.Recent(recentRingMax); rerr == nil {
 		st.recent = recs
 	}
@@ -475,6 +476,7 @@ func (s *Store) Flush() {
 // design in low-write mode.
 func (s *Store) Close() error {
 	s.Flush()
+	s.bodyQ.wait()
 	_ = s.Log.Close()
 	return s.Bodies.Close()
 }
@@ -572,6 +574,7 @@ func (s *Store) GetBody(id string) (BodyRecord, bool) {
 	if s.Bodies == nil || id == "" {
 		return BodyRecord{}, false
 	}
+	s.bodyQ.wait()
 	var rec BodyRecord
 	found := false
 	needle := []byte(id)
@@ -1371,5 +1374,6 @@ func (s *Store) PurgeBodies() error {
 	if s.Bodies == nil {
 		return nil
 	}
+	s.bodyQ.drop()
 	return s.Bodies.Purge()
 }
