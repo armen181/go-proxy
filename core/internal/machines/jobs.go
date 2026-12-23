@@ -70,23 +70,33 @@ type JobOutput struct {
 // pcLocks is one lock per PC. The zero value is ready.
 type pcLocks struct {
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]chan struct{}
 }
 
 // lock takes the lock of a PC and returns the unlock function.
 func (p *pcLocks) lock(machineID string) func() {
+	unlock, _ := p.lockCtx(context.Background(), machineID)
+	return unlock
+}
+
+// lockCtx is lock for a caller that may go away while it waits.
+func (p *pcLocks) lockCtx(ctx context.Context, machineID string) (unlock func(), err error) {
 	p.mu.Lock()
 	l := p.locks[machineID]
 	if l == nil {
 		if p.locks == nil {
-			p.locks = map[string]*sync.Mutex{}
+			p.locks = map[string]chan struct{}{}
 		}
-		l = &sync.Mutex{}
+		l = make(chan struct{}, 1)
 		p.locks[machineID] = l
 	}
 	p.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	select {
+	case l <- struct{}{}:
+		return func() { <-l }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // errJobID also answers for a job of another key: the caller cannot tell.
@@ -167,7 +177,11 @@ func (s *Service) StartRemoteJob(ctx context.Context, id string, by Actor, spec 
 	// its end even when the caller goes away: ending the key's access takes the
 	// same lock, and then finds every job there is.
 	job, err := func() (RemoteJob, error) {
-		defer s.jobLocks.lock(id)()
+		unlock, err := s.jobLocks.lockCtx(ctx, id)
+		if err != nil {
+			return RemoteJob{}, err
+		}
+		defer unlock()
 		if err := ctx.Err(); err != nil {
 			return RemoteJob{}, err
 		}

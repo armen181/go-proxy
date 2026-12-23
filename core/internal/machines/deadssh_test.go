@@ -177,3 +177,24 @@ func TestReplacedTunnelClosesWhenIdle(t *testing.T) {
 		}
 	}
 }
+
+// A job start that waits behind a PC that hangs ends with its caller.
+func TestJobStartWaitsNoLongerThanItsCaller(t *testing.T) {
+	af := newDSHFixture(t)
+	defer af.svc.jobLocks.lock(af.machineID)()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := af.svc.StartRemoteJob(ctx, af.machineID, Actor{ID: "k", Name: "key"}, JobSpec{Command: "true"})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("err = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("still waiting")
+	}
+}

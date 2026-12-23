@@ -25,7 +25,7 @@ const (
 	protocolDefault = "2025-11-25"
 	maxBody         = 1 << 20
 	maxConcurrent   = 4
-	maxShort        = 8        // calls of the quick tools at a time
+	maxShort        = 4        // calls of the quick tools at a time on one PC
 	outputCut       = 32 << 10 // kept at the start and at the end of each stream
 	defaultTimeout  = 60
 	maxTimeout      = 600
@@ -67,8 +67,8 @@ type Deps struct {
 // Handler is the http.Handler for POST /mcp.
 type Handler struct {
 	d     Deps
-	slots chan struct{} // run_command
-	short chan struct{} // the quick tools (withPC)
+	slots chan struct{}            // run_command
+	short map[string]chan struct{} // per PC: the quick tools (withPC); guarded by mu
 
 	mu       sync.Mutex
 	lastUsed map[string]time.Time
@@ -93,7 +93,7 @@ func NewHandler(d Deps) *Handler {
 	return &Handler{
 		d:        d,
 		slots:    make(chan struct{}, maxConcurrent),
-		short:    make(chan struct{}, maxShort),
+		short:    map[string]chan struct{}{},
 		lastUsed: map[string]time.Time{},
 		running:  map[*call]struct{}{},
 	}
@@ -437,6 +437,19 @@ func (h *Handler) pick(t *toolCall, pc string) (machines.View, bool) {
 	return v, ok
 }
 
+// placesOn are the places for quick tools on a PC. Each PC has its own, so
+// that one that does not answer does not hold up the others.
+func (h *Handler) placesOn(pcID string) chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.short[pcID]
+	if p == nil {
+		p = make(chan struct{}, maxShort)
+		h.short[pcID] = p
+	}
+	return p
+}
+
 // withPC runs a quick tool on the PC. A few run at a time, more of them wait.
 // The key is checked again right before, and the call ends when the key loses
 // its access.
@@ -445,9 +458,10 @@ func (h *Handler) withPC(ctx context.Context, t *toolCall, pc string, run func(c
 	if !ok {
 		return toolError(unknownPC)
 	}
+	places := h.placesOn(v.ID)
 	select {
-	case h.short <- struct{}{}:
-		defer func() { <-h.short }()
+	case places <- struct{}{}:
+		defer func() { <-places }()
 	case <-ctx.Done():
 		return toolError("the call was stopped")
 	}

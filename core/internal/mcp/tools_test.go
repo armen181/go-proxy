@@ -266,8 +266,9 @@ func TestQuickToolsEndWithTheAccess(t *testing.T) {
 // More quick calls than there is room for wait for their turn.
 func TestQuickToolsWait(t *testing.T) {
 	e := newEnv(t)
+	place := e.h.placesOn(e.pc)
 	for range maxShort {
-		e.h.short <- struct{}{}
+		place <- struct{}{}
 	}
 	done := make(chan map[string]any, 1)
 	go func() { done <- e.call("list_jobs", map[string]any{"pc": e.pc}) }()
@@ -276,17 +277,36 @@ func TestQuickToolsWait(t *testing.T) {
 		t.Fatalf("did not wait: %v", res)
 	case <-time.After(300 * time.Millisecond):
 	}
-	<-e.h.short
+	<-place
 	if res := <-done; isError(res) {
 		t.Errorf("%v", res)
+	}
+}
+
+// A PC that does not answer holds up its own calls only.
+func TestQuickToolsOfAnotherPC(t *testing.T) {
+	e := newEnv(t)
+	for range maxShort {
+		e.h.placesOn(e.other) <- struct{}{}
+	}
+	done := make(chan map[string]any, 1)
+	go func() { done <- e.call("list_jobs", map[string]any{"pc": e.pc}) }()
+	select {
+	case res := <-done:
+		if isError(res) {
+			t.Errorf("%v", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the call waits for the other PC")
 	}
 }
 
 // A key deleted while its call waits for a turn does not get to the PC any more.
 func TestQuickToolsLookAtTheKeyAgain(t *testing.T) {
 	e := newEnv(t)
+	place := e.h.placesOn(e.pc)
 	for range maxShort {
-		e.h.short <- struct{}{}
+		place <- struct{}{}
 	}
 	before := len(e.srv[e.pc].Commands())
 	done := make(chan map[string]any, 1)
@@ -297,7 +317,7 @@ func TestQuickToolsLookAtTheKeyAgain(t *testing.T) {
 	if _, err := e.live.Update(func(c *config.Config) error { c.MCPKeys = nil; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	<-e.h.short
+	<-place
 	if res := <-done; !isError(res) || len(e.srv[e.pc].Commands()) != before {
 		t.Errorf("%v", res)
 	}
