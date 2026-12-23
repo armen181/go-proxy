@@ -161,7 +161,7 @@ func newDSHProxyFixture(t *testing.T) *dshProxyFixture {
 	ms := machines.New(machines.Options{Live: live, Comment: "goproxy@test"})
 	cfg.Accounts = []config.Account{
 		{ID: "a1", Name: "Work", Key: "sk-test-a1", Enabled: true, Provider: config.ProviderOpenCode},
-		{ID: "a2", Name: "akna", Key: "sk-test-a2", Enabled: true, Provider: config.ProviderOpenCode},
+		{ID: "a2", Name: "second", Key: "sk-test-a2", Enabled: true, Provider: config.ProviderOpenCode},
 	}
 	reg := accounts.NewRegistry(upstream.New("http://127.0.0.1:1"), nil)
 	reg.ApplyConfig(cfg)
@@ -465,7 +465,7 @@ func TestDSHProxyServesQuota(t *testing.T) {
 	if len(f.dsh.seen) != before {
 		t.Fatal("the quota request went to the PC")
 	}
-	// akna's 7-day window is full, so it is benched: none of its windows can
+	// The second account's 7-day window is full, so it is benched: none of its windows can
 	// be used, and the pool counts them as used (as opencode's usage does).
 	if r := q.Pool["rolling"]; r.Percent != 70 || r.Limited || r.ResetsAt == "" {
 		t.Fatalf("rolling %+v, want 70%% (40 and a benched 100)", r)

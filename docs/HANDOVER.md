@@ -46,8 +46,8 @@ Providers:
 
 The daemon `goproxyd` (Go) runs the proxy, a quota poller, an admin REST/SSE
 API and an embedded web UI (vanilla JS, no build step). Version 1.0.0 was
-released on 2026-12-16; development continues on feature branches
-(section 6).
+released on 2026-12-16 and 1.1.0 on 2026-12-23; development continues on
+feature branches (section 6).
 
 Main model in use: `deepseek-v4.1-flash` (1M context). On Open-Design GoProxy
 sends it as `deepseek-v4.1-flash-1214` (`openDesignModelUpgrades` in
@@ -292,7 +292,7 @@ cd core && go test ./internal/proxy -run TestName -count=1
 
 ## 6. Current state (2026-12-22)
 
-### 6.1 Branches and pull requests (GitHub `armen181/go-proxy`, private)
+### 6.1 Branches and pull requests (GitHub `armen181/go-proxy`, public)
 
 - `main` = release 1.0.0 (`0460ee6`).
 - **PR #3** `feature/dsh-remote-pcs` → `main`, open, checks green: DSH on
@@ -306,8 +306,8 @@ cd core && go test ./internal/proxy -run TestName -count=1
   12 h DSH hold and `dshRefresh`. Next step: push it and open a PR (ask
   first), or add it to PR #3 if the owner prefers.
 - Old branches: `backup/docker-low-write-original` and `feature/remote-pcs`
-  contain a test PC password in old commits: **never push them**. Older
-  history contains a NordVPN password: the repository must stay private.
+  are for this computer only: **never push them**. The repository is public:
+  look through every new commit for names, addresses and secrets before a push.
 - Many `.claude/worktrees/agent-*` worktrees are leftovers of earlier agent
   runs; ask before removing any.
 

@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "GoProxy admin API",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "REST + SSE API of the GoProxy core daemon. Used by the web UI, the desktop app and the phone app. Base URL: http://<PC-IP>:4881 (admin port; loopback by default, set adminBind to 0.0.0.0 to reach it from the LAN). Authenticate with `Authorization: Bearer <token>` where the token is a device token from /api/tokens (or the admin token / a web session). Errors are JSON `{\"error\": ...}`."
   },
   "servers": [

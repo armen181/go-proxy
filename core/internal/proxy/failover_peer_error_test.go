@@ -12,8 +12,8 @@ import (
 )
 
 // A failure of an ordinary account (not a fallback to another provider) is
-// the reply, never "all accounts are out of quota". Found live: 1-tari failed
-// after 25 s, akna was benched for quota, and the client got 429 "next
+// the reply, never "all accounts are out of quota". Found live: one account failed
+// after 25 s, the other was benched for quota, and the client got 429 "next
 // available in 31h", so opencode stopped instead of retrying. The real error
 // is also logged, so its cause is not lost.
 func TestFailoverPeerErrorAfterLimitIsTheRealError(t *testing.T) {
