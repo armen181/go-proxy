@@ -32,7 +32,9 @@ func (e egressDialError) Is(target error) bool {
 }
 
 // transportCache holds one *http.Client per tunnel so keep-alive connections
-// are reused across requests. Entries are keyed by account. Creating a client
+// are reused across requests. Each in-flight request still gets a connection
+// of its own (upstream.ExclusiveTransport): parallel uploads sharing one
+// HTTP/2 connection crawl. Entries are keyed by account. Creating a client
 // for an account evicts that account's older entries, because its tunnel
 // moved (new container port or credentials).
 type transportCache struct {
@@ -61,7 +63,7 @@ func (c *transportCache) get(account, key string, mk func() *http.Transport) *ht
 			delete(c.m, k)
 		}
 	}
-	cl := &http.Client{Transport: mk()}
+	cl := &http.Client{Transport: upstream.NewExclusiveTransport(mk)}
 	c.m[key] = cachedClient{account: account, client: cl}
 	return cl
 }

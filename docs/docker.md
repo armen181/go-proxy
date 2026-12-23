@@ -79,13 +79,15 @@ is still the better home for `docker/data`. See `docs/runbook.md` section 4b.
    ```bash
    docker/goproxy-docker.sh import            # or: import /path/to/old/goproxy
    ```
-   It copies `config.json`, `admin-credentials.json`, `admin-token`,
+   It copies `config.json`, `config-password`, `admin-credentials.json`, `admin-token`,
    `state.json`, `usage-ledger.json`, `sessions.json`, `requests.log` and
    `request_bodies.log`, sets mode 600 and owner 1000. It refuses when
    `docker/data/config.json` already exists.
 3. Start: `docker/goproxy-docker.sh up`.
 
-An encrypted `config.json` works too: put its password in `docker/.env` as
+An encrypted `config.json` works too. GoProxy reads its password from
+`docker/data/config-password`, the file that **Encrypt config** writes and
+`import` copies. If you keep the password elsewhere, put it in `docker/.env` as
 `GOPROXY_PASSWORD`.
 
 ## Updating
@@ -109,7 +111,12 @@ suffix. Check it with `docker run --rm goproxy:local --version` (the entrypoint 
 
 ## Backup
 
-Stop the container for a consistent copy, then archive the folder:
+The easy way is **Settings → Backup** in the web UI: one encrypted file, made while
+GoProxy runs, or one every night (runbook section 4a8). The nightly files go to
+`docker/data/backups`; another folder must be mounted into the container first.
+**Restore a backup** in a new container brings everything back.
+
+By hand: stop the container for a consistent copy, then archive the folder:
 
 ```bash
 docker compose -f docker/compose.yaml down
@@ -134,9 +141,10 @@ The same log is kept in memory and shown in the web UI. Docker keeps at most two
 Per-account VPN tunnels run as extra containers started by GoProxy. The
 container then needs the Docker socket of the host:
 
-1. Build both images on the host, from the repository:
-   `docker build -t goproxy-vpn core/internal/vpn` and
-   `docker/goproxy-docker.sh build --vpn`
+1. Build the GoProxy image with VPN support on the host, from the repository:
+   `docker/goproxy-docker.sh build --vpn`. GoProxy builds the tunnel image
+   `goproxy-vpn` itself the first time a VPN starts (it needs the internet;
+   about a minute), and again after an update that changes it.
 2. Find the group of the socket: `stat -c %g /var/run/docker.sock`, and put it
    in `docker/.env` as `DOCKER_SOCK_GID`.
 3. Start with `docker/goproxy-docker.sh up --vpn` (stop with `down --vpn`).
@@ -154,7 +162,9 @@ tells it to Remote PCs. The VPN variant needs it too. With a bridge network
 (Docker Desktop on Mac or Windows, for example) you set that address yourself:
 
 1. In `docker/compose.yaml`, replace `network_mode: host` with
-   `ports: ["4880:4880", "4881:4881"]`.
+   `ports: ["4880:4880", "4881:4881", "4882-4885:4882-4885"]` (4882 and up are
+   for Open DSH on Remote PCs, one port per PC; leave them out if you do not use
+   it).
 2. In **Settings**, set the opencode address to
    `http://<LAN address of this machine>:4880`. Without it GoProxy would give
    Remote PCs the container's inner address, which they cannot reach.

@@ -9,7 +9,8 @@
 //	--config              path to the config file (default ~/.config/goproxy/config.json)
 //	--password            (deprecated; visible in argv) config decryption password
 //	--password-file       file holding the config password (mode 0600)
-//	                      env GOPROXY_PASSWORD also works
+//	                      env GOPROXY_PASSWORD also works; without either the
+//	                      daemon reads <data-dir>/config-password if it exists
 //	--data-dir            directory for state.json and requests.log
 //	--admin-token-file    file holding the admin API token (mode 0600); preferred
 //	                      over --admin-token, which is visible in argv
@@ -31,6 +32,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -44,15 +46,18 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/admin"
 	"github.com/goproxy/goproxy-core/internal/aging"
+	"github.com/goproxy/goproxy-core/internal/backup"
 	"github.com/goproxy/goproxy-core/internal/cachewatch"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/logbuf"
 	"github.com/goproxy/goproxy-core/internal/machines"
 	"github.com/goproxy/goproxy-core/internal/mcp"
@@ -82,7 +87,11 @@ var daemonLog = logbuf.New(logbuf.DefaultMaxBytes, os.Stderr)
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.SetOutput(daemonLog)
-	if err := run(); err != nil {
+	err := run()
+	if errors.Is(err, errRestart) {
+		err = restartSelf()
+	}
+	if err != nil {
 		log.Fatalf("goproxyd: %v", err)
 	}
 }
@@ -116,13 +125,45 @@ func run() error {
 	}
 	applyMemoryTuning(*memLimitFlag)
 
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("home dir: %w", err)
+	}
+	if *configPath == "" {
+		*configPath = filepath.Join(home, ".config", "goproxy", "config.json")
+	}
+	if *dataDir == "" {
+		*dataDir = filepath.Dir(*configPath)
+	}
+
 	// Secrets: file / LoadCredential / env first; the argv flags are a
 	// deprecated last resort (see resolveSecret).
-	configPassword, _, err := resolveSecret("config-password", *password, *passwordFile, "GOPROXY_PASSWORD")
+	configPassword, err := resolveConfigPassword(*dataDir, *password, *passwordFile)
 	if err != nil {
 		return err
 	}
 	*password = configPassword
+	var configPwMu sync.RWMutex
+	configPw := configPassword
+	currentConfigPassword := func() string {
+		configPwMu.RLock()
+		defer configPwMu.RUnlock()
+		return configPw
+	}
+	// A backup restored in the web UI is put in place now, before anything in
+	// the data folder is read (the key files below are part of a backup).
+	restored, err := backup.ApplyPending(*dataDir, *configPath, configPassword)
+	var startWarnings []string
+	var notDone *backup.NotDoneError
+	switch {
+	case errors.As(err, &notDone):
+		log.Printf("ERROR: %v", err)
+		startWarnings = append(startWarnings, err.Error()+"; restore it again in Settings, Backup")
+	case err != nil:
+		return err
+	case restored != nil:
+		log.Printf("restored the backup of %s; the replaced files are in %s", restored.Created.Local().Format(time.DateTime), filepath.Join(*dataDir, restored.Before))
+	}
 	odAPIKey, _, err := resolveSecret("od-api-key", *openDesignAPIKey, *openDesignAPIKeyFile, "OD_API_TOKEN")
 	if err != nil {
 		return err
@@ -134,18 +175,7 @@ func run() error {
 	}
 	*openDesignControlAPIKey = odControlKey
 
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("home dir: %w", err)
-	}
-	defDir := filepath.Join(home, ".config", "goproxy")
-	if *configPath == "" {
-		*configPath = filepath.Join(defDir, "config.json")
-	}
-	if *dataDir == "" {
-		*dataDir = filepath.Dir(*configPath)
-	}
-
+	config.BuildVersion = Version
 	// Config: load or create. Permissions first, so the config dir is 0700
 	// before any secret is written into it. A failure here is a warning only.
 	if err := checkDataDirPerms(*dataDir, log.Printf); err != nil {
@@ -157,7 +187,7 @@ func run() error {
 			return err
 		}
 	}
-	cfg, created, err := config.LoadOrCreate(*configPath, *password)
+	cfg, created, err := config.LoadOrCreate(*configPath, currentConfigPassword())
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -173,8 +203,8 @@ func run() error {
 			log.Print(w)
 		}
 	}
-	if *password == "" {
-		log.Printf("WARN config is stored in plaintext; pass --password-file (or GOPROXY_PASSWORD) to encrypt it")
+	if currentConfigPassword() == "" {
+		log.Printf("WARN config is stored in plaintext; pass --password-file (or GOPROXY_PASSWORD), or use Encrypt config in the web UI")
 	}
 	// Open-Design runtime wiring: base URL + API token (flag, else the
 	// OD_API_TOKEN env) mirrored onto the runtime config. Both fields are
@@ -197,8 +227,13 @@ func run() error {
 	if err := cfg.EnsureAdminAuth(*dataDir); err != nil {
 		return fmt.Errorf("admin credentials: %w", err)
 	}
-	if err := cfg.Save(*configPath, *password); err != nil {
-		return fmt.Errorf("config save: %w", err)
+	if err := cfg.Save(*configPath, currentConfigPassword()); err != nil {
+		if created {
+			return fmt.Errorf("config save: %w", err)
+		}
+		// The config was read fine. A full disk must not keep GoProxy down.
+		log.Printf("WARN config save: %v; going on with the config as it was read", err)
+		startWarnings = append(startWarnings, "the config could not be saved at the start: "+err.Error())
 	}
 	// SBC low-RAM: cap caches to 16 MiB when operator left defaults.
 	applySBCCacheCaps(cfg)
@@ -208,6 +243,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	stdinToken := ""
 	// In the container there is no sidecar: stdin is /dev/null or a pipe, and
 	// the admin login comes from admin-credentials.json.
 	if token == "" && !inContainer {
@@ -215,10 +251,41 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		stdinToken = token
 	}
 	if token == "" && !inContainer {
 		return fmt.Errorf("no --admin-token provided and stdin is a terminal; pass --admin-token or pipe it via stdin")
 	}
+
+	// Auth-aware binds: a non-loopback listener needs configured auth, else it
+	// falls back to loopback with a warning (never a crash-loop). Admin auth is
+	// the admin credentials (not must-change), the admin token or a device token.
+	proxyAuthConfigured := cfg.Settings.ProxyToken != "" || usersEnabled(cfg)
+	proxyBind, proxyBindWarn := config.EffectiveBind(cfg.Settings.ProxyBind, proxyAuthConfigured)
+	adminAuthConfigured := (cfg.AdminAuth != nil && !cfg.AdminAuth.MustChange) || token != "" || len(cfg.APITokens) > 0
+	adminBind, adminBindWarn := config.EffectiveAdminBind(cfg.Settings.AdminBind, adminAuthConfigured)
+	for _, w := range []string{proxyBindWarn, adminBindWarn} {
+		if w != "" {
+			log.Printf("ERROR: %s", w)
+			startWarnings = append(startWarnings, w)
+		}
+	}
+
+	// Listeners: the proxy binds to ProxyBind and the admin API / web UI to
+	// AdminBind (both default 127.0.0.1; 0.0.0.0/:: for LAN access). They open
+	// before anything else happens: a second daemon on the same data folder ends
+	// here, before it asks providers or writes files. Until Serve, a client waits
+	// instead of being refused.
+	proxyLn, err := net.Listen("tcp", net.JoinHostPort(proxyBind, strconv.Itoa(cfg.Settings.ProxyPort)))
+	if err != nil {
+		return fmt.Errorf("proxy %s:%d: %w", proxyBind, cfg.Settings.ProxyPort, err)
+	}
+	defer func() { _ = proxyLn.Close() }()
+	adminLn, err := listenAdmin(net.JoinHostPort(adminBind, strconv.Itoa(cfg.Settings.AdminPort)))
+	if err != nil {
+		return fmt.Errorf("admin %s:%d: %w", adminBind, cfg.Settings.AdminPort, err)
+	}
+	defer func() { _ = adminLn.Close() }()
 
 	// --- wiring ---
 	// VPN Docker factory (host untouched, no ip netns/iptables on host).
@@ -256,9 +323,56 @@ func run() error {
 	openDesignClient := upstream.NewOpenDesignClient(cfg.OpenDesignUpstream, cfg.OpenDesignAPIKey)
 	client.SetCatalogDir(*dataDir)
 	openDesignClient.SetCatalogDir(*dataDir)
+	commandClient.SetCatalogDir(*dataDir)
 	openDesignControlClient := upstream.NewOpenDesignControlClient(cfg.OpenDesignControlUpstream, cfg.OpenDesignControlKey)
 	openDesignClient.SetControlClient(openDesignControlClient)
 	live := config.NewLiveConfig(cfg)
+	// saveMu makes saves of the config wait for each other. Without it, one that
+	// read the config earlier could write it last.
+	var saveMu sync.Mutex
+	// One-click encryption: generate a password, store it in config-password
+	// (read at every start, see resolveConfigPassword), and save the current
+	// config encrypted with it. The previous plaintext file is kept as
+	// config.json.bak by Config.Save.
+	encryptConfig := func() (string, error) {
+		saveMu.Lock() // before configPwMu, as in saveConfig
+		defer saveMu.Unlock()
+		configPwMu.Lock()
+		defer configPwMu.Unlock()
+		if configPw != "" {
+			return filepath.Join(*dataDir, config.ConfigPasswordFile), nil
+		}
+		pw, err := config.RandomPassword(32)
+		if err != nil {
+			return "", err
+		}
+		path, err := config.WriteConfigPassword(*dataDir, pw)
+		if err != nil {
+			return "", err
+		}
+		if err := live.Get().Save(*configPath, pw); err != nil {
+			_ = os.Remove(path)
+			return "", err
+		}
+		configPw = pw
+		return path, nil
+	}
+	liveWarnings := func() []string {
+		var out []string
+		if currentConfigPassword() == "" {
+			out = append(out, "the config file is not encrypted; encrypt it in Settings, Config encryption")
+		}
+		if _, err := os.Stat(filepath.Join(*dataDir, config.AdminInitialPasswordFile)); err == nil {
+			out = append(out, "the initial admin password is in "+config.AdminInitialPasswordFile+"; sign in, change it, and the file is removed")
+		}
+		if _, err := os.Stat(filepath.Join(*dataDir, config.AdminCredentialsBackup)); err == nil {
+			out = append(out, "the admin password from before the update is in plaintext in "+config.AdminCredentialsBackup+"; change the password and the file is removed")
+		}
+		if live.Get().Settings.ShortProxyToken() {
+			out = append(out, fmt.Sprintf("the proxy token is short and easier to guess; set one with at least %d characters", config.MinProxyTokenLen))
+		}
+		return out
+	}
 	st, err := store.New(*dataDir)
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
@@ -283,7 +397,7 @@ func run() error {
 	devices := console.NewDeviceStore(userReg.AddConsoleToken, time.Now)
 	reg.ApplyConfig(cfg)
 	rtr := router.New()
-	rtr.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
+	rtr.ApplySettings(cfg.Settings)
 	rtr.RebuildFull(reg, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
 	reg.SetOnChange(func() {
 		c := live.Get()
@@ -295,8 +409,12 @@ func run() error {
 	})
 
 	// Restore last-known state so the dashboard is correct before first poll.
-	if snap, err := st.LoadState(); err == nil {
-		restoreAccountState(reg, snap)
+	if snap, err := st.LoadState(); err != nil {
+		log.Printf("WARN state: %v; starting from an empty snapshot", err)
+	} else {
+		restoreState(reg, rtr, snap)
+		st.SetErrorsClearedAt(snap.ErrorsClearedAt)
+		st.SetContextRatios(snap.ContextRatios)
 	}
 
 	bus := proxy.NewEventBus()
@@ -312,11 +430,17 @@ func run() error {
 		return cfg.Settings.PeakHours != nil && cfg.Settings.PeakHours.PauseNewSessions
 	})
 	sessionStop := make(chan struct{})
-	defer close(sessionStop)
-	go sessionReg.RunFlusher(sessionStop, 5*time.Second)
+	sessionDone := make(chan struct{})
+	go func() { defer close(sessionDone); sessionReg.RunFlusher(sessionStop, 5*time.Second) }()
+	defer func() {
+		close(sessionStop)
+		<-sessionDone // wait for the final sessions flush before exit
+	}()
 	peakSchedule := func() peak.Schedule { return peak.FromSettings(live.Get().Settings.PeakHours) }
 
 	saveConfig := func() error {
+		saveMu.Lock()
+		defer saveMu.Unlock()
 		// Keep the live config's Accounts/Users in sync with the registries
 		// BEFORE saving: otherwise a newly created account is on disk and in
 		// the registry but not in live's in-memory Accounts, so the next
@@ -330,7 +454,7 @@ func run() error {
 			return err
 		}
 		c := live.Get()
-		if err := c.Save(*configPath, *password); err != nil {
+		if err := c.Save(*configPath, currentConfigPassword()); err != nil {
 			return err
 		}
 		// Registry changes also need the router rebuilt.
@@ -385,9 +509,6 @@ func run() error {
 		vbEngine, vbEffort, vbLocal = vb.Engine, vb.Effort, vb.Local
 		vbProvider, vbVisionModel = vb.Provider, vb.VisionModel
 	}
-	// Command Code vision and context come from the GOAT builtin layer until a
-	// live Command catalog is installed (facts registry, Task 29).
-	config.SetBuiltinFacts(config.ProviderCommandCode, upstream.CommandBuiltinFacts())
 	visionBridge := vision.NewBridge(vision.Options{
 		Enabled:     vb != nil && vb.Enabled,
 		Engine:      vbEngine,
@@ -417,21 +538,6 @@ func run() error {
 	var agingState *aging.State
 	if cfg.Settings.ToolResultAging != nil && cfg.Settings.ToolResultAging.RetentionTTLDays > 0 {
 		agingState = aging.NewState(filepath.Join(*dataDir, "retained-tool-results"), cfg.Settings.ToolResultAging.RetentionTTLDays)
-	}
-
-	// Auth-aware binds: a non-loopback listener needs configured auth, else it
-	// falls back to loopback with a warning (never a crash-loop). Admin auth is
-	// the admin credentials (not must-change), the admin token or a device token.
-	proxyAuthConfigured := cfg.Settings.ProxyToken != "" || userReg.HasEnabled()
-	proxyBind, proxyBindWarn := config.EffectiveBind(cfg.Settings.ProxyBind, proxyAuthConfigured)
-	adminAuthConfigured := (cfg.AdminAuth != nil && !cfg.AdminAuth.MustChange) || token != "" || len(cfg.APITokens) > 0
-	adminBind, adminBindWarn := config.EffectiveAdminBind(cfg.Settings.AdminBind, adminAuthConfigured)
-	var bindWarnings []string
-	for _, w := range []string{proxyBindWarn, adminBindWarn} {
-		if w != "" {
-			log.Printf("ERROR: %s", w)
-			bindWarnings = append(bindWarnings, w)
-		}
 	}
 
 	proxySrv := proxy.New(proxy.Options{
@@ -468,6 +574,18 @@ func run() error {
 	}
 	consoleDeps := console.Deps{
 		HeaderTimeout: headerTimeout,
+		CompactAt: func(userID, model string) int {
+			cfg := live.Get()
+			if cfg == nil {
+				return 0
+			}
+			for i := range cfg.Machines {
+				if cfg.Machines[i].ConsoleUserID == userID {
+					return config.CompactAtTokensFor(cfg.Settings, &cfg.Machines[i], model)
+				}
+			}
+			return config.CompactAtTokensFor(cfg.Settings, nil, model)
+		},
 		PCModels: func(userID string) ([]string, bool) {
 			if machineSvc == nil {
 				return nil, false
@@ -508,6 +626,7 @@ func run() error {
 		Live:    live,
 		Save:    saveConfig,
 		Comment: "goproxy@" + hostname,
+		Newest:  machines.PublicNewestURLs,
 	})
 	machineSvc.SetOpencodeDeps(machines.OpencodeDeps{
 		Users:         userReg,
@@ -516,6 +635,13 @@ func run() error {
 		Workspace:     func() string { return live.Get().Settings.Opencode.Resolved().WorkspaceName },
 		ProviderID:    func() string { return live.Get().Settings.Opencode.Resolved().ProviderID },
 		HeaderTimeout: headerTimeout,
+		DSHModels: func(ctx context.Context, userID string) []console.Model {
+			return consoleDeps.ModelsFor(ctx, userID, live.Get().Settings.Opencode.Resolved())
+		},
+		Work: func(userID string) (w machines.Work) {
+			w.Open, w.Since, w.Ended = proxySrv.UserWork(userID)
+			return w
+		},
 		Offered: func(ctx context.Context, userID string) []string {
 			var ids []string
 			for _, m := range consoleDeps.ModelsFor(ctx, userID, live.Get().Settings.Opencode.Resolved()) {
@@ -544,6 +670,16 @@ func run() error {
 			}
 		},
 	})
+	mcpHistory, err := mcp.OpenHistory(filepath.Join(*dataDir, mcp.HistoryFile),
+		func() bool { return live.Get().Settings.LowWriteOn() }, log.Printf)
+	if err != nil {
+		log.Printf("mcp: the history cannot be written: %v", err)
+	}
+	defer func() {
+		if err := mcpHistory.Close(); err != nil {
+			log.Printf("mcp: history close: %v", err)
+		}
+	}()
 	// MCP server for Remote PCs: /mcp on the proxy listener, off until the
 	// owner switches it on (PUT /api/mcp). Keys are checked against the live
 	// config on every request.
@@ -554,43 +690,90 @@ func run() error {
 		},
 		Lookup: func(tok string) (mcp.Caller, bool) {
 			k, ok := live.MatchMCPKey(tok)
-			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines}, ok
+			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines, AllMachines: k.AllMachines}, ok
 		},
 		Machines: machineSvc,
 		Version:  Version,
 		Log:      log.Printf,
+		History:  mcpHistory,
 	})
 	proxySrv.SetMCP(mcpHandler)
+	notifHistory := notify.NewHistory(50)
+	// Core-side Remote PC monitor: checks every PC on the configured interval
+	// even when no browser is open, updates the snapshot and raises alerts.
+	pcMonitor := machines.NewMonitor(machineSvc,
+		func() time.Duration { return time.Duration(live.Get().Settings.MachineCheckInterval()) * time.Second },
+		func() time.Duration { return live.Get().Settings.MachineAlertDelay() },
+		func() int { return live.Get().Settings.MachineDiskAlertPercent() },
+		func(id string, before, after machines.Status) {
+			bus.Publish(proxy.Event{Type: proxy.EventMachineUpdated, MachineID: id})
+		},
+		func(id, _, title, msg string) {
+			bus.Publish(proxy.Event{Type: proxy.EventMachineAlert, MachineID: id, Title: title, Message: msg, Severity: "error"})
+		})
+	backups := &backup.Service{
+		DataDir: *dataDir, ConfigPath: *configPath, ConfigPassword: currentConfigPassword,
+		Config: func() *config.Config { // as saveConfig writes it
+			c := live.Get()
+			c.Accounts, c.Users = reg.ConfigAccounts(), userReg.ConfigUsers()
+			return c
+		},
+		Store: st, Sessions: sessionReg,
+		SaveState: func() { saveState(st, reg, rtr) },
+	}
+	nightly := backup.NewNightly(backups, func(why string) {
+		log.Printf("ERROR: nightly backup: %s", why)
+		bus.Publish(proxy.Event{Type: proxy.EventBackupFailed, Severity: "error",
+			Message: strings.ToUpper(why[:1]) + why[1:] + ". GoProxy tries again every hour."})
+	})
+	restartCh := make(chan struct{}, 1)
 	adminSrv := admin.New(admin.Options{
-		ODControl:      openDesignControlClient,
-		Machines:       machineSvc,
-		MCP:            mcpHandler,
-		OpencodeModels: proxySrv.OpencodeModels,
-		Terminals:      terminal.NewManager(4, 30*time.Minute),
-		CacheWatch:     cacheWatch,
-		Sessions:       sessionReg,
-		PeakSchedule:   peakSchedule,
-		Token:          token,
-		Registry:       reg,
-		Router:         rtr,
-		Client:         client,
-		Command:        commandClient,
-		OpenDesign:     openDesignClient,
-		Users:          userReg,
-		Devices:        devices,
-		Store:          st,
-		Bus:            bus,
-		Poller:         poller,
-		Live:           live,
-		Proxy:          proxySrv,
-		Save:           saveConfig,
-		DataDir:        *dataDir,
-		VPN:            vpnMgr,
-		DockerVPN:      dockerMgr,
-		Version:        Version,
-		Warnings:       bindWarnings,
-		Aging:          agingState,
-		Vision:         visionBridge,
+		Backup:   backups,
+		Nightly:  nightly,
+		Restored: restored,
+		Restart: func() {
+			select {
+			case restartCh <- struct{}{}:
+			default: // on its way
+			}
+		},
+		ODControl:       openDesignControlClient,
+		Machines:        machineSvc,
+		MCP:             mcpHandler,
+		OpencodeModels:  proxySrv.OpencodeModels,
+		Terminals:       terminal.NewManager(8, 30*time.Minute),
+		CacheWatch:      cacheWatch,
+		Sessions:        sessionReg,
+		PeakSchedule:    peakSchedule,
+		Token:           token,
+		Registry:        reg,
+		Router:          rtr,
+		Client:          client,
+		Command:         commandClient,
+		OpenDesign:      openDesignClient,
+		Users:           userReg,
+		Devices:         devices,
+		Store:           st,
+		Bus:             bus,
+		Poller:          poller,
+		Live:            live,
+		Proxy:           proxySrv,
+		Save:            saveConfig,
+		DataDir:         *dataDir,
+		DSHGatewayPerPC: true,
+		DSHGatewayBind:  adminBind,
+		LiveWarnings:    liveWarnings,
+		ConfigEncrypted: func() bool { return currentConfigPassword() != "" },
+		EncryptConfig:   encryptConfig,
+		Notifications:   notifHistory,
+		MachineMonitor:  pcMonitor,
+		VPN:             vpnMgr,
+		DockerVPN:       dockerMgr,
+		Version:         Version,
+		ReleaseAPI:      admin.ReleaseAPI,
+		Warnings:        startWarnings,
+		Aging:           agingState,
+		Vision:          visionBridge,
 		// Embedded static web UI (phase 2): served on the admin port, same
 		// origin as /api (no CORS). Gzip wraps the SPA handler so static
 		// assets and the index fallback are served compressed (cached per
@@ -602,18 +785,6 @@ func run() error {
 		PersistState: func() { saveState(st, reg, rtr) },
 		DaemonLog:    daemonLog,
 	})
-	// Listeners: the proxy binds to ProxyBind and the admin API / web UI to
-	// AdminBind (both default 127.0.0.1; 0.0.0.0/:: for LAN access).
-	proxyLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", proxyBind, cfg.Settings.ProxyPort))
-	if err != nil {
-		return fmt.Errorf("proxy %s:%d: %w", proxyBind, cfg.Settings.ProxyPort, err)
-	}
-	adminLn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", adminBind, cfg.Settings.AdminPort))
-	if err != nil {
-		_ = proxyLn.Close()
-		return fmt.Errorf("admin %s:%d: %w", adminBind, cfg.Settings.AdminPort, err)
-	}
-
 	proxyHTTP := &http.Server{
 		Handler:           proxySrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -625,14 +796,32 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	errCh := make(chan error, 2)
+	adminHTTP.RegisterOnShutdown(adminSrv.EndEvents)
+
+	errCh := make(chan error, 3)
 	go func() { errCh <- proxyHTTP.Serve(proxyLn) }()
 	go func() { errCh <- adminHTTP.Serve(adminLn) }()
+	// The DSH gateway: every Remote PC's DeepSeek Harness web UI (Open DSH) on
+	// a port of its own, so a PC's page shares an origin neither with the admin
+	// UI nor with another PC. A PC gets its port at the first Open DSH and
+	// keeps it; the ports given out before open here.
+	if gw := cfg.Settings.EffectiveDSHGatewayPort(); gw > 0 {
+		adminSrv.SetDSHGateway(gw)
+		adminSrv.StartDSHGateways()
+	}
 	log.Printf("goproxyd %s: proxy on %s:%d, admin on %s:%d, accounts=%d, poll=%ds",
 		Version, proxyBind, cfg.Settings.ProxyPort, adminBind, cfg.Settings.AdminPort, len(reg.List()), cfg.Settings.PollIntervalSec)
 
 	// Graceful shutdown on SIGINT/SIGTERM.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stopWork := context.WithCancel(signals)
+	defer stopWork()
+	background := func(name string, fn func(context.Context)) { go guard.Loop(ctx, name, fn) }
+	background("log rotation", func(ctx context.Context) { watchLogSize(ctx, os.Stderr) })
+	startWatchdog(ctx, proxyLn, func() { reg.List(); live.Get(); rtr.Snapshot() })
+	// Keep VPN containers alive without the status page open: a dead tunnel
+	// is restarted every 30 s with backoff.
+	dockerMgr.StartReconciler(ctx)
 	// Retention: expired request records and captured bodies are pruned hourly,
 	// even when no traffic arrives (the window comes from settings; see
 	// bodiesRetentionHours).
@@ -642,26 +831,63 @@ func run() error {
 	st.StartFlusher(ctx)
 	// Desktop notification when the cache guard stops a session
 	// (settings.notifications, default on; best effort via notify-send).
-	go notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() }).Watch(ctx, bus)
+	desktop := notify.NewDesktop(func() bool { return live.Get().Settings.NotificationsEnabled() })
+	background("desktop notifications", func(ctx context.Context) { desktop.Watch(ctx, bus) })
+	// Push notifications (ntfy/Gotify/webhook) and the bell's event history.
+	background("PC monitor", pcMonitor.Run)
+	pusher := notify.NewPusher(func() config.Settings { return live.Get().Settings }, notifHistory,
+		notifyNames(reg, machineSvc, sessionReg))
+	background("push notifications", func(ctx context.Context) { pusher.Watch(ctx, bus) })
+	// Open-Design's public price list (no key is sent), for exact plan credits.
+	background("Open-Design prices", func(ctx context.Context) {
+		openDesignClient.WatchPrices(ctx, time.Hour, func() bool {
+			for _, a := range live.Get().Accounts {
+				if a.Provider == config.ProviderOpenDesign && a.Enabled {
+					return true
+				}
+			}
+			return false
+		})
+	})
+	background("nightly backup", nightly.Run)
 	defer stop()
+	restart := false
 	select {
 	case <-ctx.Done():
 		log.Printf("shutting down…")
+	case <-restartCh:
+		restart = true
+		stopWork()
+		log.Printf("restarting…")
 	case err := <-errCh:
 		if err != nil && !strings.Contains(err.Error(), "closed") {
 			return err
 		}
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = proxyHTTP.Shutdown(shutdownCtx)
-	_ = adminHTTP.Shutdown(shutdownCtx)
-	_ = proxyLn.Close()
-	_ = adminLn.Close()
-	saveState(st, reg, rtr)
+	// Save first: if the daemon is killed while it drains, only the requests
+	// that end meanwhile are missing. Held streams get a retryable error at
+	// once, the others may finish.
+	save := func() {
+		saveState(st, reg, rtr)
+		st.Flush()
+		if err := sessionReg.Flush(); err != nil {
+			log.Printf("sessions: %v", err)
+		}
+	}
+	save()
+	proxySrv.BeginShutdown()
+	adminSrv.CloseDSHGateways()
+	drain(drainTime, cutTime, proxySrv.CutRequests, proxyHTTP.Shutdown, adminHTTP.Shutdown)
+	save()
 	vpnMgr.Close()
 	dockerMgr.Close()
+	if restart && signals.Err() == nil { // a signal meanwhile means: stop
+		if err := keepStdinToken(stdinToken); err != nil {
+			return err
+		}
+		return errRestart
+	}
 	log.Printf("bye")
 	return nil
 }
@@ -957,7 +1183,15 @@ func lanIPv4() string {
 	return ""
 }
 
-func restoreAccountState(reg *accounts.Registry, snap store.StateSnapshot) {
+func restoreState(reg *accounts.Registry, rtr *router.Router, snap store.StateSnapshot) {
+	// The owner's choices first: restoring the accounts writes the state again.
+	rtr.SetPaused(snap.Paused)
+	if snap.Paused {
+		log.Printf("WARN routing is paused since before the start: requests are refused until you resume it on the dashboard")
+	}
+	if err := rtr.SetPreferred(snap.Preferred); err != nil {
+		log.Printf("preferred account of the last run: %v; none is preferred now", err)
+	}
 	restore := make([]accounts.SnapshotAccount, 0, len(snap.Accounts))
 	for _, a := range snap.Accounts {
 		restore = append(restore, accounts.SnapshotAccount{
@@ -985,6 +1219,13 @@ func saveStateThrottled(st *store.Store, reg *accounts.Registry, rtr *router.Rou
 	if err := st.SaveStateThrottled(stateSnapshot(reg, rtr)); err != nil {
 		log.Printf("goproxyd: save state: %v", err)
 	}
+}
+
+// usersEnabled reports whether an API user can sign requests in.
+func usersEnabled(cfg *config.Config) bool {
+	r := users.NewRegistry()
+	r.ApplyConfig(cfg)
+	return r.HasEnabled()
 }
 
 // stateSnapshot builds the non-secret state the store writes.

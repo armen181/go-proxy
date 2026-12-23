@@ -2,10 +2,17 @@ package admin
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/accounts"
+	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/store"
 )
 
@@ -75,6 +82,14 @@ newline`
 	if got != want {
 		t.Fatalf("escapeLabel = %q, want %q", got, want)
 	}
+}
+
+func metricsText(recs []store.RequestRecord, in metricsInput) string {
+	t := newMetricsTotals()
+	for i := range recs {
+		t.add(&recs[i])
+	}
+	return t.text(in)
 }
 
 // sampleReturns is a helper that asserts a sample line exists and returns the
@@ -296,5 +311,155 @@ func TestMetricsTextOpenDesignProvider(t *testing.T) {
 	if _, ok := metricsLine(text, "goproxy_requests_total",
 		`model="deepseek-v4.1-flash",provider="open-design",status_class="2xx"`); !ok {
 		t.Fatalf("open-design provider label missing:\n%s", text)
+	}
+}
+
+func TestMetricsHonestGaugesAndFirstToken(t *testing.T) {
+	recs := []store.RequestRecord{
+		{Time: time.Now(), Model: "m", Provider: "opencode", Status: 200, LatencyMS: 900000, FirstTokenMS: 700000,
+			Tries: []store.RequestTry{{AccountID: "a", Status: 502}, {AccountID: "a", Status: 502}, {AccountID: "b", Status: 200}}},
+		{Time: time.Now(), Model: "m", Provider: "opencode", Status: store.StatusClientLeft, LatencyMS: 900000},
+	}
+	text := metricsText(recs, metricsInput{Up: 1, InFlight: 2, Held: 1, Benched: 1,
+		QuotaPercents: []metricsQuota{{Account: "Work", Window: "rolling", Percent: 62}}})
+	for _, want := range []string{
+		`goproxy_latency_ms_bucket{le="600000"} 0`,
+		"goproxy_latency_ms_count 2",
+		"# TYPE goproxy_first_token_ms histogram",
+		"goproxy_first_token_ms_sum 700000",
+		"goproxy_first_token_ms_count 1",
+		"goproxy_failovers_total 1", // a second try on the same account is none
+		"goproxy_errors_total 0",    // the user stopped the second request
+		"goproxy_in_flight_requests 2",
+		"goproxy_held_requests 1",
+		"goproxy_benched_accounts 1",
+		`goproxy_account_quota_percent{account="Work",window="rolling"} 62`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q:\n%s", want, text)
+		}
+	}
+}
+
+// metricsBody scrapes the server like Prometheus does.
+func metricsBody(t *testing.T, srv *Server) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	srv.handleMetrics(rec, httptest.NewRequest(http.MethodGet, "/api/metrics", nil))
+	return rec.Body.String()
+}
+
+// A rate limit of 30 seconds used to show every window of the account as 100 %.
+func TestMetricsQuotaPercentIsTheRealReading(t *testing.T) {
+	reg := accounts.NewRegistry(nil, nil)
+	reg.ApplyConfig(&config.Config{Accounts: []config.Account{{ID: "a1", Name: "Work", Key: "sk-test-1", Enabled: true}}})
+	reg.ApplyUsage("a1", quota.Usage{Rolling: quota.Window{Status: "ok", Percent: 20, ResetsAt: time.Now().Add(time.Hour)}})
+	reg.MarkCooldown("a1", time.Now().Add(30*time.Second), "")
+	body := metricsBody(t, New(Options{Registry: reg}))
+	if line, _ := metricsLine(body, "goproxy_account_quota_percent", `account="Work",window="rolling"`); !strings.HasSuffix(line, " 20") {
+		t.Fatalf("quota line = %q, want 20:\n%s", line, body)
+	}
+}
+
+func addRequests(t *testing.T, st *store.Store, n int, rec store.RequestRecord) {
+	t.Helper()
+	for range n {
+		rec.Time = time.Now()
+		if err := st.RecordRequest(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Prometheus reads a counter that goes down as a restart. The request log is
+// trimmed to half its size again and again; the counters must not follow it.
+func TestMetricsCountersNeverGoDown(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, err := store.NewRequestLog(filepath.Join(t.TempDir(), "requests.log"), 16<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Log = log
+	rec := store.RequestRecord{Model: "m", Provider: "opencode", UserID: "u", Status: 200, LatencyMS: 7, Tokens: store.Tokens{Input: 10, Output: 5}}
+	addRequests(t, st, 20, rec) // before this start
+	srv := New(Options{Store: st})
+	const name = `goproxy_requests_total{model="m",provider="opencode",status_class="2xx"}`
+	if v := parseMetrics(t, metricsBody(t, srv))["goproxy_tokens_input_total"]; v != 0 {
+		t.Fatalf("input tokens right after the start = %v, want 0", v)
+	}
+	total := 0
+	for i := range 40 {
+		n := i % 9
+		addRequests(t, st, n, rec)
+		total += n
+		m := parseMetrics(t, metricsBody(t, srv))
+		if m[name] != float64(total) || m["goproxy_tokens_input_total"] != float64(10*total) {
+			t.Fatalf("scrape %d: %v requests, %v input tokens, want %d and %d", i, m[name], m["goproxy_tokens_input_total"], total, 10*total)
+		}
+	}
+	if recs, _ := st.Log.Recent(0); len(recs) >= total {
+		t.Fatalf("the log still has all %d requests: the test does not trim it", len(recs))
+	}
+}
+
+func TestMetricsFirstTokenLeavesOutTheHold(t *testing.T) {
+	text := metricsText([]store.RequestRecord{{Time: time.Now(), Model: "m", Status: 200, LatencyMS: 10803000, FirstTokenMS: 10802000, PausedMS: 10800000}}, metricsInput{Up: 1})
+	if m := parseMetrics(t, text); m["goproxy_first_token_ms_sum"] != 2000 || m[`goproxy_first_token_ms_bucket{le="2500"}`] != 1 {
+		t.Fatalf("first token sum = %v, want 2000", m["goproxy_first_token_ms_sum"])
+	}
+}
+
+// Two series with the same labels make Prometheus reject the whole scrape.
+func TestMetricsAccountsWithTheSameName(t *testing.T) {
+	reg := accounts.NewRegistry(nil, nil)
+	reg.ApplyConfig(&config.Config{Settings: config.DefaultSettings(), Accounts: []config.Account{
+		{ID: "a1", Name: "Work", Key: "sk-test-1", Enabled: true}, {ID: "a2", Name: "Work", Key: "sk-test-2", Enabled: true},
+		{ID: "a3", Name: "Home", Key: "sk-test-3", Enabled: true}}})
+	for i, id := range []string{"a1", "a2", "a3"} {
+		reg.ApplyUsage(id, quota.Usage{Rolling: quota.Window{Status: "ok", Percent: float64(10 * (i + 1)), ResetsAt: time.Now().Add(time.Hour)}})
+	}
+	body := metricsBody(t, New(Options{Registry: reg}))
+	for _, want := range []string{
+		`goproxy_account_quota_percent{account="Work (a1)",window="rolling"} 10`,
+		`goproxy_account_quota_percent{account="Work (a2)",window="rolling"} 20`,
+		`goproxy_account_quota_percent{account="Home",window="rolling"} 30`,
+		`goproxy_account_state{account="Work (a1)",state="ok"} 1`,
+		`goproxy_account_state{account="Work (a2)",state="ok"} 1`,
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("missing %s", want)
+		}
+	}
+	seen := map[string]bool{}
+	for _, ln := range strings.Split(body, "\n") {
+		if i := strings.LastIndex(ln, " "); i > 0 && !strings.HasPrefix(ln, "#") {
+			if seen[ln[:i]] {
+				t.Errorf("series twice: %s", ln[:i])
+			}
+			seen[ln[:i]] = true
+		}
+	}
+}
+
+// Two scrapes at once count every request one time.
+func TestMetricsScrapesAtOnce(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := New(Options{Store: st})
+	addRequests(t, st, 50, store.RequestRecord{Model: "m", Status: 200, Tokens: store.Tokens{Input: 1}})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { metricsBody(t, srv) })
+	}
+	wg.Wait()
+	if v := parseMetrics(t, metricsBody(t, srv))["goproxy_tokens_input_total"]; v != 50 {
+		t.Fatalf("input tokens = %v, want 50", v)
 	}
 }

@@ -22,6 +22,7 @@ func (s *Server) handleMachineHeaderTimeout(w http.ResponseWriter, r *http.Reque
 	}
 	var body struct {
 		HeaderTimeoutSec json.RawMessage `json:"headerTimeoutSec"`
+		WhenIdle         bool            `json:"whenIdle"`
 	}
 	if err := decodeJSON(r, &body); err != nil || body.HeaderTimeoutSec == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "headerTimeoutSec is required (0 or null for the general value)"})
@@ -40,8 +41,8 @@ func (s *Server) handleMachineHeaderTimeout(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.publishMachine(id)
-	jobID, err := s.opts.Machines.Start(id, machines.ActionHeaderTimeout, machines.ActionParams{})
-	if errors.Is(err, machines.ErrBusy) {
+	jobID, err := s.opts.Machines.Start(id, machines.ActionHeaderTimeout, machines.ActionParams{WhenIdle: body.WhenIdle})
+	if errors.Is(err, machines.ErrBusy) || errors.Is(err, machines.ErrWaiting) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "the wait is saved, but another action is running on this PC; save again to apply it"})
 		return
 	}

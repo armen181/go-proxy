@@ -63,8 +63,7 @@
   }
   /* Text at least 12 px (these are the small labels of the audit). */
   #app-shell :is(.badge, .tracked-label, .st-pill, .today-label, .win-pct, .win-reset,
-  .machine-label, .machine-addr, .mm-sub, .bars-label, .kpi-sub, .st-sub, .num,
-  .tier-chip, .pm-id, .pl-tok-k, .backup-sub, .oc-col, .log-view, .scrape-snippet) { font-size: 12px; }
+  .machine-label, .machine-addr, .mm-sub, .bars-label, .kpi-sub, .st-sub, .num, .pl-tok-k, .backup-sub, .log-view, .scrape-snippet) { font-size: 12px; }
 
   /* Page title: the top bar shows the same title, so the view's heading goes
      when it is the same text. A longer heading (a PC's name) stays, smaller. */
@@ -185,15 +184,13 @@
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
 
 /* Phone-only controls are hidden on desktop, where the layout stays as it was. */
-.m-sort, .m-toggle-cell, .m-toggle, .m-pane-select, .m-pane-label, .m-search, .m-legend-toggle, .pl-bar { display: none; }
+.m-sort, .m-toggle-cell, .m-toggle, .pl-bar { display: none; }
 
 @media (max-width: 720px), (max-height: 500px) and (pointer: coarse) {
   /* Text of 12 px and more on these pages. */
-  #view .stats-card .badge, #view .price-table .badge, #view .sess-card .badge, #view .peak-strip .badge,
-  #view .tier-chip, #view .pm-id, #view .st-sub, #view .kpi-sub, #view .kpi-label, #view .stat-count,
-  #view .pl-tok-k, #view .pl-tok-grid, #view .bars-label, #view .dp-tag, #view .np, #view .pl-foot,
+  #view .stats-card .badge, #view .price-table .badge, #view .sess-card .badge, #view .peak-strip .badge, #view .st-sub, #view .kpi-sub, #view .kpi-label, #view .stat-count,
+  #view .pl-tok-k, #view .pl-tok-grid, #view .bars-label, #view .pl-foot,
   #view .pl-note, #view .sess-meta, #view .sess-compact-meta { font-size: 12px; }
-  #view .tier-chip { padding: 3px 9px; }
   #view .kpi-sub { min-height: 0; }
 
   /* Statistics: the filters stand on top and scroll away with the page. */
@@ -205,11 +202,11 @@
   #view .stats-actions .segmented { display: flex; width: 100%; overflow: visible; }
   #view .stats-actions .seg-btn { flex: 1 1 0; min-height: 44px; padding: 8px 4px; }
   #view .stats-card { padding: 14px; }
+  #view .fold-btn { min-height: 44px; margin: -8px 0; }
   #view .stats-card .card-header { flex-wrap: wrap; }
   #view .stats-chart { min-height: 0; width: 100%; }
   #view .stats-chart svg.bars-chart { display: block; width: 100%; height: auto; max-width: 100%; }
   #view .stats-card .chart-legend { font-size: 12px; }
-  #view .kpi-err { display: inline-flex; align-items: center; min-height: 44px; }
   #view .segmented-sm .seg-btn { min-height: 44px; }
   #view .sess-head-right { flex-direction: column; align-items: stretch; gap: 8px; width: 100%; }
   #view .sess-head-right .segmented { display: flex; width: 100%; overflow: visible; }
@@ -296,35 +293,7 @@
   #view svg text { font-size: 12px; }
 
   /* Models: select for the price list, search, legend behind a line. */
-  #view .pane-toggle.models-seg { display: none; }
-  #view .m-pane-label { display: block; margin: 0 0 10px; }
-  #view .m-pane-select { display: block; width: 100%; min-height: 44px; font-size: 16px; }
-  #view .m-search { display: block; margin: 0 0 10px; }
-  #view .m-search .field-input { width: 100%; min-height: 44px; font-size: 16px; }
-  #view .m-legend-toggle {
-    display: inline-flex; align-items: center; min-height: 44px; padding: 0; margin: 0 0 4px;
-    background: none; border: 0; color: var(--primary); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
-  }
-  #view .models-legend { display: none; margin: 0 0 12px; font-size: 13px; line-height: 1.5; }
-  #view .models-legend.is-open { display: block; }
   /* Name on its own line, then the id and the tags together. */
-  #view .price-table.m-cards td.m-title .pm-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; min-width: 0; }
-  #view .price-table.m-cards td.m-title .pm-cell > div:not(.pm-chips) { display: contents; }
-  #view .price-table.m-cards td.m-title .pm-name { flex: 1 0 100%; font-size: 15px; overflow-wrap: anywhere; }
-  #view .price-table.m-cards td.m-title .pm-id { font-size: 12px; font-weight: 400; overflow-wrap: anywhere; margin: 0; }
-  #view .price-table.m-cards td.m-title .pm-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
-  #view .price-table.m-cards td.m-title .tier-chip { margin: 0; padding: 1px 8px; }
-  #view .price-table.m-cards .dual-price { align-items: flex-start; }
-  #view .price-table.m-cards .dual-price .dp-row { font-size: 15px; }
-  #view .price-table.m-cards .dual-price .dp-tag { font-size: 12px; }
-  #view .price-table.m-cards .dual-price .dp-lose, #view .price-table.m-cards .dual-price .dp-none { font-size: 13px; }
-  #view .price-table.m-cards tr.m-card:not(.is-open) .dual-price:has(.dp-win) > .dp-row:not(.dp-win) { display: none; }
-  #view .price-table.m-cards .single-price { align-items: flex-start; }
-  #view .price-table.m-cards .single-price .sp-val { font-size: 15px; }
-  #view .price-table.m-cards .single-price .sp-peak { font-size: 12px; }
-  #view .price-table.m-cards tbody tr.m-card > td.hint-cell { font-size: 13px; color: var(--muted); font-weight: 400; min-width: 0; }
-  #view .price-table.m-cards td.oc-col { text-align: left; }
-  #view .price-table.m-cards td.oc-col .oc-check { min-width: 44px; min-height: 44px; }
 
   /* Dashboard. */
   #view .sess-summary-go { flex: none; white-space: nowrap; }
@@ -368,11 +337,12 @@
   }
   .set-group[data-grp="conn"] { order: 10; }
   .settings-card[data-sec="set:proxy"] { order: 11; }
-  .settings-card[data-sec="set:opencode"] { order: 12; }
-  .settings-card[data-sec="set:api-tokens-phone-app"] { order: 13; }
-  .settings-card[data-sec="set:screenshots"] { order: 14; }
+  .settings-card[data-sec="set:appearance"] { order: 12; }
+  .settings-card[data-sec="set:opencode"] { order: 13; }
+  .settings-card[data-sec="set:api-tokens-phone-app"] { order: 14; }
+  .settings-card[data-sec="set:screenshots"] { order: 15; }
   .set-group[data-grp="accounts"] { order: 20; }
-  .settings-card[data-sec="set:switching"] { order: 21; }
+  .settings-card[data-sec="set:quota"] { order: 21; }
   .settings-card[data-sec="set:global-vpn"] { order: 22; }
   .set-group[data-grp="ai"] { order: 30; }
   .settings-card[data-sec="set:remote-pcs"] { order: 31; }
@@ -380,15 +350,20 @@
   .set-group[data-grp="storage"] { order: 40; }
   .settings-card[data-sec="set:request-capture"] { order: 41; }
   .settings-card[data-sec="set:low-write-mode-sd-card"] { order: 42; }
-  .settings-card[data-sec="set:backup"] { order: 43; }
-  .settings-card[data-sec="set:log"] { order: 44; }
+  .settings-card[data-sec="set:config-encryption"] { order: 43; }
+  .settings-card[data-sec="set:backup"] { order: 44; }
+  .settings-card[data-sec="set:self-check"] { order: 45; }
+  .settings-card[data-sec="set:history-of-changes"] { order: 46; }
+  .settings-card[data-sec="set:log"] { order: 47; }
   .set-group[data-grp="advanced"] { order: 50; }
   .settings-card[data-sec="set:startup"] { order: 51; }
   .settings-card[data-sec="set:notifications"] { order: 52; }
-  .settings-card[data-sec="set:vision-bridge"] { order: 53; }
-  .settings-card[data-sec="set:tool-result-aging"] { order: 54; }
-  .settings-card[data-sec="set:observability"] { order: 55; }
-  .settings-card[data-sec="set:core"] { order: 56; }
+  .settings-card[data-sec="set:phone-notifications"] { order: 53; }
+  .settings-card[data-sec="set:vision-bridge"] { order: 54; }
+  .settings-card[data-sec="set:tool-result-aging"] { order: 55; }
+  .settings-card[data-sec="set:observability"] { order: 56; }
+  .settings-card[data-sec="set:core"] { order: 57; }
+  .settings-card[data-sec="set:versions"] { order: 58; }
   .settings-card > h3 { margin: 0; }
   .settings-card > .sec-body { padding: 0 16px 16px; }
   .settings-card:has(> .kill-switch) .kill-switch { min-height: 44px; }
@@ -417,8 +392,16 @@
   .machine-section .disc-btn { padding: 8px 0; font-size: 16px; }
   .machine-section .disc-val { display: none; }
   .machine-section .disc-chev { margin-left: auto; }
-  #mach-webui-slot { display: flex; flex: 1 1 140px; min-width: 0; }
-  #mach-webui-slot .btn { flex: 1; white-space: nowrap; }
+  #mach-webui-slot, #mach-term-slot { display: flex; flex: 1 1 140px; min-width: 0; gap: 8px; }
+  #mach-webui-slot .btn, #mach-term-slot .btn { flex: 1; white-space: nowrap; }
+  #mach-term-slot:has([data-term-new]) { flex-basis: 100%; }
+  .term-kept { justify-content: flex-start; flex-wrap: wrap; }
+  .term-kept .btn { min-height: 44px; min-width: 44px; }
+  .app-list li { flex-wrap: wrap; }
+  .app-list .machine-btns { flex: 1 1 100%; }
+  .app-list .machine-btns .btn { flex: 1; }
+  .app-found .chip { min-height: 44px; font-size: 13px; }
+  .app-add .btn { flex: 1 1 100%; min-height: 44px; }
   .machine-section > .card-header .view-actions { width: 100%; flex-wrap: wrap; gap: 8px; }
   .machine-section > .card-header .view-actions .btn { min-height: 44px; }
 
@@ -524,3 +507,21 @@
   .mm-count { font-size: 13px; }
 }
 /* ==== end M3 ==== */
+
+/* Models and Routing */
+@media (max-width: 720px), (max-height: 500px) and (pointer: coarse) {
+  .md-search { max-width: none; }
+  .md-search .field-input, .rt-ask .field-select { width: 100%; min-height: 44px; font-size: 16px; }
+  .md-row { grid-template-columns: minmax(0, 1fr) 44px; padding: 12px 6px 12px 14px; gap: 8px 4px; }
+  .md-pin { grid-column: 2; grid-row: 1; min-width: 44px; min-height: 44px; }
+  .md-model { grid-column: 1; grid-row: 1; }
+  .md-name { font-size: 15.5px; min-height: 28px; }
+  .md-offers, .md-next { grid-column: 1 / -1; }
+  .md-offer .md-note { padding-left: 0; }
+  .rt-place { flex-wrap: wrap; }
+  .rt-place .rt-who { flex: 1 1 0; }
+  .rt-place .rt-why { flex-basis: 100%; padding-left: 28px; }
+  .rt-choice, .rt-pick, .toggle-row { min-height: 44px; }
+  .rt-acct .icon-btn, .rt-rule .icon-btn { min-width: 44px; min-height: 44px; }
+  .rt-acct { gap: 4px; }
+}

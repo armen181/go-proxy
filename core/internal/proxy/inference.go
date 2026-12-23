@@ -16,6 +16,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/imageshrink"
 	"github.com/goproxy/goproxy-core/internal/peak"
 	"github.com/goproxy/goproxy-core/internal/pricing"
+	"github.com/goproxy/goproxy-core/internal/router"
 	"github.com/goproxy/goproxy-core/internal/sessions"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
@@ -73,14 +74,14 @@ func (s *Server) routeInferencePinned(w http.ResponseWriter, r *http.Request, pa
 	if pin != "" {
 		body = pinModel(body, pin)
 	}
-	s.serveInference(w, r, path, r.Method, style, body, &rec)
+	s.serveInference(r.Context(), w, r, path, r.Method, style, body, &rec)
 }
 
 // serveInference runs the full request lifecycle over an explicit body +
 // method + path, filling in rec (the caller seeds Time and, for replays,
 // ReplayID). It is the shared path for live requests (routeInference),
 // admin-initiated replays (M2).
-func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, method string, style upstream.AuthStyle, body []byte, rec *store.RequestRecord) {
+func (s *Server) serveInference(ctx context.Context, w http.ResponseWriter, r *http.Request, path, method string, style upstream.AuthStyle, body []byte, rec *store.RequestRecord) {
 	// One settings snapshot per request: every live-setting read below uses
 	// it, so a mid-request settings change cannot split the request's view.
 	snap := s.liveCfg()
@@ -89,14 +90,14 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		start = time.Now()
 		rec.Time = start.UTC()
 	}
-	routeModel, model, body := extractModel(body)
+	routeModel, model, body, stream := extractModelInfo(body)
 	rec.Model = model
 	// Cache guard: identify the session and fingerprint the history as the
 	// client sent it (before any proxy rewrite).
 	// opencode session (Sessions page, peak-hour pause, title capture).
 	var sc *sessionCtx
 	if rec.ReplayID == "" {
-		sc = s.newSessionCtx(r, body)
+		sc = s.newSessionCtx(r, body, rec.UserID, rec.UserName)
 	}
 	// Session attribution and the stream flag are set before any early return
 	// below, so rejected requests (context overflow, proxy token, cache guard)
@@ -104,7 +105,15 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	if sc != nil {
 		rec.SessionID, rec.ParentSessionID = sc.id, sc.parent
 	}
-	rec.Stream = requestIsStreaming(body)
+	rec.Stream = stream
+	active := s.activeBegin(rec)
+	if active != nil {
+		defer active.end()
+		active.update(func(a *ActiveRequest) {
+			a.SessionID = rec.SessionID
+			a.Path = path
+		})
+	}
 	var guard *cacheGuardTurn
 	// Title requests carry the session id but different messages; they
 	// would reset the cache guard's turn-to-turn comparison.
@@ -117,6 +126,8 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// protocol the upstream speaks. A client on another shape is translated
 	// (chat <-> responses); a model served only over non-proxyable APIs is
 	// refused with 400 before any work is spent on it.
+	// The client keeps its own format, also when the request is translated.
+	protocol := clientStreamProtocol(path)
 	translatedToChat := false
 	// translatedToResponses: a chat client was converted to the responses
 	// shape; the reply must come back as chat (finishSuccess).
@@ -161,6 +172,22 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 			log.Printf("proxy: translated responses->chat for model %s: %d->%d bytes", model, origLen, len(nb))
 		}
 	}
+	// Tool-result aging (TOOL_RESULT_AGING_REQUIREMENTS.md §3.2): old large
+	// tool results the model already acted on are replaced by compact
+	// receipts, once per request. It runs before the context guard, which
+	// would otherwise drop history that fits afterwards, and before the
+	// vision bridge. The retention state may be nil (retention TTL 0):
+	// MaybeRetain is nil-safe and then reports "no retention needed".
+	if snap != nil {
+		if st := snap.Settings.ToolResultAging; st != nil && st.Enabled {
+			out, ast, changed := aging.MaybeAge(body, aging.Options{MinBytes: st.MinBytes, Frontier: st.Frontier}, s.opts.Aging.MaybeRetain)
+			if changed {
+				body = out
+				rec.ToolResultsAged = ast.Aged
+				rec.ToolResultBytesSaved = ast.BytesSaved
+			}
+		}
+	}
 	// Sanitize native chat histories (and double-guard translated ones): the
 	// upstream (Console Go) rejects any assistant tool_calls that is not
 	// immediately followed by tool messages for EACH tool_call_id with 400
@@ -168,6 +195,10 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	// a chat-native client can send the same broken shape directly (split
 	// parallel calls, trailing orphan calls, orphan tool outputs), so repair
 	// every chat body before forwarding.
+	guardRatio := s.contextRatio(model, rec.SessionID)
+	pictures := hasPictures(body)
+	ctxEstimate := 0
+	var guardRec *store.ContextGuardRecord
 	switch path {
 	case "/v1/chat/completions":
 		if nb, changed := sanitizeChatBody(body, model); changed {
@@ -179,13 +210,20 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		// Truncate oldest-first (system + newest + tool-turn atomicity
 		// kept) so upstream never sees >max; reject only when a single
 		// turn alone exceeds the window.
-		if nb, trunc, over := enforceChatContextLimitFacts(body, model, facts); over != nil {
+		nb, trunc, over, est := enforceChatContextLimitFactsRatio(body, model, facts, guardRatio)
+		ctxEstimate = est
+		if over != nil {
+			guardRec = &store.ContextGuardRecord{EstBefore: over.Estimated, Limit: over.Limit, Budget: over.Budget, Overflow: true}
+			rec.ContextGuard = guardRec
 			writeContextOverflow(w, path, model, over)
 			rec.Status = http.StatusBadRequest
 			rec.Error = over.Error()
 			s.finish(*rec, start)
 			return
 		} else if trunc != nil && trunc.Truncated {
+			guardRec = &store.ContextGuardRecord{EstBefore: trunc.EstBefore, EstAfter: trunc.EstAfter, Limit: trunc.Limit, Budget: trunc.Budget,
+				DroppedMsgs: trunc.DroppedMsgs, DroppedUnits: trunc.DroppedUnits}
+			rec.ContextGuard = guardRec
 			log.Printf("proxy: context guard truncated chat for model %s: est ~%d->~%d tokens (limit %d, budget ~%d, dropped %d msgs in %d turns)",
 				model, trunc.EstBefore, trunc.EstAfter, trunc.Limit, trunc.Budget, trunc.DroppedMsgs, trunc.DroppedUnits)
 			w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("msgs-dropped=%d est-before=%d est-after=%d limit=%d", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
@@ -194,25 +232,38 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	case "/v1/responses":
 		// Same guard for responses-native models (muse-spark, grok,
 		// gpt-5.6-luna): their input lists grow the same unbounded way.
-		if nb, trunc, over := enforceResponsesContextLimitFacts(body, model, facts); over != nil {
+		nb, trunc, over, est := enforceResponsesContextLimitFactsRatio(body, model, facts, guardRatio)
+		ctxEstimate = est
+		if over != nil {
+			guardRec = &store.ContextGuardRecord{EstBefore: over.Estimated, Limit: over.Limit, Budget: over.Budget, Overflow: true}
+			rec.ContextGuard = guardRec
 			writeContextOverflow(w, path, model, over)
 			rec.Status = http.StatusBadRequest
 			rec.Error = over.Error()
 			s.finish(*rec, start)
 			return
 		} else if trunc != nil && trunc.Truncated {
+			guardRec = &store.ContextGuardRecord{EstBefore: trunc.EstBefore, EstAfter: trunc.EstAfter, Limit: trunc.Limit, Budget: trunc.Budget,
+				DroppedMsgs: trunc.DroppedMsgs, DroppedUnits: trunc.DroppedUnits}
+			rec.ContextGuard = guardRec
 			log.Printf("proxy: context guard truncated responses input for model %s: est ~%d->~%d tokens (limit %d, budget ~%d, dropped %d items in %d turns)",
 				model, trunc.EstBefore, trunc.EstAfter, trunc.Limit, trunc.Budget, trunc.DroppedMsgs, trunc.DroppedUnits)
 			w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("items-dropped=%d est-before=%d est-after=%d limit=%d", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
 			body = nb
 		}
 	}
+	body = fitMaxOutput(body, facts, int(float64(ctxEstimate)*guardRatio))
 	// Attach the incoming headers to the context for upstream forwarding.
-	ctx := context.Background()
 	if r != nil {
-		ctx = r.Context()
 		ctx = context.WithValue(ctx, incomingHeadersKey{}, r.Header)
 	}
+	ctx, cancelReq := context.WithCancelCause(ctx)
+	defer cancelReq(nil)
+	active.setCancel(cancelReq)
+	limited, stop := limitWrites(ctx, w)
+	defer stop()
+	hw := &holdableWriter{ResponseWriter: limited, protocol: protocol}
+	w = hw
 
 	// 2b. Cache guard: a session whose prompt cache kept missing is stopped
 	// before it burns more quota (until the user starts a new session or
@@ -227,32 +278,105 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
+	if active != nil {
+		inTokens := int(float64(ctxEstimate) * guardRatio)
+		if inTokens <= 0 {
+			inTokens = len(body) / 4
+			if inTokens < 1 {
+				inTokens = 1
+			}
+		}
+		expected := int64(inTokens) * 13 / 100 // ~13 s per 100k input tokens
+		if expected < 1000 {
+			expected = 1000
+		}
+		active.update(func(a *ActiveRequest) {
+			a.Phase = "uploading"
+			a.Since = time.Now()
+			a.InputTokens = inTokens
+			a.BodyBytes = len(body)
+			a.ExpectedTTFT = expected
+			a.Detail = fmt.Sprintf("uploading %d tokens", inTokens)
+			a.CanCancel = true
+		})
+	}
+
 	// 2c. Peak-hour pause: a session marked "Pause in peak hours" waits for
 	// off-peak. The request is held just under opencode's header timeout,
 	// then answered 429 + Retry-After; opencode retries by itself. If the
 	// window ends during the hold, the request simply goes through.
-	if paused, end := s.peakPaused(sc, model, time.Now()); paused && requestIsStreaming(body) {
+	if paused, end := s.peakPaused(sc, model, time.Now()); paused && rec.Stream {
 		// Streaming (opencode's main requests): hold the connection open
 		// until the pause ends, then forward on the same response.
-		chatClient := (path == "/v1/chat/completions" || translatedToResponses) && !translatedToChat
+		if active != nil {
+			active.update(func(a *ActiveRequest) {
+				a.Phase = "paused_peak"
+				a.Since = time.Now()
+				a.Until = end
+				a.Detail = fmt.Sprintf("paused for peak hours until %s", end.UTC().Format("15:04"))
+				a.CanResume = true
+			})
+		}
+		if s.opts.Bus != nil {
+			s.opts.Bus.Publish(Event{Type: EventSessionWaiting, SessionID: rec.SessionID, Until: end, Message: "paused for peak hours"})
+		}
 		held := time.Now()
-		ok := s.holdStreamForOffPeak(ctx, w, sc, model, end, chatClient)
+		hw.held = true
+		ok := s.holdStreamForOffPeak(ctx, hw.ResponseWriter, sc, model, end, protocol)
 		rec.PausedMS = time.Since(held).Milliseconds()
 		if !ok {
-			rec.Status = 499
-			rec.Error = "paused for peak hours: client left or hold limit reached"
+			switch {
+			case ctx.Err() != nil:
+				endLeft(ctx, hw, rec)
+			case s.shuttingDown():
+				rec.Status = http.StatusServiceUnavailable
+				rec.Error = "shutdown: request interrupted; retry"
+			default:
+				rec.Status = http.StatusTooManyRequests
+				rec.Error = "paused for peak hours: hold limit reached"
+			}
 			s.finish(*rec, start)
 			return
 		}
-		w = &committedSSE{ResponseWriter: w}
+		if active != nil {
+			active.update(func(a *ActiveRequest) {
+				a.Phase = "uploading"
+				a.Since = time.Now()
+				a.Until = time.Time{}
+				a.Detail = ""
+				a.CanResume = false
+			})
+		}
 	} else if paused {
+		if active != nil {
+			active.update(func(a *ActiveRequest) {
+				a.Phase = "paused_peak"
+				a.Since = time.Now()
+				a.Until = end
+				a.Detail = fmt.Sprintf("paused for peak hours until %s", end.UTC().Format("15:04"))
+				a.CanResume = false
+			})
+		}
+		if s.opts.Bus != nil {
+			s.opts.Bus.Publish(Event{Type: EventSessionWaiting, SessionID: rec.SessionID, Until: end, Message: "paused for peak hours"})
+		}
 		held := time.Now()
-		ok := waitForOffPeak(ctx, end)
+		ok := s.waitForOffPeak(ctx, end)
 		rec.PausedMS = time.Since(held).Milliseconds()
 		if !ok {
-			if ctx.Err() == nil {
-				writePeakPause(w, end, s.pauseLabel(sc))
+			if ctx.Err() != nil {
+				endLeft(ctx, hw, rec)
+				s.finish(*rec, start)
+				return
 			}
+			if s.shuttingDown() {
+				writeShutdownRetry(w)
+				rec.Status = http.StatusServiceUnavailable
+				rec.Error = "shutdown: request interrupted; retry"
+				s.finish(*rec, start)
+				return
+			}
+			writePeakPause(w, end, s.pauseLabel(sc))
 			s.opts.Sessions.Observe(sessions.Request{ID: sc.id, ParentID: sc.parent, Model: model,
 				FirstPrompt: sc.firstPrompt, Time: time.Now(), Paused: true})
 			rec.Status = http.StatusTooManyRequests
@@ -314,28 +438,6 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
-	// 3d. Tool-result aging (TOOL_RESULT_AGING_REQUIREMENTS.md §3.2): after
-	// the user checks (a 403/429 must not be preceded by work) and BEFORE the
-	// vision bridge (order per the doc: aging first, bridge second — aged
-	// receipts are plain text, so the bridge sees smaller payloads). When
-	// enabled, old large tool results the model already acted on are replaced
-	// by compact receipts in the forwarded body; the aged body flows through
-	// the retry/failover machinery unchanged (one aging pass per request, not
-	// per candidate). Disabled / never-configured → no-op, body unchanged.
-	// The retention state may be nil (retention TTL 0): MaybeRetain is nil-safe
-	// and then reports "no retention needed", so aging still applies.
-	if snap != nil {
-		st := snap.Settings.ToolResultAging
-		if st != nil && st.Enabled {
-			out, ast, changed := aging.MaybeAge(body, aging.Options{MinBytes: st.MinBytes, Frontier: st.Frontier}, s.opts.Aging.MaybeRetain)
-			if changed {
-				body = out
-				rec.ToolResultsAged = ast.Aged
-				rec.ToolResultBytesSaved = ast.BytesSaved
-			}
-		}
-	}
-
 	// 3f. Capture the request body (M2) when enabled: assign the record a
 	// unique id and write {id, time, method, path, requestJSON} to the bodies
 	// ring. requests.log itself stays content-free. When the M4 redaction
@@ -349,31 +451,22 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	if captureBodies(snap) && !rec.Captured && rec.ID != "" {
 		if s.opts.Store != nil {
-			stored := append([]byte(nil), body...)
-			redacted := false
-			if r := s.redactor(snap); r != nil {
-				if red := r.Redact(string(stored)); red != string(stored) {
-					stored = []byte(red)
-					redacted = true
-				}
-			}
-			// Only append the body once per request (first time we have an ID).
-			// Re-check that we haven't already captured for this ID by seeing
-			// if the body for this ID already exists — but simpler: just append
-			// if we just created the ID and captureBodies is on.
-			if err := s.opts.Store.AppendBody(store.BodyRecord{
+			// The search for secrets takes a second and more for a large
+			// body, so it runs behind the request, on a copy.
+			r := s.redactor(snap)
+			rec.Captured = s.opts.Store.QueueBody(store.BodyRecord{
 				ID:          rec.ID,
 				Time:        start.UTC(),
 				Method:      method,
 				Path:        path,
-				RequestJSON: stored,
+				RequestJSON: append([]byte(nil), body...),
 				RouteModel:  routeModel,
-				Redacted:    redacted,
-			}); err != nil {
-				log.Printf("proxy: capture request body: %v", err)
-			} else {
-				rec.Captured = true
-			}
+			}, func(b *store.BodyRecord) {
+				plain := string(b.RequestJSON)
+				if red := r.Redact(plain); red != plain {
+					b.RequestJSON, b.Redacted = []byte(red), true
+				}
+			})
 		}
 	}
 
@@ -419,43 +512,16 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		}
 	}
 
-	// 4. Pick the first candidate.
-	pick := s.opts.Router.Pick(routeModel)
-	if pick.AccountID == "" {
-		if pick.Error != nil {
-			// Synthesized GoUsageLimitError — the router found no eligible
-			// account. Publish an "all-limited" event so the UI/notifications
-			// layer can react (ARCHITECTURE.md §7).
-			if s.opts.Bus != nil {
-				s.opts.Bus.Publish(Event{
-					Type:    EventAllLimited,
-					Message: "all accounts limited: " + pick.Error.Message,
-					Request: &store.RequestRecord{Model: model},
-				})
-			}
-			writeSynthesizedLimit(w, pick.Error)
-			rec.Status = pick.Error.StatusCode
-			rec.Error = pick.Error.Message
-			s.finish(*rec, start)
-		} else {
-			http.Error(w, "no eligible account", http.StatusServiceUnavailable)
-			rec.Status = http.StatusServiceUnavailable
-			s.finish(*rec, start)
+	// 4. Route and forward. When every account for the model is out of quota,
+	// the request waits for the first one to come back (quota_wait.go) and is
+	// routed again; nothing has been written to the client before that.
+	qw := s.newQuotaWait(snap, hw, rec.Stream, model, routeModel, start)
+	if qw != nil {
+		if active != nil {
+			qw.activeID = active.id
 		}
-		return
+		ctx = context.WithValue(ctx, quotaWaitKey{}, qw)
 	}
-
-	// 5. Forward with transparent failover. The picked account must be first
-	// in the retry chain (rotate candidates so it leads; the rest of the
-	// chain order is preserved for failover).
-	cands := s.opts.Router.Candidates(routeModel)
-	for i, c := range cands {
-		if c == pick.AccountID {
-			cands = append(append([]string(nil), cands[i:]...), cands[:i]...)
-			break
-		}
-	}
-	rec.BestEffort = pick.BestEffort
 	// Wrap for response capture (Inspect) when enabled — captures the final
 	// bytes sent to the client (including cache hits and streamed responses).
 	var rtw *respTeeWriter
@@ -468,11 +534,126 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		tcap = &titleCapture{ResponseWriter: w}
 		w = tcap
 	}
-	fbw := &firstByteWriter{ResponseWriter: w}
-	status, accountID, finalErr, tokens := s.forwardWithRetryMethod(ctx, fbw, body, path, method, style, cands, model, translatedToChat, translatedToResponses, pinnedProvider(routeModel))
-	if !fbw.first.IsZero() {
-		rec.FirstTokenMS = fbw.first.Sub(start).Milliseconds()
+	var (
+		pick      router.PickResult
+		status    int
+		accountID string
+		finalErr  error
+		tokens    store.Tokens
+	)
+	fwd := &forwardRequest{
+		body: body, path: path, method: method, style: style, model: model, home: pinnedProvider(routeModel),
+		streaming: rec.Stream, translatedToChat: translatedToChat, translatedToResponses: translatedToResponses,
+		holdTooLong: ctxEstimate > 0, active: active, meter: &replyMeter{active: active},
 	}
+	fwd.outage = s.newOutageWait(hw, active, model, rec.Stream, start)
+	defer hw.quiet()
+	for {
+		if rec.Stream && rec.ReplayID == "" {
+			hw.keepOpen(model, start)
+		}
+		pick = s.opts.Router.PickForSession(routeModel, rec.SessionID)
+		if pick.AccountID == "" {
+			if pick.Error != nil {
+				s.nameLimitCause(pick.Error, model, pick.Candidates, false)
+			}
+			if pick.Error != nil && qw.wait(ctx, pick.Error) {
+				continue
+			}
+			rec.PausedMS += qw.waitedMS()
+			if ctx.Err() != nil {
+				endLeft(ctx, hw, rec)
+				s.finish(*rec, start)
+				return
+			}
+			if qw.answerShutdown() {
+				rec.Status = http.StatusServiceUnavailable
+				rec.Error = "shutdown: request interrupted; retry"
+				s.finish(*rec, start)
+				return
+			}
+			if pick.Error != nil {
+				// Synthesized GoUsageLimitError — the router found no eligible
+				// account. Publish an "all-limited" event so the UI/notifications
+				// layer can react (ARCHITECTURE.md §7).
+				s.publishAllLimited(model, pick.Error)
+				writeSynthesizedLimit(hw, pick.Error)
+				rec.Status = pick.Error.StatusCode
+				rec.Error = pick.Error.Message
+			} else {
+				http.Error(hw, "no eligible account", http.StatusServiceUnavailable)
+				rec.Status = http.StatusServiceUnavailable
+			}
+			s.finish(*rec, start)
+			return
+		}
+		// 5. Forward with transparent failover.
+		rec.BestEffort = pick.BestEffort
+		fwd.candidates = pick.Candidates
+		status, accountID, finalErr, tokens = s.forwardWithRetryMethod(ctx, w, fwd)
+		rec.Tries = fwd.tries
+		rec.SentAt = fwd.sentAt
+		// The provider counted more tokens than the guard's estimate: cut the
+		// history tighter and send once more instead of giving up.
+		if fwd.writeTooLong != nil {
+			fwd.holdTooLong = false
+			nb, trunc, over, est := s.cutTooLong(fwd, facts, rec.SessionID, ctxEstimate, finalErr)
+			if nb != nil {
+				if trunc != nil {
+					rec.ContextGuard = &store.ContextGuardRecord{EstBefore: trunc.EstBefore, EstAfter: trunc.EstAfter, Limit: trunc.Limit, Budget: trunc.Budget,
+						DroppedMsgs: trunc.DroppedMsgs, DroppedUnits: trunc.DroppedUnits, Retried: true}
+					log.Printf("proxy: %s says the request is too long for %s; cut to est ~%d tokens, dropping %d messages",
+						accountID, model, trunc.EstAfter, trunc.DroppedMsgs)
+					w.Header().Set("X-GoProxy-Context-Truncated", fmt.Sprintf("msgs-dropped=%d est-before=%d est-after=%d limit=%d retry=true", trunc.DroppedMsgs, trunc.EstBefore, trunc.EstAfter, trunc.Limit))
+				} else {
+					log.Printf("proxy: %s says the request is too long for %s; sent again with a lower reply limit", accountID, model)
+				}
+				body, fwd.body, ctxEstimate, fwd.writeTooLong = nb, nb, est, nil
+				continue
+			}
+			if over != nil {
+				writeContextOverflow(hw, path, model, over)
+				finalErr = over
+			} else {
+				fwd.writeTooLong()
+			}
+		}
+		if errors.Is(finalErr, errQuotaWait) {
+			e := qw.pending
+			if qw.wait(ctx, e) {
+				continue
+			}
+			if ctx.Err() != nil {
+				finalErr = leftError(ctx)
+				status = leftStatus(finalErr)
+				break
+			}
+			if qw.answerShutdown() {
+				rec.Status = http.StatusServiceUnavailable
+				rec.Error = "shutdown: request interrupted; retry"
+				s.finish(*rec, start)
+				return
+			}
+			// The wait is over without an account: answer now, as the
+			// failover chain would have.
+			s.publishAllLimited(model, e)
+			writeSynthesizedLimit(hw, e)
+			status, finalErr = e.StatusCode, e
+		}
+		if errors.Is(finalErr, errOutageWait) {
+			if fwd.outage.wait(ctx) {
+				continue
+			}
+			finalErr = errRestarting
+			if ctx.Err() != nil {
+				finalErr = leftError(ctx)
+			}
+			status = leftStatus(finalErr)
+		}
+		break
+	}
+	rec.PausedMS += qw.waitedMS() + fwd.outage.waitedMS()
+	answerLeft(hw, finalErr)
 	rec.AccountID = accountID
 	// Record which provider group served the request (the picked account's
 	// owning group; "" when the request resolved through flat routing).
@@ -489,6 +670,10 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	}
 	rec.Status = status
 	rec.Tokens = tokens
+	fwd.meter.record(rec, start)
+	if !pictures && tokens.Reported && status >= 200 && status < 300 {
+		s.observeContextRatio(model, rec.SessionID, tokens.Input, ctxEstimate)
+	}
 	if guard != nil {
 		s.observeCacheGuard(guard, body, accountID, model, status, tokens)
 	}
@@ -511,11 +696,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		sched = peak.DeepSeek()
 	}
 	pr := pricing.Pricer{Prices: pricing.Table(prices), Peak: sched}
-	if _, charged, known := pr.Cost(config.ProviderKind(rec.Provider), model, tokens, start); known {
-		rec.EstimatedCost = charged
-	} else {
-		rec.EstimatedCost = estimateCost(model, tokens, prices)
-	}
+	rec.EstimatedCost = chargedCost(pr, config.ProviderKind(rec.Provider), model, tokens, rec.Sent(), prices)
 	if finalErr != nil {
 		rec.Error = finalErr.Error()
 	}
@@ -523,6 +704,14 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 		s.captureResponse(rec.ID, rtw.status, rtw.ct, rtw.body, rtw.truncated)
 	}
 	s.finish(*rec, start)
+}
+
+// chargedCost prices a request that was sent at the given time.
+func chargedCost(pr pricing.Pricer, provider config.ProviderKind, model string, tokens store.Tokens, at time.Time, prices config.PriceTable) float64 {
+	if _, charged, known := pr.Cost(provider, model, tokens, at); known {
+		return charged
+	}
+	return estimateCost(model, tokens, prices)
 }
 
 // livePrices returns the live config's price table when it has one, else the

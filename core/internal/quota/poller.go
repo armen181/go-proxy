@@ -2,13 +2,16 @@ package quota
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
+	"net/url"
 	"sync"
 	"time"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/guard"
 )
 
 // Event names emitted by the Poller (consumed by the SSE fan-out).
@@ -86,6 +89,7 @@ const (
 	defaultInterval     = 60 * time.Second
 	defaultFastInterval = 15 * time.Second
 	maxBackoff          = 10 * time.Minute
+	maxBackoffOffline   = time.Minute
 	backoffBase         = time.Second
 	// fetchTimeout bounds one usage fetch.
 	fetchTimeout = 30 * time.Second
@@ -358,7 +362,7 @@ func (p *Poller) dispatch(ctx context.Context, id string, forced, cooldown bool)
 			return
 		}
 		defer func() { <-p.sem }()
-		p.pollWith(ctx, id, forced)
+		guard.Do("quota poll of account "+id, func() { p.pollWith(ctx, id, forced) })
 	}()
 }
 
@@ -415,8 +419,14 @@ func (p *Poller) pollWith(ctx context.Context, id string, forced bool) {
 		if next < backoffBase {
 			next = backoffBase
 		}
-		if next > maxBackoff {
-			next = maxBackoff
+		limit := maxBackoff
+		if noAnswer := (*url.Error)(nil); errors.As(err, &noAnswer) {
+			// Nobody was reached: the line or the VPN is down. Look again soon
+			// after it is back; the provider is spared nothing by waiting.
+			limit = maxBackoffOffline
+		}
+		if next > limit {
+			next = limit
 		}
 		next += time.Duration(rand.Int63n(int64(next/4 + 1)))
 		p.backoff[id] = next

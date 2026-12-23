@@ -1,6 +1,9 @@
 package vision
 
 import (
+	"crypto/sha256"
+	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -59,10 +62,16 @@ func NewRecordCache() *RecordCache {
 	}
 }
 
-// keyFor renders the full cache key: engine + effort + account + url +
-// question. A cache hit must never replay one account's spend for another.
+// keyFor is the full cache key: engine + effort + account + url + question. A
+// cache hit must never replay one account's spend for another. It is a hash,
+// because the url of a screenshot is the whole image, often some megabytes.
 func keyFor(engineModel, effort, accountID, imageURL, question string) string {
-	return strings.Join([]string{engineModel, effort, accountID, imageURL, question}, "\x00")
+	h := sha256.New()
+	for _, s := range []string{engineModel, effort, accountID, imageURL, question} {
+		_, _ = fmt.Fprintf(h, "%d:", len(s))
+		_, _ = io.WriteString(h, s)
+	}
+	return string(h.Sum(nil))
 }
 
 // Get returns the cached evidence for the key, "" when absent or expired.

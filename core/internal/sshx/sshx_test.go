@@ -304,3 +304,40 @@ func TestServerPtyShell(t *testing.T) {
 		t.Errorf("shell output = %q", out)
 	}
 }
+
+// Scripts on the fake PC must never reach the real service managers of the
+// user running the tests: GoProxy's DSH tests once stopped and disabled the
+// developer's real goproxy-dsh.service (systemctl --user disable --now).
+func TestFakePCHasNoRealServiceManagers(t *testing.T) {
+	ctx := context.Background()
+	s := sshtest.Start(t, sshtest.Options{Password: "pw"})
+	ip, port := serverAddr(t, s)
+	_, line, err := ProbeHostKey(ctx, ip, port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Dial(ctx, Target{IP: ip, Port: port, User: "alice", HostKey: line}, ssh.Password("pw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	// The script stops before using systemctl unless it is the fake one, so
+	// this test itself never reaches a real service manager.
+	res, err := c.Run(ctx, `for p in systemctl launchctl loginctl; do command -v "$p"; done
+[ "$(command -v systemctl)" = "`+s.Bin+`/systemctl" ] || exit 9
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+systemctl --user disable --now goproxy-test-never-real.service
+systemctl --user is-active goproxy-test-never-real.service
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := s.Bin + "/systemctl\n" + s.Bin + "/launchctl\n" + s.Bin + "/loginctl\ninactive\n"
+	if string(res.Stdout) != want {
+		t.Fatalf("stdout = %q, want the fake PC's own tools %q", res.Stdout, want)
+	}
+	calls, _ := os.ReadFile(filepath.Join(s.Home, ".service-manager-calls"))
+	if !strings.Contains(string(calls), "systemctl --user disable --now goproxy-test-never-real.service") {
+		t.Fatalf("calls = %q", calls)
+	}
+}

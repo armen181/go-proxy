@@ -44,6 +44,7 @@ type CatalogModel struct {
 	Cost                                                      *Cost // nil = unknown (NOT free)
 	APIs                                                      map[string]APIInfo
 	PlanUsage                                                 map[string]float64 // go.monthly_usage
+	Endpoints                                                 []string           // supported_endpoints (Command Code)
 }
 
 // Cost is the per-million-token price sheet of one model.
@@ -305,6 +306,11 @@ func decodeCatalogModel(f map[string]json.RawMessage, id string, d entryDecoder)
 			for k, v := range apis {
 				m.APIs[k] = APIInfo{BaseURL: v.BaseURL, ReasoningField: v.Compatibility.ReasoningField}
 			}
+		}
+	}
+	if raw, ok := f["supported_endpoints"]; ok {
+		if err := json.Unmarshal(raw, &m.Endpoints); err != nil {
+			d.fail("supported_endpoints", err)
 		}
 	}
 	if raw, ok := f["go"]; ok {

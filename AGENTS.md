@@ -1,5 +1,9 @@
 # GoProxy — guide for contributors and coding agents
 
+New here? `docs/HANDOVER.md` has the project overview, the current state
+(branches, the live install), recent work, known problems and the improvement
+backlog. This file stays the binding set of rules.
+
 ## What it is
 
 GoProxy is a local proxy in front of three LLM providers. Clients (opencode,
@@ -14,9 +18,11 @@ account or provider when one is out of quota.
   to OpenAI chat.
 - **Open-Design** (Coding Plan): an OpenAI-compatible model plane
   (`https://amr-link.open-design.ai/v1`) plus a control plane
-  (`https://amr-api.open-design.ai`) that reports plan limits. The control plane
-  is advisory: it is shown in the UI and never used for routing. Signing in for
-  usage uses a device flow (`core/internal/upstream/open_design_device.go`).
+  (`https://amr-api.open-design.ai`) that reports plan limits. Its reading counts
+  for the switch threshold and the full-limit check like any other (an account
+  without a control key is not judged), but its polls never lift a bench the
+  provider caused. Signing in for usage uses a device flow
+  (`core/internal/upstream/open_design_device.go`).
 
 The daemon `goproxyd` runs the proxy, the quota poller, the admin REST/SSE API
 and the embedded web UI. It is single-user and designed for one machine. LAN
@@ -35,12 +41,13 @@ access is possible only with auth configured (see `SECURITY.md`).
 | `core/internal/config/` | `Config`, `Settings`, validation, encrypted save/load, price and model facts |
 | `core/internal/admin/` | admin REST, SSE, web login, device tokens, OpenAPI |
 | `core/internal/sshx/` | Remote PCs: GoProxy's SSH identity, local-network address check, host-key pinning, `sh -s` runs |
-| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log, MCP command runs and temporary SSH grants (`mcp.go`) |
-| `core/internal/mcp/` | MCP server for Remote PCs on `/mcp`: stateless JSON-RPC, MCP keys, tools `list_pcs`, `run_command`, `get_ssh_access`; 4 commands at a time |
-| `core/internal/terminal/` | Remote PC terminal: websocket to SSH PTY bridge, limits (4 open, 30 min idle), no keystroke logging |
-| `core/internal/web/web/` | embedded web UI (vanilla JS, no build step) |
+| `core/internal/machines/` | Remote PCs registry (in `config.json`), status check, activity log, opencode setup, DeepSeek Harness setup (`dsh.go`, `dshpatch.go`), MCP command runs and temporary SSH grants (`mcp.go`), long jobs that outlive the connection (`jobs.go`, their shell side `jobscripts.go`), reading and writing files (`files.go`), web apps on the PC's localhost (`apps.go`) |
+| `core/internal/mcp/` | MCP server for Remote PCs on `/mcp`: stateless JSON-RPC, MCP keys, tools `list_pcs`, `run_command`, `get_ssh_access`, `start_job`, `job_status`, `job_output`, `stop_job`, `list_jobs`, `read_file`, `write_file`; 4 commands at a time; saved history of the calls (`history.go`, `mcp-history.log`) |
+| `core/internal/terminal/` | Remote PC terminal: websocket to SSH PTY bridge; shells that go on without a browser (24 h, `history.go` has their last output); limits (8 shells, 30 min idle), no keystroke logging |
+| `core/internal/web/web/` | embedded web UI (vanilla JS, no build step): `app.js` and, in their own files, the Models (`models.js`) and Routing (`routing.js`) pages and the Versions card (`about.js`) |
 | `core/internal/netguard/` | Host and Origin guard for both listeners |
 | `core/internal/store/` | request log, bodies log (both rings), `state.json` |
+| `core/internal/backup/` | full encrypted backup: file format (`seal.go`, `archive.go`), restore in two halves (`restore.go`: staged while running, put in place at the next start), nightly backup |
 | `core/internal/pricing/`, `peak/`, `sessions/`, `cachewatch/`, `users/` | cost, peak windows, sessions, cache-miss detection, API users |
 | `core/internal/console/` | opencode sign-in server (`/console/*`): device codes, tokens, provider config, budgets |
 | `core/internal/usagepool/` | pool meters and per-model budgets from account quota windows (opencode usage) |
@@ -89,12 +96,19 @@ Model ids may carry a provider prefix (`opencode-go/`, `commandcode/`,
 upstream call.
 
 Admin listener and web UI (default `127.0.0.1:4881`): `/` (the UI), `/api/*`.
+Gateway for the pages of a PC (admin bind, one port per page from
+`settings.dshGatewayPort` on, default admin port + 1; `core/internal/admin/gateway.go`):
+`/pc/{id}/dsh/` is the PC's DeepSeek Harness web UI (`dshproxy.go`, port in the PC's
+`dshGatewayPort`), and each app on the PC's localhost has a port for itself
+(`pcapps.go`, port in `machines[].apps[].gatewayPort`). Each has its own cookie from
+a one-time ticket. The separate ports keep these pages off the admin UI's origin,
+whose localStorage holds the login, and apart from each other.
 The route table is in `core/internal/admin/admin.go`. The groups are:
-`/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/routing`,
+`/api/auth/*`, `/api/state`, `/api/events`, `/api/accounts*`, `/api/models*`, `/api/routing*`,
 `/api/groups*`, `/api/settings`, `/api/sessions*`, `/api/cache-guard*`,
 `/api/requests*`, `/api/users*`, `/api/opencode/*`, `/api/tokens*`, `/api/stats*`,
-`/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/machines*`, `/api/mcp*`, `/api/vpn/status`,
-`/api/metrics`, `/api/logs`, `/api/openapi.json`. Full details: `docs/runbook.md` section 4.
+`/api/actions/*`, `/api/export/*`, `/api/import/config`, `/api/backup*`, `/api/machines*`, `/api/mcp*` (state, keys, history), `/api/vpn/status`,
+`/api/metrics`, `/api/logs`, `/api/audit`, `/api/selfcheck`, `/api/openapi.json`. Full details: `docs/runbook.md` section 4.
 The phone API is `docs/API.md`.
 
 ## Auth model (short)
@@ -122,7 +136,8 @@ The phone API is `docs/API.md`.
   peak hours" is per session. `settings.peakHours.pauseNewSessions` sets the
   default for new sessions. The peak windows are in `peak/`.
 - **Pricing:** `core/internal/pricing` computes cost per request (input, cached
-  input, output) and Open-Design credit usage (calibrated multipliers).
+  input, output) and Open-Design plan credits: its public price list (read without
+  a key) × the published plan share, rounded up per request (`open_design.go`).
 - **Catalogs and facts:** provider catalogs are fetched live and cached with
   stale-on-error. `config/model_facts.go` keys model facts by the bare model
   name (vendor prefix dropped, lowercased).

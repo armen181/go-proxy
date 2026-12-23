@@ -116,7 +116,9 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.persistConfig(); err != nil {
-			s.log.Printf("admin: persist config: %v", err)
+			_ = s.opts.Users.Delete(u.ID)
+			s.saveFailed(w, err, "the user was not created")
+			return
 		}
 		s.publish(proxy.EventConfigChanged, u.ID, "user created")
 		writeJSON(w, http.StatusCreated, s.userView(u, token))
@@ -155,10 +157,12 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := s.persistConfig(); err != nil {
-			s.log.Printf("admin: persist config: %v", err)
-		}
+		saveErr := s.persistConfig()
 		s.publish(proxy.EventConfigChanged, id, "user token regenerated")
+		if saveErr != nil {
+			s.saveFailed(w, saveErr, "the old token stopped working, but the new one is not saved. Fix the cause and make a new one")
+			return
+		}
 		u, _ := s.opts.Users.Get(id)
 		writeJSON(w, http.StatusOK, s.userView(u, token))
 		return
@@ -194,10 +198,12 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := s.persistConfig(); err != nil {
-			s.log.Printf("admin: persist config: %v", err)
-		}
+		saveErr := s.persistConfig()
 		s.publish(proxy.EventConfigChanged, id, "user updated")
+		if saveErr != nil {
+			s.saveFailed(w, saveErr, "the user was changed, but only until GoProxy restarts")
+			return
+		}
 		writeJSON(w, http.StatusOK, s.userView(u, ""))
 	case http.MethodDelete:
 		if err := s.opts.Users.Delete(id); err != nil {
@@ -208,10 +214,12 @@ func (s *Server) handleUserItem(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := s.persistConfig(); err != nil {
-			s.log.Printf("admin: persist config: %v", err)
-		}
+		saveErr := s.persistConfig()
 		s.publish(proxy.EventConfigChanged, id, "user deleted")
+		if saveErr != nil {
+			s.saveFailed(w, saveErr, "the user was deleted, but only until GoProxy restarts")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
 		w.Header().Set("Allow", "GET, PATCH, DELETE, POST")

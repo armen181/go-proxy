@@ -41,8 +41,8 @@
     var tok = session();
     if (tok) init.headers['Authorization'] = 'Bearer ' + tok;
     if (body !== undefined && body !== null) {
-      if (typeof body === 'string') {
-        init.body = body;
+      if (typeof body === 'string' || body instanceof FormData) {
+        init.body = body; // for a form the browser sets the content type
       } else {
         init.headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(body);
@@ -155,7 +155,7 @@
       var es = null;
       var timer = null;
       var names = ['state', 'request.done', 'quota.updated', 'account.state', 'route.changed',
-        'config.changed', 'models.refreshed', 'all.limited', 'cache.blocked', 'opencode.signin.pending', 'machine.updated', 'machine.job', 'group.changed'];
+        'config.changed', 'models.refreshed', 'all.limited', 'cache.blocked', 'opencode.signin.pending', 'machine.updated', 'machine.job', 'group.changed', 'request.active', 'session.waiting', 'notification'];
 
       function schedule(ms) {
         if (closed) return;

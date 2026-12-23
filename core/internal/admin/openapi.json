@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "GoProxy admin API",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "REST + SSE API of the GoProxy core daemon. Used by the web UI, the desktop app and the phone app. Base URL: http://<PC-IP>:4881 (admin port; loopback by default, set adminBind to 0.0.0.0 to reach it from the LAN). Authenticate with `Authorization: Bearer <token>` where the token is a device token from /api/tokens (or the admin token / a web session). Errors are JSON `{\"error\": ...}`."
   },
   "servers": [
@@ -13,6 +13,22 @@
   ],
   "components": {
     "schemas": {
+      "PushSettings": {
+        "type": "object",
+        "description": "Phone notification settings without their secrets (also settings.push of GET /api/state)",
+        "properties": {
+          "ntfyUrl": {"type": "string", "description": "Always empty; see hasNtfyUrl"},
+          "hasNtfyUrl": {"type": "boolean"},
+          "ntfyHost": {"type": "string", "description": "The server's name, at most its last two parts"},
+          "gotifyUrl": {"type": "string", "description": "Server address, without a login"},
+          "hasGotifyToken": {"type": "boolean"},
+          "webhookUrl": {"type": "string", "description": "Always empty; see hasWebhookUrl"},
+          "hasWebhookUrl": {"type": "boolean"},
+          "webhookHost": {"type": "string", "description": "The server's name, at most its last two parts"},
+          "waitMinutes": {"type": "integer", "description": "Alert when a request has been held this long: 0 = 10 minutes, negative = off"},
+          "skipJobs": {"type": "boolean", "description": "No push when a Remote PC job ends"}
+        }
+      },
       "RefreshProviderResult": {
         "type": "object",
         "properties": {
@@ -123,7 +139,7 @@
           {
             "name": "showKeys",
             "in": "query",
-            "description": "1 to include raw keys",
+            "description": "1 to include raw keys (not for device tokens; a web session needs its admin password entered in the last 10 minutes)",
             "required": false,
             "schema": {
               "type": "string"
@@ -333,6 +349,21 @@
               }
             }
           },
+          "500": {
+            "description": "The config could not be saved; the account was not added.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -474,6 +505,21 @@
               }
             }
           },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -568,6 +614,21 @@
               }
             }
           },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -652,6 +713,21 @@
                     "error": {
                       "type": "string",
                       "description": "Error message (some endpoints return an object with type/message)"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
                     }
                   }
                 }
@@ -852,6 +928,21 @@
                     "error": {
                       "type": "string",
                       "description": "Error message (some endpoints return an object with type/message)"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
                     }
                   }
                 }
@@ -1373,6 +1464,28 @@
         }
       }
     },
+    "/api/actions/encrypt-config": {
+      "post": {
+        "summary": "Encrypt config.json with a generated password (one click)",
+        "description": "Encrypts the live config with a generated password stored in <data-dir>/config-password (0600); the previous plaintext file is kept as config.json.bak. Needs a web login with the admin password entered recently (or the operator token).",
+        "tags": ["actions"],
+        "operationId": "post_api_actions_encrypt_config",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Encrypted (or already encrypted).",
+            "content": {"application/json": {"schema": {"type": "object", "properties": {
+              "ok": {"type": "boolean"},
+              "already": {"type": "boolean"},
+              "passwordFile": {"type": "string"}
+            }}}}
+          },
+          "401": {"description": "Missing credential or password required"},
+          "403": {"description": "Device token (web login required)"},
+          "503": {"description": "Encryption not available"}
+        }
+      }
+    },
     "/api/actions/aging/purge": {
       "post": {
         "summary": "Purge aged tool results (dry run unless yes=1)",
@@ -1431,6 +1544,65 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/actions/clear-errors": {
+      "post": {
+        "summary": "Clear errors: failures until now stop counting (nothing is deleted)",
+        "tags": [
+          "actions"
+        ],
+        "operationId": "post_api_actions_clear_errors",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "until": {
+                    "type": "string",
+                    "description": "Set the mark to this RFC3339 time; empty removes it (undo with the returned previous). Without a body the mark is now."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The new mark and the one before it (empty when none).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "errorsClearedAt": {
+                      "type": "string"
+                    },
+                    "previous": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "until is not an RFC3339 time or is in the future"
+          },
+          "401": {
+            "description": "Missing or invalid credential"
           }
         }
       }
@@ -1835,6 +2007,73 @@
         }
       }
     },
+    "/api/auth/verify-password": {
+      "post": {
+        "summary": "Re-enter the admin password for sensitive routes",
+        "description": "Refreshes the web session's recent-password check for 10 minutes (raw provider keys, config export with keys, terminals and PC web UI passwords). The operator token passes without a password; a device token gets 403.",
+        "tags": [
+          "auth"
+        ],
+        "operationId": "post_api_auth_verify_password",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                },
+                "required": [
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Password accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body."
+          },
+          "401": {
+            "description": "Wrong password or password required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Device token (read-only): web login required."
+          }
+        }
+      }
+    },
     "/api/auth/sse-ticket": {
       "post": {
         "summary": "Mint a single-use ticket for the live event stream",
@@ -2190,6 +2429,17 @@
         }
       }
     },
+    "/api/events/history": {
+      "get": {
+        "summary": "Notification history for the web bell",
+        "description": "Newest notification entries (max 50): rejected keys, all accounts limited, waiting sessions, cache guard, failed requests after failover, Remote PC jobs and Remote PC alerts. No prompts or credentials.",
+        "tags": ["events"],
+        "operationId": "get_api_events_history",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "maximum": 50}}],
+        "responses": {"200": {"description": "Entries.", "content": {"application/json": {"schema": {"type": "object", "properties": {"events": {"type": "array", "items": {"type": "object"}}}}}}}}
+      }
+    },
     "/api/events": {
       "get": {
         "summary": "Live event stream (Server-Sent Events)",
@@ -2348,7 +2598,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Config JSON attachment. Includes groups and a redacted VPN block per account; accounts keep their keys only with keys=1.",
+            "description": "Config JSON attachment. Includes groups and a redacted VPN block per account; accounts keep their keys only with keys=1 (web login with a recent admin password or the operator token; device tokens get 403).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3079,6 +3329,7 @@
     "/api/metrics": {
       "get": {
         "summary": "Prometheus metrics",
+        "description": "The *_total series and the histograms count the requests since GoProxy started and only go up while it runs. goproxy_first_token_ms leaves out the time on hold. The account label is the account's name, with the id added when two accounts have the same name.",
         "tags": [
           "export"
         ],
@@ -3142,9 +3393,295 @@
         }
       }
     },
+    "/api/requests/active/{id}/resume": {
+      "post": {
+        "summary": "Resume a peak-paused open request now",
+        "tags": ["requests"],
+        "operationId": "post_api_requests_active_resume",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "Resumed"}, "404": {"description": "No such open request"}, "409": {"description": "Not paused for peak hours"}}
+      }
+    },
+    "/api/requests/active/{id}/cancel": {
+      "post": {
+        "summary": "Cancel an open request",
+        "tags": ["requests"],
+        "operationId": "post_api_requests_active_cancel",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "Cancelled"}, "404": {"description": "No such open request"}, "409": {"description": "Cannot be cancelled"}}
+      }
+    },
+    "/api/mcp/history": {
+      "get": {
+        "summary": "What MCP keys did on the Remote PCs (web login)",
+        "description": "Every tool call of an MCP key, newest first, refused ones too: when, which key, which PC, the tool, the command or path (cut, without the secrets GoProxy recognizes) and how it ended. Never output or the content of a file. Kept for 90 days, at most 2 MB.",
+        "tags": ["mcp"],
+        "operationId": "get_api_mcp_history",
+        "security": [{"bearerAuth": []}],
+        "parameters": [
+          {"name": "pc", "in": "query", "description": "Only this PC (id)", "schema": {"type": "string"}},
+          {"name": "key", "in": "query", "description": "Only this MCP key (id)", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 200, "maximum": 1000}}
+        ],
+        "responses": {
+          "200": {"description": "Calls.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "entries": {"type": "array", "items": {"type": "object", "properties": {
+              "time": {"type": "string", "format": "date-time"},
+              "keyId": {"type": "string"},
+              "key": {"type": "string", "description": "The key's name at that time"},
+              "pcId": {"type": "string", "description": "Missing when the call named a PC the key may not use, or none"},
+              "pc": {"type": "string", "description": "The PC's name at that time, or what the call named"},
+              "tool": {"type": "string", "description": "For example run_command or start_job"},
+              "detail": {"type": "string", "description": "The command, the path or the job id, cut to 300 characters"},
+              "result": {"type": "string", "description": "For example: exit 0, 120 bytes written, or why it did not work"},
+              "failed": {"type": "boolean", "description": "Refused, or it did not work. A command that ran has not failed, whatever its exit code."},
+              "ms": {"type": "integer", "description": "How long the call took"}
+            }}},
+            "pcs": {"type": "array", "description": "All PCs in the history, for a filter", "items": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}}},
+            "keys": {"type": "array", "description": "All keys in the history, for a filter", "items": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}}}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"},
+          "403": {"description": "Web login required (device tokens are refused)"},
+          "503": {"description": "No MCP server in this GoProxy"}
+        }
+      }
+    },
+    "/api/audit": {
+      "get": {
+        "summary": "History of the changes made in GoProxy",
+        "description": "Who changed what and when, newest first: logins, settings, accounts, tokens, Remote PCs. Names only, never values, keys or passwords. Kept for a year, at most 1 MB.",
+        "tags": ["settings"],
+        "operationId": "get_api_audit",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "default": 200, "maximum": 1000}}],
+        "responses": {
+          "200": {"description": "Changes.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "entries": {"type": "array", "items": {"type": "object", "properties": {
+              "time": {"type": "string", "format": "date-time"},
+              "who": {"type": "string", "description": "web login, admin token or phone token <name>; missing for a login that failed"},
+              "from": {"type": "string", "description": "The caller's address"},
+              "action": {"type": "string", "description": "For example: Changed settings: pollIntervalSec"},
+              "status": {"type": "integer", "description": "HTTP status of the answer; from 400 on the change was refused or failed"}
+            }}}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
+    "/api/backup": {
+      "get": {
+        "summary": "The nightly backup and how it is doing (web login)",
+        "tags": ["export"],
+        "operationId": "get_api_backup",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The state. Never the passphrase.", "content": {"application/json": {"schema": {"type": "object", "properties": {"nightly": {"type": "object", "properties": {
+            "enabled": {"type": "boolean"},
+            "keep": {"type": "integer", "description": "Files to keep"},
+            "folder": {"type": "string", "description": "Absent: defaultFolder"},
+            "defaultFolder": {"type": "string"},
+            "passphraseSet": {"type": "boolean"},
+            "last": {"type": "string", "format": "date-time", "description": "Newest backup in the folder; absent: none"},
+            "error": {"type": "string", "description": "Why the last try failed; absent: it worked"}
+          }}}}}}},
+          "401": {"description": "Missing or invalid credential"},
+          "403": {"description": "Device tokens are refused (web login required)"}
+        }
+      }
+    },
+    "/api/backup/create": {
+      "post": {
+        "summary": "Download a full encrypted backup (web login, recent password)",
+        "description": "One file with the config and its keys, the login, sessions, statistics and history, encrypted with the passphrase. See docs/runbook.md section 4a8.",
+        "tags": ["export"],
+        "operationId": "post_api_backup_create",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["passphrase"], "properties": {
+          "passphrase": {"type": "string", "minLength": 10}
+        }}}}},
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The file.", "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+          "400": {"description": "The passphrase is too short"},
+          "401": {"description": "Missing or invalid credential, or \"password required\": enter the admin password again (POST /api/auth/verify-password)"},
+          "403": {"description": "Device tokens are refused (web login required)"},
+          "409": {"description": "Another backup or restore is running"}
+        }
+      }
+    },
+    "/api/backup/check": {
+      "post": {
+        "summary": "Say what is in a backup file and change nothing (web login, recent password)",
+        "tags": ["export"],
+        "operationId": "post_api_backup_check",
+        "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {"type": "object", "required": ["passphrase", "file"], "properties": {
+          "passphrase": {"type": "string", "description": "Must come before the file"},
+          "file": {"type": "string", "format": "binary", "description": "At most 512 MB"}
+        }}}}},
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "What is in it.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "created": {"type": "string", "format": "date-time"},
+            "version": {"type": "string", "description": "GoProxy version that made it"},
+            "computer": {"type": "string", "description": "Host name, when the backup knows it"},
+            "accounts": {"type": "integer"}, "users": {"type": "integer"}, "pcs": {"type": "integer"}, "requests": {"type": "integer"},
+            "files": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "size": {"type": "integer"}}}},
+            "notes": {"type": "array", "items": {"type": "string"}, "description": "What to know before restoring it"}
+          }}}}},
+          "400": {"description": "Wrong passphrase, damaged file or no backup file; error says which"},
+          "401": {"description": "Missing or invalid credential, or \"password required\": enter the admin password again (POST /api/auth/verify-password)"},
+          "403": {"description": "Device tokens are refused (web login required)"},
+          "409": {"description": "Another backup or restore is running"}
+        }
+      }
+    },
+    "/api/backup/restore": {
+      "post": {
+        "summary": "Restore a backup file and restart GoProxy (web login, recent password)",
+        "description": "Everything is replaced by what is in the file, the login too. The replaced files stay in a before-restore folder in the data folder. With an error nothing changes.",
+        "tags": ["export"],
+        "operationId": "post_api_backup_restore",
+        "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {"type": "object", "required": ["passphrase", "file"], "properties": {
+          "passphrase": {"type": "string", "description": "Must come before the file"},
+          "file": {"type": "string", "format": "binary", "description": "At most 512 MB"}
+        }}}}},
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "GoProxy restarts after this answer.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "ok": {"type": "boolean"}, "restarting": {"type": "boolean"}
+          }}}}},
+          "400": {"description": "Wrong passphrase, damaged file or no backup file; error says which"},
+          "401": {"description": "Missing or invalid credential, or \"password required\": enter the admin password again (POST /api/auth/verify-password)"},
+          "403": {"description": "Device tokens are refused (web login required)"},
+          "409": {"description": "Another backup or restore is running"}
+        }
+      }
+    },
+    "/api/backup/nightly": {
+      "put": {
+        "summary": "Change the nightly backup (web login, recent password)",
+        "tags": ["export"],
+        "operationId": "put_api_backup_nightly",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["enabled", "keep"], "properties": {
+          "enabled": {"type": "boolean"},
+          "keep": {"type": "integer", "minimum": 1, "maximum": 365},
+          "folder": {"type": "string", "description": "Full path of an existing folder; empty: the data folder's backups"},
+          "passphrase": {"type": "string", "minLength": 10, "description": "Empty: keep the saved one"}
+        }}}}},
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The new state.", "content": {"application/json": {"schema": {"type": "object", "properties": {"nightly": {"type": "object", "properties": {
+            "enabled": {"type": "boolean"},
+            "keep": {"type": "integer", "description": "Files to keep"},
+            "folder": {"type": "string", "description": "Absent: defaultFolder"},
+            "defaultFolder": {"type": "string"},
+            "passphraseSet": {"type": "boolean"},
+            "last": {"type": "string", "format": "date-time", "description": "Newest backup in the folder; absent: none"},
+            "error": {"type": "string", "description": "Why the last try failed; absent: it worked"}
+          }}}}}}},
+          "400": {"description": "A value is not possible; error says which"},
+          "401": {"description": "Missing or invalid credential, or \"password required\": enter the admin password again (POST /api/auth/verify-password)"},
+          "403": {"description": "Device tokens are refused (web login required)"}
+        }
+      }
+    },
+    "/api/about": {
+      "get": {
+        "summary": "This GoProxy's version, a newer release, and other GoProxys on the network",
+        "description": "Asks GitHub for the newest release at most once a day. Every GoProxy in settings.otherGoProxies is asked for its public /healthz, without a key; this takes up to 3 seconds.",
+        "tags": ["settings"],
+        "operationId": "get_api_about",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The versions.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "version": {"type": "string"},
+            "newest": {"type": "string", "description": "Only when a newer release exists"},
+            "newestUrl": {"type": "string", "description": "Page of that release"},
+            "others": {"type": "array", "items": {"type": "object", "properties": {
+              "name": {"type": "string"}, "address": {"type": "string"},
+              "online": {"type": "boolean"}, "version": {"type": "string"},
+              "uptime": {"type": "string"}, "accounts": {"type": "integer", "description": "Accounts that can serve now"},
+              "error": {"type": "string"}
+            }}}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
+    "/api/selfcheck": {
+      "get": {
+        "summary": "What is wrong with this GoProxy, in plain words",
+        "description": "Checks files, disk, clock, accounts, VPN tunnels, phone tokens and Remote PCs, the worst first. It uses what GoProxy knows already and asks no provider or PC.",
+        "tags": ["settings"],
+        "operationId": "get_api_selfcheck",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The result.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "problems": {"type": "integer", "description": "Rows that are not ok"},
+            "checkedAt": {"type": "string", "format": "date-time"},
+            "checks": {"type": "array", "items": {"type": "object", "properties": {
+              "level": {"type": "string", "enum": ["error", "warn", "ok"]},
+              "title": {"type": "string"}, "detail": {"type": "string"},
+              "page": {"type": "string", "description": "Web UI page where it is put right: settings, accounts, machines/<id>"},
+              "action": {"type": "string", "description": "Name under /api/actions/ of the button that solves it"}
+            }}}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
+    "/api/actions/fix-permissions": {
+      "post": {
+        "summary": "Make GoProxy's files readable for their owner only (web login)",
+        "description": "Sets mode 0600 on the files in the data folder and answers with the new self-check.",
+        "tags": ["actions"],
+        "operationId": "post_api_actions_fix_permissions",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "The result.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "problems": {"type": "integer", "description": "Rows that are not ok"},
+            "checkedAt": {"type": "string", "format": "date-time"},
+            "checks": {"type": "array", "items": {"type": "object", "properties": {
+              "level": {"type": "string", "enum": ["error", "warn", "ok"]},
+              "title": {"type": "string"}, "detail": {"type": "string"},
+              "page": {"type": "string", "description": "Web UI page where it is put right: settings, accounts, machines/<id>"},
+              "action": {"type": "string", "description": "Name under /api/actions/ of the button that solves it"}
+            }}}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"},
+          "403": {"description": "Web login required"}
+        }
+      }
+    },
+    "/api/requests/active": {
+      "get": {
+        "summary": "Requests that are open right now (Now panel)",
+        "description": "Every request still open: paused for peak hours, waiting for quota, uploading, waiting for the first token or streaming. Each entry has phase, detail, since, until, inputTokens, expectedFirstTokenMs, firstTokenMs, outputTokens, speedTps, canResume and canCancel. No prompts or responses. POST /api/requests/active/{id}/resume resumes a peak-paused session (web login); POST /api/requests/active/{id}/cancel ends the request: the client gets an error it does not repeat, and the record has status 499 and \"cancelled in GoProxy\". accountId is the account being asked now. outputTokens is estimated from the text so far; speedTps is it over the time from the first to the last token.",
+        "tags": ["requests"],
+        "operationId": "get_api_requests_active",
+        "security": [{"bearerAuth": []}],
+        "responses": {
+          "200": {"description": "Open requests.", "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "requests": {"type": "array", "items": {"type": "object", "properties": {
+              "id": {"type": "string"}, "model": {"type": "string"}, "phase": {"type": "string"},
+              "detail": {"type": "string"}, "sessionId": {"type": "string"},
+              "until": {"type": "string", "format": "date-time"},
+              "inputTokens": {"type": "integer"}, "expectedFirstTokenMs": {"type": "integer"},
+              "firstTokenMs": {"type": "integer", "description": "From the arrival; subtract pausedMs"}, "pausedMs": {"type": "integer"}, "outputTokens": {"type": "integer"},
+              "speedTps": {"type": "number"}, "accountId": {"type": "string"},
+              "canResume": {"type": "boolean"}, "canCancel": {"type": "boolean"}
+            }}},
+            "now": {"type": "string", "format": "date-time"}
+          }}}}},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
     "/api/requests": {
       "get": {
         "summary": "Recent request records",
+        "description": "Newest first. With a filter, n counts the requests that match.",
         "tags": [
           "requests"
         ],
@@ -3157,6 +3694,60 @@
             "required": false,
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "name": "failed",
+            "in": "query",
+            "description": "Set to 1 for failed requests only",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "description": "A part of the model id, in any case",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "account",
+            "in": "query",
+            "description": "Account id or name, in any case. A name in full wins over names that only contain the text",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "description": "API user id or name, matched like account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "description": "A part of the session id or of its name, in any case",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only requests before this time: RFC 3339 or Unix seconds",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -3206,27 +3797,17 @@
                           "status": {
                             "type": "integer"
                           },
-                          "latencyMs": {
-                            "type": "integer"
-                          },
-                          "tokens": {
-                            "type": "object",
-                            "properties": {
-                              "prompt": {
-                                "type": "integer"
-                              },
-                              "completion": {
-                                "type": "integer"
-                              },
-                              "cacheRead": {
-                                "type": "integer"
-                              },
-                              "cacheWrite": {
-                                "type": "integer"
-                              }
-                            },
-                            "description": "Prompt / completion / cache read & write token counts"
-                          },
+                          "latencyMs": {"type": "integer", "description": "From the request's arrival to the end of the answer, waits included"},
+                          "firstTokenMs": {"type": "integer", "description": "From the request's arrival to the first text, reasoning or tool call. Missing without streaming"},
+                          "pausedMs": {"type": "integer", "description": "Time held for peak hours or quota; subtract it from firstTokenMs for the provider's own time"},
+                          "generationMs": {"type": "integer", "description": "From the first to the last token"},
+                          "speedTps": {"type": "number", "description": "Output tokens per second between the first and the last token. Missing when it was not measured: no streaming, a failed request, under 32 tokens or under 250 ms. Never divide by latencyMs instead"},
+                          "unseenTokens": {"type": "integer", "description": "Output tokens that were not in the answer (reasoning the provider only counts); speedTps leaves them out"},
+                          "sentAt": {"type": "string", "format": "date-time", "description": "When the request went to the provider, after any wait. It decides the price and the usage window"},
+                          "tokens": {"type": "object", "description": "cached, cacheWrite are part of input; reasoning is part of output", "properties": {
+                            "input": {"type": "integer"}, "output": {"type": "integer"}, "cached": {"type": "integer"},
+                            "cacheWrite": {"type": "integer"}, "reasoning": {"type": "integer"}, "total": {"type": "integer"}
+                          }},
                           "estimatedCost": {
                             "type": "number"
                           },
@@ -3538,6 +4119,193 @@
         }
       }
     },
+    "/api/models": {
+      "get": {
+        "summary": "All models, one row per model, grouped by family",
+        "description": "The providers' own lists joined: what each provider calls the model, its limits and the prices requests are billed at, how often you used it, and the account the router would choose now. Families and models come most used first; `popular` marks the ones to show before \"Show all models\".",
+        "tags": ["routing"],
+        "operationId": "get_api_models",
+        "security": [{"bearerAuth": []}],
+        "parameters": [
+          {"name": "days", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 90, "default": 30}, "description": "Count the requests of this many days"}
+        ],
+        "responses": {
+          "200": {
+            "description": "The model list.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "days": {"type": "integer"},
+                    "families": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {"type": "string"},
+                          "requests": {"type": "integer"},
+                          "models": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "key": {"type": "string", "description": "The model's identity, whatever a provider calls it"},
+                                "id": {"type": "string", "description": "What a client writes"},
+                                "name": {"type": "string"},
+                                "family": {"type": "string"},
+                                "requests": {"type": "integer"},
+                                "lastUsed": {"type": "string", "format": "date-time"},
+                                "pinned": {"type": "boolean"},
+                                "popular": {"type": "boolean"},
+                                "context": {"type": "integer", "description": "Largest context a usable provider offers, in tokens"},
+                                "maxOutput": {"type": "integer"},
+                                "vision": {"type": "boolean"},
+                                "offers": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "provider": {"type": "string"},
+                                      "id": {"type": "string", "description": "With the provider in front: requests go there first"},
+                                      "build": {"type": "string", "description": "Month and day of the build served, for example 1214"},
+                                      "context": {"type": "integer"},
+                                      "maxOutput": {"type": "integer", "description": "Left out when the provider publishes none"},
+                                      "vision": {"type": "boolean"},
+                                      "free": {"type": "boolean"},
+                                      "price": {
+                                        "type": "object",
+                                        "description": "USD per 1M tokens, as billed; left out when the provider publishes none",
+                                        "properties": {
+                                          "input": {"type": "number"},
+                                          "output": {"type": "number"},
+                                          "cacheRead": {"type": "number"},
+                                          "cacheWrite": {"type": "number"},
+                                          "peakInput": {"type": "number", "description": "Left out when peak hours cost nothing extra"},
+                                          "peakOutput": {"type": "number"},
+                                          "long": {"type": "array", "description": "Prices of requests with more context than `over` tokens", "items": {"type": "object", "properties": {"over": {"type": "integer"}, "input": {"type": "number"}, "output": {"type": "number"}}}}
+                                        }
+                                      },
+                                      "cheapest": {"type": "boolean"},
+                                      "monthlyUsd": {"type": "number", "description": "Command Code: what the plan allows for this model in a month"},
+                                      "plans": {"type": "object", "additionalProperties": {"type": "number"}, "description": "OpenCode Go: the same, per plan"},
+                                      "planShare": {"type": "number", "description": "Open-Design: the part of the list price that counts against the plan"},
+                                      "accounts": {"type": "integer", "description": "Accounts of this provider that are turned on"},
+                                      "usable": {"type": "boolean"},
+                                      "why": {"type": "string", "description": "Why it is not usable"}
+                                    }
+                                  }
+                                },
+                                "next": {"type": "object", "description": "The account the router would choose, as in /api/routing/preview"},
+                                "because": {"type": "string"},
+                                "unavailable": {"type": "string", "description": "Why no account can serve it now"},
+                                "opencodeIds": {"type": "array", "items": {"type": "string"}},
+                                "inOpencode": {"type": "boolean"}
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"description": "days is not 1 to 90"},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
+    "/api/models/pin": {
+      "put": {
+        "summary": "Always show a model first, or no longer",
+        "tags": ["routing"],
+        "operationId": "put_api_models_pin",
+        "security": [{"bearerAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "model": {"type": "string", "description": "Any name of the model"},
+                  "pinned": {"type": "boolean"}
+                },
+                "required": ["model", "pinned"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {"description": "Saved."},
+          "400": {"description": "model is missing"},
+          "401": {"description": "Missing or invalid credential"},
+          "404": {"description": "No provider has this model"}
+        }
+      }
+    },
+    "/api/routing/preview": {
+      "get": {
+        "summary": "Preview which account would serve a model right now",
+        "description": "Read-only. Returns the candidate order, the account the router would pick for a new session (with provider, group and bestEffort) and why, or the error a client would get, plus paused and threshold. `accounts` lists every account with its place and the reason.",
+        "tags": ["routing"],
+        "operationId": "get_api_routing_preview",
+        "security": [{"bearerAuth": []}],
+        "parameters": [
+          {"name": "model", "in": "query", "required": true, "schema": {"type": "string"}, "description": "Model id (may carry a provider prefix)"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Routing preview.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "model": {"type": "string"},
+                    "paused": {"type": "boolean"},
+                    "threshold": {"type": "number"},
+                    "candidates": {"type": "array", "items": {"type": "string"}},
+                    "next": {
+                      "type": "object",
+                      "properties": {
+                        "accountId": {"type": "string"},
+                        "accountName": {"type": "string"},
+                        "provider": {"type": "string"},
+                        "groupId": {"type": "string"},
+                        "bestEffort": {"type": "boolean"}
+                      }
+                    },
+                    "because": {"type": "string", "description": "Why next is next, to follow \"… goes to <account>, because\""},
+                    "accounts": {
+                      "type": "array",
+                      "description": "All accounts in the order they are asked; the ones that are never asked for this model come last.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {"type": "string"},
+                          "name": {"type": "string"},
+                          "provider": {"type": "string"},
+                          "place": {"type": "integer", "description": "From 1; 0 = not asked for this model"},
+                          "state": {"type": "string", "enum": ["next", "ready", "over", "unread", "waiting", "off", "bad_key", "no_model", "not_used"]},
+                          "because": {"type": "string"},
+                          "until": {"type": "string", "format": "date-time", "description": "When a waiting account is back"}
+                        }
+                      }
+                    },
+                    "error": {"type": "object", "description": "What a client gets when no account can serve: GoUsageLimitError (429, with a wait) or NoAccountAvailable (503, waiting does not help)"}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"description": "model query parameter is required"},
+          "401": {"description": "Missing or invalid credential"}
+        }
+      }
+    },
     "/api/routing": {
       "get": {
         "summary": "Routing rules and pause state",
@@ -3562,7 +4330,11 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "properties": {}
+                        "properties": {
+                          "model": {"type": "string"},
+                          "chain": {"type": "array", "items": {"type": "string"}},
+                          "useOthers": {"type": "boolean"}
+                        }
                       }
                     },
                     "paused": {
@@ -3572,6 +4344,19 @@
                       "type": "array",
                       "items": {
                         "type": "string"
+                      }
+                    },
+                    "next": {
+                      "type": "object",
+                      "description": "Account expected to serve the next un-pinned request (server-side version of the dashboard line): accountId, accountName, provider, groupId, bestEffort, dependsOnModel, note.",
+                      "properties": {
+                        "accountId": {"type": "string"},
+                        "accountName": {"type": "string"},
+                        "provider": {"type": "string"},
+                        "groupId": {"type": "string"},
+                        "bestEffort": {"type": "boolean"},
+                        "dependsOnModel": {"type": "boolean"},
+                        "note": {"type": "string"}
                       }
                     }
                   }
@@ -3623,21 +4408,13 @@
                     "items": {
                       "type": "object",
                       "properties": {
-                        "model": {
-                          "type": "string"
-                        },
-                        "accountIds": {
-                          "type": "array",
-                          "items": {
-                            "type": "string"
-                          }
-                        },
-                        "groupId": {
-                          "type": "string"
-                        }
+                        "model": {"type": "string", "description": "A model id (counts for the model however a client writes it), an id with a provider in front (only for requests that name it too), or * for all other models"},
+                        "chain": {"type": "array", "items": {"type": "string"}, "description": "Account ids in the order they are asked"},
+                        "useOthers": {"type": "boolean", "description": "true: the other accounts help out when these cannot serve. false: requests stop. Left out: keeps the saved value (false for a new rule)."}
                       }
                     }
-                  }
+                  },
+                  "preferred": {"type": "string", "description": "The account to use first (\"\" = none). Left out: none."}
                 },
                 "required": [
                   "rules"
@@ -3703,6 +4480,64 @@
               }
             }
           }
+        }
+      }
+    },
+    "/api/sessions/{id}/timeline": {
+      "get": {
+        "summary": "Per-session request timeline",
+        "description": "The requests of a session and of its subagents, oldest first: context, cache %, first-token time, pauses and context-guard cuts. The totals count the session's own requests only.",
+        "tags": ["sessions"],
+        "operationId": "get_api_sessions_timeline",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {
+          "200": {
+            "description": "Timeline.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "session": {"type": "object", "description": "The session as in GET /api/sessions"},
+                    "timeline": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "time": {"type": "string", "format": "date-time"},
+                          "model": {"type": "string"},
+                          "accountId": {"type": "string"},
+                          "userId": {"type": "string"},
+                          "sessionId": {"type": "string", "description": "Another id than the asked one: a request of a subagent"},
+                          "status": {"type": "integer"},
+                          "inputTokens": {"type": "integer"},
+                          "cachedTokens": {"type": "integer"},
+                          "outputTokens": {"type": "integer"},
+                          "contextTokens": {"type": "integer", "description": "Input and output tokens of this step"},
+                          "cachePercent": {"type": "number"},
+                          "firstTokenMs": {"type": "integer", "description": "Without pausedMs"},
+                          "latencyMs": {"type": "integer", "description": "The whole request, pausedMs included"},
+                          "pausedMs": {"type": "integer", "description": "Time on hold for peak hours or quota"},
+                          "guardCut": {"type": "boolean"},
+                          "guardDroppedMsgs": {"type": "integer"},
+                          "guardEstBefore": {"type": "integer"},
+                          "guardEstAfter": {"type": "integer"}
+                        }
+                      }
+                    },
+                    "contextEnd": {"type": "integer", "description": "Context of the last step that reported tokens"},
+                    "totalInputTokens": {"type": "integer"},
+                    "totalPausedMs": {"type": "integer"},
+                    "avgFirstTokenMs": {"type": "integer", "description": "Without the time on hold"},
+                    "estimatedCompactionSavingMs": {"type": "integer", "description": "First-token time spent on the input above compactAtTokens (13 s per 100k tokens, never more than a turn took)"},
+                    "compactAtTokens": {"type": "integer", "description": "The context size the saving is computed for: the PC's, the model's or the general compactAtTokens, 200000 when none is set"}
+                  }
+                }
+              }
+            }
+          },
+          "404": {"description": "Session tracking is off"}
         }
       }
     },
@@ -4225,12 +5060,15 @@
         ],
         "responses": {
           "200": {
-            "description": "Settings.",
+            "description": "Settings. Secrets are never in it: proxyToken, globalVpn.authPass, the push URLs and the Gotify token are blank.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "properties": {}
+                  "properties": {
+                    "machineAlertMinutes": {"type": "integer", "description": "Minutes a Remote PC may not answer before the offline alert, as in effect: -1 is off, default 5"},
+                    "push": {"$ref": "#/components/schemas/PushSettings"}
+                  }
                 }
               }
             }
@@ -4289,15 +5127,41 @@
                   "pollIntervalSec": {
                     "type": "integer"
                   },
+                  "quotaWaitHours": {
+                    "type": "integer",
+                    "description": "How long a request may wait when every account for its model is out of quota, in hours: 0 (never wait, answer 429 at once) to 72. Default 12. A streaming request is held open with a note and continues when an account is back; a request without streaming waits up to 280 s. Returned as the effective value."
+                  },
                   "machineCheckSec": {
                     "type": "integer",
-                    "description": "How often the web UI re-checks open Remote PCs, in seconds: 0 (never, only Check now) or 15 to 3600. Default 60. Returned as the effective value."
+                    "description": "How often GoProxy checks the confirmed Remote PCs, in seconds: 0 (never, only Check now, and no PC alerts) or 15 to 3600. Default 60. Returned as the effective value."
+                  },
+                  "machineAlertMinutes": {
+                    "type": "integer",
+                    "description": "Minutes a Remote PC may not answer the automatic check before the offline alert. Negative turns the alert off; 0 or null is the default, 5. Returned as the effective value (-1 is off)."
+                  },
+                  "push": {
+                    "type": ["object", "null"],
+                    "description": "Phone notifications (ntfy, Gotify, webhook). Merged key by key: a key left out keeps its value, and so does a blank ntfyUrl, gotifyUrl, gotifyToken or webhookUrl (the answers never contain the secrets). null on a key clears it; null for the whole object turns push off.",
+                    "properties": {
+                      "ntfyUrl": {"type": ["string", "null"], "description": "Topic URL"},
+                      "gotifyUrl": {"type": ["string", "null"], "description": "Server address"},
+                      "gotifyToken": {"type": ["string", "null"], "description": "Application token"},
+                      "webhookUrl": {"type": ["string", "null"], "description": "Gets every alert as JSON"},
+                      "waitMinutes": {"type": "integer", "description": "Alert when a request has been held for peak hours or quota this long: 0 = 10 minutes, negative = off"},
+                      "skipJobs": {"type": "boolean", "description": "true: no push when a Remote PC job ends (the history still has it)"}
+                    }
                   },
                   "notifications": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "Desktop notifications"
                   },
                   "crossProviderFailover": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "Other providers may help out for a model id that names its provider (default true)"
+                  },
+                  "exactAccountOrder": {
+                    "type": "boolean",
+                    "description": "true: the first account in the account order that can serve does. false (default): within a provider the account whose quota resets first leads."
                   },
                   "captureBodies": {
                     "type": "boolean"
@@ -4414,7 +5278,7 @@
           {
             "name": "showKeys",
             "in": "query",
-            "description": "1 to include raw account keys (default masked)",
+            "description": "1 to include raw account keys (default masked). Not for device tokens; a web session needs its admin password entered in the last 10 minutes.",
             "required": false,
             "schema": {
               "type": "string"
@@ -4479,9 +5343,72 @@
                             "type": "string",
                             "description": "date-time",
                             "format": "date-time"
+                          },
+                          "windows": {
+                            "type": "array",
+                            "description": "Normalized usage windows ready to render: name (rolling | weekly | monthly), label (5-hour | Weekly | Monthly), unit (usd | credits | percent), percent, used, limit, resetsAt, known, status. Open-Design uses control-plane credits where available.",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "name": {"type": "string"},
+                                "label": {"type": "string"},
+                                "unit": {"type": "string", "enum": ["usd", "credits", "percent"]},
+                                "percent": {"type": "number"},
+                                "used": {"type": "number"},
+                                "limit": {"type": "number"},
+                                "resetsAt": {"type": "string", "format": "date-time"},
+                                "known": {"type": "boolean"},
+                                "status": {"type": "string"},
+                                "fullAt": {"type": "string", "format": "date-time", "description": "When the window reaches 100 % at the pace so far; absent when it does not before its reset, or when less than a tenth of the window is over"},
+                                "ratePerHour": {"type": "number", "description": "Percent used per hour so far; absent while less than a tenth of the window is over"},
+                                "goproxyCredits": {"type": "number", "description": "Open-Design: plan credits of the requests GoProxy sent in this window (its own count, at most a minute old)"},
+                                "goproxyListUsd": {"type": "number", "description": "Open-Design: their list price in USD"}
+                              }
+                            }
+                          },
+                          "health5m": {
+                            "type": "object",
+                            "description": "Last 5 minutes of this account (or, at the top level, of all accounts): requests, failed (status 400+ or 0; a 499 cancel is not a failure), speedSamples/speedTps (output tokens per second between the first and the last token, over all requests that measured it), firstTokenSamples/firstTokenMs (average time to first token of 2xx/3xx requests), level (green | amber | red | none).",
+                            "properties": {
+                              "requests": {"type": "integer"},
+                              "failed": {"type": "integer"},
+                              "speedSamples": {"type": "integer"},
+                              "speedTps": {"type": "integer", "description": "0 when speedSamples is 0"},
+                              "firstTokenSamples": {"type": "integer"},
+                              "firstTokenMs": {"type": "integer", "description": "0 when firstTokenSamples is 0"},
+                              "level": {"type": "string", "enum": ["green", "amber", "red", "none"]}
+                            }
                           }
                         },
                         "description": "One provider account (OpenCode Go, Command Code GOAT, Open-Design)."
+                      }
+                    },
+                    "quotaForecast": {
+                      "type": "object",
+                      "description": "The pool of enabled accounts, per window (rolling | weekly | monthly; a window no account has is absent). It uses the real readings: a benched account counts as not usable until cooldownUntil, not as 100 % used.",
+                      "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                          "percent": {"type": "number", "description": "Used share of the accounts' summed allowance"},
+                          "limited": {"type": "boolean", "description": "Every account with this window is full or benched"},
+                          "resetsAt": {"type": "string", "format": "date-time", "description": "The next reset of this window on any account"},
+                          "fullAt": {"type": "string", "format": "date-time", "description": "When this window is full on every account that has it, at the pace so far; absent when that is not expected"},
+                          "allOutAt": {"type": "string", "format": "date-time", "description": "When no account can serve any more, whichever windows or benches cause it (the same on every window); absent when that is not expected"},
+                          "allOutUntil": {"type": "string", "format": "date-time", "description": "When the first account is back after allOutAt"}
+                        }
+                      }
+                    },
+                    "health5m": {
+                      "type": "object",
+                      "description": "Last 5 minutes over all accounts (same fields as an account's health5m).",
+                      "properties": {
+                        "requests": {"type": "integer"},
+                        "failed": {"type": "integer"},
+                        "speedSamples": {"type": "integer"},
+                        "speedTps": {"type": "integer", "description": "0 when speedSamples is 0"},
+                        "firstTokenSamples": {"type": "integer"},
+                        "firstTokenMs": {"type": "integer", "description": "0 when firstTokenSamples is 0"},
+                        "level": {"type": "string", "enum": ["green", "amber", "red", "none"]}
                       }
                     },
                     "routing": {
@@ -4587,27 +5514,17 @@
                           "status": {
                             "type": "integer"
                           },
-                          "latencyMs": {
-                            "type": "integer"
-                          },
-                          "tokens": {
-                            "type": "object",
-                            "properties": {
-                              "prompt": {
-                                "type": "integer"
-                              },
-                              "completion": {
-                                "type": "integer"
-                              },
-                              "cacheRead": {
-                                "type": "integer"
-                              },
-                              "cacheWrite": {
-                                "type": "integer"
-                              }
-                            },
-                            "description": "Prompt / completion / cache read & write token counts"
-                          },
+                          "latencyMs": {"type": "integer", "description": "From the request's arrival to the end of the answer, waits included"},
+                          "firstTokenMs": {"type": "integer", "description": "From the request's arrival to the first text, reasoning or tool call. Missing without streaming"},
+                          "pausedMs": {"type": "integer", "description": "Time held for peak hours or quota; subtract it from firstTokenMs for the provider's own time"},
+                          "generationMs": {"type": "integer", "description": "From the first to the last token"},
+                          "speedTps": {"type": "number", "description": "Output tokens per second between the first and the last token. Missing when it was not measured: no streaming, a failed request, under 32 tokens or under 250 ms. Never divide by latencyMs instead"},
+                          "unseenTokens": {"type": "integer", "description": "Output tokens that were not in the answer (reasoning the provider only counts); speedTps leaves them out"},
+                          "sentAt": {"type": "string", "format": "date-time", "description": "When the request went to the provider, after any wait. It decides the price and the usage window"},
+                          "tokens": {"type": "object", "description": "cached, cacheWrite are part of input; reasoning is part of output", "properties": {
+                            "input": {"type": "integer"}, "output": {"type": "integer"}, "cached": {"type": "integer"},
+                            "cacheWrite": {"type": "integer"}, "reasoning": {"type": "integer"}, "total": {"type": "integer"}
+                          }},
                           "estimatedCost": {
                             "type": "number"
                           },
@@ -4845,6 +5762,18 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "cleared",
+            "in": "query",
+            "description": "1 = include the failures cleared with POST /api/actions/clear-errors (rows carry cleared: true)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
           }
         ],
         "security": [
@@ -4870,7 +5799,15 @@
                     "total": {
                       "type": "integer"
                     },
-                    "requests": {
+                    "clearedCount": {
+                      "type": "integer",
+                      "description": "Failures in the window cleared with Clear errors"
+                    },
+                    "errorsClearedAt": {
+                      "type": "string",
+                      "description": "The Clear errors mark (RFC3339), empty when none"
+                    },
+                    "failed": {
                       "type": "array",
                       "items": {
                         "type": "object",
@@ -4903,27 +5840,17 @@
                           "status": {
                             "type": "integer"
                           },
-                          "latencyMs": {
-                            "type": "integer"
-                          },
-                          "tokens": {
-                            "type": "object",
-                            "properties": {
-                              "prompt": {
-                                "type": "integer"
-                              },
-                              "completion": {
-                                "type": "integer"
-                              },
-                              "cacheRead": {
-                                "type": "integer"
-                              },
-                              "cacheWrite": {
-                                "type": "integer"
-                              }
-                            },
-                            "description": "Prompt / completion / cache read & write token counts"
-                          },
+                          "latencyMs": {"type": "integer", "description": "From the request's arrival to the end of the answer, waits included"},
+                          "firstTokenMs": {"type": "integer", "description": "From the request's arrival to the first text, reasoning or tool call. Missing without streaming"},
+                          "pausedMs": {"type": "integer", "description": "Time held for peak hours or quota; subtract it from firstTokenMs for the provider's own time"},
+                          "generationMs": {"type": "integer", "description": "From the first to the last token"},
+                          "speedTps": {"type": "number", "description": "Output tokens per second between the first and the last token. Missing when it was not measured: no streaming, a failed request, under 32 tokens or under 250 ms. Never divide by latencyMs instead"},
+                          "unseenTokens": {"type": "integer", "description": "Output tokens that were not in the answer (reasoning the provider only counts); speedTps leaves them out"},
+                          "sentAt": {"type": "string", "format": "date-time", "description": "When the request went to the provider, after any wait. It decides the price and the usage window"},
+                          "tokens": {"type": "object", "description": "cached, cacheWrite are part of input; reasoning is part of output", "properties": {
+                            "input": {"type": "integer"}, "output": {"type": "integer"}, "cached": {"type": "integer"},
+                            "cacheWrite": {"type": "integer"}, "reasoning": {"type": "integer"}, "total": {"type": "integer"}
+                          }},
                           "estimatedCost": {
                             "type": "number"
                           },
@@ -5189,27 +6116,17 @@
                           "status": {
                             "type": "integer"
                           },
-                          "latencyMs": {
-                            "type": "integer"
-                          },
-                          "tokens": {
-                            "type": "object",
-                            "properties": {
-                              "prompt": {
-                                "type": "integer"
-                              },
-                              "completion": {
-                                "type": "integer"
-                              },
-                              "cacheRead": {
-                                "type": "integer"
-                              },
-                              "cacheWrite": {
-                                "type": "integer"
-                              }
-                            },
-                            "description": "Prompt / completion / cache read & write token counts"
-                          },
+                          "latencyMs": {"type": "integer", "description": "From the request's arrival to the end of the answer, waits included"},
+                          "firstTokenMs": {"type": "integer", "description": "From the request's arrival to the first text, reasoning or tool call. Missing without streaming"},
+                          "pausedMs": {"type": "integer", "description": "Time held for peak hours or quota; subtract it from firstTokenMs for the provider's own time"},
+                          "generationMs": {"type": "integer", "description": "From the first to the last token"},
+                          "speedTps": {"type": "number", "description": "Output tokens per second between the first and the last token. Missing when it was not measured: no streaming, a failed request, under 32 tokens or under 250 ms. Never divide by latencyMs instead"},
+                          "unseenTokens": {"type": "integer", "description": "Output tokens that were not in the answer (reasoning the provider only counts); speedTps leaves them out"},
+                          "sentAt": {"type": "string", "format": "date-time", "description": "When the request went to the provider, after any wait. It decides the price and the usage window"},
+                          "tokens": {"type": "object", "description": "cached, cacheWrite are part of input; reasoning is part of output", "properties": {
+                            "input": {"type": "integer"}, "output": {"type": "integer"}, "cached": {"type": "integer"},
+                            "cacheWrite": {"type": "integer"}, "reasoning": {"type": "integer"}, "total": {"type": "integer"}
+                          }},
                           "estimatedCost": {
                             "type": "number"
                           },
@@ -5509,6 +6426,10 @@
                       "prefix": {
                         "type": "string",
                         "description": "First 8 characters of the token"
+                      },
+                      "readOnly": {
+                        "type": "boolean",
+                        "description": "true: reads and the SSE ticket only"
                       }
                     }
                   }
@@ -5548,7 +6469,7 @@
           "tokens"
         ],
         "operationId": "post_api_tokens",
-        "description": "Device tokens have the same full access as the admin token. Keep them secret; revoke a lost phone with DELETE.",
+        "description": "A device token can read and make changes; with readOnly: true it gets reads and the SSE ticket only (changes answer 403). It expires after 90 days without use. Raw keys need a web login with a recent admin password. Keep them secret; revoke a lost phone with DELETE.",
         "requestBody": {
           "required": true,
           "content": {
@@ -5559,6 +6480,10 @@
                   "name": {
                     "type": "string",
                     "description": "Device name, max 64 characters"
+                  },
+                  "readOnly": {
+                    "type": "boolean",
+                    "description": "Optional. true: the token can read, but every change answers 403. Default false."
                   }
                 },
                 "required": [
@@ -5589,6 +6514,9 @@
                     },
                     "token": {
                       "type": "string"
+                    },
+                    "readOnly": {
+                      "type": "boolean"
                     },
                     "createdAt": {
                       "type": "string",
@@ -5868,6 +6796,21 @@
               }
             }
           },
+          "500": {
+            "description": "The config could not be saved; the user was not created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -6103,6 +7046,21 @@
               }
             }
           },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -6230,6 +7188,21 @@
               }
             }
           },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -6304,6 +7277,21 @@
                     "error": {
                       "type": "string",
                       "description": "Error message (some endpoints return an object with type/message)"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The change is active but could not be saved: it is lost when GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
                     }
                   }
                 }
@@ -6392,6 +7380,21 @@
               }
             }
           },
+          "500": {
+            "description": "The new token could not be saved; the old one no longer works until GoProxy restarts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid credential",
             "content": {
@@ -6471,6 +7474,58 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/vpn/countries": {
+      "get": {
+        "summary": "Countries NordVPN has servers in, for the Global VPN's exit country (settings.globalVpn.country)",
+        "tags": [
+          "state"
+        ],
+        "operationId": "get_api_vpn_countries",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The countries, sorted by name. Kept for a day; an older copy is used when NordVPN cannot be reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "countries": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "type": "string",
+                            "description": "Two-letter code, the value of settings.globalVpn.country"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "servers": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credential"
+          },
+          "502": {
+            "description": "NordVPN's country list could not be loaded and no copy is kept"
           }
         }
       }
@@ -6902,11 +7957,33 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                        "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                       }
                     },
                     "publicKey": {
                       "type": "string"
+                    },
+                    "newest": {
+                      "type": "object",
+                      "description": "The newest published versions, asked once a day; empty = not known",
+                      "properties": {
+                        "opencode": {
+                          "type": "string"
+                        },
+                        "dsh": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "checkedAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "When GoProxy last checked all PCs by itself (settings.machineCheckSec); null before the first round"
+                    },
+                    "nextCheckAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "The next round; null when the check is off"
                     }
                   }
                 }
@@ -6970,7 +8047,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                     }
                   }
                 }
@@ -7066,6 +8143,72 @@
         }
       }
     },
+    "/api/machines/update-all": {
+      "post": {
+        "summary": "Update opencode and DeepSeek Harness on every PC",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_update_all",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Starts one update-all job per PC that is confirmed, online and has opencode or DeepSeek Harness. With whenIdle a PC with open requests waits first. Web login or operator token only.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "whenIdle": {
+                    "type": "boolean",
+                    "description": "Wait while the update would interrupt open requests on the PC."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Every PC with its job, or why there is none",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "machines": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "jobId": {
+                            "type": "string"
+                          },
+                          "skipped": {
+                            "type": "string",
+                            "description": "not confirmed, offline, nothing installed, or why the job did not start"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/machines/{id}": {
       "get": {
         "summary": "One remote PC with its activity log",
@@ -7099,7 +8242,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                     },
                     "activity": {
                       "type": "array",
@@ -7197,7 +8340,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                     }
                   }
                 }
@@ -7393,7 +8536,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                     }
                   }
                 }
@@ -7503,7 +8646,7 @@
                   "properties": {
                     "machine": {
                       "type": "object",
-                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, opencodePath, opencodeVersion, opencodeUntested)."
+                      "description": "A remote PC: id, name, host, port, user, addedAt, confirmed, fingerprint, pendingKey, status (online, checked, error, os, arch, osVersion, diskUsedPercent and diskFreeBytes of the home folder's disk, opencodePath, opencodeVersion, opencodeUntested), mcpMachines (the Remote PCs its opencode may use through its own MCP key), mcpAllMachines (that key is for all PCs, PCs added later included), dshMCPMachines and dshMCPAllMachines (the same for dsh's own key), status.dshOverridden (DSH's own web settings replace GoProxy's provider), status.dshPrevious (the other DSH version kept on the PC, for dsh-rollback), status.dshStopsAtLogout (the dsh web UI ends when the PC's user logs out; dsh-linger changes that), opencodeUpdate and dshUpdate (a newer version than the PC has; absent when there is none), dshSkipVersion (the DSH version the PC went back from; update-all leaves it out), work {opencode?, dsh?} with {open, since?, ended?} (open requests and when the last one ended: what a restart of that program would interrupt now; absent when idle for 5 minutes), job {id, action, started} (the action that runs on the PC) and waitingJob (the same for the one that waits for the PC to be idle), terminals [{id, started, left?, open}] (the shells GoProxy keeps on the PC), apps [{id, name, port, gatewayPort?}] (web apps on its localhost)."
                     }
                   }
                 }
@@ -7664,7 +8807,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Starts install, update, connect, disconnect or setup as a background job on this PC and answers 202 with its jobId. setup does everything in one go: it installs OpenCode 2 or updates to it, connects opencode to GoProxy, and turns on its web UI on the local network with the given password (empty keeps the current one; 8 to 128 printable ASCII characters otherwise). One action runs per PC at a time (409 otherwise). Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
+        "description": "Starts install, update, connect, disconnect or setup (opencode), dsh-setup, dsh-update, dsh-restart, dsh-rollback, dsh-linger, dsh-refresh or dsh-disconnect (DeepSeek Harness), or update-all (opencode and DeepSeek Harness), as a background job on this PC and answers 202 with its jobId. dsh-setup installs a private Node 24 and DeepSeek Harness under ~/.local/share/goproxy/dsh when missing (about 1.1 GB), gives dsh its own GoProxy user and key (~/.dsh/.env), adds GoProxy's provider and default model to ~/.dsh/cordis.patch.yml, and runs the dsh web UI as a user service on 127.0.0.1 when localOnly is true (what a PC added now starts with) or on the PC's local-network address over plain HTTP when localOnly is false. dsh-restart applies port and localOnly. dsh-disconnect stops the web UI, removes GoProxy's provider, default and key, and revokes the key; dsh itself stays. dsh-update installs the newest version beside the running one and goes back by itself when the new one does not start. dsh-rollback switches to the other version kept on the PC (status.dshPrevious). dsh-linger keeps the web UI running after the PC's user logs out. dsh-refresh writes GoProxy's part (provider, models, limits, quota plugin) again without a restart; GoProxy does this by itself when its part changed. update-all updates opencode, then DeepSeek Harness, skips what is already the newest version, and skips the DSH version the PC went back from. setup does everything in one go: it installs OpenCode 2 or updates to it, connects opencode to GoProxy, and turns on its web UI on the local network with the given password (empty keeps the current one; 8 to 128 printable ASCII characters otherwise). One action runs per PC at a time (409 otherwise). With whenIdle an action that would interrupt open requests waits until the PC has been idle for 5 minutes (24 hours at most; the job has waiting: true); one action can wait per PC (409 otherwise), and a waiting one is lost when GoProxy restarts. Follow the job with GET /api/machines/{id}/jobs/{jobId}; an SSE machine.job event announces each output line and the end. Web login or operator token only; device tokens get 403.",
         "parameters": [
           {
             "name": "id",
@@ -7685,7 +8828,15 @@
                 "update",
                 "connect",
                 "disconnect",
-                "setup"
+                "setup",
+                "dsh-setup",
+                "dsh-update",
+                "dsh-restart",
+                "dsh-rollback",
+                "dsh-linger",
+                "dsh-refresh",
+                "dsh-disconnect",
+                "update-all"
               ]
             }
           }
@@ -7739,12 +8890,20 @@
         },
         "requestBody": {
           "required": false,
-          "description": "Only for setup.",
+          "description": "whenIdle works for every action except setup, dsh-setup and dsh-disconnect; the rest is only for setup, dsh-setup and dsh-restart.",
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
                 "properties": {
+                  "whenIdle": {
+                    "type": "boolean",
+                    "description": "Wait while the action would interrupt open requests on the PC."
+                  },
+                  "localOnly": {
+                    "type": "boolean",
+                    "description": "dsh-setup, dsh-restart: true = the dsh web UI listens on 127.0.0.1 only (a PC added now starts with it); false = the PC's local-network address (plain HTTP, opt-in); absent keeps the PC's setting."
+                  },
                   "password": {
                     "type": "string",
                     "format": "password",
@@ -7752,15 +8911,656 @@
                   },
                   "port": {
                     "type": "integer",
-                    "description": "Web UI port (default 49374)."
+                    "description": "Web UI port (opencode default 49374, dsh default 3080; 0 keeps the current one)."
                   },
                   "defaultModel": {
                     "type": "string",
                     "description": "opencode's default model; empty keeps the PC's choice, or deepseek-v4.1-flash on a new PC."
+                  },
+                  "mcpMachines": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "setup and dsh-setup. Give opencode (setup) or dsh (dsh-setup) on this PC AI access to these Remote PCs (MCP server goproxy-pcs): the PC gets its own MCP key (named opencode on <PC> or dsh on <PC>), replacing an older one, stored in a mode-600 file (opencode: next to its config; dsh: ~/.dsh/.env). Needs the MCP server on and the same password re-check as a new MCP key (adminPassword). An empty list takes the access away; leaving it out changes nothing."
+                  },
+                  "mcpAllMachines": {
+                    "type": "boolean",
+                    "description": "setup and dsh-setup. Instead of mcpMachines (both = 400): the PC's own MCP key is for all Remote PCs, PCs added later included, so a PC added later needs no new setup. Same rules as mcpMachines (MCP server on, password re-check)."
+                  },
+                  "adminPassword": {
+                    "type": "string",
+                    "format": "password",
+                    "description": "The admin password, for the re-check that mcpMachines or mcpAllMachines needs when the web login's last password entry is over 10 minutes old."
                   }
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/dsh": {
+      "get": {
+        "summary": "DeepSeek Harness on a remote PC: status",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get_api_machines_id_dsh",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "The PC's dsh status as last checked (POST /api/machines/{id}/check reads it again). Device tokens may read it.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "installed": {
+                      "type": "boolean"
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "node": {
+                      "type": "string"
+                    },
+                    "connected": {
+                      "type": "boolean",
+                      "description": "The PC's key belongs to its GoProxy user dsh on <PC>."
+                    },
+                    "service": {
+                      "type": "string",
+                      "description": "active, inactive, failed, or empty when there is no service."
+                    },
+                    "listen": {
+                      "type": "string",
+                      "description": "host:port of the web UI."
+                    },
+                    "webOn": {
+                      "type": "boolean",
+                      "description": "The web UI answers GoProxy over the network."
+                    },
+                    "port": {
+                      "type": "integer"
+                    },
+                    "localOnly": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown PC"
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/terminals/{terminal}": {
+      "delete": {
+        "summary": "End a kept terminal",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "delete_api_machines_id_terminals_terminal",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Ends a shell GoProxy keeps on the PC, and what runs in it. Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "terminal",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Ended"
+          },
+          "404": {
+            "description": "The terminal has ended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/apps": {
+      "get": {
+        "summary": "Web apps on a remote PC",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get_api_machines_id_apps",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "The saved web apps on the PC's localhost, and other programs that listen there now (found, by one SSH command; findError when the PC did not answer). Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Apps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "apps": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "port": {
+                            "type": "integer",
+                            "description": "The app's port on the PC"
+                          },
+                          "gatewayPort": {
+                            "type": "integer",
+                            "description": "GoProxy's port that shows it; absent until it was opened"
+                          }
+                        }
+                      }
+                    },
+                    "found": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "port": {
+                            "type": "integer"
+                          },
+                          "process": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "findError": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown PC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Add a web app on a remote PC",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_apps",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Saves a port of the PC's localhost as an app that GoProxy can open. Without a name it is called \"Port N\". At most 20 per PC. Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "port"
+                ],
+                "properties": {
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 64
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The app",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "port": {
+                      "type": "integer",
+                      "description": "The app's port on the PC"
+                    },
+                    "gatewayPort": {
+                      "type": "integer",
+                      "description": "GoProxy's port that shows it; absent until it was opened"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad port or name, the port is in the list already, or too many apps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown PC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/apps/{app}": {
+      "delete": {
+        "summary": "Remove a web app from the list",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "delete_api_machines_id_apps_app",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Closes the pages that are open through GoProxy. The app itself goes on. Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "404": {
+            "description": "Unknown PC or app",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/apps/{app}/open": {
+      "post": {
+        "summary": "Open a web app of a remote PC through GoProxy",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_apps_app_open",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "A one-time link (60 s) to the app on a GoProxy port of its own (gatewayPort), on the host of this request. Opening it gives a cookie for this app (HttpOnly, SameSite=Lax, ends with the web login). Requests then go to localhost and the app's port on the PC, over GoProxy's SSH connection. When the web login's last password entry is over 10 minutes old the body must carry the admin password (401 {\"error\":\"password required\"} otherwise). Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One-time link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    },
+                    "expiresIn": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Password required or wrong",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown PC or app",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No free port, or the gateway is not running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/dsh/open": {
+      "post": {
+        "summary": "DeepSeek Harness on a remote PC: open its web UI through GoProxy",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_dsh_open",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "A one-time link (60 s) to /pc/{id}/dsh/ on GoProxy's DSH gateway: the host of this request at settings.dshGatewayPort (default admin port + 1), its own origin, so the PC's pages never share one with the admin UI. 503 when the gateway is not running. Opening it gives a GoProxy cookie for that path (HttpOnly, SameSite=Strict, ends with the web login) and shows the PC's DSH web UI, reached over GoProxy's SSH connection; GoProxy signs in to DSH itself, so DSH's token never reaches the browser. When the web login's last password entry is over 10 minutes old the body must carry the admin password (401 {\"error\":\"password required\"} otherwise). Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The one-time link (a path on GoProxy's admin address).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    },
+                    "expiresIn": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The admin password is needed again"
+          },
+          "404": {
+            "description": "Unknown PC"
+          }
+        }
+      }
+    },
+    "/api/machines/{id}/dsh/login": {
+      "post": {
+        "summary": "DeepSeek Harness on a remote PC: login link",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_dsh_login",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "The login link of the PC's running dsh web UI, read from the PC now. It carries dsh's token (new at every start of the web UI); opening it signs the browser in for 30 days. When the web login's last password entry is over 10 minutes old the body must carry the admin password (401 {\"error\":\"password required\"} otherwise). Web login or operator token only; device tokens get 403.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The link; it holds a token: show it to the owner only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The admin password is needed again"
+          },
+          "404": {
+            "description": "Unknown PC"
+          },
+          "409": {
+            "description": "dsh is not installed or its web UI is not running; error says which"
           }
         }
       }
@@ -7795,6 +9595,10 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "whenIdle": {
+                    "type": "boolean",
+                    "description": "Wait while the action would interrupt open requests on the PC."
+                  },
                   "lan": {
                     "type": "boolean",
                     "description": "Listen on the local network instead of this PC only"
@@ -8024,6 +9828,10 @@
                         "error": {
                           "type": "string"
                         },
+                        "waiting": {
+                          "type": "boolean",
+                          "description": "The action waits for an idle PC; see POST."
+                        },
                         "lines": {
                           "type": "array",
                           "items": {
@@ -8053,6 +9861,94 @@
             }
           }
         }
+      },
+      "post": {
+        "summary": "Run or cancel a waiting PC job",
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post_api_machines_id_jobs_jobId",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "For a job that waits for an idle PC (waiting: true). now runs it at once and may interrupt open requests; cancel ends it without a change on the PC. Web login or operator token only.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "do"
+                ],
+                "properties": {
+                  "do": {
+                    "type": "string",
+                    "enum": [
+                      "now",
+                      "cancel"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "do is not now or cancel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The job does not wait (any more)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/machines/{id}/terminal-ticket": {
@@ -8067,7 +9963,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "Issues a one-time ticket (60 s, bound to this PC and the terminal size) for GET /api/machines/{id}/terminal. A web session whose admin password was entered more than 10 minutes ago must send password in the body; a wrong password counts toward the login lockout. The operator token needs no password. Device tokens get 403. The password is never logged or echoed.",
+        "description": "Issues a one-time ticket (60 s, bound to this PC and the terminal size) for GET /api/machines/{id}/terminal. With keep the shell goes on for 24 hours when the websocket goes away; terminal is the id of a kept one to go on with (terminals in the PC). A web session whose admin password was entered more than 10 minutes ago must send password in the body; a wrong password counts toward the login lockout. The operator token needs no password. Device tokens get 403. The password is never logged or echoed.",
         "parameters": [
           {
             "name": "id",
@@ -8100,6 +9996,14 @@
                     "minimum": 1,
                     "maximum": 200,
                     "default": 24
+                  },
+                  "keep": {
+                    "type": "boolean",
+                    "description": "Keep the shell when the websocket goes away"
+                  },
+                  "terminal": {
+                    "type": "string",
+                    "description": "A kept terminal to go on with"
                   }
                 }
               }
@@ -8210,7 +10114,7 @@
           "machines"
         ],
         "operationId": "get_api_machines_id_terminal",
-        "description": "Upgrades to a websocket and bridges it to a login shell on the PC. The one-time ticket from terminal-ticket in ?ticket= is the only credential, and it is spent by this request. Binary frames carry raw terminal bytes both ways. Text frames carry JSON {\"type\":\"resize\",\"cols\":N,\"rows\":N} from the browser. The server closes with 1000 when the shell exits, 4001 after 30 minutes idle, 4002 when 4 terminals are already open, 4003 when the PC's host key changed, 4004 when SSH failed. Origin must be the admin listener's own host. The activity log gets Terminal opened and Terminal closed entries; keystrokes and output are never stored.",
+        "description": "Upgrades to a websocket and bridges it to a login shell on the PC. The one-time ticket from terminal-ticket in ?ticket= is the only credential, and it is spent by this request. Binary frames carry raw terminal bytes both ways. Text frames carry JSON: {\"type\":\"resize\",\"cols\":N,\"rows\":N} and, for a kept shell, {\"type\":\"end\"} from the browser. A kept shell first sends {\"type\":\"terminal\",\"id\":\"…\",\"replay\":bool}; with replay the next binary frame is its last output, and the client must not send its terminal's answers to that frame. The server closes with 1000 when the shell ended, 4001 after 30 minutes idle, 4002 when 8 terminals are open or kept, 4003 when the PC's host key changed, 4004 when SSH failed, 4005 when the terminal was opened somewhere else, 4006 when the kept terminal has ended. Origin must be the admin listener's own host. The activity log gets Terminal opened and Terminal closed entries; keystrokes and output are never stored.",
         "parameters": [
           {
             "name": "id",
@@ -8344,6 +10248,10 @@
                   "headerTimeoutSec"
                 ],
                 "properties": {
+                  "whenIdle": {
+                    "type": "boolean",
+                    "description": "Wait while the action would interrupt open requests on the PC."
+                  },
                   "headerTimeoutSec": {
                     "type": "integer",
                     "nullable": true,
@@ -8515,6 +10423,10 @@
                       "type": "string"
                     }
                   },
+                  "whenIdle": {
+                    "type": "boolean",
+                    "description": "Wait while the action would interrupt open requests on the PC."
+                  },
                   "default": {
                     "type": "string"
                   }
@@ -8659,6 +10571,10 @@
                               "type": "string"
                             }
                           },
+                          "allMachines": {
+                            "type": "boolean",
+                            "description": "The key is for all PCs, PCs added later included."
+                          },
                           "createdAt": {
                             "type": "string"
                           },
@@ -8688,7 +10604,7 @@
       },
       "put": {
         "summary": "Switch the MCP server on or off",
-        "description": "Switching on needs the password. Switching off ends running MCP calls and takes back temporary SSH access.",
+        "description": "Switching on needs the password. Switching off ends running MCP calls and jobs and takes back temporary SSH access.",
         "tags": [
           "mcp"
         ],
@@ -8751,6 +10667,10 @@
                             "items": {
                               "type": "string"
                             }
+                          },
+                          "allMachines": {
+                            "type": "boolean",
+                            "description": "The key is for all PCs, PCs added later included."
                           },
                           "createdAt": {
                             "type": "string"
@@ -8818,6 +10738,10 @@
                     },
                     "description": "Remote PC ids this key may use (no duplicates)"
                   },
+                  "allMachines": {
+                    "type": "boolean",
+                    "description": "Every Remote PC there is at the time of a call, PCs added later included; machines stays empty. Not together with a non-empty machines list (400)."
+                  },
                   "password": {
                     "type": "string",
                     "description": "Admin password. Needed when the web login's last password entry is older than 10 minutes (the operator token needs none)."
@@ -8849,6 +10773,9 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "allMachines": {
+                      "type": "boolean"
                     },
                     "key": {
                       "type": "string",
@@ -8910,6 +10837,10 @@
                       "type": "string"
                     }
                   },
+                  "allMachines": {
+                    "type": "boolean",
+                    "description": "true: the key is for all PCs, PCs added later included (needs the password re-check; machines empty or left out). false: back to a list (machines, or no PC when left out); running calls end and SSH access is revoked on every PC the new list leaves out. A non-empty machines list on an all-PCs key without allMachines false is refused (400)."
+                  },
                   "password": {
                     "type": "string",
                     "description": "Admin password. Needed when the web login's last password entry is older than 10 minutes (the operator token needs none)."
@@ -8938,6 +10869,9 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "allMachines": {
+                      "type": "boolean"
                     }
                   }
                 }
@@ -9009,8 +10943,8 @@
       },
       {
         "type": "account.state",
-        "payload": "{type, time, accountId, state, prevState}",
-        "when": "An account changed state (ok, rate-limited, invalid, ...)"
+        "payload": "{type, time, accountId, state, prevState, until?, message?}",
+        "when": "An account changed state (ok, rate-limited, invalid, ...). until is there only when the return time is known"
       },
       {
         "type": "route.changed",
@@ -9041,6 +10975,46 @@
         "type": "cache.blocked",
         "payload": "{type, time, accountId, state: blocked, message}",
         "when": "The cache guard stopped a session"
+      },
+      {
+        "type": "opencode.signin.pending",
+        "payload": "{type, time, userCode, ip}",
+        "when": "An opencode device sign-in started and waits for approval. Web sessions and the operator token only; device tokens never receive it"
+      },
+      {
+        "type": "machine.updated",
+        "payload": "{type, time, machineId}",
+        "when": "A Remote PC action or status check finished"
+      },
+      {
+        "type": "machine.job",
+        "payload": "{type, time, machineId, jobId, done?, ok?}",
+        "when": "Each output line of a Remote PC job and once when it ends (done, ok); the output lines themselves are not sent, fetch GET /api/machines/{id}/jobs/{jobId}"
+      },
+      {
+        "type": "request.active",
+        "payload": "{type, time, active: ActiveRequest}",
+        "when": "An open request starts, changes phase (paused_peak/quota_wait/uploading/waiting_first_token/streaming) or ends (phase done); matches GET /api/requests/active"
+      },
+      {
+        "type": "session.waiting",
+        "payload": "{type, time, sessionId, message}",
+        "when": "A session starts waiting for peak hours; after settings.push.waitMinutes a notification is recorded"
+      },
+      {
+        "type": "machine.alert",
+        "payload": "{type, time, machineId, title, message, severity}",
+        "when": "The automatic Remote PC check raises an alert: offline for longer than settings.machineAlertMinutes, disk almost full, or DeepSeek Harness failed. message starts with the PC's name"
+      },
+      {
+        "type": "backup.failed",
+        "payload": "{type, time, message, severity}",
+        "when": "The nightly backup did not work (message says why); once until one works again"
+      },
+      {
+        "type": "notification",
+        "payload": "{type, time, title, message, severity, accountId?, machineId?, sessionId?}",
+        "when": "A new notification entry was added (also in GET /api/events/history)"
       }
     ]
   }

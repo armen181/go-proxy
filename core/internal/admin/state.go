@@ -2,6 +2,10 @@ package admin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"math"
 	"net/http"
 	"time"
 
@@ -10,12 +14,44 @@ import (
 	"github.com/goproxy/goproxy-core/internal/quota"
 	"github.com/goproxy/goproxy-core/internal/store"
 	"github.com/goproxy/goproxy-core/internal/upstream"
+	"github.com/goproxy/goproxy-core/internal/usagepool"
 )
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	showKeys := r.URL.Query().Get("showKeys") == "1"
+	if showKeys && !s.requireKeyAccess(w, r) {
+		return
+	}
 	state := s.buildState(showKeys)
-	writeJSON(w, http.StatusOK, state)
+	if showKeys { // never cache a response with raw keys
+		writeJSON(w, http.StatusOK, state)
+		return
+	}
+	// ETag over the snapshot without its timestamp: repeated /api/state polls
+	// while nothing changed can answer 304 instead of re-sending catalogs and
+	// the request history.
+	stamp := state["time"]
+	delete(state, "time")
+	hashInput, err := json.Marshal(state)
+	state["time"] = stamp
+	if err == nil {
+		sum := sha256.Sum256(hashInput)
+		etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, no-cache")
+		if inm := r.Header.Get("If-None-Match"); inm != "" && inm == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		writeJSON(w, http.StatusOK, state)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 // PriceView is the admin wire shape of one model's price row (Section 12 of
@@ -36,6 +72,129 @@ type AccountVPNView struct {
 	OVPNSet bool `json:"ovpnSet,omitempty"`
 	HasOVPN bool `json:"hasOvpn,omitempty"`
 	AuthSet bool `json:"authSet,omitempty"`
+}
+
+// QuotaWindowView is one normalized usage window for phone clients: the
+// browser UI used to derive these shapes from quota + control windows in
+// JavaScript; the server now ships them ready to render.
+type QuotaWindowView struct {
+	Name        string  `json:"name"`
+	Label       string  `json:"label"`
+	Unit        string  `json:"unit"` // "usd", "credits" or "percent"
+	Percent     float64 `json:"percent"`
+	Used        float64 `json:"used"`
+	Limit       float64 `json:"limit"`
+	ResetsAt    string  `json:"resetsAt,omitempty"`
+	Known       bool    `json:"known"`
+	Status      string  `json:"status,omitempty"`
+	FullAt      string  `json:"fullAt,omitempty"`
+	RatePerHour float64 `json:"ratePerHour,omitempty"`
+	// GoProxyCredits and GoProxyListUSD are GoProxy's own count of the
+	// window's requests (Open-Design only): plan credits, and the list price
+	// they stand for.
+	GoProxyCredits float64 `json:"goproxyCredits,omitempty"`
+	GoProxyListUSD float64 `json:"goproxyListUsd,omitempty"`
+}
+
+func windowLabel(name string) string {
+	switch name {
+	case "rolling":
+		return "5-hour"
+	case "weekly":
+		return "Weekly"
+	default:
+		return "Monthly"
+	}
+}
+
+func windowAllowance(name string) float64 {
+	switch name {
+	case "rolling":
+		return 12
+	case "weekly":
+		return 30
+	default:
+		return 60
+	}
+}
+
+func rfc3339OrEmpty(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// accountWindows normalizes an account's quota windows for API clients
+// (same rules as the web UI): Open-Design shows control-plane credits for its
+// 5-hour and 7-day windows when available, others percent + derived dollars.
+func accountWindows(a accounts.Account) []QuotaWindowView {
+	names := []string{"rolling", "weekly", "monthly"}
+	if a.Provider == config.ProviderOpenDesign {
+		names = []string{"rolling", "weekly"}
+	}
+	var ctl []quota.ControlWindow
+	if a.Quota.Control != nil {
+		ctl = a.Quota.Control.Windows
+	}
+	out := make([]QuotaWindowView, 0, len(names))
+	for _, name := range names {
+		win := a.Quota.Window(quota.WindowName(name))
+		v := QuotaWindowView{
+			Name: name, Label: windowLabel(name), Unit: "usd",
+			Percent: win.Percent, ResetsAt: rfc3339OrEmpty(win.ResetsAt), Status: win.Status,
+		}
+		if a.Provider == config.ProviderOpenDesign {
+			want := 604800
+			if name == "rolling" {
+				want = 18000
+			}
+			var cw *quota.ControlWindow
+			for i := range ctl {
+				if ctl[i].DurationSeconds == want {
+					cw = &ctl[i]
+					break
+				}
+			}
+			if cw != nil && cw.LimitCredits > 0 {
+				v.Unit = "credits"
+				v.Used = cw.UsedCredits
+				v.Limit = cw.LimitCredits
+				v.Percent = cw.Percent
+				v.ResetsAt = rfc3339OrEmpty(cw.ResetsAt)
+				v.Known = true
+			} else {
+				v.Unit = "percent"
+				v.Known = cw != nil || !win.ResetsAt.IsZero() || v.Percent > 0
+			}
+		} else {
+			allow := win.Allowance
+			if allow <= 0 {
+				allow = windowAllowance(name)
+			}
+			v.Limit = allow
+			v.Used = allow * v.Percent / 100
+			v.Known = !win.ResetsAt.IsZero() || v.Percent > 0
+		}
+		slot := usagepool.Rolling
+		switch name {
+		case "weekly":
+			slot = usagepool.Weekly
+		case "monthly":
+			slot = usagepool.Monthly
+		}
+		if v.Known && v.ResetsAt != "" {
+			if t, err := time.Parse(time.RFC3339, v.ResetsAt); err == nil {
+				fc := usagepool.ForecastWindow(v.Percent, slot, t, time.Now())
+				if fc.OK {
+					v.FullAt = fc.FullAt.UTC().Format(time.RFC3339)
+				}
+				v.RatePerHour = math.Round(fc.RatePerHour*10) / 10
+			}
+		}
+		out = append(out, v)
+	}
+	return out
 }
 
 // AccountView is the JSON shape for one account in every admin API response.
@@ -78,6 +237,12 @@ type AccountView struct {
 	// QuotaAdvisory is true when Quota is a display-only control-plane
 	// reading (Open-Design). Such a reading never drives routing.
 	QuotaAdvisory bool `json:"quotaAdvisory,omitempty"`
+	// Windows is the normalized usage windows for clients (5-hour, weekly,
+	// monthly; Open-Design credits where available). Always present.
+	Windows []QuotaWindowView `json:"windows"`
+	// Health5m is the last-5-minutes health of this account (requests,
+	// failures, speed, first token, level). Always present.
+	Health5m *HealthView `json:"health5m,omitempty"`
 }
 
 // accountView renders an account for admin responses. The raw key is included
@@ -98,8 +263,10 @@ func (s *Server) accountView(a accounts.Account, showKeys bool) AccountView {
 		LastChecked:    a.LastChecked,
 		NoApiAccess:    a.NoApiAccess,
 		QuotaAdvisory:  a.QuotaAdvisory || a.Quota.Advisory,
+		Windows:        accountWindows(a),
 	}
 	if a.Provider == config.ProviderOpenDesign {
+		s.odCounts.attach(a.ID, v.Windows)
 		controlKey := a.ControlKey
 		source := ""
 		if controlKey != "" {
@@ -160,6 +327,24 @@ func (s *Server) attachLocalUsage(views []AccountView) {
 	}
 }
 
+// stateRecent and stateRecentMax are how many of the newest request-log
+// records one state snapshot reads: the request list takes the first 50, and
+// the health block the last 5 minutes. Only when the first read does not
+// reach back 5 minutes is the longer one made.
+const (
+	stateRecent    = 200
+	stateRecentMax = 1000
+)
+
+// warnings are the start's and the current ones, never nil.
+func (s *Server) warnings() []string {
+	out := append([]string{}, s.opts.Warnings...)
+	if s.opts.LiveWarnings != nil {
+		out = append(out, s.opts.LiveWarnings()...)
+	}
+	return out
+}
+
 // buildState assembles the full snapshot (Section 5.6 GET /api/state).
 //
 // It never waits on the network: catalogs are read from their caches, and a
@@ -168,51 +353,73 @@ func (s *Server) attachLocalUsage(views []AccountView) {
 func (s *Server) buildState(showKeys bool) map[string]any {
 	cfg := s.opts.Live.Get()
 	accts := s.opts.Registry.List()
+	s.refreshOpenDesignCounts(accts)
 	accView := make([]AccountView, 0, len(accts))
 	for _, a := range accts {
 		accView = append(accView, s.accountView(a, showKeys))
 	}
 	s.attachLocalUsage(accView)
+	now := time.Now().UTC()
+	recent := s.recentRequests(stateRecent)
+	if n := len(recent); n == stateRecent && !recent[n-1].Time.Before(now.Add(-healthWindow)) {
+		recent = s.recentRequests(stateRecentMax)
+	}
+	for i := range accView {
+		h := ComputeHealth(recent, accView[i].ID, now)
+		accView[i].Health5m = &h
+	}
+	totalHealth := ComputeHealth(recent, "", now)
+	reqList := recent
+	if len(reqList) > 50 {
+		reqList = reqList[:50]
+	}
 	rs := s.opts.Router.Snapshot()
-	warnings := append([]string{}, s.opts.Warnings...)
 	catalogStale := s.kickCatalogRefresh()
 	odModels, odFresh := s.openDesignCached()
 	if !odFresh {
 		catalogStale = true
 	}
 	state := map[string]any{
-		"warnings":   warnings,
+		"warnings":   s.warnings(),
 		"cacheGuard": s.cacheGuardState(cfg),
 		"sessions":   s.sessionsSummary(),
 		"version":    s.opts.Version,
 		"time":       time.Now().UTC(),
 		"settings": func() map[string]any {
 			m := map[string]any{
-				"proxyPort":            cfg.Settings.ProxyPort,
-				"proxyBind":            cfg.Settings.ProxyBind,
-				"adminBind":            cfg.Settings.AdminBind,
-				"adminPort":            cfg.Settings.AdminPort,
-				"switchThreshold":      cfg.Settings.SwitchThreshold,
-				"pollIntervalSec":      cfg.Settings.PollIntervalSec,
-				"machineCheckSec":      cfg.Settings.MachineCheckInterval(),
-				"autostart":            cfg.Settings.Autostart,
-				"notifications":        cfg.Settings.NotificationsEnabled(),
-				"proxyTokenSet":        cfg.Settings.ProxyToken != "",
-				"captureBodies":        cfg.Settings.CaptureBodies,
-				"captureResponses":     cfg.Settings.CaptureResponses,
-				"replayMaxBodiesMB":    cfg.Settings.ReplayMaxBodiesMB,
-				"bodiesRetentionHours": cfg.Settings.BodiesRetentionHours,
-				"redactEnabled":        cfg.Settings.RedactEnabled,
-				"redactPatterns":       cfg.Settings.RedactPatterns,
-				"redactReplacement":    cfg.Settings.RedactReplacement,
-				"shrinkImages":         cfg.Settings.ShrinkImages,
-				"adminUsername":        cfg.AdminAuthUsername(),
+				"proxyPort":             cfg.Settings.ProxyPort,
+				"proxyBind":             cfg.Settings.ProxyBind,
+				"adminBind":             cfg.Settings.AdminBind,
+				"adminPort":             cfg.Settings.AdminPort,
+				"switchThreshold":       cfg.Settings.SwitchThreshold,
+				"exactAccountOrder":     cfg.Settings.ExactAccountOrder,
+				"crossProviderFailover": cfg.Settings.CrossProviderFailoverOn(),
+				"pollIntervalSec":       cfg.Settings.PollIntervalSec,
+				"machineCheckSec":       cfg.Settings.MachineCheckInterval(),
+				"machineAlertMinutes":   machineAlertMinutes(cfg.Settings),
+				"quotaWaitHours":        int(cfg.Settings.QuotaWait() / time.Hour),
+				"autostart":             cfg.Settings.Autostart,
+				"notifications":         cfg.Settings.NotificationsEnabled(),
+				"proxyTokenSet":         cfg.Settings.ProxyToken != "",
+				"captureBodies":         cfg.Settings.CaptureBodies,
+				"captureResponses":      cfg.Settings.CaptureResponses,
+				"replayMaxBodiesMB":     cfg.Settings.ReplayMaxBodiesMB,
+				"bodiesRetentionHours":  cfg.Settings.BodiesRetentionHours,
+				"redactEnabled":         cfg.Settings.RedactEnabled,
+				"redactPatterns":        cfg.Settings.RedactPatterns,
+				"redactReplacement":     cfg.Settings.RedactReplacement,
+				"shrinkImages":          cfg.Settings.ShrinkImages,
+				"adminUsername":         cfg.AdminAuthUsername(),
+				"allowTailscale":        cfg.Settings.AllowTailscale,
+				"compactAtTokens":       cfg.Settings.CompactAtTokens,
+				"configEncrypted":       s.opts.ConfigEncrypted != nil && s.opts.ConfigEncrypted(),
 			}
 			if cfg.Settings.GlobalVPN != nil {
 				m["globalVpn"] = map[string]any{
 					"enabled":  cfg.Settings.GlobalVPN.Enabled,
 					"authUser": cfg.Settings.GlobalVPN.AuthUser,
 					"hasAuth":  cfg.Settings.GlobalVPN.AuthPass != "",
+					"country":  cfg.Settings.GlobalVPN.Country,
 				}
 			}
 			if cfg.Settings.VisionBridge != nil {
@@ -220,6 +427,9 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 			}
 			if cfg.Settings.ToolResultAging != nil {
 				m["toolResultAging"] = cfg.Settings.ToolResultAging
+			}
+			if cfg.Settings.Push != nil {
+				m["push"] = pushView(*cfg.Settings.Push)
 			}
 			// The resolved values: enabled, and the memory total (default 200).
 			m["lowWrite"] = map[string]any{
@@ -235,10 +445,15 @@ func (s *Server) buildState(showKeys bool) map[string]any {
 			"preferred": rs.Preferred,
 			"paused":    rs.Paused,
 			"threshold": rs.Threshold,
+			"next":      s.opts.Router.NextUnpinned(),
 		},
-		"groups":   rs.Groups,
-		"accounts": accView,
-		"requests": s.recentRequests(50),
+		"groups":        rs.Groups,
+		"quotaForecast": quotaForecast(accts, now),
+		"accounts":      accView,
+		"requests":      reqList,
+		// Last-5-minutes health over all accounts (the per-account blocks are
+		// on each account).
+		"health5m": totalHealth,
 		"models":   s.modelIDs(),
 		// Managed API users (no tokens). Empty list when user management is
 		// disabled.
@@ -307,6 +522,15 @@ func (s *Server) kickCatalogRefresh() bool {
 			defer cancel()
 			_, _ = s.opts.Client.GoDocs(ctx)
 		})
+	}
+	if c := s.opts.Command; c != nil && c.CatalogDue() {
+		if keys := enabledKeys(s.opts.Live.Get().Accounts, config.ProviderCommandCode); len(keys) > 0 {
+			s.refresh.start("commandcode", func() {
+				ctx, cancel := context.WithTimeout(context.Background(), backgroundRefreshTimeout)
+				defer cancel()
+				_ = c.RefreshCatalog(ctx, keys)
+			})
+		}
 	}
 	return !modelsFresh || !docsFresh
 }
@@ -606,4 +830,42 @@ func (s *Server) toolResultAgingSnapshot() map[string]any {
 		}
 	}
 	return snap
+}
+
+// quotaForecast computes, from the current readings, when each window is full
+// on every account that has it, and when no account can serve at all (the same
+// time on every window: any full window or a bench takes an account out). It is
+// shared by /api/state, the phone API and the DSH quota plugin so they agree.
+func quotaForecast(accts []accounts.Account, now time.Time) map[string]any {
+	var windows []usagepool.AccountWindows
+	for _, a := range accts {
+		if a.Enabled && !a.Invalid {
+			windows = append(windows, usagepool.Readings(a, now))
+		}
+	}
+	allOut, allOutUntil, out := usagepool.AllOutAt(windows, now)
+	m := usagepool.Pool(windows, now)
+	slots := map[string]any{}
+	for _, x := range []struct {
+		key  string
+		slot usagepool.Slot
+		m    usagepool.Meter
+	}{{"rolling", usagepool.Rolling, m.Rolling}, {"weekly", usagepool.Weekly, m.Weekly}, {"monthly", usagepool.Monthly, m.Monthly}} {
+		if !x.m.Present {
+			continue
+		}
+		e := map[string]any{"percent": x.m.Percent, "limited": x.m.Limited}
+		if !x.m.ResetsAt.IsZero() {
+			e["resetsAt"] = x.m.ResetsAt.UTC().Format(time.RFC3339)
+		}
+		if at, ok := usagepool.PoolFullAt(windows, x.slot, now); ok {
+			e["fullAt"] = at.UTC().Format(time.RFC3339)
+		}
+		if out {
+			e["allOutAt"] = allOut.UTC().Format(time.RFC3339)
+			e["allOutUntil"] = allOutUntil.UTC().Format(time.RFC3339)
+		}
+		slots[x.key] = e
+	}
+	return slots
 }

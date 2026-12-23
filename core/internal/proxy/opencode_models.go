@@ -12,6 +12,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/pricing"
 )
 
@@ -85,7 +86,9 @@ func (s *Server) OpencodeModels(ctx context.Context) []console.Model {
 func (s *Server) rebuildOpencodeModels(parent context.Context, done chan struct{}) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), opencodeModelsBuildTimeout)
 	defer cancel()
-	models, complete := s.buildOpencodeModels(ctx)
+	var models []console.Model
+	var complete bool
+	guard.Do("opencode model list", func() { models, complete = s.buildOpencodeModels(ctx) })
 
 	c := &s.ocModels
 	c.mu.Lock()
@@ -137,9 +140,9 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 				if cm.Output == 0 {
 					cm.Output = m.MaxOutput
 				}
-				if row, ok := prices[m.ID]; ok {
-					cm.InputUSD, cm.OutputUSD = row.In, row.Out
-					cm.CacheReadUSD, cm.CacheWriteUSD = row.CacheRead, row.CacheWrite
+				if p, ok := pricing.SheetFor(config.ProviderOpenCode, m.ID, prices); ok {
+					cm.InputUSD, cm.OutputUSD = p.In, p.Out
+					cm.CacheReadUSD, cm.CacheWriteUSD = p.CacheRead, p.CacheWrite
 				}
 				out = append(out, cm)
 			}
@@ -147,6 +150,9 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 	}
 
 	if s.opts.Command != nil {
+		if keys := s.commandKeys(); len(keys) > 0 && s.opts.Command.CatalogDue() {
+			_ = s.opts.Command.RefreshCatalog(ctx, keys) // logged there; the last list stays
+		}
 		for _, e := range s.opts.Command.CommandCatalog() {
 			name := e.Name
 			if name == "" {
@@ -183,10 +189,7 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 			complete = false
 			log.Printf("opencode models: open-design catalog unavailable (0 models)")
 		} else {
-			byKey := make(map[string]config.PriceRow, len(prices))
-			for id, row := range prices {
-				byKey[pricing.ModelKey(id)] = row
-			}
+			odPrice := pricing.OpenDesignPrices(prices)
 			for _, m := range models {
 				name := cmp.Or(m.Name, pricing.OpenDesignDisplayName(m.ID), m.ID)
 				f := config.FactsFor(config.ProviderOpenDesign, m.ID)
@@ -200,9 +203,9 @@ func (s *Server) buildOpencodeModels(ctx context.Context) (out []console.Model, 
 					Tools:     true,
 					Vision:    m.Vision || config.VisionCapable(config.ProviderOpenDesign, m.ID),
 				}
-				if row, ok := byKey[pricing.ModelKey(m.ID)]; ok {
-					cm.InputUSD, cm.OutputUSD = row.In, row.Out
-					cm.CacheReadUSD, cm.CacheWriteUSD = row.CacheRead, row.CacheWrite
+				if p, ok := odPrice(m.ID); ok {
+					cm.InputUSD, cm.OutputUSD = p.In, p.Out
+					cm.CacheReadUSD, cm.CacheWriteUSD = p.CacheRead, p.CacheWrite
 				}
 				out = append(out, cm)
 			}

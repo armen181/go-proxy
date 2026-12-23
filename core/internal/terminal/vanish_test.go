@@ -33,7 +33,7 @@ func TestTerminalEndsWhenPCVanishes(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		_ = m.Serve(context.Background(), ws, client, 80, 24, Hooks{})
+		_ = serve(context.Background(), m, ws, client, Hooks{})
 		close(served)
 	}))
 	t.Cleanup(srv.Close)

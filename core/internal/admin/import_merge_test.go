@@ -16,7 +16,7 @@ func TestImportRoundTripPreservesSecretsUsersGroups(t *testing.T) {
 	srv, _ := buildAdminWithUsers(t)
 	live := srv.opts.Live
 	if _, err := live.Update(func(c *config.Config) error {
-		c.Settings.ProxyToken = "tok-test-rt"
+		c.Settings.ProxyToken = "tok-test-rt-1234567890"
 		c.Settings.GlobalVPN = &config.GlobalVPNConfig{Enabled: true, AuthUser: "svc-user", AuthPass: "svc-pass-rt"}
 		c.Accounts = []config.Account{{
 			ID: "acct-1", Name: "Work", Key: "sk-test-rt", Enabled: true, Provider: config.ProviderOpenCode,
@@ -36,7 +36,7 @@ func TestImportRoundTripPreservesSecretsUsersGroups(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("export: %d %s", resp.StatusCode, exported)
 	}
-	if strings.Contains(exported, "tok-test-rt") || strings.Contains(exported, "svc-pass-rt") {
+	if strings.Contains(exported, "tok-test-rt-1234567890") || strings.Contains(exported, "svc-pass-rt") {
 		t.Fatalf("export leaked a secret: %s", exported)
 	}
 	resp2 := rawPost(t, ts.URL+"/api/import/config", testToken, exported)
@@ -45,7 +45,7 @@ func TestImportRoundTripPreservesSecretsUsersGroups(t *testing.T) {
 		t.Fatalf("import: %d %s", resp2.StatusCode, body2)
 	}
 	got := live.Get()
-	if got.Settings.ProxyToken != "tok-test-rt" {
+	if got.Settings.ProxyToken != "tok-test-rt-1234567890" {
 		t.Fatalf("proxy token lost on import: %q", got.Settings.ProxyToken)
 	}
 	if got.Settings.GlobalVPN == nil || got.Settings.GlobalVPN.AuthPass != "svc-pass-rt" {

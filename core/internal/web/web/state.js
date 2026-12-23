@@ -45,6 +45,9 @@
 
   // --- core reachability ---
   state.markUnreachable = function () {
+    // Once is enough: the pages are drawn again, and what they fetch then
+    // fails, too.
+    if (!state.live) return;
     state.live = false;
     emit('full');
   };
@@ -102,6 +105,22 @@
   // notify toasts (throttled) — wired in by app.js so state.js stays UI-free.
   state.toast = function () {};
 
+  // accountLabel resolves an account id to its display name for toasts.
+  function accountLabel(id) {
+    var list = (state.data && state.data.accounts) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) return list[i].name || id || '?';
+    }
+    return id || '?';
+  }
+
+  // nextText is the "next: HH:MM" part of an account toast ('' when the
+  // return time is not known).
+  function nextText(ev) {
+    var at = /until (\S+)/.exec((ev && ev.message) || '');
+    return FMT.clock(ev && ev.until) || FMT.clock(at && at[1]);
+  }
+
   function onEvent(type, raw) {
     var ev;
     try { ev = JSON.parse(raw); } catch (e) { ev = null; }
@@ -131,6 +150,12 @@
         // approve view re-renders itself from the hook.
         if (ev) state.onSignin(ev);
         break;
+      case 'request.active':
+        if (state.onActive) state.onActive(ev);
+        break;
+      case 'notification':
+        if (state.onNotification) state.onNotification(ev);
+        break;
       case 'request.done':
         if (ev && ev.request) {
           var recs = (state.data && state.data.requests) || [];
@@ -150,11 +175,18 @@
         scheduleRefresh('full');
         break;
       case 'account.state':
-        // Toast on rate-limited / invalid transitions (avoid spamming:
-        // only when the state actually changes).
+        // Info toast on rate-limited / invalid transitions (avoid spamming:
+        // only when the state actually changes). Errors are reserved for
+        // all.limited, when nothing can serve.
         if (ev && ev.state && ev.state !== ev.prevState &&
             (ev.state === 'rate-limited' || ev.state === 'invalid')) {
-          state.toast('GoProxy: account limited — ' + (ev.accountId || '?'), 'error');
+          var name = accountLabel(ev.accountId);
+          if (ev.state === 'invalid') {
+            state.toast(name + ': account key rejected', 'info');
+          } else {
+            var next = nextText(ev);
+            state.toast(name + ' limited' + (next ? ' \u00b7 next: ' + next : ''), 'info');
+          }
         }
         scheduleRefresh('live');
         break;
@@ -187,12 +219,13 @@
       // A dead session token makes /api/events 401 forever and the native
       // EventSource just keeps retrying silently. After a few consecutive
       // failures, probe the session: invalid → surface the login screen
-      // (onUnauthorized); core unreachable → keep the reconnecting pill.
+      // (onUnauthorized); core unreachable → say so in the top bar.
       failures++;
       if (failures >= 3) {
         failures = 0;
         api.probeSession().then(function (r) {
-          if (!r.valid && !r.unreachable) api.onUnauthorized();
+          if (r.unreachable) api.onUnreachable();
+          else if (!r.valid) api.onUnauthorized();
         });
       }
     });
@@ -206,6 +239,18 @@
       state.eventSource = null;
     }
   };
+
+  // A browser opens at most 6 connections to GoProxy, and the event stream of
+  // every open tab takes one: six tabs would leave none for anything else. A tab
+  // that nobody has looked at for a minute gives its stream back and reads
+  // everything again when it is shown.
+  state.hiddenAfter = 60000;
+  var hiddenTimer = null;
+  document.addEventListener('visibilitychange', function () {
+    clearTimeout(hiddenTimer);
+    if (document.hidden) hiddenTimer = setTimeout(state.disconnect, state.hiddenAfter);
+    else if (!state.eventSource && api.getSession()) state.connect();
+  });
 
   // --- helpers for views ---
   state.accountById = function (id) {
@@ -225,41 +270,12 @@
     return null;
   };
 
-  // groupsForModel: the provider groups whose model allow-list permits a
-  // model (normalized match; unrestricted groups always match).
-  state.groupsForModel = function (model) {
-    var groups = (state.data && state.data.groups) || [];
-    var norm = normalizeModel(model);
-    return groups.filter(function (g) {
-      if (!g.models || !g.models.length) return true;
-      return g.models.some(function (m) { return normalizeModel(m) === norm; });
-    });
-  };
-
   state.userById = function (id) {
     var users = (state.data && state.data.users) || [];
     for (var i = 0; i < users.length; i++) {
       if (users[i].id === id) return users[i];
     }
     return null;
-  };
-
-  // priceFor(model): the price row for a model id. For Command Code slugs
-  // the GOAT catalog entry wins; otherwise the docs catalog's first tier,
-  // then the flat price table.
-  state.priceFor = function (model) {
-    var d = state.data;
-    if (!d) return null;
-    var target = normalizeModel(model);
-    var i;
-    if (d.commandCatalog) {
-      for (i = 0; i < d.commandCatalog.length; i++) {
-        if (normalizeModel(d.commandCatalog[i].slug) === target) return d.commandCatalog[i];
-      }
-    }
-    var mc = d.modelCatalog || {};
-    if (mc[model] && mc[model].tiers && mc[model].tiers.length) return mc[model].tiers[0];
-    return (d.prices && d.prices[model]) || null;
   };
 
   // bareModel: strips the vendor prefix (after the last "/").
@@ -279,18 +295,17 @@
     return account.quota[name];
   };
 
-  // routingSummary(state) → the routing summary line (same wording as the
-  // Flutter app): "Routes all un-pinned models (global order)" / "Pinned:
-  // … · default: global order".
+  // routingSummary says in one line what the Routing page is set to.
   state.routingSummary = function (d) {
     d = d || state.data;
     if (!d || !d.routing) return '';
     var r = d.routing;
-    var rules = (r.rules || []).filter(function (x) { return x.model && x.model !== '*'; });
-    if (!rules.length) return 'Routes all un-pinned models (global order)';
-    var names = rules.map(function (x) { return bareModel(x.model); }).join(', ');
-    var def = (r.preferred && state.accountById(r.preferred)) ? state.accountById(r.preferred).name : 'global order';
-    return 'Pinned: ' + names + ' \u00b7 default: ' + def;
+    var first = r.preferred && state.accountById(r.preferred);
+    var text = first ? first.name + ' is used first' : 'Your order decides';
+    var names = (r.rules || []).filter(function (x) { return x.model !== '*'; }).map(function (x) { return bareModel(x.model); });
+    if ((r.rules || []).some(function (x) { return x.model === '*'; })) names.push('all other models');
+    if (!names.length) return text;
+    return text + ', with exceptions for ' + names.slice(0, 3).join(', ') + (names.length > 3 ? ' and ' + (names.length - 3) + ' more' : '');
   };
 
   // --- per-account VPN helpers (T6) ---

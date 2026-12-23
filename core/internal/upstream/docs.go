@@ -21,12 +21,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// DocsURL is the public opencode Go docs page (a var so tests can point it at
+// docsURL is the public opencode Go docs page (a var so tests can point it at
 // an httptest server).
-var DocsURL = "https://opencode.ai/docs/go"
+var docsURL atomic.Pointer[string]
+
+func init() {
+	u := "https://opencode.ai/docs/go"
+	docsURL.Store(&u)
+}
+
+// SetDocsURL points the docs fetch somewhere else (tests). Safe while a
+// background refresh reads it.
+func SetDocsURL(u string) { docsURL.Store(&u) }
+
+// DocsURL is the address the docs page is fetched from.
+func DocsURL() string { return *docsURL.Load() }
 
 // PriceTier is one pricing row for a model (per-1M-token USD). A model with a
 // parenthetical suffix in the docs (e.g. "Peak", "≤ 272K tokens") gets one
@@ -52,6 +65,7 @@ type ModelInfo struct {
 
 // GoDocs is the parsed catalog: model id → info, in no particular order.
 type GoDocs struct {
+	from      string               // the address it was fetched from
 	FetchedAt time.Time            `json:"fetchedAt"`
 	Models    map[string]ModelInfo `json:"models"`
 }
@@ -141,7 +155,8 @@ func PeekGoDocs() (*GoDocs, bool) {
 // fetchGoDocs fetches and parses the docs page. Fetches are rate-limited to
 // one in-flight request (a concurrent refresh waits on the in-flight one).
 func fetchGoDocs(ctx context.Context) (*GoDocs, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, DocsURL, nil)
+	from := DocsURL()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, from, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -163,11 +178,13 @@ func fetchGoDocs(ctx context.Context) (*GoDocs, error) {
 		return nil, err
 	}
 	docs.FetchedAt = time.Now()
+	docs.from = from
 	return docs, nil
 }
 
 // docsFlight is one in-progress docs fetch that concurrent callers join.
 type docsFlight struct {
+	from string // the address asked
 	done chan struct{}
 	docs *GoDocs
 	err  error
@@ -223,7 +240,8 @@ func refreshGoDocs(ctx context.Context) (*GoDocs, error) {
 	}
 
 	sfMu.Lock()
-	if f := sfFlight; f != nil {
+	from := DocsURL()
+	if f := sfFlight; f != nil && f.from == from {
 		sfMu.Unlock()
 		select {
 		case <-f.done:
@@ -238,7 +256,7 @@ func refreshGoDocs(ctx context.Context) (*GoDocs, error) {
 		}
 		return nil, f.err
 	}
-	f := &docsFlight{done: make(chan struct{})}
+	f := &docsFlight{done: make(chan struct{}), from: from}
 	sfFlight = f
 	sfMu.Unlock()
 
@@ -253,7 +271,9 @@ func refreshGoDocs(ctx context.Context) (*GoDocs, error) {
 	}
 	f.docs, f.err = docs, err
 	sfMu.Lock()
-	sfFlight = nil
+	if sfFlight == f {
+		sfFlight = nil
+	}
 	sfMu.Unlock()
 	close(f.done)
 
@@ -266,9 +286,13 @@ func refreshGoDocs(ctx context.Context) (*GoDocs, error) {
 	return nil, err
 }
 
+// The result of a fetch from an address that is no longer in use is dropped.
 func setGoDocsCache(docs *GoDocs) {
 	docsMu.Lock()
 	defer docsMu.Unlock()
+	if docs.from != DocsURL() {
+		return
+	}
 	docsData = docs
 	docsAt = time.Now()
 	docsFailUntil = time.Time{}

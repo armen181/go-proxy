@@ -41,6 +41,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/jsonx"
 )
 
 const (
@@ -56,6 +57,13 @@ const (
 	// did not request an explicit max output size (agentic coding turns can
 	// produce long outputs + thinking traces).
 	defaultOutputReserve = 16384
+	// minOutputReserve is the most that is held back for the reply before
+	// history is dropped. A client may allow far longer replies (DSH: 384000
+	// tokens); then fitMaxOutput lowers that limit instead.
+	minOutputReserve = 32_000
+	// taskShare is the part of the budget (1/n) the user's task may take to
+	// stay when the history after it is dropped.
+	taskShare = 8
 	// contextSafetyMargin is extra headroom below the hard window so
 	// estimator-vs-upstream-tokenizer drift cannot push a truncated request
 	// back over the limit.
@@ -198,9 +206,20 @@ func cacheStableKeepFrom(unitTokens []int, minKeepFrom, chunk int) int {
 	return last
 }
 
-// outputReserve reads the client's requested completion budget from the
-// body (chat: max_tokens/max_completion_tokens, responses:
-// max_output_tokens), clamped to [1024, limit/2]; default when absent.
+// fitMaxOutput lowers the reply limit of a request to what the window has left
+// after a prompt of est tokens. Providers refuse a request whose prompt and
+// reply limit together are longer than the window.
+func fitMaxOutput(body []byte, f config.Facts, est int) []byte {
+	if est <= 0 || contextLimitOf(f) <= 0 {
+		return body
+	}
+	return clampMaxOutput(body, max(max(f.ContextWindow, f.InputLimit)-contextSafetyMargin-est, 1024))
+}
+
+// outputReserve is what is held back for the reply: the limit the client set
+// in the body (chat: max_tokens/max_completion_tokens, responses:
+// max_output_tokens) within [1024, minOutputReserve] and at most limit/2;
+// default when absent.
 func outputReserve(doc map[string]any, limit int) int {
 	reserve := 0
 	for _, k := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
@@ -212,9 +231,7 @@ func outputReserve(doc map[string]any, limit int) int {
 	if reserve <= 0 {
 		reserve = defaultOutputReserve
 	}
-	if reserve < 1024 {
-		reserve = 1024
-	}
+	reserve = min(max(reserve, 1024), minOutputReserve)
 	if cap := limit / 2; cap > 0 && reserve > cap {
 		reserve = cap
 	}
@@ -380,20 +397,57 @@ func groupChatUnits(msgs []any) (pinned []any, units []chatUnit) {
 	return pinned, units
 }
 
+// taskUnits counts the leading units that are the user's task: what the user
+// wrote before the first answer. They stay when the history after them is
+// dropped, unless they need more than room tokens. The newest unit is never
+// counted.
+func taskUnits(n int, unit func(int) (first any, items, tokens int), room int) int {
+	k := 0
+	for ; k < n-1; k++ {
+		first, items, tokens := unit(k)
+		m, _ := first.(map[string]any)
+		if items != 1 || strAny(m["role"]) != "user" || tokens > room {
+			break
+		}
+		room -= tokens
+	}
+	return k
+}
+
+// taskRoom is how many tokens the task may take: a part of the budget, and only
+// what the fixed parts and the newest unit leave.
+func taskRoom(rawBudget, fixed, newest int) int {
+	const note = 200 // the note about the dropped messages
+	return min(rawBudget/taskShare, rawBudget-fixed-newest-note)
+}
+
 // enforceChatContextLimitFacts is enforceChatContextLimit with the model's
 // facts already resolved for the provider that will serve the request.
 func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]byte, *contextTruncation, *contextOverflow) {
+	b, t, o, _ := enforceChatContextLimitFactsRatio(body, model, f, 1)
+	return b, t, o
+}
+
+// enforceChatContextLimitFactsRatio applies ratio (actual/raw token estimate,
+// with safety margin) to the budget and also returns the raw estimate of the
+// body that would be forwarded, so the caller can keep learning the ratio
+// from the upstream's prompt_tokens.
+func enforceChatContextLimitFactsRatio(body []byte, model string, f config.Facts, ratio float64) ([]byte, *contextTruncation, *contextOverflow, int) {
+	if ratio <= 0 {
+		ratio = 1
+	}
+	scale := func(n int) int { return int(float64(n) * ratio) }
 	limit := contextLimitOf(f)
 	if limit <= 0 {
-		return body, nil, nil
+		return body, nil, nil, 0
 	}
 	env, err := parseEnvelope(body)
 	if err != nil {
-		return body, nil, nil
+		return body, nil, nil, 0
 	}
 	rawMsgs, err := chatMessagesOf(env)
 	if err != nil || len(rawMsgs) == 0 {
-		return body, nil, nil
+		return body, nil, nil, 0
 	}
 	// Only the messages are decoded in full; the other top-level values the
 	// estimate reads (tools, output caps) are decoded alone and the rest of
@@ -401,7 +455,7 @@ func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]
 	raw := make([]any, len(rawMsgs))
 	for i, m := range rawMsgs {
 		if json.Unmarshal(m, &raw[i]) != nil {
-			return body, nil, nil
+			return body, nil, nil, 0
 		}
 	}
 	doc := map[string]any{}
@@ -439,14 +493,24 @@ func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]
 		estTotal += u.tokens
 	}
 	budget := contextBudget(limit, outputReserve(doc, limit))
-	if estTotal <= budget {
-		return body, nil, nil
+	rawBudget := int(float64(budget) / ratio)
+	if estTotal <= rawBudget {
+		return body, nil, nil, estTotal
 	}
 	if len(units) == 0 {
 		// Pinned system/developer messages (and tools) alone exceed the
 		// budget: there is no history to drop.
-		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+		return nil, nil, &contextOverflow{Model: model, Estimated: scale(estTotal), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
+
+	task := taskUnits(len(units), func(i int) (any, int, int) { return units[i].msgs[0], len(units[i].msgs), units[i].tokens },
+		taskRoom(rawBudget, pinnedTokens+toolsTokens+8, units[len(units)-1].tokens))
+	pinned = append([]any{}, pinned...)
+	for _, u := range units[:task] {
+		pinned = append(pinned, u.msgs...)
+		pinnedTokens += u.tokens
+	}
+	units = units[task:]
 
 	// Suffix-keep from the newest turn backwards; the newest turn is
 	// unconditional (dropping the user's current question to keep older
@@ -462,13 +526,13 @@ func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]
 	if len(units) > 0 {
 		keptTokens = units[len(units)-1].tokens
 	}
-	if len(units) > 0 && pinnedTokens+toolsTokens+8+keptTokens+noteCost(countMsgs(units[:len(units)-1])) > budget {
+	if len(units) > 0 && pinnedTokens+toolsTokens+8+keptTokens+noteCost(countMsgs(units[:len(units)-1])) > rawBudget {
 		// Even system + newest turn alone does not fit.
-		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+		return nil, nil, &contextOverflow{Model: model, Estimated: scale(estTotal), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
 	for keepFrom > 0 {
 		candidate := keptTokens + units[keepFrom-1].tokens
-		if pinnedTokens+toolsTokens+8+candidate+noteCost(countMsgs(units[:keepFrom-1])) > budget {
+		if pinnedTokens+toolsTokens+8+candidate+noteCost(countMsgs(units[:keepFrom-1])) > rawBudget {
 			break
 		}
 		keptTokens = candidate
@@ -479,7 +543,7 @@ func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]
 		for i, u := range units {
 			tok[i] = u.tokens
 		}
-		keepFrom = cacheStableKeepFrom(tok, keepFrom, budget/4)
+		keepFrom = cacheStableKeepFrom(tok, keepFrom, rawBudget/4)
 	}
 	droppedUnits := keepFrom // units[:keepFrom] are dropped
 	droppedMsgs := countMsgs(units[:keepFrom])
@@ -487,7 +551,7 @@ func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]
 		// Nothing droppable (e.g. only one unit and it fits with system —
 		// unreachable given the checks above, but never forward over
 		// budget silently).
-		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+		return nil, nil, &contextOverflow{Model: model, Estimated: scale(estTotal), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
 
 	out := make([]any, 0, len(pinned)+len(units)-keepFrom+2)
@@ -506,13 +570,13 @@ func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]
 	}
 	nb, err := encodeChatHistory(env, out, idx)
 	if err != nil {
-		return body, nil, nil
+		return body, nil, nil, 0
 	}
 	estAfter := toolsTokens + 8
 	for _, m := range out {
 		estAfter += estimateJSONTokens(m)
 	}
-	for estAfter > budget && keepFrom < len(units)-1 {
+	for estAfter > rawBudget && keepFrom < len(units)-1 {
 		keepFrom++
 		droppedUnits = keepFrom
 		out = make([]any, 0, len(pinned)+2)
@@ -534,16 +598,16 @@ func enforceChatContextLimitFacts(body []byte, model string, f config.Facts) ([]
 			estAfter += estimateJSONTokens(m)
 		}
 	}
-	if estAfter > budget {
-		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	if estAfter > rawBudget {
+		return nil, nil, &contextOverflow{Model: model, Estimated: scale(estTotal), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
 	keptMsgs = len(out) - len(pinned) - 1 // minus the inserted note
 	trunc := &contextTruncation{
 		Truncated: true, Model: model, Limit: limit, Budget: budget,
-		EstBefore: estTotal, EstAfter: estAfter,
+		EstBefore: scale(estTotal), EstAfter: scale(estAfter),
 		DroppedMsgs: droppedMsgs, KeptMsgs: keptMsgs, DroppedUnits: droppedUnits,
 	}
-	return nb, trunc, nil
+	return nb, trunc, nil, estAfter
 }
 
 func countMsgs(units []chatUnit) int {
@@ -659,7 +723,12 @@ func groupRespUnits(items []any) (pinned []any, units []respUnit) {
 				units = append(units, respUnit{items: []any{it}, tokens: estimateJSONTokens(it)})
 			}
 		default:
-			if _, hasRole := mm["role"]; hasRole {
+			if role, hasRole := mm["role"]; hasRole {
+				if len(pendingCalls) > 0 && strAny(role) == "assistant" {
+					// Text between a call and its result belongs to the turn.
+					pendingCalls = append(pendingCalls, it)
+					continue
+				}
 				flushCalls()
 				flushTool()
 				u := respUnit{items: append(append([]any{}, pendingReasoning...), it)}
@@ -698,13 +767,22 @@ func countRespItems(units []respUnit) int {
 // enforceResponsesContextLimitFacts is enforceResponsesContextLimit with the
 // model's facts already resolved for the serving provider.
 func enforceResponsesContextLimitFacts(body []byte, model string, f config.Facts) ([]byte, *contextTruncation, *contextOverflow) {
+	b, t, o, _ := enforceResponsesContextLimitFactsRatio(body, model, f, 1)
+	return b, t, o
+}
+
+func enforceResponsesContextLimitFactsRatio(body []byte, model string, f config.Facts, ratio float64) ([]byte, *contextTruncation, *contextOverflow, int) {
+	if ratio <= 0 {
+		ratio = 1
+	}
+	scale := func(n int) int { return int(float64(n) * ratio) }
 	limit := contextLimitOf(f)
 	if limit <= 0 {
-		return body, nil, nil
+		return body, nil, nil, 0
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return body, nil, nil
+		return body, nil, nil, 0
 	}
 	instrTokens := 0
 	if s, ok := doc["instructions"].(string); ok {
@@ -716,10 +794,11 @@ func enforceResponsesContextLimitFacts(body []byte, model string, f config.Facts
 		// requests either fit or are rejected as one oversized turn.
 		est := estimateTextTokens(string(body)) + perMessageOverhead
 		budget := contextBudget(limit, outputReserve(doc, limit))
-		if est <= budget {
-			return body, nil, nil
+		rawBudget := int(float64(budget) / ratio)
+		if est <= rawBudget {
+			return body, nil, nil, est
 		}
-		return nil, nil, &contextOverflow{Model: model, Estimated: est, Limit: limit, Budget: budget, SingleTurn: true}
+		return nil, nil, &contextOverflow{Model: model, Estimated: scale(est), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
 	toolsTokens := 0
 	if t, ok := doc["tools"].([]any); ok && len(t) > 0 {
@@ -737,13 +816,23 @@ func enforceResponsesContextLimitFacts(body []byte, model string, f config.Facts
 		estTotal += u.tokens
 	}
 	budget := contextBudget(limit, outputReserve(doc, limit))
-	if estTotal <= budget {
-		return body, nil, nil
+	rawBudget := int(float64(budget) / ratio)
+	if estTotal <= rawBudget {
+		return body, nil, nil, estTotal
 	}
 	if len(units) == 0 {
 		// Instructions and pinned items alone exceed the budget.
-		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+		return nil, nil, &contextOverflow{Model: model, Estimated: scale(estTotal), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
+
+	task := taskUnits(len(units), func(i int) (any, int, int) { return units[i].items[0], len(units[i].items), units[i].tokens },
+		taskRoom(rawBudget, instrTokens+pinnedTokens+toolsTokens+8, units[len(units)-1].tokens))
+	pinned = append([]any{}, pinned...)
+	for _, u := range units[:task] {
+		pinned = append(pinned, u.items...)
+		pinnedTokens += u.tokens
+	}
+	units = units[task:]
 
 	keepFrom := len(units) - 1
 	keptTokens := 0
@@ -756,12 +845,12 @@ func enforceResponsesContextLimitFacts(body []byte, model string, f config.Facts
 		}
 		return estimateJSONTokens(map[string]any{"role": "system", "content": truncationNote(model, limit, dropped)})
 	}
-	if instrTokens+pinnedTokens+toolsTokens+8+keptTokens+noteCost(countRespItems(units[:len(units)-1])) > budget {
-		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	if instrTokens+pinnedTokens+toolsTokens+8+keptTokens+noteCost(countRespItems(units[:len(units)-1])) > rawBudget {
+		return nil, nil, &contextOverflow{Model: model, Estimated: scale(estTotal), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
 	for keepFrom > 0 {
 		candidate := keptTokens + units[keepFrom-1].tokens
-		if instrTokens+pinnedTokens+toolsTokens+8+candidate+noteCost(countRespItems(units[:keepFrom-1])) > budget {
+		if instrTokens+pinnedTokens+toolsTokens+8+candidate+noteCost(countRespItems(units[:keepFrom-1])) > rawBudget {
 			break
 		}
 		keptTokens = candidate
@@ -772,11 +861,11 @@ func enforceResponsesContextLimitFacts(body []byte, model string, f config.Facts
 		for i, u := range units {
 			tok[i] = u.tokens
 		}
-		keepFrom = cacheStableKeepFrom(tok, keepFrom, budget/4)
+		keepFrom = cacheStableKeepFrom(tok, keepFrom, rawBudget/4)
 	}
 	droppedItems := countRespItems(units[:keepFrom])
 	if droppedItems == 0 {
-		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+		return nil, nil, &contextOverflow{Model: model, Estimated: scale(estTotal), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
 	out := make([]any, 0, len(pinned)+len(units)-keepFrom+1)
 	out = append(out, pinned...)
@@ -785,23 +874,23 @@ func enforceResponsesContextLimitFacts(body []byte, model string, f config.Facts
 		out = append(out, u.items...)
 	}
 	doc["input"] = out
-	nb, err := json.Marshal(doc)
+	nb, err := jsonx.Marshal(doc)
 	if err != nil {
-		return body, nil, nil
+		return body, nil, nil, 0
 	}
 	estAfter := instrTokens + toolsTokens + 8
 	for _, it := range out {
 		estAfter += estimateJSONTokens(it)
 	}
-	if estAfter > budget {
-		return nil, nil, &contextOverflow{Model: model, Estimated: estTotal, Limit: limit, Budget: budget, SingleTurn: true}
+	if estAfter > rawBudget {
+		return nil, nil, &contextOverflow{Model: model, Estimated: scale(estTotal), Limit: limit, Budget: budget, SingleTurn: true}, 0
 	}
 	trunc := &contextTruncation{
 		Truncated: true, Model: model, Limit: limit, Budget: budget,
-		EstBefore: estTotal, EstAfter: estAfter,
+		EstBefore: scale(estTotal), EstAfter: scale(estAfter),
 		DroppedMsgs: droppedItems, KeptMsgs: len(out) - len(pinned) - 1, DroppedUnits: keepFrom,
 	}
-	return nb, trunc, nil
+	return nb, trunc, nil, estAfter
 }
 
 // writeContextOverflow rejects an unsalvageable request with a 400 carrying
@@ -861,7 +950,7 @@ func encodeChatHistory(env *reqEnvelope, out []any, idx map[uintptr]json.RawMess
 				continue
 			}
 		}
-		b, err := json.Marshal(m)
+		b, err := jsonx.Marshal(m)
 		if err != nil {
 			return nil, err
 		}

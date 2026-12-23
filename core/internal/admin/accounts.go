@@ -47,7 +47,9 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.persistConfig(); err != nil {
-			s.log.Printf("admin: persist config: %v", err)
+			_ = s.opts.Registry.Delete(acct.ID)
+			s.saveFailed(w, err, "the account was not added")
+			return
 		}
 		s.publish(proxy.EventConfigChanged, acct.ID, "account created")
 		writeJSON(w, http.StatusCreated, s.accountView(*acct, showKeys))
@@ -126,30 +128,47 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := s.persistConfig(); err != nil {
-			s.log.Printf("admin: persist config: %v", err)
-		}
-		// Sync per-account VPN when VPN changed: prefer Docker factory, fallback to NetNS.
-		if vpnPatch != nil {
-			refs := make([]vpn.VPNAccountRef, 0, len(s.opts.Registry.List()))
-			for _, a := range s.opts.Registry.List() {
-				refs = append(refs, vpn.VPNAccountRef{
-					ID: a.ID, Name: a.Name, Provider: a.Provider,
-					VPN: a.VPN, Enabled: a.Enabled, State: string(a.State),
-				})
-			}
-			if s.opts.DockerVPN != nil {
-				_ = s.opts.DockerVPN.SyncAccounts(refs)
-			} else if s.opts.VPN != nil {
-				_ = s.opts.VPN.SyncAccounts(refs)
-			}
+		saveErr := s.persistConfig()
+		if vpnPatch != nil || body.Enabled != nil {
+			s.syncAccountVPNs()
 		}
 		s.publish(proxy.EventConfigChanged, acct.ID, "account updated")
+		if saveErr != nil {
+			s.saveFailed(w, saveErr, "the account was changed, but only until GoProxy restarts")
+			return
+		}
 		writeJSON(w, http.StatusOK, s.accountView(*acct, showKeys))
 	default:
 		w.Header().Set("Allow", "GET, POST, PUT")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// syncAccountVPNs passes the current accounts to the VPN manager. The list
+// applies at once; the tunnels follow in the background, which can take a
+// minute. Docker is preferred, NetNS is the fallback.
+func (s *Server) syncAccountVPNs() {
+	list := s.opts.Registry.List()
+	refs := make([]vpn.VPNAccountRef, 0, len(list))
+	for _, a := range list {
+		refs = append(refs, vpn.VPNAccountRef{
+			ID: a.ID, Name: a.Name, Provider: a.Provider,
+			VPN: a.VPN, Enabled: a.Enabled, State: string(a.State),
+		})
+	}
+	if d := s.opts.DockerVPN; d != nil {
+		d.SetAccounts(refs)
+		go func() { _ = d.Sync() }()
+	} else if s.opts.VPN != nil {
+		_ = s.opts.VPN.SyncAccounts(refs)
+	}
+}
+
+// saveFailed answers a change that could not be written to config.json. what
+// says in one line what that means for the change.
+func (s *Server) saveFailed(w http.ResponseWriter, err error, what string) {
+	s.log.Printf("admin: persist config: %v", err)
+	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": what + ": could not save config: " + err.Error()})
 }
 
 // updateAccount applies a patch; a new key is validated first.
@@ -237,10 +256,13 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := s.persistConfig(); err != nil {
-			s.log.Printf("admin: persist config: %v", err)
-		}
+		saveErr := s.persistConfig()
+		s.syncAccountVPNs()
 		s.publish(proxy.EventConfigChanged, id, "account deleted")
+		if saveErr != nil {
+			s.saveFailed(w, saveErr, "the account was deleted, but only until GoProxy restarts")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
 		w.Header().Set("Allow", "GET, DELETE, POST")
@@ -330,9 +352,11 @@ func (s *Server) handleOrder(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if err := s.persistConfig(); err != nil {
-		s.log.Printf("admin: persist config: %v", err)
-	}
+	saveErr := s.persistConfig()
 	s.publish(proxy.EventRouteChanged, "", "account order updated")
+	if saveErr != nil {
+		s.saveFailed(w, saveErr, "the order was changed, but only until GoProxy restarts")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "order": s.opts.Registry.Order()})
 }

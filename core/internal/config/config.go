@@ -11,6 +11,7 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -19,10 +20,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/atomicfile"
 )
 
 const (
@@ -45,6 +49,15 @@ const (
 	DefaultPollIntervalSec = 60
 	// DefaultMachineCheckSec is the Remote PC re-check period in seconds.
 	DefaultMachineCheckSec = 60
+	// DefaultQuotaWaitHours is how long a request may wait when every account
+	// for its model is out of quota (settings.quotaWaitHours); 0 turns it off.
+	DefaultQuotaWaitHours = 12
+	// MaxQuotaWaitHours bounds quotaWaitHours (three days).
+	MaxQuotaWaitHours = 72
+	// MinProxyTokenLen is the minimum length of settings.proxyToken when set.
+	// A short shared secret on a LAN-exposed listener is guessable; 16 chars
+	// is the same floor as the web password.
+	MinProxyTokenLen = 16
 	// MinMachineCheckSec and MaxMachineCheckSec bound a non-zero re-check
 	// period (15 s to one hour). 0 turns the periodic check off.
 	MinMachineCheckSec = 15
@@ -149,6 +162,9 @@ type User struct {
 type RoutingRule struct {
 	Model string   `json:"model"`
 	Chain []string `json:"chain"`
+	// UseOthers: when the chain's accounts cannot serve, the other accounts
+	// help out. Without it the chain is all there is, and requests stop.
+	UseOthers bool `json:"useOthers,omitempty"`
 }
 
 // ProviderGroup clusters accounts into a named pool that acts as a single
@@ -171,10 +187,48 @@ type ProviderGroup struct {
 	Paused bool `json:"paused,omitempty"`
 }
 
+// PushSettings configures outbound phone notifications. URLs may point at a
+// private ntfy topic (https://ntfy.sh/<topic>), a Gotify server (gotifyUrl +
+// gotifyToken) or any webhook that accepts a JSON event. WaitMinutes is how
+// long a session may wait for peak/quota before a "session waiting" alert
+// fires (0 = default 10, negative = off).
+type PushSettings struct {
+	NtfyURL     string `json:"ntfyUrl,omitempty"`
+	GotifyURL   string `json:"gotifyUrl,omitempty"`
+	GotifyToken string `json:"gotifyToken,omitempty"`
+	WebhookURL  string `json:"webhookUrl,omitempty"`
+	WaitMinutes int    `json:"waitMinutes,omitempty"`
+	SkipJobs    bool   `json:"skipJobs,omitempty"` // no push when a Remote PC job ends (the bell still lists it)
+}
+
+// PushEnabled reports whether any outbound push channel is configured.
+func (p *PushSettings) PushEnabled() bool {
+	return p != nil && (p.NtfyURL != "" || p.GotifyURL != "" || p.WebhookURL != "")
+}
+
+// EffectivePushWait is the session-wait alert delay: default 10 minutes,
+// negative disables it.
+func (p *PushSettings) EffectiveWait() time.Duration {
+	if p == nil {
+		return 10 * time.Minute
+	}
+	if p.WaitMinutes < 0 {
+		return 0
+	}
+	if p.WaitMinutes == 0 {
+		return 10 * time.Minute
+	}
+	return time.Duration(p.WaitMinutes) * time.Minute
+}
+
 // Settings holds the tunable runtime settings.
 type Settings struct {
 	ProxyPort int `json:"proxyPort"`
 	AdminPort int `json:"adminPort"`
+	// DSHGatewayPort is where GoProxy shows the Remote PCs' DeepSeek Harness
+	// web UIs (Open DSH), on the admin bind address: its own origin, so a
+	// page of a PC can never read the admin UI's login. 0 = adminPort + 1.
+	DSHGatewayPort int `json:"dshGatewayPort,omitempty"`
 	// ProxyBind is the IP the proxy listener binds to. Default 127.0.0.1
 	// (loopback); setting 0.0.0.0 or :: binds all interfaces (LAN access to
 	// the proxy).
@@ -186,12 +240,34 @@ type Settings struct {
 	AdminBind       string  `json:"adminBind,omitempty"`
 	SwitchThreshold float64 `json:"switchThreshold"`
 	PollIntervalSec int     `json:"pollIntervalSec"`
+	// AllowTailscale lets Remote PCs live on Tailscale addresses
+	// (100.64.0.0/10), which are otherwise refused as not local-network.
+	AllowTailscale bool `json:"allowTailscale,omitempty"`
+	// Push configures phone/push notifications (ntfy, Gotify, generic
+	// webhook). Nil or empty URLs means notifications are off; the event
+	// history and web bell still work.
+	Push *PushSettings `json:"push,omitempty"`
+	// CompactAtTokens starts client auto-compaction earlier when the session
+	// context reaches this many tokens (0 = client default). Client configs
+	// (opencode Setup, DSH Set up) are written from it.
+	CompactAtTokens int `json:"compactAtTokens,omitempty"`
+	// CompactAtTokensModels overrides CompactAtTokens per model id (bare or
+	// provider-scoped); a model with no entry follows the global value.
+	CompactAtTokensModels map[string]int `json:"compactAtTokensModels,omitempty"`
 	// MachineCheckSec is how often the web UI re-checks Remote PCs while
 	// the page is open, in seconds. 0 means never (only Check now). Nil
 	// means the default (60); a pointer keeps 0 apart from "not set".
 	// Allowed values: 0, or MinMachineCheckSec..MaxMachineCheckSec.
 	MachineCheckSec *int `json:"machineCheckSec,omitempty"`
-	Autostart       bool `json:"autostart"`
+	// MachineAlertMinutes is how long a Remote PC may be offline before the
+	// monitor raises an alert (0 = default 5; negative turns offline alerts off).
+	MachineAlertMinutes *int `json:"machineAlertMinutes,omitempty"`
+	// QuotaWaitHours is how long a request may wait when every account for
+	// its model is out of quota or rate-limited, until the first one is back
+	// (proxy/quota_wait.go). 0 means never wait: answer 429 at once. Nil
+	// means the default (12). Allowed: 0 to MaxQuotaWaitHours.
+	QuotaWaitHours *int `json:"quotaWaitHours,omitempty"`
+	Autostart      bool `json:"autostart"`
 	// Notifications enables desktop notifications for account switch /
 	// all-accounts-limited events (ARCHITECTURE.md §14 Q4; default ON).
 	//
@@ -208,6 +284,16 @@ type Settings struct {
 	// machine's own addresses and hostname. Rejected names are logged once per
 	// hour so you can add them here.
 	AllowedHosts []string `json:"allowedHosts,omitempty"`
+	// PinnedModels are the models the Models page always shows first, by their
+	// ModelKey.
+	PinnedModels []string `json:"pinnedModels,omitempty"`
+	// OtherGoProxies are GoProxys on other computers of the network. Settings
+	// shows their health and version, nothing else.
+	OtherGoProxies []OtherGoProxy `json:"otherGoProxies,omitempty"`
+	// ExactAccountOrder: the first account in the account order that can serve
+	// does. Without it (default) the order counts between providers, and within
+	// one the account whose quota resets first leads.
+	ExactAccountOrder bool `json:"exactAccountOrder,omitempty"`
 	// CrossProviderFailover lets a provider-pinned request (/open-design/v1,
 	// /opencode-go/v1, /commandcode/v1) fall back to the SAME model on the
 	// other providers' accounts when every account of the pinned provider is
@@ -283,6 +369,34 @@ type Settings struct {
 	LowWrite *LowWriteSettings `json:"lowWrite,omitempty"`
 	// MCP is the MCP server switch for Remote PCs (/mcp). Nil (absent) = off.
 	MCP *MCPSettings `json:"mcp,omitempty"`
+	// NightlyBackup is the automatic backup. Nil (absent) = off. Its
+	// passphrase is in a file of the data folder, never here.
+	NightlyBackup *NightlyBackup `json:"nightlyBackup,omitempty"`
+}
+
+// NightlyBackup configures the automatic backup.
+type NightlyBackup struct {
+	Enabled bool `json:"enabled"`
+	Keep    int  `json:"keep,omitempty"` // files to keep; 0 = DefaultNightlyKeep
+	// Folder is where the files go; "" = backups in the data folder.
+	Folder string `json:"folder,omitempty"`
+}
+
+const (
+	DefaultNightlyKeep = 7
+	MaxNightlyKeep     = 365
+)
+
+// Nightly resolves the automatic backup's settings.
+func (s Settings) Nightly() NightlyBackup {
+	var n NightlyBackup
+	if s.NightlyBackup != nil {
+		n = *s.NightlyBackup
+	}
+	if n.Keep == 0 {
+		n.Keep = DefaultNightlyKeep
+	}
+	return n
 }
 
 // LowWriteSettings configures low-write mode. MemoryMB is the total of
@@ -403,6 +517,9 @@ type GlobalVPNConfig struct {
 	Enabled  bool   `json:"enabled"`
 	AuthUser string `json:"authUser,omitempty"`
 	AuthPass string `json:"authPass,omitempty"`
+	// Country is the NordVPN country of the exits, as a two-letter code (DE,
+	// US); "" lets NordVPN recommend servers.
+	Country string `json:"country,omitempty"`
 }
 
 // ValidVisionEfforts is the fixed allow-list of effort values ("" = default).
@@ -416,6 +533,15 @@ var ValidVisionEfforts = map[string]bool{
 // machineCheckPtr returns a pointer to v (for Settings.MachineCheckSec).
 func machineCheckPtr(v int) *int { return &v }
 
+// QuotaWait is how long a request may wait for quota (0: not at all).
+func (s Settings) QuotaWait() time.Duration {
+	h := DefaultQuotaWaitHours
+	if s.QuotaWaitHours != nil {
+		h = *s.QuotaWaitHours
+	}
+	return time.Duration(h) * time.Hour
+}
+
 // MachineCheckInterval returns the Remote PC re-check period in seconds:
 // the configured value, or DefaultMachineCheckSec when it is not set. 0
 // means the periodic check is off.
@@ -424,6 +550,26 @@ func (s Settings) MachineCheckInterval() int {
 		return DefaultMachineCheckSec
 	}
 	return *s.MachineCheckSec
+}
+
+// MachineAlertDelay is how long a Remote PC may be offline before an alert.
+// Default 5 minutes; a negative value disables offline alerts.
+func (s Settings) MachineAlertDelay() time.Duration {
+	if s.MachineAlertMinutes == nil {
+		return 5 * time.Minute
+	}
+	if *s.MachineAlertMinutes < 0 {
+		return 0
+	}
+	if *s.MachineAlertMinutes == 0 {
+		return 5 * time.Minute
+	}
+	return time.Duration(*s.MachineAlertMinutes) * time.Minute
+}
+
+// MachineDiskAlertPercent is the disk-use threshold (default 90%).
+func (s Settings) MachineDiskAlertPercent() int {
+	return 90
 }
 
 // MaxPollIntervalSec bounds the quota poll period (one day).
@@ -511,7 +657,12 @@ type Machine struct {
 	Port    int    `json:"port"`
 	User    string `json:"user"`
 	HostKey string `json:"hostKey,omitempty"`
-	AddedAt string `json:"addedAt"`
+	// PendingHostKey is the host key an unconfirmed PC presented, or a new key
+	// offered after the pinned one changed, kept until the user confirms it.
+	// PendingHostKeyChanged marks the latter case.
+	PendingHostKey        string `json:"pendingHostKey,omitempty"`
+	PendingHostKeyChanged bool   `json:"pendingHostKeyChanged,omitempty"`
+	AddedAt               string `json:"addedAt"`
 	// ConsoleUserID is the GoProxy user that opencode on this PC signs in as.
 	ConsoleUserID string `json:"consoleUserID,omitempty"`
 	// WebUIPassword is the opencode web UI password last set by GoProxy. It
@@ -531,6 +682,42 @@ type Machine struct {
 	// HeaderTimeoutSec is how long opencode on this PC waits for the first
 	// answer; 0 follows the general setting (see PCHeaderTimeoutSec).
 	HeaderTimeoutSec int `json:"headerTimeoutSec,omitempty"`
+	// CompactAtTokens overrides the global early-compaction threshold for
+	// every model on this PC; 0 follows the global/model settings.
+	CompactAtTokens int `json:"compactAtTokens,omitempty"`
+	// DSHUserID is the GoProxy user that DeepSeek Harness (dsh) on this PC
+	// uses; its key is written to the PC's ~/.dsh/.env.
+	DSHUserID string `json:"dshUserID,omitempty"`
+	// DSHPort is the port of dsh's web UI (0 = 3080). DSHLocalOnly binds it to
+	// 127.0.0.1 instead of the PC's local-network address. New PCs start with
+	// it on; a PC stored without it stays on the network until the owner
+	// changes it (the phone app opens dsh there).
+	DSHPort      int  `json:"dshPort,omitempty"`
+	DSHLocalOnly bool `json:"dshLocalOnly,omitempty"`
+	// DSHGatewayPort is GoProxy's own port for this PC's dsh pages (Open DSH),
+	// kept so links survive a restart. 0 = none given out yet.
+	DSHGatewayPort int `json:"dshGatewayPort,omitempty"`
+	// Apps are web apps on the PC's localhost that GoProxy can open.
+	Apps []PCApp `json:"apps,omitempty"`
+	// DSHMCPKeyID is the MCP key Set up DSH made for dsh on this PC (AI
+	// access to the Remote PCs); "" when it has none.
+	DSHMCPKeyID string `json:"dshMCPKeyID,omitempty"`
+	// DSHSkipVersion is the dsh version this PC went back from. "Update
+	// everything" leaves it alone; the PC's own Update DSH does not.
+	DSHSkipVersion string `json:"dshSkipVersion,omitempty"`
+	// MCPKeyID is the MCP key Setup made for opencode on this PC (AI access
+	// to the Remote PCs); "" when it has none.
+	MCPKeyID string `json:"mcpKeyID,omitempty"`
+}
+
+// PCApp is a web app on a PC's localhost, a dev server for example. Port is the
+// app's on the PC; GatewayPort is GoProxy's own port that shows it (0 = none
+// given out yet).
+type PCApp struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Port        int    `json:"port"`
+	GatewayPort int    `json:"gatewayPort,omitempty"`
 }
 
 // SSHIdentity is GoProxy's own SSH key, used to log in to remote PCs.
@@ -542,9 +729,13 @@ type SSHIdentity struct {
 
 // Config is the full on-disk configuration.
 type Config struct {
-	Version  int       `json:"version"`
-	Accounts []Account `json:"accounts"`
-	Users    []User    `json:"users,omitempty"`
+	Version int `json:"version"`
+	// WrittenBy is the GoProxy version that last wrote this file. An older
+	// binary warns when it loads a newer file (its save can drop fields the
+	// newer binary knew about).
+	WrittenBy string    `json:"writtenBy,omitempty"`
+	Accounts  []Account `json:"accounts"`
+	Users     []User    `json:"users,omitempty"`
 	// APITokens are the per-device admin API credentials (phone app). Stored
 	// as SHA-256 hashes only; kept on Config (not Settings) so the settings
 	// PUT round-trip can never wipe them.
@@ -752,6 +943,7 @@ func (c *Config) Normalize() *Config {
 	if c.Settings.GlobalVPN != nil {
 		c.Settings.GlobalVPN.AuthUser = strings.TrimSpace(c.Settings.GlobalVPN.AuthUser)
 		c.Settings.GlobalVPN.AuthPass = strings.TrimSpace(c.Settings.GlobalVPN.AuthPass)
+		c.Settings.GlobalVPN.Country = strings.ToUpper(strings.TrimSpace(c.Settings.GlobalVPN.Country))
 		// Credentials are kept even when the global VPN is disabled; no validation.
 	}
 	// Users: an id-less user gets a stable id derived from its token hash.
@@ -822,6 +1014,7 @@ func (c *Config) Normalize() *Config {
 		keptRules = append(keptRules, r)
 	}
 	c.Routing = keptRules
+	c.WrittenBy = ""
 	return c
 }
 
@@ -904,9 +1097,69 @@ func ValidateOVPN(cfg string) error {
 	return nil
 }
 
+// CompactAtTokensFor resolves the earlier auto-compaction threshold for one
+// model on one PC: a positive per-PC setting wins, then a per-model override
+// (bare or scoped id), then the global setting. 0 means the client default.
+func CompactAtTokensFor(s Settings, m *Machine, model string) int {
+	if m != nil && m.CompactAtTokens > 0 {
+		return m.CompactAtTokens
+	}
+	if len(s.CompactAtTokensModels) > 0 {
+		if v := s.CompactAtTokensModels[model]; v > 0 {
+			return v
+		}
+		bare := model
+		if i := strings.LastIndex(bare, "/"); i >= 0 {
+			bare = bare[i+1:]
+		}
+		if v := s.CompactAtTokensModels[bare]; v > 0 {
+			return v
+		}
+	}
+	if s.CompactAtTokens > 0 {
+		return s.CompactAtTokens
+	}
+	return 0
+}
+
+// ShortProxyToken reports whether a proxy token is set but shorter than
+// MinProxyTokenLen. One from before that rule keeps working: refusing it would
+// block every save. Only a changed token is checked (LiveConfig.Update).
+func (s Settings) ShortProxyToken() bool {
+	return s.ProxyToken != "" && len(s.ProxyToken) < MinProxyTokenLen
+}
+
 func (c *Config) Validate() error {
+	if c.Settings.CompactAtTokens < 0 {
+		return fmt.Errorf("compactAtTokens must not be negative")
+	}
+	for model, v := range c.Settings.CompactAtTokensModels {
+		if v < 0 {
+			return fmt.Errorf("compactAtTokensModels[%q] must not be negative", model)
+		}
+	}
+	for _, m := range c.Machines {
+		if m.CompactAtTokens < 0 {
+			return fmt.Errorf("machine %s compactAtTokens must not be negative", m.ID)
+		}
+		apps := map[string]bool{"": true}
+		for _, a := range m.Apps {
+			if apps[a.ID] || a.Port < 1 || a.Port > 65535 {
+				return fmt.Errorf("machine %s: app %q needs an id of its own and a port from 1 to 65535", m.ID, a.ID)
+			}
+			apps[a.ID] = true
+		}
+	}
 	if lw := c.Settings.LowWrite; lw != nil && lw.MemoryMB != 0 && (lw.MemoryMB < MinLowWriteMemoryMB || lw.MemoryMB > MaxLowWriteMemoryMB) {
 		return fmt.Errorf("lowWrite.memoryMB %d out of range [%d, %d]", lw.MemoryMB, MinLowWriteMemoryMB, MaxLowWriteMemoryMB)
+	}
+	if n := c.Settings.NightlyBackup; n != nil {
+		if n.Keep < 0 || n.Keep > MaxNightlyKeep {
+			return fmt.Errorf("nightlyBackup.keep %d must be 1 to %d", n.Keep, MaxNightlyKeep)
+		}
+		if n.Folder != "" && !filepath.IsAbs(n.Folder) {
+			return fmt.Errorf("nightlyBackup.folder must be a full path that starts with /")
+		}
 	}
 	if c.Settings.SwitchThreshold < MinSwitchThreshold || c.Settings.SwitchThreshold > MaxSwitchThreshold {
 		return fmt.Errorf("switchThreshold %v out of range [%v, %v]", c.Settings.SwitchThreshold, MinSwitchThreshold, MaxSwitchThreshold)
@@ -922,6 +1175,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Settings.AdminPort < 1 || c.Settings.AdminPort > 65535 {
 		return fmt.Errorf("adminPort %d out of range", c.Settings.AdminPort)
+	}
+	if p := c.Settings.DSHGatewayPort; p != 0 && (p < 1 || p > 65535 || p == c.Settings.AdminPort || p == c.Settings.ProxyPort) {
+		return fmt.Errorf("dshGatewayPort %d must be 1 to 65535 and differ from the proxy and admin ports", p)
 	}
 	// ProxyBind must be an IP literal (hostnames and IPv6-with-zone are
 	// rejected for simplicity). Normalize has already defaulted the empty
@@ -939,8 +1195,19 @@ func (c *Config) Validate() error {
 	if c.Settings.PollIntervalSec > MaxPollIntervalSec {
 		return fmt.Errorf("pollIntervalSec %d too large (max %d)", c.Settings.PollIntervalSec, MaxPollIntervalSec)
 	}
+	if qw := c.Settings.QuotaWaitHours; qw != nil && (*qw < 0 || *qw > MaxQuotaWaitHours) {
+		return fmt.Errorf("quotaWaitHours %d must be 0 (never wait) to %d", *qw, MaxQuotaWaitHours)
+	}
 	if mc := c.Settings.MachineCheckSec; mc != nil && *mc != 0 && (*mc < MinMachineCheckSec || *mc > MaxMachineCheckSec) {
 		return fmt.Errorf("machineCheckSec %d must be 0 (never) or %d to %d", *mc, MinMachineCheckSec, MaxMachineCheckSec)
+	}
+	if n := len(c.Settings.OtherGoProxies); n > maxOtherGoProxies {
+		return fmt.Errorf("at most %d other GoProxys", maxOtherGoProxies)
+	}
+	for _, o := range c.Settings.OtherGoProxies {
+		if err := o.validate(); err != nil {
+			return err
+		}
 	}
 	// Every size cap in MB is bounded so a typo cannot ask for an unbounded
 	// in-memory or on-disk ring.
@@ -1030,6 +1297,9 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(gv.AuthPass) == "" {
 			return fmt.Errorf("globalVpn enabled but authPass is empty")
 		}
+	}
+	if gv := c.Settings.GlobalVPN; gv != nil && gv.Country != "" && !isCountryCode(gv.Country) {
+		return fmt.Errorf("globalVpn.country must be a two-letter country code such as DE")
 	}
 	ids := map[string]bool{}
 	enabledAccountVPNs := 0
@@ -1170,9 +1440,36 @@ func containsString(xs []string, s string) bool {
 	return false
 }
 
+// BuildVersion is the running GoProxy version, set by main so Save can stamp
+// WrittenBy and Load can warn about a config from a newer build.
+var BuildVersion = "dev"
+
+// VersionNewer reports whether a is a newer release than b (numeric parts
+// compared; any unparsable or missing version counts as not newer).
+func VersionNewer(a, b string) bool {
+	if a == "" || b == "" || b == "dev" || a == b {
+		return false
+	}
+	pa, pb := strings.Split(strings.TrimPrefix(a, "v"), "."), strings.Split(strings.TrimPrefix(b, "v"), ".")
+	for i := 0; i < 3; i++ {
+		na, nb := 0, 0
+		if i < len(pa) {
+			_, _ = fmt.Sscanf(pa[i], "%d", &na)
+		}
+		if i < len(pb) {
+			_, _ = fmt.Sscanf(pb[i], "%d", &nb)
+		}
+		if na != nb {
+			return na > nb
+		}
+	}
+	return false
+}
+
 // Save writes the config to path. If password is non-empty the payload is
 // encrypted with AES-256-GCM (key = Argon2id(password, random salt));
-// otherwise it is stored as plain JSON.
+// otherwise it is stored as plain JSON. A save that would change nothing on
+// disk writes nothing.
 func (c *Config) Save(path, password string) error {
 	// Saves are serialized process-wide: concurrent callers (admin API, poller,
 	// daemon startup) must never interleave their temp files or renames.
@@ -1182,7 +1479,19 @@ func (c *Config) Save(path, password string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	data, err := Marshal(c, password)
+	snap := *c
+	snap.WrittenBy = BuildVersion
+	next, err := contentOf(&snap, password)
+	if err != nil {
+		return err
+	}
+	prev, prevErr := os.ReadFile(path)
+	onDisk, known := lastSaved[path]
+	known = known && prevErr == nil && onDisk.file == sha256.Sum256(prev)
+	if known && onDisk.all == next.all && ownerOnly(path) {
+		return nil
+	}
+	data, err := Marshal(&snap, password)
 	if err != nil {
 		return err
 	}
@@ -1208,11 +1517,15 @@ func (c *Config) Save(path, password string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	// Best-effort backup of the previous file (the last good copy).
-	if prev, err := os.ReadFile(path); err == nil {
-		if err := os.WriteFile(path+".bak", prev, 0o600); err == nil {
-			_ = os.Chmod(path+".bak", 0o600)
-		}
+	// Keep the previous file as .bak and as a timestamped snapshot (last 5),
+	// so a wrong save or an older binary cannot destroy the only good copy. A
+	// save that only notes the last use of a device token is no history: every
+	// ten minutes of phone use would push a useful snapshot out.
+	if prevErr == nil && (!known || onDisk.history != next.history) {
+		_ = atomicfile.WriteFile(path+".bak", prev, 0o600)
+		stamp := time.Now().UTC().Format("20060102-150405.000000000")
+		_ = atomicfile.WriteFile(path+".bak-"+stamp, prev, 0o600)
+		pruneConfigBackups(path)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
@@ -1222,29 +1535,167 @@ func (c *Config) Save(path, password string) error {
 		_ = d.Sync()
 		_ = d.Close()
 	}
+	next.file = sha256.Sum256(data)
+	lastSaved[path] = next
 	return nil
 }
 
-// saveMu serializes Config.Save for the whole process.
+// pruneConfigBackups keeps the five newest timestamped config snapshots.
+func pruneConfigBackups(path string) {
+	matches, _ := filepath.Glob(path + ".bak-*")
+	if len(matches) <= 5 {
+		return
+	}
+	sort.Strings(matches)
+	for _, old := range matches[:len(matches)-5] {
+		_ = os.Remove(old)
+	}
+}
+
+// saveMu serializes Config.Save for the whole process and guards lastSaved.
 var saveMu sync.Mutex
 
+// lastSaved is what each config file holds, as last written or loaded. The
+// files of two saves of one config differ when it is encrypted (new salt), so
+// the comparison needs the content.
+var lastSaved = map[string]savedContent{}
+
+type savedContent struct {
+	// all covers the whole config and its password, history the same without
+	// the last use of the device tokens, file the bytes on disk.
+	all, history, file [sha256.Size]byte
+}
+
+func contentOf(c *Config, password string) (savedContent, error) {
+	sum := func(c *Config) ([sha256.Size]byte, error) {
+		plain, err := json.Marshal(c)
+		if err != nil {
+			return [sha256.Size]byte{}, err
+		}
+		return sha256.Sum256(append(append(plain, 0), password...)), nil
+	}
+	var out savedContent
+	var err error
+	if out.all, err = sum(c); err != nil {
+		return out, err
+	}
+	h := *c
+	h.APITokens = append([]APIToken(nil), c.APITokens...)
+	for i := range h.APITokens {
+		h.APITokens[i].LastUsedAt = time.Time{}
+	}
+	out.history, err = sum(&h)
+	return out, err
+}
+
+// ownerOnly reports whether group and others have no access to path.
+func ownerOnly(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().Perm()&0o077 == 0
+}
+
 // Load reads the config at path. See Save for the plaintext/encrypted modes.
+// A damaged file is replaced with the last good .bak and kept aside; a wrong
+// or missing password is reported without touching the file.
 func Load(path, password string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var cfg Config
-	if err := Unmarshal(data, password, &cfg); err != nil {
-		return nil, err
+	cfg := new(Config)
+	if err := Unmarshal(data, password, cfg); err != nil {
+		if errors.Is(err, errNoPassword) || errors.Is(err, errNotEncrypted) || errors.Is(err, errDecrypt) {
+			return nil, err
+		}
+		return restoreBackup(path, password, data, err)
+	}
+	if on, err := contentOf(cfg, password); err == nil {
+		on.file = sha256.Sum256(data)
+		saveMu.Lock()
+		lastSaved[path] = on
+		saveMu.Unlock()
+	}
+	if VersionNewer(cfg.WrittenBy, BuildVersion) {
+		log.Printf("WARN config was written by newer GoProxy %s (this is %s); saving with this build may drop fields it does not know",
+			cfg.WrittenBy, BuildVersion)
 	}
 	return cfg.Normalize(), nil
 }
 
+// restoreBackup puts path+".bak" in the place of a damaged config and returns
+// it. The damaged file is kept next to it. When .bak cannot be used nothing
+// changes, and the error says what the owner can do.
+func restoreBackup(path, password string, damaged []byte, cause error) (*Config, error) {
+	cfg, bak, err := openCopy(path+".bak", password)
+	if err != nil {
+		return nil, fmt.Errorf("%s is damaged (%w) and its backup cannot be used (%v). %s", path, cause, err, copiesHint(path, password))
+	}
+	aside := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	if err := atomicfile.WriteFile(aside, damaged, 0o600); err != nil {
+		return nil, fmt.Errorf("%s is damaged (%w); could not keep a copy of it: %v", path, cause, err)
+	}
+	if err := atomicfile.WriteFile(path, bak, 0o600); err != nil {
+		return nil, fmt.Errorf("%s is damaged (%w); could not restore %s.bak: %v", path, cause, path, err)
+	}
+	log.Printf("WARN config: %s was damaged (%v); restored it from %s.bak and kept the damaged file as %s", path, cause, path, aside)
+	return cfg.Normalize(), nil
+}
+
+// openCopy reads a config copy. A copy from before "Encrypt config" is
+// plaintext and opens without the password.
+func openCopy(path, password string) (*Config, []byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg := new(Config)
+	err = Unmarshal(data, password, cfg)
+	if errors.Is(err, errNotEncrypted) {
+		err = Unmarshal(data, "", cfg)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, data, nil
+}
+
+// configCopies lists the backups and damaged copies of path that exist: .bak
+// first, then the snapshots, newest first, then the damaged ones.
+func configCopies(path string) []string {
+	var out []string
+	if _, err := os.Stat(path + ".bak"); err == nil {
+		out = append(out, path+".bak")
+	}
+	for _, pattern := range []string{path + ".bak-*", path + ".corrupt-*"} {
+		found, _ := filepath.Glob(pattern)
+		sort.Sort(sort.Reverse(sort.StringSlice(found)))
+		out = append(out, found...)
+	}
+	return out
+}
+
+// copiesHint tells the owner how to get back to a working config.
+func copiesHint(path, password string) string {
+	hint := "None of the copies next to it opens"
+	for _, c := range configCopies(path) {
+		if _, _, err := openCopy(c, password); err == nil {
+			hint = fmt.Sprintf("To use the newest copy that opens, run: cp -p '%s' '%s'", c, path)
+			break
+		}
+	}
+	return hint + ". To start with an empty config instead, move " + filepath.Base(path) + " and its .bak and .corrupt copies to another folder"
+}
+
 // LoadOrCreate reads the config, creating a default config file at path when
-// it does not exist yet.
+// it does not exist yet. It never creates one while a backup or a damaged copy
+// exists: the next saves would push the owner's accounts out of the backups.
 func LoadOrCreate(path, password string) (*Config, bool, error) {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if len(configCopies(path)) > 0 {
+			return nil, false, fmt.Errorf("%s is missing, but copies of it exist, so no empty config is created. %s", path, copiesHint(path, password))
+		}
 		cfg := New()
 		if err := cfg.Save(path, password); err != nil {
 			return nil, false, err
@@ -1252,6 +1703,20 @@ func LoadOrCreate(path, password string) (*Config, bool, error) {
 		return cfg, true, nil
 	}
 	cfg, err := Load(path, password)
+	if password != "" && errors.Is(err, errNotEncrypted) {
+		// Turning encryption on over an existing plaintext config: load the
+		// plaintext, keep a backup of it (Save does .bak + timestamped
+		// snapshots), and replace it with the encrypted file.
+		plain, perr := Load(path, "")
+		if perr != nil {
+			return nil, false, perr
+		}
+		if serr := plain.Save(path, password); serr != nil {
+			return nil, false, serr
+		}
+		log.Printf("config: encrypted the plaintext config with the supplied password (plaintext backup kept as %s.bak)", path)
+		return plain, false, nil
+	}
 	return cfg, false, err
 }
 
@@ -1292,6 +1757,9 @@ func (l *LiveConfig) Update(fn func(*Config) error) (*Config, error) {
 	if err := cp.Validate(); err != nil {
 		return nil, err
 	}
+	if cp.Settings.ShortProxyToken() && cp.Settings.ProxyToken != l.cfg.Settings.ProxyToken {
+		return nil, fmt.Errorf("proxyToken must be at least %d characters when set", MinProxyTokenLen)
+	}
 	l.cfg = cp
 	return cloneConfig(cp), nil
 }
@@ -1309,6 +1777,7 @@ func cloneConfig(c *Config) *Config {
 	cp.Machines = append([]Machine(nil), c.Machines...)
 	for i := range cp.Machines {
 		cp.Machines[i].Models = append([]string(nil), c.Machines[i].Models...)
+		cp.Machines[i].Apps = append([]PCApp(nil), c.Machines[i].Apps...)
 	}
 	if c.SSHIdentity != nil {
 		id := *c.SSHIdentity
@@ -1323,9 +1792,35 @@ func cloneConfig(c *Config) *Config {
 		m := *c.Settings.MCP
 		cp.Settings.MCP = &m
 	}
+	if c.Settings.Push != nil {
+		p := *c.Settings.Push
+		cp.Settings.Push = &p
+	}
+	if c.Settings.NightlyBackup != nil {
+		n := *c.Settings.NightlyBackup
+		cp.Settings.NightlyBackup = &n
+	}
+	if len(c.Settings.CompactAtTokensModels) > 0 {
+		cp.Settings.CompactAtTokensModels = make(map[string]int, len(c.Settings.CompactAtTokensModels))
+		for k, v := range c.Settings.CompactAtTokensModels {
+			cp.Settings.CompactAtTokensModels[k] = v
+		}
+	}
 	if c.Settings.MachineCheckSec != nil {
 		v := *c.Settings.MachineCheckSec
 		cp.Settings.MachineCheckSec = &v
+	}
+	if c.Settings.MachineAlertMinutes != nil {
+		v := *c.Settings.MachineAlertMinutes
+		cp.Settings.MachineAlertMinutes = &v
+	}
+	if c.Settings.LowWrite != nil {
+		v := *c.Settings.LowWrite
+		cp.Settings.LowWrite = &v
+	}
+	if c.Settings.QuotaWaitHours != nil {
+		v := *c.Settings.QuotaWaitHours
+		cp.Settings.QuotaWaitHours = &v
 	}
 	cp.Groups = make([]ProviderGroup, len(c.Groups))
 	for i, g := range c.Groups {
@@ -1372,6 +1867,8 @@ func cloneConfig(c *Config) *Config {
 	}
 	cp.Settings.Opencode.Models = append([]string(nil), c.Settings.Opencode.Models...)
 	cp.Settings.AllowedHosts = append([]string(nil), c.Settings.AllowedHosts...)
+	cp.Settings.PinnedModels = append([]string(nil), c.Settings.PinnedModels...)
+	cp.Settings.OtherGoProxies = append([]OtherGoProxy(nil), c.Settings.OtherGoProxies...)
 	cp.Settings.RedactPatterns = append([]string(nil), c.Settings.RedactPatterns...)
 	if c.Settings.Notifications != nil {
 		v := *c.Settings.Notifications
@@ -1422,4 +1919,21 @@ func derivedAccountID(a Account, oldID string) string {
 		return "acct-" + hashID("account-id|"+oldID)
 	}
 	return "acct-" + hashID("account|"+string(a.Provider)+"|"+a.Name+"|"+a.Key)
+}
+
+// EffectiveDSHGatewayPort is DSHGatewayPort, or the admin port + 1 (0 when
+// that is not a port).
+func (s Settings) EffectiveDSHGatewayPort() int {
+	if s.DSHGatewayPort != 0 {
+		return s.DSHGatewayPort
+	}
+	if p := s.AdminPort + 1; p > 1 && p <= 65535 && p != s.ProxyPort {
+		return p
+	}
+	return 0
+}
+
+// isCountryCode reports whether s is two capital letters (ISO 3166-1 alpha-2).
+func isCountryCode(s string) bool {
+	return len(s) == 2 && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' && s[1] <= 'Z'
 }

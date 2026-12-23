@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -22,13 +23,16 @@ type MCPSettings struct {
 
 // MCPKey is one credential for the MCP server (/mcp on the proxy listener).
 // Only a SHA-256 hash of the secret is stored; the plaintext is shown once at
-// creation. Machines is the explicit list of Remote PCs the key may use.
+// creation. Machines is the explicit list of Remote PCs the key may use;
+// AllMachines instead lets it use every Remote PC there is at the time of a
+// call, PCs added later included (Machines stays empty then).
 type MCPKey struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Hash      string   `json:"hash"`
-	CreatedAt string   `json:"createdAt"`
-	Machines  []string `json:"machines,omitempty"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Hash        string   `json:"hash"`
+	CreatedAt   string   `json:"createdAt"`
+	Machines    []string `json:"machines,omitempty"`
+	AllMachines bool     `json:"allMachines,omitempty"`
 }
 
 // HashMCPKey returns the hex SHA-256 digest used to store an MCP key.
@@ -56,6 +60,16 @@ func (l *LiveConfig) MatchMCPKey(token string) (MCPKey, bool) {
 		}
 	}
 	return match, found
+}
+
+// MCPKeyMayUse reports whether the MCP server is on and the key keyID may use
+// the PC now.
+func (c *Config) MCPKeyMayUse(keyID, machineID string) bool {
+	return c.Settings.MCP != nil && c.Settings.MCP.Enabled &&
+		slices.ContainsFunc(c.Machines, func(m Machine) bool { return m.ID == machineID }) &&
+		slices.ContainsFunc(c.MCPKeys, func(k MCPKey) bool {
+			return k.ID == keyID && (k.AllMachines || slices.Contains(k.Machines, machineID))
+		})
 }
 
 // dropUnknownMCPMachines takes PCs that no longer exist out of the MCP keys. A
@@ -103,6 +117,9 @@ func (c *Config) validateMCPKeys() error {
 			return fmt.Errorf("duplicate MCP key name %q", k.Name)
 		}
 		names[k.Name] = true
+		if k.AllMachines && len(k.Machines) > 0 {
+			return fmt.Errorf("MCP key %q has allMachines and a PC list; it can have only one", k.Name)
+		}
 		seen := map[string]bool{}
 		for _, id := range k.Machines {
 			if !machines[id] {

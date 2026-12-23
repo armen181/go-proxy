@@ -24,6 +24,9 @@ func fakeExecOK(t *testing.T, overrides map[string]func(args ...string) ([]byte,
 		case "run":
 			return []byte("abc123containerid1234567890"), nil
 		case "inspect":
+			if strings.Contains(key, countryLabel) {
+				return []byte("\n"), nil
+			}
 			// Handle HostPort query.
 			if strings.Contains(key, "HostPort") {
 				return []byte(" 32768\n"), nil
@@ -77,12 +80,12 @@ func TestDockerSyncAccountsActiveOnlyAndMax3(t *testing.T) {
 	}
 }
 
-func TestDockerSyncAccountsFiltersInactive(t *testing.T) {
+func TestDockerSyncAccountsSkipsTurnedOff(t *testing.T) {
 	m := NewDockerManager(t.TempDir(), nil)
 	m.SetExecFn(fakeExecOK(t, nil))
 	ovpn := "client\nremote 1.2.3.4 1194\n"
 	refs := []VPNAccountRef{
-		{ID: "acct-a", Provider: config.ProviderOpenCode, VPN: &config.AccountVPNConfig{Enabled: true, OVPN: ovpn}, Enabled: true, State: "rate-limited"},
+		{ID: "acct-a", Provider: config.ProviderOpenCode, VPN: &config.AccountVPNConfig{OVPN: ovpn}, Enabled: true, State: "ok"},
 		{ID: "acct-b", Provider: config.ProviderOpenCode, VPN: &config.AccountVPNConfig{Enabled: true, OVPN: ovpn}, Enabled: false, State: "ok"},
 		{ID: "acct-c", Provider: config.ProviderOpenCode, VPN: nil, Enabled: true, State: "ok"},
 	}

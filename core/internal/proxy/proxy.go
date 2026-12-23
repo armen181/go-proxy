@@ -117,6 +117,25 @@ type Server struct {
 	ocModels opencodeModelCache
 	// shrink keeps the shrunk screenshots (settings.shrinkImages) in memory.
 	shrink *imageshrink.Cache
+	// odSlots caps in-flight Open-Design requests per account; requests above
+	// the cap wait here for a free account (concurrency.go).
+	odSlots slotPool
+	// limited holds the models whose accounts are all out of quota, as already
+	// announced (publishAllLimited).
+	limitedMu sync.Mutex
+	limited   map[string]bool
+	// clockOffset is set by noteClock (nil until a provider has answered).
+	clockOffset atomic.Pointer[time.Duration]
+	// shutdownCh is closed by BeginShutdown so held streams can end with a
+	// retryable error during graceful shutdown.
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
+	// ctxRatios learns the real prompt-token / guard-estimate ratio per model
+	// from reported usage (see context_ratio.go).
+	ctxRatioMu sync.Mutex
+	ctxRatios  map[contextRatioKey]*contextRatioState
+	// active lists open requests for the Now panel and /api/requests/active.
+	active *activeRegistry
 }
 
 // shrinkCacheBytes is the memory limit of the screenshot shrink cache.
@@ -125,12 +144,40 @@ const shrinkCacheBytes = 32 << 20
 // New builds the proxy server and its request handler.
 func New(opts Options) *Server {
 	s := &Server{opts: opts, started: time.Now(), Responses: NewResponseCapture(),
-		shrink: imageshrink.NewCache(shrinkCacheBytes, 0)}
+		shrink: imageshrink.NewCache(shrinkCacheBytes, 0), shutdownCh: make(chan struct{}), active: newActiveRegistry()}
 	if opts.Console != nil {
 		s.SetConsole(opts.Console)
 	}
 	s.handler = netguard.Guard(s.routes(), netguard.AllowLocal(s.allowedHosts))
 	return s
+}
+
+// BeginShutdown tells held peak-hour and quota-wait streams to end with a
+// retryable error instead of being cut silently when the process exits.
+func (s *Server) BeginShutdown() {
+	s.shutdownOnce.Do(func() {
+		if s.shutdownCh == nil {
+			s.shutdownCh = make(chan struct{})
+		}
+		close(s.shutdownCh)
+	})
+}
+
+// ShutdownCh is closed once BeginShutdown was called.
+func (s *Server) ShutdownCh() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.shutdownCh
+}
+
+func (s *Server) shuttingDown() bool {
+	select {
+	case <-s.ShutdownCh():
+		return true
+	default:
+		return false
+	}
 }
 
 // SetConsole installs the opencode sign-in and usage handler. It may be called
@@ -417,6 +464,20 @@ func (s *Server) openDesignKey() string {
 	return ""
 }
 
+// commandKeys are the keys of the enabled Command Code accounts.
+func (s *Server) commandKeys() []string {
+	if s.opts.Accounts == nil {
+		return nil
+	}
+	var out []string
+	for _, a := range s.opts.Accounts.List() {
+		if a.Provider == config.ProviderCommandCode && a.Enabled && a.Key != "" {
+			out = append(out, a.Key)
+		}
+	}
+	return out
+}
+
 // pinModel prefixes the request body's model with the provider-scoped prefix
 // (unless it already carries one) so the router resolves that provider's
 // accounts. The body keeps the bare id — each upstream maps it itself.
@@ -594,18 +655,26 @@ func (s *Server) handleInference(style upstream.AuthStyle, _ bool) http.HandlerF
 // model id (provider-scoped, used for routing so opencode and commandcode
 // resolve to different accounts) and the normalized body for forwarding.
 func extractModel(body []byte) (original string, normalized string, out []byte) {
+	original, normalized, out, _ = extractModelInfo(body)
+	return original, normalized, out
+}
+
+// extractModelInfo is extractModel plus the request's stream flag, read from
+// the same envelope parse so the body is not unmarshalled again per stage.
+func extractModelInfo(body []byte) (original string, normalized string, out []byte, stream bool) {
 	env, err := parseEnvelope(body)
 	if err != nil {
-		return "", "", body
+		return "", "", body, false
 	}
+	stream = env.Stream
 	original = env.Model
 	normalized = normalizeModel(original)
 	if normalized != original {
 		if err := env.Set("model", normalized); err == nil {
-			return original, normalized, env.Bytes()
+			return original, normalized, env.Bytes(), stream
 		}
 	}
-	return original, normalized, body
+	return original, normalized, body, stream
 }
 
 // normalizeModel strips known provider prefixes from the model id.

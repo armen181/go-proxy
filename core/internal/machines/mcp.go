@@ -67,7 +67,7 @@ func (s *Service) RunCommand(ctx context.Context, id string, by Actor, command s
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	start := s.now()
-	detail := firstRunes(command, activityDetailLen)
+	detail := firstRunes(s.redactDetail(command), activityDetailLen)
 
 	c, err := s.connect(cctx, m)
 	if err != nil {

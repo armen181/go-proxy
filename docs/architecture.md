@@ -22,7 +22,7 @@
 2. **Multiple OpenCode Go subscriptions (accounts/API keys)** managed in one app.
 3. **Live quota visibility:** per account show used %, remaining %, and reset time for the **5-hour (rolling)**, **weekly**, and **monthly** windows — in a popup opened from a tray (clock) icon.
 4. **Automatic switching:** when an account reaches a configurable threshold (default **98%** in any window) or the upstream rejects with `GoUsageLimitError`, traffic moves to the next healthy account **transparently** (request retried on the next account).
-5. **Per-model routing:** pin specific models to specific accounts with an ordered fallback chain; un-pinned models use the global ordered account list.
+5. **Per-model routing:** an exception gives a model its own accounts, in order, and says whether the other accounts help out; all other models use the account order.
 6. **Cross-platform single-user desktop app** (Windows/macOS/Linux) + single Go binary proxy core.
 7. **Zero data collection.** Everything local. Keys stored in an AES-GCM encrypted JSON file.
 
@@ -218,7 +218,7 @@ opencode request
         GoUsageLimitError      → mark window exhausted (resetsAt from retry-after), retry next account (max = #accounts)
         401 AuthError          → mark account invalid, retry next, surface in UI
         429 other / 5xx        → retry next account up to maxRetries=2 per class, else return error as-is
-  → after first byte sent upstream → pure byte-pipe (Flush every chunk), no more retries
+  → after the first content reached the client → byte-pipe (Flush every chunk), no more retries
   → on completion: record outcome (model, account, latency, status, usage if parseable) → store + SSE event
 ```
 
@@ -236,7 +236,7 @@ Streaming pass-through requirements: `http.Flusher`, disable response buffering,
   { "model": "*",              "chain": ["acct-a", "acct-b", "acct-c"] }   // default = global order
 ]
 ```
-- Resolution: exact model match → wildcard `*` → global order.
+- Resolution: the model's rule (any name of the model, dated builds too) → `*` → the account order. With `useOthers` the next step follows when a rule's accounts are out.
 - **Switch threshold** (user decision): an account is skipped once **any** window ≥ 98% (`switchThreshold: 0.98`, configurable 0.50–1.00). Hard-limited accounts (status `rate-limited` or `GoUsageLimitError` seen) are in cooldown until that window's `resetsAt`.
 - Concurrency-safe picker (atomic snapshot of state); no per-request locks on the data path.
 
@@ -280,7 +280,8 @@ Base: `http://127.0.0.1:4881` (separate port; token-authenticated with a session
 | All accounts limited | Return `429 GoUsageLimitError` to opencode with `retry-after` = earliest reset; dashboard red; tray red + optional desktop notification |
 | 401 on an account mid-selection | Mark `invalid` (UI warns), skip, try next |
 | 5xx / network error | Retry next account (≤2 extra attempts), then surface original error |
-| Stream breaks mid-flight | Pass error through (cannot retry safely); logged |
+| Stream breaks before its first content | Retry next account (nothing was sent to the client) |
+| Stream breaks after content | End with an error event in the client's format, so the client retries; logged |
 | Config password forgotten | Reset file (accounts lost) — documented; keys also live only there |
 | Core port busy | Bind fails → admin API reports → UI suggests port+1 |
 | Clock skew | Use upstream `resetsAt` as-is; never compute resets locally |

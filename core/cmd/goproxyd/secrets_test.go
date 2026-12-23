@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/goproxy/goproxy-core/internal/config"
 )
 
 // captureLog redirects the standard logger for the duration of the test.
@@ -105,5 +107,36 @@ func TestResolveSecretNothingSet(t *testing.T) {
 	v, src, err := resolveSecret("config-password", "", "", "")
 	if err != nil || v != "" || src != "" {
 		t.Fatalf("got %q %q %v", v, src, err)
+	}
+}
+
+// "Encrypt config" leaves the password in <data-dir>/config-password. The
+// daemon finds it however it is started; a password given on purpose wins.
+func TestResolveConfigPasswordFindsFileInDataDir(t *testing.T) {
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("GOPROXY_PASSWORD", "")
+	dir := t.TempDir()
+	if pw, err := resolveConfigPassword(dir, "", ""); err != nil || pw != "" {
+		t.Fatalf("no file: got %q, %v", pw, err)
+	}
+	if _, err := config.WriteConfigPassword(dir, "pw-test-datadir"); err != nil {
+		t.Fatal(err)
+	}
+	if pw, err := resolveConfigPassword(dir, "", ""); err != nil || pw != "pw-test-datadir" {
+		t.Fatalf("got %q, %v; want the password from the data dir", pw, err)
+	}
+	if pw, err := resolveConfigPassword(dir, "", writeSecret(t, 0o600, "pw-test-file")); err != nil || pw != "pw-test-file" {
+		t.Fatalf("--password-file must win: got %q, %v", pw, err)
+	}
+	t.Setenv("GOPROXY_PASSWORD", "pw-test-env")
+	if pw, err := resolveConfigPassword(dir, "", ""); err != nil || pw != "pw-test-env" {
+		t.Fatalf("GOPROXY_PASSWORD must win: got %q, %v", pw, err)
+	}
+	t.Setenv("GOPROXY_PASSWORD", "")
+	if err := os.Chmod(filepath.Join(dir, config.ConfigPasswordFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveConfigPassword(dir, "", ""); err == nil || !strings.Contains(err.Error(), "chmod 600") {
+		t.Fatalf("a readable password file must be refused with the fix: %v", err)
 	}
 }

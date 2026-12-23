@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -471,4 +472,37 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(d[i:])
+}
+
+// Only the content of the shortened tool results changes: every other field of
+// every message stays, also the ones GoProxy does not know.
+func TestMaybeAgeKeepsAllFields(t *testing.T) {
+	big := bigText(40 << 10)
+	turn := func(id string) string {
+		return `{"role":"assistant","content":null,"reasoning_content":"I think","tool_calls":[{"id":"` + id + `","type":"function","function":{"name":"bash","arguments":"{}"},"index":0}]},` +
+			`{"role":"tool","tool_call_id":"` + id + `","content":"` + big + `","cache_control":{"type":"ephemeral"}}`
+	}
+	first := `{"role":"user","content":[{"type":"text","text":"a < b & 12345678901234567890","cache_control":{"type":"ephemeral"}}],"name":"me"}`
+	body := `{"model":"m","messages":[` + first + `,` + turn("a") + `,` + turn("b") + `,{"role":"assistant","content":"done"}]}`
+	out, st, changed := MaybeAge([]byte(body), Options{Frontier: 1}, nil)
+	if !changed || st.Aged != 1 {
+		t.Fatalf("aged %+v", st)
+	}
+	parse := func(b []byte) []map[string]any {
+		var d struct{ Messages []map[string]any }
+		dec := json.NewDecoder(strings.NewReader(string(b)))
+		dec.UseNumber()
+		if err := dec.Decode(&d); err != nil {
+			t.Fatal(err)
+		}
+		return d.Messages
+	}
+	want, got := parse([]byte(body)), parse(out)
+	if s, _ := got[2]["content"].(string); !strings.Contains(s, "compacted by GoProxy") {
+		t.Errorf("receipt = %.80v", got[2]["content"])
+	}
+	want[2]["content"] = got[2]["content"]
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("messages changed:\n%.900v\n%.900v", got, want)
+	}
 }

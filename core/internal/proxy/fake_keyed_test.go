@@ -98,6 +98,7 @@ type failoverHarness struct {
 	ts  *httptest.Server
 	reg *accounts.Registry
 	rtr *router.Router
+	srv *Server
 }
 
 func newFailoverHarness(t *testing.T, accts []config.Account, wire func(o *Options)) *failoverHarness {
@@ -115,9 +116,10 @@ func newFailoverHarness(t *testing.T, accts []config.Account, wire func(o *Optio
 	if wire != nil {
 		wire(&opts)
 	}
-	ts := httptest.NewServer(New(opts).Handler())
+	srv := New(opts)
+	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return &failoverHarness{ts: ts, reg: reg, rtr: rtr}
+	return &failoverHarness{ts: ts, reg: reg, rtr: rtr, srv: srv}
 }
 
 func odAccount(id string) config.Account {

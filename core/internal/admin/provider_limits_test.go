@@ -36,7 +36,7 @@ type providersResp struct {
 }
 
 // odRec is a deepseek-v4.1-flash request on Open-Design: 1M input (800K
-// cached) + 100K output = $0.0924 list = charged = 924 credits.
+// cached) + 100K output = $0.1848 list × 0.42 = 777 credits ($0.0777).
 func odRec(at time.Time) store.RequestRecord {
 	return store.RequestRecord{Time: at, AccountID: "od1", Provider: "open-design", Model: "deepseek-v4.1-flash",
 		Status: 200, EstimatedCost: 99, Tokens: store.Tokens{Input: 1_000_000, Cached: 800_000, Output: 100_000}}
@@ -96,8 +96,8 @@ func TestStatsProvidersWindowsUseProviderResetTimes(t *testing.T) {
 	if math.Abs(w5.Start.Sub(now.Add(-3*time.Hour)).Seconds()) > 2 || w5.Sliding || w5.Seconds != 18000 {
 		t.Fatalf("5h window start %v (want %v), sliding %v", w5.Start, now.Add(-3*time.Hour), w5.Sliding)
 	}
-	if w5.GoProxy.Requests != 1 || math.Abs(w5.GoProxy.Charged-0.0924) > 1e-9 || math.Abs(w5.GoProxy.ListUSD-0.0924) > 1e-9 ||
-		math.Abs(w5.GoProxyCredits-924) > 1e-6 {
+	if w5.GoProxy.Requests != 1 || math.Abs(w5.GoProxy.Charged-0.0777) > 1e-9 || math.Abs(w5.GoProxy.ListUSD-0.1848) > 1e-9 ||
+		math.Abs(w5.GoProxyCredits-777) > 1e-6 {
 		t.Fatalf("5h GoProxy totals = %+v", w5.GoProxy)
 	}
 	if w5.Provider == nil || w5.Provider.Used != 9.4 || w5.Provider.Limit != 18 || w5.Provider.Unit != "credits" {
@@ -125,6 +125,50 @@ func TestStatsProviderRequestsCSV(t *testing.T) {
 		!strings.HasPrefix(lines[0], "time,") || !strings.Contains(lines[1], "deepseek-v4.1-flash") {
 		t.Fatalf("csv %d %q:\n%s", resp.StatusCode, resp.Header.Get("Content-Type"), b)
 	}
+	if !strings.HasSuffix(lines[0], ",credits") || !strings.HasSuffix(lines[1], ",777") {
+		t.Errorf("csv has no plan credits (want 777 last):\n%s", b)
+	}
+	var out struct {
+		Requests []struct {
+			ListUSD float64 `json:"listUsd"`
+			Charged float64 `json:"charged"`
+			Credits float64 `json:"credits"`
+		} `json:"requests"`
+	}
+	if code := getJSON(t, ts.URL+"/api/stats/providers/requests?account=od1&from="+from+"&to="+to, &out); code != 200 || len(out.Requests) != 1 {
+		t.Fatalf("GET = %d, %+v", code, out)
+	}
+	if r := out.Requests[0]; math.Abs(r.ListUSD-0.1848) > 1e-9 || math.Abs(r.Charged-0.0777) > 1e-9 || math.Abs(r.Credits-777) > 1e-6 {
+		t.Errorf("request = %+v, want list 0.1848, charged 0.0777, 777 credits", r)
+	}
+}
+
+// An hourly summary row stands for many requests: it is priced as that many
+// average ones, not as one long-context request.
+func TestSummaryRowsArePricedPerRequest(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	rec := store.RequestRecord{Provider: "open-design", Model: "claude-haiku-5.5", Count: 10, Status: 200,
+		Tokens: store.Tokens{Input: 500_000}}
+	list, charged, known := srv.costFunc()(&rec)
+	if !known || math.Abs(list-0.05) > 1e-9 || math.Abs(charged-0.2) > 1e-9 {
+		t.Fatalf("ten summed requests = list %v charged %v known %v, want 0.05 and 0.2", list, charged, known)
+	}
+}
+
+// A request that waited until the peak hours ended costs the off-peak price in
+// Statistics too, as in its record.
+func TestStatisticsPriceARequestWhenItWasSent(t *testing.T) {
+	srv, _, _, _, _, _ := buildAdmin(t)
+	rec := store.RequestRecord{Provider: "opencode", Model: "deepseek-v4.1-flash", Status: 200,
+		Time:   time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC),
+		Tokens: store.Tokens{Input: 1_000_000, Cached: 800_000, Output: 100_000}}
+	if _, charged, _ := srv.costFunc()(&rec); math.Abs(charged-0.1824) > 1e-9 {
+		t.Fatalf("in peak hours: %v, want 0.1824", charged)
+	}
+	rec.SentAt = time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	if _, charged, _ := srv.costFunc()(&rec); math.Abs(charged-0.0924) > 1e-9 {
+		t.Fatalf("sent after them: %v, want 0.0924", charged)
+	}
 }
 
 func TestStatsCostIsRepricedFromTokens(t *testing.T) {
@@ -138,8 +182,8 @@ func TestStatsCostIsRepricedFromTokens(t *testing.T) {
 	if code := getJSON(t, ts.URL+"/api/stats?hours=24", &out); code != 200 {
 		t.Fatalf("GET = %d", code)
 	}
-	if math.Abs(out.Stats.EstimatedCost-2*0.0924) > 1e-9 {
-		t.Fatalf("stats cost = %v, want %v (stored 99 per record ignored)", out.Stats.EstimatedCost, 2*0.0924)
+	if math.Abs(out.Stats.EstimatedCost-2*0.0777) > 1e-9 {
+		t.Fatalf("stats cost = %v, want %v (stored 99 per record ignored)", out.Stats.EstimatedCost, 2*0.0777)
 	}
 }
 
@@ -195,5 +239,52 @@ func TestStatsProvidersUserFilter(t *testing.T) {
 	}
 	if code := getJSON(t, ts.URL+"/api/stats/providers", &plain); code != 200 || plain.UserFiltered {
 		t.Fatalf("unfiltered userFiltered = %v (code %d)", plain.UserFiltered, code)
+	}
+}
+
+// The account card shows GoProxy's own count next to the provider's: plan
+// credits and list price per window, for Open-Design accounts only.
+func TestStateShowsOpenDesignCreditsPerWindow(t *testing.T) {
+	ts := providersAdmin(t, time.Now())
+	type window struct {
+		Name    string  `json:"name"`
+		Credits float64 `json:"goproxyCredits"`
+		ListUSD float64 `json:"goproxyListUsd"`
+	}
+	read := func() map[string][]window {
+		var st struct {
+			Accounts []struct {
+				ID      string   `json:"id"`
+				Windows []window `json:"windows"`
+			} `json:"accounts"`
+		}
+		if code := getJSON(t, ts.URL+"/api/state", &st); code != 200 {
+			t.Fatalf("GET /api/state = %d", code)
+		}
+		out := map[string][]window{}
+		for _, a := range st.Accounts {
+			out[a.ID] = a.Windows
+		}
+		return out
+	}
+	// Counted in the background, so the first answer may not have it yet.
+	var got map[string][]window
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		got = read()
+		if (len(got["od1"]) == 2 && got["od1"][0].Credits > 0) || time.Now().After(deadline) {
+			break
+		}
+	}
+	od := got["od1"]
+	if len(od) != 2 || od[0].Name != "rolling" || math.Abs(od[0].Credits-777) > 1e-6 || math.Abs(od[0].ListUSD-0.1848) > 1e-9 {
+		t.Errorf("5-hour window = %+v, want 777 credits, list 0.1848", od)
+	}
+	if len(od) == 2 && (math.Abs(od[1].Credits-2*777) > 1e-6 || math.Abs(od[1].ListUSD-2*0.1848) > 1e-9) {
+		t.Errorf("7-day window = %+v, want two requests", od[1])
+	}
+	for _, w := range got["a1"] {
+		if w.Credits != 0 || w.ListUSD != 0 {
+			t.Errorf("OpenCode window carries Open-Design credits: %+v", w)
+		}
 	}
 }

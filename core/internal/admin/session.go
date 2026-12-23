@@ -127,6 +127,11 @@ func (s *sessionStore) createSession(mustChange bool) string {
 	tok := hex.EncodeToString(b)
 	s.mu.Lock()
 	now := s.now()
+	for old, info := range s.sessions { // nobody asks for these again
+		if now.After(info.exp) || now.Sub(info.lastSeen) > sessionIdle {
+			delete(s.sessions, old)
+		}
+	}
 	s.sessions[tok] = sessionInfo{exp: now.Add(sessionTTL), lastSeen: now, mustChange: mustChange}
 	s.mu.Unlock()
 	return tok
@@ -154,6 +159,16 @@ func (s *sessionStore) lookup(token string) (sessionInfo, bool) {
 	return info, true
 }
 
+// alive reports whether token is a live session without counting it as use
+// (for watchers that must not keep a login from going idle).
+func (s *sessionStore) alive(token string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, ok := s.sessions[token]
+	now := s.now()
+	return ok && !now.After(info.exp) && now.Sub(info.lastSeen) <= sessionIdle
+}
+
 // valid reports whether token is a live session.
 func (s *sessionStore) valid(token string) bool {
 	_, ok := s.lookup(token)
@@ -171,13 +186,18 @@ func (s *sessionStore) destroy(token string) {
 	}
 }
 
-// destroyAllExcept removes every session except keep.
+// destroyAllExcept removes every session except keep, and ends all terminals
+// but keep's, also those of a session that expired before.
 func (s *sessionStore) destroyAllExcept(keep string) {
 	s.mu.Lock()
 	var ended []context.CancelFunc
 	for tok := range s.sessions {
 		if tok != keep {
 			delete(s.sessions, tok)
+		}
+	}
+	for tok := range s.terminals {
+		if tok != keep {
 			ended = append(ended, s.takeTerminalsLocked(tok)...)
 		}
 	}
@@ -187,8 +207,9 @@ func (s *sessionStore) destroyAllExcept(keep string) {
 	}
 }
 
-// trackTerminal ties an open terminal to the web session that opened it, so
-// logout and a password change end it. The operator token ("") is never
+// trackTerminal ties a terminal to the web session that used it last, so
+// logout and a password change end it. A session that only expires does not: a
+// kept terminal waits for the next login. The operator token ("") is never
 // tied. It returns false when that session has already ended. untrack must
 // be called when the terminal ends.
 func (s *sessionStore) trackTerminal(session string, cancel context.CancelFunc) (untrack func(), ok bool) {
@@ -399,9 +420,9 @@ func equal(a, b string) bool {
 // handleLogin implements POST /api/auth/login. Accepts {"token": string}
 // (the admin token — backward compatible for scripts) and {"username",
 // "password"} (the web UI login). On success it issues a web session.
-// Failures are counted per client IP and, for password logins, per username;
-// either key locks for lockDuration after maxFails failures, and a locked key
-// is refused before any password is checked.
+// Failures are counted per client IP only: locking a username globally would
+// let anyone on the LAN keep the owner out. A locked IP is refused before
+// any password is checked.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -419,9 +440,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	keys := []string{"ip:" + remoteHost(r)}
-	if name := strings.ToLower(strings.TrimSpace(body.Username)); body.Token == "" && name != "" {
-		keys = append(keys, "user:"+name)
-	}
 	for _, k := range keys {
 		if blocked, retry := s.sessions.checkLock(k); blocked {
 			s.lockedOut(w, retry)
@@ -526,6 +544,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if tok := bearer(r.Header.Get("Authorization")); tok != "" {
 		s.sessions.destroy(tok)
+		s.endPages(tok)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -559,6 +578,31 @@ func (s *Server) handleSSETicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ticket": tok, "expiresIn": int(ticketTTL.Seconds())})
+}
+
+// handleVerifyPassword implements POST /api/auth/verify-password
+// {password}: a web session re-enters the admin password so that the
+// recent-password checks (raw keys, export with keys, terminal, PC actions)
+// accept it for the next 10 minutes. The operator token needs no password.
+func (s *Server) handleVerifyPassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	password := body.Password
+	body.Password = ""
+	if !s.requireRecentPassword(w, r, password) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // handleChangePassword implements POST /api/auth/change-password. The caller
@@ -637,6 +681,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.sessions.destroyAllExcept(tok)
+	s.endPagesExcept(tok)
 	s.sessions.clearMustChange(tok)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -34,6 +34,11 @@ func TestGenerateRequestParityHeaders(t *testing.T) {
 	if req.Header.Get("x-session-id") == "" {
 		t.Error("x-session-id missing (stable thread id must be sent)")
 	}
+	// The name Command Code documents since 2026-12-23; without an id its
+	// Provider API answers 400 session_id_required.
+	if id := req.Header.Get("CommandCode-Session-Id"); id == "" || id != req.Header.Get("x-session-id") {
+		t.Errorf("CommandCode-Session-Id = %q, want the thread id", id)
+	}
 }
 
 // TestGenerateRequestToolNameRestore: a request with an over-limit tool name

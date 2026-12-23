@@ -90,3 +90,57 @@ func TestConfigDocumentHeaderTimeoutMilliseconds(t *testing.T) {
 		t.Fatalf("baseURL = %v: other settings must stay", got)
 	}
 }
+
+func TestConfigDocumentCompactionThresholdLowersInputWindow(t *testing.T) {
+	models := []Model{{ID: "big", Context: 1000000}}
+	doc := ConfigDocumentWithCompaction(config.OpencodeSettings{}.Resolved(), "http://gp.test", models, 60,
+		func(m Model) int { return 600000 })
+	ms := doc["providers"].(map[string]any)["goproxy"].(map[string]any)["models"].(map[string]any)
+	limit := ms["big"].(map[string]any)["limit"].(map[string]any)
+	if limit["context"] != 1000000 {
+		t.Fatalf("context = %v, want 1000000", limit["context"])
+	}
+	w, _ := limit["input"].(int)
+	if w == 0 || w >= 1000000 {
+		t.Fatalf("input window = %v, want synthetic window below 1M", limit["input"])
+	}
+	// The synthetic window must make opencode compact at about 600k:
+	// window - max(15% window, 16k) should be within a small rounding margin.
+	start := w - opencodeCompactionBuffer(w)
+	if start < 599000 || start > 601000 {
+		t.Fatalf("compaction starts at %d, want ~600000", start)
+	}
+	// A threshold above the client's default does not change the document.
+	plain := ConfigDocumentWithCompaction(config.OpencodeSettings{}.Resolved(), "http://gp.test", models, 60,
+		func(m Model) int { return 999999 })
+	if _, ok := plain["providers"].(map[string]any)["goproxy"].(map[string]any)["models"].(map[string]any)["big"].(map[string]any)["limit"].(map[string]any)["input"]; ok {
+		t.Fatal("input limit changed for a later-than-default threshold")
+	}
+}
+
+// Compaction starts at the requested point for small thresholds too. start is
+// opencode 2.5.1's own rule: 15% of the window stay free, and at least 16000
+// tokens in a window of 32000 or more.
+func TestOpencodeCompactionWindowStartsWhereAsked(t *testing.T) {
+	start := func(window int) int {
+		free := window * 15 / 100
+		if window >= 32000 && free < 16000 {
+			free = 16000
+		}
+		return window - free
+	}
+	for _, context := range []int{24000, 40000, 128000, 200000, 1000000} {
+		for _, at := range []int{1000, 10000, 20000, 27199, 27200, 27201, 50000, 90000, 90667, 91000, 150000, 600000} {
+			w := opencodeCompactionWindow(context, at)
+			if at >= start(context) {
+				if w != 0 {
+					t.Errorf("window %d, at %d: input %d, want opencode's default", context, at, w)
+				}
+				continue
+			}
+			if w == 0 || w >= context || start(w) < at || start(w) > at+1 {
+				t.Errorf("window %d, at %d: input %d starts at %d", context, at, w, start(w))
+			}
+		}
+	}
+}

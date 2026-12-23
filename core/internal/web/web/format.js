@@ -78,6 +78,43 @@
 
   function pad2(x) { return (x < 10 ? '0' : '') + x; }
 
+  // fmtClock: a moment as "14:20"; with the day when it is not today ("Thu
+  // 09:05"), and the date from a week ahead on. '' for no or the zero time.
+  function fmtClock(iso, now) {
+    var t = new Date(iso || NaN).getTime();
+    if (!isFinite(t) || t <= 0) return '';
+    var n = now || Date.now();
+    var d = new Date(t);
+    var hm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    if (d.toDateString() === new Date(n).toDateString()) return hm;
+    var day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()];
+    if (Math.abs(t - n) >= 6 * DAY) {
+      day += ' ' + d.getDate() + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getMonth()];
+    }
+    return day + ' ' + hm;
+  }
+
+  // fmtFullAt: when a usage window is full at the pace so far, '' when it is
+  // full already or that is not expected before its reset.
+  function fmtFullAt(w, now) {
+    var t = Date.parse((w && w.fullAt) || '');
+    return w && w.percent < 100 && t > (now || Date.now()) ? fmtClock(w.fullAt, now) : '';
+  }
+
+  // fmtPoolOut: when no account can serve any more, from /api/state
+  // quotaForecast; '' when that is not expected, or with fewer than two
+  // accounts in use (the account's own card says it then).
+  function fmtPoolOut(forecast, accounts, now) {
+    var n = now || Date.now();
+    var f = forecast || {};
+    var w = f.rolling || f.weekly || f.monthly || {};
+    var used = (accounts || []).filter(function (a) { return a.enabled && !a.invalid; });
+    if (used.length < 2 || !w.allOutAt || !(Date.parse(w.allOutUntil) > n)) return '';
+    var until = fmtClock(w.allOutUntil, now);
+    if (Date.parse(w.allOutAt) <= n) return 'All accounts are out until ' + until;
+    return 'At this pace all accounts are out at about ' + fmtClock(w.allOutAt, now) + ', until ' + until;
+  }
+
   // quotaLevel(percent, status) → 'low' | 'warn' | 'high':
   //   < 80 green · 80–98 amber · ≥98 or rate-limited red.
   function quotaLevel(percent, status) {
@@ -117,12 +154,60 @@
     return fmtMoney((p / 100) * allow) + '/' + fmtMoney(allow);
   }
 
+  // fmtDateTime: "2026-12-23 00:07", all of it in local time; em-dash for none.
+  function fmtDateTime(iso) {
+    var d = new Date(iso || NaN);
+    if (isNaN(d.getTime()) || d.getFullYear() < 1971) return '\u2014';
+    var p = function (x) { return (x < 10 ? '0' : '') + x; };
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  // fmtSpeed: "68 tok/s", "3.5 tok/s", em-dash when it was not measured. GoProxy
+  // measures it (output tokens from the first to the last token); nothing here
+  // divides by a request's whole time.
+  function fmtSpeed(tps) {
+    var v = Number(tps);
+    if (!isFinite(v) || v <= 0) return '\u2014';
+    return (v < 10 ? trim1(v) : Math.round(v)) + ' tok/s';
+  }
+
+  // fmtFirstToken: the wait for the first token without the time on hold, ""
+  // when there was none (no streaming).
+  function fmtFirstToken(r) {
+    var first = Number(r.firstTokenMs) || 0;
+    return first > 0 ? fmtLatency(Math.max(0, first - (Number(r.pausedMs) || 0))) : '';
+  }
+
+  // fmtReply: speed and first token of a finished request, "68 tok/s \u00b7 1.2s".
+  // Empty for a failed one.
+  function fmtReply(r) {
+    var code = Number(r.status) || 0;
+    if (code < 200 || code >= 400) return '';
+    var first = fmtFirstToken(r);
+    return fmtSpeed(r.speedTps) + (first ? ' \u00b7 ' + first : '');
+  }
+
+  // fmtPrice: a price per 1M tokens, not rounded to cents: "$0.0028", "$0.435",
+  // "$1.10", "$4". Unlike fmtMoney a zero is a price.
+  function fmtPrice(x) {
+    var v = Number(x) || 0;
+    return '$' + (v % 1 === 0 ? String(v) : v.toFixed(4).replace(/0{1,2}$/, ''));
+  }
+
   window.FMT = {
+    price: fmtPrice,
+    dateTime: fmtDateTime,
+    speed: fmtSpeed,
+    firstToken: fmtFirstToken,
+    reply: fmtReply,
     money: fmtMoney,
     compact: fmtCompact,
     tokens: fmtTokens,
     latency: fmtLatency,
     countdown: fmtCountdown,
+    clock: fmtClock,
+    fullAt: fmtFullAt,
+    poolOut: fmtPoolOut,
     quotaLevel: quotaLevel,
     windowLabel: windowLabel,
     windowAllowance: windowAllowance,

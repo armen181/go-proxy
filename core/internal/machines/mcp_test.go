@@ -244,9 +244,15 @@ func TestGrantAccessWritesRestrictedLine(t *testing.T) {
 		t.Fatalf("existing bytes changed:\n%s", ak)
 	}
 	fields := strings.Fields(client)
-	wantExp := g.Expires.Unix()
-	wantTag := "goproxy-mcp:" + g.ID + ":" + itoa(wantExp)
-	wantLine := `restrict,pty,expiry-time="` + g.Expires.Local().Format("20060102150405") + `" ` + fields[0] + " " + fields[1] + " " + wantTag
+	// The PC counts the hour from its own clock, a moment after GoProxy did.
+	_, tail, _ := strings.Cut(ak, "goproxy-mcp:"+g.ID+":")
+	secs, _, _ := strings.Cut(tail, ":")
+	wantExp, _ := strconv.ParseInt(secs, 10, 64)
+	if late := wantExp - g.Expires.Unix(); late < 0 || late > 30 {
+		t.Fatalf("the access ends %d s after the time GoProxy names\n%s", late, ak)
+	}
+	wantTag := "goproxy-mcp:" + g.ID + ":" + itoa(wantExp) + ":laptop"
+	wantLine := `restrict,pty,expiry-time="` + time.Unix(wantExp, 0).Local().Format("20060102150405") + `",command="$HOME/.ssh/goproxy-mcp-` + g.ID + `.sh" ` + fields[0] + " " + fields[1] + " " + wantTag
 	if !strings.Contains(ak, wantLine+"\n") {
 		t.Fatalf("line missing.\nwant %s\nfile:\n%s", wantLine, ak)
 	}
@@ -481,3 +487,39 @@ func TestCommandScriptQuotesSingleQuotes(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// A grant survives a GoProxy restart through the owner tag in its
+// authorized_keys comment, so revoking the key still removes it; the session
+// wrapper script is installed and removed with the line.
+func TestGrantPersistsOwnerAndWrapperAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	f, v := mcpFixture(t)
+	g, err := f.svc.GrantAccess(ctx, v.ID, Actor{ID: "laptop", Name: "laptop"}, ed25519Line(t, "x"), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(f.srv.Home, ".ssh", "goproxy-mcp-"+g.ID+".sh")
+	raw, err := os.ReadFile(wrapper)
+	if err != nil {
+		t.Fatalf("wrapper script: %v", err)
+	}
+	if !strings.Contains(string(raw), "owner laptop") || !strings.Contains(string(raw), "SSH_ORIGINAL_COMMAND") {
+		t.Fatalf("wrapper script content:\n%s", raw)
+	}
+	if info, _ := os.Stat(wrapper); info == nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("wrapper mode = %v", info)
+	}
+	// Simulate a restart: the in-memory grant list is gone, the PC keeps the line.
+	f.svc.grants.mu.Lock()
+	f.svc.grants.byID = map[string]mcpGrant{}
+	f.svc.grants.mu.Unlock()
+	f.svc.RevokeAccess("laptop")
+	waitNoTemporaryLines(t, f)
+	for range 100 {
+		if _, err := os.Stat(wrapper); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("wrapper script remained after revoke")
+}

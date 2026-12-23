@@ -55,6 +55,9 @@ func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	includeKeys := r.URL.Query().Get("keys") == "1"
+	if includeKeys && !s.requireKeyAccess(w, r) {
+		return
+	}
 	cfg := s.opts.Live.Get()
 
 	view := exportConfigView{
@@ -177,17 +180,18 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 		s.log.Printf("admin: persist config: %v", err)
 	}
 	s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
-	s.opts.Router.SetCrossProviderFailover(cfg.Settings.CrossProviderFailoverOn())
+	s.opts.Router.ApplySettings(cfg.Settings)
 	if s.opts.OnSettingsChanged != nil {
 		s.opts.OnSettingsChanged(cfg.Settings)
 	}
+	s.closeStaleGateways()
 	s.publish(proxy.EventConfigChanged, "", "config imported")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": len(cfg.Accounts), "users": len(cfg.Users)})
 }
 
 // mergeImported fills the blank secrets and omitted sections of an imported
 // document from the current config. A sanitized export omits the proxy token,
-// the global VPN password, account keys (keys=0), VPN profiles and
+// the push secrets, the global VPN password, account keys (keys=0), VPN profiles and
 // passwords (keys=0), user token hashes, device API tokens and admin
 // credentials; importing such a document must not wipe them. A value the
 // document does provide always wins. replaceAdminAuth controls whether the
@@ -198,6 +202,14 @@ func mergeImported(cur, in *config.Config, replaceAdminAuth bool) *config.Config
 	}
 	if in.Settings.ProxyToken == "" {
 		in.Settings.ProxyToken = cur.Settings.ProxyToken
+	}
+	if cur.Settings.Push != nil {
+		if in.Settings.Push == nil {
+			p := *cur.Settings.Push
+			in.Settings.Push = &p
+		} else {
+			keepPushSecrets(cur.Settings.Push, in.Settings.Push, func(string) bool { return false })
+		}
 	}
 	if cur.Settings.GlobalVPN != nil {
 		if in.Settings.GlobalVPN == nil {
@@ -277,6 +289,12 @@ func mergeImported(cur, in *config.Config, replaceAdminAuth bool) *config.Config
 		m := *cur.Settings.MCP
 		in.Settings.MCP = &m
 	}
+	// A document must not send the backups to another folder.
+	in.Settings.NightlyBackup = nil
+	if cur.Settings.NightlyBackup != nil {
+		n := *cur.Settings.NightlyBackup
+		in.Settings.NightlyBackup = &n
+	}
 	if cur.SSHIdentity != nil {
 		id := *cur.SSHIdentity
 		in.SSHIdentity = &id
@@ -299,10 +317,11 @@ func mergeImported(cur, in *config.Config, replaceAdminAuth bool) *config.Config
 }
 
 // exportSettings is the settings as exported: secrets blanked, and the MCP
-// switch left out (an import never takes it).
+// switch and the nightly backup left out (an import never takes them).
 func exportSettings(s config.Settings) config.Settings {
 	s = redactSecretSettings(s)
 	s.MCP = nil
+	s.NightlyBackup = nil
 	return s
 }
 

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/jsonx"
 )
 
 // This file ports the Command Code gateway wire conversion from
@@ -297,7 +299,7 @@ func ConvertOpenAIRequestMapped(body []byte) ([]byte, string, map[string]string,
 		gb.Params.ResponseFormat = doc.ResponseFormat
 	}
 
-	out, err := json.Marshal(gb)
+	out, err := jsonx.Marshal(gb)
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -376,7 +378,7 @@ func convertMessages(msgs []openAIMessage, nameMap map[string]string) ([]gateway
 	}
 	for _, m := range msgs {
 		switch m.Role {
-		case "system":
+		case "system", "developer":
 			flushImages()
 			hasSystem = true
 			text := contentText(m.Content)
@@ -496,8 +498,12 @@ func convertAssistantParts(m openAIMessage, nameMap map[string]string) []gateway
 	}
 	for _, tc := range m.ToolCalls {
 		args := json.RawMessage("{}")
-		if tc.Function.Arguments != "" {
-			args = json.RawMessage(tc.Function.Arguments)
+		if a := tc.Function.Arguments; json.Valid([]byte(a)) {
+			args = json.RawMessage(a)
+		} else if a != "" {
+			// Broken JSON of the model stays in the client's history. It is
+			// passed on as text: refusing it would fail every later turn.
+			args = json.RawMessage(mustJSON(map[string]any{"invalid_json": a}))
 		}
 		parts = append(parts, gatewayPart{
 			Type:       "tool-call",
@@ -753,7 +759,7 @@ func strAny(v any) string {
 }
 
 func mustJSON(v any) string {
-	b, err := json.Marshal(v)
+	b, err := jsonx.Marshal(v)
 	if err != nil {
 		return "{}"
 	}
@@ -777,6 +783,7 @@ type CommandStreamConverter struct {
 	buf      []byte
 	started  bool
 	finished bool
+	paused   bool // the last finish event was a pause_turn
 	// toolNames maps a bounded wire tool name back to the client's original
 	// name so aliased (>64 char) tools surface under the name the client knows.
 	toolNames map[string]string
@@ -824,8 +831,8 @@ func (c *CommandStreamConverter) Feed(data []byte) []map[string]any {
 		if payload == "[DONE]" {
 			continue
 		}
-		var ev map[string]any
-		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+		ev := decodeCommandEvent([]byte(payload))
+		if ev == nil {
 			continue
 		}
 		events = append(events, c.emitEvent(ev)...)
@@ -860,12 +867,32 @@ func (c *CommandStreamConverter) FeedLine(line string) []map[string]any {
 	if payload == "[DONE]" || payload == "" {
 		return nil
 	}
-	var ev map[string]any
-	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+	ev := decodeCommandEvent([]byte(payload))
+	if ev == nil {
 		return nil
 	}
 	return c.emitEvent(ev)
 }
+
+// decodeCommandEvent reads one event, or returns nil. The input of a tool call
+// stays as it was written: decoded, a large id would lose its last digits.
+func decodeCommandEvent(payload []byte) map[string]any {
+	var ev map[string]any
+	if json.Unmarshal(payload, &ev) != nil {
+		return nil
+	}
+	if ev["type"] == "tool-call" {
+		var call struct{ Input json.RawMessage }
+		if json.Unmarshal(payload, &call) == nil && len(call.Input) > 0 {
+			ev["input"] = call.Input
+		}
+	}
+	return ev
+}
+
+// Cut reports that the stream ended without its finish event: the connection
+// broke, and the answer is not whole.
+func (c *CommandStreamConverter) Cut() bool { return !c.finished && !c.paused }
 
 func (c *CommandStreamConverter) emitEvent(ev map[string]any) []map[string]any {
 	events := make([]map[string]any, 0, 2)
@@ -891,7 +918,7 @@ func (c *CommandStreamConverter) emitEvent(ev map[string]any) []map[string]any {
 	case "tool-call":
 		args := "{}"
 		if in, ok := ev["input"]; ok {
-			if b, err := json.Marshal(in); err == nil {
+			if b, err := jsonx.Marshal(in); err == nil {
 				args = string(b)
 			}
 		}
@@ -946,6 +973,7 @@ func (c *CommandStreamConverter) emitEvent(ev map[string]any) []map[string]any {
 		// stream that keeps flowing can continue; EOF still terminates it
 		// via Finish().
 		if rawReason == "pause_turn" {
+			c.paused = true
 			break
 		}
 		reason := commandFinishMap[rawReason]

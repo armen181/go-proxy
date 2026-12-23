@@ -61,23 +61,34 @@ func applyAuth(req *http.Request, key string, style upstream.AuthStyle) {
 	}
 }
 
-// bareModelBody strips a vendor prefix from the request's model id
-// ("deepseek/deepseek-v4.1-flash" → "deepseek-v4.1-flash"); bodies whose model
-// has no "/" are returned unchanged.
-func bareModelBody(body []byte) []byte {
+// withModel returns the request body with the model id that name gives for it.
+// Only the model value is re-encoded; every other byte is kept.
+func withModel(body []byte, name func(model string) string) []byte {
 	env, err := parseEnvelope(body)
-	if err != nil {
+	if err != nil || env.Model == "" {
 		return body
 	}
-	i := strings.LastIndex(env.Model, "/")
-	if i < 0 {
-		return body
-	}
-	// Only the model value is re-encoded; every other byte is kept.
-	if env.Set("model", env.Model[i+1:]) != nil {
+	id := name(env.Model)
+	if id == env.Model || env.Set("model", id) != nil {
 		return body
 	}
 	return env.Bytes()
+}
+
+// WireModel is the id a provider's API takes for the model a client named,
+// maybe in another provider's way: the one in the provider's own list, else the
+// bare name.
+func WireModel(p config.ProviderKind, model string) string {
+	id, has, known := config.ModelIDOn(p, model)
+	if !has {
+		id = model[strings.LastIndexByte(model, '/')+1:]
+	}
+	if to := openDesignModelUpgrades[id]; p == config.ProviderOpenDesign && to != "" {
+		if listed, _, _ := config.ModelIDOn(p, to); listed == to || !known {
+			return to
+		}
+	}
+	return id
 }
 
 // planGate says which provider plan-gate answer an error is, if any. The two

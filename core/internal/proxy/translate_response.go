@@ -442,14 +442,14 @@ func translateChatStreamToResponses(dst io.Writer, src io.Reader, model string) 
 	_, readErr := upstream.ScanLines(src, func(line string) bool {
 		if line == "[DONE]" || strings.HasPrefix(line, "[DONE]") {
 			sawDone = true
-			return false
+			return true // the answer is whole; what comes after it does not count
 		}
 		payload := line
 		if strings.HasPrefix(line, "data:") {
 			payload = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if payload == "[DONE]" {
 				sawDone = true
-				return false
+				return true
 			}
 			if payload == "" {
 				return false
@@ -698,7 +698,7 @@ func translateChatStreamToResponses(dst io.Writer, src io.Reader, model string) 
 	// A stream that ends (or fails) before its finish_reason or [DONE] is a
 	// truncation. It must never be reported as response.completed: the client
 	// would treat a half-written tool call or answer as final.
-	truncated := !sawUpstreamError && (readErr != nil || (finishReason == "" && !sawDone))
+	truncated := !sawUpstreamError && !sawDone && (readErr != nil || finishReason == "")
 	if truncated {
 		log.Printf("proxy: chat->responses upstream stream truncated for model %s (read error: %v)", model, readErr)
 		flushToolDones("incomplete")

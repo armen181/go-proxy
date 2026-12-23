@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	"github.com/goproxy/goproxy-core/internal/jsonx"
 )
 
 // reqEnvelope is a request body parsed once at the top level. Each top-level
@@ -100,7 +102,7 @@ func parseEnvelope(b []byte) (*reqEnvelope, error) {
 // Set encodes v as the value of key and marks the body dirty. Only v is
 // encoded; every other value is spliced in as received.
 func (e *reqEnvelope) Set(key string, v any) error {
-	enc, err := json.Marshal(v)
+	enc, err := jsonx.Marshal(v)
 	if err != nil {
 		return err
 	}

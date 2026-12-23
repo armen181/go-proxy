@@ -89,3 +89,40 @@ func TestOpenAPIDocumentsEveryRoute(t *testing.T) {
 		t.Errorf("/api/events (SSE) must be documented")
 	}
 }
+
+// Every event type defined in internal/proxy/events.go must be listed in
+// x-sse-events, so the phone API description cannot drift from the bus.
+func TestOpenAPIDocumentsEverySSEEvent(t *testing.T) {
+	src, err := os.ReadFile("../proxy/events.go")
+	if err != nil {
+		t.Fatalf("read proxy/events.go: %v", err)
+	}
+	re := regexp.MustCompile(`Event\w+\s*=\s*"([^"]+)"`)
+	var want []string
+	for _, m := range re.FindAllStringSubmatch(string(src), -1) {
+		want = append(want, m[1])
+	}
+	if len(want) < 10 {
+		t.Fatalf("expected the event constants in proxy/events.go, found %d", len(want))
+	}
+
+	var doc struct {
+		SSE struct {
+			Events []struct {
+				Type string `json:"type"`
+			} `json:"events"`
+		} `json:"x-sse-events"`
+	}
+	if err := json.Unmarshal(openAPIDocument, &doc); err != nil {
+		t.Fatalf("embedded openapi.json invalid: %v", err)
+	}
+	documented := map[string]bool{}
+	for _, e := range doc.SSE.Events {
+		documented[e.Type] = true
+	}
+	for _, typ := range append([]string{"state"}, want...) {
+		if !documented[typ] {
+			t.Errorf("SSE event %q is missing from x-sse-events in openapi.json", typ)
+		}
+	}
+}

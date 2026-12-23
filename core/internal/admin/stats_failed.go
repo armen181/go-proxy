@@ -29,8 +29,10 @@ func shortError(s string) string {
 // handleStatsFailed implements GET /api/stats/failed — the failed requests
 // (status < 200 or >= 400) of a window, newest first, with the failure kinds
 // grouped. Query: minutes=N or hours=N (see statsSince), userId, model,
-// limit (default 500, max 5000). Groups and total cover every matching
-// failure, not only the listed ones.
+// limit (default 500, max 5000), cleared=1 to include the failures cleared
+// with "Clear errors" (marked "cleared"). Groups and total cover every
+// matching failure, not only the listed ones; clearedCount is the number of
+// cleared failures in the window.
 func (s *Server) handleStatsFailed(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
@@ -44,6 +46,7 @@ func (s *Server) handleStatsFailed(w http.ResponseWriter, r *http.Request) {
 		limit = min(v, 5000)
 	}
 	userID, model := q.Get("userId"), q.Get("model")
+	withCleared := q.Get("cleared") == "1"
 
 	names := map[string]string{}
 	if s.opts.Registry != nil {
@@ -62,19 +65,26 @@ func (s *Server) handleStatsFailed(w http.ResponseWriter, r *http.Request) {
 		Error     string    `json:"error"`
 		SessionID string    `json:"sessionId,omitempty"`
 		LatencyMS int64     `json:"latencyMs"`
+		Cleared   bool      `json:"cleared,omitempty"`
 	}
 	failed := []row{}
 	groups := map[failedGroup]int{}
-	total := 0
+	total, clearedCount := 0, 0
 	var matched []*store.RequestRecord
 	recs := s.recentRequests(0)
 	for i := range recs {
 		rec := &recs[i]
-		if rec.Status >= 200 && rec.Status < 400 {
+		if !store.FailedStatus(rec.Status) {
 			continue
 		}
 		if (!since.IsZero() && rec.Time.Before(since)) || (userID != "" && rec.UserID != userID) || (model != "" && rec.Model != model) {
 			continue
+		}
+		if rec.ErrorCleared {
+			clearedCount++
+			if !withCleared {
+				continue
+			}
 		}
 		total++
 		matched = append(matched, rec)
@@ -91,7 +101,7 @@ func (s *Server) handleStatsFailed(w http.ResponseWriter, r *http.Request) {
 			name = rec.AccountID
 		}
 		failed = append(failed, row{rec.Time, rec.Model, rec.Provider, rec.AccountID, name, rec.Status,
-			rec.Error, rec.SessionID, rec.LatencyMS})
+			rec.Error, rec.SessionID, rec.LatencyMS, rec.ErrorCleared})
 	}
 	list := make([]failedGroup, 0, len(groups))
 	for g, n := range groups {
@@ -110,5 +120,6 @@ func (s *Server) handleStatsFailed(w http.ResponseWriter, r *http.Request) {
 	if len(list) > 10 {
 		list = list[:10]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"failed": failed, "groups": list, "total": total})
+	writeJSON(w, http.StatusOK, map[string]any{"failed": failed, "groups": list, "total": total,
+		"clearedCount": clearedCount, "errorsClearedAt": clearMark(s.opts.Store.ErrorsClearedAt())})
 }

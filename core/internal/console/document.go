@@ -45,10 +45,23 @@ func FilterModels(s config.OpencodeSettings, all []Model) []Model {
 // providers, so the sign-in token never goes to opencode.ai. headerTimeoutSec
 // is how long opencode waits for the first answer (settings.headerTimeout, ms).
 func ConfigDocument(s config.OpencodeSettings, baseURL string, models []Model, headerTimeoutSec int) map[string]any {
+	return ConfigDocumentWithCompaction(s, baseURL, models, headerTimeoutSec, nil)
+}
+
+// ConfigDocumentWithCompaction is ConfigDocument with the earlier
+// auto-compaction threshold: compactAt returns the token threshold for a
+// model (0 = client default). Because opencode's compaction threshold is the
+// model window minus a buffer, the model's input limit is lowered so that its
+// automatic compaction starts at the requested token count.
+func ConfigDocumentWithCompaction(s config.OpencodeSettings, baseURL string, models []Model, headerTimeoutSec int, compactAt func(Model) int) map[string]any {
 	s = s.Resolved()
 	ms := make(map[string]any, len(models))
 	for _, m := range models {
-		ms[m.ID] = modelDocument(m)
+		threshold := 0
+		if compactAt != nil {
+			threshold = compactAt(m)
+		}
+		ms[m.ID] = modelDocumentCompacted(m, threshold)
 	}
 	return map[string]any{
 		"providers": map[string]any{
@@ -69,7 +82,38 @@ func ConfigDocument(s config.OpencodeSettings, baseURL string, models []Model, h
 	}
 }
 
-func modelDocument(m Model) map[string]any {
+// opencodeCompactionWindow returns the synthetic input window opencode needs
+// so that its automatic compaction starts at threshold tokens. 0 means no
+// change: the default already compacts at or before that point.
+func opencodeCompactionWindow(context, threshold int) int {
+	if threshold <= 0 || context <= 0 || threshold >= context-opencodeCompactionBuffer(context) {
+		return 0
+	}
+	w := (threshold*100 + 84) / 85
+	if w-opencodeCompactionBuffer(w) < threshold {
+		w = threshold + opencodeMinBuffer
+	}
+	if w >= context {
+		return 0
+	}
+	return w
+}
+
+// opencodeMinBuffer is opencode's smallest buffer in a window of at least
+// twice that size.
+const opencodeMinBuffer = 16000
+
+// opencodeCompactionBuffer is what opencode (2.5.1) leaves free in a window:
+// 15%, and at least opencodeMinBuffer unless the window is small.
+func opencodeCompactionBuffer(window int) int {
+	b := window * 15 / 100
+	if window >= 2*opencodeMinBuffer {
+		b = max(b, opencodeMinBuffer)
+	}
+	return b
+}
+
+func modelDocumentCompacted(m Model, compactAtTokens int) map[string]any {
 	name := m.Name
 	if name == "" {
 		name = m.ID
@@ -92,6 +136,9 @@ func modelDocument(m Model) map[string]any {
 	limit := map[string]any{}
 	if m.Context > 0 {
 		limit["context"] = m.Context
+	}
+	if w := opencodeCompactionWindow(m.Context, compactAtTokens); w > 0 {
+		limit["input"] = w
 	}
 	if m.Output > 0 {
 		limit["output"] = m.Output

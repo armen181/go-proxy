@@ -163,7 +163,7 @@ func TestPipelineForwardsReceivedBytes(t *testing.T) {
 		var rec store.RequestRecord
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-		srv.serveInference(w, req, "/v1/chat/completions", http.MethodPost, upstream.AuthBearer, []byte(c.in), &rec)
+		srv.serveInference(req.Context(), w, req, "/v1/chat/completions", http.MethodPost, upstream.AuthBearer, []byte(c.in), &rec)
 		if w.Code != http.StatusOK {
 			t.Fatalf("status = %d: %s", w.Code, w.Body.String())
 		}

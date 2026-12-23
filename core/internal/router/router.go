@@ -10,8 +10,10 @@
 package router
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +39,9 @@ type PickResult struct {
 	// BestEffort is true when the account was over the switch threshold but
 	// no better candidate existed.
 	BestEffort bool
+	// Candidates are all accounts that may serve the request, in the order to
+	// ask them: AccountID first, then the ones to fail over to.
+	Candidates []string
 	// Error is a synthesized GoUsageLimitError when no account is eligible.
 	Error *upstream.Error
 }
@@ -47,14 +52,18 @@ type account struct {
 	name          string
 	enabled       bool
 	invalid       bool
+	retryAt       time.Time // when an invalid account may be asked again
 	cooldownUntil time.Time
-	quota         quota.Usage
-	state         quota.State
-	provider      config.ProviderKind
-	// quotaAdvisory marks a display-only reading (Open-Design control plane):
-	// its percentages are not evidence about the runtime credential, so the
-	// threshold/hard-limit rules ignore it.
-	quotaAdvisory bool
+	// cooldownWhy is the reason of the bench, cooldownManual that the user set it.
+	cooldownWhy    string
+	cooldownManual bool
+	quota          quota.Usage
+	state          quota.State
+	provider       config.ProviderKind
+	// quotaUnread marks an account whose allowance cannot be read (Open-Design
+	// without a control key): it has no percentages, so the threshold and
+	// full-limit rules have nothing to judge and it stays eligible.
+	quotaUnread bool
 	// stale is true when the cached quota could not be refreshed for several
 	// consecutive polls. A stale account still serves as a last resort but no
 	// longer counts as healthy for the switch-threshold decision.
@@ -67,11 +76,13 @@ type snapshot struct {
 	rules     []config.RoutingRule // exact + wildcard pins
 	groups    []config.ProviderGroup
 	accounts  map[string]account
-	groupOf   map[string]string // account id → owning group id (first group wins)
-	ungrouped []string          // accounts not in any group (global order)
-	preferred string            // manual override for un-pinned models
-	paused    bool
-	builtAt   time.Time
+	// exactOrder: the account order counts as it is, not the reset times.
+	exactOrder bool
+	groupOf    map[string]string // account id → owning group id (first group wins)
+	ungrouped  []string          // accounts not in any group (global order)
+	preferred  string            // manual override for un-pinned models
+	paused     bool
+	builtAt    time.Time
 	// version is the registry version this snapshot was built from. A
 	// rebuild that read an older registry must not replace a newer snapshot.
 	version uint64
@@ -84,7 +95,25 @@ type Router struct {
 	// crossOff disables the other-provider fallback tier for provider-pinned
 	// models (zero value = fallback on, the default).
 	crossOff atomic.Bool
+	// sticky keeps a session on the account that served it while that account
+	// is still usable (not hard-limited, disabled, invalid or in cooldown).
+	stickyMu sync.Mutex
+	sticky   map[stickyKey]stickyEntry
 }
+
+// stickyKey: per model, because each model has its own prompt cache, and one
+// client may use several providers in one session.
+type stickyKey struct{ session, model string }
+
+type stickyEntry struct {
+	accountID string
+	expires   time.Time
+}
+
+const (
+	stickyTTL    = 24 * time.Hour
+	maxStickyMap = 10000
+)
 
 // SetCrossProviderFailover turns the other-provider fallback tier for
 // provider-pinned models on or off (settings.crossProviderFailover).
@@ -117,12 +146,14 @@ func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule,
 			name:          a.Name,
 			enabled:       a.Enabled,
 			invalid:       a.Invalid,
+			retryAt:       a.InvalidRetryAt,
 			cooldownUntil: a.CooldownUntil,
-			quota:         a.Quota,
-			state:         a.State,
-			provider:      a.Provider,
-			quotaAdvisory: a.QuotaAdvisory || a.Quota.Advisory,
-			stale:         a.Stale,
+			cooldownWhy:   a.CooldownReason, cooldownManual: a.CooldownManual,
+			quota:       a.Quota,
+			state:       a.State,
+			provider:    a.Provider,
+			quotaUnread: a.Quota.Unsupported,
+			stale:       a.Stale,
 		}
 	}
 	// Build the group layer: account → owning group (first group wins).
@@ -162,7 +193,7 @@ func (r *Router) RebuildFull(reg *accounts.Registry, rules []config.RoutingRule,
 			s.preferred = prev.preferred
 		}
 	}
-	s.paused = prev.paused
+	s.paused, s.exactOrder = prev.paused, prev.exactOrder
 	r.cur.Store(s)
 	r.mu.Unlock()
 }
@@ -186,6 +217,24 @@ func (r *Router) SetPreferred(id string) error {
 	return nil
 }
 
+// ApplySettings takes over the settings that decide about accounts, except the
+// switch threshold (RebuildFull).
+func (r *Router) ApplySettings(s config.Settings) {
+	r.SetCrossProviderFailover(s.CrossProviderFailoverOn())
+	r.SetExactOrder(s.ExactAccountOrder)
+}
+
+// SetExactOrder makes the account order count as it is
+// (settings.exactAccountOrder): the first account that can serve does. Without
+// it the account whose quota resets first leads within a provider.
+func (r *Router) SetExactOrder(on bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s2 := *r.cur.Load()
+	s2.exactOrder = on
+	r.cur.Store(&s2)
+}
+
 // SetPaused enables/disables the kill-switch: when paused, Pick always fails.
 func (r *Router) SetPaused(paused bool) {
 	r.mu.Lock()
@@ -196,132 +245,14 @@ func (r *Router) SetPaused(paused bool) {
 	r.cur.Store(&s2)
 }
 
-// Candidates returns the ordered candidate account ids for a model:
-// exact pin chain → wildcard "*" chain → global order (with the preferred
-// override lifted to the front for un-pinned models). When provider groups
-// are configured and no rule pins the model, the group order (config order)
-// supplies the chain: every enabled, un-paused group whose allow-list permits
-// the model contributes its member accounts in order.
-func (r *Router) Candidates(model string) []string {
-	s := r.cur.Load()
-	if len(s.accounts) == 0 {
-		return nil
-	}
-	// Rule pins (exact + wildcard) take precedence over groups — the
-	// account-level chain semantics are unchanged.
-	var chain []string
-	ruled := false
-	for _, rule := range s.rules {
-		if rule.Model == model {
-			chain = rule.Chain
-			ruled = true
-			break
-		}
-	}
-	if !ruled {
-		for _, rule := range s.rules {
-			if rule.Model == "*" {
-				chain = rule.Chain
-				ruled = true
-				break
-			}
-		}
-	}
-	// A provider-scoped model id restricts routing to the provider it names
-	// (AGENTS.md §3: provider-scoped ids decide which upstream account is
-	// used). Group allow-lists still order the chain *within* that provider and
-	// its remaining accounts form the failover tier. An explicit routing rule
-	// outranks the prefix — an operator-pinned chain is deliberate.
-	pinned := false
-	if !ruled {
-		if p, ok := providerForModel(model); ok {
-			chain = s.providerChain(p, model)
-			// Fallback tier: the same model on every other provider's
-			// accounts, so an exhausted provider never stops the work (the
-			// proxy maps the model id per provider). Group allow-lists still
-			// gate it: with groups configured, only accounts whose group
-			// permits the model (plus ungrouped ones) join; else global order.
-			if !r.crossOff.Load() {
-				tier := s.order
-				if len(s.groups) > 0 {
-					tier = s.groupChain(model)
-				}
-				for _, id := range tier {
-					if a, ok := s.accounts[id]; ok && a.provider != p {
-						chain = append(chain, id)
-					}
-				}
-			}
-			pinned = true
-		}
-	}
-	if !ruled && !pinned {
-		chain = s.groupChain(model)
-	}
-	// When groups are configured, the group chain is authoritative even when
-	// empty (no group permits the model → no candidates); the global order
-	// fallback applies only in flat routing (no groups).
-	if !pinned && chain == nil && len(s.groups) == 0 {
-		chain = s.order
-	}
-	// Filter to accounts that exist, dedupe.
-	seen := map[string]bool{}
-	var out []string
-	if s.preferred != "" && !ruled && !pinned && len(s.groups) == 0 {
-		// Preferred applies to un-pinned models only (and only in flat
-		// routing; a group-managed account pool ignores the manual override).
-		if _, ok := s.accounts[s.preferred]; ok && !seen[s.preferred] {
-			out = append(out, s.preferred)
-			seen[s.preferred] = true
-		}
-	}
-	for _, id := range chain {
-		if _, ok := s.accounts[id]; ok && !seen[id] {
-			out = append(out, id)
-			seen[id] = true
-		}
-	}
-	return out
-}
-
-// groupChain resolves the ordered account chain contributed by the provider
-// groups for a model: every enabled, un-paused group whose allow-list permits
-// the model contributes its member accounts (in group order). The ungrouped
-// accounts (accounts outside every group, in global order) are appended as a
-// SECONDARY fallback chain: a group is the PRIMARY provider for its allowed
-// models, and other providers are only used when every member of every
-// matching group is at its limit (the picker walks group members first and
-// only reaches the fallback when they are all exhausted).
-func (s *snapshot) groupChain(model string) []string {
-	if len(s.groups) == 0 {
-		return nil
-	}
-	norm := upstream.NormalizeModelName(model)
-	var out []string
-	for _, g := range s.groups {
-		if !g.Enabled || g.Paused {
-			continue
-		}
-		if !s.groupAllows(g, norm) {
-			continue
-		}
-		out = append(out, g.Accounts...)
-	}
-	if len(out) > 0 {
-		// Group members first; ungrouped accounts as the fallback tier.
-		return append(out, s.ungrouped...)
-	}
-	return s.ungrouped
-}
-
 // groupAllows reports whether a group's model allow-list permits the model
-// (normalized match). An empty allow-list is unrestricted.
-func (s *snapshot) groupAllows(g config.ProviderGroup, norm string) bool {
+// (by its config.ModelKey). An empty allow-list is unrestricted.
+func (s *snapshot) groupAllows(g config.ProviderGroup, key string) bool {
 	if len(g.Models) == 0 {
 		return true
 	}
 	for _, m := range g.Models {
-		if upstream.NormalizeModelName(m) == norm {
+		if config.ModelKey(m) == key {
 			return true
 		}
 	}
@@ -344,75 +275,73 @@ func providerForModel(model string) (config.ProviderKind, bool) {
 	return "", false
 }
 
-// providerChain resolves the candidate chain for a provider-pinned model:
-// accounts of that provider ONLY, with the model's matching-group members
-// first (the group still expresses preference), then the rest of the
-// provider's accounts in global priority order.
-func (s *snapshot) providerChain(p config.ProviderKind, model string) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(id string) {
-		a, ok := s.accounts[id]
-		if !ok || seen[id] || a.provider != p {
-			return
-		}
-		seen[id] = true
-		out = append(out, id)
+func (r *Router) stickyLookup(session, model string) (string, bool) {
+	r.stickyMu.Lock()
+	defer r.stickyMu.Unlock()
+	if r.sticky == nil {
+		return "", false
 	}
-	for _, id := range s.groupChain(model) {
-		add(id)
+	k := stickyKey{session, model}
+	e, ok := r.sticky[k]
+	if !ok {
+		return "", false
 	}
-	for _, id := range s.order {
-		add(id)
+	if time.Now().After(e.expires) {
+		delete(r.sticky, k)
+		return "", false
 	}
-	return out
+	return e.accountID, true
 }
 
-// Pick resolves the best account for model. If none is eligible it returns a
-// best-effort pick (over-threshold but not hard-limited) or a synthesized
-// GoUsageLimitError with retry-after = earliest resetsAt across candidates.
-func (r *Router) Pick(model string) PickResult {
-	s := r.cur.Load()
-	if s.paused {
-		return PickResult{Error: synthesizedLimit(s, nil, "Routing is paused by the kill-switch.")}
+func (r *Router) stickySet(session, model, accountID string) {
+	r.stickyMu.Lock()
+	defer r.stickyMu.Unlock()
+	if r.sticky == nil {
+		r.sticky = make(map[stickyKey]stickyEntry)
 	}
-	candidates := r.Candidates(model)
-	if len(candidates) == 0 {
-		return PickResult{Error: synthesizedLimit(s, nil,
-			fmt.Sprintf("No account can serve model %q: no enabled account of its provider matches.", model))}
-	}
-	// Every id comes from Candidates(), which already filtered to accounts in
-	// this same immutable snapshot, so the lookups cannot miss. A pinned model
-	// is picked in tiers: the pinned provider's accounts (strict, then best
-	// effort) before the other-provider fallback tier, so the fallback only
-	// serves when the pinned provider cannot serve at all.
-	tiers := [][]string{candidates}
-	if p, ok := providerForModel(model); ok {
-		var home, other []string
-		for _, id := range candidates {
-			if s.accounts[id].provider == p {
-				home = append(home, id)
-			} else {
-				other = append(other, id)
+	now := time.Now()
+	if len(r.sticky) >= maxStickyMap {
+		for k, e := range r.sticky {
+			if now.After(e.expires) {
+				delete(r.sticky, k)
 			}
 		}
-		tiers = [][]string{home, other}
-	}
-	for _, tier := range tiers {
-		for _, id := range tier {
-			if r.eligible(s, s.accounts[id]) {
-				return PickResult{AccountID: id, GroupID: s.groupOf[id]}
-			}
-		}
-		// Best effort: enabled, not hard-limited, not invalid, not in
-		// cooldown — but over the switch threshold.
-		for _, id := range tier {
-			if r.softEligible(s, s.accounts[id]) {
-				return PickResult{AccountID: id, GroupID: s.groupOf[id], BestEffort: true}
+		if len(r.sticky) >= maxStickyMap {
+			for k := range r.sticky {
+				delete(r.sticky, k)
+				break
 			}
 		}
 	}
-	return PickResult{Error: exhaustedError(s, model, candidates)}
+	r.sticky[stickyKey{session, model}] = stickyEntry{accountID: accountID, expires: now.Add(stickyTTL)}
+}
+
+// resetAt is the earliest known reset across an account's quota windows. A
+// zero time means no reset data (treated as the latest).
+func resetAt(a account) time.Time {
+	var earliest time.Time
+	for _, w := range a.quota.Windows() {
+		if w.ResetsAt.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || w.ResetsAt.Before(earliest) {
+			earliest = w.ResetsAt
+		}
+	}
+	return earliest
+}
+
+func soonerReset(candidate, current account) bool {
+	c, cur := resetAt(candidate), resetAt(current)
+	if c.IsZero() {
+		return false
+	}
+	if cur.IsZero() {
+		return true
+	}
+	// Treat near-simultaneous resets (same poll batch) as a tie so explicit
+	// chain/order priority is kept.
+	return cur.Sub(c) > time.Minute
 }
 
 // eligible is the strict rule: enabled, healthy, fresh data, every window below
@@ -424,9 +353,7 @@ func (r *Router) eligible(s *snapshot, a account) bool {
 	if !a.cooldownUntil.IsZero() && time.Now().Before(a.cooldownUntil) {
 		return false
 	}
-	if a.quotaAdvisory {
-		// A control-plane reading is display-only; it cannot exclude the
-		// runtime credential from routing.
+	if a.quotaUnread {
 		return true
 	}
 	if a.quota.HardLimited() {
@@ -436,15 +363,15 @@ func (r *Router) eligible(s *snapshot, a account) bool {
 }
 
 // softEligible relaxes the threshold: the account is merely over-threshold
-// but not hard-limited, invalid, or in cooldown.
+// but not hard-limited or in cooldown, and its key was not refused lately.
 func (r *Router) softEligible(s *snapshot, a account) bool {
-	if !a.enabled || a.invalid {
+	if !a.enabled || a.keyRefused() {
 		return false
 	}
 	if !a.cooldownUntil.IsZero() && time.Now().Before(a.cooldownUntil) {
 		return false
 	}
-	if a.quotaAdvisory {
+	if a.quotaUnread {
 		return true
 	}
 	return !a.quota.HardLimited()
@@ -463,6 +390,8 @@ func exhaustedError(s *snapshot, model string, candidates []string) *upstream.Er
 	now := time.Now()
 	var next time.Time
 	var nextName string
+	back := false // some account comes back by itself
+	var never []string
 	consider := func(t time.Time, name string) {
 		if t.After(now) && (next.IsZero() || t.Before(next)) {
 			next, nextName = t, name
@@ -470,13 +399,29 @@ func exhaustedError(s *snapshot, model string, candidates []string) *upstream.Er
 	}
 	for _, id := range candidates {
 		a, ok := s.accounts[id]
-		if !ok || !a.enabled || a.invalid {
-			continue // never comes back on its own
+		if !ok {
+			continue
 		}
+		if why := a.outForGood(); why != "" {
+			never = append(never, cmp.Or(a.name, id)+": "+why)
+			continue
+		}
+		back = true
 		consider(a.cooldownUntil, a.name)
-		if !a.quotaAdvisory && a.quota.HardLimited() {
-			consider(a.quota.EarliestReset(), a.name)
+		if !a.quotaUnread && a.quota.HardLimited() {
+			// Free again when every full window has reset, not at the soonest
+			// reset of any window: a full weekly window is not cured by the
+			// 5-hour window's reset.
+			if t := a.quota.BlockedUntil(); !t.IsZero() {
+				consider(t, a.name)
+			} else {
+				consider(a.quota.EarliestReset(), a.name)
+			}
 		}
+	}
+	if !back {
+		// Waiting does not help, so nothing in the reply may suggest it.
+		return unavailable(model, never)
 	}
 	msg := fmt.Sprintf("All accounts for %q are out of quota or rate-limited.", model)
 	secs := 3600
@@ -499,6 +444,33 @@ func exhaustedError(s *snapshot, model string, candidates []string) *upstream.Er
 	}
 }
 
+// unavailable is the error for a request no account can serve, now or later,
+// until the user changes something: why has one entry per account.
+func unavailable(model string, why []string) *upstream.Error {
+	msg := "GoProxy has no account yet. Add one on its Accounts page."
+	if len(why) > 0 {
+		if n := len(why) - 5; n > 0 {
+			why = append(why[:5:5], fmt.Sprintf("and %d more", n))
+		}
+		msg = fmt.Sprintf("No account can serve %q (%s). Change this on GoProxy's Accounts or Routing page.", model, strings.Join(why, "; "))
+	}
+	return &upstream.Error{StatusCode: http.StatusServiceUnavailable, Type: "NoAccountAvailable", Message: msg}
+}
+
+func (a account) keyRefused() bool { return a.invalid && time.Now().Before(a.retryAt) }
+
+// outForGood says why an account stays out until the user does something, or
+// "" when it does not.
+func (a account) outForGood() string {
+	switch {
+	case !a.enabled:
+		return "turned off"
+	case a.invalid:
+		return "the provider refuses its key"
+	}
+	return ""
+}
+
 // humanDuration renders d rounded to the minute without the trailing "0s"
 // ("1m", "95h59m"); under a minute is "<1m".
 func humanDuration(d time.Duration) string {
@@ -518,11 +490,14 @@ func synthesizedLimit(s *snapshot, candidates []string, message string) *upstrea
 	earliest := time.Time{}
 	for _, id := range candidates {
 		acct := s.accounts[id]
-		if acct.quotaAdvisory {
-			// A display-only reading cannot advertise a recovery time.
+		if acct.quotaUnread {
 			continue
 		}
-		if er := acct.quota.EarliestReset(); !er.IsZero() &&
+		er := acct.quota.BlockedUntil()
+		if er.IsZero() {
+			er = acct.quota.EarliestReset()
+		}
+		if !er.IsZero() &&
 			(earliest.IsZero() || er.Before(earliest)) {
 			earliest = er
 		}
@@ -555,6 +530,86 @@ func (r *Router) HealthyCount() int {
 		}
 	}
 	return n
+}
+
+// NextAccount describes the account the router expects to serve the next
+// request (or why it cannot say). It is the server-side version of the web
+// UI's "Next request -> account" estimate for the phone app.
+type NextAccount struct {
+	AccountID      string              `json:"accountId,omitempty"`
+	AccountName    string              `json:"accountName,omitempty"`
+	Provider       config.ProviderKind `json:"provider,omitempty"`
+	GroupID        string              `json:"groupId,omitempty"`
+	BestEffort     bool                `json:"bestEffort,omitempty"`
+	DependsOnModel bool                `json:"dependsOnModel,omitempty"`
+	Note           string              `json:"note,omitempty"`
+}
+
+// Preview describes what the router would do for one model without sending a
+// request: the ordered candidates, the account that would serve it, and the
+// synthesized error when none can.
+type Preview struct {
+	Model      string       `json:"model"`
+	Paused     bool         `json:"paused"`
+	Threshold  float64      `json:"threshold"`
+	Candidates []string     `json:"candidates"`
+	Next       *NextAccount `json:"next,omitempty"`
+	// Because says why Next is next: "its quota resets first, in 2 h".
+	Because string `json:"because,omitempty"`
+	// Accounts are all accounts in the order they are asked, each with the
+	// reason; the ones that are never asked for this model come last.
+	Accounts []AccountPlace  `json:"accounts"`
+	Error    *upstream.Error `json:"error,omitempty"`
+}
+
+func nextFromPick(s *snapshot, pr PickResult) *NextAccount {
+	if pr.AccountID == "" {
+		return nil
+	}
+	a := s.accounts[pr.AccountID]
+	name := a.name
+	if name == "" {
+		name = pr.AccountID
+	}
+	return &NextAccount{AccountID: pr.AccountID, AccountName: name, Provider: a.provider,
+		GroupID: pr.GroupID, BestEffort: pr.BestEffort}
+}
+
+// Preview answers "which account serves this model right now?" without
+// mutating any state. A model is required; a provider-scoped or pinned model
+// gets the same candidate order and pick the proxy would use.
+func (r *Router) Preview(model string) Preview {
+	s := r.cur.Load()
+	pr := r.Pick(model)
+	p := Preview{Model: model, Paused: s.paused, Threshold: s.threshold, Candidates: pr.Candidates}
+	if len(p.Candidates) == 0 {
+		p.Candidates = append([]string{}, r.Candidates(model)...)
+	}
+	p.Next = nextFromPick(s, pr)
+	if p.Next == nil {
+		p.Error = pr.Error
+	}
+	p.Accounts, p.Because = r.explain(s, model, r.crossOff.Load())
+	return p
+}
+
+// NextUnpinned reports the account expected to serve the next request of a new
+// session for a model without a rule of its own. With provider groups enabled
+// the answer depends on the model.
+func (r *Router) NextUnpinned() NextAccount {
+	s := r.cur.Load()
+	if s.paused {
+		return NextAccount{Note: "routing is paused, requests are refused"}
+	}
+	for _, g := range s.groups {
+		if g.Enabled && !g.Paused {
+			return NextAccount{Note: "depends on the model (provider groups decide)", DependsOnModel: true}
+		}
+	}
+	if next := nextFromPick(s, r.Pick("")); next != nil {
+		return *next
+	}
+	return NextAccount{Note: "no account can serve right now (all out of quota or benched)"}
 }
 
 // Snapshot exposes the current immutable snapshot (admin/UI).

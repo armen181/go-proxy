@@ -301,7 +301,7 @@ func TestReplayRefusesRedactedBody(t *testing.T) {
 		_, _ = w.Write([]byte(successBody))
 	})
 	srv, _, _, _ := newCustomProxy(t, h, config.DefaultSettings())
-	_, err := srv.ReplayRequest(store.BodyRecord{
+	_, err := srv.ReplayRequest(t.Context(), store.BodyRecord{
 		ID: "b1", Path: "/v1/chat/completions", Method: http.MethodPost,
 		RequestJSON: []byte(`{"model":"deepseek-v4-flash","messages":[]}`),
 		Redacted:    true,

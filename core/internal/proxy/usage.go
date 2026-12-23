@@ -112,6 +112,9 @@ func mergeUsage(a, b store.Tokens) store.Tokens {
 	if b.CacheWrite > 0 {
 		out.CacheWrite = b.CacheWrite
 	}
+	if b.Reasoning > 0 {
+		out.Reasoning = b.Reasoning
+	}
 	out.Total = out.Input + out.Output
 	out.Reported = a.Reported || b.Reported
 	if b.CacheProvenance == store.CacheObserved || (b.CacheProvenance == store.CacheSynthesized && a.CacheProvenance != store.CacheObserved) {
@@ -136,6 +139,15 @@ type tokenUsage struct {
 		CachedTokens        *int `json:"cached_tokens"`
 		CacheCreationTokens *int `json:"cache_creation_tokens"`
 	} `json:"prompt_tokens_details"`
+	InputTokensDetails *struct {
+		CachedTokens *int `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+	CompletionTokensDetails reasoningDetails `json:"completion_tokens_details"`
+	OutputTokensDetails     reasoningDetails `json:"output_tokens_details"`
+}
+
+type reasoningDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens"`
 }
 
 // reported is true when the upstream sent any recognizable usage counter.
@@ -149,7 +161,9 @@ func (t *tokenUsage) reported() bool {
 //
 //   - OpenAI shape (prompt_tokens): prompt_tokens already INCLUDE cached tokens
 //     (the cache detail is a subset), so Input is prompt_tokens as reported.
-//   - Anthropic shape (input_tokens): input_tokens EXCLUDES cache reads and
+//   - Responses shape (input_tokens with input_tokens_details): the same,
+//     input_tokens INCLUDE the cached ones.
+//   - Anthropic shape (input_tokens without that detail): input_tokens EXCLUDES cache reads and
 //     cache creation, so Input = input_tokens + cache_read + cache_creation.
 //   - Cache reads and writes are tracked separately as subsets of Input.
 //   - Total is always Input + Output, never re-adding the cache subsets.
@@ -179,6 +193,11 @@ func (t *tokenUsage) toRecord() store.Tokens {
 			cachePresent = true
 		}
 	}
+	responsesShape := t.InputTokensDetails != nil
+	if responsesShape && t.InputTokensDetails.CachedTokens != nil {
+		read = *t.InputTokensDetails.CachedTokens
+		cachePresent = true
+	}
 	if t.CacheCreationInputTokens != nil {
 		write = *t.CacheCreationInputTokens
 		cachePresent = true
@@ -188,6 +207,8 @@ func (t *tokenUsage) toRecord() store.Tokens {
 	openAIShape := t.PromptTokens != nil
 	if openAIShape {
 		in = *t.PromptTokens
+	} else if responsesShape && t.InputTokens != nil {
+		in = *t.InputTokens
 	} else if t.InputTokens != nil {
 		// Anthropic: input_tokens excludes the cache buckets.
 		in = *t.InputTokens + read + write
@@ -213,6 +234,7 @@ func (t *tokenUsage) toRecord() store.Tokens {
 	return store.Tokens{
 		Input:           in,
 		Output:          out,
+		Reasoning:       min(out, max(0, t.CompletionTokensDetails.ReasoningTokens, t.OutputTokensDetails.ReasoningTokens)),
 		Cached:          read,
 		CacheWrite:      write,
 		Total:           in + out,

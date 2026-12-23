@@ -104,6 +104,10 @@
         <span class="status-links" id="status-links"></span>
       </div>
       <div class="topbar-right">
+        <button class="icon-btn notif-bell" id="notif-bell" type="button" aria-label="Notifications" title="Notifications">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21a2 2 0 0 0 4 0"/></svg>
+          <span class="notif-badge" id="notif-badge" hidden></span>
+        </button>
         <span class="core-version" id="core-version"></span>
         <button class="btn btn-secondary btn-sm" id="recheck-btn" aria-label="Re-check" title="Re-check">
           <span class="btn-icon-recheck"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11A8 8 0 1 0 18.4 16"/><path d="M20 5v6h-6"/></svg></span>
@@ -151,5 +155,8 @@
 <script src="vendor/xterm/xterm.js"></script>
 <script src="vendor/xterm/addon-fit.js"></script>
 <script src="/app.js"></script>
+<script src="/models.js"></script>
+<script src="/routing.js"></script>
+<script src="/about.js"></script>
 </body>
 </html>

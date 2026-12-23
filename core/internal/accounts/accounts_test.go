@@ -516,50 +516,33 @@ func TestApplyUsageUnknownAccount(t *testing.T) {
 	}
 }
 
-// TestAdvisoryUsageNeverChangesState: an Open-Design control-plane reading is
-// display-only. It is stored for the gauges but never classifies the account,
-// never makes it hot, and never clears/dirties cooldown state.
-func TestAdvisoryUsageNeverChangesState(t *testing.T) {
+// An Open-Design control-plane reading counts like any other: a full window
+// makes the account rate-limited and hot. It never sets a cooldown itself.
+func TestControlPlaneUsageClassifies(t *testing.T) {
 	reg := NewRegistry(upstream.New(upstreamtest.NewFakeOpenCode(t).URL), nil)
 	a := reg.AddKnown("od1", "sk-amr-runtime", true, config.ProviderOpenDesign)
 	key := "vela_ctrl_control"
 	if _, err := reg.Update(a.ID, UpdatePatch{ControlKey: &key}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-
-	advisory := quota.Usage{
-		Rolling:  quota.Window{Status: "rate-limited", Percent: 100},
+	full := quota.Usage{
+		Rolling:  quota.Window{Status: "ok", Percent: 20},
 		Weekly:   quota.Window{Status: "rate-limited", Percent: 100},
 		Advisory: true,
 	}
-	prev, next := reg.ApplyUsage(a.ID, advisory)
-	if prev != quota.StateUnknown || next != quota.StateUnknown {
-		t.Fatalf("advisory ApplyUsage = %v/%v, want unknown/unknown", prev, next)
+	if _, next := reg.ApplyUsage(a.ID, full); next != quota.StateRateLimited {
+		t.Fatalf("state = %v, want rate-limited", next)
 	}
 	got, _ := reg.Get(a.ID)
-	if got.State != quota.StateUnknown {
-		t.Fatalf("state = %v, want unknown (advisory must not classify)", got.State)
+	if !got.QuotaAdvisory || !got.CooldownUntil.IsZero() {
+		t.Fatalf("advisory %v, cooldown %v", got.QuotaAdvisory, got.CooldownUntil)
 	}
-	if !got.QuotaAdvisory {
-		t.Fatal("QuotaAdvisory not set")
+	if !reg.HasHotAccount() {
+		t.Fatal("a full account must count as hot")
 	}
-	if got.CooldownUntil != (time.Time{}) {
-		t.Fatalf("advisory usage set a cooldown: %v", got.CooldownUntil)
-	}
-	if reg.HasHotAccount() {
-		t.Fatal("advisory usage made the account hot")
-	}
-
-	// The same shape from an authoritative credential does classify.
-	auth := advisory
-	auth.Advisory = false
-	prev, next = reg.ApplyUsage(a.ID, auth)
-	if prev != quota.StateUnknown || next != quota.StateRateLimited {
-		t.Fatalf("authoritative ApplyUsage = %v/%v, want unknown/rate-limited", prev, next)
-	}
-	got, _ = reg.Get(a.ID)
-	if got.QuotaAdvisory {
-		t.Fatal("QuotaAdvisory stayed set after an authoritative reading")
+	// Without a control key nothing can be read: the account is not judged.
+	if _, next := reg.ApplyUsage(a.ID, quota.Usage{Unsupported: true}); next != quota.StateRateLimited {
+		t.Fatalf("an unreadable allowance changed the state to %v", next)
 	}
 }
 

@@ -39,8 +39,9 @@ type Usage struct {
 	Weekly  Window `json:"weekly"`
 	Monthly Window `json:"monthly"`
 	// Advisory marks a reading made with a credential the model requests never
-	// send (an Open-Design control-plane key). It is shown in the UI but is
-	// never evidence for a demotion, an exclusion or a routing decision.
+	// send (an Open-Design control-plane key, signed in for the same plan). It
+	// counts for the switch threshold and the full-limit check like any other
+	// reading, but a poll never lifts a bench the provider itself caused.
 	Advisory bool `json:"advisory,omitempty"`
 	// Unsupported marks a provider whose allowance cannot be read at all (for
 	// Open-Design: no control key configured). No request was made; the
@@ -50,6 +51,9 @@ type Usage struct {
 	// (Open-Design Coding Plan). Nil for the ordinary single-credential
 	// providers, so their payloads are unchanged.
 	Control *ControlPlan `json:"control,omitempty"`
+	// KeyWorks tells that the provider accepted the account's own key for this
+	// reading, just now. An advisory reading alone does not say so.
+	KeyWorks bool `json:"-"`
 }
 
 // ControlPlan is the Open-Design control-plane allowance detail. The window
@@ -179,6 +183,26 @@ func (u Usage) EarliestReset() time.Time {
 		}
 	}
 	return earliest
+}
+
+// BlockedUntil is when an account whose windows are full is free again: the
+// latest reset among its full or rate-limited windows (every one of them has
+// to reset). It is zero when no window is full, or when a full window does not
+// say when it resets.
+func (u Usage) BlockedUntil() time.Time {
+	var until time.Time
+	for _, w := range u.effectiveWindows(time.Now()) {
+		if w.Status != "rate-limited" && w.Percent < 100 {
+			continue
+		}
+		if w.ResetsAt.IsZero() {
+			return time.Time{}
+		}
+		if w.ResetsAt.After(until) {
+			until = w.ResetsAt
+		}
+	}
+	return until
 }
 
 // Window returns the named window.

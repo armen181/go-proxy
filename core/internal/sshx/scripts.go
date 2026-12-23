@@ -53,6 +53,17 @@ func newDelimiter(payload string) (string, error) {
 // missing trailing newline exactly as they were. The script decodes into a temp
 // file in the target directory, sets the mode, and renames it over the target.
 func WriteFileScript(relToConfigDir string, data []byte, mode string) (string, error) {
+	return writeFileScriptAt(`${XDG_CONFIG_HOME:-$HOME/.config}`, relToConfigDir, data, mode)
+}
+
+// WriteHomeFileScript is WriteFileScript for a file under $HOME, such as
+// .dsh/cordis.patch.yml.
+func WriteHomeFileScript(relToHome string, data []byte, mode string) (string, error) {
+	return writeFileScriptAt(`$HOME`, relToHome, data, mode)
+}
+
+// writeFileScriptAt writes <base>/<rel>; base is a fixed shell expression.
+func writeFileScriptAt(base, relToConfigDir string, data []byte, mode string) (string, error) {
 	if err := validRelPath(relToConfigDir); err != nil {
 		return "", err
 	}
@@ -66,7 +77,7 @@ func WriteFileScript(relToConfigDir string, data []byte, mode string) (string, e
 	}
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "umask 077\n")
-	fmt.Fprintf(&b, "GP_TARGET=\"${XDG_CONFIG_HOME:-$HOME/.config}/%s\"\n", relToConfigDir)
+	fmt.Fprintf(&b, "GP_TARGET=\"%s/%s\"\n", base, relToConfigDir)
 	fmt.Fprintf(&b, "mkdir -p \"$(dirname \"$GP_TARGET\")\" || exit 1\n")
 	fmt.Fprintf(&b, "GP_TMP=$(mktemp \"$GP_TARGET.XXXXXX\") || exit 1\n")
 	fmt.Fprintf(&b, "GP_OUT=$(mktemp \"$GP_TARGET.XXXXXX\") || { rm -f \"$GP_TMP\"; exit 1; }\n")
@@ -84,6 +95,16 @@ func WriteFileScript(relToConfigDir string, data []byte, mode string) (string, e
 	return b.String(), nil
 }
 
+// RemoveFileScript returns a POSIX script that removes
+// ${XDG_CONFIG_HOME:-$HOME/.config}/<relToConfigDir>. A file that is already
+// gone is not an error.
+func RemoveFileScript(relToConfigDir string) (string, error) {
+	if err := validRelPath(relToConfigDir); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("rm -f -- \"${XDG_CONFIG_HOME:-$HOME/.config}/%s\"\n", relToConfigDir), nil
+}
+
 // ReadConfigFilesScript returns a POSIX script that prints, for each named file
 // that exists in ${XDG_CONFIG_HOME:-$HOME/.config}/opencode/, one line:
 //
@@ -91,21 +112,39 @@ func WriteFileScript(relToConfigDir string, data []byte, mode string) (string, e
 //
 // A name that fails validation makes the script exit 2 without printing anything.
 func ReadConfigFilesScript(names ...string) string {
+	return readFilesScriptAt(`${XDG_CONFIG_HOME:-$HOME/.config}/opencode`, names)
+}
+
+// ReadHomeFilesScript is ReadConfigFilesScript for the files of a directory
+// under $HOME, such as ".dsh". Its output parses with ParseConfigFiles.
+func ReadHomeFilesScript(dirRelToHome string, names ...string) string {
+	if err := validRelPath(dirRelToHome); err != nil {
+		return "echo 'invalid directory name' >&2\nexit 2\n"
+	}
+	return readFilesScriptAt(`$HOME/`+dirRelToHome, names)
+}
+
+// readFilesScriptAt reads names from dir, a fixed shell expression.
+func readFilesScriptAt(dir string, names []string) string {
 	for _, n := range names {
 		if err := validRelPath(n); err != nil {
 			return "echo 'invalid config file name' >&2\nexit 2\n"
 		}
 	}
 	var b bytes.Buffer
-	b.WriteString("GP_DIR=\"${XDG_CONFIG_HOME:-$HOME/.config}/opencode\"\n")
+	fmt.Fprintf(&b, "GP_DIR=\"%s\"\n", dir)
 	b.WriteString("for GP_N in")
 	for _, n := range names {
 		fmt.Fprintf(&b, " '%s'", n)
 	}
 	b.WriteString("; do\n")
 	b.WriteString("  if [ -f \"$GP_DIR/$GP_N\" ]; then\n")
+	// A file that exists but cannot be read must not look empty: the caller
+	// would write a new one over it.
+	b.WriteString("    [ -r \"$GP_DIR/$GP_N\" ] || { echo \"cannot read $GP_N\" >&2; exit 1; }\n")
+	b.WriteString("    GP_B64=$(base64 < \"$GP_DIR/$GP_N\") || exit 1\n")
 	b.WriteString("    printf '@@FILE %s ' \"$GP_N\"\n")
-	b.WriteString("    base64 < \"$GP_DIR/$GP_N\" | tr -d '\\n'\n")
+	b.WriteString("    printf '%s' \"$GP_B64\" | tr -d '\\n'\n")
 	b.WriteString("    printf '\\n'\n")
 	b.WriteString("  fi\n")
 	b.WriteString("done\n")

@@ -31,6 +31,7 @@ RUN_GID=1000
 # Files copied by "import" (nothing else from the old setup is copied).
 IMPORT_FILES=(
   config.json
+  config-password
   admin-credentials.json
   admin-token
   state.json

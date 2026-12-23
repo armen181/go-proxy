@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-// TestTableCellsFollowTheirHeadings: on phones the tables of Statistics and
-// Models become cards, where each cell carries its label and CSS sets the order.
+// TestTableCellsFollowTheirHeadings: on phones the tables of
+// Statistics become cards, where each cell carries its label and CSS sets the order.
 // On a desktop the cells must stand under their headings, so both are written in
 // the same order. (The Sessions table once had them mixed up.)
 func TestTableCellsFollowTheirHeadings(t *testing.T) {
@@ -22,7 +22,7 @@ func TestTableCellsFollowTheirHeadings(t *testing.T) {
 	seen := map[string]bool{}
 	for _, body := range funcs {
 		name, _, _ := strings.Cut(body, "(")
-		if !slices.Contains([]string{"statsProvidersHTML", "statsSessionsHTML", "statsModelsHTML", "statsUsersHTML", "openDesignPaneHtml"}, name) {
+		if !slices.Contains([]string{"statsProvidersHTML", "statsSessionsHTML", "statsModelsHTML", "statsUsersHTML"}, name) {
 			continue
 		}
 		seen[name] = true
@@ -33,14 +33,13 @@ func TestTableCellsFollowTheirHeadings(t *testing.T) {
 		for _, m := range cell.FindAllStringSubmatch(body, -1) {
 			cells = append(cells, m[1])
 		}
-		// The first column is the card's title and has no label; a last column
-		// built by a helper ("Show in opencode") is not in this text.
-		want := slices.DeleteFunc(slices.Clone(heads[min(1, len(heads)):]), func(h string) bool { return h == "Show in opencode" })
+		// The first column is the card's title and has no label.
+		want := heads[min(1, len(heads)):]
 		if len(cells) < 4 || !slices.Equal(cells, want) {
 			t.Errorf("%s: cells %q do not follow the headings %q", name, cells, want)
 		}
 	}
-	if len(seen) != 5 {
-		t.Errorf("found the tables %v, want 5: adjust this test to the new names", seen)
+	if len(seen) != 4 {
+		t.Errorf("found the tables %v, want 4: adjust this test to the new names", seen)
 	}
 }

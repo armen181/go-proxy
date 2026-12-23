@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"strings"
+
+	"github.com/goproxy/goproxy-core/internal/jsonx"
 )
 
 // chatToResponses converts a chat.completions body for a responses-only model
@@ -24,6 +26,9 @@ func chatToResponses(body []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
+	// A picture in a tool result moves to a user message: a function_call_output
+	// takes only the text.
+	msgs, _ = sanitizeChatMessages(msgs, strAny(doc["model"]))
 	input := make([]any, 0, len(msgs))
 	for _, m := range msgs {
 		mm, ok := m.(map[string]any)
@@ -70,6 +75,14 @@ func chatToResponses(body []byte) ([]byte, bool) {
 					"summary": []any{map[string]any{"type": "summary_text", "text": rc}},
 				})
 			}
+			// The text of the turn comes before its calls, as the model wrote
+			// it: a call and its result stay next to each other.
+			if s := stringifyToolOutput(mm["content"]); s != "" {
+				input = append(input, map[string]any{
+					"role":    "assistant",
+					"content": []any{map[string]any{"type": "output_text", "text": s}},
+				})
+			}
 			for _, tc := range tcs {
 				tm, ok := tc.(map[string]any)
 				if !ok {
@@ -91,15 +104,6 @@ func chatToResponses(body []byte) ([]byte, bool) {
 					"name":      name,
 					"arguments": args,
 				})
-			}
-			// assistant content may also have text alongside tool calls
-			if content, ok := mm["content"]; ok && content != nil {
-				if s, ok := content.(string); ok && s != "" {
-					input = append(input, map[string]any{
-						"role":    "assistant",
-						"content": []any{map[string]any{"type": "output_text", "text": s}},
-					})
-				}
 			}
 			continue
 		}
@@ -224,7 +228,7 @@ func chatToResponses(body []byte) ([]byte, bool) {
 			out["tools"] = converted
 		}
 	}
-	b, err := json.Marshal(out)
+	b, err := jsonx.Marshal(out)
 	if err != nil {
 		return nil, false
 	}
@@ -534,7 +538,7 @@ func responsesToChat(body []byte) ([]byte, bool) {
 			}
 		}
 	}
-	b, err := json.Marshal(out)
+	b, err := jsonx.Marshal(out)
 	if err != nil {
 		return nil, false
 	}
@@ -554,7 +558,7 @@ func normalizeChatArgs(v any) string {
 	case nil:
 		return "{}"
 	default:
-		if b, err := json.Marshal(v); err == nil && len(b) > 0 {
+		if b, err := jsonx.Marshal(v); err == nil && len(b) > 0 {
 			return string(b)
 		}
 		return "{}"
@@ -608,10 +612,31 @@ func functionOutputContent(v any) any {
 	return out
 }
 
+// joinTextParts is the text of a list that holds only text parts, one per line.
+func joinTextParts(v any) (string, bool) {
+	parts, ok := v.([]any)
+	if !ok || len(parts) == 0 {
+		return "", false
+	}
+	lines := make([]string, len(parts))
+	for i, p := range parts {
+		pm, _ := p.(map[string]any)
+		switch strAny(pm["type"]) {
+		case "text", "input_text", "output_text":
+		default:
+			return "", false
+		}
+		if lines[i], ok = pm["text"].(string); !ok {
+			return "", false
+		}
+	}
+	return strings.Join(lines, "\n"), true
+}
+
 // stringifyToolOutput coerces a function_call_output output into the string
 // the chat tool message requires. The old code only kept plain strings and
 // silently dropped objects/arrays into "" — an effective missing tool result.
-// Objects are JSON-encoded; nil → "".
+// A list of text parts is their text; other values are JSON-encoded; nil → "".
 func stringifyToolOutput(v any) string {
 	switch t := v.(type) {
 	case nil:
@@ -619,7 +644,10 @@ func stringifyToolOutput(v any) string {
 	case string:
 		return t
 	default:
-		if b, err := json.Marshal(v); err == nil {
+		if s, ok := joinTextParts(v); ok {
+			return s
+		}
+		if b, err := jsonx.Marshal(v); err == nil {
 			return string(b)
 		}
 		return ""

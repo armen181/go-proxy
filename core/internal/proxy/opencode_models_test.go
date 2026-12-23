@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goproxy/goproxy-core/internal/accounts"
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/pricing"
 	"github.com/goproxy/goproxy-core/internal/upstream"
@@ -179,5 +180,45 @@ func TestOpencodeModelsFailedFetchIsNotFresh(t *testing.T) {
 	srv.opts.Client = upstream.New(ts.URL)
 	if got := srv.OpencodeModels(context.Background()); len(got) == 0 {
 		t.Fatal("failed fetch was stored as fresh; the next call did not retry")
+	}
+}
+
+// The list and its prices are the providers' own, also when nobody has the web
+// UI open: Command Code's list is read when it is due, with an enabled key.
+func TestOpencodeModelsUseTheLiveLists(t *testing.T) {
+	var lists atomic.Int64
+	cc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/provider/v1/models" || r.Header.Get("Authorization") != "Bearer sk-test-on" {
+			t.Errorf("%s %s with %s", r.Method, r.URL.Path, r.Header.Get("Authorization"))
+		}
+		lists.Add(1)
+		_, _ = w.Write([]byte(`{"data":[{"id":"zai-org/GLM-5.4"}]}`))
+	}))
+	defer cc.Close()
+	zen := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"new-model","cost":{"text":{"input":{"price":7,"cache":{"read":0.7}},"output":{"price":9}}}}]}`))
+	}))
+	defer zen.Close()
+	t.Cleanup(func() {
+		config.SetLiveFacts(config.ProviderOpenCode, nil)
+		pricing.SetLiveCatalog(config.ProviderOpenCode, nil)
+	})
+	client := upstream.New(zen.URL)
+	client.SetCatalogDir(t.TempDir())
+	command := upstream.NewCommandClient(cc.URL)
+	reg := accounts.NewRegistry(client, command)
+	reg.AddKnown("off", "sk-test-off", false, config.ProviderCommandCode)
+	reg.AddKnown("on", "sk-test-on", true, config.ProviderCommandCode)
+	srv := New(Options{Client: client, Command: command, Accounts: reg, Live: config.NewLiveConfig(config.New()).Get, Bus: NewEventBus()})
+	models, _ := srv.buildOpencodeModels(context.Background())
+	if len(models) != 2 || models[0].InputUSD != 7 || models[0].OutputUSD != 9 || models[0].CacheReadUSD != 0.7 {
+		t.Errorf("models = %+v", models)
+	}
+	if models[1].ID != "commandcode/zai-org/GLM-5.4" || models[1].InputUSD != 1.4 {
+		t.Errorf("Command Code's model = %+v", models[1])
+	}
+	_, _ = srv.buildOpencodeModels(context.Background())
+	if lists.Load() != 1 {
+		t.Errorf("the list was read %d times", lists.Load())
 	}
 }

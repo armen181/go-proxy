@@ -8,14 +8,17 @@ package sessions
 
 import (
 	"encoding/json"
+	"log"
 	"os"
-	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/goproxy/goproxy-core/internal/atomicfile"
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/peak"
 )
 
@@ -129,15 +132,28 @@ func (r *Registry) SetDefaultPause(f func() bool) {
 func New(path string) *Registry {
 	r := &Registry{path: path, sessions: map[string]*session{}}
 	if path != "" {
-		if b, err := os.ReadFile(path); err == nil {
-			var saved []View
-			if json.Unmarshal(b, &saved) == nil {
-				for _, v := range saved {
-					if v.ID != "" {
-						s := &session{View: v}
-						r.sessions[v.ID] = s
-					}
+		b, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			log.Printf("WARN sessions: %v", err)
+		}
+		var saved []View
+		if len(b) > 0 && json.Unmarshal(b, &saved) != nil {
+			aside := path + ".corrupt-" + strconv.FormatInt(time.Now().Unix(), 10)
+			if rerr := os.Rename(path, aside); rerr == nil {
+				log.Printf("WARN sessions: %s is corrupt; kept as %s", path, aside)
+			} else {
+				log.Printf("WARN sessions: %s is corrupt and could not be moved aside: %v", path, rerr)
+			}
+			if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
+				if json.Unmarshal(bak, &saved) == nil {
+					log.Printf("WARN sessions: loaded %s.bak instead", path)
 				}
+			}
+		}
+		for _, v := range saved {
+			if v.ID != "" {
+				s := &session{View: v}
+				r.sessions[v.ID] = s
 			}
 		}
 	}
@@ -197,6 +213,28 @@ func (r *Registry) Known(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.sessions[id] != nil
+}
+
+// EnsureRoot creates a top-level session with a title when it is unknown,
+// with the default "Pause in peak hours" (as Observe gives a new one). For
+// clients that send no session id (DeepSeek Harness).
+func (r *Registry) EnsureRoot(id, title string) {
+	title = cleanTitle(title)
+	if id == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sessions[id] != nil {
+		return
+	}
+	now := time.Now()
+	s := &session{View: View{ID: id, FirstSeen: now, LastSeen: now, Title: title}}
+	if r.defaultPause != nil && r.defaultPause() {
+		s.PausePeak = true
+	}
+	r.sessions[id] = s
+	r.dirty = true
 }
 
 // SetTitle stores opencode's generated title for a session.
@@ -361,34 +399,45 @@ func (r *Registry) Flush() error {
 		r.mu.Unlock()
 		return nil
 	}
+	b, err := r.encodeLocked()
+	r.dirty = false
+	r.mu.Unlock()
+	if err == nil {
+		_ = atomicfile.Backup(r.path)
+		err = atomicfile.WriteFile(r.path, b, 0o600)
+	}
+	if err != nil {
+		r.mu.Lock()
+		r.dirty = true // the next round tries again
+		r.mu.Unlock()
+	}
+	return err
+}
+
+// flushLogged is Flush for the flusher. A panic does not end it.
+func (r *Registry) flushLogged() {
+	guard.Do("sessions flusher", func() {
+		if err := r.Flush(); err != nil {
+			log.Printf("sessions: not saved: %v", err)
+		}
+	})
+}
+
+// encodeLocked is the content of the file.
+func (r *Registry) encodeLocked() ([]byte, error) {
 	views := make([]View, 0, len(r.sessions))
 	for _, s := range r.sessions {
 		views = append(views, s.View)
 	}
-	r.dirty = false
-	r.mu.Unlock()
-	b, err := json.Marshal(views)
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(r.path), ".sessions-*.tmp")
-	if err != nil {
-		return err
-	}
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmp.Name())
-		return err
-	}
-	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
-		_ = os.Remove(tmp.Name())
-		return err
-	}
-	return os.Rename(tmp.Name(), r.path)
+	return json.Marshal(views)
+}
+
+// Snapshot is what the file would hold if it were written now, for a backup.
+// It writes nothing: low-write mode saves the sessions only at a clean stop.
+func (r *Registry) Snapshot() ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.encodeLocked()
 }
 
 // RunFlusher flushes every interval until stop is closed, and once more at
@@ -427,10 +476,15 @@ func (r *Registry) RunFlusher(stop <-chan struct{}, every time.Duration) {
 	for {
 		select {
 		case <-stop:
-			_ = r.Flush()
+			r.flushLogged()
 			return
 		case <-tick:
-			_ = r.Flush()
+			r.mu.Lock()
+			on := r.flushEvery > 0 // it may have been turned off since the tick
+			r.mu.Unlock()
+			if on {
+				r.flushLogged()
+			}
 		case <-wake:
 			r.mu.Lock()
 			d := r.flushEvery

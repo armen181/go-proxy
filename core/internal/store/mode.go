@@ -11,6 +11,8 @@ import (
 	"log"
 	"os"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/guard"
 )
 
 // StorageMode says where the store keeps its data and how often it writes.
@@ -87,6 +89,21 @@ func (s *Store) SetMode(m StorageMode) error {
 	return errors.Join(errs...)
 }
 
+// flushDue writes what is due now.
+func (s *Store) flushDue(now time.Time) {
+	if s.Ledger != nil {
+		if err := s.Ledger.flushIfDue(now); err != nil {
+			log.Printf("store: usage ledger flush: %v", err)
+		}
+	}
+	if err := s.Hours.flushIfDue(now); err != nil {
+		log.Printf("store: usage hours flush: %v", err)
+	}
+	if err := s.flushStateDue(now); err != nil {
+		log.Printf("store: state flush: %v", err)
+	}
+}
+
 // StartFlusher writes whatever is due (the usage ledger, a throttled state
 // snapshot) until ctx ends. Close flushes everything regardless.
 func (s *Store) StartFlusher(ctx context.Context) {
@@ -98,17 +115,7 @@ func (s *Store) StartFlusher(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				if s.Ledger != nil {
-					if err := s.Ledger.flushIfDue(now); err != nil {
-						log.Printf("store: usage ledger flush: %v", err)
-					}
-				}
-				if err := s.Hours.flushIfDue(now); err != nil {
-					log.Printf("store: usage hours flush: %v", err)
-				}
-				if err := s.flushStateDue(now); err != nil {
-					log.Printf("store: state flush: %v", err)
-				}
+				guard.Do("store flusher", func() { s.flushDue(now) })
 			}
 		}
 	}()
@@ -118,6 +125,8 @@ func (s *Store) StartFlusher(ctx context.Context) {
 // identical snapshot (apart from SavedAt) is never written. Otherwise the write
 // waits until the state interval has passed; the flusher or Close writes it.
 func (s *Store) SaveStateThrottled(snap StateSnapshot) error {
+	snap.ErrorsClearedAt = s.ErrorsClearedAt()
+	snap.ContextRatios = s.contextRatios()
 	key := stateKeyOf(snap)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -207,9 +216,9 @@ func (l *RequestLog) growLocked(n int) {
 	l.buf = append(make([]byte, 0, size), l.buf...)
 }
 
-// find calls match with each line, newest first, until it returns true. Lines
+// Find calls match with each line, newest first, until it returns true. Lines
 // of a memory-held log are not copied, so match must not keep them.
-func (l *RequestLog) find(match func(line []byte) bool) error {
+func (l *RequestLog) Find(match func(line []byte) bool) error {
 	l.mu.Lock()
 	if !l.mem {
 		l.mu.Unlock()
@@ -302,14 +311,7 @@ func (l *RequestLog) setMode(on bool, memBytes int64) error {
 	}
 	l.mem = false
 	l.buf = nil
-	var err error
-	l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
-	if err != nil {
-		l.f = nil
-	}
-	l.size = int64(len(keep))
-	l.oldest = plausibleTime(firstLineTime(keep))
-	return err
+	return l.reopenLocked(int64(len(keep)), plausibleTime(firstLineTime(keep)))
 }
 
 // gzipBytes compresses b (fast level: small devices are slow, bodies are large).

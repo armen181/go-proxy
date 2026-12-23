@@ -67,9 +67,18 @@ func FactsFor(p ProviderKind, model string) Facts {
 	bi, hasBI := builtinFacts[p]
 	factsMu.RUnlock()
 
+	// The provider may list the model under another name (ModelIDOn).
+	id, has, _ := ModelIDOn(p, model)
+	in := func(s FactsSource) (Facts, bool) {
+		f, ok := s.Facts(model)
+		if !ok && has {
+			f, ok = s.Facts(id)
+		}
+		return f, ok
+	}
 	var out Facts
 	if hasLive {
-		if f, ok := live.Facts(model); ok {
+		if f, ok := in(live); ok {
 			out = f
 			if out.Source == "" {
 				out.Source = "live"
@@ -77,12 +86,22 @@ func FactsFor(p ProviderKind, model string) Facts {
 		}
 	}
 	if hasBI {
-		if f, ok := bi.Facts(model); ok {
+		if f, ok := in(bi); ok {
 			mergeFacts(&out, f, "builtin")
 		}
 	}
 	mergeFacts(&out, staticFacts(model), "builtin")
 	return out
+}
+
+// CanChat reports whether GoProxy can hold a conversation with a model of a
+// provider: not with embedding or decision models, or one that is served only
+// over an API GoProxy does not speak.
+func CanChat(p ProviderKind, model string) bool {
+	if _, has, known := ModelIDOn(p, model); known {
+		return has
+	}
+	return !FactsFor(p, model).Unsupported
 }
 
 // VisionCapable reports whether a model on one provider accepts image input.
@@ -160,6 +179,7 @@ func mergeFacts(dst *Facts, src Facts, label string) {
 	}
 	if len(dst.Protocols) == 0 {
 		dst.Protocols = src.Protocols
+		dst.Unsupported = dst.Unsupported || src.Unsupported
 	}
 	if len(dst.Efforts) == 0 {
 		dst.Efforts = src.Efforts

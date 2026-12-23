@@ -105,7 +105,9 @@ func (openCodeBackend) Repair([]byte, []byte) ([]byte, string, bool) { return ni
 
 func (openCodeBackend) Normalize(_ string, body []byte) ([]byte, string) { return body, "" }
 
-func (openCodeBackend) WireBody(body []byte) []byte { return bareModelBody(body) }
+func (openCodeBackend) WireBody(body []byte) []byte {
+	return withModel(body, func(m string) string { return WireModel(config.ProviderOpenCode, m) })
+}
 
 // StyleFor: OpenCode's Anthropic endpoint authenticates with x-api-key and
 // anthropic-version, whatever route the request came in on.

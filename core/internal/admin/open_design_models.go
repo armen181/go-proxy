@@ -20,19 +20,18 @@ const openDesignModelsTTL = time.Hour
 const openDesignModelsTimeout = 10 * time.Second
 
 // openDesignModelView is the admin wire shape of one Open-Design model. The
-// prices are GoProxy's per-1M list prices (null when the price table has no
-// row for the id). Multiplier is the credits-per-dollar GoProxy charges with;
-// PublishedMultiplier is set only when the published value differs.
+// prices are Open-Design's published list prices per 1M tokens, else GoProxy's
+// table (null when neither has the model). Multiplier is the share of the list
+// price that counts against the Coding Plan.
 type openDesignModelView struct {
-	ID                  string   `json:"id"`
-	Name                string   `json:"name"`
-	ContextWindow       int      `json:"contextWindow,omitempty"`
-	Multiplier          float64  `json:"multiplier"`
-	PublishedMultiplier float64  `json:"publishedMultiplier,omitempty"`
-	InGoPlan            bool     `json:"inGoPlan"`
-	PriceIn             *float64 `json:"priceIn"`
-	PriceOut            *float64 `json:"priceOut"`
-	PriceCacheRead      *float64 `json:"priceCacheRead"`
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	ContextWindow  int      `json:"contextWindow,omitempty"`
+	Multiplier     float64  `json:"multiplier"`
+	InGoPlan       bool     `json:"inGoPlan"`
+	PriceIn        *float64 `json:"priceIn"`
+	PriceOut       *float64 `json:"priceOut"`
+	PriceCacheRead *float64 `json:"priceCacheRead"`
 }
 
 // openDesignCatalog is the hourly-cached Open-Design model list for /api/state.
@@ -100,6 +99,10 @@ func (s *Server) openDesignModelsFetch(force bool) ([]openDesignModelView, error
 	ctx, cancel := context.WithTimeout(context.Background(), openDesignModelsTimeout)
 	defer cancel()
 	models, err := s.opts.OpenDesign.ModelsForce(ctx, key)
+	// The public price list goes with it; without it the last prices stay.
+	if perr := s.opts.OpenDesign.RefreshPrices(ctx, priceAge(force)); perr != nil {
+		s.log.Printf("%v", perr)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.at = time.Now()
@@ -111,25 +114,39 @@ func (s *Server) openDesignModelsFetch(force bool) ([]openDesignModelView, error
 	return append(out, c.models...), nil
 }
 
+// priceAge is how old the public price list may be: a forced refresh reads it
+// again, the hourly one joins the daemon's own schedule.
+func priceAge(force bool) time.Duration {
+	if force {
+		return 0
+	}
+	return openDesignModelsTTL
+}
+
 // enabledKey returns the key of the first enabled account of provider p, or
 // "" when there is none. The key is used for upstream calls only.
 func enabledKey(accts []config.Account, p config.ProviderKind) string {
-	for _, a := range accts {
-		if a.Provider == p && a.Enabled && a.Key != "" {
-			return a.Key
-		}
+	if keys := enabledKeys(accts, p); len(keys) > 0 {
+		return keys[0]
 	}
 	return ""
 }
 
-// buildOpenDesignModelViews maps the Open-Design catalog onto the Coding Plan
-// table and the GoProxy price table (matched by normalized name).
-func buildOpenDesignModelViews(models []upstream.Model) []openDesignModelView {
-	table := pricing.Table(nil)
-	byKey := make(map[string]config.PriceRow, len(table))
-	for id, row := range table {
-		byKey[pricing.ModelKey(id)] = row
+// enabledKeys returns the keys of every enabled account of provider p.
+func enabledKeys(accts []config.Account, p config.ProviderKind) []string {
+	var out []string
+	for _, a := range accts {
+		if a.Provider == p && a.Enabled && a.Key != "" {
+			out = append(out, a.Key)
+		}
 	}
+	return out
+}
+
+// buildOpenDesignModelViews maps the Open-Design catalog onto the Coding Plan
+// table and its prices (matched by normalized name).
+func buildOpenDesignModelViews(models []upstream.Model) []openDesignModelView {
+	prices := pricing.OpenDesignPrices(pricing.Table(nil))
 	out := make([]openDesignModelView, 0, len(models))
 	for _, m := range models {
 		v := openDesignModelView{
@@ -141,15 +158,14 @@ func buildOpenDesignModelViews(models []upstream.Model) []openDesignModelView {
 		if v.Name == "" {
 			v.Name = m.ID
 		}
-		if pub, ok := pricing.OpenDesignPublishedMultiplier(m.ID); ok {
-			v.PublishedMultiplier = pub
-		}
 		if cw := config.FactsFor(config.ProviderOpenDesign, m.ID).ContextWindow; cw > 0 {
 			v.ContextWindow = cw
 		}
-		if row, ok := byKey[pricing.ModelKey(m.ID)]; ok {
-			in, outP, cr := row.In, row.Out, row.CacheRead
-			v.PriceIn, v.PriceOut, v.PriceCacheRead = &in, &outP, &cr
+		if p, ok := prices(m.ID); ok {
+			v.PriceIn, v.PriceOut = &p.In, &p.Out
+			if p.CacheRead > 0 {
+				v.PriceCacheRead = &p.CacheRead
+			}
 		}
 		out = append(out, v)
 	}

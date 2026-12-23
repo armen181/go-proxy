@@ -4,13 +4,18 @@
 # `systemctl --user daemon-reload`.
 [Unit]
 Description=GoProxy daemon (OpenCode Go + Command Code proxy)
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# Try again for as long as it takes, for example until the network is up.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=%h/.local/bin/goproxyd --config %h/.config/goproxy/config.json --data-dir %h/.config/goproxy --admin-token-file %h/.config/goproxy/admin-token
-Restart=on-failure
+Restart=always
 RestartSec=5s
+# Open requests may finish and everything is saved.
+TimeoutStopSec=45s
+# GoProxy reports to systemd while it works. When it hangs, systemd restarts it.
+WatchdogSec=180s
+NotifyAccess=main
 UMask=0077
 NoNewPrivileges=yes
 StandardOutput=journal

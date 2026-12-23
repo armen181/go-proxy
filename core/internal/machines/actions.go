@@ -17,6 +17,7 @@ import (
 
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
+	"github.com/goproxy/goproxy-core/internal/guard"
 	"github.com/goproxy/goproxy-core/internal/sshx"
 	"github.com/goproxy/goproxy-core/internal/users"
 )
@@ -36,6 +37,8 @@ const (
 	// ActionHeaderTimeout restarts opencode with the saved wait for the first
 	// answer (header_timeout.go).
 	ActionHeaderTimeout Action = "headertimeout"
+	// ActionUpdateAll updates opencode and dsh (newest.go).
+	ActionUpdateAll Action = "update-all"
 )
 
 const (
@@ -83,6 +86,18 @@ type ActionParams struct {
 	RotatePassword bool
 	Password       string // the owner's own choice; "" keeps or creates one
 	DefaultModel   string // setup only; "" keeps the PC's choice
+	LocalOnly      *bool  // dsh-setup, dsh-restart: web UI on 127.0.0.1 only (nil keeps the PC's setting)
+	// MCPKey (setup only) is the MCP key opencode on the PC uses to reach
+	// the Remote PCs (AI access). It goes into a mode-600 file and is never
+	// logged. "" leaves opencode's MCP settings alone.
+	MCPKey string
+	// MCPRemove (setup only) takes that access away again.
+	MCPRemove bool
+	// WhenIdle waits until the program that the action restarts has nothing to
+	// do (idle.go).
+	WhenIdle bool
+	// Quiet marks a job GoProxy starts by itself: its end is no notification.
+	Quiet bool
 }
 
 // Job is one action run on a PC. Lines holds the last 100 output lines with
@@ -95,6 +110,10 @@ type Job struct {
 	Done, OK      bool
 	Error         string
 	Lines         []string
+	Waiting       bool // for an idle PC; it has not started yet
+
+	endWait chan bool // the owner ends the wait: true runs the job now
+	quiet   bool
 }
 
 // OpencodeDeps connects the action code to GoProxy's sign-in and settings.
@@ -113,6 +132,11 @@ type OpencodeDeps struct {
 	// HeaderTimeout is the seconds the sign-in config gives opencode for a
 	// user, to check the live wait (nil: no check).
 	HeaderTimeout func(userID string) int
+	// DSHModels lists the models GoProxy offers dsh on a PC, signed in as
+	// userID (nil: dsh cannot be connected).
+	DSHModels func(ctx context.Context, userID string) []console.Model
+	// Work says what the program signed in as userID is doing (nil: unknown).
+	Work func(userID string) Work
 }
 
 // actions holds the job table and the per-PC busy marks.
@@ -150,7 +174,8 @@ func (s *Service) Start(id string, a Action, p ActionParams) (string, error) {
 		return "", ErrNotFound
 	}
 	switch a {
-	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup, ActionModels, ActionHeaderTimeout:
+	case ActionInstall, ActionUpdate, ActionConnect, ActionDisconnect, ActionWebUI, ActionSetup, ActionModels, ActionHeaderTimeout,
+		ActionDSHSetup, ActionDSHUpdate, ActionDSHRestart, ActionDSHDisconnect, ActionDSHRollback, ActionDSHLinger, ActionDSHRefresh, ActionUpdateAll:
 	default:
 		return "", errors.New("unknown action")
 	}
@@ -172,13 +197,24 @@ func (s *Service) Start(id string, a Action, p ActionParams) (string, error) {
 		return "", err
 	}
 
+	wait := p.WhenIdle && s.interrupts(m, a)
+	job := &Job{ID: jobID, MachineID: id, Action: a, Started: s.now(), Waiting: wait, endWait: make(chan bool, 1), quiet: p.Quiet}
 	s.act.mu.Lock()
-	if _, busy := s.act.busy[id]; busy {
-		s.act.mu.Unlock()
-		return "", ErrBusy
+	if wait {
+		for _, j := range s.act.jobs {
+			if j.MachineID == id && j.Waiting {
+				s.act.mu.Unlock()
+				return "", ErrWaiting
+			}
+		}
+		job.Lines = []string{"Waiting until this PC's program has nothing to do for 5 minutes"}
+	} else {
+		if _, busy := s.act.busy[id]; busy {
+			s.act.mu.Unlock()
+			return "", ErrBusy
+		}
+		s.act.busy[id] = jobID
 	}
-	job := &Job{ID: jobID, MachineID: id, Action: a, Started: s.now()}
-	s.act.busy[id] = jobID
 	s.act.jobs[jobID] = job
 	s.act.pruneLocked()
 	s.act.mu.Unlock()
@@ -188,8 +224,9 @@ func (s *Service) Start(id string, a Action, p ActionParams) (string, error) {
 }
 
 // SetJobHook registers fn to run after each output line a job keeps and once
-// when the job ends (done is set, ok says how it ended). It runs without the
-// service lock held. Pass nil to remove it.
+// when the job ends (done is set, ok says how it ended). The end of a quiet or
+// cancelled job is no news: done stays false. It runs without the service lock
+// held. Pass nil to remove it.
 func (s *Service) SetJobHook(fn func(machineID, jobID string, done, ok bool)) {
 	s.act.mu.Lock()
 	defer s.act.mu.Unlock()
@@ -243,9 +280,20 @@ func (a *actions) pruneLocked() {
 }
 
 func (s *Service) runJob(m config.Machine, job *Job, p ActionParams) {
+	if job.Waiting {
+		err := s.waitIdle(context.Background(), job)
+		if err == nil {
+			m, err = s.findOrErr(job.MachineID) // it may have changed
+		}
+		if err != nil {
+			s.finishJob(job, err)
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeoutOf(job.Action))
 	defer cancel()
-	err := s.execute(ctx, m, job, p)
+	err := errors.New("internal error, see the log of GoProxy")
+	guard.Do("PC action "+string(job.Action), func() { err = s.execute(ctx, m, job, p) })
 	s.finishJob(job, err)
 }
 
@@ -259,6 +307,12 @@ func timeoutOf(a Action) time.Duration {
 		return longActionTimeout + signInTimeout + modelsActionTimeout + 3*shortActionTimeout
 	case ActionModels, ActionHeaderTimeout:
 		return modelsActionTimeout
+	case ActionDSHSetup, ActionDSHUpdate:
+		return dshInstallTimeout + 2*dshLoginWait + 3*shortActionTimeout
+	case ActionUpdateAll:
+		return timeoutOf(ActionUpdate) + timeoutOf(ActionDSHUpdate)
+	case ActionDSHRestart, ActionDSHRollback:
+		return dshLoginWait + 2*shortActionTimeout
 	default:
 		return shortActionTimeout
 	}
@@ -278,6 +332,22 @@ func actionTitle(a Action) string {
 		return "Set up OpenCode"
 	case ActionModels:
 		return "Models changed"
+	case ActionDSHSetup:
+		return "Set up DSH"
+	case ActionDSHUpdate:
+		return "Updated DSH"
+	case ActionDSHRestart:
+		return "Restarted the DSH web UI"
+	case ActionDSHRollback:
+		return "Changed the DSH version"
+	case ActionDSHLinger:
+		return "Kept DSH running after logout"
+	case ActionDSHRefresh:
+		return "Brought DSH up to date with GoProxy"
+	case ActionUpdateAll:
+		return "Updated everything"
+	case ActionDSHDisconnect:
+		return "Disconnected DSH"
 	default:
 		return "Web UI changed"
 	}
@@ -286,17 +356,20 @@ func actionTitle(a Action) string {
 func (s *Service) finishJob(job *Job, err error) {
 	s.record(job.MachineID, actionTitle(job.Action), resultOf(err), "")
 	s.act.mu.Lock()
-	job.Done = true
+	job.Done, job.Waiting = true, false
 	job.OK = err == nil
 	job.Finished = s.now()
 	if err != nil {
 		job.Error = err.Error()
 	}
-	delete(s.act.busy, job.MachineID)
+	if s.act.busy[job.MachineID] == job.ID {
+		delete(s.act.busy, job.MachineID)
+	}
 	hook := s.act.hook
 	s.act.mu.Unlock()
 	if hook != nil {
-		hook(job.MachineID, job.ID, true, job.OK)
+		news := !job.quiet && !errors.Is(err, errWaitCancelled)
+		hook(job.MachineID, job.ID, news, news && job.OK)
 	}
 }
 
@@ -320,9 +393,14 @@ func (s *Service) addLine(job *Job, line string) {
 
 func (s *Service) execute(ctx context.Context, m config.Machine, job *Job, p ActionParams) error {
 	emit := func(line string) { s.addLine(job, line) }
+	if IsDSHAction(job.Action) {
+		return s.executeDSH(ctx, m, job.Action, p, emit)
+	}
 	switch job.Action {
 	case ActionInstall, ActionUpdate:
 		return s.installOrUpdate(ctx, m, job.Action, emit)
+	case ActionUpdateAll:
+		return s.updateAll(ctx, m, emit)
 	case ActionConnect:
 		return s.connectPC(ctx, m, emit)
 	case ActionDisconnect:
@@ -367,6 +445,11 @@ const minInstallFreeMB = 1024
 // requireFreeSpace fails when the PC's home disk is too full to install
 // opencode: running out half way would leave a broken program.
 func requireFreeSpace(ctx context.Context, c *sshx.Client) error {
+	return requireFreeSpaceMB(ctx, c, minInstallFreeMB, "opencode")
+}
+
+// requireFreeSpaceMB fails when the PC's home disk has less than need MB free.
+func requireFreeSpaceMB(ctx context.Context, c *sshx.Client, need int64, what string) error {
 	res, err := c.Run(ctx, "df -Pk \"$HOME\" | awk 'NR==2 {print $4}'\n")
 	if err != nil {
 		return errors.New(failureText(ctx, err, "check failed"))
@@ -375,8 +458,8 @@ func requireFreeSpace(ctx context.Context, c *sshx.Client) error {
 	if err != nil {
 		return nil // unknown: let the installer decide
 	}
-	if mb := kb / 1024; mb < minInstallFreeMB {
-		return fmt.Errorf("only %d MB free on this PC's disk; opencode needs about %d MB to install", mb, minInstallFreeMB)
+	if mb := kb / 1024; mb < need {
+		return fmt.Errorf("only %d MB free on this PC's disk; %s needs about %d MB to install", mb, what, need)
 	}
 	return nil
 }
@@ -507,7 +590,7 @@ func (s *Service) connectPC(ctx context.Context, m config.Machine, emit func(str
 	if d.Users == nil || d.Devices == nil || d.Server == nil || d.Workspace == nil || d.SeedModels == nil {
 		return errors.New("OpenCode sign-in is not set up")
 	}
-	pcIP, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	pcIP, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return err
 	}

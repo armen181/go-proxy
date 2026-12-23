@@ -63,3 +63,18 @@ func TestCheckAddressRefusesPublic(t *testing.T) {
 		t.Errorf("returned %v, want first address", ip)
 	}
 }
+
+func TestTailscaleAddressOptIn(t *testing.T) {
+	ip := net.ParseIP("100.64.1.2")
+	if _, err := CheckAddress(context.Background(), "100.64.1.2", nil); err == nil {
+		t.Fatal("Tailscale address accepted without opt-in")
+	}
+	got, err := CheckAddressOpts(context.Background(), "100.64.1.2", nil, true)
+	if err != nil || !got.Equal(ip) {
+		t.Fatalf("opt-in Tailscale address = %v, %v", got, err)
+	}
+	// Other CGNAT-adjacent public ranges stay refused.
+	if _, err := CheckAddressOpts(context.Background(), "100.128.0.1", nil, true); err == nil {
+		t.Fatal("100.128.0.1 (outside 100.64/10) accepted")
+	}
+}

@@ -187,9 +187,9 @@ func TestPausedSessionPassesOffPeak(t *testing.T) {
 }
 
 // opencode's main requests stream. A paused streaming request is held open
-// with SSE keep-alive comments (verified: opencode waits with no timeout or
-// retry), re-checking each tick; when the pause ends it is forwarded on the
-// same connection, so opencode simply continues.
+// with empty SSE data chunks (counted by clients; comments are not),
+// re-checking each tick; when the pause ends it is forwarded on the same
+// connection, so opencode simply continues.
 func TestPausedStreamingRequestHeldThenContinues(t *testing.T) {
 	h, reg, f := peakHarness(t, alwaysPeak(t))
 	old := peakKeepAlive
@@ -221,7 +221,7 @@ func TestPausedStreamingRequestHeldThenContinues(t *testing.T) {
 	select {
 	case r := <-done:
 		if r.status != 200 || !strings.Contains(r.ct, "text/event-stream") ||
-			!strings.Contains(r.body, ": goproxy") || !strings.Contains(r.body, "[DONE]") {
+			!strings.Contains(r.body, "chatcmpl-goproxy-keepalive") || !strings.Contains(r.body, "[DONE]") {
 			t.Fatalf("held stream: status %d ct %q body %s", r.status, r.ct, r.body)
 		}
 	case <-time.After(3 * time.Second):
@@ -236,7 +236,7 @@ func TestPausedStreamingRequestHeldThenContinues(t *testing.T) {
 // 200 headers were already sent during the hold).
 func TestHeldStreamUpstreamErrorBecomesSSEError(t *testing.T) {
 	w := httptest.NewRecorder()
-	c := &committedSSE{ResponseWriter: w}
+	c := &holdableWriter{ResponseWriter: w, held: true, protocol: "chat"}
 	c.WriteHeader(http.StatusTooManyRequests)
 	_, _ = c.Write([]byte(`{"error":{"message":"busy"}}` + "\n"))
 	if got := w.Body.String(); got != "data: {\"error\":{\"message\":\"busy\"}}\n\n" {
@@ -343,5 +343,75 @@ func TestAlwaysPeakCoversWholeDay(t *testing.T) {
 		if on, _ := s.Active(day.Add(off)); !on {
 			t.Errorf("alwaysPeak is off at %s", day.Add(off).Format("15:04:05"))
 		}
+	}
+}
+
+// DeepSeek Harness sends no session id: its traffic is one session per
+// GoProxy user (one per PC), named after it, and "Pause in peak hours" works
+// for it.
+func TestDSHTrafficIsOneSession(t *testing.T) {
+	h, reg, f := peakHarness(t, alwaysPeak(t))
+	post := func() int {
+		req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/open-design/v1/chat/completions",
+			strings.NewReader(chatWith("deepseek-v4.1-flash", "You are DeepSeek Harness.", "work", false)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "deepseek-harness/0.3.0-rc.4 (+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/web")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for i := 0; i < 2; i++ {
+		if code := post(); code != 200 {
+			t.Fatalf("request %d: %d", i, code)
+		}
+	}
+	if v := reg.Get("dsh"); v.Requests != 2 || v.Name != "DeepSeek Harness" {
+		t.Fatalf("session: %+v", v)
+	}
+	reg.SetPausePeak("dsh", true)
+	before := f.count()
+	if code := post(); code != 429 || f.count() != before {
+		t.Fatalf("paused DSH: %d, provider calls %d → %d", code, before, f.count())
+	}
+}
+
+func TestDSHSessionNames(t *testing.T) {
+	if id, title := dshSession("user-1", "dsh on i5"); id != "dsh-user-1" || title != "DeepSeek Harness on i5" {
+		t.Fatalf("%q %q", id, title)
+	}
+	if id, title := dshSession("user-2", "laptop key"); id != "dsh-user-2" || title != "DeepSeek Harness (laptop key)" {
+		t.Fatalf("%q %q", id, title)
+	}
+}
+
+// Review: with "pause new sessions in peak hours" on, a PC's DSH session
+// starts paused like any new session.
+func TestDSHSessionGetsDefaultPause(t *testing.T) {
+	h, reg, f := peakHarness(t, alwaysPeak(t))
+	reg.SetDefaultPause(func() bool { return true })
+	req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/open-design/v1/chat/completions",
+		strings.NewReader(chatWith("deepseek-v4.1-flash", "You are DeepSeek Harness.", "work", false)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "deepseek-harness/0.3.0-rc.4 (+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/web")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 429 || f.count() != 0 {
+		t.Fatalf("new DSH session in peak hours: %d, provider calls %d", resp.StatusCode, f.count())
+	}
+}
+
+// A paused streaming turn (DSH, opencode) is held at least 10 hours, as the
+// owner wants; DSH's idle limit from Set up DSH is set above this cap.
+func TestPeakStreamHoldAtLeastTenHours(t *testing.T) {
+	if peakStreamHoldMax < 10*time.Hour {
+		t.Fatalf("peakStreamHoldMax = %v, want at least 10h", peakStreamHoldMax)
 	}
 }

@@ -46,10 +46,12 @@ type Window struct {
 }
 
 // AccountWindows holds the windows of one account, keyed by slot. A slot the
-// account does not have is absent from the map.
+// account does not have is absent from the map. BenchedUntil is set while the
+// account serves nothing, whatever its windows say.
 type AccountWindows struct {
-	ID      string
-	Windows map[Slot]Window
+	ID           string
+	Windows      map[Slot]Window
+	BenchedUntil time.Time
 }
 
 // Meter is one pool-wide window. Present is false when no account has the
@@ -90,9 +92,23 @@ var DefaultAllowances = map[config.ProviderKind][3]float64{
 	config.ProviderCommandCode: {14, 35, 70},
 }
 
-// FromAccount derives an account's USD windows from its last reading. A
-// disabled account has none; a benched one has every window fully used.
+// FromAccount is Readings with every window of a benched account fully used:
+// for meters that tell a client how much it can still use right now.
 func FromAccount(a accounts.Account, now time.Time) AccountWindows {
+	out := Readings(a, now)
+	if !out.BenchedUntil.IsZero() {
+		for slot, w := range out.Windows {
+			w.Limited = true
+			w.UsedUSD = w.AllowanceUSD
+			out.Windows[slot] = w
+		}
+	}
+	return out
+}
+
+// Readings derives an account's USD windows from its last reading. A disabled
+// account has none.
+func Readings(a accounts.Account, now time.Time) AccountWindows {
 	out := AccountWindows{ID: a.ID, Windows: map[Slot]Window{}}
 	if !a.Enabled {
 		return out
@@ -136,11 +152,7 @@ func FromAccount(a accounts.Account, now time.Time) AccountWindows {
 		}
 	}
 	if a.CooldownUntil.After(now) {
-		for slot, w := range out.Windows {
-			w.Limited = true
-			w.UsedUSD = w.AllowanceUSD
-			out.Windows[slot] = w
-		}
+		out.BenchedUntil = a.CooldownUntil
 	}
 	return out
 }
@@ -173,7 +185,7 @@ func Pool(accts []AccountWindows, now time.Time) Meters {
 			meter.Present = true
 			sumAllow += w.AllowanceUSD
 			sumUsed += w.UsedUSD
-			if !w.Limited {
+			if !w.Limited && !aw.BenchedUntil.After(now) {
 				allLimited = false
 			}
 			if w.ResetsAt.After(now) && (meter.ResetsAt.IsZero() || w.ResetsAt.Before(meter.ResetsAt)) {
@@ -235,4 +247,134 @@ func ForAccounts(accts []AccountWindows, now time.Time) ModelBudget {
 
 func clamp(v, lo, hi float64) float64 {
 	return math.Max(lo, math.Min(hi, v))
+}
+
+// WindowForecast is when a window is expected to reach 100% at the current
+// pace, if that happens before it resets. RatePerHour is the observed pace in
+// percentage points per hour.
+type WindowForecast struct {
+	FullAt      time.Time
+	RatePerHour float64
+	OK          bool
+}
+
+// minElapsed is the part of a window that must be over before its pace says
+// something: 30 minutes of the 5-hour window, 17 hours of the week, 3 days of
+// the month. Before that one large request looks like a trend.
+const minElapsed = 0.1
+
+// ForecastWindow projects one window's fill time from its current percent and
+// the elapsed part of the window. The window is assumed to have started
+// duration before ResetsAt. OK is false when the pace is unknown, the window
+// is already over or resets before it would fill.
+func ForecastWindow(percent float64, slot Slot, resetsAt, now time.Time) WindowForecast {
+	if !resetsAt.After(now) || percent <= 0 {
+		return WindowForecast{}
+	}
+	if percent >= 100 {
+		return WindowForecast{FullAt: now, OK: true}
+	}
+	elapsed := slot.Duration() - resetsAt.Sub(now)
+	if elapsed.Seconds() < minElapsed*slot.Duration().Seconds() {
+		return WindowForecast{}
+	}
+	rate := percent / elapsed.Hours()
+	fullAt := now.Add(time.Duration((100 - percent) / rate * float64(time.Hour)))
+	if !fullAt.Before(resetsAt) {
+		return WindowForecast{RatePerHour: rate}
+	}
+	return WindowForecast{FullAt: fullAt, RatePerHour: rate, OK: true}
+}
+
+// span is a time in which an account cannot serve.
+type span struct{ from, to time.Time }
+
+// outSpan is when w is full: from its fill time to its reset.
+func outSpan(w Window, slot Slot, now time.Time) (span, bool) {
+	pct := 0.0
+	if w.AllowanceUSD > 0 {
+		pct = w.UsedUSD / w.AllowanceUSD * 100
+	}
+	if w.Limited {
+		pct = 100
+	}
+	fc := ForecastWindow(pct, slot, w.ResetsAt, now)
+	return span{fc.FullAt, w.ResetsAt}, fc.OK
+}
+
+// AllOutAt reports the next time in which no account can serve, at the current
+// pace: from when the last of them is out until the first is back. An account
+// is out while any of its windows is full and while it is benched. ok is false
+// when that is not expected, which includes an account without a reading.
+func AllOutAt(accts []AccountWindows, now time.Time) (from, until time.Time, ok bool) {
+	out := make([][]span, len(accts))
+	for i, aw := range accts {
+		if aw.BenchedUntil.After(now) {
+			out[i] = append(out[i], span{now, aw.BenchedUntil})
+		}
+		for _, slot := range []Slot{Rolling, Weekly, Monthly} {
+			if s, full := outSpan(aw.Windows[slot], slot, now); full {
+				out[i] = append(out[i], s)
+			}
+		}
+	}
+	return overlap(out)
+}
+
+// PoolFullAt reports when slot's window is full on every account that has it,
+// at the same time.
+func PoolFullAt(accts []AccountWindows, slot Slot, now time.Time) (time.Time, bool) {
+	var out [][]span
+	for _, aw := range accts {
+		if w, has := aw.Windows[slot]; has {
+			s, full := outSpan(w, slot, now)
+			if !full {
+				return time.Time{}, false
+			}
+			out = append(out, []span{s})
+		}
+	}
+	at, _, ok := overlap(out)
+	return at, ok
+}
+
+// overlap finds the first time that lies in a span of every account, and when
+// the first account leaves its spans again.
+func overlap(accts [][]span) (from, until time.Time, ok bool) {
+	for _, spans := range accts {
+		for _, s := range spans {
+			// The overlap starts where some span starts.
+			if ok && !s.from.Before(from) {
+				continue
+			}
+			if end, all := allOutUntil(accts, s.from); all {
+				from, until, ok = s.from, end, true
+			}
+		}
+	}
+	return from, until, ok
+}
+
+// allOutUntil reports whether every account is out at t, and until when.
+func allOutUntil(accts [][]span, t time.Time) (time.Time, bool) {
+	var first time.Time
+	for _, spans := range accts {
+		back := t
+		// One limit can take over from another: follow them to the end.
+		for moved := true; moved; {
+			moved = false
+			for _, s := range spans {
+				if !s.from.After(back) && s.to.After(back) {
+					back, moved = s.to, true
+				}
+			}
+		}
+		if back.Equal(t) {
+			return time.Time{}, false
+		}
+		if first.IsZero() || back.Before(first) {
+			first = back
+		}
+	}
+	return first, !first.IsZero()
 }

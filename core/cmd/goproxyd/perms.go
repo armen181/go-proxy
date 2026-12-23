@@ -41,7 +41,7 @@ func checkDataDirPerms(dir string, logf func(string, ...any)) error {
 			continue
 		}
 		if mode := fi.Mode().Perm(); mode&0o077 != 0 {
-			logf("WARN data file %s has mode %04o (group/other readable); restrict it with chmod 600", filepath.Join(dir, e.Name()), mode)
+			logf("WARN data file %s has mode %04o (group/other readable); make it private in Settings, Self-check", filepath.Join(dir, e.Name()), mode)
 		}
 	}
 	return nil

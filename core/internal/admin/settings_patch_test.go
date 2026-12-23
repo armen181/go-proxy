@@ -100,7 +100,7 @@ func TestSettingsPutOmittedKeepsNewFields(t *testing.T) {
 	srv, _, _, _, _, live := buildAdmin(t)
 	off := false
 	if _, err := live.Update(func(c *config.Config) error {
-		c.Settings.ProxyToken = "tok-test-omit"
+		c.Settings.ProxyToken = "tok-test-omit-1234567890"
 		c.Settings.PeakHours = &config.PeakHoursSettings{PauseNewSessions: true, Models: []string{"x"}}
 		c.Settings.CacheGuard = &config.CacheGuardSettings{Enabled: &off, Threshold: 7}
 		c.Settings.CrossProviderFailover = &off
@@ -116,7 +116,7 @@ func TestSettingsPutOmittedKeepsNewFields(t *testing.T) {
 		t.Fatalf("PUT status = %d: %s", resp.StatusCode, body)
 	}
 	got := live.Get().Settings
-	if got.ProxyToken != "tok-test-omit" {
+	if got.ProxyToken != "tok-test-omit-1234567890" {
 		t.Fatalf("proxyToken reset by omission")
 	}
 	if got.PeakHours == nil || !got.PeakHours.PauseNewSessions || len(got.PeakHours.Models) != 1 {

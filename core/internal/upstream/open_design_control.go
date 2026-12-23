@@ -62,6 +62,10 @@ type controlReading struct {
 // controlReadingTTL is how long a control-plane reading is reused.
 const controlReadingTTL = 60 * time.Second
 
+// controlKeepReading is how long the last good reading stands in for a control
+// plane that cannot be read.
+const controlKeepReading = time.Hour
+
 // NewOpenDesignControlClient builds a control-plane client.
 func NewOpenDesignControlClient(baseURL, defaultKey string) *OpenDesignControlClient {
 	return NewOpenDesignControlClientWithDialContext(baseURL, defaultKey, nil)
@@ -145,14 +149,14 @@ func (c *OpenDesignControlClient) UsageFor(ctx context.Context, acct quota.Accou
 	// 1) workspace
 	workspace, err := c.readWorkspace(ctx, key)
 	if err != nil {
-		return unsupportedControl("control plane: " + redactControlError(err)), nil
+		return c.lastReading(key, redactControlError(err)), nil
 	}
 	plan.WorkspaceID = workspace
 
 	// 2) billing preflight
 	pre, err := c.readPreflight(ctx, key, workspace)
 	if err != nil {
-		return unsupportedControl("control plane: " + redactControlError(err)), nil
+		return c.lastReading(key, redactControlError(err)), nil
 	}
 	plan.BalanceUSD = pre.balanceUSD
 	plan.HasBalance = pre.hasBalance
@@ -170,6 +174,23 @@ func (c *OpenDesignControlClient) UsageFor(ctx context.Context, acct quota.Accou
 	u := usageFromControlPlan(plan)
 	c.storeReading(key, u)
 	return u, nil
+}
+
+// lastReading is the answer when the control plane cannot be read (why says the
+// reason): the last good reading for up to controlKeepReading. Without it, a
+// short outage would hide a limit that is nearly reached, and the account would
+// be used past the switch threshold.
+func (c *OpenDesignControlClient) lastReading(key, why string) quota.Usage {
+	c.readingsMu.Lock()
+	r, ok := c.readings[keyFingerprint(key)]
+	c.readingsMu.Unlock()
+	if !ok || time.Since(r.at) >= controlKeepReading || r.usage.Control == nil {
+		return unsupportedControl("control plane: " + why)
+	}
+	plan := *r.usage.Control
+	plan.Note = appendControlNote(plan.Note, "control plane: "+why+"; this is the last reading")
+	r.usage.Control = &plan
+	return r.usage
 }
 
 // cachedReading returns a successful reading for key younger than

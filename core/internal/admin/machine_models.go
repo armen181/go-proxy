@@ -87,8 +87,9 @@ func (s *Server) handleMachineModelsSave(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		Models  []string `json:"models"`
-		Default string   `json:"default"`
+		Models   []string `json:"models"`
+		Default  string   `json:"default"`
+		WhenIdle bool     `json:"whenIdle"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
@@ -115,8 +116,8 @@ func (s *Server) handleMachineModelsSave(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.publishMachine(id)
-	jobID, err := s.opts.Machines.Start(id, machines.ActionModels, machines.ActionParams{})
-	if errors.Is(err, machines.ErrBusy) {
+	jobID, err := s.opts.Machines.Start(id, machines.ActionModels, machines.ActionParams{WhenIdle: body.WhenIdle})
+	if errors.Is(err, machines.ErrBusy) || errors.Is(err, machines.ErrWaiting) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "the list is saved, but another action is running on this PC; save again to set the default model"})
 		return
 	}

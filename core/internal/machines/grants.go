@@ -23,7 +23,7 @@ type Actor struct {
 // mcpGrant is a temporary login GoProxy still tracks (memory only).
 type mcpGrant struct {
 	ID        string
-	Owner     string // Actor.ID
+	Owner     string // Actor.ID (also persisted in the authorized_keys tag)
 	MachineID string
 	Expires   time.Time
 }
@@ -41,7 +41,7 @@ var errAccessEnded = errors.New("access ended")
 type grantStore struct {
 	mu      sync.Mutex
 	byID    map[string]mcpGrant
-	locks   map[string]*sync.Mutex
+	locks   pcLocks
 	cleaned map[string]bool
 	// retry is the pause between tries to reach a PC that is off.
 	retry time.Duration
@@ -49,7 +49,7 @@ type grantStore struct {
 
 func newGrantStore() *grantStore {
 	return &grantStore{
-		byID: map[string]mcpGrant{}, locks: map[string]*sync.Mutex{}, cleaned: map[string]bool{},
+		byID: map[string]mcpGrant{}, cleaned: map[string]bool{},
 		retry: time.Minute,
 	}
 }
@@ -98,23 +98,27 @@ func (s *Service) GrantAccess(ctx context.Context, id string, by Actor, publicKe
 	}
 	defer func() { _ = c.Close() }()
 	unlock := s.lockKeys(id)
-	res, err := c.Run(gctx, grantScriptFor(typ, b64, grantID, int64(d/time.Second)))
+	res, err := c.Run(gctx, grantScriptForOwner(typ, b64, grantID, by.ID, int64(d/time.Second)))
 	unlock()
 	if err == nil && res.Exit != 0 {
 		// The script changes the file in its last step only.
 		s.takeGrants(this)
-		return fail(errors.New("could not add access; nothing was changed"))
+		msg := "could not add access; nothing was changed"
+		if strings.Contains(string(res.Stderr), "authorized_keys changed") {
+			msg = "authorized_keys changed outside GoProxy; nothing was changed"
+		}
+		return fail(errors.New(msg))
 	}
 	if err != nil {
 		// The connection broke: the line may be there. Take it back, also when
 		// the PC was removed from GoProxy meanwhile.
 		s.takeGrants(this)
-		go s.removeGrantLines(m, []mcpGrant{g})
+		go s.removeGrantLines(m, linesOf(g))
 		return fail(s.stopped(ctx, gctx, err, "could not add access"))
 	}
 	if _, still := s.find(id); !still {
 		s.takeGrants(this)
-		go s.removeGrantLines(m, []mcpGrant{g})
+		go s.removeGrantLines(m, linesOf(g))
 		return fail(errAccessEnded)
 	}
 	if !s.hasGrant(grantID) {
@@ -138,15 +142,7 @@ func (s *Service) GrantAccess(ctx context.Context, id string, by Actor, publicKe
 // authorized_keys. Two changes at once could lose lines, and with them the
 // owner's own way in. It returns the unlock function.
 func (s *Service) lockKeys(machineID string) func() {
-	s.grants.mu.Lock()
-	l := s.grants.locks[machineID]
-	if l == nil {
-		l = &sync.Mutex{}
-		s.grants.locks[machineID] = l
-	}
-	s.grants.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	return s.grants.locks.lock(machineID)
 }
 
 // forgetEndedLocked stops tracking grants that have ended. Their lines go at
@@ -214,56 +210,86 @@ func (s *Service) ActiveGrants(owner string) int {
 	return n
 }
 
+// grantLines says which temporary lines leave a PC's authorized_keys.
+type grantLines struct {
+	ids   []string  // these grants
+	owner string    // and every line of this MCP key ("" for none)
+	all   bool      // or every temporary line
+	until time.Time // the last of them ends by itself then
+}
+
+// linesOf are the lines of these grants only.
+func linesOf(grants ...mcpGrant) grantLines {
+	var l grantLines
+	for _, g := range grants {
+		l.ids = append(l.ids, g.ID)
+		if g.Expires.After(l.until) {
+			l.until = g.Expires
+		}
+	}
+	return l
+}
+
 // RevokeAccess ends the temporary logins of the key owner ("" means every key)
 // on the given PCs (all PCs when none is given). It returns at once; the lines
 // are removed in the background.
 func (s *Service) RevokeAccess(owner string, machineIDs ...string) {
-	s.revoke(func(g mcpGrant) bool {
-		return (owner == "" || g.Owner == owner) && (len(machineIDs) == 0 || slices.Contains(machineIDs, g.MachineID))
-	})
+	s.revokeAccess(owner, s.machinesOf(machineIDs))
 }
 
-func (s *Service) revoke(match func(mcpGrant) bool) {
+// machinesOf are the PCs with these ids, or all PCs when there are none.
+func (s *Service) machinesOf(ids []string) []config.Machine {
+	all := s.live.Get().Machines
+	if len(ids) == 0 {
+		return all
+	}
+	return slices.DeleteFunc(all, func(m config.Machine) bool { return !slices.Contains(ids, m.ID) })
+}
+
+func (s *Service) revokeAccess(owner string, pcs []config.Machine) {
 	byPC := map[string][]mcpGrant{}
-	for _, g := range s.takeGrants(match) {
+	for _, g := range s.takeGrants(func(g mcpGrant) bool {
+		return (owner == "" || g.Owner == owner) && slices.ContainsFunc(pcs, func(m config.Machine) bool { return m.ID == g.MachineID })
+	}) {
 		byPC[g.MachineID] = append(byPC[g.MachineID], g)
 	}
-	for id, list := range byPC {
-		// The PC is read now: it may be on its way out of the config.
-		if m, ok := s.find(id); ok {
-			go s.removeGrantLines(m, list)
+	// Logins given before a restart are known only to the PCs: the owner tag is
+	// in each line. The last of them ends 8 hours after the start; until then
+	// every PC is asked, later only those with a login.
+	oldEnd := s.started.Add(MaxAccessDuration)
+	for _, m := range pcs {
+		l := linesOf(byPC[m.ID]...)
+		if s.now().Before(oldEnd) && oldEnd.After(l.until) && m.HostKey != "" {
+			l.until = oldEnd
 		}
+		if l.until.IsZero() {
+			continue
+		}
+		l.owner, l.all = owner, owner == ""
+		go s.removeGrantLines(m, l)
 	}
 }
 
-// removeGrantLines takes the lines of grants out of the PC's authorized_keys.
-// While the PC is off it tries again until the last grant has ended by itself.
-func (s *Service) removeGrantLines(m config.Machine, grants []mcpGrant) {
-	var last time.Time
-	ids := make([]string, 0, len(grants))
-	for _, g := range grants {
-		ids = append(ids, g.ID)
-		if g.Expires.After(last) {
-			last = g.Expires
-		}
-	}
+// removeGrantLines takes lines out of the PC's authorized_keys. While the PC is
+// off it tries again until the last of them has ended by itself.
+func (s *Service) removeGrantLines(m config.Machine, l grantLines) {
 	for first := true; ; first = false {
-		if s.removeLinesOnce(m, ids) {
+		if s.removeLinesOnce(m, l) {
 			s.record(m.ID, "SSH access removed", "ok", "")
 			return
 		}
 		if first {
 			s.record(m.ID, "SSH access removed", "the PC does not answer; trying again until "+
-				last.UTC().Format(time.RFC3339)+", when the access ends by itself", "")
+				l.until.UTC().Format(time.RFC3339)+", when the access ends by itself", "")
 		}
-		if !s.now().Add(s.grants.retry).Before(last) {
+		if !s.now().Add(s.grants.retry).Before(l.until) {
 			return
 		}
 		time.Sleep(s.grants.retry)
 	}
 }
 
-func (s *Service) removeLinesOnce(m config.Machine, ids []string) bool {
+func (s *Service) removeLinesOnce(m config.Machine, l grantLines) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), installTimeout)
 	defer cancel()
 	c, err := s.connect(ctx, m)
@@ -272,7 +298,11 @@ func (s *Service) removeLinesOnce(m config.Machine, ids []string) bool {
 	}
 	defer func() { _ = c.Close() }()
 	defer s.lockKeys(m.ID)()
-	res, err := c.Run(ctx, "GP_IDS="+shellQuote(strings.Join(ids, " "))+"\n"+rewriteScript(revokeFilter))
+	filter := allFilter
+	if !l.all {
+		filter = "GP_IDS=" + shellQuote(strings.Join(l.ids, " ")) + "\nGP_OWNER=" + shellQuote(ownerTagOf(l.owner)) + "\n" + revokeFilter
+	}
+	res, err := c.Run(ctx, rewriteScript(filter))
 	return err == nil && res.Exit == 0
 }
 
@@ -307,26 +337,94 @@ func (s *Service) removeAllGrantLines(ctx context.Context, c *sshx.Client, machi
 	return nil
 }
 
-// grantScriptFor sets the grant variables and returns the script that adds the
-// line. The expiry is counted on the PC's own clock, which is the one sshd uses.
+// grantScriptFor is grantScriptForOwner without an owner tag.
 func grantScriptFor(typ, b64, id string, seconds int64) string {
+	return grantScriptForOwner(typ, b64, id, "", seconds)
+}
+
+// grantScriptForOwner sets the grant variables and returns the script that
+// writes the per-grant session wrapper and adds the authorized_keys line. The
+// expiry is counted on the PC's own clock, which is the one sshd uses.
+func grantScriptForOwner(typ, b64, id, owner string, seconds int64) string {
+	ownerTag := ownerTagOf(owner)
 	return "GP_TYPE=" + shellQuote(typ) + "\nGP_B64=" + shellQuote(b64) +
-		"\nGP_ID=" + shellQuote(id) + "\nGP_SECS=" + shellQuote(fmt.Sprint(seconds)) + "\n" +
-		grantPrologue + rewriteScript(grantFilter)
+		"\nGP_ID=" + shellQuote(id) + "\nGP_OWNER=" + shellQuote(ownerTag) +
+		"\nGP_SECS=" + shellQuote(fmt.Sprint(seconds)) + "\n" +
+		grantPrologue + grantWrapperWrite(id, ownerTag) + rewriteScript(grantFilter)
+}
+
+// ownerTagOf keeps the grant owner's id in a comment without spaces or
+// colons; safe ids (the usual hex ones) are unchanged.
+func ownerTagOf(owner string) string {
+	if owner == "" {
+		return "-"
+	}
+	var b strings.Builder
+	for i := 0; i < len(owner); i++ {
+		c := owner[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	if b.Len() == 0 {
+		return "-"
+	}
+	return b.String()
+}
+
+// grantWrapperWrite creates ~/.ssh/goproxy-mcp-<id>.sh, the forced command
+// that ends the session when the grant expires: sshd's expiry-time refuses new
+// logins only. GP_EXP comes from grantPrologue, so a late login ends with the
+// grant too.
+//
+// The watcher holds none of the session's files, or sshd would keep a finished
+// command open until the expiry. It looks every few seconds whether the session
+// is still there: one long sleep would later signal whatever process has that
+// number then. It signals the whole process group (sshd starts one per
+// session), because a command can have children.
+func grantWrapperWrite(id, owner string) string {
+	return `GP_SH="$HOME/.ssh/goproxy-mcp-` + id + `.sh"
+{ printf '#!/bin/sh\n# GoProxy temporary SSH access ` + id + ` owner %s\nGP_EXP=%s\n' ` + shellQuote(owner) + ` "$GP_EXP"
+cat <<'GOPROXY_EOF'
+if [ "$(date +%s)" -ge "$GP_EXP" ]; then
+  echo "GoProxy temporary SSH access has expired." >&2
+  exit 1
+fi
+(
+  trap '' HUP INT QUIT TERM
+  while kill -0 "$$"; do
+    GP_LEFT=$((GP_EXP - $(date +%s)))
+    if [ "$GP_LEFT" -le 0 ]; then
+      for GP_SIG in TERM HUP; do kill -s "$GP_SIG" -- "-$$" || kill -s "$GP_SIG" "$$"; done
+      exit
+    fi
+    [ "$GP_LEFT" -le 5 ] || GP_LEFT=5
+    sleep "$GP_LEFT"
+  done
+) </dev/null >/dev/null 2>&1 &
+if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then
+  exec "${SHELL:-/bin/sh}" -c "$SSH_ORIGINAL_COMMAND"
+fi
+exec "${SHELL:-/bin/sh}" -i
+GOPROXY_EOF
+} > "$GP_SH" && chmod 700 "$GP_SH" || exit 1
+`
 }
 
 // The filters below read "$AK" and write what stays to "$T". Every temporary
-// line ends in goproxy-mcp:<grant id>:<unix expiry>.
+// line ends in goproxy-mcp:<grant id>:<unix expiry>:<owner tag>.
 const (
 	expiredFilter = `GP_NOW=$(date +%s)
-awk -v now="$GP_NOW" '{ n = split($NF, p, ":") } $NF ~ /^goproxy-mcp:/ && n == 3 && p[3] ~ /^[0-9]+$/ && p[3] + 0 <= now + 0 { next } { print }' "$AK" > "$T"`
+awk -v now="$GP_NOW" '{ n = split($NF, p, ":"); } $NF ~ /^goproxy-mcp:/ && (n == 3 || n == 4) && p[3] ~ /^[0-9]+$/ && p[3] + 0 <= now + 0 { next } { print }' "$AK" > "$T"`
 
-	revokeFilter = `awk -v ids="$GP_IDS" 'BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) gone[a[i]] = 1 } { k = split($NF, p, ":") } $NF ~ /^goproxy-mcp:/ && k == 3 && (p[2] in gone) { next } { print }' "$AK" > "$T"`
+	revokeFilter = `awk -v ids="$GP_IDS" -v owner="$GP_OWNER" 'BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) gone[a[i]] = 1 } { k = split($NF, p, ":") } $NF ~ /^goproxy-mcp:/ && ((k >= 3 && (p[2] in gone)) || (owner != "-" && k == 4 && p[4] == owner)) { next } { print }' "$AK" > "$T"`
 
 	allFilter = `awk '$NF ~ /^goproxy-mcp:/ { next } { print }' "$AK" > "$T"`
 
 	grantFilter = expiredFilter + ` &&
-printf 'restrict,pty,expiry-time="%s" %s %s goproxy-mcp:%s:%s\n' "$GP_LOCAL" "$GP_TYPE" "$GP_B64" "$GP_ID" "$GP_EXP" >> "$T"`
+printf 'restrict,pty,expiry-time="%s",command="$HOME/.ssh/goproxy-mcp-%s.sh" %s %s goproxy-mcp:%s:%s:%s\n' "$GP_LOCAL" "$GP_ID" "$GP_TYPE" "$GP_B64" "$GP_ID" "$GP_EXP" "$GP_OWNER" >> "$T"`
 
 	// grantPrologue computes the expiry. expiry-time is in the PC's local time:
 	// GNU date first, then BSD date (macOS). A TZ of the user is not what sshd
@@ -357,8 +455,18 @@ trap '[ ! -e "$T" ] || rm "$T"' EXIT
 { ` + filter + `
 } || exit 1
 gp_others() { awk '$NF !~ /^goproxy-mcp:/' "$1"; }
-[ "$(gp_others "$AK" | cksum)" = "$(gp_others "$T" | cksum)" ] || exit 1
+if [ "$(gp_others "$AK" | cksum)" != "$(gp_others "$T" | cksum)" ]; then
+  echo "authorized_keys changed outside GoProxy; nothing was changed" >&2
+  exit 1
+fi
 cmp -s "$AK" "$T" && exit 0
 chmod 600 "$T" && mv "$T" "$AK"
+# Remove wrapper scripts whose grant line is gone.
+for f in "$HOME/.ssh"/goproxy-mcp-*.sh; do
+  [ -e "$f" ] || continue
+  gp_id=${f##*/goproxy-mcp-}
+  gp_id=${gp_id%.sh}
+  grep -q "goproxy-mcp:$gp_id:" "$AK" || rm -f "$f"
+done
 `
 }

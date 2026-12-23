@@ -7,7 +7,7 @@ DEB_SCRIPT := packaging/linux/build-deb.sh
 # The one version number (VERSION file); see scripts/version.sh.
 VERSION_STR := $(shell bash scripts/version.sh)
 
-.PHONY: core core-test core-clean linux-deb clean check fmt-check vet lint test-race test-offline docs-check version-test release
+.PHONY: core core-test core-clean linux-deb clean check fmt-check vet lint test-race test-offline docs-check version-test web-check release
 
 core:
 	cd $(CORE_DIR) && $(GO) build -trimpath -ldflags '-s -w -X main.Version=$(VERSION_STR)' -o goproxyd ./cmd/goproxyd
@@ -30,11 +30,14 @@ TRAY_ENV := $(if $(shell pkg-config --exists ayatana-appindicator3-0.1 && echo y
 # golangci-lint v2 (config: .golangci.yml). Falls back to the go-install location.
 GOLANGCI_LINT ?= $(or $(shell command -v golangci-lint 2>/dev/null),$(HOME)/go/bin/golangci-lint)
 
-check: fmt-check vet lint test-race docs-check version-test
+check: fmt-check vet lint test-race docs-check version-test web-check
 
 # Checks AGENTS.md against the tree; set OLD_SECRET to also scan for a leaked literal.
 docs-check:
 	@bash scripts/check-docs.sh
+
+web-check:
+	@bash scripts/check-web.sh
 
 version-test:
 	@bash scripts/version_test.sh

@@ -49,7 +49,8 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, out)
 	case http.MethodPost:
 		var body struct {
-			Name string `json:"name"`
+			Name     string `json:"name"`
+			ReadOnly bool   `json:"readOnly"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -73,6 +74,7 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().UTC()
 		entry := config.APIToken{
 			ID: id, Name: name, Prefix: tok[:8], Hash: config.HashAPIToken(tok), CreatedAt: now,
+			ReadOnly: body.ReadOnly,
 		}
 		if _, err := s.opts.Live.Update(func(c *config.Config) error {
 			c.APITokens = append(c.APITokens, entry)
@@ -85,7 +87,7 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request) {
 			s.log.Printf("admin: persist config: %v", err)
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
-			"id": id, "name": name, "token": tok, "createdAt": now,
+			"id": id, "name": name, "token": tok, "createdAt": now, "readOnly": body.ReadOnly,
 		})
 	default:
 		w.Header().Set("Allow", "GET, POST")
@@ -139,6 +141,6 @@ func apiTokenJSON(t config.APIToken) map[string]any {
 	}
 	return map[string]any{
 		"id": t.ID, "name": t.Name, "createdAt": t.CreatedAt,
-		"lastUsedAt": lastUsed, "prefix": t.Prefix,
+		"lastUsedAt": lastUsed, "prefix": t.Prefix, "readOnly": t.ReadOnly,
 	}
 }

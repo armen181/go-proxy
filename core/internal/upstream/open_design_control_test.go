@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/goproxy/goproxy-core/internal/quota"
 )
@@ -221,5 +222,74 @@ func TestOpenDesignClientUsageForValidatesRuntimeFirst(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&controlHits); got != 0 {
 		t.Fatalf("control calls = %d, want 0 after a runtime rejection", got)
+	}
+}
+
+// When the control plane cannot be read, the last good reading stands for up to
+// an hour, with a note: a limit that is nearly reached must not vanish.
+func TestControlKeepsTheLastReading(t *testing.T) {
+	srv := newControlTestServer(t)
+	c := NewOpenDesignControlClientWithClient(srv.URL, "", &http.Client{})
+	acct := quota.AccountRef{ID: "a1", ControlKey: "vela_ctrl_control"}
+	good, err := c.UsageFor(context.Background(), acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	age := func(d time.Duration) {
+		c.readingsMu.Lock()
+		defer c.readingsMu.Unlock()
+		for k, r := range c.readings {
+			r.at = time.Now().Add(-d)
+			c.readings[k] = r
+		}
+	}
+	read := func() quota.Usage {
+		t.Helper()
+		u, err := c.UsageFor(context.Background(), acct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	srv.failPre = true
+	age(50 * time.Minute)
+	for range 2 { // notes do not add up
+		u := read()
+		if u.Unsupported || u.Weekly != good.Weekly || u.Rolling != good.Rolling || !u.Control.ReadAt.Equal(good.Control.ReadAt) {
+			t.Fatalf("reading = %+v, want the last good one", u)
+		}
+		if n := strings.Count(u.Control.Note, "this is the last reading"); n != 1 || strings.Contains(u.Control.Note, "secretsecret") {
+			t.Errorf("note = %q", u.Control.Note)
+		}
+	}
+	if other, _ := c.UsageFor(context.Background(), quota.AccountRef{ID: "a2", ControlKey: "vela_ctrl_other"}); !other.Unsupported {
+		t.Errorf("another account got %+v", other)
+	}
+	age(61 * time.Minute)
+	if u := read(); !u.Unsupported {
+		t.Errorf("after an hour: %+v", u)
+	}
+	srv.failPre = false
+	if u := read(); u.Unsupported || strings.Contains(u.Control.Note, "last reading") {
+		t.Errorf("back again: %+v", u)
+	}
+}
+
+// KeyWorks is set only when the provider was asked about the key just now.
+func TestUsageSaysWhenTheKeyWasTried(t *testing.T) {
+	asked := 0
+	link := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer link.Close()
+	c := NewOpenDesignClientWithClient(link.URL+"/v1", "", &http.Client{})
+	for i, want := range []bool{true, false} { // the second answer is remembered
+		if u, err := c.UsageFor(context.Background(), quota.AccountRef{ID: "a1", Key: "sk-test-a"}); err != nil || u.KeyWorks != want || !u.Unsupported {
+			t.Errorf("reading %d: %+v, %v; want KeyWorks %v", i, u, err, want)
+		}
+	}
+	if asked != 1 {
+		t.Errorf("asked %d times, want 1", asked)
 	}
 }

@@ -151,6 +151,7 @@ func (s *Server) recordVisionRead(main store.RequestRecord, ru vision.ReadUsage)
 // finish records the outcome to the store and SSE bus.
 func (s *Server) finish(rec store.RequestRecord, start time.Time) {
 	rec.LatencyMS = time.Since(start).Milliseconds()
+	rec.SpeedTPS = rec.TPS()
 	// M4: scrub error strings that may echo keys/paths from the upstream
 	// before anything is persisted or streamed. The SSE event carries the
 	// scrubbed error too (it is built from rec below).

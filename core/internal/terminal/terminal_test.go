@@ -66,11 +66,22 @@ func newHarness(t *testing.T, m *Manager) *harness {
 			Opened: func() { h.opened <- struct{}{} },
 			Closed: func(d time.Duration, reason string) { h.closed <- closeInfo{d, reason} },
 		}
-		h.served <- m.Serve(r.Context(), ws, client, 80, 24, hooks)
+		h.served <- serve(r.Context(), m, ws, client, hooks)
 	}))
 	t.Cleanup(httpSrv.Close)
 	h.url = "ws" + strings.TrimPrefix(httpSrv.URL, "http")
 	return h
+}
+
+// serve runs a shell that ends with its browser.
+func serve(ctx context.Context, m *Manager, ws *websocket.Conn, client *ssh.Client, h Hooks) error {
+	s, err := m.Start(client, Options{Cols: 80, Rows: 24, Hooks: h})
+	if err != nil {
+		_ = ws.Close(CloseBusy, err.Error())
+		return err
+	}
+	s.Attach(ctx, ws, 0, 0)
+	return nil
 }
 
 func (h *harness) dial() *websocket.Conn {
@@ -121,7 +132,7 @@ func send(t *testing.T, c *websocket.Conn, typ websocket.MessageType, data strin
 	}
 }
 
-func readUntil(t *testing.T, c *websocket.Conn, want string) {
+func readUntil(t *testing.T, c *websocket.Conn, want string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), waitLimit)
 	defer cancel()
@@ -133,6 +144,7 @@ func readUntil(t *testing.T, c *websocket.Conn, want string) {
 		}
 		got.Write(data)
 	}
+	return got.String()
 }
 
 // expectClose reads until the server closes the websocket and returns the

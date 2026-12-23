@@ -12,14 +12,15 @@ import (
 )
 
 func (s *Server) recentRequests(n int) []store.RequestRecord {
-	if s.opts.Store == nil || s.opts.Store.Log == nil {
+	if s.opts.Store == nil {
 		return nil
 	}
-	recs, err := s.opts.Store.Log.Recent(n)
+	recs, err := s.opts.Store.Recent(n)
 	if err != nil {
 		s.log.Printf("admin: read request log: %v", err)
 		return nil
 	}
+	s.opts.Store.MarkCleared(recs)
 	return recs
 }
 
@@ -33,15 +34,134 @@ func (s *Server) history(since time.Time) []store.RequestRecord {
 	return s.opts.Store.HistorySince(since)
 }
 
-// handleRequests implements GET /api/requests?n=…
+// namedFilter returns a test for the ids in names (id to name) that the text q
+// of a filter stands for: the id or the name in full, or else every name that
+// contains q. Case does not matter.
+func namedFilter(q string, names map[string]string) func(id string) bool {
+	q = strings.ToLower(q)
+	exact, part := map[string]bool{}, map[string]bool{}
+	for id, name := range names {
+		name = strings.ToLower(name)
+		if strings.ToLower(id) == q || name == q {
+			exact[id] = true
+		}
+		if strings.Contains(name, q) {
+			part[id] = true
+		}
+	}
+	if len(exact) > 0 {
+		return func(id string) bool { return exact[id] }
+	}
+	return func(id string) bool { return part[id] }
+}
+
+// accountNames and userNames map ids to names, with the ids in recs whose
+// account or user was deleted.
+func (s *Server) accountNames(recs []store.RequestRecord) map[string]string {
+	names := map[string]string{}
+	for i := range recs {
+		names[recs[i].AccountID] = ""
+	}
+	if s.opts.Registry != nil {
+		for _, a := range s.opts.Registry.List() {
+			names[a.ID] = a.Name
+		}
+	}
+	delete(names, "")
+	return names
+}
+
+func (s *Server) userNames(recs []store.RequestRecord) map[string]string {
+	names := map[string]string{}
+	for i := range recs {
+		names[recs[i].UserID] = recs[i].UserName
+	}
+	if s.opts.Users != nil {
+		for _, u := range s.opts.Users.List() {
+			names[u.ID] = u.Name
+		}
+	}
+	delete(names, "")
+	return names
+}
+
+// sessionFilter matches a part of a session's id or of its name.
+func (s *Server) sessionFilter(q string) func(id string) bool {
+	q = strings.ToLower(q)
+	seen := map[string]bool{}
+	return func(id string) bool {
+		ok, known := seen[id]
+		if !known {
+			ok = strings.Contains(strings.ToLower(id), q) ||
+				s.opts.Sessions != nil && strings.Contains(strings.ToLower(s.opts.Sessions.Get(id).Name), q)
+			seen[id] = ok
+		}
+		return ok
+	}
+}
+
+// handleRequests implements GET /api/requests?n=… with the filters failed,
+// model, account, user, session and before.
 func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	n := 50
-	if v := r.URL.Query().Get("n"); v != "" {
+	if v := q.Get("n"); v != "" {
 		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
 			n = parsed
 		}
 	}
-	recs := s.recentRequests(n)
+	filtered := q.Get("failed") == "1" || q.Get("model") != "" || q.Get("account") != "" ||
+		q.Get("session") != "" || q.Get("user") != "" || q.Get("before") != ""
+	var before time.Time
+	if v := q.Get("before"); v != "" {
+		if parsed, err := time.Parse(time.RFC3339, v); err == nil {
+			before = parsed
+		} else if parsed, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			before = parsed
+		} else if sec, err := strconv.ParseInt(v, 10, 64); err == nil {
+			before = time.Unix(sec, 0)
+		}
+	}
+	var recs []store.RequestRecord
+	if filtered {
+		recs = s.recentRequests(0)
+	} else {
+		recs = s.recentRequests(n)
+	}
+	if filtered {
+		text := func(name string) string { return strings.TrimSpace(q.Get(name)) }
+		model, acct, session, user := strings.ToLower(text("model")), text("account"), text("session"), text("user")
+		isAccount := namedFilter(acct, s.accountNames(recs))
+		isUser := namedFilter(user, s.userNames(recs))
+		isSession := s.sessionFilter(session)
+		failedOnly := q.Get("failed") == "1"
+		out := make([]store.RequestRecord, 0, len(recs))
+		for _, rec := range recs {
+			if failedOnly && !rec.Failed() {
+				continue
+			}
+			if model != "" && !strings.Contains(strings.ToLower(rec.Model), model) {
+				continue
+			}
+			if acct != "" && !isAccount(rec.AccountID) {
+				continue
+			}
+			if session != "" && !isSession(rec.SessionID) {
+				continue
+			}
+			if user != "" && !isUser(rec.UserID) {
+				continue
+			}
+			if !before.IsZero() && !rec.Time.Before(before) {
+				continue
+			}
+			out = append(out, rec)
+			if len(out) >= n {
+				break
+			}
+		}
+		recs = out
+	}
 	if recs == nil {
 		// An empty log is an empty list, never null.
 		recs = []store.RequestRecord{}
@@ -154,7 +274,7 @@ func (s *Server) handleReplayRequest(w http.ResponseWriter, r *http.Request, id 
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "proxy not wired"})
 		return
 	}
-	rec, err := s.opts.Proxy.ReplayRequest(body)
+	rec, err := s.opts.Proxy.ReplayRequest(r.Context(), body)
 	if errors.Is(err, store.ErrBodyRedacted) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
@@ -228,7 +348,7 @@ func (s *Server) handleExportBodies(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(""))
 		return
 	}
-	lines, err := s.opts.Store.Bodies.RecentRaw(n)
+	lines, err := s.opts.Store.RecentBodies(n)
 	if err != nil {
 		_, _ = w.Write([]byte(""))
 		return

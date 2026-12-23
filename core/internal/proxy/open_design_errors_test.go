@@ -44,6 +44,9 @@ func TestOpenDesignConcurrencyLimitFailsOver(t *testing.T) {
 	if a.CooldownLimit != "" {
 		t.Fatalf("CooldownLimit=%q: a concurrency limit must not mark a quota window", a.CooldownLimit)
 	}
+	if a.CooldownReason != "concurrency limit" {
+		t.Fatalf("CooldownReason=%q, want concurrency limit", a.CooldownReason)
+	}
 }
 
 // A plan-gated (not-entitled) answer fails over, is remembered for the key and

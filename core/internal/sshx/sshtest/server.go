@@ -15,7 +15,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -33,6 +35,8 @@ type Options struct {
 	// command's stdin closes and nothing else happens to it. Without it the
 	// server kills the command, which hides commands that keep running.
 	RealHangup bool
+	// Version is the server's greeting ("" = the ssh package's own).
+	Version string
 }
 
 // WindowSize is a "window-change" request received on a session.
@@ -45,6 +49,12 @@ type Server struct {
 	HostKey ssh.PublicKey
 	Home    string
 	Bin     string
+	// NoForwarding is AllowTcpForwarding no.
+	NoForwarding atomic.Bool
+	// Refused counts the tries of keys that are not in authorized_keys.
+	Refused atomic.Int32
+	// Forwarding, when set, runs before a forwarded connection is opened.
+	Forwarding atomic.Pointer[func(addr string)]
 
 	mu       sync.Mutex
 	signer   ssh.Signer
@@ -58,6 +68,7 @@ type Server struct {
 	ended   chan struct{}
 
 	realHangup bool
+	version    string
 }
 
 // Start listens on 127.0.0.1 and stops the server when the test ends.
@@ -70,6 +81,16 @@ func Start(t *testing.T, o Options) *Server {
 	df := "#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho '/dev/test 100000000 1 99999999 1% /'\n"
 	if err := os.WriteFile(filepath.Join(bin, "df"), []byte(df), 0o755); err != nil { //nolint:gosec // a test script must be executable
 		t.Fatal(err)
+	}
+	// Service managers stay on the fake PC: scripts run as the user running
+	// the tests, so a real systemctl --user (with the XDG_RUNTIME_DIR the
+	// scripts default to) would start, stop or disable that user's real
+	// services. A test that needs more installs its own fake over these.
+	stub := "#!/bin/sh\necho \"$(basename \"$0\") $*\" >> \"$HOME/.service-manager-calls\"\ncase \"$*\" in *is-active*) echo inactive; exit 3 ;; esac\nexit 0\n"
+	for _, name := range []string{"systemctl", "launchctl", "loginctl"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(stub), 0o755); err != nil { //nolint:gosec // a test script must be executable
+			t.Fatal(err)
+		}
 	}
 	if err := os.Mkdir(filepath.Join(home, ".ssh"), 0o700); err != nil {
 		t.Fatal(err)
@@ -87,6 +108,7 @@ func Start(t *testing.T, o Options) *Server {
 		Bin:        bin,
 		password:   o.Password,
 		realHangup: o.RealHangup,
+		version:    o.Version,
 		conns:      map[net.Conn]struct{}{},
 		windows:    make(chan WindowSize, 64),
 		ended:      make(chan struct{}, 64),
@@ -185,10 +207,7 @@ func (s *Server) acceptLoop() {
 }
 
 func (s *Server) keyAuthorized(key ssh.PublicKey) bool {
-	data, err := os.ReadFile(filepath.Join(s.Home, ".ssh", "authorized_keys"))
-	if err != nil {
-		return false
-	}
+	data, _ := os.ReadFile(filepath.Join(s.Home, ".ssh", "authorized_keys")) // no file, no keys
 	for len(data) > 0 {
 		pub, _, _, rest, err := ssh.ParseAuthorizedKey(data)
 		if err != nil {
@@ -205,6 +224,7 @@ func (s *Server) keyAuthorized(key ssh.PublicKey) bool {
 		}
 		data = rest
 	}
+	s.Refused.Add(1)
 	return false
 }
 
@@ -222,6 +242,7 @@ func (s *Server) handle(nc net.Conn) {
 	s.mu.Unlock()
 
 	cfg := &ssh.ServerConfig{
+		ServerVersion: s.version,
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			if s.keyAuthorized(key) {
 				return &ssh.Permissions{}, nil
@@ -252,6 +273,14 @@ func (s *Server) handle(nc net.Conn) {
 	defer cancel()
 	go ssh.DiscardRequests(reqs)
 	for nch := range chans {
+		if nch.ChannelType() == "direct-tcpip" {
+			if s.NoForwarding.Load() {
+				_ = nch.Reject(ssh.Prohibited, "open failed")
+				continue
+			}
+			go s.forwardTCP(nch)
+			continue
+		}
 		if nch.ChannelType() != "session" {
 			_ = nch.Reject(ssh.UnknownChannelType, "unsupported")
 			continue
@@ -370,4 +399,38 @@ func (s *Server) run(ctx context.Context, stdin io.Reader, ch ssh.Channel, argv 
 		return ee.ExitCode()
 	}
 	return 255
+}
+
+// forwardTCP serves a "direct-tcpip" channel (ssh -L) by dialling the target
+// on the test host, as sshd does.
+func (s *Server) forwardTCP(nch ssh.NewChannel) {
+	var req struct {
+		Host       string
+		Port       uint32
+		OriginHost string
+		OriginPort uint32
+	}
+	if err := ssh.Unmarshal(nch.ExtraData(), &req); err != nil {
+		_ = nch.Reject(ssh.ConnectionFailed, "bad request")
+		return
+	}
+	addr := net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port)))
+	if f := s.Forwarding.Load(); f != nil {
+		(*f)(addr)
+	}
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		_ = nch.Reject(ssh.ConnectionFailed, err.Error())
+		return
+	}
+	ch, reqs, err := nch.Accept()
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	go func() { _, _ = io.Copy(ch, conn); _ = ch.CloseWrite() }()
+	_, _ = io.Copy(conn, ch)
+	_ = conn.Close()
+	_ = ch.Close()
 }

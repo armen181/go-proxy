@@ -104,10 +104,9 @@ func mergeAssistants(prev, cur map[string]any, model string) map[string]any {
 
 // mergeAssistantText combines two assistant content/reasoning values:
 // non-empty strings join with "\n"; a single non-empty side wins; both
-// empty (null/""/missing) → nil.
+// empty (null/""/missing) → nil. Text parts count as their text.
 func mergeAssistantText(a, b any) any {
-	sa, _ := a.(string)
-	sb, _ := b.(string)
+	sa, sb := stringifyToolOutput(a), stringifyToolOutput(b)
 	switch {
 	case sa != "" && sb != "":
 		return sa + "\n" + sb

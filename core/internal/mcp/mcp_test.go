@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,16 +32,20 @@ const testPW = "pw-test-mcp-7741"
 
 // env is a live config with PCs, MCP keys and a handler over them.
 type env struct {
-	t       *testing.T
-	live    *config.LiveConfig
-	svc     *machines.Service
-	h       *Handler
-	enabled atomic.Bool
-	srv     map[string]*sshtest.Server // PC id -> fake SSH server
-	pc      string                     // the PC the test key may use
-	other   string                     // a PC the test key may not use
-	token   string                     // the test key
-	keyID   string
+	t        *testing.T
+	live     *config.LiveConfig
+	svc      *machines.Service
+	h        *Handler
+	enabled  atomic.Bool
+	srv      map[string]*sshtest.Server // PC id -> fake SSH server
+	pc       string                     // the PC the test key may use
+	other    string                     // a PC the test key may not use
+	token    string                     // the test key
+	keyID    string
+	hist     *History
+	histPath string
+	low      atomic.Bool // low-write mode
+	logged   func() string
 }
 
 func newEnv(t *testing.T) *env {
@@ -52,14 +57,35 @@ func newEnv(t *testing.T) *env {
 	e.pc = e.addPC(ctx, "Office PC")
 	e.other = e.addPC(ctx, "Other PC")
 	e.enabled.Store(true)
+	var mu sync.Mutex
+	var logged strings.Builder
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Fprintf(&logged, format+"\n", args...)
+	}
+	e.logged = func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return logged.String()
+	}
+	e.histPath = filepath.Join(t.TempDir(), HistoryFile)
+	hist, err := OpenHistory(e.histPath, e.low.Load, logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hist.Close() })
+	e.hist = hist
 	e.h = NewHandler(Deps{
 		Enabled: e.enabled.Load,
 		Lookup: func(tok string) (Caller, bool) {
 			k, ok := e.live.MatchMCPKey(tok)
-			return Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines}, ok
+			return Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines, AllMachines: k.AllMachines}, ok
 		},
 		Machines: e.svc,
 		Version:  "test",
+		Log:      logf,
+		History:  hist,
 	})
 	e.token = "gpm_" + strings.Repeat("a", 43)
 	e.keyID = "k-laptop"
@@ -302,17 +328,31 @@ func TestToolsList(t *testing.T) {
 	e := newEnv(t)
 	res := e.rpc("tools/list", map[string]any{})
 	tools := res["tools"].([]any)
-	if len(tools) != 3 {
-		t.Fatalf("%d tools", len(tools))
-	}
 	want := map[string]map[string]any{
 		"list_pcs":       {"readOnlyHint": true},
 		"run_command":    {"destructiveHint": true, "openWorldHint": true},
 		"get_ssh_access": {"destructiveHint": false},
+		"start_job":      {"destructiveHint": true, "openWorldHint": true},
+		"job_status":     {"readOnlyHint": true},
+		"job_output":     {"readOnlyHint": true},
+		"stop_job":       {"destructiveHint": true},
+		"list_jobs":      {"readOnlyHint": true},
+		"read_file":      {"readOnlyHint": true},
+		"write_file":     {"destructiveHint": true},
+	}
+	if len(tools) != len(want) {
+		t.Fatalf("%d tools", len(tools))
 	}
 	for _, raw := range tools {
 		tl := raw.(map[string]any)
 		name := tl["name"].(string)
+		if want[name] == nil {
+			t.Errorf("%s is new here", name)
+		}
+		// What is offered can be called, too.
+		if bad := e.call(name, map[string]any{"no-such-argument": 1}); !isError(bad) || text(bad) != "invalid arguments" {
+			t.Errorf("%s with an unknown argument: %v", name, bad)
+		}
 		ann := tl["annotations"].(map[string]any)
 		for k, v := range want[name] {
 			if ann[k] != v {
@@ -338,6 +378,13 @@ func TestListPCsOnlyAllowed(t *testing.T) {
 	}
 	if bad := e.call("list_pcs", map[string]any{"x": 1}); !isError(bad) {
 		t.Fatal("unknown argument accepted")
+	}
+	// The periodic status refresh behind list_pcs must not flood the PC's
+	// activity log with "Checked" entries.
+	for _, a := range e.svc.Activity(e.pc) {
+		if a.Action == "Checked" {
+			t.Fatalf("list_pcs added a Checked activity entry: %+v", a)
+		}
 	}
 	// A key with no PCs is allowed and can do nothing.
 	e.addKey("empty", "gpm_"+strings.Repeat("c", 43), nil)
@@ -661,5 +708,59 @@ func waitRunning(t *testing.T, e *env, keyID string) {
 			t.Fatal("call did not start")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// An all-PCs key reaches every PC, also one added after the key was made, and
+// a PC whose host key is not confirmed is still refused.
+func TestAllMachinesKey(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	allTok := "gpm_" + strings.Repeat("b", 43)
+	if _, err := e.live.Update(func(c *config.Config) error {
+		c.MCPKeys = append(c.MCPKeys, config.MCPKey{ID: "k-all", Name: "everywhere", Hash: config.HashMCPKey(allTok),
+			CreatedAt: time.Now().UTC().Format(time.RFC3339), AllMachines: true})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.token = allTok
+	later := e.addPC(ctx, "Added Later")
+	text := func(res map[string]any) string {
+		c, _ := res["content"].([]any)
+		if len(c) == 0 {
+			return ""
+		}
+		m, _ := c[0].(map[string]any)
+		s, _ := m["text"].(string)
+		return s
+	}
+	list := text(e.call("list_pcs", map[string]any{}))
+	for _, id := range []string{e.pc, e.other, later} {
+		if !strings.Contains(list, id) {
+			t.Fatalf("list_pcs misses %s:\n%s", id, list)
+		}
+	}
+	if res := e.call("run_command", map[string]any{"pc": later, "command": "echo hi"}); res["isError"] == true || !strings.Contains(text(res), "hi") {
+		t.Fatalf("PC added later: %v", res)
+	}
+
+	// A PC whose host key nobody confirmed: listed like any PC, but no command
+	// runs on it.
+	srv := sshtest.Start(t, sshtest.Options{Password: testPW})
+	host, portStr, _ := net.SplitHostPort(srv.Addr)
+	port, _ := strconv.Atoi(portStr)
+	v, err := e.svc.Add(ctx, "Unconfirmed", host, port, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := e.call("run_command", map[string]any{"pc": v.ID, "command": "echo hi"}); res["isError"] != true || strings.Contains(text(res), "hi\n") {
+		t.Fatalf("unconfirmed PC ran a command: %v", res)
+	}
+
+	// The list key of newEnv still reaches only its PC.
+	e.token = "gpm_" + strings.Repeat("a", 43)
+	if list := text(e.call("list_pcs", map[string]any{})); strings.Contains(list, later) || strings.Contains(list, e.other) {
+		t.Fatalf("list key sees other PCs:\n%s", list)
 	}
 }

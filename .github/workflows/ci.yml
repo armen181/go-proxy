@@ -1,17 +1,19 @@
-# GoProxy checks. They run for a pull request only, and build no files.
+# GoProxy checks. They run for every branch push and pull request, and build
+# no files.
 #
 #   make check (gofmt, go vet, golangci-lint, race tests, docs, version rule),
 #   go mod tidy -diff, a compile check for Windows and macOS, govulncheck and
 #   gitleaks.
 #
-# A push to main or master starts nothing: the pull request before it was
-# checked. The release files are built by release.yml, for a version tag only.
+# The release files are built by release.yml, for a version tag only.
 #
 # The Go version comes from core/go.mod; do not pin it here.
 
 name: checks
 
 on:
+  push:
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -24,14 +26,22 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0 # gitleaks scans history
 
+      # go.mod carries a single go line (no toolchain line); setup-go
+      # installs exactly that version and govulncheck then runs on it.
+      - name: Read the Go version
+        id: gover
+        run: |
+          v=$(sed -n 's/^go //p' core/go.mod)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: core/go.mod
+          go-version: ${{ steps.gover.outputs.version }}
           cache-dependency-path: core/go.sum
 
       - name: Install tray build dependencies
@@ -59,11 +69,12 @@ jobs:
           done
 
       - name: govulncheck
+        working-directory: core
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          cd core && govulncheck ./...
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          govulncheck ./...
 
       - name: gitleaks
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

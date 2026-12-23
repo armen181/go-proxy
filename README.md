@@ -33,7 +33,7 @@ UI works in a desktop browser and on a phone.
   Use a button to install or update opencode on a PC, connect it to GoProxy and
   turn on its web UI. Open a terminal to a PC in the browser.
 - **AI access to Remote PCs (MCP).** AI clients can list your PCs, run commands
-  on them and get a short SSH login. Each client gets its own key, and each key
+  and long jobs on them, read and write files and get a short SSH login. Each client gets its own key, and each key
   lists the PCs it may use. This is off by default. See `SECURITY.md` before you
   turn it on.
 - **Phone.** The web UI has a phone layout with a tab bar at the bottom. You can
@@ -51,8 +51,8 @@ UI works in a desktop browser and on a phone.
 
 ## Quick start from source
 
-You need Go 1.26 or newer. `core/go.mod` names Go 1.27.5 as the toolchain, and
-Go downloads it for you.
+You need Go 1.21 or newer. `core/go.mod` asks for Go 1.27.5, and an older Go
+downloads it for you.
 
 ```bash
 ./goproxy.sh build        # build goproxyd
@@ -117,12 +117,14 @@ More in [`docs/docker.md`](docs/docker.md), also how to build the image yourself
 ## First sign-in
 
 1. Open `http://127.0.0.1:4881/`.
-2. On the first start GoProxy makes a random password and writes it to
-   `admin-credentials.json` in the data folder (mode 0600). Sign in with it. You
-   must then choose a new password.
+2. On the first start GoProxy makes a random password and writes it once to
+   `admin-initial-password.txt` in the data folder (mode 0600); only its hash is
+   stored in `admin-credentials.json`. Sign in with it and choose a new password
+   (the initial-password file is then removed).
 3. Go to **Accounts** and add an account. Each account has a provider, a key and
-   an on/off switch. Keys are stored encrypted when you set a config password
-   (see `SECURITY.md`).
+   an on/off switch. Use **Settings → Config encryption → Encrypt config** (or
+   `./goproxy.sh encrypt`) to encrypt `config.json`; keys are then encrypted at
+   rest (see `SECURITY.md`).
 
 Five wrong passwords in 15 minutes lock the sign-in for 15 minutes.
 

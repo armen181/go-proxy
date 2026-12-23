@@ -149,3 +149,60 @@ func TestMCPKeyLosesUnknownPCsOnLoad(t *testing.T) {
 		t.Errorf("machines = %v, want [here]", got)
 	}
 }
+
+// An all-PCs key (allMachines) has no PC list; old keys load unchanged; the
+// two together are refused.
+func TestMCPKeyAllMachines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.json")
+	old := `{"version":1,"accounts":[],"machines":[{"id":"pc1","name":"PC","host":"192.168.1.2","port":22,"user":"me","addedAt":"2026-12-01T00:00:00Z"}],` +
+		`"mcpKeys":[{"id":"k1","name":"old","hash":"` + HashMCPKey("gpm_old") + `","createdAt":"2026-12-01T00:00:00Z","machines":["pc1"]}],"settings":{}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path, "")
+	if err != nil {
+		t.Fatalf("old config: %v", err)
+	}
+	if k := c.MCPKeys[0]; k.AllMachines || len(k.Machines) != 1 {
+		t.Fatalf("old key changed: %+v", k)
+	}
+
+	c.MCPKeys = append(c.MCPKeys, MCPKey{ID: "k2", Name: "everywhere", Hash: HashMCPKey("gpm_all"), AllMachines: true})
+	if err := c.Validate(); err != nil {
+		t.Fatalf("all-PCs key refused: %v", err)
+	}
+	if err := c.Save(path, ""); err != nil {
+		t.Fatal(err)
+	}
+	back, err := Load(path, "")
+	if err != nil || !back.MCPKeys[1].AllMachines || len(back.MCPKeys[1].Machines) != 0 {
+		t.Fatalf("all-PCs key after save/load: %+v %v", back.MCPKeys, err)
+	}
+	if raw, _ := os.ReadFile(path); strings.Count(string(raw), "allMachines") != 1 {
+		t.Fatal("allMachines must be written only for the key that has it")
+	}
+
+	c.MCPKeys[1].Machines = []string{"pc1"}
+	if err := c.Validate(); err == nil {
+		t.Fatal("allMachines together with a PC list was accepted")
+	}
+}
+
+func TestMCPKeyMayUse(t *testing.T) {
+	c := &Config{Machines: []Machine{{ID: "a"}, {ID: "b"}}, MCPKeys: []MCPKey{
+		{ID: "all", AllMachines: true}, {ID: "one", Machines: []string{"a", "gone"}}}}
+	c.Settings.MCP = &MCPSettings{Enabled: true}
+	for _, tc := range []struct {
+		key, pc string
+		want    bool
+	}{{"all", "a", true}, {"all", "b", true}, {"all", "gone", false}, {"one", "a", true}, {"one", "b", false}, {"one", "gone", false}, {"other", "a", false}} {
+		if got := c.MCPKeyMayUse(tc.key, tc.pc); got != tc.want {
+			t.Errorf("key %s, PC %s: %v, want %v", tc.key, tc.pc, got, tc.want)
+		}
+	}
+	for _, off := range []*MCPSettings{nil, {}} {
+		if c.Settings.MCP = off; c.MCPKeyMayUse("all", "a") {
+			t.Errorf("server %v: the key may use the PC", off)
+		}
+	}
+}

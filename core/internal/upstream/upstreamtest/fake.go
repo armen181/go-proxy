@@ -1,6 +1,6 @@
 // Package upstreamtest provides hermetic fakes for upstream providers so that
 // tests never reach the live internet. Tests must not run in parallel while
-// a fake is installed, because it swaps the package-level upstream.DocsURL.
+// a fake is installed, because it swaps the package-level upstream.DocsURL().
 package upstreamtest
 
 import (
@@ -37,7 +37,7 @@ func readFixture(t testing.TB, name string) []byte {
 //	GET /v1/usage   -> testdata/usage.json
 //	GET /docs/go    -> testdata/go-docs.html
 //
-// Pass srv.URL to upstream.New. upstream.DocsURL is pointed at the fake's docs
+// Pass srv.URL to upstream.New. upstream.DocsURL() is pointed at the fake's docs
 // page for the duration of the test and restored by t.Cleanup. The server is
 // closed by t.Cleanup.
 func NewFakeOpenCode(t testing.TB) *httptest.Server {
@@ -62,8 +62,8 @@ func NewFakeOpenCode(t testing.TB) *httptest.Server {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	oldDocs := upstream.DocsURL
-	upstream.DocsURL = srv.URL + "/docs/go"
-	t.Cleanup(func() { upstream.DocsURL = oldDocs })
+	oldDocs := upstream.DocsURL()
+	upstream.SetDocsURL(srv.URL + "/docs/go")
+	t.Cleanup(func() { upstream.SetDocsURL(oldDocs) })
 	return srv
 }

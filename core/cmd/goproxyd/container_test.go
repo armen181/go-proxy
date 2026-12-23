@@ -105,7 +105,14 @@ func TestSeedContainerAdminReadsPasswordFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(got), "file-owner-pw") {
+	if strings.Contains(string(got), "file-owner-pw") || !strings.Contains(string(got), "passwordHash") {
+		t.Fatalf("credentials file must store only the hash: %s", got)
+	}
+	cfg := config.New()
+	if err := cfg.EnsureAdminAuth(dir); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AdminAuth.MustChange || !config.VerifyPassword("file-owner-pw", cfg.AdminAuth.PasswordHash, cfg.AdminAuth.Salt) {
 		t.Fatalf("password from file not used")
 	}
 }

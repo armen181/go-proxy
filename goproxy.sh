@@ -48,6 +48,7 @@ DEF_DATA_DIR="${GOPROXY_DATA_DIR:-$HOME/.config/goproxy}"
 PID_FILE="$DEF_DATA_DIR/goproxyd.pid"
 LOG_FILE="$DEF_DATA_DIR/goproxyd.log"
 TOKEN_FILE="$DEF_DATA_DIR/admin-token"
+CONFIG_PASSWORD_FILE="$DEF_DATA_DIR/config-password"
 # Optional Open Design control-plane key written by scripts/open-design-login.sh.
 OD_CONTROL_KEY_FILE="$DEF_DATA_DIR/open-design-control-key"
 # The tray is its own program. It talks to any GoProxy over HTTP and reads a
@@ -182,6 +183,28 @@ daemon_secret_args() {
     tighten_secret_file "$OD_CONTROL_KEY_FILE"
     SECRET_ARGS+=(--open-design-control-api-key-file "$OD_CONTROL_KEY_FILE")
   fi
+  if [[ -z "${GOPROXY_PASSWORD:-}" && -f "$CONFIG_PASSWORD_FILE" ]]; then
+    tighten_secret_file "$CONFIG_PASSWORD_FILE"
+    SECRET_ARGS+=(--password-file "$CONFIG_PASSWORD_FILE")
+  fi
+}
+
+# cmd_encrypt creates the config encryption password file (0600). The daemon
+# migrates the plaintext config on the next start/restart, keeping a backup.
+cmd_encrypt() {
+  mkdir -p "$DEF_DATA_DIR"
+  if [[ -f "$CONFIG_PASSWORD_FILE" ]]; then
+    echo "[goproxy] config password already exists at $CONFIG_PASSWORD_FILE"
+  else
+    umask 077
+    local pw
+    pw="$(od -An -N32 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [[ ${#pw} -ge 32 ]] || die "[goproxy] could not generate a config password"
+    printf '%s\n' "$pw" > "$CONFIG_PASSWORD_FILE"
+    chmod 600 "$CONFIG_PASSWORD_FILE"
+    echo "[goproxy] wrote $CONFIG_PASSWORD_FILE (mode 0600)"
+  fi
+  echo "[goproxy] restart the daemon (./goproxy.sh restart) to encrypt config.json; the plaintext backup is kept as config.json.bak"
 }
 
 # True when a usable systemd user instance exists AND the goproxy unit is
@@ -245,11 +268,29 @@ cmd_build() {
   fi
 }
 
+# rotate_log_if_needed keeps the daemon log bounded without changing the
+# inode: systemd holds the append descriptor, so copy then truncate.
+LOG_MAX_BYTES="${GOPROXY_LOG_MAX_BYTES:-10485760}"
+rotate_log_if_needed() {
+  [[ -f "$LOG_FILE" ]] || return 0
+  local size
+  size=$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d ' ')
+  [[ "$size" =~ ^[0-9]+$ ]] || return 0
+  (( size >= LOG_MAX_BYTES )) || return 0
+  local i
+  for i in 4 3 2 1; do
+    [[ -f "$LOG_FILE.$i" ]] && mv -f "$LOG_FILE.$i" "$LOG_FILE.$((i+1))"
+  done
+  cp -p "$LOG_FILE" "$LOG_FILE.1"
+  : > "$LOG_FILE"
+}
+
 # cmd_run never compiles: systemd restarts it on failure, and a rebuild from a
 # dirty tree there turns a compile error into a crash loop. Build explicitly.
 cmd_run() {
   [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
   mkdir -p "$DEF_DATA_DIR"
+  rotate_log_if_needed
   ensure_admin_token_file
   daemon_secret_args
   exec "$BIN_PATH" \
@@ -264,6 +305,15 @@ cmd_install() {
   [[ -x "$BIN_PATH" ]] || die "[goproxy] goproxyd not found at $BIN_PATH (run ./goproxy.sh build)"
   local dest="$HOME/.local/bin/goproxyd"
   mkdir -p "$(dirname "$dest")"
+  if [[ -f "$dest" ]]; then
+    # Keep the last five installed binaries so a bad upgrade is a rename away.
+    rm -f "$dest.5"
+    local i
+    for i in 4 3 2 1; do
+      [[ -f "$dest.$i" ]] && mv -f "$dest.$i" "$dest.$((i+1))"
+    done
+    cp -p "$dest" "$dest.1"
+  fi
   install -m 0755 "$BIN_PATH" "$dest"
   echo "[goproxy] installed $dest"
 }
@@ -296,6 +346,7 @@ cmd_start() {
     return 0
   fi
   mkdir -p "$DEF_DATA_DIR"
+  rotate_log_if_needed
   ensure_admin_token_file
   daemon_secret_args
   echo "[goproxy] starting goproxyd..."
@@ -373,8 +424,10 @@ cmd_stop() {
   fi
   echo "[goproxy] stopping (PID $pid)..."
   kill -TERM "$pid" 2>/dev/null || true
+  # The daemon lets open requests finish for 10 s and then stops its VPN
+  # containers, so it gets 30 s before it is killed.
   local i
-  for i in $(seq 1 20); do
+  for i in $(seq 1 60); do
     if ! kill -0 "$pid" 2>/dev/null; then
       break
     fi
@@ -546,12 +599,20 @@ _autostart_write_systemd() {
 Description=GoProxy daemon (proxy + web UI at http://127.0.0.1:4881/)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=$ROOT_DIR/goproxy.sh run
 Restart=always
 RestartSec=5s
+# Open requests may finish and everything is saved. Some systems give a service
+# only 10 s for that.
+TimeoutStopSec=45s
+# GoProxy reports to systemd while it works. When it hangs, systemd restarts it.
+WatchdogSec=180s
+NotifyAccess=main
+UMask=0077
 # Keep the daemon log where ./goproxy.sh logs expects it (journald would
 # otherwise capture it and leave the log file stale).
 StandardOutput=append:$LOG_FILE
@@ -669,6 +730,7 @@ Commands:
   build             Build goproxyd (go vet + go build)
   run               Run in foreground (for systemd ExecStart); never builds, run `build` first
   install           Copy the built goproxyd to ~/.local/bin/goproxyd
+  encrypt           Create the config encryption password file (next start encrypts config.json)
   start             Start the daemon (restarts if already running); waits for /healthz
   stop              Stop the daemon (SIGTERM → SIGKILL fallback)
   restart           Stop then start
@@ -696,6 +758,7 @@ case "${1:-help}" in
   build)    cmd_build ;;
   run)      cmd_run ;;
   install)  cmd_install ;;
+  encrypt)  cmd_encrypt ;;
   start)    cmd_start ;;
   stop)     cmd_stop ;;
   restart)  cmd_restart ;;

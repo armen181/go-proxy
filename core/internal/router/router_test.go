@@ -2,6 +2,7 @@ package router
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -559,13 +560,14 @@ func TestGroupAllowListGatesAccounts(t *testing.T) {
 	}
 	// A model allowed by no group falls through to the UNGROUPED accounts
 	// only (redirection semantics). Here every account is grouped, so an
-	// unhandled model has no candidates → the synthesized 429 path applies.
+	// unhandled model has no candidates, and waiting would not change that.
 	if cands := r.Candidates("kimi-k3"); len(cands) != 0 {
 		t.Fatalf("unhandled model candidates = %v, want empty (all accounts grouped)", cands)
 	}
 	pr := r.Pick("kimi-k3")
-	if pr.AccountID != "" || pr.Error == nil || !pr.Error.IsUsageLimit() {
-		t.Fatalf("Pick = %+v, want synthesized 429 for unhandled model", pr)
+	if pr.AccountID != "" || pr.Error == nil || pr.Error.IsUsageLimit() || pr.Error.StatusCode != http.StatusServiceUnavailable ||
+		!strings.Contains(pr.Error.Message, "a: its group does not serve this model") {
+		t.Fatalf("Pick = %+v, want a 503 that says why", pr)
 	}
 }
 
@@ -860,25 +862,66 @@ func TestSoftEligibleRejectsDisabled(t *testing.T) {
 	}
 }
 
-// TestAdvisoryQuotaDoesNotExclude: an Open-Design control-plane reading at
-// 100% is display-only; the runtime account must still be picked.
-func TestAdvisoryQuotaDoesNotExclude(t *testing.T) {
+// An Open-Design control-plane reading (signed in for the same plan) counts:
+// a full window excludes the account, and the answer names the time the last
+// full window resets, not the soonest reset of any window.
+func TestControlPlaneQuotaExcludesFullAccount(t *testing.T) {
 	reg := buildProviderRegistry(t, []config.Account{
 		{ID: "od1", Name: "od1", Key: "sk-amr-runtime", Enabled: true, Provider: config.ProviderOpenDesign},
 	}, nil)
-	advisory := quota.Usage{
-		Rolling:  quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: time.Now().Add(time.Hour)},
-		Weekly:   quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: time.Now().Add(48 * time.Hour)},
+	weekly := time.Now().Add(48 * time.Hour)
+	reg.ApplyUsage("od1", quota.Usage{
+		Rolling:  quota.Window{Status: "ok", Percent: 10, ResetsAt: time.Now().Add(time.Hour)},
+		Weekly:   quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: weekly},
 		Advisory: true,
-	}
-	reg.ApplyUsage("od1", advisory)
+	})
 	r := New()
 	r.Rebuild(reg, nil, 0.98)
 	pr := r.Pick("open-design/deepseek-v4.1-flash")
-	if pr.AccountID != "od1" {
-		t.Fatalf("Pick = %q (err %v), want od1 — advisory quota must not exclude", pr.AccountID, pr.Error)
+	if pr.AccountID != "" || pr.Error == nil {
+		t.Fatalf("Pick = %q, want no account: the weekly window is full", pr.AccountID)
 	}
-	if pr.BestEffort {
-		t.Fatalf("advisory account should be fully eligible, got best-effort")
+	if got := time.Duration(pr.Error.RetryAfterSecs) * time.Second; got < 47*time.Hour {
+		t.Fatalf("Retry-After %v, want about 48h (the weekly reset, not the 5-hour one)", got)
+	}
+}
+
+// Over the switch threshold but not full: only a best-effort pick. Without a
+// control key (unreadable allowance) the account stays fully eligible.
+func TestControlPlaneQuotaThresholdAndUnread(t *testing.T) {
+	reg := buildProviderRegistry(t, []config.Account{
+		{ID: "od1", Name: "od1", Key: "sk-amr-a", Enabled: true, Provider: config.ProviderOpenDesign},
+		{ID: "od2", Name: "od2", Key: "sk-amr-b", Enabled: true, Provider: config.ProviderOpenDesign},
+	}, nil)
+	reg.ApplyUsage("od1", quota.Usage{Weekly: quota.Window{Status: "ok", Percent: 99.5, ResetsAt: time.Now().Add(time.Hour)}, Advisory: true})
+	reg.ApplyUsage("od2", quota.Usage{Unsupported: true})
+	r := New()
+	r.Rebuild(reg, nil, 0.98)
+	if pr := r.Pick("open-design/deepseek-v4.1-flash"); pr.AccountID != "od2" || pr.BestEffort {
+		t.Fatalf("Pick = %q best-effort %v, want od2 (od1 is over the threshold)", pr.AccountID, pr.BestEffort)
+	}
+	reg.ApplyUsage("od2", quota.Usage{Weekly: quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: time.Now().Add(time.Hour)}, Advisory: true})
+	r.Rebuild(reg, nil, 0.98)
+	if pr := r.Pick("open-design/deepseek-v4.1-flash"); pr.AccountID != "od1" || !pr.BestEffort {
+		t.Fatalf("Pick = %q best-effort %v, want od1 as best effort", pr.AccountID, pr.BestEffort)
+	}
+}
+
+// The same for every provider: a full weekly window is not cured by the
+// 5-hour window's reset (the old answer said "back in 2h").
+func TestExhaustedErrorWaitsForTheFullWindow(t *testing.T) {
+	reg := buildProviderRegistry(t, []config.Account{
+		{ID: "oc1", Name: "oc1", Key: "sk-test-oc", Enabled: true, Provider: config.ProviderOpenCode},
+	}, nil)
+	reg.ApplyUsage("oc1", quota.Usage{
+		Rolling: quota.Window{Status: "ok", Percent: 30, ResetsAt: time.Now().Add(2 * time.Hour)},
+		Weekly:  quota.Window{Status: "rate-limited", Percent: 100, ResetsAt: time.Now().Add(72 * time.Hour)},
+		Monthly: quota.Window{Status: "ok", Percent: 40, ResetsAt: time.Now().Add(200 * time.Hour)},
+	})
+	r := New()
+	r.Rebuild(reg, nil, 0.98)
+	pr := r.Pick("opencode-go/glm-5.3")
+	if pr.Error == nil || time.Duration(pr.Error.RetryAfterSecs)*time.Second < 71*time.Hour {
+		t.Fatalf("error %v, want Retry-After of about 72h", pr.Error)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/vpn"
 )
 
 // vpnStatus returns the VPN status map for /api/state. Docker factory entries
@@ -79,6 +81,23 @@ func (s *Server) handleVPNStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"vpn": s.vpnStatus()})
+}
+
+// handleVPNCountries implements GET /api/vpn/countries: the countries
+// NordVPN has servers in, for the Global VPN's exit country.
+func (s *Server) handleVPNCountries(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	list, err := vpn.NordCountriesFunc(r.Context())
+	if err != nil {
+		s.log.Printf("admin: NordVPN country list: %v", err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "could not load NordVPN's country list"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"countries": list})
 }
 
 // hostEgressForFix returns the cached host egress IP for stale-cache detection.

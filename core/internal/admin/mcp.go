@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/goproxy/goproxy-core/internal/config"
+	"github.com/goproxy/goproxy-core/internal/mcp"
 )
 
 // mcpKeyPrefix marks MCP keys so they are recognizable in logs and config.
@@ -70,9 +72,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !on && cur.Settings.MCP != nil && cur.Settings.MCP.Enabled {
-			// Switching off ends every running call and takes back the SSH lines.
+			// Switching off ends every running call and job and takes back the
+			// SSH lines.
 			s.opts.MCP.EndCalls("")
-			s.opts.Machines.RevokeAccess("")
+			s.opts.Machines.EndAccess("")
 		}
 		if err := s.persistConfig(); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not save config"})
@@ -91,12 +94,13 @@ func (s *Server) mcpState(r *http.Request) map[string]any {
 	for _, k := range cfg.MCPKeys {
 		machines := append([]string{}, k.Machines...)
 		keys = append(keys, map[string]any{
-			"id":        k.ID,
-			"name":      k.Name,
-			"machines":  machines,
-			"createdAt": k.CreatedAt,
-			"lastUsed":  timeOrEmpty(s.opts.MCP.LastUsed(k.ID)),
-			"active":    s.opts.MCP.Running(k.ID) > 0,
+			"id":          k.ID,
+			"name":        k.Name,
+			"machines":    machines,
+			"allMachines": k.AllMachines,
+			"createdAt":   k.CreatedAt,
+			"lastUsed":    timeOrEmpty(s.opts.MCP.LastUsed(k.ID)),
+			"active":      s.opts.MCP.Running(k.ID) > 0,
 		})
 	}
 	return map[string]any{
@@ -104,6 +108,30 @@ func (s *Server) mcpState(r *http.Request) map[string]any {
 		"url":     mcpURL(cfg, r),
 		"keys":    keys,
 	}
+}
+
+// handleMCPHistory implements GET /api/mcp/history?pc=&key=&limit=200: the
+// saved tool calls, newest first. pc and key are ids.
+func (s *Server) handleMCPHistory(w http.ResponseWriter, r *http.Request) {
+	if s.mcpDisabled(w) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+	q := r.URL.Query()
+	limit, err := strconv.Atoi(q.Get("limit"))
+	if err != nil || limit <= 0 {
+		limit = 200
+	}
+	page, err := s.opts.MCP.History().List(q.Get("pc"), q.Get("key"), min(limit, mcp.HistoryListMax))
+	if err != nil {
+		s.log.Printf("WARN admin: MCP history: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func timeOrEmpty(t time.Time) string {
@@ -139,9 +167,10 @@ func (s *Server) handleMCPKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Name     string   `json:"name"`
-		Machines []string `json:"machines"`
-		Password string   `json:"password"`
+		Name        string   `json:"name"`
+		Machines    []string `json:"machines"`
+		AllMachines bool     `json:"allMachines"`
+		Password    string   `json:"password"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -155,6 +184,10 @@ func (s *Server) handleMCPKeys(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(body.Name)
 	if err := checkMCPName(name); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if body.AllMachines && len(body.Machines) > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": errAllAndList})
 		return
 	}
 	if !s.machinesExist(body.Machines) {
@@ -181,6 +214,7 @@ func (s *Server) handleMCPKeys(w http.ResponseWriter, r *http.Request) {
 		c.MCPKeys = append(c.MCPKeys, config.MCPKey{
 			ID: id, Name: name, Hash: config.HashMCPKey(key),
 			CreatedAt: time.Now().UTC().Format(time.RFC3339), Machines: machines,
+			AllMachines: body.AllMachines,
 		})
 		return nil
 	}); err != nil {
@@ -191,7 +225,7 @@ func (s *Server) handleMCPKeys(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not save config"})
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "name": name, "machines": machines, "key": key})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "name": name, "machines": machines, "allMachines": body.AllMachines, "key": key})
 }
 
 // handleMCPKeyItem implements PATCH (name, PCs) and DELETE for one key.
@@ -232,7 +266,7 @@ func (s *Server) handleMCPKeyItem(w http.ResponseWriter, r *http.Request) {
 		}
 		// After the key is gone from the config, so that no call slips through.
 		s.opts.MCP.EndCalls(id)
-		s.opts.Machines.RevokeAccess(id)
+		s.opts.Machines.EndAccess(id)
 		if err := s.persistConfig(); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not save config"})
 			return
@@ -242,9 +276,10 @@ func (s *Server) handleMCPKeyItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Name     *string   `json:"name"`
-		Machines *[]string `json:"machines"`
-		Password string    `json:"password"`
+		Name        *string   `json:"name"`
+		Machines    *[]string `json:"machines"`
+		AllMachines *bool     `json:"allMachines"`
+		Password    string    `json:"password"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -261,23 +296,49 @@ func (s *Server) handleMCPKeyItem(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	newMachines := key.Machines
-	var removed []string
+	newAll := key.AllMachines
+	if body.AllMachines != nil {
+		newAll = *body.AllMachines
+	}
 	if body.Machines != nil {
 		if !s.machinesExist(*body.Machines) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "machine not found"})
 			return
 		}
 		newMachines = uniqueList(*body.Machines)
-		for _, m := range newMachines {
-			if !contains(key.Machines, m) {
-				// Adding a PC needs the password, like creating a key.
-				if !s.requireRecentPassword(w, r, password) {
-					return
-				}
-				break
+	}
+	// (An all-PCs key has no list, so going back to a list without one means
+	// no PC.)
+	if newAll {
+		if body.Machines != nil && len(newMachines) > 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": errAllAndList})
+			return
+		}
+		newMachines = nil
+	}
+	// Reaching more PCs needs the password, like creating a key: turning on
+	// all PCs, or adding a PC to a list.
+	widens := newAll && !key.AllMachines
+	for _, m := range newMachines {
+		if !key.AllMachines && !contains(key.Machines, m) {
+			widens = true
+		}
+	}
+	if widens && !s.requireRecentPassword(w, r, password) {
+		return
+	}
+	// The PCs the key had and no longer has: every PC there is when it leaves
+	// all PCs, otherwise the ones taken out of its list.
+	var removed []string
+	if !newAll {
+		had := key.Machines
+		if key.AllMachines {
+			had = nil
+			for _, m := range s.opts.Live.Get().Machines {
+				had = append(had, m.ID)
 			}
 		}
-		for _, m := range key.Machines {
+		for _, m := range had {
 			if !contains(newMachines, m) {
 				removed = append(removed, m)
 			}
@@ -293,6 +354,7 @@ func (s *Server) handleMCPKeyItem(w http.ResponseWriter, r *http.Request) {
 			if c.MCPKeys[i].ID == id {
 				c.MCPKeys[i].Name = newName
 				c.MCPKeys[i].Machines = newMachines
+				c.MCPKeys[i].AllMachines = newAll
 			}
 		}
 		return nil
@@ -302,14 +364,20 @@ func (s *Server) handleMCPKeyItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(removed) > 0 {
 		s.opts.MCP.EndCalls(id, removed...)
-		s.opts.Machines.RevokeAccess(id, removed...)
+		s.opts.Machines.EndAccess(id, removed...)
 	}
 	if err := s.persistConfig(); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not save config"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "name": newName, "machines": newMachines})
+	if newMachines == nil {
+		newMachines = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "name": newName, "machines": newMachines, "allMachines": newAll})
 }
+
+// errAllAndList refuses a key for all PCs that also names PCs.
+const errAllAndList = "a key is either for all PCs (allMachines) or for a list of PCs (machines), not both"
 
 // checkMCPName keeps key names to 1 to 64 characters.
 func checkMCPName(name string) error {

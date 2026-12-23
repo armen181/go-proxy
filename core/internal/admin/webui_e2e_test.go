@@ -159,7 +159,7 @@ func TestWebUIE2E(t *testing.T) {
 				t.Fatalf("shell missing login form element %q", want)
 			}
 		}
-		for _, script := range []string{"/app.js", "/api.js", "/state.js", "/format.js", "/charts.js", "/icons.js"} {
+		for _, script := range []string{"/app.js", "/api.js", "/state.js", "/format.js", "/charts.js", "/icons.js", "/models.js", "/routing.js", "/about.js"} {
 			if !strings.Contains(body, `src="`+script+`"`) {
 				t.Fatalf("shell missing script tag %q", script)
 			}
@@ -468,7 +468,7 @@ func TestWebUIShellMarkers(t *testing.T) {
 	}
 }
 
-// TestWebUIMobileM2Markers guards the phone layout of statistics, models and
+// TestWebUIMobileM2Markers guards the phone layout of statistics and
 // sessions (M2): the card tables, the phone-only controls and the single
 // phone breakpoint in mobile.css.
 func TestWebUIMobileM2Markers(t *testing.T) {
@@ -488,23 +488,26 @@ func TestWebUIMobileM2Markers(t *testing.T) {
 		t.Fatalf("app.js = %d", resp.StatusCode)
 	}
 	for _, m := range []string{
-		"m-cards",        // statistics, models and sessions tables as cards
+		"m-cards",        // statistics and sessions tables as cards
 		"data-prio=",     // visible values and the ones behind Show details
 		"m-toggle",       // Details button of a card (aria-expanded)
 		"cardOpenState",  // open cards survive a live redraw
 		"stats-sort-key", // Sort by select of the Sessions card
-		"models-search",  // search field of the models list
-		"models-pane-select",
-		"models-legend-toggle",
 	} {
 		if !strings.Contains(js, m) {
 			t.Fatalf("app.js missing M2 marker %q", m)
 		}
 	}
-	// CSP: no inline style or handler attributes in the phone markup.
-	for _, bad := range []string{` style="`, ` onclick="`} {
-		if strings.Contains(js, bad) {
-			t.Fatalf("app.js contains inline %q", bad)
+	// CSP: no inline style or handler attributes in the markup.
+	for _, file := range []string{"/app.js", "/models.js", "/routing.js", "/about.js"} {
+		resp, js := webUIReq(t, ts, http.MethodGet, file, nil, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s = %d", file, resp.StatusCode)
+		}
+		for _, bad := range []string{` style="`, ` onclick="`} {
+			if strings.Contains(js, bad) {
+				t.Fatalf("%s contains inline %q", file, bad)
+			}
 		}
 	}
 }
@@ -624,13 +627,15 @@ func TestWebUIOpencodeSignin(t *testing.T) {
 			"Address opencode uses to reach GoProxy",
 			"Provider name in opencode",
 			"Workspace name",
-			"Show in opencode", // Models checkbox
 			"Revoke",           // Users revoke
 			"wants to sign in", // toast on the SSE event
 		} {
 			if !strings.Contains(appJS, want) {
 				t.Fatalf("app.js missing %q", want)
 			}
+		}
+		if _, js := webUIReq(t, ts, http.MethodGet, "/models.js", nil, ""); !strings.Contains(js, "Show in opencode") {
+			t.Fatal("models.js has no Show in opencode")
 		}
 		_, apiJS := webUIReq(t, ts, http.MethodGet, "/api.js", nil, "")
 		if !strings.Contains(apiJS, "opencode.signin.pending") {
@@ -792,7 +797,7 @@ func TestWebUIRemotePCs(t *testing.T) {
 		// the password re-check, the panel controls and the close texts.
 		"Open terminal",
 		"data-term=",
-		"Press Enter to connect again",
+		"for a new terminal",
 		"data-job-close",
 		"Search models",
 		"mm-result",
@@ -801,6 +806,23 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"'/models'",
 		"Setup OpenCode",
 		"/actions/setup",
+		// Setup can give the PC's opencode the Remote PCs (MCP).
+		"wp-mcp-pc",
+		"mcpMachines",
+		"adminPassword",
+		"Untick everything to take the access away.",
+		// DSH's own web settings replacing GoProxy's provider.
+		"st.dshOverridden",
+		"replace GoProxy\\'s provider.",
+		// A key for all PCs, also ones added later: the switch in the key
+		// dialog, Setup OpenCode and the DSH section, and the key list.
+		"All PCs, also ones added later",
+		"mcp-all-toggle",
+		"mcpAllMachines",
+		"dshMCPAllMachines",
+		"allMachines: all",
+		"return 'All PCs'",
+		"k.allMachines ||",
 		"/terminal-ticket",
 		"/terminal",
 		"?ticket=",
@@ -812,11 +834,16 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"Closed: ",
 		"Shell exited",
 		"Closed after 30 minutes idle",
-		"Too many terminals open (4 max)",
+		"Too many terminals open. End one on its PC's page first",
+		"Back to terminal",
+		"keep: true",
+		"/terminals/",
+		"Apps on this PC",
+		"'/apps/' + encodeURIComponent(app.id) + '/open'",
 		"Couldn't connect",
 		// AI access to Remote PCs (MCP) settings card, key dialogs and the PC page.
 		"AI access to Remote PCs (MCP)",
-		"AI tools with a key can run commands on the PCs you choose.",
+		"AI tools with a key can run commands and long jobs and change files on the PCs you choose.",
 		"Whoever has a key can do what the PC\\'s user can do, and text that a model reads can trick it. ",
 		"Start with a PC you can afford to lose.",
 		"Allow AI tools to use Remote PCs",
@@ -846,6 +873,9 @@ func TestWebUIRemotePCs(t *testing.T) {
 		"mcp-detail",
 		"Command by ",
 		"SSH access by ",
+		"Job started by ",
+		"File written by ",
+		"'/api/mcp/history?limit=200&pc='",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("app.js missing %q", want)
@@ -968,13 +998,16 @@ func TestWebUIAlignedCardsAndCheckInterval(t *testing.T) {
 		"machineCheckOptions(",
 		"checkMachine(id, true)",
 		"machineAutoTick",
-		"autoCheckPage(",
+		"refreshMachinePage(",
 		"paintMachineStatus",
 		"document.hidden",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("app.js missing %q", want)
 		}
+	}
+	if strings.Contains(appJS, "openRequestLog()") {
+		t.Fatal("the request log dialog needs a title")
 	}
 	if strings.Contains(appJS, "MACHINE_RECHECK_MS") {
 		t.Fatal("app.js still uses the fixed MACHINE_RECHECK_MS constant")

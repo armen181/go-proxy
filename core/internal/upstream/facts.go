@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -60,6 +61,7 @@ func factsOfModel(m CatalogModel, label string) config.Facts {
 		f.Vision = &v
 	}
 	if len(m.APIs) == 0 {
+		f.Unsupported = len(m.Endpoints) > 0 && !slices.ContainsFunc(m.Endpoints, chatEndpoint)
 		return f
 	}
 	seen := map[config.ModelProtocol]bool{}
@@ -82,6 +84,13 @@ func factsOfModel(m CatalogModel, label string) config.Facts {
 	return f
 }
 
+// chatEndpoint reports whether a "supported_endpoints" entry (Command Code) is
+// one that answers a conversation.
+func chatEndpoint(e string) bool {
+	return strings.HasSuffix(e, "/chat/completions") || strings.HasSuffix(e, "/responses") || strings.HasSuffix(e, "/messages") ||
+		e == "chat/completions" || e == "responses" || e == "messages"
+}
+
 // setLiveFactsSink returns the onUpdate callback of a catalog store: every
 // successful refresh (and the persisted boot copy) becomes the provider's live
 // facts.
@@ -89,7 +98,19 @@ func setLiveFactsSink(p config.ProviderKind) func(*Catalog) {
 	return func(cat *Catalog) {
 		config.SetLiveFacts(p, FactsFromCatalog(cat))
 		pricing.SetLiveCatalog(p, catalogPrices(cat))
+		config.SetModelNames(p, modelNames(cat))
 	}
+}
+
+// modelNames are the models of a list that can answer a conversation.
+func modelNames(cat *Catalog) []config.ModelName {
+	var out []config.ModelName
+	for _, m := range cat.Models {
+		if m.Type == "chat" && !factsOfModel(m, "").Unsupported && !goatByName[NormalizeModelName(m.ID)].Decision {
+			out = append(out, config.ModelName{ID: m.ID, Canonical: m.CanonicalID})
+		}
+	}
+	return out
 }
 
 // catalogPrices adapts one decoded Catalog to pricing.LiveSource. The request's
@@ -130,15 +151,9 @@ func CommandBuiltinFacts() config.FactsSource { return commandBuiltinFacts{} }
 
 // Facts implements config.FactsSource. Slugs match on the normalized name.
 func (commandBuiltinFacts) Facts(model string) (config.Facts, bool) {
-	key := NormalizeModelName(model)
-	for _, e := range commandCatalog {
-		if NormalizeModelName(e.Slug) != key {
-			continue
-		}
-		f := config.Facts{ContextWindow: goatContextWindows[e.Slug], Source: "builtin"}
-		v := catalogVision(e.Slug)
-		f.Vision = &v
-		return f, true
+	if m, ok := goatByName[NormalizeModelName(model)]; ok {
+		v := catalogVision(m.Slug)
+		return config.Facts{ContextWindow: m.Context, Vision: &v, Unsupported: m.Decision, Source: "builtin"}, true
 	}
 	return config.Facts{}, false
 }

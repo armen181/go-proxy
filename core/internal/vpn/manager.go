@@ -22,19 +22,21 @@ import (
 // Status describes the VPN state for one provider or per-account entry.
 // Docker fields (ContainerID/ProxyPort/ProxyURL) are populated by DockerManager.
 type Status struct {
-	Provider    string    `json:"provider"`
-	AccountID   string    `json:"accountId,omitempty"`
-	Enabled     bool      `json:"enabled"`
-	Connected   bool      `json:"connected"`
-	NetNS       string    `json:"netns"`
-	VethHost    string    `json:"vethHost,omitempty"`
-	TunIP       string    `json:"tunIP,omitempty"`
-	EgressIP    string    `json:"egressIp,omitempty"`
-	Error       string    `json:"error,omitempty"`
-	ContainerID string    `json:"containerId,omitempty"`
-	ProxyPort   int       `json:"proxyPort,omitempty"`
-	ProxyURL    string    `json:"proxyUrl,omitempty"`
-	UpdatedAt   time.Time `json:"updatedAt"`
+	Provider    string `json:"provider"`
+	AccountID   string `json:"accountId,omitempty"`
+	Enabled     bool   `json:"enabled"`
+	Connected   bool   `json:"connected"`
+	NetNS       string `json:"netns"`
+	VethHost    string `json:"vethHost,omitempty"`
+	TunIP       string `json:"tunIP,omitempty"`
+	EgressIP    string `json:"egressIp,omitempty"`
+	Error       string `json:"error,omitempty"`
+	ContainerID string `json:"containerId,omitempty"`
+	ProxyPort   int    `json:"proxyPort,omitempty"`
+	ProxyURL    string `json:"proxyUrl,omitempty"`
+	// Country is the NordVPN country of the exit when one was chosen.
+	Country   string    `json:"country,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // VPNAccountRef is the per-account VPN descriptor passed to SyncAccounts.
@@ -46,6 +48,8 @@ type VPNAccountRef struct {
 	VPN      *config.AccountVPNConfig
 	Enabled  bool   // account enabled
 	State    string // account state e.g. "rate-limited", "invalid", "ok"
+	// country is the NordVPN country asked for in global mode ("" = any).
+	country string
 }
 
 // EgressIPForAccount returns the public egress IP seen from inside the

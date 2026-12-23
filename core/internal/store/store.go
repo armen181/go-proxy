@@ -18,7 +18,11 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/goproxy/goproxy-core/internal/atomicfile"
+	"github.com/goproxy/goproxy-core/internal/guard"
 
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/quota"
@@ -34,9 +38,11 @@ const DefaultMaxBodiesBytes = 64 << 20
 // ErrRecordTooLarge is returned when a record exceeds half the ring cap.
 var ErrRecordTooLarge = errors.New("store: record too large for ring")
 
-// readFile and rewriteWrite are indirections so tests can count full-file
-// reads and inject write failures.
+// readFile, appendWrite and rewriteWrite are indirections so tests can count
+// full-file reads and inject write failures.
 var readFile = os.ReadFile
+
+var appendWrite = (*os.File).Write
 
 var rewriteWrite = func(f *os.File, b []byte) error {
 	_, err := f.Write(b)
@@ -54,6 +60,12 @@ type StateSnapshot struct {
 	Accounts  []StateAccount `json:"accounts"`
 	Preferred string         `json:"preferred,omitempty"`
 	Paused    bool           `json:"paused,omitempty"`
+	// ErrorsClearedAt is the operator's "Clear errors" mark: failures from
+	// before it no longer count. Filled in by SaveState from the store.
+	ErrorsClearedAt time.Time `json:"errorsClearedAt,omitzero"`
+	// ContextRatios is what the context guard learned per model: real tokens
+	// per estimated token. Filled in by SaveState from the store.
+	ContextRatios map[string]float64 `json:"contextRatios,omitempty"`
 }
 
 // StateAccount is the persisted non-secret view of one account.
@@ -77,6 +89,28 @@ type StateAccount struct {
 	// NoApiAccess remembers the Command Code plan-gate flag across restarts
 	// (informational; the account is not invalid).
 	NoApiAccess bool `json:"noApiAccess,omitempty"`
+}
+
+// RequestTry is one upstream attempt for a request.
+type RequestTry struct {
+	AccountID  string `json:"accountId,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Status     int    `json:"status,omitempty"`
+	Error      string `json:"error,omitempty"`
+	RequestID  string `json:"requestId,omitempty"`
+	DurationMS int64  `json:"durationMs,omitempty"`
+}
+
+// ContextGuardRecord describes what the context guard did for a request.
+type ContextGuardRecord struct {
+	EstBefore    int  `json:"estBefore,omitempty"`
+	EstAfter     int  `json:"estAfter,omitempty"`
+	Limit        int  `json:"limit,omitempty"`
+	Budget       int  `json:"budget,omitempty"`
+	DroppedMsgs  int  `json:"droppedMsgs,omitempty"`
+	DroppedUnits int  `json:"droppedUnits,omitempty"`
+	Overflow     bool `json:"overflow,omitempty"`
+	Retried      bool `json:"retried,omitempty"`
 }
 
 // RequestRecord is one proxied request outcome. It never contains prompt
@@ -143,10 +177,20 @@ type RequestRecord struct {
 	// (x-opencode-session-id / x-opencode-parent-session-id) when present.
 	SessionID       string `json:"sessionId,omitempty"`
 	ParentSessionID string `json:"parentSessionId,omitempty"`
-	// FirstTokenMS is the time from the request start to the first response
-	// byte the forwarded reply wrote to the client (after any pause hold);
-	// LatencyMS-FirstTokenMS is the generation time.
+	// SentAt is when the answered request went to the provider, after any wait
+	// for peak hours or quota. See Sent.
+	SentAt time.Time `json:"sentAt,omitzero"`
+	// FirstTokenMS is the time from the request start to the first text,
+	// reasoning or tool call of a streamed reply (after any pause hold).
 	FirstTokenMS int64 `json:"firstTokenMs,omitempty"`
+	// GenerationMS is the time from the first to the last token of a streamed
+	// reply. Records from before it was measured have none.
+	GenerationMS int64 `json:"generationMs,omitempty"`
+	// UnseenTokens are output tokens that were not part of the reply:
+	// reasoning the provider only counts. They are no measure of speed.
+	UnseenTokens int `json:"unseenTokens,omitempty"`
+	// SpeedTPS is TPS, for clients that show one request.
+	SpeedTPS float64 `json:"speedTps,omitempty"`
 	// PausedMS is the time the request was held for peak/pause hours.
 	PausedMS int64 `json:"pausedMs,omitempty"`
 	// Stream reports whether the client asked for a streamed reply.
@@ -154,11 +198,58 @@ type RequestRecord struct {
 	// Count is how many requests a summary record stands for (hourly
 	// totals, see History). 0 means 1; request-list records never set it.
 	Count int `json:"count,omitempty"`
+	// Tries are the upstream attempts made for this request (account, status,
+	// duration, response ids and error), for the request drill-down.
+	Tries []RequestTry `json:"tries,omitempty"`
+	// ContextGuard records an estimator cut (or a tighten-and-retry after an
+	// upstream context-length 400), when one happened.
+	ContextGuard *ContextGuardRecord `json:"contextGuard,omitempty"`
+	// ErrorCleared marks a failure from before the operator's "Clear errors"
+	// (Store.SetErrorsClearedAt). It is set on the copies the store hands out
+	// and never saved; see Failed.
+	ErrorCleared bool `json:"-"`
 	// hourly marks a summary record built from the hourly totals. It has no
 	// ID, latency or session, and is never stored.
 	hourly bool
 	// hourEnd is the end of the hour a summary record stands for.
 	hourEnd time.Time
+}
+
+// Sent is when the provider got the request: the time that decides its price
+// and the usage window it counts in.
+func (r *RequestRecord) Sent() time.Time {
+	if r.SentAt.IsZero() {
+		return r.Time
+	}
+	return r.SentAt
+}
+
+// Failovers is how often the request went on to another account. A second try
+// on the same account is none.
+func (r *RequestRecord) Failovers() int {
+	n := 0
+	for i := 1; i < len(r.Tries); i++ {
+		if r.Tries[i].AccountID != r.Tries[i-1].AccountID {
+			n++
+		}
+	}
+	return n
+}
+
+// StatusClientLeft is the status of a request that ended before its answer
+// because the client went away or somebody pressed Cancel. It is neither a
+// success nor a failure.
+const StatusClientLeft = 499
+
+// FailedStatus reports whether a request with this status failed.
+func FailedStatus(code int) bool {
+	return (code < 200 || code >= 400) && code != StatusClientLeft
+}
+
+// Failed reports a failed request that was not cleared.
+// Totals, series, provider windows and health count only these.
+func (r *RequestRecord) Failed() bool {
+	return !r.ErrorCleared && FailedStatus(r.Status)
 }
 
 // Requests is the number of requests the record stands for (Count, 0 = 1).
@@ -192,6 +283,7 @@ type Tokens struct {
 	Output          int    `json:"output,omitempty"`
 	Cached          int    `json:"cached,omitempty"`
 	CacheWrite      int    `json:"cacheWrite,omitempty"`
+	Reasoning       int    `json:"reasoning,omitempty"` // part of Output, when reported
 	Total           int    `json:"total,omitempty"`
 	Reported        bool   `json:"reported,omitempty"`
 	CacheProvenance string `json:"cacheProvenance,omitempty"`
@@ -213,6 +305,7 @@ func (t Tokens) AccountingTotal() int { return t.Input + t.Output }
 type Store struct {
 	Log    *RequestLog
 	Bodies *RequestLog
+	bodyQ  *bodyQueue
 	// Ledger is the durable per-day usage ledger (budgets, local usage
 	// windows). It survives restarts and is flushed on Close.
 	Ledger *UsageLedger
@@ -233,7 +326,24 @@ type Store struct {
 	statePendingKey []byte
 	stateLast       time.Time
 	stateEvery      time.Duration
+	// errorsClearedAt is the "Clear errors" mark in Unix nanoseconds (0 = none).
+	errorsClearedAt atomic.Int64
+
+	ratioMu sync.Mutex
+	ratios  map[string]float64 // by model (see SetContextRatio)
+	// recent is a small in-memory ring of the newest request records (newest
+	// first), so /api/state can read them without re-scanning requests.log.
+	recentMu sync.RWMutex
+	recent   []RequestRecord
 }
+
+const recentRingMax = 1000
+
+// The names of the request list and the state in the data folder.
+const (
+	requestsFileName = "requests.log"
+	stateFileName    = "state.json"
+)
 
 // DefaultBodiesRetention is how long captured request bodies are kept unless
 // settings.bodiesRetentionHours says otherwise (24 h).
@@ -245,7 +355,7 @@ func New(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
-	reqLog, err := NewRequestLog(filepath.Join(dataDir, "requests.log"), DefaultMaxLogBytes)
+	reqLog, err := NewRequestLog(filepath.Join(dataDir, requestsFileName), DefaultMaxLogBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +383,11 @@ func New(dataDir string) (*Store, error) {
 		_ = bodies.Close()
 		return nil, err
 	}
-	return &Store{Log: reqLog, Bodies: bodies, Ledger: ledger, Hours: hours, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention, stateEvery: normalStateEvery}, nil
+	st := &Store{Log: reqLog, Bodies: bodies, bodyQ: newBodyQueue(), Ledger: ledger, Hours: hours, dataDir: dataDir, bodiesRetention: DefaultBodiesRetention, stateEvery: normalStateEvery}
+	if recs, rerr := reqLog.Recent(recentRingMax); rerr == nil {
+		st.recent = recs
+	}
+	return st, nil
 }
 
 // openLedgerSeeded opens the durable usage ledger. When the ledger file does
@@ -311,15 +425,65 @@ func openLedgerSeeded(path string, reqLog *RequestLog) (*UsageLedger, error) {
 	return ledger, nil
 }
 
+// Recent returns up to n newest request records from the in-memory ring. With
+// n == 0 (or a request larger than the ring) it falls back to the log.
+func (s *Store) Recent(n int) ([]RequestRecord, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if n <= 0 {
+		if s.Log == nil {
+			return nil, nil
+		}
+		return s.Log.Recent(n)
+	}
+	s.recentMu.RLock()
+	if n <= recentRingMax && len(s.recent) > 0 {
+		k := n
+		if k > len(s.recent) {
+			k = len(s.recent)
+		}
+		out := append([]RequestRecord(nil), s.recent[:k]...)
+		s.recentMu.RUnlock()
+		return out, nil
+	}
+	s.recentMu.RUnlock()
+	if s.Log == nil {
+		return nil, nil
+	}
+	return s.Log.Recent(n)
+}
+
+func (s *Store) pushRecent(rec RequestRecord) {
+	s.recentMu.Lock()
+	s.recent = append([]RequestRecord{rec}, s.recent...)
+	if len(s.recent) > recentRingMax {
+		s.recent = s.recent[:recentRingMax]
+	}
+	s.recentMu.Unlock()
+}
+
+// Flush writes the usage totals and the state that wait for their interval.
+func (s *Store) Flush() {
+	if s.Ledger != nil {
+		if err := s.Ledger.Flush(); err != nil {
+			log.Printf("store: usage ledger flush: %v", err)
+		}
+	}
+	if err := s.Hours.Flush(); err != nil {
+		log.Printf("store: usage hours flush: %v", err)
+	}
+	if err := s.flushStatePending(); err != nil {
+		log.Printf("store: state flush: %v", err)
+	}
+}
+
 // Close flushes the ledger and any pending state snapshot, then closes both
 // logs. Memory-held log records are not written; they are lost on restart by
 // design in low-write mode.
 func (s *Store) Close() error {
-	if s.Ledger != nil {
-		_ = s.Ledger.Flush()
-	}
-	_ = s.Hours.Flush()
-	_ = s.flushStatePending()
+	s.Flush()
+	s.bodyQ.wait()
 	_ = s.Log.Close()
 	return s.Bodies.Close()
 }
@@ -417,10 +581,11 @@ func (s *Store) GetBody(id string) (BodyRecord, bool) {
 	if s.Bodies == nil || id == "" {
 		return BodyRecord{}, false
 	}
+	s.bodyQ.wait()
 	var rec BodyRecord
 	found := false
 	needle := []byte(id)
-	err := s.Bodies.find(func(line []byte) bool {
+	err := s.Bodies.Find(func(line []byte) bool {
 		if !bytes.Contains(line, needle) {
 			return false // cheap: most lines are large and not the one
 		}
@@ -443,6 +608,8 @@ func (s *Store) GetBody(id string) (BodyRecord, bool) {
 
 // SaveState writes the snapshot to state.json (atomic rename) at once.
 func (s *Store) SaveState(snap StateSnapshot) error {
+	snap.ErrorsClearedAt = s.ErrorsClearedAt()
+	snap.ContextRatios = s.contextRatios()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap.SavedAt = time.Now().UTC()
@@ -463,12 +630,9 @@ func (s *Store) SaveState(snap StateSnapshot) error {
 // writeStateFileLocked writes data to state.json and records key as what is
 // now on disk.
 func (s *Store) writeStateFileLocked(data, key []byte) error {
-	path := filepath.Join(s.dataDir, "state.json")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	path := filepath.Join(s.dataDir, stateFileName)
+	_ = atomicfile.Backup(path)
+	if err := atomicfile.WriteFile(path, data, 0o600); err != nil {
 		return err
 	}
 	s.stateKey = key
@@ -493,7 +657,8 @@ func stateKeyOf(snap StateSnapshot) []byte {
 // LoadState reads the last-known state.json (empty snapshot when absent).
 func (s *Store) LoadState() (StateSnapshot, error) {
 	var snap StateSnapshot
-	data, err := os.ReadFile(filepath.Join(s.dataDir, "state.json"))
+	path := filepath.Join(s.dataDir, stateFileName)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return snap, nil
@@ -501,7 +666,24 @@ func (s *Store) LoadState() (StateSnapshot, error) {
 		return snap, err
 	}
 	if err := json.Unmarshal(data, &snap); err != nil {
-		return snap, fmt.Errorf("corrupt state.json: %w", err)
+		// Keep the corrupt file for inspection and try the last good copy.
+		aside := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+		if rerr := os.Rename(path, aside); rerr == nil {
+			log.Printf("WARN store: state.json is corrupt (%v); kept as %s", err, aside)
+		} else {
+			log.Printf("WARN store: state.json is corrupt (%v); could not move it aside: %v", err, rerr)
+		}
+		if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
+			var bsnap StateSnapshot
+			if uerr := json.Unmarshal(bak, &bsnap); uerr == nil {
+				log.Printf("WARN store: loaded state.json.bak instead")
+				snap = bsnap
+			} else {
+				return snap, fmt.Errorf("corrupt state.json: %w", err)
+			}
+		} else {
+			return snap, fmt.Errorf("corrupt state.json: %w", err)
+		}
 	}
 	s.mu.Lock()
 	s.stateKey = stateKeyOf(snap)
@@ -533,6 +715,9 @@ type RequestLog struct {
 	// not touched (it stays on disk, unchanged, until the mode goes back).
 	mem bool
 	buf []byte
+	// gen counts the times the file was replaced, so that a clean-up working
+	// without the lock notices that its copy is out of date.
+	gen int
 }
 
 const (
@@ -701,8 +886,11 @@ func (l *RequestLog) appendLocked(data []byte) error {
 		l.buf = append(l.buf, data...)
 		l.size = int64(len(l.buf))
 	} else {
-		n, err := l.f.Write(data)
+		n, err := appendWrite(l.f, data)
 		if err != nil {
+			// A full disk may take a part of the line. The next record would
+			// land on the same line and be lost with it.
+			_ = l.f.Truncate(l.size)
 			return err
 		}
 		l.size += int64(n)
@@ -765,14 +953,12 @@ func (l *RequestLog) pruneLocked() error {
 		l.oldest = plausibleTime(firstLineTime(l.buf))
 		return nil
 	}
+	if l.freshLocked(cutoff) {
+		return nil
+	}
 	data, err := readFile(l.path)
 	if err != nil {
 		return err
-	}
-	// Fast path: the first line is recent, so the file is too.
-	if t := plausibleTime(firstLineTime(data)); !t.IsZero() && t.After(cutoff) {
-		l.oldest = t
-		return nil
 	}
 	keep, dropped := keepLinesInPlace(data, cutoff)
 	if dropped == 0 {
@@ -781,6 +967,12 @@ func (l *RequestLog) pruneLocked() error {
 		return nil
 	}
 	return l.rewriteLocked(keep)
+}
+
+// freshLocked reports that nothing can be expired: records come in order, and
+// the first one is recent.
+func (l *RequestLog) freshLocked(cutoff time.Time) bool {
+	return l.size == 0 || l.oldest.After(cutoff)
 }
 
 // keepLinesInPlace keeps the lines that are not expired (see keepLine), moving
@@ -861,17 +1053,21 @@ func (l *RequestLog) rewriteLocked(keep []byte) error {
 	if err := l.writeAtomicLocked(keep); err != nil {
 		return err
 	}
+	return l.reopenLocked(int64(len(keep)), plausibleTime(firstLineTime(keep)))
+}
+
+// reopenLocked goes over to the file that was just put in place of the log.
+func (l *RequestLog) reopenLocked(size int64, oldest time.Time) error {
 	if l.f != nil {
-		// The rewritten file is already committed; the old handle is replaced below.
-		_ = l.f.Close()
+		_ = l.f.Close() // the replaced file
 	}
 	var err error
 	l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		l.f = nil
 	}
-	l.size = int64(len(keep))
-	l.oldest = plausibleTime(firstLineTime(keep))
+	l.gen++
+	l.size, l.oldest = size, oldest
 	return err
 }
 
@@ -879,32 +1075,45 @@ func (l *RequestLog) rewriteLocked(keep []byte) error {
 // rename. It leaves the handle and the counters alone, so a failure at any
 // step leaves the log as it was.
 func (l *RequestLog) writeAtomicLocked(keep []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(l.path), filepath.Base(l.path)+".rewrite-*")
+	tmp, err := l.newFile(keep)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := rewriteWrite(tmp, keep); err != nil {
-		return err
+	return l.replaceWith(tmp)
+}
+
+// newFile writes b to a synced temp file next to the log.
+func (l *RequestLog) newFile(b []byte) (*os.File, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(l.path), filepath.Base(l.path)+".rewrite-*")
+	if err != nil {
+		return nil, err
 	}
-	if err := tmp.Sync(); err != nil {
-		return err
+	if err = rewriteWrite(tmp, b); err == nil {
+		err = tmp.Sync()
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if err != nil {
+		dropFile(tmp)
+		return nil, err
 	}
-	if err := os.Rename(tmpName, l.path); err != nil {
-		return err
+	return tmp, nil
+}
+
+func dropFile(tmp *os.File) {
+	_ = tmp.Close()
+	_ = os.Remove(tmp.Name())
+}
+
+// replaceWith closes tmp and puts it in place of the log. On an error tmp is
+// gone and the log is as it was.
+func (l *RequestLog) replaceWith(tmp *os.File) error {
+	err := tmp.Close()
+	if err == nil {
+		err = os.Rename(tmp.Name(), l.path)
 	}
-	committed = true
-	return nil
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // readAllLines returns all non-empty JSONL lines (newest first, capped at n
@@ -974,6 +1183,9 @@ func (l *RequestLog) Recent(n int) ([]RequestRecord, error) {
 		if err := json.Unmarshal(ln, &rec); err != nil {
 			continue // tolerate partial/corrupt lines
 		}
+		if rec.SpeedTPS == 0 {
+			rec.SpeedTPS = rec.TPS() // written by an older version
+		}
 		recs = append(recs, rec)
 	}
 	return recs, nil
@@ -1027,11 +1239,62 @@ func (l *RequestLog) Close() error {
 	return l.f.Close()
 }
 
-// Prune drops entries older than the retention window now.
+// Prune drops entries older than the retention window now. The bodies log can
+// be large and a memory card slow, so the file is read and written without the
+// lock: requests go on being recorded. What they add meanwhile is copied over
+// at the end.
 func (l *RequestLog) Prune() error {
 	l.mu.Lock()
+	cutoff := time.Now().Add(-l.retention)
+	if l.mem || l.freshLocked(cutoff) {
+		defer l.mu.Unlock()
+		return l.pruneLocked()
+	}
+	l.lastPrune = time.Now()
+	size, gen := l.size, l.gen
+	l.mu.Unlock()
+
+	data, err := readFile(l.path)
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) < size {
+		return nil // replaced since
+	}
+	keep, dropped := keepLinesInPlace(data[:size], cutoff)
+	if dropped == 0 {
+		return nil
+	}
+	tmp, err := l.newFile(keep)
+	if err != nil {
+		return err
+	}
+
+	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.pruneLocked()
+	if l.mem || l.gen != gen || l.f == nil {
+		dropFile(tmp) // emptied, trimmed or moved to memory since: next time
+		return nil
+	}
+	added := make([]byte, l.size-size)
+	if _, err = l.f.ReadAt(added, size); err == nil {
+		_, err = tmp.Write(added)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err != nil {
+		dropFile(tmp)
+		return err
+	}
+	if err := l.replaceWith(tmp); err != nil {
+		return err
+	}
+	first := keep
+	if len(first) == 0 {
+		first = added
+	}
+	return l.reopenLocked(int64(len(keep)+len(added)), plausibleTime(firstLineTime(first)))
 }
 
 // SetRetention changes the window used by Prune and appends. d <= 0 means the
@@ -1105,9 +1368,11 @@ func (s *Store) StartRetention(ctx context.Context, every time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if err := s.Prune(); err != nil {
-					log.Printf("store: retention prune: %v", err)
-				}
+				guard.Do("store retention", func() {
+					if err := s.Prune(); err != nil {
+						log.Printf("store: retention prune: %v", err)
+					}
+				})
 			}
 		}
 	}()
@@ -1119,5 +1384,6 @@ func (s *Store) PurgeBodies() error {
 	if s.Bodies == nil {
 		return nil
 	}
+	s.bodyQ.drop()
 	return s.Bodies.Purge()
 }

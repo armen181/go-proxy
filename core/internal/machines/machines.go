@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,11 +34,15 @@ var ErrNotFound = errors.New("machine not found")
 
 // Status is the last known state of a PC, from Check.
 type Status struct {
-	Online           bool
-	Checked          time.Time
-	Error            string
-	OS, Arch         string
-	OSVersion        string
+	Online    bool
+	Checked   time.Time
+	Error     string
+	OS, Arch  string
+	OSVersion string
+	// DiskUsedPercent is the disk usage of the PC's home filesystem (0 when
+	// unknown); DiskFreeBytes is what is left.
+	DiskUsedPercent  int
+	DiskFreeBytes    int64
 	OpencodePath     string
 	OpencodeVersion  string
 	OpencodeUntested bool // installed and version not 2.5.x
@@ -52,6 +57,29 @@ type Status struct {
 	WebUIHost string
 	WebUIPort int
 	WebUIOn   bool
+
+	// DeepSeek Harness: GoProxy's dsh copy and its Node ("" = none), the web
+	// UI service state ("active", "inactive", "failed", "" = no service) and
+	// address, whether its port answers GoProxy, and whether the PC's key is
+	// this PC's dsh user's (DSHConnected; the status script prints only the
+	// key's hash, dshKeySHA).
+	DSHVersion   string
+	DSHPrevious  string // the other complete dsh copy on the PC, to go back to ("" = none)
+	DSHNode      string
+	DSHService   string
+	DSHListen    string
+	DSHWebOn     bool
+	DSHConnected bool
+	// DSHOverridden: DSH's own web-profile patch defines a provider named
+	// goproxy, which replaces GoProxy's (dshOverrideSh).
+	DSHOverridden bool
+	// DSHStopsAtLogout: the PC does not keep the web UI running when its user
+	// logs out (systemd lingering is off).
+	DSHStopsAtLogout bool
+	// DSHLastUsed is when dsh's GoProxy user last made a request.
+	DSHLastUsed time.Time
+	dshKeySHA   string
+	dshRev      string // the state of GoProxy's part on the PC (dshpart.go)
 }
 
 // Activity is one line of a PC's log. Detail never includes secrets.
@@ -69,6 +97,13 @@ type View struct {
 	Confirmed   bool
 	Status      Status
 	PendingKey  *sshx.HostKeyError
+	// OpencodeWork and DSHWork say what a restart would interrupt now (nil:
+	// nothing). Job is the action that runs on the PC, WaitingJob the one that
+	// waits for it to be idle (nil: none).
+	OpencodeWork, DSHWork *Work
+	Job, WaitingJob       *Job
+	// OpencodeUpdate and DSHUpdate are the newer versions there are ("" = none).
+	OpencodeUpdate, DSHUpdate string
 }
 
 // Options configures a Service.
@@ -77,7 +112,8 @@ type Options struct {
 	Save    func() error
 	Resolve sshx.Resolver // nil = default
 	Now     func() time.Time
-	Comment string // key comment, "goproxy@<hostname>"
+	Comment string     // key comment, "goproxy@<hostname>"
+	Newest  NewestURLs // where to ask for the newest versions (zero: nowhere)
 }
 
 // Service manages the remote PCs. It is safe for concurrent use.
@@ -87,13 +123,13 @@ type Service struct {
 	resolve sshx.Resolver
 	now     func() time.Time
 	comment string
+	started time.Time
 
 	// idMu serialises identity generation so the key is created once.
 	idMu sync.Mutex
 	// mu guards the in-memory maps below.
 	mu       sync.Mutex
 	status   map[string]Status
-	pending  map[string]*sshx.HostKeyError
 	activity map[string][]Activity
 
 	// act holds the running and recent actions (actions.go).
@@ -105,27 +141,42 @@ type Service struct {
 
 	// grants is the temporary SSH access given to MCP keys.
 	grants *grantStore
+	// jobLocks lets one job start, or the jobs of a key end, at a time per PC.
+	jobLocks pcLocks
+
+	newestFrom NewestURLs
+	// newest and newestNext (the next time to ask) are guarded by mu, as is
+	// partTries, by PC id.
+	newest     Newest
+	newestNext time.Time
+	partTries  map[string]dshPartTry
+
+	// tunnels are the SSH connections used for dsh web UIs (dshtunnel.go),
+	// guarded by mu.
+	tunnels map[string]*dshTunnel
 }
 
 // New returns a Service over the live config.
 func New(o Options) *Service {
 	s := &Service{
-		live:      o.Live,
-		save:      o.Save,
-		resolve:   o.Resolve,
-		now:       o.Now,
-		comment:   o.Comment,
-		status:    map[string]Status{},
-		pending:   map[string]*sshx.HostKeyError{},
-		activity:  map[string][]Activity{},
-		act:       newActions(),
-		webUIWait: 30 * time.Second,
-		liveWait:  30 * time.Second,
-		grants:    newGrantStore(),
+		live:       o.Live,
+		save:       o.Save,
+		resolve:    o.Resolve,
+		now:        o.Now,
+		comment:    o.Comment,
+		status:     map[string]Status{},
+		activity:   map[string][]Activity{},
+		partTries:  map[string]dshPartTry{},
+		newestFrom: o.Newest,
+		act:        newActions(),
+		webUIWait:  30 * time.Second,
+		liveWait:   30 * time.Second,
+		grants:     newGrantStore(),
 	}
 	if s.now == nil {
 		s.now = time.Now
 	}
+	s.started = s.now()
 	if s.save == nil {
 		s.save = func() error { return nil }
 	}
@@ -195,15 +246,14 @@ func (s *Service) find(id string) (config.Machine, bool) {
 func (s *Service) viewOf(m config.Machine) View {
 	s.mu.Lock()
 	st := s.status[m.ID]
-	var pk *sshx.HostKeyError
-	if p := s.pending[m.ID]; p != nil {
-		c := *p
-		pk = &c
-	}
 	s.mu.Unlock()
+	pk := pendingKeyOf(m)
 
 	st = s.signInStatus(m, st)
-	v := View{Machine: m, Confirmed: m.HostKey != "", Status: st, PendingKey: pk}
+	v := View{Machine: m, Confirmed: m.HostKey != "", Status: st, PendingKey: pk,
+		OpencodeWork: s.work(m.ConsoleUserID), DSHWork: s.work(m.DSHUserID)}
+	v.Job, v.WaitingJob = s.openJobs(m.ID)
+	v.OpencodeUpdate, v.DSHUpdate = s.updatesOf(st)
 	switch {
 	case m.HostKey != "":
 		v.Fingerprint = fingerprintOf(m.HostKey)
@@ -231,12 +281,12 @@ func (s *Service) Add(ctx context.Context, name, host string, port int, user str
 	if port < 1 || port > 65535 {
 		return View{}, errors.New("port must be between 1 and 65535")
 	}
-	ip, err := sshx.CheckAddress(ctx, host, s.resolve)
+	ip, err := s.checkAddress(ctx, host)
 	if err != nil {
 		return View{}, err
 	}
 	pctx, cancel := context.WithTimeout(ctx, connectTimeout)
-	fp, line, err := sshx.ProbeHostKey(pctx, ip, port)
+	_, line, err := sshx.ProbeHostKeyOpts(pctx, ip, port, s.allowTailscale())
 	cancel()
 	if err != nil {
 		return View{}, errors.New(failureText(ctx, err, "could not connect"))
@@ -247,12 +297,14 @@ func (s *Service) Add(ctx context.Context, name, host string, port int, user str
 		return View{}, err
 	}
 	m := config.Machine{
-		ID:      id,
-		Name:    name,
-		Host:    host,
-		Port:    port,
-		User:    user,
-		AddedAt: s.now().UTC().Format(time.RFC3339),
+		ID:             id,
+		Name:           name,
+		Host:           host,
+		Port:           port,
+		User:           user,
+		PendingHostKey: line,
+		AddedAt:        s.now().UTC().Format(time.RFC3339),
+		DSHLocalOnly:   true,
 	}
 	if _, err := s.live.Update(func(c *config.Config) error {
 		c.Machines = append(c.Machines, m)
@@ -263,9 +315,6 @@ func (s *Service) Add(ctx context.Context, name, host string, port int, user str
 	if err := s.save(); err != nil {
 		return View{}, err
 	}
-	s.mu.Lock()
-	s.pending[id] = &sshx.HostKeyError{Fingerprint: fp, AuthorizedKey: line}
-	s.mu.Unlock()
 	s.record(id, "Added", "ok", fmt.Sprintf("%s:%d", host, port))
 	return s.viewOf(m), nil
 }
@@ -274,12 +323,11 @@ func (s *Service) Add(ctx context.Context, name, host string, port int, user str
 // matches it. A changed key is pinned the same way, after the user has
 // compared the new fingerprint.
 func (s *Service) ConfirmHostKey(id, fingerprint string) error {
-	if _, ok := s.find(id); !ok {
+	m, ok := s.find(id)
+	if !ok {
 		return ErrNotFound
 	}
-	s.mu.Lock()
-	pk := s.pending[id]
-	s.mu.Unlock()
+	pk := pendingKeyOf(m)
 	if pk == nil {
 		return errors.New("no host key is waiting for confirmation")
 	}
@@ -290,6 +338,8 @@ func (s *Service) ConfirmHostKey(id, fingerprint string) error {
 		for i := range c.Machines {
 			if c.Machines[i].ID == id {
 				c.Machines[i].HostKey = pk.AuthorizedKey
+				c.Machines[i].PendingHostKey = ""
+				c.Machines[i].PendingHostKeyChanged = false
 				return nil
 			}
 		}
@@ -300,11 +350,54 @@ func (s *Service) ConfirmHostKey(id, fingerprint string) error {
 	if err := s.save(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	delete(s.pending, id)
-	s.mu.Unlock()
 	s.record(id, "Host key confirmed", "ok", pk.Fingerprint)
 	return nil
+}
+
+// pendingKeyOf is the host key waiting for confirmation, from config so it
+// survives a restart (the key itself, not only its fingerprint, is needed to
+// pin it when the user confirms).
+func pendingKeyOf(m config.Machine) *sshx.HostKeyError {
+	if m.PendingHostKey == "" {
+		return nil
+	}
+	return &sshx.HostKeyError{
+		Fingerprint:   fingerprintOf(m.PendingHostKey),
+		AuthorizedKey: m.PendingHostKey,
+		Changed:       m.PendingHostKeyChanged,
+	}
+}
+
+// EnsurePending probes and stores the host key of an unconfirmed PC whose
+// pending key predates the config field (or was lost), so it is not stuck.
+func (s *Service) EnsurePending(ctx context.Context, id string) (View, bool) {
+	m, ok := s.find(id)
+	if !ok {
+		return View{}, false
+	}
+	if m.HostKey == "" && m.PendingHostKey == "" {
+		if ip, err := s.checkAddress(ctx, m.Host); err == nil {
+			pctx, cancel := context.WithTimeout(ctx, connectTimeout)
+			_, line, err := sshx.ProbeHostKeyOpts(pctx, ip, m.Port, s.allowTailscale())
+			cancel()
+			if err == nil {
+				if _, err := s.live.Update(func(c *config.Config) error {
+					for i := range c.Machines {
+						if c.Machines[i].ID == id && c.Machines[i].HostKey == "" {
+							c.Machines[i].PendingHostKey = line
+							c.Machines[i].PendingHostKeyChanged = false
+							return nil
+						}
+					}
+					return nil
+				}); err == nil {
+					_ = s.save()
+				}
+			}
+		}
+	}
+	v, ok := s.Get(id)
+	return v, ok
 }
 
 // InstallKey logs in once with password (pinned host key), appends GoProxy's
@@ -324,7 +417,7 @@ func (s *Service) installKey(ctx context.Context, m config.Machine, password str
 	if m.HostKey == "" {
 		return errors.New("host key not confirmed")
 	}
-	ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	ip, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return err
 	}
@@ -365,7 +458,7 @@ func (s *Service) installKey(ctx context.Context, m config.Machine, password str
 // dial connects with the pinned host key. After a changed key it probes the
 // new key so that the user can confirm it.
 func (s *Service) dial(ctx context.Context, m config.Machine, ip net.IP, auth ...ssh.AuthMethod) (*sshx.Client, error) {
-	c, err := sshx.Dial(ctx, sshx.Target{IP: ip, Port: m.Port, User: m.User, HostKey: m.HostKey}, auth...)
+	c, err := sshx.Dial(ctx, sshx.Target{IP: ip, Port: m.Port, User: m.User, HostKey: m.HostKey, AllowTailscale: s.allowTailscale()}, auth...)
 	var hk *sshx.HostKeyError
 	if err != nil && errors.As(err, &hk) && hk.Changed {
 		s.refreshPending(ctx, m, ip)
@@ -376,13 +469,25 @@ func (s *Service) dial(ctx context.Context, m config.Machine, ip net.IP, auth ..
 func (s *Service) refreshPending(ctx context.Context, m config.Machine, ip net.IP) {
 	pctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	fp, line, err := sshx.ProbeHostKey(pctx, ip, m.Port)
+	_, line, err := sshx.ProbeHostKeyOpts(pctx, ip, m.Port, s.allowTailscale())
 	if err != nil {
 		return
 	}
-	s.mu.Lock()
-	s.pending[m.ID] = &sshx.HostKeyError{Fingerprint: fp, AuthorizedKey: line, Changed: true}
-	s.mu.Unlock()
+	// The status check comes here every minute while the PC waits for the
+	// user: save only a key that is new.
+	changed := false
+	if _, err := s.live.Update(func(c *config.Config) error {
+		for i := range c.Machines {
+			if x := &c.Machines[i]; x.ID == m.ID && (x.PendingHostKey != line || !x.PendingHostKeyChanged) {
+				x.PendingHostKey, x.PendingHostKeyChanged = line, true
+				changed = true
+			}
+		}
+		return nil
+	}); err != nil || !changed {
+		return
+	}
+	_ = s.save()
 }
 
 // connect opens a key-authenticated session to a confirmed PC.
@@ -391,7 +496,7 @@ func (s *Service) connect(ctx context.Context, m config.Machine) (*sshx.Client, 
 		// The typed error maps to the same text as before ("host key not confirmed").
 		return nil, &sshx.HostKeyError{}
 	}
-	ip, err := sshx.CheckAddress(ctx, m.Host, s.resolve)
+	ip, err := s.checkAddress(ctx, m.Host)
 	if err != nil {
 		return nil, err
 	}
@@ -442,6 +547,13 @@ func (s *Service) check(ctx context.Context, id string, log bool) Status {
 	}
 	st := s.statusOf(ctx, m)
 	st.Checked = s.now()
+	if st.Error != "" && errors.Is(context.Cause(ctx), context.Canceled) {
+		// Whoever asked is gone (a closed page, a stop). That says nothing about
+		// the PC, which would be shown as offline.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.status[id]
+	}
 	s.mu.Lock()
 	s.status[id] = st
 	s.mu.Unlock()
@@ -476,7 +588,35 @@ func (s *Service) statusOf(ctx context.Context, m config.Machine) Status {
 	if st.WebUIHost == "0.0.0.0" {
 		st.WebUIOn = s.webUIOn(ctx, m, st.WebUIPort)
 	}
+	return s.dshStatus(ctx, m, st)
+}
+
+// dshStatus fills the dsh fields the status script cannot know: whether the
+// PC's key belongs to its dsh user, and whether a LAN web UI answers.
+func (s *Service) dshStatus(ctx context.Context, m config.Machine, st Status) Status {
+	if reg := s.opencodeDeps().Users; reg != nil && m.DSHUserID != "" && st.dshKeySHA != "" {
+		if u, ok := reg.Get(m.DSHUserID); ok && u.TokenHash == st.dshKeySHA {
+			st.DSHConnected = true
+			st.DSHLastUsed = u.LastSeen
+		}
+	}
+	st.dshKeySHA = ""
+	if st.DSHService == "active" && st.DSHListen != "" {
+		if host, port, err := net.SplitHostPort(st.DSHListen); err == nil && host != "127.0.0.1" {
+			if n, err := strconv.Atoi(port); err == nil {
+				st.DSHWebOn = s.webUIOn(ctx, m, n)
+			}
+		}
+	}
 	return st
+}
+
+// lastStatus is the stored status of a PC (from its last check).
+func (s *Service) lastStatus(id string) (Status, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.status[id]
+	return st, ok
 }
 
 // Rename changes the display name.
@@ -507,12 +647,15 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 		return ErrNotFound
 	}
 	if removeKey && m.HostKey != "" {
+		// This takes the temporary logins too. GoProxy cannot log in afterwards.
 		if err := s.removeKey(ctx, m); err != nil {
 			s.record(id, "Removed", resultOf(err), "")
 			return err
 		}
 	}
-	s.RevokeAccess("", id)
+	if err := s.dshRevoke(m); err != nil {
+		return err
+	}
 	if _, err := s.live.Update(func(c *config.Config) error {
 		kept := c.Machines[:0]
 		for _, x := range c.Machines {
@@ -528,12 +671,16 @@ func (s *Service) Remove(ctx context.Context, id string, removeKey bool) error {
 	}); err != nil {
 		return err
 	}
+	s.CloseDSHTunnel(id)
+	s.closeTunnel(appsTunnel(id))
+	if !removeKey {
+		s.endAccess("", []config.Machine{m})
+	}
 	if err := s.save(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	delete(s.status, id)
-	delete(s.pending, id)
 	s.mu.Unlock()
 	s.record(id, "Removed", "ok", "")
 	return nil
@@ -555,6 +702,7 @@ func (s *Service) removeKey(ctx context.Context, m config.Machine) error {
 	if err := s.removeAllGrantLines(rctx, c, m.ID); err != nil {
 		return err
 	}
+	s.endJobsBeforeRemoval(rctx, c, m.ID)
 	res, err := c.Run(rctx, removeKeyScriptFor(line))
 	if err != nil {
 		return errors.New(failureText(rctx, err, "could not remove key"))
@@ -581,6 +729,36 @@ func (s *Service) Activity(id string) []Activity {
 // terminal input or output; the terminal audit uses it for open and close.
 func (s *Service) RecordActivity(id, action, result, detail string) {
 	s.record(id, action, result, detail)
+}
+
+// redactDetail scrubs secrets (keys, tokens, IPs, emails and the configured
+// patterns) from activity detail text before it is stored, always on: the
+// activity log is shown to device tokens and kept in memory for the UI.
+func (s *Service) redactDetail(detail string) string {
+	st := config.DefaultSettings()
+	if s.live != nil {
+		if cfg := s.live.Get(); cfg != nil {
+			st = cfg.Settings
+		}
+	}
+	st.RedactEnabled = true
+	return config.NewRedactor(st).Redact(detail)
+}
+
+// checkAddress runs the Remote PC address policy, including the opt-in
+// Tailscale peer range from the live settings.
+func (s *Service) allowTailscale() bool {
+	if s.live == nil {
+		return false
+	}
+	if cfg := s.live.Get(); cfg != nil {
+		return cfg.Settings.AllowTailscale
+	}
+	return false
+}
+
+func (s *Service) checkAddress(ctx context.Context, host string) (net.IP, error) {
+	return sshx.CheckAddressOpts(ctx, host, s.resolve, s.allowTailscale())
 }
 
 func (s *Service) record(id, action, result, detail string) {

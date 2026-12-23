@@ -3,12 +3,14 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -36,6 +38,11 @@ type mcpFixture struct {
 
 func newMCPFixture(t *testing.T) *mcpFixture {
 	t.Helper()
+	hist, err := mcp.OpenHistory(filepath.Join(t.TempDir(), mcp.HistoryFile), func() bool { return true }, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hist.Close() })
 	cfg := config.New()
 	seedTestAdminAuth(t, cfg)
 	live := config.NewLiveConfig(cfg)
@@ -44,9 +51,10 @@ func newMCPFixture(t *testing.T) *mcpFixture {
 		Enabled: func() bool { m := live.Get().Settings.MCP; return m != nil && m.Enabled },
 		Lookup: func(tok string) (mcp.Caller, bool) {
 			k, ok := live.MatchMCPKey(tok)
-			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines}, ok
+			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines, AllMachines: k.AllMachines}, ok
 		},
 		Machines: ms,
+		History:  hist,
 	})
 	srv := New(Options{Token: testToken, Live: live, Bus: proxy.NewEventBus(), Machines: ms, MCP: h, Registry: accounts.NewRegistry(nil, nil), Version: "test"})
 	clk := &fakeClock{t: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
@@ -114,6 +122,9 @@ func TestMCPRoutesNeedWebLogin(t *testing.T) {
 	}
 	if code, _, _ := f.do(http.MethodGet, "/api/mcp", testDeviceToken, nil); code != http.StatusForbidden {
 		t.Fatalf("device token GET: %d, want 403", code)
+	}
+	if code, _, raw := f.do(http.MethodGet, "/api/mcp/history", testDeviceToken, nil); code != http.StatusForbidden || strings.Contains(string(raw), "entries") {
+		t.Fatalf("device token reads the history: %d, want 403", code)
 	}
 	if code, _, _ := f.do(http.MethodPost, "/api/mcp/keys", testDeviceToken,
 		map[string]any{"name": "x", "machines": []string{}}); code != http.StatusForbidden {
@@ -307,7 +318,21 @@ func TestMCPExportLeavesOutKeysAndSwitch(t *testing.T) {
 
 func TestMCPDeviceSeesNoCommandText(t *testing.T) {
 	f := newMCPFixture(t)
-	if _, err := f.svc.RunCommand(context.Background(), f.pc, machines.Actor{ID: "laptop", Name: "laptop"}, "echo SECRETCMD", 10*time.Second); err != nil {
+	ctx, by := context.Background(), machines.Actor{ID: "laptop", Name: "laptop"}
+	if _, err := f.svc.RunCommand(ctx, f.pc, by, "echo SECRETCMD", 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.WriteFile(ctx, f.pc, by, "SECRETCMD", []byte("x"), false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.ReadFile(ctx, f.pc, by, "SECRETCMD", 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	job, err := f.svc.StartRemoteJob(ctx, f.pc, by, machines.JobSpec{Command: "sleep 30 # SECRETCMD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.StopRemoteJob(ctx, f.pc, by, job.ID); err != nil {
 		t.Fatal(err)
 	}
 	find := func(token string) string {
@@ -328,6 +353,124 @@ func TestMCPDeviceSeesNoCommandText(t *testing.T) {
 	}
 	if d := find(testDeviceToken); d != "" {
 		t.Fatalf("device token sees the command: %q", d)
+	}
+	_, out, _ := f.do(http.MethodGet, "/api/machines/"+f.pc, testDeviceToken, nil)
+	seen := 0
+	for _, a := range out["activity"].([]any) {
+		m := a.(map[string]any)
+		if strings.HasSuffix(m["action"].(string), " by laptop") {
+			if d, _ := m["detail"].(string); d != "" {
+				t.Errorf("device token sees %q of %q", d, m["action"])
+			}
+			seen++
+		}
+	}
+	if seen != 5 {
+		t.Errorf("%d entries, want 5", seen)
+	}
+}
+
+// mcpCall sends one tools/call with an MCP key.
+func (f *mcpFixture) mcpCall(token, tool string, args map[string]any) map[string]any {
+	f.t.Helper()
+	raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args}})
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	f.h.ServeHTTP(rec, req)
+	var out struct {
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Result == nil {
+		f.t.Fatalf("%s: %d %s", tool, rec.Code, rec.Body)
+	}
+	return out.Result
+}
+
+// newKey switches the server on and makes a key for the fixture's PC.
+func (f *mcpFixture) newKey(name string) (id, secret string) {
+	f.t.Helper()
+	if code, _, raw := f.do(http.MethodPut, "/api/mcp", testToken, map[string]any{"enabled": true}); code != http.StatusOK {
+		f.t.Fatalf("switch on: %d %s", code, raw)
+	}
+	code, out, raw := f.do(http.MethodPost, "/api/mcp/keys", testToken, map[string]any{"name": name, "machines": []string{f.pc}})
+	if code != http.StatusCreated {
+		f.t.Fatalf("create: %d %s", code, raw)
+	}
+	return out["id"].(string), out["key"].(string)
+}
+
+func TestMCPHistoryRoute(t *testing.T) {
+	f := newMCPFixture(t)
+	a, tokenA := f.newKey("a")
+	_, tokenB := f.newKey("b")
+	f.mcpCall(tokenA, "run_command", map[string]any{"pc": "Office", "command": "exit 2"})
+	f.mcpCall(tokenB, "run_command", map[string]any{"pc": "nowhere", "command": "id"})
+	get := func(query string) []map[string]any {
+		t.Helper()
+		code, out, raw := f.do(http.MethodGet, "/api/mcp/history"+query, testToken, nil)
+		if code != http.StatusOK || len(out["keys"].([]any)) != 2 || len(out["pcs"].([]any)) != 1 {
+			t.Fatalf("%s: %d %s", query, code, raw)
+		}
+		var list []map[string]any
+		for _, e := range out["entries"].([]any) {
+			list = append(list, e.(map[string]any))
+		}
+		return list
+	}
+	all := get("")
+	if len(all) != 2 || all[0]["key"] != "b" || all[0]["failed"] != true || all[0]["pc"] != "nowhere" ||
+		all[1]["detail"] != "exit 2" || all[1]["result"] != "exit 2" || all[1]["failed"] != nil || all[1]["pcId"] != f.pc {
+		t.Errorf("all: %v", all)
+	}
+	for query, want := range map[string]int{"?key=" + a: 1, "?pc=" + f.pc: 1, "?pc=" + f.pc + "&key=none": 0, "?limit=1": 1, "?limit=-3": 2, "?limit=x": 2, "?limit=99999": 2} {
+		if n := len(get(query)); n != want {
+			t.Errorf("%s: %d entries, want %d", query, n, want)
+		}
+	}
+	if code, _, _ := f.do(http.MethodPost, "/api/mcp/history", testToken, map[string]any{}); code != http.StatusMethodNotAllowed {
+		t.Errorf("POST: %d", code)
+	}
+}
+
+// Taking a key's access away on any way ends its jobs.
+func TestMCPEndOfAccessEndsJobs(t *testing.T) {
+	for name, end := range map[string]func(f *mcpFixture, key string) int{
+		"key deleted": func(f *mcpFixture, key string) int {
+			code, _, _ := f.do(http.MethodDelete, "/api/mcp/keys/"+key, testToken, nil)
+			return code
+		},
+		"PC taken away": func(f *mcpFixture, key string) int {
+			code, _, _ := f.do(http.MethodPatch, "/api/mcp/keys/"+key, testToken, map[string]any{"machines": []string{}})
+			return code
+		},
+		"server off": func(f *mcpFixture, _ string) int {
+			code, _, _ := f.do(http.MethodPut, "/api/mcp", testToken, map[string]any{"enabled": false})
+			return code
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newMCPFixture(t)
+			key, token := f.newKey("a")
+			res := f.mcpCall(token, "start_job", map[string]any{"pc": "Office", "command": "sleep 60"})
+			job, _ := res["structuredContent"].(map[string]any)["job"].(string)
+			if code := end(f, key); code >= 300 {
+				t.Fatalf("status %d", code)
+			}
+			for until := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+				j, err := f.svc.RemoteJobStatus(context.Background(), f.pc, machines.Actor{ID: key}, job)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if j.State == machines.JobStopped {
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatalf("%+v", j)
+				}
+			}
+		})
 	}
 }
 

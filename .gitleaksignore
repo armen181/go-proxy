@@ -1,0 +1,15 @@
+# gitleaks findings checked by hand and known not to be secrets. Each line is
+# a fingerprint (commit:file:rule:line); a new finding elsewhere still fails.
+
+# Bundled xterm.js 5.5.0 (minified third-party code), line 1.
+2e0cbd5aa905db9aca523fdf9a4ecd6ec884354e:core/internal/web/web/vendor/xterm/xterm.js:generic-api-key:1
+44e3d309d39b6279edfe1fd86575481a73a98ea4:core/internal/web/web/vendor/xterm/xterm.js:generic-api-key:1
+
+# Test values: a made-up DSH token (tok-TEST-0123456789) and a made-up MCP key
+# (gpm_TESTkey-0123456789abcdef...).
+8112a4873426e6acd6ef7f63adb79faef9372a35:core/internal/machines/dsh_test.go:generic-api-key:22
+8112a4873426e6acd6ef7f63adb79faef9372a35:core/internal/machines/dsh_test.go:generic-api-key:42
+d97e442c63b5a16727eedc0da4428e00b158610e:core/internal/machines/dsh_test.go:generic-api-key:667
+
+# Test value: a made-up Open-Design key (sk-amr-abc12345).
+af06aaf202c90749b78905a8d6a37af101c423d5:core/internal/admin/provider_limits_test.go:generic-api-key:50

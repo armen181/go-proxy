@@ -21,6 +21,7 @@ import (
 	"github.com/goproxy/goproxy-core/internal/config"
 	"github.com/goproxy/goproxy-core/internal/console"
 	"github.com/goproxy/goproxy-core/internal/machines"
+	"github.com/goproxy/goproxy-core/internal/mcp"
 	"github.com/goproxy/goproxy-core/internal/proxy"
 	"github.com/goproxy/goproxy-core/internal/sshx/sshtest"
 	"github.com/goproxy/goproxy-core/internal/terminal"
@@ -47,6 +48,7 @@ func (c *fakeClock) Advance(d time.Duration) {
 // termFixture is the admin API with a machines service over a loopback SSH
 // server, a terminal manager and an injectable clock.
 type termFixture struct {
+	srv   *Server
 	ts    *httptest.Server
 	ssh   *sshtest.Server
 	svc   *machines.Service
@@ -65,13 +67,23 @@ func newTermFixture(t *testing.T) *termFixture {
 	bus := proxy.NewEventBus()
 	ms := machines.New(machines.Options{Live: live, Comment: "goproxy@test"})
 	f := &termFixture{live: live}
+	// The MCP server is wired but off (settings.mcp), as in a fresh install.
+	h := mcp.NewHandler(mcp.Deps{
+		Enabled: func() bool { m := live.Get().Settings.MCP; return m != nil && m.Enabled },
+		Lookup: func(tok string) (mcp.Caller, bool) {
+			k, ok := live.MatchMCPKey(tok)
+			return mcp.Caller{KeyID: k.ID, Name: k.Name, Machines: k.Machines, AllMachines: k.AllMachines}, ok
+		},
+		Machines: ms,
+	})
 	srv := New(Options{
 		OpencodeModels: f.listModels,
-		Token:          testToken, Live: live, Bus: bus, Machines: ms, Version: "test",
+		Token:          testToken, Live: live, Bus: bus, Machines: ms, MCP: h, Version: "test",
 		Terminals: terminal.NewManager(4, 30*time.Minute),
 	})
 	clk := &fakeClock{t: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
 	srv.sessions.clock = clk.Now
+	f.srv = srv
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	f.ts, f.svc, f.clock, f.bus = ts, ms, clk, bus
@@ -319,6 +331,41 @@ func hasAction(acts []machines.Activity, action string) bool {
 
 // TestTerminalHostKeyChangedCloses4003: a PC whose host key changed after the
 // pin is refused with close code 4003 and nothing runs on it.
+// Browsers send Accept-Encoding: gzip on the websocket handshake too. The JSON
+// gzip wrapper must leave that request alone, or the terminal answers 501.
+func TestTerminalOpensWithAcceptEncodingGzip(t *testing.T) {
+	f := newTermFixture(t)
+	id := f.addMachine(t)
+	tk := f.mintTicket(t, id, testToken, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ws, resp, err := websocket.Dial(ctx, f.wsURL(id, tk), &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Origin":          []string{f.ts.URL},
+			"Accept-Encoding": []string{"gzip, deflate, br"},
+		},
+	})
+	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("dial terminal with Accept-Encoding gzip: status %d, %v", status, err)
+	}
+	defer ws.CloseNow()
+	if err := ws.Write(ctx, websocket.MessageBinary, []byte("echo gz-term\n")); err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	for !strings.Contains(got.String(), "gz-term") {
+		_, data, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatalf("read before echo: %v (got %q)", err, got.String())
+		}
+		got.Write(data)
+	}
+}
+
 func TestTerminalHostKeyChangedCloses4003(t *testing.T) {
 	f := newTermFixture(t)
 	id := f.addMachine(t)

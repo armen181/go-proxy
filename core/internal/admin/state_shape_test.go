@@ -78,11 +78,11 @@ func TestStateShapeUnchanged(t *testing.T) {
 		_, _ = w.Write(body)
 	}))
 	defer srvDocs.Close()
-	oldDocs := upstream.DocsURL
-	upstream.DocsURL = srvDocs.URL
+	oldDocs := upstream.DocsURL()
+	upstream.SetDocsURL(srvDocs.URL)
 	upstream.ResetGoDocsCacheForTest()
 	defer func() {
-		upstream.DocsURL = oldDocs
+		upstream.SetDocsURL(oldDocs)
 		upstream.ResetGoDocsCacheForTest()
 	}()
 

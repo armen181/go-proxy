@@ -26,6 +26,11 @@
   // ------------------------------------------------------------------
   // Toasts
   // ------------------------------------------------------------------
+  // errorsCleared is the "Clear errors" mark (RFC3339, '' when none) as the
+  // last stats reply gave it, and the mark before this page's last clear
+  // (null when this page did not clear), which Undo sends back.
+  var errorsCleared = { at: '', previous: null };
+
   function toast(msg, type) {
     var t = type || 'info';
     var el = document.createElement('div');
@@ -98,8 +103,15 @@
         b.className = 'btn ' + (a.variant || '');
         b.textContent = a.label;
         b.addEventListener('click', function () {
-          if (a.onClick && a.onClick() === false) return; // keep open
-          closeModal();
+          var done = a.onClick && a.onClick();
+          if (done === false) return; // keep open
+          if (!done || !done.then) { closeModal(); return; }
+          // The button waits for the answer: a second click would do it twice.
+          b.disabled = true;
+          done.then(function (ok) {
+            b.disabled = false;
+            if (ok !== false) closeModal();
+          }, function () { b.disabled = false; });
         });
         footer.appendChild(b);
       });
@@ -149,6 +161,7 @@
       holder.appendChild(p);
       openModal(opts.title || 'Confirm', holder, {
         dismissible: true,
+        onClose: function () { resolve(false); }, // Escape, x: no (after a button this does nothing)
         actions: [
           { label: 'Cancel', onClick: function () { resolve(false); } },
           {
@@ -168,6 +181,7 @@
 
   // Register a view: name, title, render(data) → sets innerHTML of #view.
   function registerView(name, render) { views[name] = render; }
+  var liveViews = {}; // see ui.onLive
 
   var CURRENT_VIEW = null;
   // The pages behind the phone tab bar's "More" tab (the rest of the drawer).
@@ -276,7 +290,11 @@
         dot.className = 'status-dot status-green';
         text.textContent = 'Proxy running :' + (d.settings && d.settings.proxyPort || 4880);
       }
-      versionEl.textContent = 'goproxyd ' + (d.version || '');
+      if (!about.asked) { // once per page, for the note about a newer version
+        about.asked = true;
+        about.load().then(updateTopbar, function () {});
+      }
+      versionEl.textContent = 'goproxyd ' + (d.version || '') + (about.newest ? ' \u00b7 ' + about.newest + ' available' : '');
     } else {
       dot.className = 'status-dot status-red';
       text.textContent = 'Core unreachable';
@@ -342,8 +360,16 @@
   // ------------------------------------------------------------------
   // Login / logout flow
   // ------------------------------------------------------------------
-  function showLogin() {
+  // note says why the login is needed, in place of the usual line.
+  function showLogin(note) {
     termDispose();
+    // A page that reads again and again would get a 401 each time, and that
+    // leads back here: the password would be emptied while it is typed.
+    stopStatsRefresh();
+    stopSessionsRefresh();
+    stopDashTimer();
+    stopMachinesTimer();
+    $('.login-sub').textContent = note || 'Sign in with your username and password';
     appShell.hidden = true;
     loginScreen.hidden = false;
     // Brand glyphs: the login clock and the rail logo are plain <span>s that
@@ -363,11 +389,63 @@
     uname.focus();
   }
 
+  // Notification bell: last 50 notification entries from
+  // GET /api/events/history, updated live by the notification SSE event.
+  var notifItems = [];
+  function notifSeenMs() {
+    try { return Number(localStorage.getItem('goproxy.notif.seen')) || 0; } catch (e) { return 0; }
+  }
+  function renderNotifBadge() {
+    var badge = $('#notif-badge');
+    if (!badge) return;
+    var seen = notifSeenMs();
+    var n = 0;
+    notifItems.forEach(function (e) {
+      var t = Date.parse(e.time || '');
+      if (isFinite(t) && t > seen) n++;
+    });
+    if (n > 0) { badge.hidden = false; badge.textContent = n > 99 ? '99+' : String(n); }
+    else badge.hidden = true;
+  }
+  function fetchNotifications() {
+    if (!api.getSession()) return Promise.resolve();
+    return api.get('/api/events/history', { query: { limit: 50 }, quiet: true }).then(function (r) {
+      notifItems = (r && r.events) || [];
+      renderNotifBadge();
+    }).catch(function () {});
+  }
+  function openNotifications() {
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+    openModal('Notifications', holder, { width: '560px' });
+    fetchNotifications().then(function () {
+      if (!notifItems.length) {
+        holder.innerHTML = '<div class="dlg-empty">No notifications yet. Here you see when no account can serve, a key is rejected, a session waits long, a request fails, or a Remote PC needs you.</div>';
+        return;
+      }
+      holder.innerHTML = notifItems.map(function (e) {
+        var t = e.time ? agoText(e.time) : '';
+        return '<div class="notif-row"><div><span class="notif-title">' + escapeHtml(e.title || e.type || 'Notification') + '</span>' +
+          '<span class="notif-meta">' + escapeHtml(t) + '</span></div>' +
+          (e.message ? '<div class="notif-msg">' + escapeHtml(e.message) + '</div>' : '') + '</div>';
+      }).join('');
+      try { localStorage.setItem('goproxy.notif.seen', String(Date.now())); } catch (e2) {}
+      renderNotifBadge();
+    }).catch(function () { holder.innerHTML = '<div class="dlg-empty">Could not load notifications.</div>'; });
+  }
+  state.onNotification = function (ev) {
+    if (!ev) return;
+    notifItems.unshift({ time: ev.time || new Date().toISOString(), type: ev.type, title: ev.title || 'Notification', message: ev.message || '', severity: ev.severity });
+    notifItems = notifItems.slice(0, 50);
+    renderNotifBadge();
+  };
+
   function showApp() {
     loginScreen.hidden = true;
     appShell.hidden = false;
     renderView(true); // initial paint: animate in once
     updateTopbar();
+    fetchNotifications();
   }
 
   function doLogout() {
@@ -388,6 +466,7 @@
 
   // 401 from any API call: session expired/invalid.
   function onUnauthorized() {
+    if (!api.getSession()) return; // the login is shown already
     api.clearSession();
     state.disconnect();
     state.data = null;
@@ -426,6 +505,37 @@
     root.style.setProperty('--kb', Math.round(kb) + 'px');
     var shell = $('#app-shell');
     if (shell) shell.classList.toggle('kbd-open', kb > 120 && isTextField(document.activeElement));
+  }
+
+  // ------------------------------------------------------------------
+  // Theme: system preference by default, with a Light/Dark/System toggle in
+  // Settings (localStorage key goproxy.theme).
+  // ------------------------------------------------------------------
+  function applyTheme() {
+    var pref = 'system';
+    try { pref = localStorage.getItem('goproxy.theme') || 'system'; } catch (e) {}
+    if (pref !== 'light' && pref !== 'dark') pref = 'system';
+    var dark = pref === 'dark';
+    if (pref === 'system' && window.matchMedia) {
+      dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    }
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', dark ? '#0B1220' : '#1565C0');
+    var sel = document.getElementById('set-theme');
+    if (sel && sel.value !== pref) sel.value = pref;
+    return pref;
+  }
+  applyTheme();
+  if (window.matchMedia) {
+    var themeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    var onSystemTheme = function () {
+      var pref = 'system';
+      try { pref = localStorage.getItem('goproxy.theme') || 'system'; } catch (e) {}
+      if (pref === 'system') applyTheme();
+    };
+    if (themeQuery.addEventListener) themeQuery.addEventListener('change', onSystemTheme);
+    else if (themeQuery.addListener) themeQuery.addListener(onSystemTheme);
   }
 
   // ------------------------------------------------------------------
@@ -518,9 +628,19 @@
       }).catch(function (err2) {
         var msg = 'Invalid username or password.';
         var data = err2 && err2.data;
-        if (err2 && err2.status === 429) {
+        if (!err2 || !err2.status) {
+          msg = 'Cannot reach GoProxy. Is the daemon running?';
+        } else if (err2.status === 429) {
           var retry = (data && data.error && data.error.retryAfterSecs) || 600;
           msg = 'Too many failed attempts. Try again in ' + fmtLockout(retry) + '.';
+        } else if (err2.status === 403) {
+          msg = 'Login refused: this page is not allowed to sign in to GoProxy (origin not allowed).';
+        } else if (err2.status === 421) {
+          msg = 'Login refused: this address is not allowed to reach GoProxy (host not allowed).';
+        } else if (err2.status === 400) {
+          msg = 'Login failed: GoProxy could not read the login request.';
+        } else if (err2.status >= 500) {
+          msg = 'Login failed: GoProxy returned a server error (' + err2.status + ').';
         }
         err.textContent = msg;
         err.hidden = false;
@@ -529,6 +649,10 @@
         btn.disabled = false;
       });
     });
+
+    // --- notification bell (topbar) ---
+    var bellBtn = $('#notif-bell');
+    if (bellBtn) bellBtn.addEventListener('click', openNotifications);
 
     // --- re-check button (topbar) ---
     $('#recheck-btn').addEventListener('click', function () {
@@ -575,20 +699,27 @@
         (ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT') ||
         (ae.tagName === 'INPUT' && ae.type !== 'checkbox' && ae.type !== 'radio')
       )) return;
-      renderView(false);
+      if (CURRENT_VIEW === 'machines' && $('#mach-page', viewEl)) {
+        refreshMachinePage(machineIdFromHash(), true); // keeps what is typed and opened
+      } else if (CURRENT_VIEW === 'settings') {
+        if (!settingsUnsaved()) redrawSettings();
+      } else {
+        renderView(false);
+      }
+    });
+    ['input', 'change'].forEach(function (type) {
+      viewEl.addEventListener(type, function (e) { markUnsaved(e.target, true); }, true);
     });
 
     // patchCurrentView applies an in-place update for the active view. Views
-    // without live content (routing, settings, models) are simply skipped —
-    // their data is unaffected by request/quota/account events. Returns true
-    // when a patch was applied.
+    // without live content (settings) are skipped.
     function patchCurrentView() {
       switch (CURRENT_VIEW) {
         case 'dashboard': return patchDashboard(state.data);
         case 'accounts': return patchAccounts(state.data);
         case 'statistics': return patchStatistics();
         case 'sessions': return patchSessions(false);
-        default: return false;
+        default: if (liveViews[CURRENT_VIEW]) liveViews[CURRENT_VIEW]();
       }
     }
 
@@ -636,7 +767,11 @@
       '<div class="field"><label class="field-label">New password</label><input type="password" id="force-new" class="field-input" placeholder="At least 12 characters, not \'admin\'" autocomplete="new-password"></div>' +
       '<div class="field"><label class="field-label">Confirm new password</label><input type="password" id="force-confirm" class="field-input" placeholder="Repeat new password" autocomplete="new-password"></div>' +
       '<div class="field-error" id="force-error" hidden></div>';
-    var m = openModal('Change password', holder, { dismissible: false, width: '420px' });
+    var given = function () {};
+    var m = openModal('Change password', holder, {
+      dismissible: false, width: '420px',
+      onClose: function () { forceChangeOpen = false; given(); }
+    });
     var errEl = $('#force-error', holder);
     function submitForceChange() {
       var np = $('#force-new', holder).value;
@@ -649,7 +784,6 @@
       if (np !== cp) { errEl.textContent = 'Passwords do not match.'; errEl.hidden = false; return Promise.resolve(false); }
       return api.post('/api/auth/change-password', { currentPassword: curPw, newPassword: np }).then(function () {
         m.close();
-        forceChangeOpen = false;
         localStorage.setItem('goproxy.user', username);
         $('#login-password').value = '';
         return state.refresh().then(function () { state.connect(); showApp(); toast('Password changed', 'success'); });
@@ -670,7 +804,8 @@
     footer.appendChild(btn);
     // Allow Enter to submit.
     holder.addEventListener('keydown', function (e) { if (e.key === 'Enter') submitForceChange(); });
-    return new Promise(function () {}); // block login chain — modal owns the flow
+    // The login waits until the dialog is closed, one way or the other.
+    return new Promise(function (resolve) { given = resolve; });
   }
 
   function fmtLockout(secs) {
@@ -707,6 +842,12 @@
         document.body.removeChild(ta);
       }
     });
+  }
+
+  // copyAndTell copies text and says how it went.
+  function copyAndTell(text, done) {
+    copyText(text).then(function () { toast(done || 'Copied', 'success'); },
+      function () { toast('Copy failed. Mark the text and copy it by hand.', 'error'); });
   }
 
   // --- Phase 3 stub views (full renderers land in later phases) ---
@@ -755,13 +896,24 @@
   // ------------------------------------------------------------------
   // Sessions: opencode sessions of the last 25 hours + "Pause in peak hours"
   // ------------------------------------------------------------------
-  var sessState = { data: null, timer: null, inflight: null, lastFetch: 0, open: {}, edit: null, expanded: {} };
+  var sessState = { data: null, error: '', timer: null, inflight: null, lastFetch: 0, open: {}, edit: null, expanded: {} };
+
+  function sessionsLoadError(e) {
+    if (!e || !e.status) return 'GoProxy is unreachable. Check that the daemon is running.';
+    var d = e.data;
+    if (d && d.error) return typeof d.error === 'string' ? d.error : (d.error.message || 'error');
+    return e.message || ('HTTP ' + e.status);
+  }
 
   function fetchSessions() {
     if (sessState.inflight) return sessState.inflight;
     sessState.inflight = api.get('/api/sessions', { quiet: true }).then(function (d) {
       sessState.data = d;
+      sessState.error = '';
       sessState.lastFetch = Date.now();
+    }).catch(function (e) {
+      sessState.error = sessionsLoadError(e);
+      throw e;
     }).finally(function () { sessState.inflight = null; });
     return sessState.inflight;
   }
@@ -779,7 +931,7 @@
   // patchSessions refreshes the list in place (throttled for live events).
   function patchSessions(force) {
     if (!force && Date.now() - sessState.lastFetch < 3000) return true;
-    fetchSessions().then(paintSessions).catch(function () {});
+    fetchSessions().then(paintSessions).catch(function () { paintSessions(true); });
     return true;
   }
 
@@ -787,17 +939,26 @@
     var el = $('#sess-body', viewEl);
     if (!el || CURRENT_VIEW !== 'sessions') return;
     if (sessState.edit && !force) return; // an hours editor is open
-    var html = sessionsBodyHTML(sessState.data);
+    var html = sessionsContentHTML();
     if (el._fp !== html) { el._fp = html; el.innerHTML = html; }
+  }
+
+  function sessionsContentHTML() {
+    if (sessState.data) return sessionsBodyHTML(sessState.data);
+    if (sessState.error) {
+      return '<div class="error-state"><div class="error-icon">' + icon('alert', 26) + '</div>' +
+        '<h3>Could not load sessions</h3><p>' + escapeHtml(sessState.error) + '</p>' +
+        '<button class="btn btn-secondary btn-sm" data-action="sess-retry">Retry</button></div>';
+    }
+    return '<div class="empty-state"><div class="empty-icon">' + icon('clock', 28) + '</div><h3>Loading sessions\u2026</h3></div>';
   }
 
   function renderSessionsView() {
     viewEl.innerHTML = '<div class="view-header"><div><h2>Sessions</h2>' +
       '<p class="view-sub">opencode sessions that used GoProxy in the last 25 hours</p></div></div>' +
-      '<div id="sess-body">' + (sessState.data ? sessionsBodyHTML(sessState.data) :
-        '<div class="empty-state"><div class="empty-icon">' + icon('clock', 28) + '</div><h3>Loading sessions…</h3></div>') + '</div>';
+      '<div id="sess-body">' + sessionsContentHTML() + '</div>';
     startSessionsRefresh();
-    fetchSessions().then(paintSessions).catch(function () {});
+    fetchSessions().then(paintSessions).catch(function () { paintSessions(true); });
   }
 
   function timeAgo(iso) {
@@ -1057,6 +1218,16 @@
   });
 
   document.addEventListener('click', function (e) {
+    var el = e.target.closest && e.target.closest('[data-action="sess-retry"]');
+    if (!el) return;
+    e.preventDefault();
+    el.disabled = true;
+    sessState.error = '';
+    el.textContent = 'Retrying\u2026';
+    fetchSessions().then(function () { paintSessions(true); }).catch(function () { paintSessions(true); });
+  });
+
+  document.addEventListener('click', function (e) {
     var el = e.target.closest && e.target.closest('[data-action="sess-resume"],[data-action="sess-subs"]');
     if (!el) return;
     e.preventDefault();
@@ -1251,17 +1422,17 @@
   function renderDashboard(d) {
     var accounts0 = (d && d.accounts) || [];
     var preferred = (d && d.routing && d.routing.preferred) || '';
-    var prefOptions = '<option value="">Auto (health + order)</option>' +
+    var prefOptions = '<option value="">Use first: automatic</option>' +
       accounts0.map(function (a) {
         return '<option value="' + escapeHtml(a.id) + '"' +
           (a.id === preferred ? ' selected' : '') + '>' +
-          escapeHtml(a.name) + ' [' + escapeHtml(a.provider || 'opencode') + ']</option>';
+          'Use first: ' + escapeHtml(a.name) + '</option>';
       }).join('');
     var html = '<div class="view-header">' +
       '<div><h2>Dashboard</h2>' +
       '<p class="view-sub">Live quota overview for your provider accounts</p></div>' +
       '<div class="view-actions dash-actions">' +
-      '<select class="field-select dash-pref" id="dash-preferred" title="Preferred account for un-pinned models">' + prefOptions + '</select>' +
+      '<select class="field-select dash-pref" id="dash-preferred" aria-label="Account to use first" title="Goes before all others, for every model without an exception">' + prefOptions + '</select>' +
       '<button class="btn btn-secondary dash-recheck" id="dash-recheck"><span>' + icon('refresh', 15) + '</span> Re-check</button>' +
       '</div></div>' +
       '<div id="dash-warnings">' + warningsBannerInner(d) + '</div>';
@@ -1275,13 +1446,18 @@
     html += '<div id="cg-banner">' + cacheGuardBannerInner(d) + '</div>';
     html += '<div id="sess-summary">' + sessionsSummaryHTML(d) + '</div>';
     html += '<div class="today-strip" id="dash-today">' + todayStripInner(dashToday.data) + '</div>';
+    html += '<div id="dash-active" class="active-panel"></div>';
 
     var accounts = (d && d.accounts) || [];
     if (!accounts.length && !((d && d.groups) || []).length) {
       return html + '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
         '<h3>No providers yet</h3>' +
-        '<p>Add your first OpenCode Go or Command Code key, or a provider group, in the Accounts tab.</p></div>';
+        '<p>Add your first OpenCode Go or Command Code key, or a provider group, in the Accounts tab. Or bring back a GoProxy you had before.</p>' +
+        '<div class="empty-actions"><a class="btn btn-primary" href="#/accounts">Add an account</a>' + RESTORE_BUTTON + '</div></div>';
     }
+
+    html += '<div class="health-total" id="dash-health">' + healthLineHTML(d && d.health5m, 'All providers') + '</div>' +
+      '<div class="health-total" id="dash-forecast">' + poolForecastHTML(d) + '</div>';
 
     // Provider group cards: aggregate quota across member accounts.
     var groups = (d && d.groups) || [];
@@ -1350,45 +1526,18 @@
       nextHTML + ' <a class="routing-link" href="#/routing">Open Routing \u2192</a>';
   }
 
-  // nextAccountFor estimates which account serves the next un-pinned request,
-  // mirroring the router's flat order: the preferred account first, then the
-  // global order. Strict pass = healthy and under the switch threshold; the
-  // fallback pass accepts an over-threshold account that is not hard-limited.
-  // Returns null when it cannot be known from the state.
+  // nextAccountFor says which account serves the next request for a model
+  // without an exception, as the router told the server.
   function nextAccountFor(d) {
     var r = d && d.routing;
     if (!r) return null;
-    if (r.paused) return { name: '', note: 'routing is paused, requests are refused' };
-    var groups = (d.groups || []).filter(function (g) { return g.enabled && !g.paused; });
-    if (groups.length) return { name: '', note: 'depends on the model (provider groups decide)' };
-    var accs = d.accounts || [];
-    var byId = {};
-    accs.forEach(function (a) { byId[a.id] = a; });
-    var chain = [];
-    var seen = {};
-    var push = function (id) { if (byId[id] && !seen[id]) { seen[id] = true; chain.push(byId[id]); } };
-    if (r.preferred) push(r.preferred);
-    (r.order || []).forEach(push);
-    accs.forEach(function (a) { push(a.id); });
-    var hardOff = function (a) {
-      if (!a.enabled || a.invalid || a.noApiAccess) return true;
-      if (a.cooldownUntil && Date.parse(a.cooldownUntil) > Date.now()) return true;
-      return false;
-    };
-    var pick = null, soft = false;
-    for (var i = 0; i < chain.length && !pick; i++) {
-      var a = chain[i];
-      if (hardOff(a) || a.state === 'rate-limited') continue;
-      if (a.quotaAdvisory || a.state === 'ok' || a.state === 'unknown' || !a.state) pick = a;
+    if (r.next) {
+      if (!r.next.accountId) return { name: '', note: r.next.note || '', dependsOnModel: r.next.dependsOnModel };
+      var prov = r.next.provider === 'commandcode' ? 'Command Code' : (r.next.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go');
+      return { name: r.next.accountName || r.next.accountId, provider: prov,
+        note: r.next.bestEffort ? '(over the switch threshold)' : '' };
     }
-    if (!pick) {
-      for (var j = 0; j < chain.length && !pick; j++) {
-        if (!hardOff(chain[j]) && chain[j].state !== 'rate-limited') { pick = chain[j]; soft = true; }
-      }
-    }
-    if (!pick) return { name: '', note: 'no account can serve right now (all out of quota or benched)' };
-    var prov = pick.provider === 'commandcode' ? 'Command Code' : (pick.provider === 'open-design' ? 'Open-Design' : 'OpenCode Go');
-    return { name: pick.name, provider: prov, note: soft ? '(over the switch threshold)' : '' };
+    return null;
   }
 
   // liveRow renders one request line. The first row is the newest — it gets
@@ -1415,6 +1564,8 @@
     if (r.estimatedCost) {
       bits.push('<span class="live-cost">' + escapeHtml(FMT.money(r.estimatedCost)) + '</span>');
     }
+    var speed = FMT.reply(r);
+    if (speed) bits.push('<span class="live-speed" title="Output tokens per second from the first to the last token, and the wait for the first token. A dash: not measured (no streaming, or a very short answer).">' + escapeHtml(speed) + '</span>');
     if (r.replayId) bits.push('<span class="badge badge-teal">replay</span>');
     if (bits.length) line += '<span class="live-meta">' + bits.join(' ') + '</span>';
     if (r.error) line += '<div class="live-err">' + escapeHtml(r.error) + '</div>';
@@ -1443,20 +1594,6 @@
     return (a && a.name) ? a.name : r.accountId;
   }
 
-  // openRequestLog opens the request log modal with the last 50 records.
-  function openRequestLog() {
-    var reqs = ((state.data && state.data.requests) || []).slice(0, 50);
-    var holder = document.createElement('div');
-    if (!reqs.length) {
-      holder.innerHTML = '<div class="dlg-empty">No requests yet \u2014 proxied traffic will stream here.</div>';
-    } else {
-      reqs.forEach(function (r) {
-        holder.appendChild(requestLogRow(r));
-      });
-    }
-    openModal('Request log', holder, { width: '640px' });
-  }
-
   // requestLogRow builds one dialog row (DOM element so the Replay button
   // can be wired after render).
   function requestLogRow(r) {
@@ -1481,6 +1618,10 @@
       if (r.tokens.cached) tokTxt += ' \u00b7 ' + FMT.compact(r.tokens.cached) + ' cached';
       meta.push(tokTxt);
     }
+    if (Number(r.status) >= 200 && Number(r.status) < 400) {
+      meta.push('speed ' + FMT.speed(r.speedTps));
+      if (FMT.firstToken(r)) meta.push('first token ' + FMT.firstToken(r));
+    }
     if (r.estimatedCost) meta.push(FMT.money(r.estimatedCost));
     if (r.imagesShrunk) {
       meta.push('Screenshots: ' + r.imagesShrunk + ' shrunk, ' + ((r.imageBytesSaved || 0) / 1e6).toFixed(1) + ' MB saved');
@@ -1489,6 +1630,18 @@
     if (r.error) html += '<div class="dlg-err">' + escapeHtml(r.error) + '</div>';
     row.innerHTML = html;
 
+    if (r.sessionId) {
+      var tl = document.createElement('button');
+      tl.className = 'btn btn-ghost btn-sm replay-btn';
+      tl.innerHTML = icon('clock', 13) + ' Timeline';
+      tl.addEventListener('click', function () { openSessionTimeline(r.sessionId); });
+      row.appendChild(tl);
+    }
+    var det = document.createElement('button');
+    det.className = 'btn btn-ghost btn-sm replay-btn';
+    det.innerHTML = icon('search', 13) + ' Details';
+    det.addEventListener('click', function () { openRequestDetails(r); });
+    row.appendChild(det);
     if (r.id && state.data && state.data.settings && state.data.settings.captureResponses) {
       var ib = document.createElement('button');
       ib.className = 'btn btn-ghost btn-sm replay-btn';
@@ -1513,6 +1666,63 @@
       row.appendChild(btn);
     }
     return row;
+  }
+
+  // requestReportText builds the copyable drill-down report for one request:
+  // phases (pause, upload/first token, generation), guard cut and each
+  // upstream attempt with its response ids.
+  function requestReportText(r) {
+    var lines = [];
+    lines.push('GoProxy request report');
+    lines.push('time: ' + (r.time || ''));
+    lines.push('status: ' + (r.status || ''));
+    lines.push('model: ' + (r.model || ''));
+    if (r.provider) lines.push('provider: ' + r.provider);
+    if (r.accountId) lines.push('account: ' + r.accountId);
+    if (r.sessionId) lines.push('session: ' + r.sessionId);
+    if (r.userId) lines.push('user: ' + (r.userName || r.userId));
+    lines.push('latencyMs: ' + (r.latencyMs || 0));
+    lines.push('pausedMs: ' + (r.pausedMs || 0));
+    lines.push('firstTokenMs: ' + (r.firstTokenMs || 0));
+    lines.push('phases: pause=' + (r.pausedMs || 0) + 'ms, upload/prefill=' +
+      Math.max(0, (Number(r.firstTokenMs) || 0) - (Number(r.pausedMs) || 0)) + 'ms, generation=' + (r.generationMs || 0) + 'ms');
+    lines.push('speed: ' + FMT.speed(r.speedTps));
+    if (r.tokens && r.tokens.reported) {
+      lines.push('tokens: input=' + (r.tokens.input || 0) + ', cached=' + (r.tokens.cached || 0) +
+        ', output=' + (r.tokens.output || 0) + ', cacheWrite=' + (r.tokens.cacheWrite || 0));
+    }
+    if (r.estimatedCost) lines.push('estimatedCostUSD: ' + r.estimatedCost);
+    if (r.contextGuard) {
+      var g = r.contextGuard;
+      lines.push('contextGuard: ' + (g.overflow ? 'overflow ' : 'cut ') +
+        (g.estBefore || '?') + ' -> ' + (g.estAfter || '?') + ' tokens (limit ' + (g.limit || '?') +
+        ', budget ' + (g.budget || '?') + ', dropped ' + (g.droppedMsgs || 0) + ' msgs/' + (g.droppedUnits || 0) +
+        ' units' + (g.retried ? ', retried after upstream 400' : '') + ')');
+    }
+    var tries = r.tries || [];
+    if (tries.length) {
+      lines.push('tries (' + tries.length + '):');
+      tries.forEach(function (t, i) {
+        lines.push('  ' + (i + 1) + '. account=' + (t.accountId || '?') + (t.provider ? ' (' + t.provider + ')' : '') +
+          ' status=' + (t.status || 0) + ' duration=' + (t.durationMs || 0) + 'ms' +
+          (t.requestId ? ' ids=' + t.requestId : '') + (t.error ? ' error=' + t.error : ''));
+      });
+    }
+    if (r.error) lines.push('error: ' + r.error);
+    return lines.join('\n');
+  }
+
+  function openRequestDetails(r) {
+    var report = requestReportText(r);
+    var holder = document.createElement('div');
+    holder.innerHTML = '<div class="inspect-pane"><div class="inspect-head">Request drill-down' +
+      ' <button class="btn btn-secondary btn-sm" id="report-copy">' + icon('copy', 12) + ' Copy report for Open-Design</button></div>' +
+      '<pre class="inspect-pre">' + escapeHtml(report) + '</pre></div>';
+    openModal('Request details \u00b7 ' + (r && r.model ? state.bareModel(r.model) : 'request'), holder, { width: '640px' });
+    var btn = $('#report-copy', holder);
+    if (btn) btn.addEventListener('click', function () {
+      copyAndTell(report, 'Report copied');
+    });
   }
 
   // prettyJSON formats a JSON string (or raw text) for display; returns the
@@ -1556,7 +1766,9 @@
         '</div>';
       if (okResp) {
         var respText = '';
-        try { respText = atob(resp.body); } catch (e) { respText = String(resp.body); }
+        try {
+          respText = new TextDecoder().decode(Uint8Array.from(atob(resp.body), function (c) { return c.charCodeAt(0); }));
+        } catch (e) { respText = String(resp.body); }
         paneResp += '<pre class="inspect-pre">' + escapeHtml(prettyJSON(respText)) + '</pre>';
       } else {
         paneResp += '<div class="dlg-empty">Response not captured (enable "Capture responses (Inspect)")</div>';
@@ -1569,7 +1781,7 @@
         btn.addEventListener('click', function () {
           var pre = btn.closest('.inspect-pane').querySelector('.inspect-pre');
           if (pre) {
-            navigator.clipboard.writeText(pre.textContent).then(function () { toast('Copied', 'success'); });
+            copyAndTell(pre.textContent);
           }
         });
       });
@@ -1609,12 +1821,51 @@
   // six parts in the same order (head, key, bench, plan, tracked, bars), so
   // the cards of a row share their track heights through subgrid. An empty
   // part stays in place with no text and is hidden from screen readers.
+  // Health levels: the dot colour and what it means (last 5 minutes).
+  var HEALTH_TITLES = {
+    green: 'Healthy: requests go through, failures under 20 %, first token under 30 s',
+    amber: 'Degraded: 20 % to 50 % failed, or the first token takes 30 s or more',
+    red: 'Failing: more than half of the requests failed',
+    none: 'No requests in the last 5 minutes'
+  };
+
+  // healthLineHTML renders the last-5-minutes health (from /api/state
+  // health5m): requests, failed, average speed, average first token, and a
+  // coloured dot. prefix names the scope on the total line.
+  function healthLineHTML(h, prefix) {
+    var lvl = (h && h.level) || 'none';
+    var lead = prefix ? prefix + ' \u00b7 ' : '';
+    var text;
+    if (!h || !h.requests) {
+      text = lead + 'no requests in the last 5 minutes';
+    } else {
+      // Speed and first token only when a request had them (a short or failed
+      // answer has no meaningful speed).
+      var parts = ['last 5 min', h.requests + (h.requests === 1 ? ' request' : ' requests'), (h.failed || 0) + ' failed'];
+      if (h.speedSamples > 0) parts.push(FMT.speed(h.speedTps));
+      if (h.firstTokenSamples > 0) parts.push(FMT.latency(h.firstTokenMs) + ' first token');
+      text = lead + parts.join(' \u00b7 ');
+    }
+    return '<div class="health-line health-' + lvl + '" title="' + escapeHtml(HEALTH_TITLES[lvl] || '') + '">' +
+      '<span class="health-dot" aria-hidden="true"></span><span class="health-text">' + escapeHtml(text) + '</span></div>';
+  }
+
+  // poolForecastHTML is the dashboard's line about the whole pool.
+  function poolForecastHTML(d) {
+    var text = FMT.poolOut(d && d.quotaForecast, d && d.accounts);
+    return !text ? '' : '<div class="health-line health-amber" title="From the current pace of every account, its resets and its bench">' +
+      '<span class="health-dot" aria-hidden="true"></span><span class="health-text">' + escapeHtml(text) + '</span></div>';
+  }
+
   function accountSlot(cls, inner) {
     return '<div class="account-slot ' + cls + '"' + (inner ? '' : ' aria-hidden="true"') + '>' +
       (inner || '') + '</div>';
   }
 
-  function accountCard(a, d) {
+  // accountCard renders one account card. With healthOff the health slot is
+  // left empty: the live patch fingerprints the card without it, and updates
+  // the health line in place (patchAccountHealth), so the card is not redrawn.
+  function accountCard(a, d, healthOff) {
     var cls = 'account-card';
     var stateName = accountStatus(a);
     if (stateName === 'rate-limited' || stateName === 'benched' || stateName === 'invalid key' || stateName === 'no api access') cls += ' card-red';
@@ -1633,6 +1884,7 @@
     html += ' <span class="badge ' + providerCls + '">' + escapeHtml(providerLabel) + '</span>' + (vpnBadge ? ' ' + vpnBadge : '') + '</div>';
     html += '<span class="badge ' + statusBadgeCls(stateName) + '">' + escapeHtml(stateName) + '</span></div>';
     html += '<div class="account-key">' + escapeHtml(a.keyMasked || '') + '</div>';
+    html += accountSlot('account-health', healthOff ? '' : healthLineHTML(a.health5m));
     html += accountSlot('account-bench', benchLine(a));
     html += accountSlot('account-plan', controlPlanLine(a));
     html += accountSlot('account-tracked', localUsageLine(a));
@@ -1652,6 +1904,17 @@
   // Open-Design control windows, else $ of the allowance), resetsAt, and
   // known=false when the account has no reading yet.
   function accountWindows(a) {
+    if (a.windows && a.windows.length) {
+      return a.windows.map(function (w) {
+        return {
+          name: w.name, label: w.label, unit: w.unit, percent: w.percent,
+          used: w.used, limit: w.limit, resetsAt: w.resetsAt || '',
+          known: !!w.known, status: w.status, fullAt: w.fullAt || '',
+          ratePerHour: w.ratePerHour || 0,
+          gpCredits: w.goproxyCredits || 0, gpList: w.goproxyListUsd || 0
+        };
+      });
+    }
     var names = (a.provider === 'open-design') ? ['rolling', 'weekly'] : ['rolling', 'weekly', 'monthly'];
     var ctl = (a.quota && a.quota.control && a.quota.control.windows) || [];
     return names.map(function (name) {
@@ -1702,20 +1965,36 @@
           escapeHtml(w.label) + '</span><span class="win-val">no reading yet</span></div></div>';
       }
       var pct = Math.max(0, Math.min(100, w.percent));
-      var val;
-      if (w.unit === 'credits') val = FMT.compact(w.used) + ' / ' + FMT.compact(w.limit) + ' credits';
-      else if (w.unit === 'percent') val = Math.round(pct) + '%';
-      else val = usd(w.used) + ' / ' + usd(w.limit);
+      // The main number is the percent used. Dollar windows add the amount as
+      // small grey text; the exact numbers (credits or dollars) are in the
+      // bar's tooltip.
+      var val = Math.round(pct) + ' %';
+      var amt = '';
+      var exact = Math.round(pct) + ' %';
+      if (w.unit === 'credits') {
+        exact = FMT.compact(w.used) + ' of ' + FMT.compact(w.limit) + ' credits (' + Math.round(pct) + ' %)';
+      } else if (w.unit !== 'percent') {
+        amt = ' <span class="win-amt">\u00b7 ' + escapeHtml(usd(w.used) + ' of ' + usd(w.limit)) + '</span>';
+        exact = usd(w.used) + ' of ' + usd(w.limit) + ' (' + Math.round(pct) + ' %)';
+      }
       var lvl = FMT.quotaLevel(pct, w.status);
       var reset = '';
       if (hasResetAt(w.resetsAt)) {
         reset = '<span class="win-reset" data-reset-at="' + escapeHtml(w.resetsAt) + '" title="' +
           escapeHtml(new Date(w.resetsAt).toLocaleString()) + '">' + escapeHtml(FMT.countdown(w.resetsAt)) + '</span>';
       }
+      var full = FMT.fullAt(w);
+      if (full) {
+        reset += ' <span class="win-full" title="At this pace the window reaches 100% at ' +
+          escapeHtml(new Date(w.fullAt).toLocaleString()) + '">\u00b7 full ~' + escapeHtml(full) + '</span>';
+      }
       return '<div class="win-row"><div class="win-head"><span class="win-label">' + escapeHtml(w.label) +
-        '</span><span class="win-val">' + escapeHtml(val) + '</span></div>' +
-        '<div class="win-bar"><div class="win-fill win-' + lvl + '" data-percent="' + escapeHtml(String(pct)) + '"></div></div>' +
-        '<div class="win-foot">' + reset + '<span class="win-pct">' + Math.round(pct) + '%</span></div></div>';
+        '</span><span class="win-val">' + escapeHtml(val) + amt + '</span></div>' +
+        '<div class="win-bar" title="' + escapeHtml(exact) + '"><div class="win-fill win-' + lvl + '" data-percent="' + escapeHtml(String(pct)) + '"></div></div>' +
+        '<div class="win-foot">' + reset + '</div>' +
+        (w.gpList > 0 ? '<div class="win-count" title="GoProxy\u2019s own count of the requests it sent in this window: Open-Design\u2019s list price, and the plan credits they use">GoProxy sent ' +
+          escapeHtml(plCredits(w.gpCredits)) + ' credits \u00b7 list price ' + escapeHtml(plMoney(w.gpList)) + '</div>' : '') +
+        '</div>';
     });
     return '<div class="win-list">' + rows.join('') + '</div>';
   }
@@ -1882,9 +2161,9 @@
       api.put('/api/routing', { rules: rules, preferred: v }).then(function () {
         return state.refresh();
       }).then(function () {
-        toast(v ? 'Preferred set' : 'Preferred cleared \u2014 auto', 'success');
+        toast(v ? accountName({ accountId: v }) + ' is used first' : 'Back to your order', 'success');
       }).catch(function (e) {
-        toast('Preferred failed: ' + ((e && e.data && e.data.error) || 'error'), 'error');
+        toast('Not saved: ' + ((e && e.data && e.data.error) || 'error'), 'error');
       });
     });
     var recheck = $('#dash-recheck');
@@ -1893,8 +2172,23 @@
         .then(function () { toast('Quota re-check scheduled', 'success'); })
         .catch(function () { toast('Re-check failed', 'error'); });
     });
+    var activeEl = $('#dash-active');
+    if (activeEl) activeEl.addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-active-action]');
+      if (!btn) return;
+      var id = btn.getAttribute('data-active-id');
+      var action = btn.getAttribute('data-active-action');
+      btn.disabled = true;
+      api.post('/api/requests/active/' + encodeURIComponent(id) + '/' + action, {}).then(function () {
+        toast(action === 'resume' ? 'Resumed' : 'Request cancelled', 'success');
+        fetchActiveRequests(true);
+      }).catch(function (err) {
+        toast((err && err.data && err.data.error) || (action + ' failed'), 'error');
+        btn.disabled = false;
+      });
+    });
     var openLog = $('[data-action="open-log"]');
-    if (openLog) openLog.addEventListener('click', openRequestLog);
+    if (openLog) openLog.addEventListener('click', function () { openRequestLog('Request log'); });
     // Group-card click / "open" → show the member providers popup.
     $$('#view .group-card').forEach(function (card) {
       card.addEventListener('click', function (e) {
@@ -1972,6 +2266,16 @@
       var wh = warningsBannerInner(d);
       if (wb._fp !== wh) { wb._fp = wh; wb.innerHTML = wh; }
     }
+    var dh = $('#dash-health', viewEl);
+    if (dh) {
+      var dhh = healthLineHTML(d && d.health5m, 'All providers');
+      if (dh._fp !== dhh) { dh._fp = dhh; dh.innerHTML = dhh; }
+    }
+    var df = $('#dash-forecast', viewEl);
+    if (df) {
+      var dfh = poolForecastHTML(d);
+      if (df._fp !== dfh) { df._fp = dfh; df.innerHTML = dfh; }
+    }
     var grid = $('.account-grid', viewEl);
     var accs = (d && d.accounts) || [];
     if (!grid) {
@@ -2031,15 +2335,15 @@
       return true;
     }
     ungrouped.forEach(function (a, i) {
-      var html = accountCard(a, d);
       var el = cards[i];
-      if (el._fp === html) return; // unchanged → don't touch the DOM
-      el._fp = html;
+      patchAccountHealth(el, a);
+      var fp = accountCard(a, d, true); // without the health line
+      if (el._fp === fp) return; // unchanged → don't touch the DOM
       var tpl = document.createElement('template');
-      tpl.innerHTML = html.trim();
+      tpl.innerHTML = accountCard(a, d).trim();
       var fresh = tpl.content.firstChild;
       if (!fresh) return;
-      fresh._fp = html;
+      fresh._fp = fp;
       el.replaceWith(fresh);
       $$('.gauge-wrap', fresh).forEach(mountGauge);
       mountBars(fresh);
@@ -2055,7 +2359,17 @@
       }
     }
     patchTodayStrip();
+    patchActivePanel();
+    fetchActiveRequests(true);
     return true;
+  }
+
+  // patchAccountHealth updates the health line of one account card in place.
+  function patchAccountHealth(card, a) {
+    var slot = card && card.querySelector('.account-health');
+    if (!slot) return;
+    var html = healthLineHTML(a.health5m);
+    if (slot._fp !== html) { slot._fp = html; slot.innerHTML = html; }
   }
 
   // patchLiveRows incrementally updates the live feed: new requests are
@@ -2135,14 +2449,22 @@
         '<span class="today-label">' + escapeHtml(label) + '</span>' +
         '<span class="today-val">' + escapeHtml(value) + '</span></a>';
     };
+    // The Failed tile opens the failed requests of the last 24 h (with Clear
+    // errors) instead of Statistics.
+    var failedTile = function (label, value, bad) {
+      return '<button type="button" class="today-tile today-btn' + (bad ? ' today-bad' : '') + '" data-dash-failed ' +
+        'title="See the failed requests of the last 24 h and clear them">' +
+        '<span class="today-label">' + escapeHtml(label) + '</span>' +
+        '<span class="today-val">' + escapeHtml(value) + '</span></button>';
+    };
     if (!v) {
-      return tile('Requests', '…') + tile('Tokens', '…') + tile('Failed', '…') +
+      return tile('Requests', '…') + tile('Tokens', '…') + failedTile('Failed', '…', false) +
         tile('Speed', '…') + tile('Est. cost', '…');
     }
-    var speed = (v.speedSamples > 0 && v.speedTps > 0) ? Math.round(v.speedTps) + ' tok/s' : '—';
+    var speed = FMT.speed(v.speedSamples > 0 ? v.speedTps : 0);
     return tile('Requests (24 h)', FMT.compact(v.totalRequests || 0)) +
       tile('Tokens', FMT.compact(v.totalTokens || 0)) +
-      tile('Failed', FMT.compact(v.errorRequests || 0), (v.errorRequests || 0) > 0 ? 'today-bad' : '') +
+      failedTile('Failed' + clearedSince(24), FMT.compact(v.errorRequests || 0), (v.errorRequests || 0) > 0) +
       tile('Speed', speed) +
       tile('Est. cost', FMT.money(v.estimatedCost || 0));
   }
@@ -2161,6 +2483,7 @@
     dashToday.at = Date.now();
     var p = api.get('/api/stats', { query: { hours: 24 }, quiet: true }).then(function (r) {
       dashToday.data = (r && r.stats) || dashToday.data;
+      noteErrorsCleared(r);
       if (CURRENT_VIEW === 'dashboard') patchTodayStrip();
     }).catch(function () { /* keep the last values */ }).then(function () {
       dashToday.inflight = null;
@@ -2171,6 +2494,67 @@
 
   // dashTick refreshes relative times in place and fetches the 24 h stats at
   // most every 15 s.
+  // Now panel: every open request, loaded from GET /api/requests/active and
+  // kept live by request.active SSE events and a 2 s poll while visible.
+  var dashActive = { list: [], at: 0, inflight: null };
+  function activePhaseLine(a) {
+    var t = a.until ? ' until ' + new Date(a.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+    switch (a.phase) {
+      case 'paused_peak': return 'paused for peak hours' + t;
+      case 'quota_wait': return a.detail || ('waiting for quota' + t);
+      case 'uploading': return 'uploading ' + FMT.compact(a.inputTokens || 0) + ' tokens';
+      case 'waiting_first_token': return 'waiting for first token' + (a.expectedFirstTokenMs ? ' (\u2248' + Math.round(a.expectedFirstTokenMs / 1000) + ' s expected)' : '');
+      case 'streaming':
+        return 'streaming' + (a.speedTps ? ' ' + FMT.speed(a.speedTps) : '') +
+          (a.firstTokenMs ? ' \u00b7 first token ' + FMT.firstToken(a) : '');
+      default: return a.phase || 'preparing';
+    }
+  }
+  function activePanelInner(list) {
+    list = list || [];
+    if (!list.length) return '';
+    var rows = list.map(function (a) {
+      var txt = activePhaseLine(a);
+      var who = a.sessionId ? 'session ' + a.sessionId.slice(0, 8) : (a.userName || '');
+      var age = a.time ? Math.max(0, Math.round((Date.now() - new Date(a.time).getTime()) / 1000)) + ' s' : '';
+      var btns = '';
+      if (a.canResume) btns += '<button class="btn btn-secondary btn-sm" data-active-action="resume" data-active-id="' + escapeHtml(a.id) + '">Resume now</button>';
+      if (a.canCancel) btns += '<button class="btn btn-ghost btn-sm" data-active-action="cancel" data-active-id="' + escapeHtml(a.id) + '">Cancel</button>';
+      return '<div class="active-row"><div class="active-main"><strong>' + escapeHtml(a.model || '?') + '</strong>' +
+        '<span class="muted">' + escapeHtml([a.accountId ? 'on ' + accountName(a) : '', txt, who, age].filter(Boolean).join(' \u00b7 ')) + '</span></div>' +
+        '<div class="active-btns">' + btns + '</div></div>';
+    }).join('');
+    return '<div class="card active-card"><div class="active-head">Now \u00b7 ' + list.length + ' open request' + (list.length === 1 ? '' : 's') + '</div>' + rows + '</div>';
+  }
+  function patchActivePanel() {
+    var el = $('#dash-active', viewEl);
+    if (!el) return;
+    var h = activePanelInner(dashActive.list);
+    if (el._fp !== h) { el._fp = h; el.innerHTML = h; }
+  }
+  function updateActiveFromEvent(active) {
+    if (!active) return;
+    var list = dashActive.list.filter(function (a) { return a.id !== active.id; });
+    if (active.phase !== 'done') list.unshift(active);
+    dashActive.list = list;
+    if (CURRENT_VIEW === 'dashboard') patchActivePanel();
+  }
+  state.onActive = function (ev) {
+    updateActiveFromEvent(ev && ev.active);
+    machineWorkChanged(ev && ev.active);
+  };
+  function fetchActiveRequests(force) {
+    if (CURRENT_VIEW !== 'dashboard') return Promise.resolve();
+    if (!force && Date.now() - dashActive.at < 2000) return Promise.resolve();
+    if (dashActive.inflight) return dashActive.inflight;
+    dashActive.at = Date.now();
+    dashActive.inflight = api.get('/api/requests/active', { quiet: true }).then(function (r) {
+      dashActive.list = (r && r.requests) || [];
+      if (CURRENT_VIEW === 'dashboard') patchActivePanel();
+    }).catch(function () {}).then(function () { dashActive.inflight = null; });
+    return dashActive.inflight;
+  }
+
   function dashTick() {
     if (document.hidden || CURRENT_VIEW !== 'dashboard') return;
     $$('.live-ago', viewEl).forEach(function (el) {
@@ -2180,12 +2564,14 @@
       el.textContent = FMT.countdown(el.getAttribute('data-reset-at'));
     });
     if (Date.now() - dashToday.at >= DASH_STATS_EVERY) fetchToday();
+    fetchActiveRequests(false);
   }
 
   function startDashTimer() {
     stopDashTimer();
-    dashTimer = setInterval(dashTick, 5000);
+    dashTimer = setInterval(dashTick, 2000);
     if (Date.now() - dashToday.at >= DASH_STATS_EVERY) fetchToday();
+    fetchActiveRequests(true);
   }
 
   function stopDashTimer() {
@@ -2217,9 +2603,10 @@
   // Remote PCs (#machines and #machines/<id>): Linux and macOS computers
   // GoProxy reaches over SSH. The API is core/internal/admin/machines.go.
   // ------------------------------------------------------------------
-  // mach.lastCheck is the time of the last status check of any kind; the
-  // periodic check (settings.machineCheckSec) counts from it.
-  var mach = { list: null, publicKey: '', timer: null, inflight: false, pageBusy: false, lastCheck: 0,
+  // mach.lastRead is when the open view last read its PCs again; the periodic
+  // read (settings.machineCheckSec) counts from it. mach.stale marks a PC page
+  // with changes that wait to be drawn until the owner stops typing.
+  var mach = { list: null, publicKey: '', timer: null, inflight: false, lastRead: 0, stale: false,
     page: null, job: null, jobTimer: null, revealed: null, usage: null, models: null };
 
   function machineIdFromHash() {
@@ -2255,13 +2642,26 @@
     return [st.os, st.arch, st.osVersion].filter(Boolean).join(' ');
   }
 
-  function machineOpencodeHTML(st) {
+  function machineOpencodeHTML(v) {
+    var st = v.status || {};
     if (!st.online) return '<span class="muted">—</span>';
     if (!st.opencodeVersion) return '<span class="muted">not installed</span>';
     var h = '<span class="mono">' + escapeHtml(st.opencodeVersion) + '</span>';
     if (st.opencodeTooOld) h += ' <span class="badge badge-amber">too old</span>';
     else if (st.opencodeUntested) h += ' <span class="badge badge-amber">untested version</span>';
-    return h;
+    return h + newVersionHTML(v.opencodeUpdate);
+  }
+
+  function machineDSHHTML(v) {
+    var st = v.status || {};
+    if (!st.online) return '<span class="muted">—</span>';
+    if (!st.dshVersion) return '<span class="muted">not installed</span>';
+    return '<span class="mono">' + escapeHtml(st.dshVersion) + '</span>' + newVersionHTML(v.dshUpdate);
+  }
+
+  // newVersionHTML says that a newer version exists ('' = none known).
+  function newVersionHTML(version) {
+    return version ? ' <span class="badge badge-blueGrey">' + escapeHtml(version) + ' available</span>' : '';
   }
 
   function machineCheckedText(st) {
@@ -2295,7 +2695,7 @@
   // ---- list ----
 
   var MACHINE_HEAD = '<div class="machine-head" aria-hidden="true"><span>PC</span><span>Status</span>' +
-    '<span>System</span><span>opencode</span><span>Last checked</span><span></span></div>';
+    '<span>System</span><span>opencode, DSH</span><span>Last checked</span><span></span></div>';
 
   // machineChecksHTML shows the two setup facts under the status badge, once
   // the PC has been checked.
@@ -2347,10 +2747,11 @@
         '<span class="machine-addr">' + escapeHtml(machineAddress(v)) + '</span></div>' +
       '<div class="machine-cell machine-status">' + machineBadgeHTML(v) + machineChecksHTML(st) + err + '</div>' +
       '<div class="machine-cell machine-os"><span class="machine-label">System</span>' + escapeHtml(machineOSText(st)) + '</div>' +
-      '<div class="machine-cell machine-oc"><span class="machine-label">opencode</span>' + machineOpencodeHTML(st) + '</div>' +
+      '<div class="machine-cell machine-oc"><div><span class="machine-prog">opencode</span> ' + machineOpencodeHTML(v) + '</div>' +
+        '<div><span class="machine-prog">DSH</span> ' + machineDSHHTML(v) + '</div></div>' +
       '<div class="machine-cell machine-checked"><span class="machine-label">Last checked</span>' + escapeHtml(machineCheckedText(st)) + '</div>' +
-      '<div class="machine-cell machine-actions"><button class="btn btn-term btn-sm" data-term="' + escapeHtml(v.id) + '"' +
-        (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+      '<div class="machine-cell machine-actions">' + termButtonsHTML(v, 'data-term="' + escapeHtml(v.id) + '"', false) +
+        machOpenDSHHTML(v, 'btn btn-sm') +
         machOpenWebHTML(v, 'btn btn-primary btn-sm') +
         '<button class="btn btn-secondary btn-sm" data-check="' + escapeHtml(v.id) + '"' +
         (needs ? ' disabled title="Confirm this PC first"' : '') + '>Check now</button></div>' +
@@ -2376,13 +2777,20 @@
       btn.addEventListener('click', function (e) {
         e.stopPropagation();
         var v = (mach.list || []).filter(function (x) { return x.id === btn.getAttribute('data-term'); })[0];
-        if (v) termOpen(v);
+        if (v) termOpen(v, (termLast(v) || {}).id);
       });
     });
     $$('[data-check]', viewEl).forEach(function (btn) {
       btn.addEventListener('click', function (e) {
         e.stopPropagation();
         checkNow(btn.getAttribute('data-check'), btn);
+      });
+    });
+    $$('[data-dsh-open]', viewEl).forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var v = (mach.list || []).filter(function (x) { return x.id === btn.getAttribute('data-dsh-open'); })[0];
+        if (v) openDSH(v);
       });
     });
     // The web UI button never opens the PC page (the row click does that).
@@ -2395,13 +2803,109 @@
     var el = $('#mach-body', viewEl);
     if (!el || CURRENT_VIEW !== 'machines' || machineIdFromHash()) return;
     el.innerHTML = machinesListHTML(mach.list || []);
+    $('#mach-update-all', viewEl).hidden = !(mach.list || []).some(function (v) { return v.confirmed; });
     wireMachinesList();
+  }
+
+  // ---- Update everything ----
+
+  // updatePlan says what Update everything does on one PC: a text for each
+  // program, and whether anything is newer (null: the newest is not known).
+  function updatePlan(v) {
+    var st = v.status || {}, newest = mach.newest || {}, lines = [], news = false;
+    if (!st.online) return { lines: ['Offline: left out'], news: false };
+    [['opencode', st.opencodeVersion, v.opencodeUpdate, newest.opencode], ['DSH', st.dshVersion, v.dshUpdate, newest.dsh]].forEach(function (x) {
+      if (!x[1]) return;
+      if (x[0] === 'DSH' && x[2] && x[2] === v.dshSkipVersion) lines.push('DSH stays at ' + x[1] + ': you went back from ' + x[2]);
+      else if (x[2]) { lines.push(x[0] + ' ' + x[1] + ' \u2192 ' + x[2]); news = true; }
+      else if (x[3]) lines.push(x[0] + ' ' + x[1] + ' is the newest');
+      else { lines.push(x[0] + ' ' + x[1] + ' (the newest version is not known yet)'); news = true; }
+    });
+    if (!lines.length) lines.push('Neither opencode nor DSH is installed: left out');
+    return { lines: lines, news: news };
+  }
+
+  // openUpdateAll updates opencode and DSH on every PC that is online, and
+  // shows each PC's progress. Closing the dialog stops nothing.
+  function openUpdateAll() {
+    loadMachines().then(function (list) {
+      list = list.filter(function (v) { return v.confirmed; });
+      var plans = list.map(updatePlan);
+      var any = plans.some(function (p) { return p.news; });
+      var busy = list.some(function (v) { return v.work; });
+      var wrap = document.createElement('div');
+      var timer = null;
+      var dlg = openModal('Update everything', wrap, { onClose: function () { clearInterval(timer); readMachineView(); } });
+      wrap.innerHTML = '<ul class="upd-list">' + list.map(function (v, i) {
+        return '<li><strong>' + escapeHtml(v.name) + '</strong>' + plans[i].lines.map(function (l) { return '<div>' + escapeHtml(l) + '</div>'; }).join('') +
+          (v.work && (v.status || {}).online ? '<div class="upd-busy">Working now: ' + escapeHtml(machineWorkText(v)) + '</div>' : '') + '</li>';
+      }).join('') + '</ul>' +
+        '<p class="setting-note">' + (any ? 'An updated program restarts, and a running answer stops.' + (busy ? ' When idle lets each PC finish first: it starts after 5 minutes without a request.' : '') :
+          'Every PC that is online has the newest versions.') + '</p>' +
+        '<div class="modal-footer"><button class="btn" data-upd="close">' + (any ? 'Cancel' : 'Close') + '</button>' +
+        (any ? '<button class="btn ' + (busy ? 'btn-danger' : 'btn-primary') + '" data-upd="now">' + (busy ? 'Update now' : 'Update') + '</button>' : '') +
+        (any && busy ? '<button class="btn btn-primary" data-upd="idle">When idle</button>' : '') + '</div>';
+      wrap.addEventListener('click', function (e) {
+        var b = e.target.closest('[data-upd]');
+        if (!b) return;
+        var what = b.getAttribute('data-upd');
+        if (what === 'close') { dlg.close(); return; }
+        $$('[data-upd]', wrap).forEach(function (x) { x.disabled = true; });
+        api.post('/api/machines/update-all', { whenIdle: what === 'idle' }).then(function (res) {
+          timer = showUpdateProgress(wrap, res.machines || []);
+        }).catch(function (e) {
+          dlg.close();
+          toast(machineErrText(e, 'Could not start the updates.'), 'error');
+        });
+      });
+    }).catch(function (e) { toast(machineErrText(e, 'Could not load Remote PCs.'), 'error'); });
+  }
+
+  // showUpdateProgress draws one row per PC and reads its job every 2 s until
+  // all have ended. It returns the timer.
+  function showUpdateProgress(wrap, rows) {
+    wrap.innerHTML = '<ul class="upd-list">' + rows.map(function (r) {
+      return '<li><strong>' + escapeHtml(r.name) + '</strong><div class="upd-state" role="status"></div></li>';
+    }).join('') + '</ul><p class="setting-note">You can close this window; the updates go on. Each PC\u2019s page shows its log.</p>' +
+      '<div class="modal-footer"><button class="btn btn-primary" data-upd="close">Close</button></div>';
+    var cells = $$('.upd-state', wrap);
+    function draw(i, html) { if (cells[i].innerHTML !== html) cells[i].innerHTML = html; }
+    function read() {
+      rows.forEach(function (r, i) {
+        if (!r.jobId || r.done) return;
+        api.get(machinePath(r.id, '/jobs/' + encodeURIComponent(r.jobId)), { quiet: true }).then(function (res) {
+          var j = res.job, last = (j.lines || [])[(j.lines || []).length - 1] || 'Starting';
+          r.done = j.done;
+          if (j.done) draw(i, j.ok ? '<span class="badge badge-green">Done</span> ' + escapeHtml(last) : '<span class="badge badge-red">Failed</span> ' + escapeHtml(j.error || last));
+          else if (j.waiting) draw(i, '<span class="badge badge-amber">Waits for an idle PC</span> <button class="btn btn-secondary btn-sm" data-wait="now">Do it now</button> <button class="btn btn-secondary btn-sm" data-wait="cancel">Cancel</button>');
+          else draw(i, '<span class="machine-spin" aria-hidden="true"></span> ' + escapeHtml(last));
+        }).catch(function () {});
+      });
+    }
+    cells.forEach(function (c, i) {
+      var r = rows[i];
+      if (!r.jobId) draw(i, '<span class="badge badge-grey">Left out</span> ' + escapeHtml(r.skipped || ''));
+      c.addEventListener('click', function (e) {
+        var b = e.target.closest('[data-wait]');
+        if (!b) return;
+        b.disabled = true;
+        api.post(machinePath(r.id, '/jobs/' + encodeURIComponent(r.jobId)), { 'do': b.getAttribute('data-wait') }, { quiet: true })
+          .catch(function (e) { jobStartError(e, 'Could not do that.'); }).then(read);
+      });
+    });
+    read();
+    var timer = setInterval(function () {
+      if (rows.every(function (r) { return !r.jobId || r.done; })) { clearInterval(timer); return; }
+      read();
+    }, 2000);
+    return timer;
   }
 
   function loadMachines() {
     return api.get('/api/machines').then(function (res) {
       mach.list = (res && res.machines) || [];
       mach.publicKey = (res && res.publicKey) || '';
+      mach.newest = (res && res.newest) || {};
       return mach.list;
     });
   }
@@ -2421,10 +2925,70 @@
     return loadMachines().then(paintMachinesList).catch(function () {});
   }
 
-  // checkMachine runs one status check. auto marks the periodic re-check,
+  // refreshMachinePage reads the open PC again. redraw says that more than its
+  // status may have changed. While the owner types, only the status parts are
+  // drawn; the rest follows with the next read.
+  function refreshMachinePage(id, redraw) {
+    return api.get(machinePath(id), { quiet: true }).then(function (res) {
+      if (CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id || !mach.page || mach.page.id !== id) return;
+      var m = mach.page.machine, now = res.machine;
+      var moved = jobKey(m) !== jobKey(now);
+      mach.stale = mach.stale || redraw || moved;
+      if (mach.stale && !machineTyping()) {
+        mach.page = { id: id, machine: now, activity: res.activity || [] };
+        paintMachinePage();
+        return;
+      }
+      // The buttons on the page hold this machine object: update it in place.
+      m.status = now.status;
+      m.work = now.work;
+      m.terminals = now.terminals;
+      m.apps = now.apps;
+      m.job = now.job;
+      m.waitingJob = now.waitingJob;
+      paintMachineStatus();
+      if (moved) { adoptJob(m); paintJobPanel(); }
+    }).catch(function () {});
+  }
+
+  // machineTyping is true while a text field or list of the PC page has the focus.
+  function machineTyping() {
+    var ae = document.activeElement;
+    return !!(ae && ae.closest('#mach-page') && (ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA' ||
+      (ae.tagName === 'INPUT' && ae.type !== 'checkbox' && ae.type !== 'radio')));
+  }
+
+  // keepEdits remembers the unsaved fields below root and returns a function
+  // that puts them back after a redraw. Models and the wait for the first
+  // answer keep their own nodes.
+  function keepEdits(root) {
+    function each(fn) {
+      $$('input, textarea', root).forEach(function (f) {
+        if (f.closest('#mach-models, .mach-wait-node')) return;
+        var tick = f.type === 'checkbox' || f.type === 'radio';
+        fn(f, f.id || f.className + '|' + (tick ? f.value : f.name), tick);
+      });
+    }
+    var edits = {}, any = false;
+    each(function (f, key, tick) {
+      if (tick ? f.checked !== f.defaultChecked : f.value !== f.defaultValue) {
+        edits[key] = tick ? f.checked : f.value;
+        any = true;
+      }
+    });
+    return function () {
+      if (!any) return;
+      each(function (f, key, tick) {
+        if (!(key in edits) || (tick ? f.checked : f.value) === edits[key]) return;
+        if (tick) f.checked = edits[key]; else f.value = edits[key];
+        f.dispatchEvent(new Event('change', { bubbles: true })); // what depends on it follows
+      });
+    };
+  }
+
+  // checkMachine runs one status check. auto marks a check nobody asked for,
   // which the API stores without an activity entry; a manual check does add one.
   function checkMachine(id, auto) {
-    mach.lastCheck = Date.now();
     return api.post(machinePath(id, '/check'), auto ? { auto: true } : {}).then(function (res) {
       return (res && res.status) || {};
     });
@@ -2443,17 +3007,23 @@
     });
   }
 
-  // checkAllMachines re-checks every confirmed PC in turn (one at a time).
-  function checkAllMachines() {
-    if (mach.inflight || !mach.list) return;
-    var ids = mach.list.filter(function (v) { return !machineNeedsKey(v); }).map(function (v) { return v.id; });
+  // checkStaleMachines checks, one at a time, the PCs the daemon has no recent
+  // status of (just added, or GoProxy just started). It checks the others
+  // itself, also with no browser open.
+  function checkStaleMachines(list) {
+    var sec = machineCheckSec();
+    if (mach.inflight || sec <= 0) return;
+    var ids = list.filter(function (v) {
+      var at = Date.parse((v.status || {}).checked || '');
+      return !machineNeedsKey(v) && !(Date.now() - at < 2 * sec * 1000);
+    }).map(function (v) { return v.id; });
     if (!ids.length) return;
     mach.inflight = true;
     ids.reduce(function (p, id) {
       return p.then(function () { return checkMachine(id, true).catch(function () {}); });
     }, Promise.resolve()).then(function () {
       mach.inflight = false;
-      return reloadMachineView();
+      return readMachineView();
     });
   }
 
@@ -2465,17 +3035,13 @@
     return (typeof v === 'number' && isFinite(v) && v >= 0) ? v : 60;
   }
 
-  // autoCheckPage re-checks the open PC and updates only its status parts
-  // (paintMachineStatus); the typed text, job log, Models and terminal stay.
-  function autoCheckPage(id) {
-    if (mach.pageBusy) return;
-    mach.pageBusy = true;
-    checkMachine(id, true).then(function (st) {
-      mach.pageBusy = false;
-      if (!mach.page || mach.page.id !== id || CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id) return;
-      mach.page.machine.status = st;
-      paintMachineStatus();
-    }).catch(function () { mach.pageBusy = false; });
+  // readMachineView reads the open list or PC again, without checking a PC.
+  function readMachineView() {
+    if (CURRENT_VIEW !== 'machines') return Promise.resolve();
+    mach.lastRead = Date.now();
+    var id = machineIdFromHash();
+    if (id) return refreshMachinePage(id, false);
+    return loadMachines().then(paintMachinesList).catch(function () {});
   }
 
   function stopMachinesTimer() {
@@ -2483,9 +3049,9 @@
   }
 
   // One 1 s ticker runs while a Remote PCs view is open (the list or a PC
-  // page). It checks when the settings interval has passed since the last
-  // check, and never while the tab is hidden, so a changed interval applies
-  // without a reload. Leaving the view stops it (renderView).
+  // page). It reads the PCs again when the settings interval has passed, and
+  // never while the tab is hidden, so a changed interval applies without a
+  // reload. Leaving the view stops it (renderView).
   function startMachinesTimer() {
     if (mach.timer) return;
     mach.timer = setInterval(machineAutoTick, 1000);
@@ -2494,16 +3060,13 @@
   function machineAutoTick() {
     if (CURRENT_VIEW !== 'machines' || document.hidden) return;
     var sec = machineCheckSec();
-    if (sec <= 0) return;
-    if (Date.now() - mach.lastCheck < sec * 1000) return;
-    var id = machineIdFromHash();
-    if (id) autoCheckPage(id);
-    else checkAllMachines();
+    if (sec <= 0 || Date.now() - mach.lastRead < sec * 1000) return;
+    readMachineView();
   }
 
   document.addEventListener('visibilitychange', function () {
     if (document.hidden || CURRENT_VIEW !== 'machines') return;
-    machineAutoTick(); // only when the interval has passed since the last check
+    machineAutoTick(); // only when the interval has passed since the last read
   });
 
   function renderMachinesView() {
@@ -2511,15 +3074,18 @@
     if (id) { renderMachinePage(id); return; }
     viewEl.innerHTML = '<div class="view-header"><div><h2>Remote PCs</h2>' +
       '<p class="view-sub">Linux and macOS computers on your local network. GoProxy reaches them over SSH.</p></div>' +
-      '<div class="view-actions"><button class="btn btn-primary" id="mach-add">' + icon('plus', 16) + ' Add PC</button></div></div>' +
+      '<div class="view-actions"><button class="btn btn-secondary" id="mach-update-all" hidden>Update everything</button>' +
+      '<button class="btn btn-primary" id="mach-add">' + icon('plus', 16) + ' Add PC</button></div></div>' +
       '<div id="mach-body">' + (mach.list ? machinesListHTML(mach.list) : '<div class="setting-sub">Loading…</div>') + '</div>';
     wireMachinesList();
     $('#mach-add', viewEl).addEventListener('click', openAddMachine);
+    $('#mach-update-all', viewEl).addEventListener('click', openUpdateAll);
     var firstLoad = !mach.timer;
     startMachinesTimer();
+    mach.lastRead = Date.now();
     loadMachines().then(function () {
       paintMachinesList();
-      if (firstLoad && machineCheckSec() > 0) checkAllMachines();
+      if (firstLoad) checkStaleMachines(mach.list);
     }).catch(function () {
       var el = $('#mach-body', viewEl);
       if (el && !mach.list) el.innerHTML = '<div class="error-state"><p>Could not load Remote PCs. Check the connection and try again.</p></div>';
@@ -2529,12 +3095,18 @@
   // ---- PC page ----
 
   function renderMachinePage(id) {
+    var firstLoad = !mach.timer;
     startMachinesTimer();
     mach.revealed = null;
     mach.usage = null;
     viewEl.innerHTML = '<div class="machine-back"><a href="#/machines" class="btn btn-ghost btn-sm">&larr; Remote PCs</a></div>' +
       '<div id="mach-page"><div class="setting-sub">Loading…</div></div>';
-    loadMachinePage(id).then(paintMachinePage).catch(function (e) {
+    mach.lastRead = Date.now();
+    mach.found = null;
+    loadMachinePage(id).then(function (p) {
+      paintMachinePage();
+      if (firstLoad) checkStaleMachines([p.machine]);
+    }).catch(function (e) {
       var el = $('#mach-page', viewEl);
       if (el) el.innerHTML = '<div class="error-state"><p>' + escapeHtml(machineErrText(e, 'Could not load this PC.')) + '</p></div>';
     });
@@ -2547,6 +3119,7 @@
     var v = mach.page.machine;
     var st = v.status || {};
     var needs = machineNeedsKey(v);
+    adoptJob(v);
     var acts = mach.page.activity.slice().sort(function (a, b) {
       return Date.parse(b.time) - Date.parse(a.time);
     });
@@ -2564,7 +3137,8 @@
     }
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Overview</h3>' +
-      '<div class="view-actions"><button class="btn btn-term btn-sm" id="mach-term-open"' + (needs ? ' disabled title="Confirm this PC first"' : '') + '>Open terminal</button>' +
+      '<div class="view-actions"><span id="mach-term-slot">' + termButtonsHTML(v, 'id="mach-term-open"', true) + '</span>' +
+      machOpenDSHHTML(v, 'btn btn-sm') +
       '<span id="mach-webui-slot">' + machOpenWebHTML(v, 'btn btn-primary btn-sm') + '</span>' +
       '<button class="btn btn-secondary btn-sm" id="mach-check"' + (needs ? ' disabled' : '') + '>Check now</button>' +
       '<button class="btn btn-secondary btn-sm" id="mach-rename">Rename</button></div></div>' +
@@ -2576,6 +3150,8 @@
     html += machOCSectionHTML(v);
     html += '<div id="mach-models-slot"></div>';
     html += machWebSectionHTML(v);
+    html += machDSHSectionHTML(v);
+    html += machAppsSectionHTML(v);
     html += machUsageSectionHTML(v);
 
     html += '<section class="card machine-section"><div class="card-header"><h3>Activity</h3></div>' +
@@ -2584,8 +3160,8 @@
       html += '<p class="muted">Nothing yet.</p>';
     } else {
       html += '<ol class="machine-activity">' + acts.map(function (a) {
-        // MCP calls: the command or the SSH grant, in a block that opens on click.
-        var mcpCall = /^(Command by |SSH access by )/.test(a.action || '');
+        // MCP calls: the command, path or SSH grant, in a block that opens on click.
+        var mcpCall = /^(Command by |SSH access by |Job started by |Job stopped by |File read by |File written by )/.test(a.action || '');
         var detail = !a.detail ? '' : mcpCall
           ? '<pre class="mcp-detail" role="button" tabindex="0" aria-expanded="false">' + escapeHtml(a.detail) + '</pre>'
           : '<div class="muted">' + escapeHtml(a.detail) + '</div>';
@@ -2605,7 +3181,9 @@
     // section, whose node is put back below.
     var focused = mach.models && mach.models.node.contains(document.activeElement) ? document.activeElement :
       (mach.wait && mach.wait.node.contains(document.activeElement) ? document.activeElement : null);
+    var putBack = keepEdits(el);
     el.innerHTML = html;
+    mach.stale = false;
     var actList = $('.machine-activity', el);
     if (actList) actList.addEventListener('click', function (e) {
       var pre = e.target.closest && e.target.closest('.mcp-detail');
@@ -2619,6 +3197,8 @@
     // One handler on the holder: the panel inside is redrawn while a job runs.
     $('#mach-job-holder', el).addEventListener('click', function (e) {
       if (e.target.closest('[data-job-close]')) closeJobPanel();
+      var w = e.target.closest('[data-wait]');
+      if (w) endJobWait(v.id, v.waitingJob, w);
     });
     var c = $('#mach-check', el);
     if (c) c.addEventListener('click', function () { checkNow(v.id, c); });
@@ -2626,10 +3206,20 @@
     $('#mach-remove', el).addEventListener('click', function () { openRemoveMachine(v); });
     var ck = $('#mach-confirm-key', el);
     if (ck) ck.addEventListener('click', function () { confirmMachineKey(v, ck); });
-    var to = $('#mach-term-open', el);
-    if (to) to.addEventListener('click', function () { termOpen(v); });
+    // On the holders: the buttons inside are drawn again with the status.
+    $('#mach-term-slot', el).addEventListener('click', function (e) {
+      if (e.target.closest('[data-term-new]')) termOpen(v);
+      else if (e.target.closest('#mach-term-open')) termOpen(v, (termLast(v) || {}).id);
+    });
+    $('#mach-facts', el).addEventListener('click', function (e) {
+      var go = e.target.closest('[data-term-go]'), end = e.target.closest('[data-term-end]');
+      if (go) termOpen(v, go.getAttribute('data-term-go'));
+      else if (end) termConfirmEnd(v, end.getAttribute('data-term-end'));
+    });
     discloseSections(el, 'pc', {});
     wireMachineSections(v, el);
+    wireApps(v, el);
+    putBack();
     if (!mach.usage || mach.usage.machineId !== v.id) loadMachineUsage(v);
   }
 
@@ -2639,7 +3229,10 @@
     var st = v.status || {};
     return machineFact('Status', machineBadgeHTML(v)) +
       machineFact('System', escapeHtml(machineOSText(st))) +
-      machineFact('opencode', machineOpencodeHTML(st)) +
+      machineFact('opencode', machineOpencodeHTML(v)) +
+      machineFact('DSH', machineDSHHTML(v)) +
+      (st.online ? machineFact('Working now', escapeHtml(machineWorkText(v))) : '') +
+      ((v.terminals || []).length ? machineFact('Terminals', termKeptHTML(v)) : '') +
       machineFact('Last checked', escapeHtml(machineCheckedText(st))) +
       machineFact('Host key', '<span class="mono">' + escapeHtml(machineFingerprint(v)) + '</span>');
   }
@@ -2650,7 +3243,7 @@
   }
 
   // paintMachineStatus repaints only the status parts of the open PC page
-  // after an automatic check: the facts, the note, the web UI link and state,
+  // after a periodic read: the facts, the note, the web UI link and state,
   // and the Web UI controls' enabled state. Typed text, the job log, Models
   // and the terminal are not touched.
   function paintMachineStatus() {
@@ -2664,6 +3257,8 @@
     if (note) note.innerHTML = machStatusNoteHTML(v);
     var slot = $('#mach-webui-slot', el);
     if (slot) slot.innerHTML = machOpenWebHTML(v, 'btn btn-primary btn-sm');
+    var terms = $('#mach-term-slot', el);
+    if (terms) terms.innerHTML = termButtonsHTML(v, 'id="mach-term-open"', true);
     var line = $('#mach-web .machine-state', el);
     if (line) line.textContent = machWebState(v);
     var off = !(!!st.online && !machineNeedsKey(v) && !machineBusy(v)) || !!st.opencodeTooOld;
@@ -2765,9 +3360,12 @@
     return null;
   }
 
-  // machineBusy is true while a job on this PC has not ended.
+  // machineBusy is true while a job runs on this PC. One that waits for the PC
+  // to be idle does not keep other actions from running.
   function machineBusy(v) {
-    return !!(mach.job && mach.job.machineId === v.id && !mach.job.done);
+    var j = mach.job;
+    if (j && j.machineId === v.id && !j.done) return true;
+    return !!v.job && !(j && j.jobId === v.job.id);
   }
 
   // machineHostPart is the PC's address as a URL host (IPv6 in brackets).
@@ -2777,18 +3375,174 @@
 
   // ---- jobs ----
 
+  var MODELS_JOB = 'Save models';
+  var WAIT_JOB = 'Save wait for the first answer';
+
+  // PC_JOBS names the actions of core/internal/machines, for a job that was
+  // started somewhere else, and says which programs each one restarts.
+  var PC_JOBS = {
+    install: ['Install opencode'],
+    update: ['Update opencode', 'opencode'],
+    connect: ['Connect to GoProxy'],
+    disconnect: ['Disconnect from GoProxy', 'opencode'],
+    webui: ['Apply web UI settings', 'opencode'],
+    setup: ['Setup OpenCode', 'opencode'],
+    models: [MODELS_JOB, 'opencode'],
+    headertimeout: [WAIT_JOB, 'opencode'],
+    'dsh-setup': ['Set up DSH', 'dsh'],
+    'dsh-update': ['Update DSH', 'dsh'],
+    'dsh-restart': ['Restart the DSH web UI', 'dsh'],
+    'dsh-rollback': ['Change the DSH version', 'dsh'],
+    'dsh-disconnect': ['Disconnect DSH', 'dsh'],
+    'dsh-linger': ['Keep DSH running after logout'],
+    'dsh-refresh': ['Bring DSH up to date with GoProxy'],
+    'update-all': ['Update everything', 'opencode', 'dsh']
+  };
+  var SAVED_FOR_LATER = 'Saved in GoProxy. It goes live when opencode on this PC is idle.';
+  var PC_PROGRAMS = { opencode: 'opencode', dsh: 'DSH' };
+
+  function jobName(action) { return (PC_JOBS[action] || [action])[0]; }
+
+  // jobStops lists the programs an action restarts.
+  function jobStops(action) { return (PC_JOBS[action] || []).slice(1); }
+
+  function workText(w) {
+    if (!w.open) return 'last request ' + agoText(w.ended);
+    return w.open + (w.open === 1 ? ' open request' : ' open requests') + ', the oldest started ' + agoText(w.since);
+  }
+
+  // machineWorkText says which programs work with GoProxy right now.
+  function machineWorkText(v) {
+    var work = v.work || {};
+    return Object.keys(PC_PROGRAMS).filter(function (k) { return work[k]; }).map(function (k) {
+      return PC_PROGRAMS[k] + ': ' + workText(work[k]);
+    }).join(' · ') || 'nothing';
+  }
+
+  // askWhenBusy reads what the PC is doing and, when the action would stop it,
+  // asks the owner first. It answers what the call needs in its body ({} or
+  // {whenIdle: true}), or null for Cancel. canWait is false for the actions
+  // GoProxy only runs at once.
+  function askWhenBusy(v, action, canWait) {
+    return api.get(machinePath(v.id), { quiet: true }).then(function (res) {
+      var work = (res.machine || {}).work || {};
+      var busy = jobStops(action).filter(function (k) { return work[k]; });
+      if (!busy.length) return {};
+      return new Promise(function (resolve) {
+        var box = document.createElement('div');
+        box.innerHTML = busy.map(function (k) {
+          return '<p class="confirm-text"><strong>' + PC_PROGRAMS[k] + ' on ' + escapeHtml(v.name) + ' is working</strong> (' +
+            escapeHtml(workText(work[k])) + ').</p>';
+        }).join('') + '<p class="setting-note">This action restarts it: a running answer stops.' +
+          (canWait ? ' When idle starts it by itself after 5 minutes without a request.' : '') + '</p>';
+        var actions = [
+          { label: 'Cancel', onClick: function () { resolve(null); } },
+          { label: 'Do it now', variant: 'btn-danger', onClick: function () { resolve({}); } }
+        ];
+        if (canWait) actions.push({ label: 'When idle', variant: 'btn-primary', onClick: function () { resolve({ whenIdle: true }); } });
+        openModal(jobName(action), box, { actions: actions, onClose: function () { resolve(null); } });
+      });
+    });
+  }
+
   // startMachineJob asks the API to run one action and follows the job it
   // answers with. A second action on the same PC is refused (409).
   function startMachineJob(v, path, body, label) {
     if (machineBusy(v)) { toast('Another action is running on this PC.', 'error'); return Promise.resolve(); }
-    return api.post(machinePath(v.id, path), body || {}).then(function (res) {
-      mach.job = { machineId: v.id, jobId: res.jobId, label: label, lines: [], done: false, ok: false, error: '' };
-      paintMachinePage();
-      startJobPoll();
-      followJob();
-    }).catch(function (e) {
-      if (e && e.status === 409) toast('Another action is running on this PC.', 'error');
-      else toast(machineErrText(e, 'Could not start this action.'), 'error');
+    var action = path.replace(/^\/(actions\/)?/, '');
+    return askWhenBusy(v, action, action !== 'dsh-disconnect').then(function (wait) {
+      if (!wait) return;
+      return api.post(machinePath(v.id, path), Object.assign({}, body, wait)).then(function (res) {
+        if (wait.whenIdle) jobWaits(v, label);
+        else followNewJob(v, res, label);
+      });
+    }).catch(function (e) { jobStartError(e, 'Could not start this action.'); });
+  }
+
+  function jobStartError(e, fallback) {
+    toast(e && e.status === 409 && e.data && e.data.error ? capitalize(e.data.error) + '.' : machineErrText(e, fallback), 'error');
+  }
+
+  function capitalize(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+
+  // jobWaits shows an action that starts by itself later.
+  function jobWaits(v, label) {
+    toast(label + ' starts when the PC is idle.', 'success');
+    return refreshMachinePage(v.id, true).then(function () { showJobCard(label); });
+  }
+
+  // showJobCard scrolls to the job the owner just started. The two Save
+  // buttons show their result beside themselves.
+  function showJobCard(label) {
+    var card = $('#mach-job-holder', viewEl);
+    if (!card || label === MODELS_JOB || label === WAIT_JOB) return;
+    var top = card.getBoundingClientRect().top;
+    if (top < 60 || top > window.innerHeight - 120) card.scrollIntoView({ block: 'start' });
+  }
+
+  // machineWorkChanged reads the open PC again when a request of one of its
+  // programs starts, moves on or ends, at most once in half a second.
+  function machineWorkChanged(a) {
+    var v = CURRENT_VIEW === 'machines' && mach.page && mach.page.machine;
+    if (!v || !a || !a.userId || (a.userId !== v.consoleUserID && a.userId !== v.dshUserID) || mach.workTimer) return;
+    mach.workTimer = setTimeout(function () {
+      mach.workTimer = null;
+      if (CURRENT_VIEW === 'machines' && machineIdFromHash() === v.id) refreshMachinePage(v.id, false);
+    }, 500);
+  }
+
+  function endJobWait(id, job, btn) {
+    if (!job) return Promise.resolve();
+    btn.disabled = true;
+    return api.post(machinePath(id, '/jobs/' + encodeURIComponent(job.id)), { 'do': btn.getAttribute('data-wait') }, { quiet: true })
+      .catch(function (e) { jobStartError(e, 'Could not do that.'); })
+      .then(function () { return refreshMachinePage(id, true); });
+  }
+
+  // jobKey changes when another job runs or waits on the PC.
+  function jobKey(v) { return [(v.job || {}).id, (v.waitingJob || {}).id].join(); }
+
+  // adoptJob follows the job that runs on the open PC when this page did not
+  // start it: after a reload, from another browser, or by GoProxy itself.
+  function adoptJob(v) {
+    var j = v.job;
+    if (!j || (mach.job && mach.job.machineId === v.id && (mach.job.jobId === j.id || !mach.job.done))) return;
+    mach.job = newJob(v.id, j.id, jobName(j.action));
+    startJobPoll();
+    followJob();
+  }
+
+  function newJob(machineId, jobId, label) {
+    return { machineId: machineId, jobId: jobId, label: label, lines: [], done: false, ok: false, error: '' };
+  }
+
+  function followNewJob(v, res, label) {
+    mach.job = newJob(v.id, res.jobId, label);
+    paintMachinePage();
+    showJobCard(label);
+    startJobPoll();
+    followJob();
+  }
+
+  // startSetupJob starts Setup OpenCode. With mcpMachines it makes an MCP key,
+  // so the server may want the admin password again (a web login older than
+  // 10 minutes): then it asks and repeats the call with adminPassword (the
+  // body's password is the web UI password).
+  function startSetupJob(v, body) {
+    if (machineBusy(v)) { toast('Another action is running on this PC.', 'error'); return; }
+    var go = function (b) {
+      return api.post(machinePath(v.id, '/actions/setup'), b, { quiet: true }).then(function (res) {
+        followNewJob(v, res, 'Setup OpenCode');
+      });
+    };
+    askWhenBusy(v, 'setup', false).then(function (ok) { return ok && go(body); }).catch(function (e) {
+      if (e && e.status === 401 && e.data && e.data.error === 'password required') {
+        machineAskAdminPassword(v, 'Setup OpenCode', function (pw) {
+          return go(Object.assign({}, body, { adminPassword: pw }));
+        });
+        return;
+      }
+      jobStartError(e, 'Could not start this action.');
     });
   }
 
@@ -2851,7 +3605,21 @@
     }, JOB_POLL_MS);
   }
 
-  function machJobHTML() {
+  // machWaitingHTML is the card of an action that waits for the PC to be idle.
+  function machWaitingHTML() {
+    var j = mach.page && mach.page.machine.waitingJob;
+    if (!j) return '';
+    var who = jobStops(j.action).map(function (k) { return PC_PROGRAMS[k]; }).join(' and ');
+    return '<section class="card machine-section" id="mach-waiting"><div class="card-header machine-job-head"><h3>' + escapeHtml(jobName(j.action)) + '</h3>' +
+      '<span class="badge badge-amber">Waits for an idle PC</span></div>' +
+      '<p class="machine-state">Starts after 5 minutes without a request from ' + escapeHtml(who) + ' on this PC, within 24 hours. You can close this page. If GoProxy restarts before that, start the action again.</p>' +
+      '<div class="machine-btns"><button class="btn btn-secondary btn-sm" data-wait="now">Do it now</button>' +
+      '<button class="btn btn-secondary btn-sm" data-wait="cancel">Cancel</button></div></section>';
+  }
+
+  function machJobHTML() { return machWaitingHTML() + machRunningHTML(); }
+
+  function machRunningHTML() {
     var j = mach.job;
     if (!j || !mach.page || j.machineId !== mach.page.id) return '';
     var status = j.done ?
@@ -2913,7 +3681,7 @@
     var setup = btn('mach-oc-setup', 'Setup OpenCode', up, ready ? '' : 'btn-primary');
     return '<section class="card machine-section" id="mach-oc"><div class="card-header"><h3>opencode</h3></div>' +
       '<p class="machine-state">' + escapeHtml(machOpencodeLine(v)) +
-      (st.opencodeUntested && !st.opencodeTooOld ? ' <span class="badge badge-amber">untested version</span>' : '') + '</p>' +
+      (st.opencodeUntested && !st.opencodeTooOld ? ' <span class="badge badge-amber">untested version</span>' : '') + newVersionHTML(v.opencodeUpdate) + '</p>' +
       '<p class="setting-note">Setup OpenCode installs or updates opencode, connects it to GoProxy, sets its default model and turns on its web UI with your password.</p>' +
       '<div class="machine-btns">' + setup + '</div>' +
       '<details class="machine-more"' + (mach.moreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' + btns + '</div></details>' +
@@ -2957,13 +3725,221 @@
     });
   }
 
+  // ---- DeepSeek Harness (dsh) ----
+  // Server: core/internal/machines/dsh.go. GoProxy installs its own copy with
+  // its own Node, connects it with a key of its own and runs its web UI as a
+  // user service. Its login link carries a token that changes at every start.
+  var DSH_PORT = 3080;
+
+  function machDSHReason(v) {
+    var st = v.status || {};
+    if (machineNeedsKey(v)) return 'Confirm this PC first';
+    if (!st.online) return 'The PC is offline';
+    if (st.dshService !== 'active') return st.dshConnected ? 'The DSH web UI is not running: use Set up DSH' : 'DSH is not connected to GoProxy yet: use Connect to GoProxy';
+    return '';
+  }
+
+  // machOpenDSHHTML is the "Open DSH" button, shown once dsh is installed.
+  function machOpenDSHHTML(v, cls) {
+    var st = v.status || {};
+    if (!st.dshVersion) return '';
+    var why = machDSHReason(v);
+    return '<button class="' + cls + ' btn-dsh" data-dsh-open="' + escapeHtml(v.id) + '"' +
+      (why ? ' disabled title="' + escapeHtml(why) + '"' : ' title="Open DeepSeek Harness on this PC, signed in"') + '>Open DSH</button>';
+  }
+
+  // openDSH opens the PC's DSH web UI through GoProxy (/pc/{id}/dsh/, over
+  // GoProxy's SSH connection), signed in: GoProxy gives a one-time link (the
+  // admin password again after 10 minutes) and signs in to DSH itself, so the
+  // browser never sees DSH's token. Server: core/internal/admin/dshproxy.go.
+  function openDSH(v) {
+    var st = v.status || {};
+    if (st.dshVersion && !st.dshConnected) {
+      confirmDialog('DSH on ' + v.name + ' is not connected to GoProxy: it has no GoProxy models, no GoProxy key and no GoProxy quota. Connect it now? This takes a few seconds; then press Open DSH again.', {
+        title: 'Connect DSH to GoProxy',
+        confirmLabel: 'Connect to GoProxy'
+      }).then(function (ok) {
+        if (ok) startDSHSetupJob(v, ($('#mach-dsh-port', viewEl) && dshParams(v)) || {});
+      });
+      return;
+    }
+    machineRecheck(v, '/dsh/open', 'Open DSH on ' + v.name, function (res) {
+      if (!res || !res.url) return;
+      var w = window.open(res.url, '_blank');
+      if (!w) {
+        toast('Your browser blocked the new tab. Allow pop-ups for GoProxy, then click Open DSH again.', 'error');
+        return;
+      }
+      try { w.opener = null; } catch (e) { /* closed already */ }
+    });
+  }
+
+  // copyDSHLink copies the login link, for a browser on another device: one
+  // typed or pasted into the address bar signs in at once.
+  function copyDSHLink(v) {
+    machineRecheck(v, '/dsh/login', 'Copy the DSH login link', function (res) {
+      if (!res || !res.url) return;
+      copyText(res.url).then(function () {
+        toast('Login link copied. Paste it into the address bar of a browser on your network; it works until the DSH web UI restarts.', 'success');
+      }).catch(function () { toast('Copy failed', 'error'); });
+    });
+  }
+
+  function machDSHLine(v) {
+    var st = v.status || {};
+    if (!st.online) return st.checked ? 'The PC is offline, so its DSH state is unknown.' : 'Not checked yet.';
+    if (!st.dshVersion) return 'Not installed';
+    var parts = ['Installed ' + st.dshVersion + (st.dshNode ? ' (Node ' + st.dshNode + ')' : '')];
+    parts.push(st.dshConnected ? 'connected to GoProxy, ' + (st.dshLastUsed ? 'last used ' + agoText(st.dshLastUsed) : 'not used yet') : 'not connected to GoProxy');
+    if (st.dshService === 'active') parts.push('web UI running on ' + (st.dshListen || 'port ' + (v.dshPort || DSH_PORT)));
+    else if (st.dshService === 'failed') parts.push('the web UI failed to start');
+    else if (st.dshService) parts.push('web UI stopped');
+    else parts.push('no web UI yet');
+    return parts.join(' \u00b7 ');
+  }
+
+  function machDSHSectionHTML(v) {
+    var st = v.status || {};
+    var installed = !!st.dshVersion;
+    var up = !!st.online && !machineNeedsKey(v) && !machineBusy(v);
+    var why = machineNeedsKey(v) ? 'Confirm this PC first' : (machineBusy(v) ? 'Wait for the running job' : '');
+    function btn(id, label, on, variant) {
+      return '<button class="btn ' + (variant || 'btn-secondary') + ' btn-sm" id="' + id + '"' +
+        (on ? '' : ' disabled' + (why ? ' title="' + escapeHtml(why) + '"' : '')) + '>' + escapeHtml(label) + '</button>';
+    }
+    var ready = installed && st.dshConnected && st.dshService === 'active';
+    var dis = up ? '' : ' disabled';
+    // Installed but not connected (for example after Disconnect, or a
+    // Restart without setup): the main button says what it does.
+    var needsConnect = installed && !st.dshConnected && !!st.online;
+    var mainLabel = needsConnect ? 'Connect to GoProxy' : 'Set up DSH';
+    var warn = needsConnect ? '<div class="machine-alert"><strong>DSH is not connected to GoProxy.</strong>' +
+      '<div>It has no GoProxy models, key or quota. Connect to GoProxy gives it all three and restarts its web UI.</div></div>' : '';
+    // DSH's own web settings replace GoProxy's provider: DSH then cannot use
+    // GoProxy at all, though GoProxy's part is in place.
+    if (installed && st.dshOverridden) {
+      warn += '<div class="machine-alert"><strong>DSH\'s own web settings replace GoProxy\'s provider.</strong>' +
+        '<div>~/.dsh/profiles/web/cordis.patch.yml on ' + escapeHtml(v.name) + ' defines a provider named goproxy, so DSH cannot use GoProxy. ' +
+        'Rename or remove that provider there (GoProxy does not change that file), then use Restart web UI.</div></div>';
+    }
+    if (st.dshStopsAtLogout) {
+      warn += '<div class="machine-alert machine-alert-info"><strong>The DSH web UI stops when ' + escapeHtml(v.user) + ' logs out of this PC.</strong>' +
+        '<div>Keep it running lets the services of this user run without a login (systemd lingering).</div>' +
+        '<div class="machine-alert-actions">' + btn('mach-dsh-linger', 'Keep it running', up) + '</div></div>';
+    }
+    var prev = st.dshPrevious || '';
+    var wentBack = !!v.dshSkipVersion && v.dshSkipVersion === prev;
+    var newer = v.dshUpdate && v.dshUpdate === v.dshSkipVersion ?
+      ' <span class="badge badge-blueGrey">' + escapeHtml(v.dshUpdate) + ' available, you went back from it</span>' : newVersionHTML(v.dshUpdate);
+    return '<section class="card machine-section" id="mach-dsh"><div class="card-header"><h3>DeepSeek Harness (DSH) ' +
+      '<span class="badge badge-amber" title="DeepSeek says its settings may change between versions">preview</span></h3></div>' +
+      '<p class="machine-state">' + escapeHtml(machDSHLine(v)) + newer + '</p>' + warn +
+      '<p class="setting-note">Set up DSH installs DeepSeek Harness with its own Node in your user folder on the PC (about 1.1 GB; no sudo, other programs stay as they are), connects it to GoProxy with its own key, makes a GoProxy model its default (the Models list above applies to it too), adds GoProxy\'s quota to DSH\'s composer bar and runs its web UI, also after a reboot.</p>' +
+      '<label class="sess-switch machine-switch"><span class="switch"><input type="checkbox" id="mach-dsh-lan"' +
+      (v.dshLocalOnly === false ? ' checked' : '') + dis + ' aria-label="Web UI reachable from the local network"><span class="track"></span></span>' +
+      '<span>Web UI reachable from the local network (not recommended)</span></label>' +
+      '<div class="machine-alert" id="mach-dsh-lan-warn"' + (v.dshLocalOnly === false ? '' : ' hidden') + '>' +
+      '<strong>LAN access is plain HTTP.</strong> Anyone on your network who has the login link can run commands as that user on ' + escapeHtml(v.name) + '. ' +
+      'With this off, Open DSH still works, here and in the current codeview app: GoProxy reaches the web UI over SSH.</div>' +
+      machineField('mach-dsh-port', 'Web UI port', 'number', String(v.dshPort || DSH_PORT), '') +
+      dshMCPHTML(v) +
+      '<div class="machine-dlg-err" id="mach-dsh-err" hidden></div>' +
+      '<div class="machine-btns">' + btn('mach-dsh-setup', mainLabel, up, ready ? '' : 'btn-primary') +
+      machOpenDSHHTML(v, 'btn btn-sm') + '</div>' +
+      '<details class="machine-more"' + (mach.dshMoreOpen ? ' open' : '') + '><summary>Single steps</summary><div class="machine-btns">' +
+      btn('mach-dsh-copy', 'Copy login link', !!st.online && !machineNeedsKey(v) && st.dshService === 'active') +
+      btn('mach-dsh-restart', 'Restart web UI', up && installed) +
+      btn('mach-dsh-update', 'Update DSH', up && installed) +
+      (prev ? btn('mach-dsh-rollback', (wentBack ? 'Use ' + prev + ' again' : 'Go back to ' + prev), up) : '') +
+      btn('mach-dsh-disconnect', 'Disconnect', up && installed && (st.dshConnected || !!st.dshService)) +
+      '</div></details>' +
+      '<p class="setting-note">Open DSH shows its web UI through GoProxy, signed in, so it also works with the web UI on that PC only.' +
+      (v.dshGatewayPort ? ' This PC uses GoProxy\'s port ' + escapeHtml(String(v.dshGatewayPort)) + ' for it.' : '') + ' Copy login link is for a browser on your network without GoProxy: anyone with that link can run commands on ' + escapeHtml(v.name) + ', and it changes each time the web UI starts.</p></section>';
+  }
+
+  // dshMCPHTML is the "AI access to Remote PCs" list of the DSH section: the
+  // PCs DSH on this PC may use through GoProxy's MCP server, with its own key.
+  function dshMCPHTML(v) {
+    var on = v.dshMCPMachines || [];
+    var all = !!v.dshMCPAllMachines;
+    var pcs = (mach.list || []).filter(function (x) { return x.confirmed; });
+    if (!pcs.length) return '';
+    return '<div class="field mcp-all-scope"><div class="field-label">AI access to Remote PCs (MCP)</div>' +
+      mcpAllHTML('dsh-mcp-all', 'machine-check', all) + mcpListOpen(all) +
+      pcs.map(function (x) {
+        return '<label class="machine-check"><input type="checkbox" class="dsh-mcp-pc" value="' + escapeHtml(x.id) + '"' +
+          (on.indexOf(x.id) >= 0 ? ' checked' : '') + '> <span>' + escapeHtml(x.name) + '</span></label>';
+      }).join('') + '</div>' +
+      '<p class="setting-note">DSH on ' + escapeHtml(v.name) + ' can list the chosen PCs, run commands on them and get short SSH logins, ' +
+      'with its own key; it shows in DSH under its MCP servers as goproxy-pcs. All PCs also covers PCs you add later, once their host key is confirmed. ' +
+      'Needs Settings → AI access to Remote PCs on. Untick everything and set up again to take the access away.</p></div>';
+  }
+
+  // startDSHSetupJob starts Set up DSH; with mcpMachines it makes an MCP key,
+  // so the admin password may be asked for again (as Setup OpenCode).
+  function startDSHSetupJob(v, body) {
+    if (machineBusy(v)) { toast('Another action is running on this PC.', 'error'); return; }
+    var go = function (b) {
+      return api.post(machinePath(v.id, '/actions/dsh-setup'), b, { quiet: true }).then(function (res) {
+        followNewJob(v, res, 'Set up DSH');
+      });
+    };
+    askWhenBusy(v, 'dsh-setup', false).then(function (ok) { return ok && go(body); }).catch(function (e) {
+      if (e && e.status === 401 && e.data && e.data.error === 'password required') {
+        machineAskAdminPassword(v, 'Set up DSH', function (pw) {
+          return go(Object.assign({}, body, { adminPassword: pw }));
+        });
+        return;
+      }
+      jobStartError(e, 'Could not start this action.');
+    });
+  }
+
+  document.addEventListener('change', function (e) {
+    if (!e.target || e.target.id !== 'mach-dsh-lan') return;
+    var warn = $('#mach-dsh-lan-warn', viewEl);
+    if (warn) warn.hidden = !e.target.checked;
+  });
+
+  // dshParams reads the web UI switch and port of the DSH section.
+  function dshParams(v) {
+    var portEl = $('#mach-dsh-port', viewEl);
+    var port = parseInt(portEl ? portEl.value : '', 10);
+    if (!(port >= 1 && port <= 65535)) {
+      errShow('mach-dsh-err', viewEl, 'The port must be a number from 1 to 65535.');
+      return null;
+    }
+    var lan = $('#mach-dsh-lan', viewEl);
+    return { port: port, localOnly: !!(lan && !lan.checked) };
+  }
+
+  function confirmDSHRollback(v) {
+    var st = v.status || {}, prev = st.dshPrevious;
+    var again = v.dshSkipVersion === prev;
+    confirmDialog('DSH on ' + v.name + ' changes from ' + st.dshVersion + ' to ' + prev + ' and its web UI restarts. ' +
+      (again ? '' : 'Update everything then leaves ' + st.dshVersion + ' out. ') + 'Sessions and settings stay.', {
+      title: again ? 'Use DSH ' + prev + ' again' : 'Go back to DSH ' + prev,
+      confirmLabel: again ? 'Use ' + prev : 'Go back'
+    }).then(function (ok) {
+      if (ok) startMachineJob(v, '/actions/dsh-rollback', {}, jobName('dsh-rollback'));
+    });
+  }
+
+  function confirmDSHDisconnect(v) {
+    confirmDialog('This stops the DSH web UI on ' + v.name + ', removes GoProxy from its models and its GoProxy key, and the old key stops working at once. DeepSeek Harness, its sessions and your own settings stay.', {
+      title: 'Disconnect DSH',
+      confirmLabel: 'Disconnect',
+      danger: true
+    }).then(function (ok) {
+      if (ok) startMachineJob(v, '/actions/dsh-disconnect', {}, 'Disconnect DSH');
+    });
+  }
+
   // ---- Models ----
 
   // attachMachModels puts the Models section back after a repaint. It is its
   // own node, so a live update never throws away unsaved choices or the
   // search text.
-  var MODELS_JOB = 'Save models';
-
   function attachMachModels(v, focused) {
     var slot = $('#mach-models-slot', viewEl);
     if (!slot) return;
@@ -3001,7 +3977,7 @@
 
   function paintMachModels(mm) {
     mm.node.innerHTML = '<div class="card-header"><h3>Models</h3></div>' +
-      '<p class="setting-note">Only these models show up in opencode on this PC. Each is listed once: GoProxy picks the provider and changes it when one runs out. The default is the model opencode starts with. Saving restarts opencode on this PC, so the change is live right away; a prompt that is running there stops.</p>' +
+      '<p class="setting-note">Only these models show up in opencode on this PC. Each is listed once: GoProxy picks the provider and changes it when one runs out. The default is the model opencode starts with. Saving restarts opencode on this PC, so the change is live right away. If opencode is working, GoProxy asks first.</p>' +
       '<input class="field-input" id="mm-q" type="search" placeholder="Search models" aria-label="Search models" value="' + escapeHtml(mm.q) + '">' +
       '<div class="mm-list" id="mm-list"></div>' +
       '<div class="machine-dlg-err" id="mm-err" hidden></div>' +
@@ -3077,14 +4053,15 @@
 
   function saveMachModels(mm) {
     var ids = mm.rows.filter(function (r) { return mm.on[r.id]; }).map(function (r) { return r.id; });
-    api.put(machinePath(mm.machineId, '/models'), { models: ids, 'default': mm.def }).then(function (res) {
-      mm.dirty = false;
-      mm.set = true;
-      mm.result = null;
-      mach.job = { machineId: mm.machineId, jobId: res.jobId, label: MODELS_JOB, lines: [], done: false, ok: false, error: '' };
-      paintMachinePage();
-      startJobPoll();
-      followJob();
+    askWhenBusy(mm.v, 'models', true).then(function (wait) {
+      if (!wait) return;
+      return api.put(machinePath(mm.machineId, '/models'), Object.assign({ models: ids, 'default': mm.def }, wait)).then(function (res) {
+        mm.dirty = false;
+        mm.set = true;
+        mm.result = wait.whenIdle ? { ok: true, text: SAVED_FOR_LATER } : null;
+        if (wait.whenIdle) jobWaits(mm.v, MODELS_JOB);
+        else followNewJob(mm.v, res, MODELS_JOB);
+      });
     }).catch(function (e) { errShow('mm-err', mm.node, machineErrText(e, 'Could not save the models.')); });
   }
 
@@ -3093,7 +4070,6 @@
   // The wait opencode gives the first answer, per PC: the same choices as the
   // Settings card, with "Same as Settings" first. It is its own node, so a
   // live repaint keeps a value the owner picked but has not saved.
-  var WAIT_JOB = 'Save wait for the first answer';
   var WAIT_DEFAULT_SEC = 600;
   var WAIT_CHOICES_SEC = [300, 600, 900, 1200, 1800];
 
@@ -3187,14 +4163,15 @@
   }
 
   function saveMachWait(mw) {
-    api.put(machinePath(mw.machineId, '/header-timeout'), { headerTimeoutSec: mw.picked }).then(function (res) {
-      mw.stored = mw.picked;
-      mw.dirty = false;
-      mw.result = null;
-      mach.job = { machineId: mw.machineId, jobId: res.jobId, label: WAIT_JOB, lines: [], done: false, ok: false, error: '' };
-      paintMachinePage();
-      startJobPoll();
-      followJob();
+    askWhenBusy(mw.v, 'headertimeout', true).then(function (wait) {
+      if (!wait) return;
+      return api.put(machinePath(mw.machineId, '/header-timeout'), Object.assign({ headerTimeoutSec: mw.picked }, wait)).then(function (res) {
+        mw.stored = mw.picked;
+        mw.dirty = false;
+        mw.result = wait.whenIdle ? { ok: true, text: SAVED_FOR_LATER } : null;
+        if (wait.whenIdle) jobWaits(mw.v, WAIT_JOB);
+        else followNewJob(mw.v, res, WAIT_JOB);
+      });
     }).catch(function (e) { errShow('mw-err', mw.node, machineErrText(e, 'Could not save the wait.')); });
   }
 
@@ -3316,14 +4293,35 @@
       '<li>' + (st.connected ? 'Already connected to GoProxy' : 'Connect it to GoProxy; it becomes the active account of that opencode') + '</li>' +
       '<li>Set its default model</li>' +
       '<li>Turn on its web UI on your network and check that it opens</li></ol>';
+    // AI access to Remote PCs: the PCs opencode on this PC may use (MCP).
+    var mcpOn = v.mcpMachines || [];
+    var mcpAll = !!v.mcpAllMachines;
+    var mcpPCs = (mach.list || []).filter(function (x) { return x.confirmed; });
+    var mcpHTML = mcpPCs.length ? '<div class="field mcp-all-scope" id="wp-mcp"><div class="field-label">AI access to Remote PCs (MCP)</div>' +
+      mcpAllHTML('wp-mcp-all', 'machine-check', mcpAll) + mcpListOpen(mcpAll) +
+      mcpPCs.map(function (x) {
+        return '<label class="machine-check"><input type="checkbox" class="wp-mcp-pc" value="' + escapeHtml(x.id) + '"' +
+          (mcpOn.indexOf(x.id) >= 0 ? ' checked' : '') + '> <span>' + escapeHtml(x.name) + '</span></label>';
+      }).join('') + '</div>' +
+      '<p class="setting-note">opencode on ' + escapeHtml(v.name) + ' can list the chosen PCs, run commands on them and get short SSH logins, ' +
+      'with its own key. All PCs also covers PCs you add later, once their host key is confirmed. ' +
+      'Needs Settings → AI access to Remote PCs on. Untick everything to take the access away.</p></div>' : '';
     var extra = '<div class="field"><label class="field-label" for="wp-model">Default model</label><div class="select-wrap"><select class="field-select" id="wp-model" disabled><option>Loading…</option></select></div>' +
       '<p class="setting-note" id="wp-model-note"></p></div>' +
-      machineField('wp-port', 'Web UI port', 'number', String(v.webUIPort || st.webUIPort || MACHINE_WEBUI_PORT), '');
+      machineField('wp-port', 'Web UI port', 'number', String(v.webUIPort || st.webUIPort || MACHINE_WEBUI_PORT), '') + mcpHTML;
     webPasswordDialog('Setup OpenCode on ' + v.name, intro, keep, 'Set up', extra, function (pw, wrap) {
       var n = parseInt($('#wp-port', wrap).value, 10);
       if (!(n >= 1 && n <= 65535)) { errShow('wp-err', wrap, 'Port must be between 1 and 65535.'); return false; }
       var sel = $('#wp-model', wrap);
-      startMachineJob(v, '/actions/setup', { password: pw, port: n, defaultModel: sel.disabled ? '' : sel.value }, 'Setup OpenCode');
+      var body = { password: pw, port: n, defaultModel: sel.disabled ? '' : sel.value };
+      if (mcpAllOn(wrap, 'wp-mcp-all')) {
+        body.mcpAllMachines = true;
+      } else {
+        var ticked = Array.prototype.map.call(wrap.querySelectorAll('.wp-mcp-pc:checked'), function (c) { return c.value; });
+        // A list only when there is something to give or to take away.
+        if (ticked.length || mcpOn.length || mcpAll) body.mcpMachines = ticked;
+      }
+      startSetupJob(v, body);
     });
     api.get(machinePath(v.id, '/models'), { quiet: true }).then(function (res) {
       var sel = $('#wp-model');
@@ -3495,6 +4493,32 @@
         paintRevealed();
       });
     });
+    on('mach-dsh-setup', function () {
+      var p = dshParams(v);
+      if (!p) return;
+      if (mcpAllOn(el, 'dsh-mcp-all')) {
+        p.mcpAllMachines = true;
+      } else {
+        var ticked = Array.prototype.map.call(el.querySelectorAll('.dsh-mcp-pc:checked'), function (c) { return c.value; });
+        // A list only when there is something to give or to take away.
+        if (ticked.length || (v.dshMCPMachines || []).length || v.dshMCPAllMachines) p.mcpMachines = ticked;
+      }
+      startDSHSetupJob(v, p);
+    });
+    on('mach-dsh-restart', function () {
+      var p = dshParams(v);
+      if (p) startMachineJob(v, '/actions/dsh-restart', p, 'Restart the DSH web UI');
+    });
+    on('mach-dsh-update', function () { startMachineJob(v, '/actions/dsh-update', {}, 'Update DSH'); });
+    on('mach-dsh-rollback', function () { confirmDSHRollback(v); });
+    on('mach-dsh-linger', function () { startMachineJob(v, '/actions/dsh-linger', {}, jobName('dsh-linger')); });
+    on('mach-dsh-copy', function () { copyDSHLink(v); });
+    on('mach-dsh-disconnect', function () { confirmDSHDisconnect(v); });
+    var dshMore = $('#mach-dsh .machine-more', el);
+    if (dshMore) dshMore.addEventListener('toggle', function () { mach.dshMoreOpen = dshMore.open; });
+    $$('[data-dsh-open]', el).forEach(function (b) {
+      b.addEventListener('click', function () { openDSH(v); });
+    });
     on('mach-usage-revoke', function () { revokeMachineSignin(v); });
     on('mach-usage-reconnect', function () { confirmConnect(v); });
     var hide = $('#mach-pw-hide', el);
@@ -3502,18 +4526,135 @@
   }
 
 
+  // ---- Apps on a PC: web apps on its localhost, opened through GoProxy ----
+  // Server: core/internal/admin/pcapps.go. mach.found holds the programs found
+  // on the PC; they are looked for once per visit of the page, and on demand.
+
+  function machAppsSectionHTML(v) {
+    var apps = v.apps || [];
+    var port = apps.map(function (a) { return a.gatewayPort; }).filter(Boolean)[0];
+    return '<section class="card machine-section" id="mach-apps"><div class="card-header"><h3>Apps on this PC</h3></div>' +
+      '<p class="machine-state">Web apps that run on ' + escapeHtml(v.name) + ', such as a dev server. GoProxy opens them in this browser, also when they answer only on the PC itself (localhost).</p>' +
+      (apps.length ? '<ul class="app-list">' + apps.map(function (a) {
+        return '<li><span class="app-name">' + escapeHtml(a.name) + '</span><span class="muted">localhost:' + a.port + '</span>' +
+          '<span class="machine-btns"><button class="btn btn-primary btn-sm" data-app-open="' + escapeHtml(a.id) + '" aria-label="Open ' + escapeHtml(a.name) + '">Open</button>' +
+          '<button class="btn btn-ghost btn-sm" data-app-remove="' + escapeHtml(a.id) + '" aria-label="Remove ' + escapeHtml(a.name) + ' from the list">Remove</button></span></li>';
+      }).join('') + '</ul>' : '') +
+      '<div id="mach-apps-found">' + machFoundHTML(v) + '</div>' +
+      '<div class="app-add">' + machineField('mach-app-port', 'Port', 'number', '', '5173') +
+      machineField('mach-app-name', 'Name (optional)', 'text', '', 'Shop') +
+      '<button class="btn btn-secondary btn-sm" id="mach-app-add">Add and open</button></div>' +
+      '<div class="machine-dlg-err" id="mach-app-err" hidden></div>' +
+      (port ? '<p class="setting-note">Each app opens on a port of GoProxy, for example ' + port + '. If a page does not load on another device, allow its port in the firewall of the computer GoProxy runs on.</p>' : '') +
+      '</section>';
+  }
+
+  function machFoundHTML(v) {
+    var f = mach.found && mach.found.id === v.id ? mach.found : null;
+    if (!f) return '';
+    if (f.loading) return '<p class="muted">Looking for running apps…</p>';
+    var saved = (v.apps || []).map(function (a) { return a.port; });
+    var list = f.list.filter(function (x) { return saved.indexOf(x.port) < 0; });
+    var again = ' <button class="btn btn-ghost btn-sm" id="mach-app-look">Look again</button>';
+    if (f.error) return '<p class="muted">Could not look for running apps: ' + escapeHtml(f.error) + again + '</p>';
+    if (!list.length) return '<p class="muted">No other running app found.' + again + '</p>';
+    return '<p class="muted">Running on the PC. Click one to add and open it.' + again + '</p>' +
+      '<div class="app-found">' + list.map(function (x) {
+        return '<button class="chip" data-app-found="' + x.port + '" data-app-name="' + escapeHtml(x.process || '') + '">' +
+          (x.process ? escapeHtml(x.process) + ' · ' : 'Port ') + x.port + '</button>';
+      }).join('') + '</div>';
+  }
+
+  function paintFound() {
+    var box = $('#mach-apps-found', viewEl);
+    if (box && mach.page) box.innerHTML = machFoundHTML(mach.page.machine);
+  }
+
+  function lookForApps(v) {
+    var f = mach.found = { id: v.id, loading: true, list: [] };
+    paintFound();
+    api.get(machinePath(v.id, '/apps'), { quiet: true }).then(function (res) {
+      f.list = res.found || [];
+      f.error = res.findError || '';
+    }).catch(function (e) {
+      f.error = termErrText(e, 'the PC did not answer');
+    }).then(function () {
+      f.loading = false;
+      if (mach.found === f) paintFound();
+    });
+  }
+
+  function openApp(v, app) {
+    machineRecheck(v, '/apps/' + encodeURIComponent(app.id) + '/open', 'Open ' + app.name + ' on ' + v.name, function (res) {
+      if (!res || !res.url) return;
+      var w = window.open(res.url, '_blank');
+      if (!w) {
+        toast('Your browser blocked the new tab. Allow pop-ups for GoProxy, then click Open again.', 'error');
+        return;
+      }
+      try { w.opener = null; } catch (e) { /* closed already */ }
+    });
+  }
+
+  function wireApps(v, el) {
+    var box = $('#mach-apps', el);
+    function add(port, name) {
+      errShow('mach-app-err', box, '');
+      if (!(port >= 1 && port <= 65535)) { errShow('mach-app-err', box, 'Enter the port of the app, 1 to 65535.'); return; }
+      api.post(machinePath(v.id, '/apps'), { port: port, name: name }, { quiet: true }).then(function (app) {
+        $('#mach-app-port', viewEl).value = $('#mach-app-name', viewEl).value = '';
+        openApp(v, app);
+        return refreshMachinePage(v.id, true);
+      }).catch(function (e) { errShow('mach-app-err', viewEl, termErrText(e, 'Could not add the app.')); });
+    }
+    function addTyped() { add(parseInt($('#mach-app-port', box).value, 10), $('#mach-app-name', box).value.trim()); }
+    box.addEventListener('click', function (e) {
+      var b = e.target.closest('button');
+      if (!b) return;
+      function app(attr) { return (v.apps || []).filter(function (a) { return a.id === b.getAttribute(attr); })[0]; }
+      if (b.id === 'mach-app-add') addTyped();
+      else if (b.id === 'mach-app-look') lookForApps(v);
+      else if (b.hasAttribute('data-app-found')) add(+b.getAttribute('data-app-found'), b.getAttribute('data-app-name'));
+      else if (b.hasAttribute('data-app-open')) openApp(v, app('data-app-open'));
+      else if (b.hasAttribute('data-app-remove')) removeApp(v, app('data-app-remove'));
+    });
+    $$('input', box).forEach(function (f) {
+      f.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); addTyped(); } });
+    });
+    if ((v.status || {}).online && !machineNeedsKey(v) && (!mach.found || mach.found.id !== v.id)) lookForApps(v);
+  }
+
+  function removeApp(v, app) {
+    confirmDialog('Remove ' + app.name + ' from the list? The app itself goes on; pages that are open through GoProxy stop.', {
+      title: 'Remove app', confirmLabel: 'Remove'
+    }).then(function (ok) {
+      if (!ok) return;
+      return api.del(machinePath(v.id, '/apps/' + encodeURIComponent(app.id)), { quiet: true }).then(function () {
+        return refreshMachinePage(v.id, true);
+      });
+    }).catch(function (e) { toast(termErrText(e, 'Could not remove the app.'), 'error'); });
+  }
+
   // ---- PC terminal: xterm.js over the admin websocket ----
   // The ticket route re-checks the admin password when the web login is older
   // than 10 minutes. The socket then carries raw terminal bytes both ways; text
-  // frames from the browser are JSON control messages (resize only).
-  // Server: core/internal/admin/terminal.go.
+  // frames are JSON messages: resize from the browser, and which terminal this
+  // is from GoProxy. GoProxy keeps the shell when the page goes away (a phone
+  // that sleeps); the next page goes on with it and first gets its last output.
+  // Server: core/internal/admin/terminal.go, core/internal/terminal.
   var TERM_CLOSE_TEXT = {
     1000: 'Shell exited',
     4001: 'Closed after 30 minutes idle',
-    4002: 'Too many terminals open (4 max)',
+    1001: 'The GoProxy login ended',
+    4002: "Too many terminals open. End one on its PC's page first",
     4003: "This PC's identity changed",
-    4004: "Couldn't connect"
+    4004: "Couldn't connect",
+    4005: 'Opened in another window or on another device',
+    4006: 'This terminal has ended'
   };
+  // After these the shell still runs, and so it does when the connection is lost.
+  var TERM_STILL_RUNS = { 4001: true, 4005: true };
+  var TERM_RETRY_MS = [500, 1000, 2000, 4000, 8000, 15000];
   var TERM_KEYS = { esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D', ctrlc: '\x03' };
   // Cursor keys switch to SS3 sequences when the shell asks for application mode.
   var TERM_KEYS_APP = { up: '\x1bOA', down: '\x1bOB', right: '\x1bOC', left: '\x1bOD' };
@@ -3537,10 +4678,13 @@
     return { cols: Math.min(500, Math.max(20, cols)), rows: Math.min(200, Math.max(5, rows)) };
   }
 
-  function termTicket(id, size, password) {
-    var body = { cols: size.cols, rows: size.rows };
+  // termTicket: req is {id, addr, cols, rows, terminal}; terminal is a kept one
+  // to go on with.
+  function termTicket(req, password) {
+    var body = { cols: req.cols, rows: req.rows, keep: true };
+    if (req.terminal) body.terminal = req.terminal;
     if (password) body.password = password;
-    return api.post(machinePath(id, '/terminal-ticket'), body, { quiet: true });
+    return api.post(machinePath(req.id, '/terminal-ticket'), body, { quiet: true });
   }
 
   // termErrText shows the API's own message when it sent one.
@@ -3552,30 +4696,30 @@
   // termGetTicket gets a one-time ticket. When the server wants the admin
   // password, the dialog asks for it first. Callbacks run only while the
   // page it was asked on is still open.
-  function termGetTicket(id, addr, size, onTicket, onFail) {
+  function termGetTicket(req, onTicket, onFail) {
     if (termPending) return;
     termPending = true;
     var hash = location.hash;
     function stillHere() { return location.hash === hash; }
-    termTicket(id, size).then(function (res) {
+    termTicket(req).then(function (res) {
       termPending = false;
       if (stillHere()) onTicket(res.ticket);
     }).catch(function (e) {
       termPending = false;
       if (e && e.status === 401 && e.data && e.data.error === 'password required') {
-        if (stillHere()) termAskPassword(id, addr, size, onTicket);
+        if (stillHere()) termAskPassword(req, onTicket);
         return;
       }
-      toast(termErrText(e, 'Could not open the terminal.'), 'error');
-      if (onFail) onFail();
+      if (onFail) onFail(e);
+      else toast(termErrText(e, 'Could not open the terminal.'), 'error');
     });
   }
 
-  function termAskPassword(id, addr, size, onTicket) {
+  function termAskPassword(req, onTicket) {
     var hash = location.hash;
     var body = document.createElement('div');
-    body.innerHTML = '<p class="term-pw-hint">Enter the admin password to open a terminal on ' + escapeHtml(addr) +
-      '. It is asked again after 10 minutes.</p>' +
+    body.innerHTML = '<p class="term-pw-hint">Enter the admin password to ' + (req.terminal ? 'go back to the' : 'open a') +
+      ' terminal on ' + escapeHtml(req.addr) + '. It is asked again after 10 minutes.</p>' +
       machineField('term-pw', 'Admin password', 'password', '', '') +
       '<div class="machine-dlg-err" id="term-pw-err" hidden></div>';
     var dlg = openModal('Open terminal', body, {
@@ -3587,7 +4731,7 @@
           onClick: function () {
             var pw = $('#term-pw', body).value;
             if (!pw) { errShow('term-pw-err', body, 'Enter the admin password.'); return false; }
-            termTicket(id, size, pw).then(function (res) {
+            termTicket(req, pw).then(function (res) {
               dlg.close();
               if (location.hash === hash) onTicket(res.ticket);
             }).catch(function (e) {
@@ -3607,15 +4751,57 @@
     pwIn.focus();
   }
 
-  // termOpen is the "Open terminal" button: ticket first (dialog if needed),
-  // then the panel.
-  function termOpen(v) {
+  // termLast is the PC's kept terminal that was used last, or null.
+  function termLast(v) {
+    function used(k) { return k.open ? Infinity : Date.parse(k.left || k.started); }
+    return (v.terminals || []).reduce(function (a, k) { return !a || used(k) >= used(a) ? k : a; }, null);
+  }
+
+  // termButtonsHTML: with a kept terminal the button goes back to it, and the
+  // PC's page also offers a new one.
+  function termButtonsHTML(v, attrs, more) {
+    var off = machineNeedsKey(v) ? ' disabled title="Confirm this PC first"' : '';
+    var last = termLast(v);
+    return '<button class="btn btn-term btn-sm" ' + attrs + off + '>' + (last ? 'Back to terminal' : 'Open terminal') + '</button>' +
+      (last && more ? '<button class="btn btn-secondary btn-sm" data-term-new' + off + '>New terminal</button>' : '');
+  }
+
+  // termKeptHTML lists the PC's kept terminals in its Overview.
+  function termKeptHTML(v) {
+    return (v.terminals || []).map(function (k) {
+      return '<span class="term-kept"><span>' + (k.open ? 'Open now' : 'Left ' + agoText(k.left || k.started)) +
+        ', started ' + escapeHtml(new Date(k.started).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) + '</span> ' +
+        '<button class="btn btn-ghost btn-sm" data-term-go="' + escapeHtml(k.id) + '">Open</button>' +
+        '<button class="btn btn-ghost btn-sm" data-term-end="' + escapeHtml(k.id) + '">End</button></span>';
+    }).join('');
+  }
+
+  function termConfirmEnd(v, id) {
+    return confirmDialog('End this terminal on ' + v.name + '? What runs in it stops.', {
+      title: 'End terminal', confirmLabel: 'End terminal', danger: true
+    }).then(function (ok) {
+      if (!ok) return false;
+      return api.del(machinePath(v.id, '/terminals/' + encodeURIComponent(id)), { quiet: true }).catch(function (e) {
+        if (!e || e.status !== 404) throw e; // it has ended by itself
+      }).then(function () { return true; });
+    }).catch(function (e) {
+      toast(termErrText(e, 'Could not end the terminal.'), 'error');
+      return false;
+    });
+  }
+
+  // termOpen shows a terminal: the kept one with this id, or a new one. Ticket
+  // first (dialog if needed), then the panel.
+  function termOpen(v, id) {
     if (term && term.ws && term.machineId === v.id) { term.xt.focus(); return; }
     termDispose(); // an ended terminal, or one for another PC
-    termGetTicket(v.id, termAddr(v), termGuessSize(), function (ticket) {
+    var size = termGuessSize();
+    termGetTicket({ id: v.id, addr: termAddr(v), cols: size.cols, rows: size.rows, terminal: id }, function (ticket) {
       if (term) return;
-      var t = termMount(v.id, termAddr(v));
-      if (t) termConnect(t, ticket);
+      var t = termMount(v);
+      if (!t) return;
+      t.id = id || '';
+      termConnect(t, ticket);
     });
   }
 
@@ -3656,7 +4842,8 @@
 
   // termMount builds the terminal window. It lies over the page, outside the
   // view, so redraws, scrolling and the view's animation never touch it.
-  function termMount(id, addr) {
+  function termMount(v) {
+    var addr = termAddr(v);
     var overlay = document.createElement('div');
     overlay.className = 'term-overlay';
     var panel = document.createElement('section');
@@ -3668,7 +4855,8 @@
       '<div class="term-actions">' +
       '<button class="btn btn-secondary btn-sm" id="term-reconnect" disabled>Reconnect</button>' +
       '<button class="btn btn-secondary btn-sm" id="term-full">Full screen</button>' +
-      '<button class="btn btn-ghost btn-sm" id="term-close">Close</button></div></div>' +
+      '<button class="btn btn-secondary btn-sm" id="term-end" disabled title="End the shell and what runs in it">End</button>' +
+      '<button class="btn btn-ghost btn-sm" id="term-close" title="Close this window. The shell goes on for 24 hours.">Close</button></div></div>' +
       '<div class="term-screen" id="term-screen"></div>' +
       '<div class="term-keys" id="term-keys">' +
       '<button class="btn btn-secondary btn-sm" data-key="esc">Esc</button>' +
@@ -3683,7 +4871,12 @@
     overlay.appendChild(panel);
     document.body.appendChild(overlay);
 
-    var t = { machineId: id, addr: addr, hash: location.hash, overlay: overlay, panel: panel, ws: null, ctrl: false, resizeTimer: null, disposed: false };
+    // id names the shell GoProxy keeps ('' = none yet); typed: something was
+    // sent to it; lost: the connection broke off and the shell goes on.
+    var t = {
+      machineId: v.id, addr: addr, hash: location.hash, overlay: overlay, panel: panel, ws: null, ctrl: false, resizeTimer: null, disposed: false,
+      id: '', typed: false, mute: 0, lost: false, tries: 0, retryTimer: null
+    };
     t.sheets = [];
     t.xt = new window.Terminal({
       documentOverride: termDocument(t.sheets),
@@ -3715,7 +4908,15 @@
       termFit(t);
       t.xt.focus();
     });
-    $('#term-close', panel).addEventListener('click', termDispose);
+    $('#term-end', panel).addEventListener('click', function () {
+      termConfirmEnd(v, t.id).then(function (ended) {
+        if (term !== t) return;
+        if (ended) termDispose(); else t.xt.focus();
+      });
+    });
+    $('#term-close', panel).addEventListener('click', function () {
+      if (termDispose()) toast('The terminal goes on. Back to terminal opens it again within 24 hours.', 'info');
+    });
     var keys = $('#term-keys', panel);
     // Keep focus in the terminal so the phone keyboard stays up.
     keys.addEventListener('mousedown', function (e) { e.preventDefault(); });
@@ -3745,23 +4946,63 @@
       termScheduleResize(t);
       t.xt.focus();
     };
+    var replay = false; // the next bytes are the shell's last output
     ws.onmessage = function (e) {
-      if (t.ws !== ws || typeof e.data === 'string') return;
-      t.xt.write(new Uint8Array(e.data));
+      if (t.ws !== ws) return;
+      if (typeof e.data === 'string') {
+        var m = JSON.parse(e.data);
+        if (m.type !== 'terminal') return;
+        t.id = m.id;
+        t.lost = false;
+        t.tries = 0;
+        if (m.replay) { replay = true; t.typed = true; }
+        t.xt.reset(); // what an old connection left on the screen
+        termBtns(t);
+        return;
+      }
+      if (!replay) { t.xt.write(new Uint8Array(e.data)); return; }
+      // Old output may hold questions to the terminal (its colours, the cursor's
+      // place). They were answered then: an answer now would be typed input.
+      replay = false;
+      t.mute++;
+      t.xt.write(new Uint8Array(e.data), function () { t.mute--; });
     };
     ws.onclose = function (e) {
       if (t.ws !== ws) return;
       t.ws = null;
-      termStatus(t, 'Closed: ' + termCloseText(e), true);
-      t.xt.write('\r\n\x1b[0m\x1b[31m' + termCloseText(e) + '.\x1b[0m Press Enter to connect again.\r\n');
-      termBtns(t);
+      if (t.id && !TERM_CLOSE_TEXT[e.code]) { t.lost = true; termRetry(t); return; }
+      if (!TERM_STILL_RUNS[e.code]) { t.id = ''; t.typed = false; }
+      termClosed(t, TERM_CLOSE_TEXT[e.code] || 'Connection lost');
     };
   }
 
-  function termCloseText(e) {
-    if (TERM_CLOSE_TEXT[e.code]) return TERM_CLOSE_TEXT[e.code];
-    return 'Connection lost';
+  function termClosed(t, text) {
+    termStatus(t, 'Closed: ' + text, true);
+    t.xt.write('\r\n\x1b[0m\x1b[31m' + text + '.\x1b[0m Press Enter ' + (t.id ? 'to go on' : 'for a new terminal') + '.\r\n');
+    termBtns(t);
   }
+
+  // termRetry goes back to a shell after a lost connection: a few times by
+  // itself, and again when the page comes back to the front.
+  function termRetry(t) {
+    clearTimeout(t.retryTimer);
+    if (t.tries >= TERM_RETRY_MS.length) { termClosed(t, 'Connection lost'); return; }
+    termStatus(t, 'Connection lost. Connecting again…', true);
+    termBtns(t);
+    if (document.hidden) return;
+    t.retryTimer = setTimeout(function () {
+      if (term === t && !t.ws && !document.hidden) termReconnect(t);
+    }, TERM_RETRY_MS[t.tries++]);
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    var t = term;
+    if (document.hidden || !t) return;
+    if (t.ws) { termScheduleResize(t); return; } // a dead connection shows itself when something is sent
+    if (!t.lost) return;
+    t.tries = 0;
+    termRetry(t);
+  });
 
   function termStatus(t, text, closed) {
     var el = $('#term-status', t.panel);
@@ -3771,22 +5012,29 @@
 
   function termBtns(t) {
     $('#term-reconnect', t.panel).disabled = !!t.ws;
+    $('#term-end', t.panel).disabled = !t.id;
   }
 
   function termReconnect(t) {
     if (t.ws || termPending || term !== t) return;
-    termGetTicket(t.machineId, t.addr, { cols: t.xt.cols, rows: t.xt.rows }, function (ticket) {
-      if (term !== t) return;
-      t.xt.reset(); // the old session may have left colours or a full-screen program behind
+    termGetTicket({ id: t.machineId, addr: t.addr, cols: t.xt.cols, rows: t.xt.rows, terminal: t.id }, function (ticket) {
+      if (term !== t || t.ws) return;
+      if (!t.id) t.xt.reset(); // the old session may have left colours or a full-screen program behind
       termConnect(t, ticket);
-    }, function () { termBtns(t); });
+    }, function (e) {
+      if (term !== t) return;
+      if (t.lost && !(e && e.status)) { termRetry(t); return; } // GoProxy did not answer
+      toast(termErrText(e, 'Could not open the terminal.'), 'error');
+      termBtns(t);
+    });
   }
 
   // termInput sends keystrokes as binary frames. A sticky Ctrl turns the next
   // single key into its control character.
   function termInput(t, s) {
+    if (t.mute) return;
     if (!t.ws) {
-      if (s === '\r') termReconnect(t);
+      if (s === '\r') { t.tries = 0; termReconnect(t); }
       return;
     }
     if (t.ctrl) {
@@ -3858,6 +5106,7 @@
 
   function termSend(t, s) {
     if (!t.ws || t.ws.readyState !== WebSocket.OPEN) return;
+    t.typed = true;
     var bytes = new TextEncoder().encode(s);
     var start = 0;
     while (start < bytes.length) {
@@ -3886,21 +5135,28 @@
     }, 150);
   }
 
-  // termDispose ends the terminal: the socket closes (the SSH session with
-  // it) and the xterm instance is released.
+  // termDispose closes the terminal window. GoProxy keeps the shell, except one
+  // nobody typed into. It returns true when a shell goes on.
   function termDispose() {
     var t = term;
-    if (!t) return;
+    if (!t) return false;
     term = null;
     t.disposed = true;
     clearTimeout(t.resizeTimer);
+    clearTimeout(t.retryTimer);
     t.sizeWatch.disconnect();
     var ws = t.ws;
     t.ws = null;
-    if (ws) { try { ws.close(1000); } catch (e) { /* already closing */ } }
+    if (ws) {
+      try {
+        if (!t.typed && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'end' }));
+        ws.close(1000);
+      } catch (e) { /* already closing */ }
+    }
     try { t.xt.dispose(); } catch (e) { /* already disposed */ }
     document.adoptedStyleSheets = document.adoptedStyleSheets.filter(function (x) { return t.sheets.indexOf(x) < 0; });
     t.overlay.remove();
+    return !!t.id && t.typed;
   }
 
   // ---- add dialog: details, fingerprint, access, done ----
@@ -4069,9 +5325,18 @@
     stepDetails();
   }
 
-  state.onMachine = function () { reloadMachineView(); };
+  // The event names the PC: a PC page follows only its own.
+  state.onMachine = function (ev) {
+    if (CURRENT_VIEW !== 'machines') return;
+    var id = machineIdFromHash();
+    if (!id) reloadMachineView();
+    else if (!ev || !ev.machineId || ev.machineId === id) refreshMachinePage(id, true);
+  };
   state.onMachineJob = function (ev) {
-    if (ev && mach.job && ev.jobId === mach.job.jobId) followJob();
+    if (!ev) return;
+    if (mach.job && ev.jobId === mach.job.jobId) { followJob(); return; }
+    // Started somewhere else, or its wait ended: the open page picks it up.
+    if (CURRENT_VIEW === 'machines' && ev.machineId === machineIdFromHash()) refreshMachinePage(ev.machineId, false);
   };
 
   registerView('machines', renderMachinesView);
@@ -4079,9 +5344,7 @@
   registerView('statistics', renderStatisticsView);
   registerView('sessions', renderSessionsView);
   registerView('accounts', renderAccountsView);
-  registerView('routing', renderRoutingView);
   registerView('settings', renderSettingsView);
-  registerView('models', renderModelsView);
   registerView('opencode-approve', renderApproveView);
 
   // ------------------------------------------------------------------
@@ -4113,7 +5376,7 @@
   function stampAccountRows(d) {
     var list = $('[data-role="account-list"]', viewEl);
     if (!list) return;
-    var accs = (d && d.accounts) || [];
+    var accs = ungroupedAccounts(d);
     var preferred = (d && d.routing && d.routing.preferred) || '';
     $$('.account-row', list).forEach(function (row, i) {
       if (accs[i]) row._fp = accountRow(accs[i], i, preferred);
@@ -4129,7 +5392,7 @@
     if (accountsPane !== 'providers') return false; // users pane has no live data
     var list = $('[data-role="account-list"]', viewEl);
     if (!list) return false;
-    var accs = (d && d.accounts) || [];
+    var accs = ungroupedAccounts(d); // the others are in their group's card
     var preferred = (d && d.routing && d.routing.preferred) || '';
     var rows = $$('.account-row', list);
     var domIds = rows.map(function (r) { return r.getAttribute('data-id'); });
@@ -4259,7 +5522,8 @@
     if (!accounts.length && !groups.length) {
       return html + '<div class="empty-state"><div class="empty-icon">' + icon('users', 28) + '</div>' +
         '<h3>No providers yet</h3>' +
-        '<p>Add your first OpenCode Go or Command Code key, or a provider group. Accounts are probed and validated before they can serve traffic.</p></div>';
+        '<p>Add your first OpenCode Go or Command Code key, or a provider group. Accounts are probed and validated before they can serve traffic.</p>' +
+        '<div class="empty-actions">' + RESTORE_BUTTON + '</div></div>';
     }
     if (groups.length) {
       html += '<div class="section-divider"><h3>Provider accounts</h3>' +
@@ -4536,17 +5800,17 @@
       if (c.tier) bits.push('plan ' + c.tier);
       if (c.hasBalance) bits.push('balance ' + FMT.money(c.balanceUsd || 0));
     }
-    // The usage bars already show each window's credits. The numbers are
-    // repeated here only when no bars are drawn (usage unsupported).
-    if (a.quota.unsupported) (c.windows || []).forEach(function (w) {
+    // Credits are not shown on the card; the exact numbers are in the tooltip.
+    var tip = 'Open-Design control plane: read with the control key; counts for the switch threshold';
+    (c.windows || []).forEach(function (w) {
       if (!w) return;
       var label = w.name || (w.durationSeconds === 18000 ? '5h' : (w.durationSeconds === 604800 ? '7d' : 'window'));
-      bits.push(label + ' ' + FMT.compact(w.usedCredits || 0) + '/' + FMT.compact(w.limitCredits || 0) + ' credits');
+      tip += '\n' + label + ': ' + FMT.compact(w.usedCredits || 0) + ' of ' + FMT.compact(w.limitCredits || 0) + ' credits';
     });
     if (!bits.length && !c.note) return '';
     var label = a.quotaAdvisory ? 'Control' : 'Usage';
     var note = c.note ? '<span class="muted">' + escapeHtml(c.note) + '</span>' : '';
-    return '<div class="ar-sub ar-control" title="Open-Design control plane \u2014 display-only; never used for routing">' +
+    return '<div class="ar-sub ar-control" title="' + escapeHtml(tip) + '">' +
       '<span class="tracked-label">' + label + '</span>' +
       (bits.length ? '<span>' + escapeHtml(bits.join(' \u00b7 ')) + '</span>' : '') +
       note + '</div>';
@@ -4609,9 +5873,7 @@
       body.innerHTML = html;
       var copy = body.querySelector('[data-od="copy"]');
       if (copy && url) copy.addEventListener('click', function () {
-        (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject())
-          .then(function () { toast('Link copied', 'success'); })
-          .catch(function () { toast('Copy failed', 'error'); });
+        copyAndTell(url, 'Link copied');
       });
       var retry = body.querySelector('[data-od="retry"]');
       if (retry) retry.addEventListener('click', function () { modal.close(); signInForUsage(acct); });
@@ -4698,11 +5960,11 @@
     } else if (a.provider === 'open-design') {
       chips += '<span class="chip chip-grey chip-badge">open-design</span>';
       if (a.quotaAdvisory && a.quota && !a.quota.unsupported) {
-        chips += '<span class="chip chip-amber chip-badge" title="Quota read on the control plane with the control key \u2014 display-only, never used for routing">control quota</span>';
+        chips += '<span class="chip chip-amber chip-badge" title="Quota read on the control plane with the control key; it counts for the switch threshold">control quota</span>';
       }
     }
     if (preferredId && preferredId === a.id) {
-      chips += '<span class="chip chip-green chip-state">preferred</span>';
+      chips += '<span class="chip chip-green chip-state">used first</span>';
     }
     var st = accountStatus(a);
     if (st === 'rate-limited') chips += '<span class="chip chip-red chip-state">rate-limited</span>';
@@ -4791,8 +6053,8 @@
       // back into the full priority order (grouped accounts keep their
       // positions). SetOrder requires every account id exactly once.
       var visible = rows.map(function (r) { return r.getAttribute('data-id'); });
-      visible.splice(to, 1);
-      visible.splice(from, 0, providerDragId);
+      visible.splice(from, 1);
+      visible.splice(to, 0, providerDragId);
       saveVisibleOrder(visible, 'Priority order saved');
     });
   }
@@ -4960,6 +6222,32 @@
     else menu.scrollIntoView({ block: 'nearest' }); // no room above either (small phones)
   }
 
+  // vpnCountries is NordVPN's country list ([{code, name, servers}]), loaded
+  // once from /api/vpn/countries for the Global VPN's exit country.
+  var vpnCountries = null;
+  var vpnCountriesLoading = false;
+
+  // vpnCountryOptions is the <option>s of the exit country: Any, then the
+  // list (or just the saved code while it loads).
+  function vpnCountryOptions(sel) {
+    var html = '<option value=""' + (sel ? '' : ' selected') + '>Any (NordVPN recommends)</option>';
+    var seen = false;
+    (vpnCountries || []).forEach(function (c) {
+      if (c.code === sel) seen = true;
+      html += '<option value="' + escapeHtml(c.code) + '"' + (c.code === sel ? ' selected' : '') + '>' +
+        escapeHtml(c.name) + ' (' + Number(c.servers || 0) + ' servers)</option>';
+    });
+    if (sel && !seen) html += '<option value="' + escapeHtml(sel) + '" selected>' + escapeHtml(sel) + '</option>';
+    return html;
+  }
+
+  // vpnCountryName is the name of a saved exit country ("any country" for "").
+  function vpnCountryName(code) {
+    if (!code) return 'any country';
+    for (var i = 0; i < (vpnCountries || []).length; i++) if (vpnCountries[i].code === code) return vpnCountries[i].name;
+    return code;
+  }
+
   // ------------------------------------------------------------------
   // Per-account VPN config modal (T6 — file picker via FileReader).
   // Global VPN mode hijacks this: when globalVpn.enabled, the modal is
@@ -4970,7 +6258,7 @@
     if (gv && gv.enabled) {
       var note = document.createElement('div');
       note.innerHTML = '<p class="confirm-text">VPN is managed globally. Disable Global VPN in Settings to configure per-account VPN.</p>' +
-        '<div class="setting-note muted mt-8">Global: ' + escapeHtml(gv.authUser || '') + ' \u00b7 ' + (gv.hasAuth ? 'credentials saved' : 'no credentials') + '</div>' +
+        '<div class="setting-note muted mt-8">Global: ' + escapeHtml(gv.authUser || '') + ' \u00b7 exit in ' + escapeHtml(vpnCountryName(gv.country || '')) + ' \u00b7 ' + (gv.hasAuth ? 'credentials saved' : 'no credentials') + '</div>' +
         (function () {
           var vs2 = (state.vpnFor ? state.vpnFor(acct.id) : null) || (state.data && state.data.vpn ? state.data.vpn[acct.id] : null);
           if (!vs2) return '';
@@ -5059,7 +6347,7 @@
         if (!hasExisting && !hasNew) { errEl.textContent = 'OVPN file is required when VPN is enabled'; errEl.hidden = false; return; }
       }
       var payload = { id: acct.id, vpn: { enabled: enabled } };
-      if (ovpnText != null) payload.vpn.ovpn = ovvpnText;
+      if (ovpnText != null) payload.vpn.ovpn = ovpnText;
       if (authUser) payload.vpn.authUser = authUser;
       if (authPass) payload.vpn.authPass = authPass;
       // When no new OVPN was picked, omit ovpn so backend preserves the stored value (merge).
@@ -5079,31 +6367,42 @@
   }
 
   // revealKey shows the raw key (GET /api/state?showKeys=1) or the masked form.
+  // The server asks for the admin password again when the last entry is over
+  // 10 minutes old; verify-password refreshes that check, then it retries.
   function revealKey(acct) {
     var holder = document.createElement('div');
     holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
     openModal('API key \u2014 ' + acct.name, holder, { width: '480px' });
-    api.get('/api/state', { query: { showKeys: 1 } }).then(function (snap) {
-      var found = null;
-      (snap && snap.accounts || []).forEach(function (a) {
-        if (a.id === acct.id) found = a;
-      });
-      var key = (found && found.key) ? found.key : acct.keyMasked;
-      holder.innerHTML = '<div class="token-dialog"><div class="token-value mono">' +
-        escapeHtml(key) + '</div>' +
-        '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
-      var copyBtn = $('.token-copy', holder);
-      if (copyBtn) copyBtn.addEventListener('click', function () {
-        navigator.clipboard.writeText(key).then(function () {
-          toast('Copied', 'success');
-        }).catch(function () {
-          toast('Copy failed', 'error');
+    var load = function () {
+      api.get('/api/state', { query: { showKeys: 1 }, quiet: true }).then(function (snap) {
+        var found = null;
+        (snap && snap.accounts || []).forEach(function (a) {
+          if (a.id === acct.id) found = a;
         });
+        var key = (found && found.key) ? found.key : acct.keyMasked;
+        holder.innerHTML = '<div class="token-dialog"><div class="token-value mono">' +
+          escapeHtml(key) + '</div>' +
+          '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
+        var copyBtn = $('.token-copy', holder);
+        if (copyBtn) copyBtn.addEventListener('click', function () {
+          copyAndTell(key);
+        });
+      }).catch(function (err) {
+        if (err && err.status === 401 && err.data && err.data.error === 'password required') {
+          mcpAskPassword('Show API key', 'Enter the admin password to show ' + acct.name + '\u2019s key.', function (pw) {
+            return api.post('/api/auth/verify-password', { password: pw }, { quiet: true });
+          }).then(function () {
+            load();
+          }).catch(function () {
+            holder.innerHTML = '<div class="dlg-empty">Cancelled.</div>';
+          });
+          return;
+        }
+        var msg = (err && err.data && err.data.error) || (err && err.message) || 'error';
+        holder.innerHTML = '<div class="dlg-empty">Failed to load key: ' + escapeHtml(msg) + '</div>';
       });
-    }).catch(function (err) {
-      holder.innerHTML = '<div class="dlg-empty">Failed to load key: ' +
-        escapeHtml((err && err.message) || 'error') + '</div>';
-    });
+    };
+    load();
   }
 
   // ------------------------------------------------------------------
@@ -5597,13 +6896,7 @@
     });
   }
 
-  function fmtDateTime(iso) {
-    if (!iso) return '\u2014';
-    var d = new Date(iso);
-    if (isNaN(d.getTime()) || d.getTime() === 0) return '\u2014';
-    return d.toISOString().slice(0, 10) + ' ' + fmtPad2(d.getHours()) + ':' + fmtPad2(d.getMinutes());
-  }
-  function fmtPad2(x) { return (x < 10 ? '0' : '') + x; }
+  function fmtDateTime(iso) { return FMT.dateTime(iso); }
 
   // openAddUserDialog: name + monthly budget → POST → one-time token dialog.
   function openAddUserDialog() {
@@ -5621,7 +6914,7 @@
           if (!name) return false;
           var budget = parseFloat($('#new-user-budget').value);
           if (isNaN(budget) || budget < 0) budget = 0;
-          api.post('/api/users', { name: name, monthlyBudget: budget }).then(function (created) {
+          return api.post('/api/users', { name: name, monthlyBudget: budget }).then(function (created) {
             toast('User created', 'success');
             state.refreshQuiet();
             showTokenDialog(created && created.token, 'User created \u2014 save the token', created && created.name);
@@ -5629,7 +6922,6 @@
             toast('Create failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
             return false;
           });
-          return false; // dialog closes only after the POST resolves
         } }
       ]
     });
@@ -5646,11 +6938,7 @@
     openModal(title || 'One-time token', holder, { width: '480px', dismissible: false });
     var copyBtn = $('.token-copy', holder);
     if (copyBtn) copyBtn.addEventListener('click', function () {
-      navigator.clipboard.writeText(token || '').then(function () {
-        toast('Token copied', 'success');
-      }).catch(function () {
-        toast('Copy failed', 'error');
-      });
+      copyAndTell(token || '', 'Token copied');
     });
   }
 
@@ -5765,258 +7053,33 @@
   }
 
   // ------------------------------------------------------------------
-  // Routing (Phase 5): pin models to ordered account chains.
-  // ------------------------------------------------------------------
-  function renderRoutingView(d) {
-    var r = (d && d.routing) || {};
-    var rules = r.rules || [];
-    var paused = !!r.paused;
-    var wildcard = null;
-    var specific = [];
-    rules.forEach(function (rule) {
-      if (rule.model === '*') wildcard = rule;
-      else specific.push(rule);
-    });
-    specific.sort(function (a, b) { return a.model < b.model ? -1 : a.model > b.model ? 1 : 0; });
-
-    var html = '<div class="view-header">' +
-      '<div><h2>Model routing</h2><p class="view-sub">(pin models to account chains)</p></div>' +
-      '<div class="view-actions">' +
-      '<label class="pause-toggle" title="Pause / resume all routing">' +
-      '<span class="pause-label">' + (paused ? 'Paused' : 'Pause') + '</span>' +
-      '<span class="switch"><input type="checkbox" id="routing-pause"' + (paused ? ' checked' : '') + '><span class="track"></span></span>' +
-      '</label>' +
-      '<button class="btn btn-secondary" id="routing-refresh"><span>' + icon('refresh', 15) + '</span> Refresh catalog</button>' +
-      '<button class="btn btn-primary" id="routing-add"><span>' + icon('plus', 15) + '</span> Add rule</button>' +
-      '</div></div>';
-
-    if (!rules.length) {
-      html += '<div class="empty-state"><div class="empty-icon">' + icon('route', 28) + '</div>' +
-        '<h3>No routing rules</h3>' +
-        '<p>All models use the global account order. Add a rule to pin a model to an ordered chain.</p></div>';
-    } else {
-      html += '<div class="rule-list">';
-      html += ruleRow(wildcard || { model: '*', chain: [] }, true);
-      specific.forEach(function (rule) {
-        html += ruleRow(rule, false);
-      });
-      html += '</div>';
-    }
-    viewEl.innerHTML = html;
-    wireRoutingView(d);
-  }
-
-  function ruleRow(rule, isWildcard) {
-    var d = state.data;
-    var model = rule.model;
-    var protocol = isWildcard ? null : (((d && d.modelProtocols) || {})[model] || 'chat');
-    var protoCls = protocol === 'responses' ? 'proto-indigo' : protocol === 'messages' ? 'proto-amber' : 'proto-blueGrey';
-    var names = {};
-    ((d && d.accounts) || []).forEach(function (a) { names[a.id] = a.name; });
-    var chainLabel = rule.chain && rule.chain.length
-      ? rule.chain.map(function (id) { return names[id] || id; }).join(' \u2192 ')
-      : 'global account order';
-    // Show provider groups covering this model (group-managed pools).
-    var groups = state.groupsForModel ? state.groupsForModel(model) : [];
-    var groupLabel = groups.length
-      ? ' <span class="muted">\u00b7 groups: ' + groups.map(function (g) { return escapeHtml(g.name); }).join(', ') + '</span>'
-      : '';
-
-    return '<div class="rule-row" data-model="' + escapeHtml(model) + '">' +
-      '<span class="rule-icon">' + icon(isWildcard ? 'infinity' : 'route', 18) + '</span>' +
-      '<div class="rule-main">' +
-      '<div class="rule-title">' + escapeHtml(isWildcard ? '* (default)' : model) +
-      (protocol ? ' <span class="protocol-chip ' + protoCls + '">' + escapeHtml(protocol) + '</span>' : '') + '</div>' +
-      '<div class="rule-sub">' + escapeHtml(isWildcard ? 'Default chain: ' : 'Chain: ') + escapeHtml(chainLabel) + groupLabel + '</div>' +
-      '</div>' +
-      '<div class="ar-actions">' +
-      '<button class="icon-btn" data-action="edit" data-model="' + escapeHtml(model) + '" title="Edit rule">' + icon('edit', 16) + '</button>' +
-      '<button class="icon-btn" data-action="delete" data-model="' + escapeHtml(model) + '" title="Delete rule">' + icon('trash', 16) + '</button>' +
-      '</div></div>';
-  }
-
-  function wireRoutingView(d) {
-    var r = (d && d.routing) || {};
-
-    var pause = $('#routing-pause');
-    if (pause) pause.addEventListener('change', function () {
-      var target = pause.checked ? '/api/actions/pause' : '/api/actions/resume';
-      api.post(target).then(function () {
-        state.refreshQuiet();
-        toast(pause.checked ? 'Routing paused' : 'Routing resumed', 'success');
-      }).catch(function () {
-        toast('Pause toggle failed', 'error');
-        pause.checked = !pause.checked;
-      });
-    });
-
-    var refresh = $('#routing-refresh');
-    if (refresh) refresh.addEventListener('click', function () {
-      refresh.classList.add('is-loading');
-      refresh.disabled = true;
-      api.post('/api/actions/refresh-models').then(function (res) {
-        state.refreshQuiet();
-        toast(catalogRefreshSummary(res), 'success');
-      }).catch(function (err) {
-        toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-      }).finally(function () {
-        refresh.classList.remove('is-loading');
-        refresh.disabled = false;
-      });
-    });
-
-    var add = $('#routing-add');
-    if (add) add.addEventListener('click', function () { openRuleDialog(null, false, d); });
-
-    $$('.rule-row [data-action]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var model = btn.getAttribute('data-model');
-        var action = btn.getAttribute('data-action');
-        var rules = (d.routing && d.routing.rules) || [];
-        var rule = null;
-        rules.forEach(function (x) { if (x.model === model) rule = x; });
-        if (action === 'edit') openRuleDialog(rule, model === '*', d);
-        else if (action === 'delete') {
-          var next = rules.filter(function (x) { return x.model !== model; });
-          api.put('/api/routing', { rules: next, preferred: (d.routing && d.routing.preferred) || '' })
-            .then(function () {
-              state.refreshQuiet();
-              toast('Rule removed', 'success');
-            }).catch(function (err) {
-              toast('Delete failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-            });
-        }
-      });
-    });
-  }
-
-  // openRuleDialog: model dropdown (hidden for wildcard) + ordered chain of
-  // all accounts with checkboxes; Save disabled when the chain is empty.
-  function openRuleDialog(rule, isWildcard, d) {
-    d = d || state.data;
-    var models = (d && d.models) || [];
-    var accounts = (d && d.accounts) || [];
-    var rules = (d && d.routing && d.routing.rules) || [];
-    var preferred = (d && d.routing && d.routing.preferred) || '';
-    var editing = !!rule;
-
-    var st = {
-      model: rule ? rule.model : '',
-      chain: (rule && rule.chain) ? rule.chain.slice() : [],
-      included: {},
-      dirty: false
-    };
-    (rule && rule.chain || []).forEach(function (id) { st.included[id] = true; });
-
-    var holder = document.createElement('div');
-    holder.className = 'rule-dialog';
-    var dlg = openModal(isWildcard ? 'Default chain (*)' : (editing ? 'Edit rule' : 'Add rule'), holder, { width: '480px' });
-
-    function render() {
-      var html = '';
-      if (!isWildcard) {
-        html += '<div class="field"><label class="field-label">Model</label>' +
-          '<div class="select-wrap"><select class="field-select" id="rule-model">' +
-          '<option value="">Select a model\u2026</option>' +
-          models.map(function (m) {
-            return '<option value="' + escapeHtml(m) + '"' + (m === st.model ? ' selected' : '') + '>' + escapeHtml(m) + '</option>';
-          }).join('') + '</select></div></div>';
-      }
-      html += '<div class="field"><label class="field-label">Ordered chain (checked, top = preferred)</label>' +
-        '<div class="chain-list" id="chain-list">' +
-        accounts.map(function (a, i) {
-          var on = !!st.included[a.id];
-          return '<div class="chain-row' + (on ? ' checked' : '') + '" data-id="' + escapeHtml(a.id) + '">' +
-            '<label class="chain-check"><input type="checkbox" data-id="' + escapeHtml(a.id) + '"' + (on ? ' checked' : '') + '><span></span></label>' +
-            '<span class="chain-name">' + escapeHtml(a.name) + '</span>' +
-            '<span class="chain-actions">' +
-            '<button class="icon-btn chain-up" data-id="' + escapeHtml(a.id) + '" title="Move up">' + icon('chevron-up', 14) + '</button>' +
-            '<button class="icon-btn chain-down" data-id="' + escapeHtml(a.id) + '" title="Move down">' + icon('chevron-down', 14) + '</button>' +
-            '</span></div>';
-        }).join('') + '</div></div>';
-      holder.innerHTML = html;
-
-      var footer = document.createElement('div');
-      footer.className = 'modal-footer';
-      var cancel = document.createElement('button');
-      cancel.className = 'btn';
-      cancel.textContent = 'Cancel';
-      cancel.addEventListener('click', dlg.close);
-      footer.appendChild(cancel);
-      var save = document.createElement('button');
-      save.className = 'btn btn-primary';
-      save.textContent = 'Save';
-      save.disabled = st.chain.length === 0;
-      save.addEventListener('click', function () {
-        var model = isWildcard ? '*' : ($('#rule-model').value || st.model);
-        if (!model) { toast('Pick a model', 'error'); return; }
-        var next = rules.filter(function (x) { return x.model !== (editing ? rule.model : model); });
-        if (isWildcard) next = next.filter(function (x) { return x.model !== '*'; });
-        var specific = next.filter(function (x) { return x.model !== '*'; });
-        specific.push({ model: model, chain: st.chain });
-        specific.sort(function (a, b) { return a.model < b.model ? -1 : a.model > b.model ? 1 : 0; });
-        var wildcards = next.filter(function (x) { return x.model === '*'; });
-        if (isWildcard) wildcards = [{ model: '*', chain: st.chain }];
-        var full = specific.concat(wildcards);
-        api.put('/api/routing', { rules: full, preferred: preferred }).then(function () {
-          dlg.close();
-          state.refreshQuiet();
-          toast('Routing saved', 'success');
-        }).catch(function (err) {
-          toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-        });
-      });
-      footer.appendChild(save);
-
-      // Replace the previous footer (the chain list re-renders in place).
-      var oldFooter = $('.modal-footer', dlg.body);
-      if (oldFooter) oldFooter.remove();
-      dlg.body.appendChild(footer);
-
-      // Wire chain interactions.
-      $$('.chain-check input', holder).forEach(function (cb) {
-        cb.addEventListener('change', function () {
-          var id = cb.getAttribute('data-id');
-          st.included[id] = cb.checked;
-          if (cb.checked) {
-            if (st.chain.indexOf(id) < 0) st.chain.push(id);
-          } else {
-            st.chain = st.chain.filter(function (x) { return x !== id; });
-          }
-          render();
-        });
-      });
-      $$('.chain-up', holder).forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          moveChain(btn.getAttribute('data-id'), -1);
-        });
-      });
-      $$('.chain-down', holder).forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          moveChain(btn.getAttribute('data-id'), 1);
-        });
-      });
-    }
-
-    // moveChain reorders st.chain by one step (only among checked rows).
-    function moveChain(id, dir) {
-      var idx = st.chain.indexOf(id);
-      if (idx < 0) return;
-      var target = idx + dir;
-      if (target < 0 || target >= st.chain.length) return;
-      var tmp = st.chain[idx];
-      st.chain[idx] = st.chain[target];
-      st.chain[target] = tmp;
-      render();
-    }
-
-    render();
-  }
-
-  // ------------------------------------------------------------------
   // Settings (Phase 6): all sections save via PUT /api/settings with the
   // full current settings object (state.data.settings) as the base.
   // ------------------------------------------------------------------
+  // Most settings are saved when they are changed. Some cards have a Save button
+  // (data-card-save): unsavedCards are those with something typed in and not
+  // saved. The page is not drawn again before that is saved or the page is left.
+  var unsavedCards = [];
+
+  function markUnsaved(el, unsaved) {
+    var card = el && el.closest && el.closest('.settings-card');
+    if (!card || !$('[data-card-save]', card)) return;
+    unsavedCards = unsavedCards.filter(function (c) { return c !== card; });
+    if (unsaved) unsavedCards.push(card);
+  }
+
+  function settingsUnsaved() {
+    unsavedCards = unsavedCards.filter(function (c) { return viewEl.contains(c); });
+    return unsavedCards.length > 0;
+  }
+
+  // redrawSettings draws the page again and opens what was open.
+  function redrawSettings() {
+    var open = $$('details[open][id]', viewEl).map(function (el) { return el.id; });
+    renderView(false);
+    open.forEach(function (id) { var el = $('#' + id, viewEl); if (el) el.open = true; });
+  }
+
   function renderSettingsView(d) {
     var s = (d && d.settings) || {};
     var accounts = (d && d.accounts) || [];
@@ -6027,6 +7090,7 @@
     var html = '<div class="view-header">' +
       '<div><h2>Settings</h2>' +
       '<p class="view-sub">Core daemon configuration \u2014 changes apply immediately (except the proxy port)</p></div></div>';
+    html += '<div id="set-warnings">' + warningsBannerInner(d) + '</div>';
     html += '<div class="settings-grid">';
 
     html += '<h3 class=\"set-group\" data-grp="conn">Connection</h3>';
@@ -6038,6 +7102,18 @@
       'min="1" max="65535" value="' + escapeHtml(String(proxyPort)) + '"></div></div>' +
       '<div class="mono-hint" id="set-baseurl-hint">&quot;baseURL&quot;: &quot;http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '&quot;' +
       '<button class="icon-btn mono-copy" data-copy="http://127.0.0.1:' + escapeHtml(String(proxyPort)) + '" title="Copy base URL" aria-label="Copy base URL">' + icon('copy', 14) + '</button></div>');
+
+    // Appearance: System / Light / Dark (localStorage, applied immediately).
+    var themePref = 'system';
+    try { themePref = localStorage.getItem('goproxy.theme') || 'system'; } catch (e) {}
+    html += settingsCard('Appearance', 'eye',
+      '<div class="setting-row"><div class="setting-label">Theme' +
+      '<span class="setting-sub">Follow the system theme or force Light / Dark on this browser.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-theme">' +
+      '<option value="system"' + (themePref === 'system' ? ' selected' : '') + '>System</option>' +
+      '<option value="light"' + (themePref === 'light' ? ' selected' : '') + '>Light</option>' +
+      '<option value="dark"' + (themePref === 'dark' ? ' selected' : '') + '>Dark</option>' +
+      '</select></div></div></div>');
 
     // Screenshots (Connection group on phones): shrink images before they are
     // sent. settings.shrinkImages: "" off, "medium" 1024 px, "small" 768 px.
@@ -6058,24 +7134,21 @@
       '<div class="setting-control"><input type="text" class="field-input" id="set-globalvpn-user" placeholder="service username" value="' + escapeHtml(gv.authUser || '') + '" autocomplete="off"></div></div>' +
       '<div class="setting-row"><div class="setting-label">Nord service password<span class="setting-sub">' + (gvHasAuth ? 'Leave blank to keep saved password' : 'Service password') + '</span></div>' +
       '<div class="setting-control"><input type="password" class="field-input" id="set-globalvpn-pass" autocomplete="new-password" placeholder="' + (gvHasAuth ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved)' : '') + '"></div></div>' +
-      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-globalvpn-save">' + icon('check', 13) + ' Save VPN</button><span class="setting-sub ml-8" id="set-globalvpn-hint">' + (gvHasAuth ? 'Credentials saved' : 'Enter service credentials and enable') + '</span></div>');
+      '<div class="setting-row"><div class="setting-label">Exit country<span class="setting-sub">Where the accounts\' traffic leaves NordVPN. Any uses NordVPN\'s recommended servers.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-globalvpn-country">' + vpnCountryOptions(gv.country || '') + '</select></div></div></div>' +
+      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-globalvpn-save" data-card-save>' + icon('check', 13) + ' Save VPN</button><span class="setting-sub ml-8" id="set-globalvpn-hint">' + (gvHasAuth ? 'Credentials saved' : 'Enter service credentials and enable') + '</span></div>');
 
-    // 2. Switching
-    var pct = Math.round((s.switchThreshold != null ? s.switchThreshold : 0.8) * 100);
-    html += settingsCard('Switching', 'refresh', '<div class="slider-row">' +
-      '<div class="slider-head"><span class="th-label">Switch threshold</span>' +
-      '<span class="th-value" id="set-threshold-val">' + pct + '%</span></div>' +
-      '<input type="range" class="range" id="set-threshold" min="0.50" max="1.00" step="0.01" ' +
-      'value="' + escapeHtml(String(s.switchThreshold != null ? s.switchThreshold : 0.8)) + '"></div>' +
-      '<div class="setting-note">An account is skipped once any quota window reaches this percentage.</div>' +
-      '<div class="setting-row mt-8">' +
+    // 2. Quota. The switch threshold and waiting for quota are on the Routing page.
+    html += settingsCard('Quota', 'refresh', '<div class="setting-row">' +
       '<div class="setting-label">Quota poll interval</div>' +
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-poll-interval">' +
       pollOptions(s.pollIntervalSec || 60) + '</select></div></div></div>' +
       '<div class="setting-row">' +
       '<div class="setting-label">Refresh account quotas now</div>' +
       '<button class="btn btn-secondary btn-sm" id="set-recheck"><span>' + icon('bolt', 14) + '</span> Re-check quotas</button>' +
-      '</div>');
+      '</div>' +
+      '<div class="setting-row"><div class="setting-label">When to change accounts, and what to do when all are out of quota</div>' +
+      '<a class="routing-link" href="#/routing">Open Routing \u2192</a></div>');
 
     html += '<h3 class=\"set-group\" data-grp="advanced">Advanced</h3>';
     // 3. Startup
@@ -6083,6 +7156,25 @@
 
     // 4. Notifications
     html += settingsCard('Notifications', 'clock', settingsSwitchRow('set-notifications', 'Desktop notifications', 'Web UI shows in-app toasts; this controls the desktop app.', s.notifications));
+    var push = s.push || {};
+    var alertMin = (typeof s.machineAlertMinutes === 'number') ? s.machineAlertMinutes : 5;
+    html += settingsCard('Phone notifications', 'bell',
+      '<div class="setting-note">For what needs you: no account can serve, a rejected key, a waiting session, a Remote PC in trouble. The bell at the top lists the same alerts.</div>' +
+      pushSecretRow('set-push-ntfy', 'ntfy topic URL', 'Anyone who knows it can read these notifications.', push.hasNtfyUrl, push.ntfyHost, 'https://ntfy.sh/topic') +
+      '<div class="setting-row setting-row-stack"><div class="setting-label">Gotify URL</div>' +
+      '<div class="setting-control push-secret"><input class="field-input" id="set-push-gotify" placeholder="https://gotify.example" value="' + escapeHtml(push.gotifyUrl || '') + '"></div></div>' +
+      pushSecretRow('set-push-gotify-token', 'Gotify token', 'Application token.', push.hasGotifyToken, '', 'token') +
+      pushSecretRow('set-push-webhook', 'Webhook URL', 'Gets every alert as JSON.', push.hasWebhookUrl, push.webhookHost, 'https://example/hook') +
+      '<div class="setting-row"><div class="setting-label">Tell me when a session waits longer than</div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-push-wait" aria-label="Tell me when a session waits longer than">' +
+      alertMinuteOptions(push.waitMinutes || 10) + '</select></div></div></div>' +
+      '<div class="setting-row"><div class="setting-label">Tell me when a Remote PC is offline longer than' +
+      '<span class="setting-sub">Needs "Check Remote PCs" on.</span></div>' +
+      '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-push-offline" aria-label="Tell me when a Remote PC is offline longer than">' +
+      alertMinuteOptions(alertMin) + '</select></div></div></div>' +
+      settingsSwitchRow('set-push-jobs', 'Tell me when a Remote PC job ends', 'Off: only the bell lists it.', !push.skipJobs) +
+      '<div class="setting-row"><div class="setting-label"></div><div class="setting-control">' +
+      '<button class="btn btn-primary btn-sm" id="set-push-save" data-card-save>Save notifications</button></div></div>');
 
     html += '<h3 class=\"set-group\" data-grp="storage">Storage</h3>';
     // 5. Request capture
@@ -6162,12 +7254,24 @@
       '<div class="setting-control"><input type="number" class="field-input num-input" id="set-lowwrite-mb" min="32" max="200" value="' + escapeHtml(String(lw.memoryMB || 200)) + '"></div></div>' +
       '<div class="lowwrite-list">' +
       '<p><strong>Saved at once:</strong> your settings, accounts and Remote PCs.</p>' +
-      '<p><strong>Saved every 30 minutes:</strong> usage totals and quota state, and always at a clean stop.</p>' +
+      '<p><strong>Saved every 30 minutes:</strong> usage totals, quota state and what AI tools did on Remote PCs, and always at a clean stop.</p>' +
       '<p><strong>Kept only in memory, lost on restart:</strong> the request list, recorded requests and bodies, the daemon log and retained tool results. Sessions are written only at a clean stop.</p>' +
       '</div>');
 
     // 10. Backup
+    var encOn = !!s.configEncrypted;
+    html += settingsCard('Config encryption', 'shield',
+      '<div class="setting-row"><div class="setting-label">' + (encOn ? 'Config is encrypted' : 'Config is stored in plaintext') +
+      '<span class="setting-sub">' + (encOn
+        ? 'The password is in config-password (0600); goproxy.sh passes it to the daemon.'
+        : 'Encrypts config.json with a generated password saved in config-password (0600); the old plaintext file is kept as a .bak backup.') +
+      '</span></div>' + (encOn ? '' : '<div class="setting-control"><button class="btn btn-primary btn-sm" id="set-encrypt-config">' +
+        icon('lock', 13) + ' Encrypt config</button></div>') + '</div>');
     html += settingsCard('Backup', 'download', '<div class="backup-list">' +
+      backupBtn('set-backup-now', 'Back up now', 'Everything in one encrypted file, to bring GoProxy back or to move it', 'shield') +
+      backupBtn('set-backup-restore', 'Restore a backup', 'Replace everything with what is in a backup file', 'upload') + '</div>' +
+      '<div id="set-nightly" class="nightly"><p class="setting-note">Loading\u2026</p></div>' +
+      '<div class="setting-note">Parts, not encrypted:</div><div class="backup-list">' +
       backupBtn('set-export-config', 'Export config', 'Accounts, routing, settings, prices (no keys)', 'download') +
       backupBtn('set-export-config-keys', 'Export config with keys', 'Full restore: includes account keys', 'eye') +
       backupBtn('set-import-config', 'Import config', 'Replace the current config from a JSON file', 'upload') +
@@ -6195,7 +7299,7 @@
 
     // 11b. API tokens (phone app) — list/create/revoke via /api/tokens.
     html += settingsCard('API tokens (phone app)', 'network', '<div class="setting-note">' +
-      'A token gives full access to this API, the same as the admin token. Keep it secret; revoke a lost phone.</div>' +
+      'A token lets the phone app read GoProxy and make changes (pause, routing, accounts, users). Keys, Remote PCs and sign-ins still need the admin password. A read-only token can only look. A token ends after 90 days without use; revoke a lost phone.</div>' +
       '<div id="set-api-tokens" class="api-token-list"><div class="setting-sub">Loading…</div></div>' +
       '<div class="api-token-actions">' +
       '<button class="btn btn-primary btn-sm" id="set-api-token-create">' + icon('plus', 13) + ' Create token</button>' +
@@ -6220,7 +7324,7 @@
       '<span class="setting-sub">How long opencode waits for a reply to start before it gives up. Raise it when requests are large, for example with many screenshots. opencode reads it when it starts.</span></div>' +
       '<div class="setting-control"><select class="field-select wait-select" id="set-oc-wait" aria-label="Wait for the first answer">' +
       waitOptionsHTML(oc.headerTimeoutSec || WAIT_DEFAULT_SEC, false, 0) + '</select></div></div>' +
-      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-oc-save">' + icon('check', 13) + ' Save opencode settings</button></div>' +
+      '<div class="setting-row"><button class="btn btn-primary btn-sm" id="set-oc-save" data-card-save>' + icon('check', 13) + ' Save opencode settings</button></div>' +
       '<div class="oc-connect"><div class="setting-label">Connect opencode by hand' +
       '<span class="setting-sub">Run this in a terminal on the other PC</span></div>' +
       '<div class="oc-command mono-hint" id="set-oc-command">Loading\u2026</div>' +
@@ -6234,14 +7338,24 @@
     html += '<h3 class=\"set-group\" data-grp="ai">AI access and PCs</h3>';
     html += settingsCard('Remote PCs', 'network', '<div class="setting-row">' +
       '<div class="setting-label">Check Remote PCs' +
-      '<span class="setting-sub">How often the open Remote PC pages refresh their status. Checks run only while the tab is visible.</span></div>' +
+      '<span class="setting-sub">How often GoProxy checks your PCs, also with no browser open. Off also turns the PC alerts off.</span></div>' +
       '<div class="setting-control"><div class="select-wrap"><select class="field-select" id="set-machine-check">' +
-      machineCheckOptions(mcSec) + '</select></div></div></div>');
+      machineCheckOptions(mcSec) + '</select></div></div></div>' +
+      settingsSwitchRow('set-allow-tailscale', 'Allow Tailscale peers',
+        'Accept Remote PCs on Tailscale addresses (100.64.0.0/10). Only turn this on when your PCs are on your tailnet.', !!s.allowTailscale) +
+      '<div class="setting-row"><div class="setting-label">Compact earlier at (tokens)' +
+      '<span class="setting-sub">Start opencode / DSH auto-compaction once a session reaches this many tokens. Empty = client default.</span></div>' +
+      '<div class="setting-control"><input type="number" class="field-input num-input" id="set-compact-at" min="10000" step="10000" value="' +
+      escapeHtml(String((typeof s.compactAtTokens === 'number' && s.compactAtTokens > 0) ? s.compactAtTokens : '')) + '" placeholder="default"></div></div>');
     html += settingsCard('AI access to Remote PCs (MCP)', 'network',
-      '<p class="setting-note">AI tools with a key can run commands on the PCs you choose.</p>' +
+      '<p class="setting-note">AI tools with a key can run commands and long jobs and change files on the PCs you choose.</p>' +
       '<p class="setting-note mcp-warn">Whoever has a key can do what the PC\'s user can do, and text that a model reads can trick it. ' +
       'Start with a PC you can afford to lose.</p>' +
-      '<div id="set-mcp" class="mcp-card"><div class="setting-sub">Loading\u2026</div></div>');
+      '<div id="set-mcp" class="mcp-card"><div class="setting-sub">Loading\u2026</div></div>' +
+      '<details id="set-mcp-history" class="log-card mcp-history"><summary>Show what AI tools did (newest 200)</summary>' +
+      '<div class="log-filters mcp-history-filters"><label>PC <select class="field-select" data-hist="pc"><option value="">All</option></select></label>' +
+      '<label>Key <select class="field-select" data-hist="key"><option value="">All</option></select></label></div>' +
+      '<div id="set-mcp-history-list" class="audit-list"></div></details>');
 
     // 12. Core
     html += settingsCard('Core', 'gear', '<div class="dl-row">' +
@@ -6252,7 +7366,15 @@
       '<span class="dl-value mono break-all" id="set-data-dir">' + escapeHtml(dataDirLabel()) + '</span>' +
       '<button class="icon-btn" data-copy="' + escapeHtml(dataDirLabel()) + '" title="Copy data directory" aria-label="Copy data directory">' + icon('copy', 14) + '</button></div>');
 
-    // 13. Daemon log: loaded only when the card is opened.
+    html += settingsCard('Versions', 'download', '<div id="set-about" aria-live="polite"><p class="setting-note">Loading\u2026</p></div>');
+
+    // 13. Self-check and the history of changes.
+    html += settingsCard('Self-check', 'shield', '<div id="set-check" aria-live="polite"><p class="setting-note">Checking\u2026</p></div>' +
+      '<div class="log-tools"><button class="btn btn-secondary btn-sm" id="set-check-again">' + icon('refresh', 13) + ' Check again</button></div>');
+    html += settingsCard('History of changes', 'clock', '<details class="log-card" id="set-audit">' +
+      '<summary>Show who changed what (newest 200)</summary><div id="set-audit-list" class="audit-list"></div></details>');
+
+    // 14. Daemon log: loaded only when the card is opened.
     html += settingsCard('Log', 'menu', '<details class="log-card" id="set-log">' +
       '<summary>Show the daemon log (newest 500 lines)</summary>' +
       '<div class="log-tools"><button class="btn btn-secondary btn-sm" id="set-log-refresh">' + icon('refresh', 13) + ' Refresh</button>' +
@@ -6264,7 +7386,7 @@
     discloseSections(viewEl, 'set', {
       'set:proxy': String(proxyPort),
       'set:global-vpn': onOff(gv.enabled),
-      'set:switching': pct + '%',
+      'set:quota': 'checked every ' + (s.pollIntervalSec || 60) + ' s',
       'set:startup': onOff(s.autostart),
       'set:notifications': onOff(s.notifications),
       'set:request-capture': onOff(s.captureBodies),
@@ -6275,8 +7397,72 @@
       'set:remote-pcs': machineCheckChoices(mcSec).filter(function (o) { return o.v === mcSec; })[0].label
     });
     wireSettingsView(d);
+    wireSelfCheck();
+    about.wire(function (text) { setDiscValue('set:versions', text); updateTopbar(); });
+    wireAudit();
+    wireBackup();
     wireApiTokens();
     wireMcpCard();
+    wireMcpHistory();
+  }
+
+  // wireSelfCheck fills the Self-check card: the problems with a button to the
+  // place that solves each, then what is fine.
+  function wireSelfCheck() {
+    var box = $('#set-check');
+    var again = $('#set-check-again');
+    if (!box) return;
+    function draw(res) {
+      var checks = (res && res.checks) || [];
+      var n = (res && res.problems) || 0;
+      setDiscValue('set:self-check', n ? n + (n === 1 ? ' problem' : ' problems') : 'All fine');
+      box.innerHTML = checks.map(function (c) {
+        var bad = c.level !== 'ok';
+        var btn = '';
+        if (c.action) btn = '<button class="btn btn-primary btn-sm" data-check-fix="' + escapeHtml(c.action) + '">Fix</button>';
+        else if (c.page && c.page !== 'settings') btn = '<a class="btn btn-secondary btn-sm" href="#/' + escapeHtml(c.page) + '">Open</a>';
+        return '<div class="check-row check-' + escapeHtml(c.level) + '">' + icon(bad ? 'alert' : 'check', 15) +
+          '<div class="setting-label">' + (bad ? '<span class="sr-only">' + (c.level === 'error' ? 'Problem: ' : 'Warning: ') + '</span>' : '') +
+          escapeHtml(c.title) + (c.detail ? '<span class="setting-sub">' + escapeHtml(c.detail) + '</span>' : '') + '</div>' + btn + '</div>';
+      }).join('');
+    }
+    function run(req) {
+      if (again) again.disabled = true;
+      req.then(draw).catch(function () {
+        box.innerHTML = '<p class="setting-note">The check did not work. Try again.</p>';
+      }).finally(function () { if (again) again.disabled = false; });
+    }
+    if (again) again.addEventListener('click', function () { run(api.get('/api/selfcheck')); });
+    box.addEventListener('click', function (e) {
+      var fix = e.target.closest('[data-check-fix]');
+      if (!fix) return;
+      fix.disabled = true;
+      run(api.post('/api/actions/' + fix.getAttribute('data-check-fix')));
+    });
+    run(api.get('/api/selfcheck'));
+  }
+
+  // wireAudit loads the history of changes each time its card is opened.
+  function wireAudit() {
+    var card = $('#set-audit');
+    var list = $('#set-audit-list');
+    if (!card || !list) return;
+    card.addEventListener('toggle', function () {
+      if (!card.open) return;
+      list.innerHTML = '<p class="setting-note">Loading\u2026</p>';
+      api.get('/api/audit?limit=200').then(function (res) {
+        var rows = (res && res.entries) || [];
+        list.innerHTML = rows.length ? rows.map(function (e) {
+          var refused = Number(e.status) >= 400;
+          return '<div class="audit-row"><span class="audit-what">' + escapeHtml(e.action) +
+            (refused && !/^(Failed|Login refused)/.test(e.action) ? ' <span class="badge badge-red">not done</span>' : '') + '</span>' +
+            '<span class="setting-sub">' + escapeHtml(new Date(e.time).toLocaleString()) + ' \u00b7 ' +
+            escapeHtml(e.who || 'unknown') + (e.from ? ' \u00b7 ' + escapeHtml(e.from) : '') + '</span></div>';
+        }).join('') : '<p class="setting-note">No changes yet.</p>';
+      }).catch(function () {
+        list.innerHTML = '<p class="setting-note">The history could not be loaded.</p>';
+      });
+    });
   }
 
   // wireApiTokens loads the device-token list and wires create/revoke for the
@@ -6315,7 +7501,9 @@
     createBtn.addEventListener('click', function () {
       var holder = document.createElement('div');
       holder.innerHTML = '<div class="field"><label class="field-label">Device name</label>' +
-        '<input type="text" class="field-input" id="api-token-name" maxlength="64" placeholder="e.g. My phone"></div>';
+        '<input type="text" class="field-input" id="api-token-name" maxlength="64" placeholder="e.g. My phone"></div>' +
+        '<label class="machine-check"><input type="checkbox" id="api-token-readonly"> ' +
+        '<span>Read-only: this device can look, but not change anything</span></label>';
       var dlg = openModal('Create API token', holder, {
         width: '420px',
         actions: [
@@ -6323,14 +7511,15 @@
           { label: 'Create', variant: 'btn-primary', onClick: function () {
             var name = $('#api-token-name', holder).value.trim();
             if (!name) return false;
-            api.post('/api/tokens', { name: name }).then(function (created) {
+            var readOnly = $('#api-token-readonly', holder).checked;
+            return api.post('/api/tokens', { name: name, readOnly: readOnly }).then(function (created) {
               dlg.close();
               load();
-              showPhoneTokenDialog(created && created.token, created && created.name);
+              showPhoneTokenDialog(created && created.token, created && created.name, created && created.readOnly);
             }).catch(function (err) {
               toast('Create failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+              return false;
             });
-            return false; // stay open until the POST resolves
           } }
         ]
       });
@@ -6349,6 +7538,7 @@
     el.innerHTML = tokens.map(function (t) {
       return '<div class="dl-row api-token-row">' +
         '<span class="dl-label">' + escapeHtml(t.name || '') +
+        (t.readOnly ? ' <span class="badge badge-grey">Read-only</span>' : '') +
         '<span class="setting-sub">' + escapeHtml(t.prefix || '') + '… · created ' + escapeHtml(fmtDateTime(t.createdAt)) +
         ' · last used ' + escapeHtml(t.lastUsedAt ? fmtDateTime(t.lastUsedAt) : 'never') + '</span></span>' +
         '<button class="btn btn-danger btn-sm" data-revoke-token="' + escapeHtml(t.id) + '" data-token-name="' + escapeHtml(t.name || '') + '">Revoke</button></div>';
@@ -6356,11 +7546,12 @@
   }
 
   // showPhoneTokenDialog shows the plaintext token exactly once.
-  function showPhoneTokenDialog(token, name) {
+  function showPhoneTokenDialog(token, name, readOnly) {
     var holder = document.createElement('div');
     holder.innerHTML = '<p class="wiz-hint">' + (name ? 'Device: ' + escapeHtml(name) + '<br>' : '') +
       '<strong>This token will not be shown again.</strong> Enter it in the phone app. ' +
-      'It gives full access to this API; revoke it here if the phone is lost.</p>' +
+      (readOnly ? 'It is read-only. ' : 'It can change settings, accounts and routing. ') +
+      'It ends after 90 days without use; revoke it here if the phone is lost.</p>' +
       '<div class="token-dialog"><div class="token-value mono">' + escapeHtml(token || '') + '</div>' +
       '<button class="btn btn-secondary btn-sm token-copy"><span>' + icon('copy', 14) + '</span> Copy</button></div>';
     openModal('API token created', holder, { width: '480px', dismissible: false });
@@ -6431,6 +7622,29 @@
     });
   }
 
+  // mcpAllHTML is the "All PCs, also ones added later" switch over a list of
+  // PC ticks. The list sits in a .mcp-pc-list inside the same .mcp-all-scope;
+  // while the switch is on the list is hidden (the change listener below).
+  function mcpAllHTML(inputCls, labelCls, on) {
+    return '<label class="' + labelCls + '"><input type="checkbox" class="' + inputCls + ' mcp-all-toggle"' + (on ? ' checked' : '') +
+      '> <span><strong>All PCs, also ones added later</strong></span></label>';
+  }
+  function mcpListOpen(on) {
+    return '<div class="mcp-pc-list"' + (on ? ' hidden' : '') + '>';
+  }
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t || !t.classList || !t.classList.contains('mcp-all-toggle')) return;
+    var scope = t.closest('.mcp-all-scope');
+    var list = scope && scope.querySelector('.mcp-pc-list');
+    if (list) list.hidden = t.checked;
+  });
+  // mcpAllOn reports whether the "All PCs" switch in root is on.
+  function mcpAllOn(root, inputCls) {
+    var c = root.querySelector('.' + inputCls);
+    return !!(c && c.checked);
+  }
+
   // mcpChecked lists the PC ids ticked in a key form.
   function mcpChecked(root) {
     return Array.prototype.map.call(root.querySelectorAll('.mcp-pc-in:checked'), function (c) {
@@ -6439,14 +7653,15 @@
   }
 
   // mcpFormHTML is the name and PC checkboxes of the create and edit dialogs.
-  function mcpFormHTML(name, selected, machines) {
+  function mcpFormHTML(name, selected, machines, all) {
     var pcs = machines.length ? machines.map(function (m) {
       return '<label class="mcp-pc"><input type="checkbox" class="mcp-pc-in" value="' + escapeHtml(m.id) + '"' +
         (selected.indexOf(m.id) >= 0 ? ' checked' : '') + '><span>' + escapeHtml(m.name || m.id) + '</span></label>';
     }).join('') : '<p class="setting-note">No Remote PCs yet.</p>';
     return '<div class="field"><label class="field-label" for="mcp-name">Name</label>' +
       '<input type="text" class="field-input" id="mcp-name" maxlength="64" placeholder="e.g. Laptop AI tool" value="' + escapeHtml(name) + '"></div>' +
-      '<fieldset class="mcp-pcs"><legend class="field-label">PCs this key may use</legend>' + pcs + '</fieldset>' +
+      '<fieldset class="mcp-pcs mcp-all-scope"><legend class="field-label">PCs this key may use</legend>' +
+      mcpAllHTML('mcp-all-in', 'mcp-pc', all) + mcpListOpen(all) + pcs + '</div></fieldset>' +
       '<div class="machine-dlg-err" id="mcp-form-err" hidden></div>';
   }
 
@@ -6555,7 +7770,7 @@
   // refreshes the card behind it.
   function openNewMcpKey(machines, url, reload) {
     var holder = document.createElement('div');
-    holder.innerHTML = mcpFormHTML('', [], machines);
+    holder.innerHTML = mcpFormHTML('', [], machines, false);
     var dlg = openModal('New AI key', holder, {
       width: '480px',
       actions: [
@@ -6566,15 +7781,16 @@
           onClick: function () {
             var name = $('#mcp-name', holder).value.trim();
             if (!name) { errShow('mcp-form-err', holder, 'Enter a name for the key.'); return false; }
-            mcpSend('post', '/api/mcp/keys', { name: name, machines: mcpChecked(holder) }, 'Create key',
+            var all = mcpAllOn(holder, 'mcp-all-in');
+            return mcpSend('post', '/api/mcp/keys', { name: name, allMachines: all, machines: all ? [] : mcpChecked(holder) }, 'Create key',
               'Creating a key needs the admin password.').then(function (res) {
               reload();
               showMcpKeyView(dlg, res, url);
+              return false; // stays open: the key is shown in this dialog
             }, function (e) {
-              if (e && e.cancelled) return;
-              errShow('mcp-form-err', holder, termErrText(e, 'Could not create the key.'));
+              if (!e || !e.cancelled) errShow('mcp-form-err', holder, termErrText(e, 'Could not create the key.'));
+              return false;
             });
-            return false; // stays open: the key is shown in this dialog
           }
         }
       ]
@@ -6586,7 +7802,7 @@
   function openEditMcpKey(k, machines, reload) {
     var holder = document.createElement('div');
     holder.innerHTML = '<p class="setting-note">The key itself cannot be shown again. If you lost it, delete this key and make a new one.</p>' +
-      mcpFormHTML(k.name || '', k.machines || [], machines);
+      mcpFormHTML(k.name || '', k.machines || [], machines, !!k.allMachines);
     var dlg = openModal('Edit key', holder, {
       width: '480px',
       actions: [
@@ -6597,8 +7813,9 @@
           onClick: function () {
             var name = $('#mcp-name', holder).value.trim();
             if (!name) { errShow('mcp-form-err', holder, 'Enter a name for the key.'); return false; }
-            mcpSend('patch', '/api/mcp/keys/' + encodeURIComponent(k.id), { name: name, machines: mcpChecked(holder) }, 'Add a PC to the key',
-              'Adding a PC to a key needs the admin password.').then(function () {
+            var all = mcpAllOn(holder, 'mcp-all-in');
+            mcpSend('patch', '/api/mcp/keys/' + encodeURIComponent(k.id), { name: name, allMachines: all, machines: all ? [] : mcpChecked(holder) }, 'Give the key more PCs',
+              'Giving a key more PCs needs the admin password.').then(function () {
               dlg.close();
               toast('Key saved', 'success');
               reload();
@@ -6638,6 +7855,7 @@
     }
 
     function keyPCs(k) {
+      if (k.allMachines) return 'All PCs';
       var names = (k.machines || []).map(machineName).filter(Boolean);
       return names.length ? names.join(', ') : 'no PCs';
     }
@@ -6646,7 +7864,7 @@
       var nKeys = (st.keys || []).length;
       setDiscValue('set:ai-access-to-remote-pcs-mcp', nKeys === 1 ? '1 key' : nKeys + ' keys');
       var html = '<label class="setting-row mcp-switch" for="set-mcp-enabled"><span class="setting-label">Allow AI tools to use Remote PCs' +
-        '<span class="setting-sub">When off, keys do not work and running commands end</span></span>' +
+        '<span class="setting-sub">When off, keys do not work, and running commands and jobs end</span></span>' +
         '<span class="setting-control"><span class="switch"><input type="checkbox" id="set-mcp-enabled"' + (st.enabled ? ' checked' : '') + '><span class="track"></span></span></span></label>' +
         '<div class="setting-row"><div class="setting-label">Address for AI tools' +
         '<span class="setting-sub">Put this address in the tool\'s config</span></div>' +
@@ -6702,7 +7920,7 @@
         });
       };
       if (!st.keys.length) { off(); return; }
-      confirmDialog('Running commands end and temporary logins to the PCs are taken back. AI tools lose access until you turn it on again.', {
+      confirmDialog('Running commands and jobs end, and temporary logins to the PCs are taken back. AI tools lose access until you turn it on again.', {
         title: 'Turn off AI access?', confirmLabel: 'Turn off', danger: true
       }).then(function (ok) {
         if (ok) off(); else load(); // a cancel shows the real state again
@@ -6717,7 +7935,7 @@
       var k = st.keys.filter(function (x) { return x.id === id; })[0];
       if (!k) return;
       if (edit) { openEditMcpKey(k, machines, load); return; }
-      confirmDialog('Delete "' + k.name + '"? Its running commands end and its temporary logins to the PCs are taken back.', {
+      confirmDialog('Delete "' + k.name + '"? Its running commands and jobs end, and its temporary logins to the PCs are taken back.', {
         title: 'Delete key', confirmLabel: 'Delete', danger: true
       }).then(function (ok) {
         if (!ok) return;
@@ -6733,6 +7951,66 @@
     load();
   }
 
+  // MCP_TOOL_TEXT names the MCP tools in the history. A tool that is not here is
+  // shown by its own name.
+  var MCP_TOOL_TEXT = {
+    list_pcs: 'List PCs', run_command: 'Command', get_ssh_access: 'SSH access',
+    start_job: 'Start job', job_status: 'Job status', job_output: 'Job output', stop_job: 'Stop job', list_jobs: 'List jobs',
+    read_file: 'Read file', write_file: 'Write file'
+  };
+
+  // wireMcpHistory loads what AI tools did each time the history is opened or a
+  // filter is changed.
+  function wireMcpHistory() {
+    var card = $('#set-mcp-history');
+    var list = $('#set-mcp-history-list');
+    if (!card || !list) return;
+    var pc = $('[data-hist="pc"]', card);
+    var key = $('[data-hist="key"]', card);
+    var asked = 0;
+
+    // fill keeps the choice. Two PCs or keys of the same name are told apart by id.
+    function fill(sel, all) {
+      var cur = sel.value;
+      sel.innerHTML = '<option value="">All</option>' + (all || []).map(function (o) {
+        var twin = all.some(function (x) { return x.name === o.name && x.id !== o.id; });
+        return '<option value="' + escapeHtml(o.id) + '">' + escapeHtml((o.name || o.id) + (twin ? ' (' + o.id.slice(0, 6) + ')' : '')) + '</option>';
+      }).join('');
+      sel.value = cur;
+      if (sel.selectedIndex < 0) sel.value = '';
+    }
+
+    function row(e) {
+      var bad = e.failed || /exit [1-9]/.test(e.result);
+      return '<div class="audit-row"><span class="audit-what"><strong>' + escapeHtml(MCP_TOOL_TEXT[e.tool] || e.tool) + '</strong>' +
+        (e.pc ? ' on ' + escapeHtml(e.pc) : '') + ' <span class="badge ' + (bad ? 'badge-red' : 'badge-green') + '">' +
+        escapeHtml(e.failed ? 'not done' : e.result) + '</span></span>' +
+        (e.detail ? '<code class="mcp-history-detail">' + escapeHtml(e.detail) + '</code>' : '') +
+        (e.failed ? '<span class="setting-sub">' + escapeHtml(e.result) + '</span>' : '') +
+        '<span class="setting-sub">' + escapeHtml(new Date(e.time).toLocaleString()) + ' \u00b7 ' + escapeHtml(e.key || e.keyId || '') +
+        ' \u00b7 ' + escapeHtml((Number(e.ms || 0) / 1000).toFixed(1)) + ' s</span></div>';
+    }
+
+    function load() {
+      var mine = ++asked;
+      list.innerHTML = '<p class="setting-note">Loading\u2026</p>';
+      api.get('/api/mcp/history?limit=200&pc=' + encodeURIComponent(pc.value) + '&key=' + encodeURIComponent(key.value), { quiet: true }).then(function (res) {
+        if (mine !== asked) return;
+        fill(pc, res && res.pcs);
+        fill(key, res && res.keys);
+        var rows = (res && res.entries) || [];
+        list.innerHTML = rows.length ? rows.map(row).join('')
+          : '<p class="setting-note">' + (pc.value || key.value ? 'Nothing for this choice.' : 'AI tools have done nothing yet.') + '</p>';
+      }, function () {
+        if (mine === asked) list.innerHTML = '<p class="setting-note">The history could not be loaded.</p>';
+      });
+    }
+
+    card.addEventListener('toggle', function () { if (card.open) load(); });
+    pc.addEventListener('change', load);
+    key.addEventListener('change', load);
+  }
+
   // loadMachineMcpAccess shows, above the PC's activity list, which MCP keys may
   // use this PC. The page may have been replaced while the call ran.
   function loadMachineMcpAccess(id) {
@@ -6740,7 +8018,7 @@
       var box = viewEl.querySelector('#mach-mcp-access');
       if (!box || CURRENT_VIEW !== 'machines' || machineIdFromHash() !== id) return;
       var names = ((st && st.keys) || []).filter(function (k) {
-        return (k.machines || []).indexOf(id) >= 0;
+        return k.allMachines || (k.machines || []).indexOf(id) >= 0;
       }).map(function (k) { return k.name || ''; });
       if (!names.length) return;
       box.innerHTML = '<p class="mcp-access"><strong>AI access:</strong> ' + escapeHtml(names.join(', ')) +
@@ -6783,6 +8061,20 @@
     }).join('');
   }
 
+  // quotaWaitOptions renders the choices of "When all accounts are out of quota"
+  // (settings.quotaWaitHours); a value set through the API is listed as well.
+  function quotaWaitOptions(current) {
+    var hours = [1, 3, 6, 12, 24, 72];
+    if (current > 0 && hours.indexOf(current) < 0) hours.push(current);
+    hours.sort(function (a, b) { return a - b; });
+    var opts = [{ v: 0, label: 'Answer at once (do not wait)' }].concat(hours.map(function (h) {
+      return { v: h, label: 'Wait up to ' + (h === 1 ? '1 hour' : h + ' hours') + (h === 12 ? ' (default)' : '') };
+    }));
+    return opts.map(function (o) {
+      return '<option value="' + o.v + '"' + (o.v === current ? ' selected' : '') + '>' + escapeHtml(o.label) + '</option>';
+    }).join('');
+  }
+
   // machineCheckChoices lists the "Check Remote PCs" choices, with the current value.
   function machineCheckChoices(current) {
     var choices = [
@@ -6795,6 +8087,28 @@
       choices.sort(function (a, b) { return a.v - b.v; });
     }
     return choices;
+  }
+
+  // pushSecretRow is a push address or token. GoProxy never sends the saved
+  // value back: the empty field says that there is one, and Remove clears it.
+  function pushSecretRow(id, label, sub, saved, host, placeholder) {
+    return '<div class="setting-row setting-row-stack"><div class="setting-label">' + escapeHtml(label) +
+      '<span class="setting-sub">' + escapeHtml(sub + (saved ? ' Leave empty to keep the saved one.' : '')) + '</span></div>' +
+      '<div class="setting-control push-secret"><input class="field-input" id="' + id + '" type="' + (id === 'set-push-gotify-token' ? 'password' : 'text') + '" autocomplete="off" aria-label="' + escapeHtml(label) +
+      '" placeholder="' + escapeHtml(saved ? 'saved' + (host ? ' (' + host + ')' : '') : placeholder) + '" value="">' +
+      (saved ? '<button type="button" class="btn btn-secondary btn-sm" data-push-remove="' + id + '">Remove</button>' : '') + '</div></div>';
+  }
+
+  // alertMinuteOptions are the choices of an alert's delay (-1 is off). A value
+  // set through the API that is not in the list is added.
+  function alertMinuteOptions(current) {
+    var cur = current < 0 ? -1 : current;
+    var mins = [1, 2, 5, 10, 15, 30, 60];
+    if (cur > 0 && mins.indexOf(cur) < 0) mins = mins.concat(cur).sort(function (a, b) { return a - b; });
+    return [-1].concat(mins).map(function (m) {
+      return '<option value="' + m + '"' + (m === cur ? ' selected' : '') + '>' +
+        (m < 0 ? 'Off' : m === 1 ? '1 minute' : m === 60 ? '1 hour' : m + ' minutes') + '</option>';
+    }).join('');
   }
 
   function onOff(on) { return on ? 'On' : 'Off'; }
@@ -6830,7 +8144,8 @@
   function wireSettingsView(d) {
     var s = (d && d.settings) || {};
 
-    function saveSettings(patch) {
+    // from is the field or button of a card with a Save button (markUnsaved).
+    function saveSettings(patch, from) {
       var next = {};
       Object.keys(patch).forEach(function (k) { next[k] = patch[k]; });
       return api.put('/api/settings', next).then(function () {
@@ -6841,6 +8156,7 @@
         try {
           if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
         } catch (_) {}
+        markUnsaved(from, false);
         return state.refresh();
       }).then(function () {
         toast('Saved', 'success');
@@ -6871,23 +8187,6 @@
       });
     });
 
-    // --- switch threshold slider (save on release) ---
-    var slider = $('#set-threshold');
-    if (slider) {
-      var thVal = $('#set-threshold-val');
-      slider.addEventListener('input', function () {
-        var p = Math.round(parseFloat(slider.value) * 100);
-        slider.style.setProperty('--range-pct', ((parseFloat(slider.value) - 0.50) / 0.50 * 100) + '%');
-        if (thVal) thVal.textContent = p + '%';
-      });
-      slider.addEventListener('change', function () {
-        var v = parseFloat(slider.value);
-        if (isFinite(v)) saveSettings({ switchThreshold: v });
-      });
-      // set the initial fill
-      slider.style.setProperty('--range-pct', ((parseFloat(slider.value) - 0.50) / 0.50 * 100) + '%');
-    }
-
     // --- poll interval ---
     var shrinkSel = $('#set-shrink-images');
     if (shrinkSel) shrinkSel.addEventListener('change', function () {
@@ -6905,6 +8204,15 @@
     if (mcSel) mcSel.addEventListener('change', function () {
       var v = parseInt(mcSel.value, 10);
       if (!isNaN(v)) saveSettings({ machineCheckSec: v });
+    });
+    var tsAllow = $('#set-allow-tailscale');
+    if (tsAllow) tsAllow.addEventListener('change', function () {
+      saveSettings({ allowTailscale: !!tsAllow.checked });
+    });
+    var compactAt = $('#set-compact-at');
+    if (compactAt) compactAt.addEventListener('change', function () {
+      var v = parseInt(compactAt.value, 10);
+      saveSettings({ compactAtTokens: (!isNaN(v) && v > 0) ? v : 0 });
     });
 
     // --- re-check quotas ---
@@ -7014,6 +8322,31 @@
       var pass = $('#set-globalvpn-pass');
       var save = $('#set-globalvpn-save');
       var hint = $('#set-globalvpn-hint');
+      var country = $('#set-globalvpn-country');
+      // Fill the country list once; a later render uses the loaded copy.
+      if (country && !vpnCountries && !vpnCountriesLoading) {
+        vpnCountriesLoading = true;
+        api.get('/api/vpn/countries', { quiet: true }).then(function (res) {
+          vpnCountries = (res && res.countries) || [];
+          var sel = $('#set-globalvpn-country');
+          if (sel) sel.innerHTML = vpnCountryOptions(sel.value);
+        }, function () {
+          var h = $('#set-globalvpn-hint');
+          if (h) h.textContent = 'Could not load NordVPN\'s country list; Any still works.';
+        }).then(function () { vpnCountriesLoading = false; });
+      }
+      // A new country is saved at once when the credentials are saved; the
+      // VPNs then reconnect through that country.
+      if (country) country.addEventListener('change', function () {
+        var cur = (state.data && state.data.settings && state.data.settings.globalVpn) || {};
+        if (!cur.hasAuth || !cur.authUser) {
+          if (hint) hint.textContent = 'Press Save VPN to keep the country';
+          return;
+        }
+        var value = country.value;
+        try { country.blur(); } catch (_) {}
+        saveSettings({ globalVpn: { enabled: !!cur.enabled, authUser: cur.authUser, country: value } }, country);
+      });
       if (save) save.addEventListener('click', function () {
         var enabled = en ? !!en.checked : false;
         var u = user ? user.value.trim() : '';
@@ -7022,12 +8355,12 @@
         var hasAuth = !!cur.hasAuth;
         if (enabled && !u) { toast('Nord service username is required', 'error'); return; }
         if (enabled && !p && !hasAuth) { toast('Nord service password is required', 'error'); return; }
-        var gv = { enabled: enabled };
+        var gv = { enabled: enabled, country: country ? country.value : (cur.country || '') };
         if (u) gv.authUser = u;
         else if (cur.authUser) gv.authUser = cur.authUser;
         if (p) gv.authPass = p;
         // blank pass + hasAuth → omit so server preserves
-        saveSettings({ globalVpn: gv }).then(function () {
+        saveSettings({ globalVpn: gv }, save).then(function () {
           if (hint) hint.textContent = 'Saved';
           if (pass) { pass.value = ''; }
         });
@@ -7062,7 +8395,7 @@
         if (p) gv.authPass = p;
         // blank pass → omit so server preserves saved secret (disable must
         // not require re-typing)
-        saveSettings({ globalVpn: gv });
+        saveSettings({ globalVpn: gv }, en);
       });
     })();
 
@@ -7197,11 +8530,7 @@
     $$('#view .mono-copy, #view [data-copy]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var val = btn.getAttribute('data-copy') || '';
-        navigator.clipboard.writeText(val).then(function () {
-          toast('Copied', 'success');
-        }).catch(function () {
-          toast('Copy failed', 'error');
-        });
+        copyAndTell(val);
       });
     });
     // --- backup: export config (Blob download) ---
@@ -7211,7 +8540,7 @@
     });
     var expConfigKeys = $('#set-export-config-keys');
     if (expConfigKeys) expConfigKeys.addEventListener('click', function () {
-      exportDownload('/api/export/config?keys=1', 'goproxy-config-' + Date.now() + '.json', expConfigKeys);
+      exportDownload('/api/export/config?keys=1', 'goproxy-config-' + Date.now() + '.json', expConfigKeys, true);
     });
 
     // --- backup: import config ---
@@ -7249,6 +8578,71 @@
       });
     }
 
+    // --- phone notifications ---
+    var pushSave = $('#set-push-save');
+    if (pushSave) pushSave.addEventListener('click', function () {
+      // A secret left empty keeps the saved one; null removes it.
+      function secret(id) {
+        var el = $('#' + id);
+        return el.getAttribute('data-removed') ? null : el.value.trim();
+      }
+      var gotify = $('#set-push-gotify').value.trim();
+      saveSettings({
+        push: {
+          ntfyUrl: secret('set-push-ntfy'),
+          gotifyUrl: gotify || null,
+          gotifyToken: gotify ? secret('set-push-gotify-token') : null, // no server, no token
+          webhookUrl: secret('set-push-webhook'),
+          waitMinutes: Number($('#set-push-wait').value),
+          skipJobs: !$('#set-push-jobs').checked
+        },
+        machineAlertMinutes: Number($('#set-push-offline').value)
+      }, pushSave);
+    });
+    $$('[data-push-remove]', viewEl).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var el = $('#' + b.getAttribute('data-push-remove'));
+        el.value = '';
+        el.placeholder = 'removed when you save';
+        el.setAttribute('data-removed', '1');
+        el.addEventListener('input', function () { el.removeAttribute('data-removed'); }, { once: true });
+        b.disabled = true;
+      });
+    });
+
+    // --- theme toggle ---
+    var themeSel = $('#set-theme');
+    if (themeSel) themeSel.addEventListener('change', function () {
+      try { localStorage.setItem('goproxy.theme', themeSel.value); } catch (e) {}
+      applyTheme();
+    });
+
+    // --- one-click config encryption ---
+    var encBtn = $('#set-encrypt-config');
+    if (encBtn) encBtn.addEventListener('click', function () {
+      encBtn.disabled = true;
+      encBtn.classList.add('is-loading');
+      var runEncrypt = function () {
+        return api.post('/api/actions/encrypt-config', {}).then(function (r) {
+          toast(r && r.already ? 'Config is already encrypted' : 'Config encrypted; plaintext backup kept as config.json.bak', 'success');
+          return state.refresh();
+        });
+      };
+      runEncrypt().catch(function (err) {
+        if (err && err.status === 401 && err.data && err.data.error === 'password required') {
+          return mcpAskPassword('Encrypt config', 'Enter the admin password to encrypt config.json.', function (pw) {
+            return api.post('/api/auth/verify-password', { password: pw }, { quiet: true });
+          }).then(function () { return runEncrypt(); });
+        }
+        throw err;
+      }).catch(function (err) {
+        var msg = (err && err.data && err.data.error) || (err && err.message) || 'error';
+        toast('Encrypt failed: ' + msg, 'error');
+      }).finally(function () {
+        if (encBtn) { encBtn.disabled = false; encBtn.classList.remove('is-loading'); }
+      });
+    });
+
     // --- backup: export request log + stats ---
     var expReq = $('#set-export-requests');
     if (expReq) expReq.addEventListener('click', function () {
@@ -7261,812 +8655,331 @@
   }
 
   // exportDownload fetches an admin export and triggers a Blob download.
-  function exportDownload(url, filename, btn) {
+  // With secrets=true (config export with keys) the server may ask for the
+  // admin password again; a password dialog refreshes that check and retries.
+  function exportDownload(url, filename, btn, secrets) {
     btn.classList.add('is-loading');
     btn.disabled = true;
-    fetch(url, {
-      headers: { Authorization: 'Bearer ' + api.getSession() }
-    }).then(function (res) {
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.blob();
-    }).then(function (blob) {
-      var a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
-      toast('Downloaded ' + filename, 'success');
-    }).catch(function () {
-      toast('Export failed', 'error');
-    }).finally(function () {
+    var finish = function () {
       btn.classList.remove('is-loading');
       btn.disabled = false;
-    });
-  }
-
-  // ------------------------------------------------------------------
-  // Models (Phase 6): Best Price | OpenCode Go | Command Code views.
-  // ------------------------------------------------------------------
-  var modelsPane = 'best'; // 'best' | 'opencode' | 'commandcode' | 'opendesign'
-
-  var MODEL_DISPLAY_NAMES = {
-    'grok-4.5': 'Grok 4.5', 'gpt-5.6-luna': 'GPT 5.6 Luna', 'glm-5.3': 'GLM-5.3',
-    'glm-5.2': 'GLM-5.2', 'glm-5.1': 'GLM-5.1', 'glm-5': 'GLM-5',
-    'kimi-k3': 'Kimi K3', 'kimi-k2.7-code': 'Kimi K2.7 Code', 'kimi-k2.6': 'Kimi K2.6',
-    'kimi-k2.5': 'Kimi K2.5', 'deepseek-v4-pro': 'DeepSeek V4 Pro',
-    'deepseek-v4-flash': 'DeepSeek V4 Flash', 'deepseek-v4.1-flash': 'DeepSeek V4.1 Flash',
-    'glm-5.3-flash': 'GLM-5.3 Flash',
-    'mimo-v2.5': 'MiMo V2.5', 'mimo-v2.5-pro': 'MiMo V2.5 Pro', 'mimo-v2.6-pro': 'MiMo V2.6 Pro',
-    'minimax-m3': 'MiniMax M3',
-    'minimax-m2.7': 'MiniMax M2.7', 'minimax-m2.5': 'MiniMax M2.5',
-    'qwen3.8-max': 'Qwen3.8 Max', 'qwen3.7-max': 'Qwen3.7 Max',
-    'qwen3.7-plus': 'Qwen3.7 Plus', 'qwen3.6-plus': 'Qwen3.6 Plus', 'hy3': 'Hy3'
-  };
-
-  function modelDisplayName(model) {
-    return MODEL_DISPLAY_NAMES[model] || model;
-  }
-
-  // modelProtocol: the upstream protocol for a model id.
-  function modelProtocol(model) {
-    var d = state.data;
-    if (!d) return 'chat';
-    var mc = (d.modelCatalog || {})[model];
-    if (mc && mc.protocol) return mc.protocol;
-    return (d.modelProtocols && d.modelProtocols[model]) || 'chat';
-  }
-
-  // modelEndpoint: the docs catalog upstream endpoint for a model, or the
-  // protocol-derived default.
-  function modelEndpoint(model, protocol) {
-    var d = state.data;
-    var mc = d && d.modelCatalog && d.modelCatalog[model];
-    if (mc && mc.endpoint) return mc.endpoint;
-    var paths = { responses: '/v1/responses', chat: '/v1/chat/completions', messages: '/v1/messages' };
-    return 'https://opencode.ai/zen/go' + (paths[protocol] || paths.chat);
-  }
-
-  function modelSdkPackage(model) {
-    var d = state.data;
-    var mc = d && d.modelCatalog && d.modelCatalog[model];
-    return (mc && mc.sdkPackage) || null;
-  }
-
-  // openPriceFor: the OpenCode price row for a model id (docs first tier
-  // wins, then the flat table).
-  function openPriceFor(model) {
-    var d = state.data;
-    if (!d) return null;
-    var mc = d.modelCatalog && d.modelCatalog[model];
-    if (mc && mc.tiers && mc.tiers.length) {
-      var t = mc.tiers[0];
-      return { input: t.in, output: t.out, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, u: t.u };
-    }
-    return (d.prices && d.prices[model]) || null;
-  }
-
-  // ccEntryFor: the Command Code catalog entry for a slug.
-  function ccEntryFor(slug) {
-    var d = state.data;
-    var list = (d && d.commandCatalog) || [];
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].slug === slug) return list[i];
-    }
-    return null;
-  }
-
-  // ccPriceFor: the Command Code price as a {input,output,cacheRead,u} row
-  // (null when the model is unpriced, e.g. the free tier).
-  function ccPriceFor(slug) {
-    var e = ccEntryFor(slug);
-    if (!e || (e.input <= 0 && e.output <= 0)) return null;
-    return { input: e.input, output: e.output, cacheRead: e.cacheRead, cacheWrite: e.cacheWrite || 0, u: e.monthly };
-  }
-
-  // ccSlugForOpen: normalized-name match of an OpenCode id to a CC slug.
-  function ccSlugForOpen(openModel) {
-    var d = state.data;
-    var list = (d && d.commandCatalog) || [];
-    var target = state.normalizeModel(openModel);
-    for (var i = 0; i < list.length; i++) {
-      if (state.normalizeModel(list[i].slug) === target) return list[i].slug;
-    }
-    return null;
-  }
-
-  // openModelForCommand: normalized-name match of a CC slug to an OpenCode id.
-  function openModelForCommand(slug) {
-    var d = state.data;
-    var models = (d && d.models) || [];
-    var target = state.normalizeModel(slug);
-    for (var i = 0; i < models.length; i++) {
-      if (state.normalizeModel(models[i]) === target) return models[i];
-    }
-    return null;
-  }
-
-  // odEntryFor: the Open-Design catalog entry for a model id (normalized
-  // match, so "open-design/DeepSeek-V4.1 Flash" finds "deepseek-v4.1-flash").
-  function odEntryFor(id) {
-    var d = state.data;
-    var list = (d && d.openDesignModels) || [];
-    var target = state.normalizeModel(id);
-    for (var i = 0; i < list.length; i++) {
-      if (state.normalizeModel(list[i].id) === target) return list[i];
-    }
-    return null;
-  }
-
-  // odPriceFor: the Open-Design list price as a {input,output,cacheRead,u}
-  // row (null when GoProxy has no price for the model). Open-Design bills in
-  // credits, so there is no monthly dollar allowance (u = 0).
-  function odPriceFor(id) {
-    var e = odEntryFor(id);
-    if (!e || e.priceIn === null || e.priceIn === undefined) return null;
-    return { input: e.priceIn, output: e.priceOut, cacheRead: e.priceCacheRead, cacheWrite: 0, u: 0 };
-  }
-
-  // winnerFor picks the cheapest provider among the priced ones: lower
-  // input+output wins; a tie goes to the higher monthly allowance. Returns
-  // 'oc' | 'cc' | 'od' or null when nothing is priced.
-  function winnerFor(prices) {
-    var best = null;
-    var bestSum = Infinity;
-    var bestU = -1;
-    ['oc', 'cc', 'od'].forEach(function (p) {
-      var pr = prices[p];
-      if (!pr) return;
-      var sum = Number(pr.input) + Number(pr.output);
-      var u = Number(pr.u) || 0;
-      if (best === null || sum < bestSum - 0.001 || (Math.abs(sum - bestSum) <= 0.001 && u > bestU)) {
-        best = p;
-        bestSum = sum;
-        bestU = u;
-      }
-    });
-    return best;
-  }
-
-  // routingForModel: the routing rule for a model id (exact or normalized
-  // match, with the wildcard fallback) → {pinned, chainNames, wildcard}.
-  function routingForModel(model, d) {
-    d = d || state.data;
-    var rules = (d && d.routing && d.routing.rules) || [];
-    var names = {};
-    ((d && d.accounts) || []).forEach(function (a) { names[a.id] = a.name; });
-    var groups = state.groupsForModel ? state.groupsForModel(model) : [];
-    var wildcard = null;
-    var pinned = null;
-    var target = state.normalizeModel(model);
-    rules.forEach(function (r) {
-      if (r.model === '*') wildcard = r;
-      else if (r.model === model || state.normalizeModel(r.model) === target) pinned = r;
-    });
-    if (pinned && pinned.chain && pinned.chain.length) {
-      return {
-        pinned: true,
-        chain: pinned.chain.map(function (id) { return names[id] || id; }),
-        label: 'Pinned to: ' + pinned.chain.map(function (id) { return names[id] || id; }).join(', '),
-        wildcard: false,
-        groups: groups
-      };
-    }
-    if (groups.length) {
-      return {
-        pinned: false,
-        chain: [],
-        label: 'Provider group: ' + groups.map(function (g) { return g.name; }).join(', '),
-        wildcard: !!wildcard,
-        groups: groups
-      };
-    }
-    return {
-      pinned: false,
-      chain: [],
-      label: wildcard ? 'Global order (*)' : 'Global order',
-      wildcard: !!wildcard,
-      groups: []
     };
-  }
-
-  // servingAccountFor: the account currently serving a model (first healthy
-  // candidate of a pinned chain; else the first healthy account of the
-  // provider groups covering the model; else preferred, else global order).
-  function servingAccountFor(model, d) {
-    d = d || state.data;
-    var rules = (d && d.routing && d.routing.rules) || [];
-    var pinned = null;
-    var target = state.normalizeModel(model);
-    rules.forEach(function (r) {
-      if (r.model !== '*' && (r.model === model || state.normalizeModel(r.model) === target)) pinned = r;
-    });
-    var healthy = function (id) {
-      var a = state.accountById(id);
-      return a && a.enabled && !a.invalid && a.state !== 'rate-limited';
-    };
-    if (pinned && pinned.chain && pinned.chain.length) {
-      for (var i = 0; i < pinned.chain.length; i++) {
-        if (healthy(pinned.chain[i])) {
-          var ac = state.accountById(pinned.chain[i]);
-          return ac ? (ac.name || ac.id) : pinned.chain[i];
+    var go = function () {
+      return fetch(url, {
+        headers: { Authorization: 'Bearer ' + api.getSession() }
+      }).then(function (res) {
+        if (!res.ok) {
+          return res.text().then(function (text) {
+            var data = null;
+            try { data = JSON.parse(text); } catch (e) { data = text; }
+            var err = new Error('HTTP ' + res.status);
+            err.status = res.status;
+            err.data = data;
+            throw err;
+          });
         }
+        return res.blob();
+      });
+    };
+    var download = function (blob) {
+      saveBlob(blob, filename);
+      finish();
+    };
+    var fail = function (err) {
+      var msg = (err && err.data && (typeof err.data.error === 'string' ? err.data.error : (err.data.error.message || ''))) ||
+        (err && err.message) || 'error';
+      toast('Export failed: ' + msg, 'error');
+      finish();
+    };
+    go().then(download).catch(function (err) {
+      if (secrets && err && err.status === 401 && err.data && err.data.error === 'password required') {
+        mcpAskPassword('Export config with keys', 'Enter the admin password to export account keys.', function (pw) {
+          return api.post('/api/auth/verify-password', { password: pw }, { quiet: true });
+        }).then(function () {
+          return go();
+        }).then(download).catch(fail);
+        return;
       }
-      var first = state.accountById(pinned.chain[0]);
-      return first ? (first.name || first.id) : pinned.chain[0];
-    }
-    // Provider groups: the first healthy member of the first matching group.
-    var groups = state.groupsForModel ? state.groupsForModel(model) : [];
-    for (var g = 0; g < groups.length; g++) {
-      var members = (groups[g].accounts || []);
-      for (var k = 0; k < members.length; k++) {
-        if (healthy(members[k])) {
-          var ga = state.accountById(members[k]);
-          return ga ? (ga.name || ga.id) : members[k];
+      fail(err);
+    });
+  }
+
+  // saveBlob hands a file to the browser's downloads.
+  function saveBlob(blob, filename) {
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+    toast('Downloaded ' + filename, 'success');
+  }
+
+  // ------------------------------------------------------------------
+  // Full backup, restore and the nightly backup (/api/backup)
+  // ------------------------------------------------------------------
+  // A passphrase lives only in its input field and in the call that needs it.
+
+  // withPassword runs a call. When the server wants the admin password (a login
+  // older than 10 minutes), a dialog asks for it and the call is repeated. The
+  // promise rejects with {cancelled: true} when that dialog is closed.
+  function withPassword(title, hint, call) {
+    return call().catch(function (e) {
+      if (!(e && e.status === 401)) throw e;
+      if (!(e.data && e.data.error === 'password required')) { onUnauthorized(); throw { cancelled: true }; }
+      return mcpAskPassword(title, hint, function (pw) {
+        return api.post('/api/auth/verify-password', { password: pw }, { quiet: true });
+      }).then(call);
+    });
+  }
+
+  // backupErrText is what to show for a failed call: the server's own words.
+  function backupErrText(e) {
+    return termErrText(e, e && e.status ? 'It did not work.' : 'GoProxy does not answer. Try again in a moment.');
+  }
+
+  var PASSPHRASE_HINT = 'Without the passphrase nobody can open the file, not even you. Keep it somewhere else than on this computer.';
+
+  function passphraseFields(prefix, saved) {
+    return machineField(prefix + '-pass', 'Passphrase (at least 10 characters)', 'password', '', saved ? 'saved, leave empty to keep it' : '') +
+      machineField(prefix + '-pass2', 'The same passphrase again', 'password', '', '');
+  }
+
+  // readPassphrase returns the passphrase of the two fields, or null after
+  // saying what is wrong. With mayBeEmpty two empty fields are fine.
+  function readPassphrase(prefix, root, mayBeEmpty) {
+    var a = $('#' + prefix + '-pass', root).value;
+    var b = $('#' + prefix + '-pass2', root).value;
+    var problem = '';
+    if (!a && !b && mayBeEmpty) return '';
+    if (Array.from(a).length < 10) problem = 'The passphrase needs at least 10 characters.';
+    else if (a !== b) problem = 'The two passphrases are not the same.';
+    errShow(prefix + '-err', root, problem);
+    return problem ? null : a;
+  }
+
+  // dialogBusy blocks the main button of a dialog while its call runs.
+  function dialogBusy(dlg, on) {
+    var b = dlg.overlay.querySelector('.modal-footer .btn-primary, .modal-footer .btn-danger');
+    if (!b) return;
+    b.disabled = on;
+    b.classList.toggle('is-loading', on);
+  }
+
+  function openBackupDialog() {
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="term-pw-hint">You get one encrypted file with everything: accounts and keys, users, Remote PCs, settings, sessions, statistics and the login.</p>' +
+      passphraseFields('backup', false) +
+      '<p class="setting-note">' + escapeHtml(PASSPHRASE_HINT) + '</p>' +
+      '<div class="machine-dlg-err" id="backup-err" role="alert" hidden></div>';
+    var dlg = openModal('Back up now', body, {
+      width: '460px', dismissible: false,
+      actions: [{ label: 'Cancel' }, {
+        label: 'Make the backup', variant: 'btn-primary',
+        onClick: function () {
+          var phrase = readPassphrase('backup', body, false);
+          if (phrase === null) return false;
+          dialogBusy(dlg, true);
+          withPassword('Back up now', 'Enter the admin password: the file holds all keys.', function () {
+            return fetchBackup(phrase);
+          }).then(function (file) {
+            saveBlob(file.blob, file.name);
+            dlg.close();
+          }).catch(function (e) {
+            if (!(e && e.cancelled)) errShow('backup-err', body, backupErrText(e));
+          }).finally(function () { dialogBusy(dlg, false); });
+          return false;
         }
+      }]
+    });
+    $('#backup-pass', body).focus();
+  }
+
+  // fetchBackup gets the file with the name the server gives it. A download
+  // that breaks off rejects, so half a file is never saved.
+  function fetchBackup(passphrase) {
+    return fetch('/api/backup/create', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + api.getSession(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase: passphrase })
+    }).then(function (res) {
+      if (!res.ok) {
+        return res.json().catch(function () { return null; }).then(function (data) { throw { status: res.status, data: data }; });
       }
-    }
-    var pref = d && d.routing && d.routing.preferred;
-    if (pref) {
-      var p = state.accountById(pref);
-      if (p) return p.name || p.id;
-    }
-    var order = (d && d.routing && d.routing.order) || [];
-    for (var j = 0; j < order.length; j++) {
-      var a2 = state.accountById(order[j]);
-      if (a2) return a2.name || a2.id;
-    }
-    return null;
-  }
-
-  // configHintFor: the "How to configure" column text.
-  function configHintFor(model, d) {
-    var r = routingForModel(model, d);
-    if (r.pinned) return 'pinned \u2192 ' + r.chain.join(', ');
-    return r.label === 'Global order (*)' ? 'global order (*)' : 'global order';
-  }
-
-  // fmtPrice: $2.00 / $15 / $0.0028 / — (zero or missing).
-  function fmtPrice(v) {
-    var x = Number(v);
-    if (!isFinite(x) || x <= 0) return '\u2014';
-    if (x % 1 === 0 && x < 100) return '$' + x;
-    if (x < 0.01) return '$' + x;
-    return '$' + x.toFixed(2);
-  }
-
-  // PROV_NAME / PROV_TAG: the three providers shown on the Models page.
-  var PROV_NAME = { oc: 'OpenCode Go', cc: 'Command Code', od: 'Open-Design' };
-  var PROV_TAG = { oc: 'OC', cc: 'CC', od: 'OD' };
-
-  // noPriceHtml / notOfferedHtml: the muted placeholders that replace a bare
-  // dash, each with a tooltip saying why the cell is empty.
-  function noPriceHtml(why) {
-    return '<span class="np" title="' + escapeHtml(why || 'No price for this model') + '">no price</span>';
-  }
-  function notOfferedHtml(prov) {
-    return '<span class="np" title="' + escapeHtml(prov + ' does not offer this model') + '">not offered</span>';
-  }
-
-  // priceHtml renders one per-1M value, or the "no price" placeholder.
-  function priceHtml(v, why) {
-    var x = Number(v);
-    if (!isFinite(x) || x <= 0) return noPriceHtml(why);
-    return escapeHtml(fmtPrice(x));
-  }
-
-  // hasODAccount: whether any open-design account is configured.
-  function hasODAccount(d) {
-    return ((d && d.accounts) || []).some(function (a) { return a.provider === 'open-design'; });
-  }
-
-  // providerGroups joins the three catalogs by normalized model name. Each
-  // group holds the OpenCode id, the Command Code slug and the Open-Design id
-  // (each null when that provider does not serve the model).
-  function providerGroups(d) {
-    var groups = {};
-    var order = [];
-    function slot(k) {
-      if (!groups[k]) {
-        groups[k] = { key: k, oc: null, cc: null, od: null };
-        order.push(k);
-      }
-      return groups[k];
-    }
-    ((d && d.models) || []).forEach(function (m) {
-      var g = slot(state.normalizeModel(m));
-      if (!g.oc) g.oc = m;
+      var m = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
+      return res.blob().then(function (blob) { return { blob: blob, name: m ? m[1] : 'goproxy.gpbackup' }; });
     });
-    ((d && d.commandCatalog) || []).forEach(function (e) {
-      if (!e || !e.slug) return;
-      var g = slot(state.normalizeModel(e.slug));
-      if (!g.cc) g.cc = e.slug;
+  }
+
+  function sendBackup(path, file, passphrase) {
+    var form = new FormData();
+    form.append('passphrase', passphrase); // the server reads it first
+    form.append('file', file);
+    return api.post(path, form, { quiet: true });
+  }
+
+  function openRestoreDialog() {
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="term-pw-hint">Choose a backup file. GoProxy first shows what is in it and changes nothing.</p>' +
+      machineField('restore-file', 'Backup file (its name ends with .gpbackup)', 'file', '', '') +
+      machineField('restore-pass', 'Passphrase of the backup', 'password', '', '') +
+      '<div class="machine-dlg-err" id="restore-err" role="alert" hidden></div>';
+    var dlg = openModal('Restore a backup', body, {
+      width: '460px', dismissible: false,
+      actions: [{ label: 'Cancel' }, {
+        label: 'Check the file', variant: 'btn-primary',
+        onClick: function () {
+          var file = $('#restore-file', body).files[0];
+          var phrase = $('#restore-pass', body).value;
+          errShow('restore-err', body, !file ? 'Choose the backup file.' : !phrase ? 'Enter the passphrase.' : '');
+          if (!file || !phrase) return false;
+          dialogBusy(dlg, true);
+          withPassword('Restore a backup', 'Enter the admin password of this GoProxy.', function () {
+            return sendBackup('/api/backup/check', file, phrase);
+          }).then(function (what) {
+            dlg.close();
+            confirmRestore(what, file, phrase);
+          }).catch(function (e) {
+            if (!(e && e.cancelled)) errShow('restore-err', body, backupErrText(e));
+          }).finally(function () { dialogBusy(dlg, false); });
+          return false;
+        }
+      }]
     });
-    ((d && d.openDesignModels) || []).forEach(function (e) {
-      if (!e || !e.id) return;
-      // Open-Design build suffixes (deepseek-v4.1-flash-1214) are the same
-      // model GoProxy serves for the plain id, so they join its row.
-      var g = slot(state.normalizeModel(e.id.replace(/-\d{4}$/, '')));
-      if (!g.od) g.od = e.id;
-    });
-    return order.map(function (k) { return groups[k]; });
+    $('#restore-file', body).focus();
   }
 
-  // groupCount is how many providers serve a group.
-  function groupCount(g) {
-    return (g.oc ? 1 : 0) + (g.cc ? 1 : 0) + (g.od ? 1 : 0);
-  }
-
-  // rowFromGroup turns a provider group into one table row: the member
-  // prices, the winner (Best Price) and the id used for the detail dialog.
-  function rowFromGroup(g) {
-    var members = {
-      oc: g.oc ? { id: g.oc, price: openPriceFor(g.oc) } : null,
-      cc: g.cc ? { slug: g.cc, price: ccPriceFor(g.cc), entry: ccEntryFor(g.cc) } : null,
-      od: g.od ? { id: g.od, price: odPriceFor(g.od), entry: odEntryFor(g.od) } : null
-    };
-    var prices = {
-      oc: members.oc && members.oc.price,
-      cc: members.cc && members.cc.price,
-      od: members.od && members.od.price
-    };
-    return {
-      key: g.key,
-      model: g.oc || g.cc || g.od,
-      members: members,
-      shared: groupCount(g) >= 2,
-      winner: winnerFor(prices),
-      anyPrice: !!(prices.oc || prices.cc || prices.od)
-    };
-  }
-
-  // buildModelRows assembles the sorted rows for the active pane. Rows on
-  // two or more providers come first, then single-provider rows.
-  function buildModelRows(d) {
-    d = d || state.data;
-    var groups = providerGroups(d);
-    var byKey = function (a, b) { return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0); };
-    var shared = groups.filter(function (g) { return groupCount(g) >= 2; }).sort(byKey);
-    var single = groups.filter(function (g) { return groupCount(g) === 1; }).sort(byKey);
-    var ordered = shared.concat(single);
-
-    var pick = function (prov) {
-      return ordered.filter(function (g) { return g[prov]; }).map(rowFromGroup);
-    };
-    if (modelsPane === 'opencode') return pick('oc');
-    if (modelsPane === 'commandcode') return pick('cc');
-    if (modelsPane === 'opendesign') {
-      return groups.filter(function (g) { return g.od; }).sort(byKey).map(rowFromGroup);
+  // confirmRestore shows what the check has found; its button replaces all.
+  function confirmRestore(what, file, passphrase) {
+    function row(label, value) {
+      return '<div class="dl-row"><span class="dl-label">' + escapeHtml(label) + '</span><span class="dl-value">' + escapeHtml(String(value)) + '</span></div>';
     }
-    // Best Price: shared rows (with at least one price), then single-provider
-    // rows grouped OC, CC, OD.
-    var out = shared.map(rowFromGroup).filter(function (r) { return r.anyPrice; });
-    ['oc', 'cc', 'od'].forEach(function (prov) {
-      single.filter(function (g) { return g[prov]; }).forEach(function (g) {
-        out.push(rowFromGroup(g));
+    var body = document.createElement('div');
+    body.innerHTML = row('Made on', fmtDateTime(what.created)) + (what.computer ? row('Computer', what.computer) : '') +
+      row('GoProxy version', what.version) + row('Accounts', what.accounts) + row('Users', what.users) +
+      row('Remote PCs', what.pcs) + row('Requests in the statistics', Number(what.requests || 0).toLocaleString()) +
+      (what.notes || []).map(function (n) { return '<p class="setting-note">' + escapeHtml(n) + '</p>'; }).join('') +
+      '<p class="confirm-text restore-warn"><strong>This replaces everything in this GoProxy, the login too.</strong> ' +
+      'The present files are kept in a folder named before-restore in the data folder. GoProxy restarts, and open requests end.</p>' +
+      '<div class="machine-dlg-err" id="restore-go-err" role="alert" hidden></div>';
+    var dlg = openModal('What is in the backup', body, {
+      width: '480px', dismissible: false,
+      actions: [{ label: 'Cancel' }, {
+        label: 'Restore and restart', variant: 'btn-danger',
+        onClick: function () {
+          dialogBusy(dlg, true);
+          withPassword('Restore a backup', 'Enter the admin password of this GoProxy.', function () {
+            return sendBackup('/api/backup/restore', file, passphrase);
+          }).then(function () {
+            dlg.close();
+            waitForRestart();
+          }).catch(function (e) {
+            if (!(e && e.cancelled)) errShow('restore-go-err', body, backupErrText(e));
+          }).finally(function () { dialogBusy(dlg, false); });
+          return false;
+        }
+      }]
+    });
+  }
+
+  // waitForRestart waits until GoProxy answers and no longer knows this login:
+  // then it is the new one.
+  function waitForRestart() {
+    state.disconnect();
+    var body = document.createElement('div');
+    body.innerHTML = '<p class="confirm-text" role="status">GoProxy restarts with the backup. This can take half a minute.</p>';
+    var dlg = openModal('Restarting\u2026', body, {});
+    dlg.setDismissible(false);
+    var began = Date.now();
+    (function look() {
+      api.probeSession().then(function (s) {
+        if (!s.valid && !s.unreachable) {
+          dlg.close();
+          api.clearSession();
+          state.data = null;
+          showLogin('The backup is restored. Log in with the user name and password from the backup.');
+          $('#login-username').value = '';
+          return;
+        }
+        if (Date.now() - began > 90000) {
+          $('.confirm-text', body).textContent = 'GoProxy does not answer yet. Look at its log on the computer it runs on. This page goes on trying.';
+        }
+        setTimeout(look, 1000);
       });
-    });
-    return out;
+    })();
   }
 
-  // rowName is the display name of a row (OpenCode docs name first).
-  function rowName(row) {
-    var mem = row.members;
-    if (mem.oc && mem.oc.id && modelCatalogName(mem.oc.id)) return modelCatalogName(mem.oc.id);
-    if (mem.cc && mem.cc.entry && mem.cc.entry.name) return mem.cc.entry.name;
-    if (mem.od && mem.od.entry && mem.od.entry.name) return mem.od.entry.name;
-    if (mem.oc) return modelDisplayName(mem.oc.id);
-    if (mem.cc) return modelDisplayName(state.bareModel(mem.cc.slug));
-    return mem.od ? mem.od.id : row.model;
-  }
+  // The first page of an empty GoProxy offers a restore as well.
+  var RESTORE_BUTTON = '<button type="button" class="btn btn-secondary" data-restore-backup>Restore a backup</button>';
+  document.addEventListener('click', function (e) {
+    if (e.target.closest && e.target.closest('[data-restore-backup], #set-backup-restore')) openRestoreDialog();
+  });
 
-  function modelCatalogName(id) {
-    var d = state.data;
-    var mc = d && d.modelCatalog && d.modelCatalog[id];
-    return (mc && mc.displayName) || '';
-  }
+  // wireBackup fills the nightly part of the Backup card.
+  function wireBackup() {
+    var now = $('#set-backup-now');
+    if (now) now.addEventListener('click', openBackupDialog);
+    var box = $('#set-nightly');
+    if (!box) return;
+    var n = {};
 
-  // rowFacts renders the context / vision / tier chips of a row.
-  function rowFacts(row) {
-    var mem = row.members;
-    var mc = mem.oc && state.data && state.data.modelCatalog ? state.data.modelCatalog[mem.oc.id] : null;
-    var ctx = (mc && mc.contextWindow) || (mem.cc && mem.cc.entry && mem.cc.entry.contextWindow) ||
-      (mem.od && mem.od.entry && mem.od.entry.contextWindow) || 0;
-    var vision = (mc && mc.vision) || (mem.cc && mem.cc.entry && mem.cc.entry.vision) || false;
-    var html = '';
-    if (ctx) html += '<span class="tier-chip chip-muted">' + escapeHtml(fmtCtx(ctx)) + ' ctx</span>';
-    if (vision) html += '<span class="tier-chip chip-muted">vision</span>';
-    return html;
-  }
-
-  // metricHtml renders one provider's value for a metric key (input, output,
-  // cacheRead, or u = monthly allowance). Open-Design shows its credit
-  // multiplier in the monthly column.
-  function metricHtml(prov, mem, metric) {
-    if (prov === 'od' && metric === 'u') {
-      var e = mem.entry;
-      var mult = e ? e.multiplier : 1;
-      return '<span title="Open-Design Go-plan credit multiplier">×' + escapeHtml(String(mult)) + ' credits</span>';
+    function statusHTML() {
+      if (!n.enabled) return '';
+      if (n.error) return '<p class="machine-dlg-err">The last try did not work: ' + escapeHtml(n.error) + '. GoProxy tries again every hour.</p>';
+      return '<p class="setting-note">' + (n.last ? 'Last backup: ' + escapeHtml(fmtDateTime(n.last)) : 'No backup in this folder yet.') + '</p>';
     }
-    var why = prov === 'od' ? 'GoProxy has no price for this model yet' : 'No public price for this model';
-    if (!mem.price) return noPriceHtml(why);
-    return priceHtml(mem.price[metric], why);
-  }
-
-  // multiCell renders the stacked per-provider values of a Best Price cell:
-  // the winner is bold, losers struck through, absent providers "not offered".
-  function multiCell(row, metric) {
-    var lines = '';
-    ['oc', 'cc', 'od'].forEach(function (prov) {
-      var mem = row.members[prov];
-      if (!mem && !row.shared) return;
-      var cls;
-      var val;
-      if (!mem) {
-        cls = 'dp-none';
-        val = notOfferedHtml(PROV_NAME[prov]);
-      } else {
-        var priced = prov === 'od' && metric === 'u' ? true : !!mem.price;
-        cls = !priced ? 'dp-none' : (row.winner === prov ? 'dp-win' : 'dp-lose');
-        val = metricHtml(prov, mem, metric);
-      }
-      lines += '<span class="dp-row ' + cls + '"><span class="dp-tag ' + prov + '">' + PROV_TAG[prov] + '</span>' + val + '</span>';
-    });
-    return '<div class="dual-price">' + lines + '</div>';
-  }
-
-  // singleCell renders a single-provider value with an optional peak sub-line.
-  function singleCell(valHtml, peak) {
-    var peakLine = (peak > 0) ? '<span class="sp-peak">peak ' + escapeHtml(fmtPrice(peak)) + '</span>' : '';
-    return '<div class="single-price"><span class="sp-val">' + valHtml + '</span>' + peakLine + '</div>';
-  }
-
-  // Models search text and legend state (phones). modelsQuery filters the
-  // rows by name and id; it survives redraws.
-  var modelsQuery = '';
-  var modelsLegendOpen = false;
-
-  // modelsFilter keeps the rows whose name or id contains the search text
-  // (phones only: the search field is hidden on desktop).
-  function modelsFilter(rows) {
-    var q = isPhone() ? modelsQuery.trim().toLowerCase() : '';
-    if (!q) return rows;
-    return rows.filter(function (row) {
-      var mem = row.members;
-      var hay = [rowName(row), row.model, mem.oc && mem.oc.id, mem.cc && mem.cc.slug, mem.od && mem.od.id]
-        .filter(Boolean).join(' ').toLowerCase();
-      return hay.indexOf(q) >= 0;
-    });
-  }
-
-  // modelsBodyHTML is the list under the header for the active pane: the
-  // table (cards on phones), or the empty states.
-  function modelsBodyHTML(d) {
-    var all = buildModelRows(d);
-    var rows = modelsFilter(all);
-    var noMatch = '<div class="empty-state"><h3>No model matches “' + escapeHtml(modelsQuery.trim()) + '”</h3></div>';
-    if (modelsPane === 'opendesign') {
-      return openDesignPaneHtml(d, all, rows, noMatch);
-    }
-    if (!all.length) {
-      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
-        '<h3>No models in the catalog yet</h3>' +
-        '<p>Refresh the catalog to load model pricing data.</p></div>';
-    }
-    if (!rows.length) return noMatch;
-    var html = '<div class="price-table-wrap"><table class="price-table m-cards">' +
-      '<thead><tr>' +
-      '<th>Model</th>' +
-      '<th class="num">Input $/1M</th>' +
-      '<th class="num">Output $/1M</th>' +
-      '<th class="num">Cache $/1M</th>' +
-      '<th class="num">Monthly</th>' +
-      '<th>Routing</th>' +
-      '<th class="oc-col">Show in opencode</th>' +
-      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th>' +
-      '</tr></thead><tbody>';
-    rows.forEach(function (row) {
-      html += modelRowHtml(row, d);
-    });
-    return html + '</tbody></table></div>';
-  }
-
-  // renderModelsView: the Models tab with the four-view toggle.
-  function renderModelsView(d) {
-    var rows = buildModelRows(d);
-    var paneSub = {
-      best: 'cheapest per model across OpenCode Go, Command Code and Open-Design',
-      opencode: 'opencode.ai/zen/go pricing',
-      commandcode: 'api.commandcode.ai GOAT pricing',
-      opendesign: 'Open-Design models on your Go plan (credit multipliers)'
-    };
-    var paneNames = [['best', 'Best Price'], ['opencode', 'OpenCode Go'], ['commandcode', 'Command Code'], ['opendesign', 'Open-Design']];
-
-    var html = '<div class="view-header">' +
-      '<div><h2>Models &amp; pricing · ' + rows.length + ' models</h2>' +
-      '<p class="view-sub">' + escapeHtml(paneSub[modelsPane] || '') + '</p></div>' +
-      '<div class="view-actions">' +
-      '<button class="btn btn-secondary" id="models-refresh"><span>' + icon('refresh', 15) + '</span> Refresh catalog</button>' +
-      '</div></div>' +
-      '<div class="pane-toggle models-seg" data-role="models-pane">' +
-      '<button class="pane-btn' + (modelsPane === 'best' ? ' active' : '') + '" data-pane="best">Best Price</button>' +
-      '<button class="pane-btn' + (modelsPane === 'opencode' ? ' active' : '') + '" data-pane="opencode">OpenCode Go</button>' +
-      '<button class="pane-btn' + (modelsPane === 'commandcode' ? ' active' : '') + '" data-pane="commandcode">Command Code</button>' +
-      '<button class="pane-btn' + (modelsPane === 'opendesign' ? ' active' : '') + '" data-pane="opendesign">Open-Design</button>' +
-      '</div>' +
-      '<label class="m-pane-label"><span class="sr-only">Price list</span>' +
-      '<select class="field-select m-pane-select" id="models-pane-select">' + paneNames.map(function (p) {
-        return '<option value="' + p[0] + '"' + (modelsPane === p[0] ? ' selected' : '') + '>' + escapeHtml(p[1]) + '</option>';
-      }).join('') + '</select></label>' +
-      '<label class="m-search"><span class="sr-only">Search models</span>' +
-      '<input type="search" class="field-input" id="models-search" placeholder="Search models by name or id" ' +
-      'autocomplete="off" value="' + escapeHtml(modelsQuery) + '"></label>' +
-      '<button type="button" class="m-legend-toggle" id="models-legend-toggle" aria-expanded="' + (modelsLegendOpen ? 'true' : 'false') +
-      '" aria-controls="models-legend">What do the prices mean?</button>' +
-      '<p class="models-legend muted' + (modelsLegendOpen ? ' is-open' : '') + '" id="models-legend">' +
-      '<span class="dp-tag oc">OC</span> OpenCode Go · ' +
-      '<span class="dp-tag cc">CC</span> Command Code · <span class="dp-tag od">OD</span> Open-Design · ' +
-      'prices are USD per 1M tokens · <span class="np">not offered</span> = that provider does not serve the model · ' +
-      '<span class="np">no price</span> = served but not priced yet</p>' +
-      '<div id="models-body">' + modelsBodyHTML(d) + '</div>';
-    viewEl.innerHTML = html;
-    wireModelsView(d);
-  }
-
-  // openDesignPaneHtml renders the Open-Design tab: the Coding Plan models
-  // with their Go-plan membership, credit multiplier and GoProxy's list price.
-  function openDesignPaneHtml(d, all, rows, noMatch) {
-    if (!hasODAccount(d)) {
-      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
-        '<h3>No Open-Design account yet</h3>' +
-        '<p>Add an Open-Design account in Accounts to see the models your Go plan includes here.</p></div>';
-    }
-    if (!all.length) {
-      return '<div class="empty-state"><div class="empty-icon">' + icon('tag', 28) + '</div>' +
-        '<h3>Open-Design catalog not loaded</h3>' +
-        '<p>The model list is fetched from Open-Design hourly. Refresh the catalog to load it now.</p></div>';
-    }
-    if (!rows.length) return noMatch;
-    var html = '<div class="price-table-wrap"><table class="price-table m-cards">' +
-      '<thead><tr>' +
-      '<th>Model</th>' +
-      '<th class="num">Input $/1M</th>' +
-      '<th class="num">Output $/1M</th>' +
-      '<th class="num">Cache $/1M</th>' +
-      '<th class="num">Credits</th>' +
-      '<th class="oc-col">Show in opencode</th>' +
-      '<th class="m-toggle-cell"><span class="sr-only">Details</span></th>' +
-      '</tr></thead><tbody>';
-    rows.forEach(function (row) {
-      var e = row.members.od.entry || {};
-      var p = row.members.od.price;
-      var odName = e.name || row.members.od.id;
-      var plan = e.inGoPlan
-        ? '<span class="tier-chip plan-badge">In your Go plan</span>'
-        : '<span class="tier-chip chip-muted" title="Not in the Coding Plan list">not in Go plan</span>';
-      var mult = '×' + (e.multiplier || 1);
-      var pub = e.publishedMultiplier
-        ? ' <span class="np" title="Published by Open-Design as ×' + escapeHtml(String(e.publishedMultiplier)) +
-          '; GoProxy charges ×' + escapeHtml(String(e.multiplier)) + ' (calibrated on your own windows)">published ×' +
-          escapeHtml(String(e.publishedMultiplier)) + '</span>'
-        : '';
-      var why = 'GoProxy has no price for this model yet';
-      var cell = function (k) { return p ? priceHtml(p[k], why) : noPriceHtml(why); };
-      var key = 'md|od|' + row.key;
-      html += '<tr class="od-row m-card' + cardOpenClass(key) + '">' +
-        '<td class="m-title"><div class="pm-cell"><div><div class="pm-name">' + escapeHtml(odName) + '</div>' +
-        '<div class="pm-id">' + escapeHtml(row.members.od.id) + '</div></div>' +
-        '<div class="pm-chips">' + plan + rowFacts(row) + '</div></div></td>' +
-        '<td class="num" data-label="Input $/1M" data-prio="1">' + cell('input') + '</td>' +
-        '<td class="num" data-label="Output $/1M" data-prio="2">' + cell('output') + '</td>' +
-        '<td class="num" data-label="Cache $/1M" data-prio="3">' + cell('cacheRead') + '</td>' +
-        '<td class="num" data-label="Credits" data-prio="more">' + escapeHtml(mult) + pub + '</td>' +
-        ocCellHtml(row) + cardToggleCell(key) +
-        '</tr>';
-    });
-    html += '</tbody></table></div>';
-    return html;
-  }
-
-  // modelRowHtml renders one table row for the active pane.
-  function modelRowHtml(row, d) {
-    var d2 = d || state.data;
-    var mem = row.members;
-    var isBest = modelsPane === 'best';
-    var isCc = modelsPane === 'commandcode';
-    // The detail dialog is OpenCode/Command Code only: the id it receives
-    // follows the pane (a Command Code pane passes the slug).
-    var clickable = modelsPane !== 'opendesign' && !!(mem.oc || mem.cc);
-    var rowModel = isCc ? mem.cc.slug : (modelsPane === 'opencode' ? mem.oc.id : row.model);
-    var hintModel = isCc ? mem.cc.slug : (mem.oc ? mem.oc.id : row.model);
-    var hasPrice = isBest ? row.anyPrice : !!(isCc ? (mem.cc && mem.cc.price) : (mem.oc && mem.oc.price));
-    var hint = configHintFor(hintModel, d2);
-
-    var badge = '';
-    if (isBest && row.shared && row.winner) {
-      badge = '<span class="winner-' + row.winner + '">' + PROV_TAG[row.winner] + '</span>';
-    }
-    var tierCount = (mem.oc && d2.modelCatalog && d2.modelCatalog[mem.oc.id])
-      ? (d2.modelCatalog[mem.oc.id].tiers || []).length : 0;
-    var tiersChip = (tierCount > 1) ? '<span class="tier-chip">' + tierCount + ' tiers</span>' : '';
-
-    var cardKey = 'md|' + modelsPane + '|' + row.key;
-    var html = '<tr class="m-card' + cardOpenClass(cardKey) + '"' + (clickable ? ' data-model="' + escapeHtml(rowModel) + '" data-pane="' + modelsPane + '"' : '') + '>' +
-      '<td class="m-title"><div class="pm-cell">' +
-      '<div><div class="pm-name">' + escapeHtml(rowName(row)) + '</div>' +
-      '<div class="pm-id">' + escapeHtml(row.model) + '</div></div>' +
-      badge + tiersChip + rowFacts(row) + '</div></td>';
-
-    var priceCols = { input: 'Input $/1M', output: 'Output $/1M', cacheRead: 'Cache $/1M' };
-    ['input', 'output', 'cacheRead'].forEach(function (key, i) {
-      var attr = ' data-label="' + priceCols[key] + '" data-prio="' + (i + 1) + '"';
-      if (isBest) {
-        html += '<td class="num"' + attr + '>' + multiCell(row, key) + '</td>';
-      } else if (isCc) {
-        var peak = key === 'input' ? (mem.cc.entry && mem.cc.entry.peakInput || 0)
-          : key === 'output' ? (mem.cc.entry && mem.cc.entry.peakOutput || 0) : 0;
-        var why = 'No public price for this model';
-        var v = mem.cc.price ? priceHtml(mem.cc.price[key], why) : noPriceHtml(why);
-        html += '<td class="num"' + attr + '>' + singleCell(v, peak) + '</td>';
-      } else {
-        var ov = mem.oc.price ? priceHtml(mem.oc.price[key], 'No public price for this model') : noPriceHtml('No public price for this model');
-        html += '<td class="num"' + attr + '>' + ov + '</td>';
-      }
-    });
-
-    if (isBest) {
-      html += '<td class="num" data-label="Monthly" data-prio="more">' + multiCell(row, 'u') + '</td>';
-    } else if (isCc) {
-      var mv = (mem.cc.entry && mem.cc.entry.monthly) || 0;
-      html += '<td class="num" data-label="Monthly" data-prio="more">' + (mv > 0 ? escapeHtml(fmtPrice(mv)) : noPriceHtml('No monthly allowance')) + '</td>';
-    } else {
-      var uv = (mem.oc.price && mem.oc.price.u) || 0;
-      html += '<td class="num" data-label="Monthly" data-prio="more">' + (uv > 0 ? escapeHtml(fmtPrice(uv)) : noPriceHtml('No monthly allowance')) + '</td>';
-    }
-
-    var hintText = hasPrice ? hint : hint + ' · no public pricing';
-    html += '<td class="hint-cell" data-label="Routing" data-prio="more">' + escapeHtml(hintText) + '</td>';
-    html += ocCellHtml(row) + cardToggleCell(cardKey);
-    html += '</tr>';
-    return html;
-  }
-
-  // wireModelsView binds the pane toggle, the phone pane select and search,
-  // the refresh button and the row clicks.
-  function wireModelsView(d) {
-    $$('.pane-toggle[data-role="models-pane"] .pane-btn').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        modelsPane = btn.getAttribute('data-pane');
-        renderView();
+    function draw() {
+      setDiscValue('set:backup', !n.enabled ? '' : n.error ? 'Failed' : 'Every night');
+      box.innerHTML = settingsSwitchRow('set-nightly', 'Back up every night', 'At 3:00, or when GoProxy runs again after that.', !!n.enabled) +
+        '<div id="set-nightly-form"' + (n.enabled ? '' : ' hidden') + '>' +
+        '<div class="setting-row"><div class="setting-label">Backups to keep<span class="setting-sub">Older ones are deleted. Only files the nightly backup made.</span></div>' +
+        '<div class="setting-control"><input type="number" class="field-input num-input" id="set-nightly-keep" aria-label="Backups to keep" min="1" max="365" value="' + escapeHtml(String(n.keep || 7)) + '"></div></div>' +
+        '<div class="setting-row setting-row-stack"><div class="setting-label">Folder<span class="setting-sub">Best on another disk: a backup is lost with the disk it is on.</span></div>' +
+        '<div class="setting-control push-secret"><input type="text" class="field-input" id="set-nightly-folder" aria-label="Folder" placeholder="' + escapeHtml(n.defaultFolder || '') + '" value="' + escapeHtml(n.folder || '') + '"></div></div>' +
+        passphraseFields('nightly', n.passphraseSet) +
+        '<p class="setting-note">' + escapeHtml(PASSPHRASE_HINT) + '</p>' + statusHTML() +
+        '<div class="machine-dlg-err" id="nightly-err" role="alert" hidden></div>' +
+        '<div class="log-tools"><button class="btn btn-primary btn-sm" id="set-nightly-save" data-card-save>' + icon('check', 13) + ' Save</button></div></div>';
+      $('#set-nightly', box).addEventListener('change', function () {
+        $('#set-nightly-form', box).hidden = !this.checked;
+        // Off needs no form; on waits for Save, which has the passphrase.
+        if (!this.checked && n.enabled) save({ enabled: false, keep: n.keep, folder: n.folder || '' }, 'Nightly backup is off');
       });
-    });
-    var paneSel = $('#models-pane-select');
-    if (paneSel) paneSel.addEventListener('change', function () {
-      modelsPane = paneSel.value;
-      renderView();
-    });
-    var search = $('#models-search');
-    if (search) search.addEventListener('input', function () {
-      modelsQuery = search.value;
-      var body = $('#models-body');
-      if (body) body.innerHTML = modelsBodyHTML(d || state.data);
-      wireModelRows();
-    });
-    var legendBtn = $('#models-legend-toggle');
-    if (legendBtn) legendBtn.addEventListener('click', function () {
-      modelsLegendOpen = !modelsLegendOpen;
-      legendBtn.setAttribute('aria-expanded', modelsLegendOpen ? 'true' : 'false');
-      var lg = $('#models-legend');
-      if (lg) lg.classList.toggle('is-open', modelsLegendOpen);
-    });
-
-    var refresh = $('#models-refresh');
-    if (refresh) refresh.addEventListener('click', function () {
-      refresh.classList.add('is-loading');
-      refresh.disabled = true;
-      api.post('/api/actions/refresh-models').then(function (res) {
-        var summary = catalogRefreshSummary(res);
-        return state.refresh().then(function () { toast(summary, 'success'); });
-      }).catch(function (err) {
-        toast('Catalog refresh failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-      }).finally(function () {
-        refresh.classList.remove('is-loading');
-        refresh.disabled = false;
+      $('#set-nightly-save', box).addEventListener('click', function () {
+        var phrase = readPassphrase('nightly', box, n.passphraseSet);
+        if (phrase === null) return;
+        save({
+          enabled: true, passphrase: phrase,
+          keep: Number($('#set-nightly-keep', box).value), folder: $('#set-nightly-folder', box).value.trim()
+        }, 'Nightly backup saved');
       });
-    });
-
-    wireModelRows();
-  }
-
-  // wireModelRows binds the row clicks (detail dialog) and the Show-in-opencode
-  // boxes of the list. Called again after the list is redrawn by a search.
-  function wireModelRows() {
-    $$('#view .price-table tbody tr[data-model]').forEach(function (row) {
-      row.addEventListener('click', function () {
-        openModelDetail(row.getAttribute('data-model'), row.getAttribute('data-pane'));
+    }
+    function show(res) { n = (res && res.nightly) || {}; if (document.body.contains(box)) draw(); }
+    function load() { return api.get('/api/backup', { quiet: true }).then(show); }
+    function save(change, done) {
+      var btn = $('#set-nightly-save', box);
+      btn.disabled = true;
+      withPassword('Nightly backup', 'Enter the admin password to change the backup.', function () {
+        return api.put('/api/backup/nightly', change, { quiet: true });
+      }).then(function (res) {
+        markUnsaved(box, false);
+        show(res);
+        toast(done, 'success');
+        // The first backup is made at once: show how it went.
+        if (change.enabled) setTimeout(function () { if (document.body.contains(box)) load().catch(function () {}); }, 4000);
+      }).catch(function (e) {
+        btn.disabled = false;
+        if (!change.enabled) $('#set-nightly', box).checked = true;
+        $('#set-nightly-form', box).hidden = false;
+        if (!(e && e.cancelled)) errShow('nightly-err', box, backupErrText(e));
       });
-    });
-
-    // The Show-in-opencode cell never opens the model detail dialog.
-    $$('#view .oc-col').forEach(function (cell) {
-      cell.addEventListener('click', function (e) { e.stopPropagation(); });
-    });
-    $$('#view .oc-toggle').forEach(function (box) {
-      box.addEventListener('change', function () {
-        toggleOcModels(JSON.parse(box.getAttribute('data-ids') || '[]'), box.checked);
-      });
-    });
+    }
+    load().catch(function (e) { box.innerHTML = '<p class="setting-note">' + escapeHtml(backupErrText(e)) + '</p>'; });
   }
 
   // ------------------------------------------------------------------
-  // opencode: Show in opencode, approve view, sign-in toast
+  // opencode: approve view, sign-in toast
   // ------------------------------------------------------------------
-  // ocRowIds: the ids opencode would see for a Models row: the OpenCode id, the
-  // Command Code id (commandcode/<slug>) and the Open-Design id (open-design/<id>).
-  function ocRowIds(row) {
-    var m = row.members;
-    var ids = [];
-    if (m.oc) ids.push(m.oc.id);
-    if (m.cc) ids.push('commandcode/' + m.cc.slug);
-    if (m.od) ids.push('open-design/' + m.od.id);
-    return ids;
-  }
-
-  // ocAllIds: every id opencode could be offered, in catalog order.
-  function ocAllIds() {
-    var d = state.data || {};
-    var ids = [];
-    (d.models || []).forEach(function (m) { if (String(m).indexOf('embed') < 0) ids.push(m); });
-    (d.commandCatalog || []).forEach(function (e) { if (e && e.slug) ids.push('commandcode/' + e.slug); });
-    (d.openDesignModels || []).forEach(function (e) { if (e && e.id) ids.push('open-design/' + e.id); });
-    return ids;
-  }
-
-  // ocShown: whether opencode is offered this id. Until the owner first chooses
-  // (modelsSet false) every model is offered.
-  function ocShown(id) {
-    var oc = state.opencode || {};
-    if (!oc.modelsSet) return true;
-    return (oc.models || []).indexOf(id) >= 0;
-  }
-
-  function ocCellHtml(row) {
-    var ids = ocRowIds(row);
-    var on = ids.length > 0 && ids.every(ocShown);
-    return '<td class="num oc-col" data-label="Show in opencode" data-prio="more"><label class="oc-check"><input type="checkbox" class="oc-toggle"' +
-      (on ? ' checked' : '') + ' data-ids="' + escapeHtml(JSON.stringify(ids)) +
-      '" aria-label="Show in opencode"></label></td>';
-  }
-
-  // toggleOcModels saves the Show-in-opencode list. The first change writes the
-  // full list of offered ids with modelsSet true.
-  function toggleOcModels(ids, on) {
-    var oc = state.opencode || {};
-    var current = ocAllIds().filter(ocShown);
-    var next;
-    if (on) {
-      next = current.concat(ids.filter(function (i) { return current.indexOf(i) < 0; }));
-    } else {
-      next = current.filter(function (i) { return ids.indexOf(i) < 0; });
-    }
-    api.put('/api/settings', {
-      opencode: {
-        publicURL: oc.publicURL || '',
-        providerID: oc.providerID || '',
-        workspaceName: oc.workspaceName || '',
-        models: next,
-        modelsSet: true
-      }
-    }).then(function () {
-      return state.refresh();
-    }).then(function () {
-      toast('Saved', 'success');
-    }).catch(function (err) {
-      toast('Save failed: ' + ((err && err.data && err.data.error) || 'error'), 'error');
-      state.refreshQuiet();
-    });
-  }
-
   // wireOpencodeCard binds the Settings → opencode card: save, the by-hand
   // command (with Copy) and the pending sign-in count.
   function wireOpencodeCard(saveSettings) {
@@ -8082,7 +8995,7 @@
           modelsSet: !!cur.modelsSet,
           headerTimeoutSec: parseInt($('#set-oc-wait').value, 10)
         }
-      });
+      }, save);
     });
 
     var cmd = $('#set-oc-command');
@@ -8248,203 +9161,6 @@
     return String(n);
   }
 
-  // openModelDetail renders the model detail dialog: one tab per provider when
-  // the model exists on both sides (their configuration differs), each tab a
-  // complete property sheet — scoped id, protocol, input context, max output,
-  // vision, pricing, routing and copyable configuration (WEB_UI_SPEC §6.6).
-  function openModelDetail(model, pane) {
-    var d = state.data || {};
-    var proxyPort = (d.settings && d.settings.proxyPort) || 4880;
-    var isCcPane = pane === 'commandcode';
-
-    var entry = ccEntryFor(model);
-    var ocCandidate = (d.modelCatalog && d.modelCatalog[model]) ? model : null;
-    var ocId = null;
-    var ccSlug = null;
-    if (isCcPane) {
-      ccSlug = entry ? entry.slug : null;
-      ocId = openModelForCommand(model) || ocCandidate;
-    } else {
-      ocId = ocCandidate || openModelForCommand(model) || model;
-      ccSlug = ccSlugForOpen(model) || (entry ? entry.slug : null);
-    }
-    var ocInfo = (ocId && d.modelCatalog) ? d.modelCatalog[ocId] : null;
-    var hasCc = !!ccSlug;
-    var hasOc = !!ocId && (!!ocInfo || !hasCc);
-    if (!hasCc && !hasOc) { ocId = model; hasOc = true; }
-
-    var displayName = (entry && entry.name) || (ocInfo && ocInfo.displayName) ||
-      modelDisplayName(ocId || model) || model;
-
-    var tokenSet = !!(d.settings && d.settings.proxyTokenSet);
-    var openaiBase = 'http://127.0.0.1:' + proxyPort + '/v1';
-    var authText = tokenSet ? 'Bearer <your proxy token>' : 'Bearer any-value (no proxy token set)';
-    var copyBtn = function (text) {
-      return '<button class="btn btn-ghost btn-sm dl-copy-btn" type="button" data-copy-text="' +
-        escapeHtml(text) + '">' + icon('copy', 12) + ' Copy</button>';
-    };
-    var blockBtn = '<button class="btn btn-ghost btn-sm dl-copy-btn" type="button">' +
-      icon('copy', 12) + ' Copy</button>';
-
-    // paneHtml builds the complete property sheet for one provider.
-    function paneHtml(kind) {
-      var isCc = kind === 'cc';
-      var scopedId = isCc ? ('commandcode/' + ccSlug) : ('opencode-go/' + ocId);
-      var providerKey = isCc ? 'commandcode' : 'opencode-go';
-      var proto = isCc ? 'chat' : modelProtocol(ocId);
-      var endpointPath = proto === 'responses' ? 'responses' : proto === 'messages' ? 'messages' : 'chat/completions';
-      var upstream = isCc
-        ? 'https://api.commandcode.ai/alpha/generate'
-        : (modelEndpoint(ocId, proto) || '\u2014');
-      var ctx = isCc ? (entry && entry.contextWindow) : (ocInfo && ocInfo.contextWindow);
-      var vision = isCc ? !!(entry && entry.vision) : !!(ocInfo && ocInfo.vision);
-      var maxOut = isCc ? (entry && entry.maxOutput) : 0;
-      var sdk = isCc ? null : modelSdkPackage(ocId);
-      var routing = routingForModel(scopedId, d);
-      var serving = servingAccountFor(scopedId, d);
-      var price = isCc ? ccPriceFor(ccSlug) : openPriceFor(ocId);
-      var tiers = isCc ? [] : ((ocInfo && ocInfo.tiers) || []);
-
-      var p = '';
-      // Properties: ids, protocol, limits and vision in one place.
-      p += '<div class="dl-section"><div class="dl-section-label">Properties</div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Provider</span><span class="dl-value">' +
-        (isCc ? 'Command Code' : 'OpenCode Go') + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Model id</span>' +
-        '<span class="dl-value mono">' + escapeHtml(scopedId) + ' ' + copyBtn(scopedId) + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Protocol</span><span class="dl-value">' +
-        escapeHtml(proto) + (sdk ? ' <span class="tier-chip chip-muted">' + escapeHtml(sdk) + '</span>' : '') +
-        '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Input context</span><span class="dl-value">' +
-        (ctx ? fmtCtx(ctx) + ' tokens' : '\u2014') + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Max output</span><span class="dl-value">' +
-        (maxOut ? fmtCtx(maxOut) + ' tokens (proxy default)' : 'client sets max_tokens') + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Vision</span><span class="dl-value">' +
-        (vision ? 'yes \u2014 accepts image input' : 'no') + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Upstream</span>' +
-        '<span class="dl-value mono dl-endpoint">' + escapeHtml(upstream) + '</span></div></div>';
-
-      // Pricing.
-      p += '<div class="dl-section"><div class="dl-section-label">Pricing</div>';
-      if (tiers && tiers.length) {
-        p += '<div class="detail-tier-table">';
-        tiers.forEach(function (t) {
-          var label = t.label || 'Default';
-          var isPeak = label.toLowerCase() === 'peak';
-          var peakNote = isPeak
-            ? ' \u00b7 peak hours 01:00\u201304:00 &amp; 06:00\u201310:00 UTC' : '';
-          p += '<div class="detail-tier">' +
-            '<div class="dt-head"><span class="dt-label">' + escapeHtml(label) + '</span>' +
-            '<span class="dt-price">in ' + fmtPrice(t.in) + ' / out ' + fmtPrice(t.out) + '</span></div>' +
-            ((t.cacheRead > 0 || t.cacheWrite > 0)
-              ? '<div class="dt-sub">cache read ' + fmtPrice(t.cacheRead) + ' \u00b7 cache write ' + fmtPrice(t.cacheWrite) + ' / 1M</div>' : '') +
-            (peakNote ? '<div class="dt-sub">' + peakNote + '</div>' : '') +
-            '</div>';
-        });
-        p += '</div>';
-        var u = (tiers[0] && tiers[0].u) || 0;
-        p += '<div class="dl-row dl-em-row dl-em-divider">' +
-          '<span class="dl-label">Monthly usage allowance</span>' +
-          '<span class="dl-value dl-em">' + fmtPrice(u) + '</span></div>';
-      } else if (price) {
-        p += '<div class="dl-row"><span class="dl-label">Input</span><span class="dl-value">' + fmtPrice(price.input) + '</span></div>' +
-          '<div class="dl-row"><span class="dl-label">Output</span><span class="dl-value">' + fmtPrice(price.output) + '</span></div>' +
-          '<div class="dl-row"><span class="dl-label">Cache read</span><span class="dl-value">' + fmtPrice(price.cacheRead) + '</span></div>' +
-          '<div class="dl-row"><span class="dl-label">Cache write</span><span class="dl-value">' + fmtPrice(price.cacheWrite) + '</span></div>' +
-          '<div class="dl-row dl-em-row dl-em-divider">' +
-          '<span class="dl-label">Monthly usage allowance</span>' +
-          '<span class="dl-value dl-em">' + fmtPrice(price.u) + '</span></div>';
-      } else {
-        p += '<div class="dl-note">No documented public pricing.</div>';
-      }
-      p += '</div>';
-
-      // Configuration: copy-ready snippets for opencode and any
-      // OpenAI-compatible agent, using the provider-scoped id.
-      var providerBase = 'http://127.0.0.1:' + proxyPort + (isCc ? '/commandcode/v1' : '/opencode-go/v1');
-      var opencodeCfg = '{\n  "provider": {\n    "' + providerKey + '": {\n      "options": {\n        "baseURL": "' + providerBase + '"\n      }\n    }\n  }\n}';
-      var payload = proto === 'responses'
-        ? '{"model":"' + scopedId + '","input":"hi","stream":true}'
-        : proto === 'messages'
-          ? '{"model":"' + scopedId + '","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
-          : '{"model":"' + scopedId + '","messages":[{"role":"user","content":"hi"}],"stream":true}';
-      var authHeader = proto === 'messages'
-        ? '  -H "x-api-key: $GOPROXY_TOKEN" \\\n  -H "anthropic-version: 2023-06-01" \\'
-        : '  -H "Authorization: Bearer $GOPROXY_TOKEN" \\';
-      var curlCfg = '# Base URL: ' + openaiBase + '   (Authorization: ' + authText + ')\n' +
-        'curl ' + openaiBase + '/' + endpointPath + ' \\\n' +
-        '  -H "Content-Type: application/json" \\\n' +
-        authHeader + '\n' +
-        "  -d '" + payload + "'";
-      p += '<div class="dl-section"><div class="dl-section-label">Configuration</div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Base URL</span>' +
-        '<span class="dl-value mono">' + escapeHtml(openaiBase) + ' ' + copyBtn(openaiBase) + '</span></div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">API key</span><span class="dl-value">' +
-        escapeHtml(tokenSet ? 'Your proxy token (set in Settings)' : 'Any value \u2014 no proxy token is set') + '</span></div>' +
-        '<div class="dl-section-label dl-label-gap">opencode</div>' +
-        '<div class="code-block-wrap">' + blockBtn + '<pre class="code-block">' + escapeHtml(opencodeCfg) + '</pre></div>' +
-        '<div class="dl-note">Pick <code class="inline-code">' + escapeHtml(scopedId) + '</code> in opencode.</div>' +
-        '<div class="dl-section-label dl-label-gap">Any OpenAI-compatible agent</div>' +
-        '<div class="code-block-wrap">' + blockBtn + '<pre class="code-block">' + escapeHtml(curlCfg) + '</pre></div></div>';
-
-      // Routing (per scoped id, so each provider tab is precise).
-      p += '<div class="dl-section"><div class="dl-section-label">Routing</div>' +
-        '<div class="dl-row row-flat"><span class="dl-label">Route</span>' +
-        '<span class="dl-value">' + escapeHtml(routing.label) + '</span></div>' +
-        (serving ? '<div class="dl-row row-flat"><span class="dl-label">Currently served by</span>' +
-          '<span class="dl-value">' + escapeHtml(serving) + '</span></div>' : '') + '</div>';
-      return p;
-    }
-
-    var showTabs = hasOc && hasCc;
-    var holder = document.createElement('div');
-    holder.className = 'detail-dlg';
-    var html = '<div class="dl-title-row">' +
-      '<span class="dl-model-name">' + escapeHtml(displayName) + '</span>' +
-      '<span class="dl-model-id">' + escapeHtml(showTabs ? model + ' \u00b7 both providers'
-        : (hasCc ? ('commandcode/' + ccSlug) : ('opencode-go/' + ocId))) + '</span></div>';
-    if (showTabs) {
-      var active = isCcPane ? 'cc' : 'oc';
-      html += '<div class="dl-tabs" role="tablist">' +
-        '<button class="dl-tab' + (active === 'oc' ? ' active' : '') + '" type="button" data-tab="oc">OpenCode Go</button>' +
-        '<button class="dl-tab' + (active === 'cc' ? ' active' : '') + '" type="button" data-tab="cc">Command Code</button>' +
-        '</div>' +
-        '<div class="dl-pane" data-pane="oc"' + (active === 'oc' ? '' : ' hidden') + '>' + paneHtml('oc') + '</div>' +
-        '<div class="dl-pane" data-pane="cc"' + (active === 'cc' ? '' : ' hidden') + '>' + paneHtml('cc') + '</div>';
-    } else {
-      html += paneHtml(hasCc ? 'cc' : 'oc');
-    }
-
-    holder.innerHTML = html;
-    // Tab switching between the two provider property sheets.
-    $$('.dl-tab', holder).forEach(function (tab) {
-      tab.addEventListener('click', function () {
-        var target = tab.getAttribute('data-tab');
-        $$('.dl-tab', holder).forEach(function (t) { t.classList.toggle('active', t === tab); });
-        $$('.dl-pane', holder).forEach(function (pn) {
-          pn.hidden = pn.getAttribute('data-pane') !== target;
-        });
-      });
-    });
-    // Wire copy buttons: data-copy-text for value rows, or the sibling <pre>
-    // for code blocks.
-    $$('.dl-copy-btn', holder).forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var text = btn.getAttribute('data-copy-text');
-        if (text === null) {
-          var pre = btn.parentElement ? btn.parentElement.querySelector('pre.code-block') : null;
-          text = pre ? pre.textContent : '';
-        }
-        copyText(text).then(function () {
-          toast('Copied to clipboard', 'success');
-        }).catch(function () {
-          toast('Copy failed', 'error');
-        });
-      });
-    });
-    openModal(displayName, holder, { width: '620px' });
-  }
-
   // ------------------------------------------------------------------
   // Statistics: summary cards, activity chart, sessions / models / users.
   // Data: GET /api/stats (aggregates) + GET /api/stats/series (chart), both
@@ -8456,7 +9172,8 @@
     hours: 24,
     userId: '',
     metric: 'tokens',
-    sort: { key: 'tokens', dir: -1 },
+    // Last active, newest first, until the user picks another sort.
+    sort: { key: 'lastSeen', dir: -1 },
     data: null,
     series: null,
     error: '',
@@ -8501,6 +9218,7 @@
     if (root.matches && root.matches('.machine-section, .settings-card')) secs.unshift(root);
     secs.forEach(function (sec) {
       if (sec.querySelector(':scope > .sec-body') || sec.querySelector(':scope > .kill-switch')) return;
+      if (sec.closest('#mach-job-holder')) return; // what runs now is always open
       var header = sec.querySelector(':scope > .card-header') || sec.querySelector(':scope > h3');
       var h3 = header && (header.tagName === 'H3' ? header : header.querySelector('h3'));
       if (!h3) return;
@@ -8582,7 +9300,7 @@
     var tr = e.target.closest('tr.m-card');
     if (!tr) return false;
     var btn = e.target.closest('.m-toggle');
-    if (!btn && e.target.closest('.m-title,button,a,input,select,textarea,label,.oc-col')) return false;
+    if (!btn && e.target.closest('.m-title,button,a,input,select,textarea,label')) return false;
     var tb = btn || tr.querySelector('.m-toggle');
     if (!tb) return false;
     var key = tb.getAttribute('data-m-toggle');
@@ -8629,7 +9347,7 @@
     speed: {
       label: 'Speed',
       layers: [{ key: 'tps', label: 'Speed', cls: 'bar-speed', sw: 'sw-speed' }],
-      format: function (v) { return Math.round(v) + ' tok/s'; }
+      format: FMT.speed
     }
   };
 
@@ -8675,6 +9393,7 @@
     ]).then(function (r) {
       if (!current()) return statsState.data;
       statsState.data = (r[0] && r[0].stats) || null;
+      noteErrorsCleared(r[0]);
       ((statsState.data && statsState.data.users) || []).forEach(function (u) {
         statsState.userNames[u.userId] = u.userName || u.userId;
       });
@@ -8714,7 +9433,7 @@
   }
 
   function fmtSpeed(tps, samples) {
-    return samples > 0 && tps > 0 ? Math.round(tps) + ' tok/s' : '—';
+    return FMT.speed(samples > 0 ? tps : 0);
   }
 
   function fmtWait(ms, samples) {
@@ -8808,33 +9527,56 @@
       if (!noFetch) refreshStats();
       return;
     }
-    html += '<div id="stats-kpi"></div><div id="stats-providers"></div>' +
-      '<div class="card stats-card"><div class="card-header"><h3>' + icon('chart', 16) + ' Activity</h3>' +
+    // The chart and the sessions are always open; the rest below folds.
+    html += '<div class="card stats-card"><div class="card-header"><h3>' + icon('chart', 16) + ' Activity</h3>' +
       '<span id="stats-metric"></span></div>' +
       '<div id="stats-chart" class="stats-chart"></div><div id="stats-legend" class="chart-legend"></div></div>' +
-      '<div id="stats-sessions"></div><div id="stats-models"></div><div id="stats-users"></div>';
+      '<div id="stats-sessions"></div><div id="stats-kpi"></div><div id="stats-providers"></div>' +
+      '<div id="stats-models"></div><div id="stats-users"></div>';
     viewEl.innerHTML = html;
     patchStatistics(true);
     startStatsRefresh();
     if (!noFetch) refreshStats();
   }
 
+  // foldCard is a card that shows only its title and a short value until it is
+  // opened. This browser remembers which ones are open.
+  var statsOpen = {};
+  try { statsOpen = JSON.parse(localStorage.getItem('goproxy.statsOpen')) || {}; } catch (e) {}
+  function foldCard(key, iconName, title, value, note, body) {
+    var open = !!statsOpen[key];
+    return '<div class="card stats-card fold-card' + (open ? ' is-open' : '') + '"><h3><button type="button" class="fold-btn" data-fold="' + key + '" aria-expanded="' + open + '">' +
+      icon(iconName, 16) + ' <span>' + escapeHtml(title) + '</span><span class="fold-val">' + escapeHtml(value) + '</span>' + icon('chevron-down', 16) + '</button></h3>' +
+      (open ? note + body : '') + '</div>';
+  }
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest && e.target.closest('.fold-btn');
+    if (!btn) return;
+    var key = btn.getAttribute('data-fold');
+    statsOpen[key] = !statsOpen[key];
+    try { localStorage.setItem('goproxy.statsOpen', JSON.stringify(statsOpen)); } catch (err) { /* private mode: until the page is closed */ }
+    patchStatistics();
+  });
+
+  function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+
   // setSection replaces a section when its HTML changed. A live redraw does
   // not take a select or text field away while it is in use, and it keeps the
-  // focus on a card's Details button.
+  // focus on a card's title or Details button.
   function setSection(el, html, force) {
     if (!el) return;
     if (force || el._fp !== html) {
       var a = document.activeElement;
       var inside = !!(a && el.contains(a));
       if (!force && inside && /^(SELECT|INPUT|TEXTAREA)$/.test(a.tagName)) return;
-      var keep = inside && a.getAttribute ? a.getAttribute('data-m-toggle') : null;
+      var attr = inside && ['data-m-toggle', 'data-fold'].filter(function (n) { return a.hasAttribute(n); })[0];
+      var keep = attr && a.getAttribute(attr);
       el._fp = html;
       el.innerHTML = html;
       if (keep) {
-        var nodes = el.querySelectorAll('[data-m-toggle]');
+        var nodes = el.querySelectorAll('[' + attr + ']');
         for (var i = 0; i < nodes.length; i++) {
-          if (nodes[i].getAttribute('data-m-toggle') === keep) { nodes[i].focus({ preventScroll: true }); break; }
+          if (nodes[i].getAttribute(attr) === keep) { nodes[i].focus({ preventScroll: true }); break; }
         }
       }
     }
@@ -8872,14 +9614,18 @@
 
   function statsKpiHTML(s) {
     var measured = s.measuredSince ? 'measured since ' + fmtDay(s.measuredSince) : 'not measured yet (new requests only)';
-    var errSub = s.errorRequests > 0
-      ? '<button class="btn-link kpi-err" data-stats-kpi="errors">' + s.errorRequests + ' failed</button>'
-      : 'no failures';
+    var since = clearedSince(statsState.hours), nFailed = s.errorRequests || 0;
+    var failedSub = nFailed > 0
+      ? (since ? since.slice(1) + ' \u00b7 ' : '') + 'click to see and clear'
+      : (since ? 'none' + since + ' \u00b7 click to see cleared' : 'none in this period');
     // Same formula as the Sessions/Models/Users tables: cache reads ÷ all input.
     var hit = cachePct(s.cacheReadTokens || 0, s.totalTokensIn || 0);
-    return '<div class="kpi-grid">' + [
+    var short = (s.totalRequests || 0) + ' requests \u00b7 ' + (nFailed ? nFailed + ' failed \u00b7 ' : '') + FMT.compact(s.totalTokens || 0) + ' tokens';
+    return foldCard('totals', 'bolt', 'Totals', short, '', '<div class="kpi-grid">' + [
       kpiCard({ tint: 'kpi-blue', icon: 'bolt', label: 'Requests', value: String(s.totalRequests || 0),
-        sub: errSub, click: 'requests', title: 'Click for the request log' }),
+        sub: 'click for the request log', click: 'requests', title: 'Click for the request log' }),
+      kpiCard({ tint: nFailed > 0 ? 'kpi-red' : 'kpi-teal', icon: 'alert', label: 'Failed', value: String(nFailed),
+        sub: escapeHtml(failedSub), click: 'errors', title: 'Failed requests (status not 2xx/3xx). Click to see them and clear the count.' }),
       kpiCard({ tint: 'kpi-teal', icon: 'chart', label: 'Tokens', value: FMT.compact(s.totalTokens || 0),
         sub: '<span class="kpi-split">' + tokenBarSVG(s.cacheReadTokens || 0, s.freshInputTokens || 0, s.totalTokensOut || 0, 120) +
           '<span>' + escapeHtml('New ' + FMT.compact(s.freshInputTokens || 0) + ' \u00b7 Cached ' + FMT.compact(s.cacheReadTokens || 0) +
@@ -8897,7 +9643,7 @@
       kpiCard({ tint: 'kpi-amber', icon: 'tag', label: 'Est. cost', value: FMT.money(s.estimatedCost || 0),
         sub: 'estimate from model prices',
         title: 'Estimated from the per-model price table; not your provider bill' })
-    ].join('') + '</div>';
+    ].join('') + '</div>');
   }
 
   // ---- Provider limits: GoProxy's own count of each account's requests in
@@ -8980,10 +9726,13 @@
 
   function statsProvidersHTML(pd) {
     var accts = ((pd && pd.accounts) || []).filter(function (a) { return a.windows && a.windows.length; });
-    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('clock', 16) + ' Provider limits</h3>' +
-      '<span class="muted pl-note">GoProxy’s own count of the requests in each provider window</span>' +
-      (pd && pd.userFiltered ? '<span class="muted pl-note">Provider figures are for the whole account</span>' : '') + '</div>';
-    if (!accts.length) return html + '<div class="stat-empty">No provider accounts</div></div>';
+    var card = function (body) {
+      return foldCard('providers', 'clock', 'Provider limits', plural(accts.length, 'account'),
+        '<p class="muted pl-note">GoProxy’s own count of the requests in each provider window' +
+        (pd && pd.userFiltered ? '. Provider figures are for the whole account' : '') + '</p>', body);
+    };
+    if (!accts.length) return card('<div class="stat-empty">No provider accounts</div>');
+    var html = '';
     accts.forEach(function (a) {
       var prov = providerLabel(a.provider);
       html += '<div class="pl-account"><div class="pl-head"><strong>' + escapeHtml(a.name || a.id) + '</strong> ' +
@@ -9005,7 +9754,7 @@
             '<div class="pl-tok-grid">' + plTokCell('Input', g.freshInput) + plTokCell('Cache read', g.cached) +
             plTokCell('Cache write', g.cacheWrite) + plTokCell('Output', g.output) + '</div></div></td>' +
           '<td data-label="GoProxy usage" data-prio="more">' + plUsageHTML(isOD, w, g) +
-            (Math.abs((g.listUsd || 0) - (g.charged || 0)) > 0.005 ? '<div class="st-sub">list ' + escapeHtml(plMoney(g.listUsd)) + '</div>' : '') +
+            ((isOD && g.listUsd > 0) || Math.abs((g.listUsd || 0) - (g.charged || 0)) > 0.005 ? '<div class="st-sub">list price ' + escapeHtml(plMoney(g.listUsd)) + '</div>' : '') +
             (g.unpriced ? '<div class="st-sub">+' + g.unpriced + ' without a price</div>' : '') + '</td>' +
           '<td data-label="Provider reports" data-prio="1">' + plProvider(w.provider) + '</td>' +
           '<td data-prio="more"><button class="btn btn-secondary btn-sm" data-pl-acct="' + escapeHtml(a.id) + '" data-pl-from="' +
@@ -9014,8 +9763,8 @@
       });
       html += '</tbody></table></div></div>';
     });
-    return html + '<p class="muted pl-foot">Open-Design credits: 1 credit = $0.0001 of list price (calibrated from your own windows, \u00b13%). ' +
-      'DeepSeek peak hours double OpenCode Go and Command Code prices. Prices are GoProxy’s estimate.</p></div>';
+    return card(html + '<p class="muted pl-foot">Open-Design: 1 credit = $0.0001. Plan credits = list price \u00d7 the model\u2019s plan share, with Open-Design\u2019s published prices, rounded up per request as Open-Design does. ' +
+      'DeepSeek peak hours double OpenCode Go and Command Code prices. Prices are GoProxy’s estimate.</p>');
   }
 
   // openWindowRequests lists every request of the account since from, with
@@ -9030,11 +9779,12 @@
     api.get('/api/stats/providers/requests' + q).then(function (res) {
       var rows = (res && res.requests) || [];
       var sum = rows.reduce(function (s, r) {
-        s.charged += r.charged || 0; s.list += r.listUsd || 0; s.fresh += r.freshInput || 0; s.cached += r.cached || 0; s.out += r.output || 0;
+        s.charged += r.charged || 0; s.credits += r.credits || 0; s.list += r.listUsd || 0; s.fresh += r.freshInput || 0; s.cached += r.cached || 0; s.out += r.output || 0;
         return s;
-      }, { charged: 0, list: 0, fresh: 0, cached: 0, out: 0 });
+      }, { charged: 0, credits: 0, list: 0, fresh: 0, cached: 0, out: 0 });
+      var charge = function (r) { return r.credits ? plCredits(r.credits) + ' credits' : plMoney(r.charged); };
       var shown = rows.slice(0, 500);
-      var html = '<div class="pl-dlg-head"><span>' + rows.length + ' requests · charged <strong>' + escapeHtml(plMoney(sum.charged)) +
+      var html = '<div class="pl-dlg-head"><span>' + rows.length + ' requests · charged <strong>' + escapeHtml(charge(sum)) +
         '</strong> · list ' + escapeHtml(plMoney(sum.list)) + ' · new ' + escapeHtml(FMT.compact(sum.fresh)) +
         ' · cached ' + escapeHtml(FMT.compact(sum.cached)) + ' · output ' + escapeHtml(FMT.compact(sum.out)) +
         '</span><button class="btn btn-primary btn-sm" data-pl-csv>Download CSV</button></div>';
@@ -9042,12 +9792,13 @@
         holder.innerHTML = html + '<div class="dlg-empty">No requests in this window</div>';
       } else {
         html += '<div class="price-table-wrap pl-dlg-table"><table class="price-table stats-table"><thead><tr><th>Time</th><th>Model</th><th>Session</th>' +
-          '<th class="num">New in</th><th class="num">Cached</th><th class="num">Output</th><th class="num">Charged</th><th class="num">Status</th></tr></thead><tbody>' +
+          '<th class="num">New in</th><th class="num">Cached</th><th class="num">Output</th><th class="num">List price</th><th class="num">Charged</th><th class="num">Status</th></tr></thead><tbody>' +
           shown.map(function (r) {
             return '<tr><td>' + escapeHtml(plWhen(r.time)) + '</td><td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
               '<td class="mono" data-label="Session">' + escapeHtml(r.session ? '…' + r.session.slice(-6) : '—') + '</td>' +
               '<td class="num" data-label="New in">' + escapeHtml(FMT.compact(r.freshInput || 0)) + '</td><td class="num" data-label="Cached">' + escapeHtml(FMT.compact(r.cached || 0)) + '</td>' +
-              '<td class="num" data-label="Output">' + escapeHtml(FMT.compact(r.output || 0)) + '</td><td class="num" data-label="Charged">' + escapeHtml(r.priced ? plMoney(r.charged) : 'no price') + '</td>' +
+              '<td class="num" data-label="Output">' + escapeHtml(FMT.compact(r.output || 0)) + '</td><td class="num" data-label="List price">' + escapeHtml(r.priced ? plMoney(r.listUsd) : '—') + '</td>' +
+              '<td class="num" data-label="Charged">' + escapeHtml(r.priced ? charge(r) : 'no price') + '</td>' +
               '<td class="num' + (r.status >= 400 || r.status < 200 ? ' st-bad' : '') + '" data-label="Status">' + r.status + '</td></tr>';
           }).join('') + '</tbody></table></div>' +
           (rows.length > shown.length ? '<p class="muted">Showing the newest ' + shown.length + '; the CSV has all ' + rows.length + '.</p>' : '');
@@ -9166,7 +9917,11 @@
 
   function statsSessionsHTML(sd) {
     var all = sd ? Object.keys(sd.perSession || {}).map(function (k) { return sd.perSession[k]; }) : [];
-    var top = sortRows(all, 'tokens', -1).slice(0, SESSIONS_SHOWN);
+    // The card shows the top SESSIONS_SHOWN. Sorted by Last active, that is the
+    // most recently active ones; with any other sort it stays the biggest by
+    // tokens, as before.
+    var pickKey = statsState.sort.key === 'lastSeen' ? 'lastSeen' : 'tokens';
+    var top = sortRows(all, pickKey, -1).slice(0, SESSIONS_SHOWN);
     var rows = sortRows(top, statsState.sort.key, statsState.sort.dir);
     var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('users', 16) + ' Sessions</h3>' +
       '<div class="sess-head-right"><span class="stat-count">' + (all.length > SESSIONS_SHOWN ? 'top ' + SESSIONS_SHOWN + ' of ' + all.length : String(all.length)) + '</span>' +
@@ -9203,10 +9958,8 @@
   function statsModelsHTML(s) {
     var rows = Object.keys(s.perModel || {}).map(function (k) { return s.perModel[k]; })
       .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
-    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('tag', 16) + ' Models</h3>' +
-      '<span class="stat-count">' + rows.length + '</span></div>';
-    if (!rows.length) return html + '<div class="stat-empty">No model traffic in this period</div></div>';
-    html += '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
+    if (!rows.length) return foldCard('models', 'tag', 'Models', 'none', '', '<div class="stat-empty">No model traffic in this period</div>');
+    var html = '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
       '<th>Model</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
       '<th class="num">Speed</th><th class="num">First token</th><th class="num">Failed</th><th class="num">Est. cost</th>' +
       '<th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
@@ -9227,16 +9980,14 @@
         '<td class="num" data-label="Est. cost" data-prio="3">' + escapeHtml(FMT.money(m.estimatedCost || 0)) + '</td>' +
         cardToggleCell(key) + '</tr>';
     });
-    return html + '</tbody></table></div></div>';
+    return foldCard('models', 'tag', 'Models', String(rows.length), '', html + '</tbody></table></div>');
   }
 
   function statsUsersHTML(s) {
     if (statsState.userId || !s.users || s.users.length < 2) return '';
     var rows = Object.keys(s.perUser || {}).map(function (k) { return s.perUser[k]; })
       .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
-    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('users', 16) + ' Users</h3>' +
-      '<span class="stat-count">' + rows.length + '</span></div>' +
-      '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
+    var html = '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
       '<th>User</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
       '<th class="num">Speed</th><th class="num">Est. cost</th><th class="num">Budget</th>' +
       '<th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
@@ -9253,7 +10004,7 @@
         '<td class="num" data-label="Budget" data-prio="more">' + (u.monthlyBudget > 0 ? escapeHtml(FMT.money(u.monthlyBudget)) + '/mo' : '—') + '</td>' +
         cardToggleCell(key) + '</tr>';
     });
-    return html + '</tbody></table></div></div>';
+    return foldCard('users', 'users', 'Users', String(rows.length), '', html + '</tbody></table></div>');
   }
 
   // openSessionStats shows one session's numbers and its activity chart.
@@ -9414,37 +10165,169 @@
     return { label: '—', cls: 'badge-grey' };
   }
 
+  function noteErrorsCleared(res) {
+    if (res && typeof res.errorsClearedAt === 'string') errorsCleared.at = res.errorsClearedAt;
+  }
+  // clearedClock formats the mark as HH:MM, with the day when not today.
+  function clearedClock(iso) {
+    var d = new Date(iso);
+    if (!isFinite(d.getTime())) return '';
+    var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+    var hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+    return d.toDateString() === new Date().toDateString() ? hm : fmtDay(iso) + ' ' + hm;
+  }
+  // clearedSince is " since HH:MM" when errors were cleared within the last
+  // hours (0 = any time), else ''.
+  function clearedSince(hours) {
+    var t = errorsCleared.at ? new Date(errorsCleared.at).getTime() : NaN;
+    if (!isFinite(t) || (hours > 0 && t < Date.now() - hours * 3600e3)) return '';
+    return ' since ' + clearedClock(errorsCleared.at);
+  }
+  // setErrorsCleared posts the mark (body null = now, {until: ''} = remove)
+  // and refreshes what counts failures.
+  function setErrorsCleared(body) {
+    return api.post('/api/actions/clear-errors', body).then(function (res) {
+      errorsCleared.previous = body ? null : ((res && res.previous) || '');
+      noteErrorsCleared(res);
+      statsState.inflight = null;
+      if (CURRENT_VIEW === 'statistics') refreshStats();
+      fetchToday();
+      return res;
+    });
+  }
+
   // openFailedDialog lists every failed request of the page window (and
   // user), or only one model's, grouped by status and error at the top.
-  function openFailedDialog(model) {
-    var q = { hours: statsState.hours, limit: 500 };
-    if (statsState.userId) q.userId = statsState.userId;
-    if (model) q.model = model;
+  // "Clear errors" marks every failure until now as seen (nothing is
+  // deleted); "Show cleared" lists them again and "Undo clear" counts them
+  // again.
+  // hours set (the dashboard tile) means that window over all users;
+  // otherwise the Statistics window and user.
+  function openFailedDialog(model, hours) {
+    var showCleared = false;
+    var fromStats = hours == null;
+    if (fromStats) hours = statsState.hours;
+    var holder = document.createElement('div');
+    openModal(model ? 'Failed · ' + state.bareModel(model) : 'Failed requests', holder, { width: '820px' });
+    holder.addEventListener('click', function (e) {
+      var b = e.target.closest && e.target.closest('[data-fl]');
+      if (!b) return;
+      var act = b.getAttribute('data-fl');
+      if (act === 'show' || act === 'hide') { showCleared = act === 'show'; load(); return; }
+      b.disabled = true;
+      setErrorsCleared(act === 'clear' ? null : { until: errorsCleared.previous || '' }).then(function () {
+        toast(act === 'clear' ? 'Errors cleared' : 'Cleared errors are counted again', 'success');
+        showCleared = false;
+        load();
+      }).catch(function (err) {
+        b.disabled = false;
+        toast('Could not change: ' + ((err && err.data && err.data.error) || 'error'), 'error');
+      });
+    });
+    load();
+
+    function load() {
+      var q = { hours: hours, limit: 500 };
+      if (fromStats && statsState.userId) q.userId = statsState.userId;
+      if (model) q.model = model;
+      if (showCleared) q.cleared = 1;
+      holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+      api.get('/api/stats/failed', { query: q }).then(function (res) {
+        var rows = (res && res.failed) || [], groups = (res && res.groups) || [], total = (res && res.total) || 0;
+        var cleared = (res && res.clearedCount) || 0;
+        noteErrorsCleared(res);
+        holder.innerHTML = failedHeadHTML(total, cleared, rows.length) + (total ? failedBodyHTML(groups, rows) : '');
+      }).catch(function (e) {
+        holder.innerHTML = '<div class="dlg-empty">Failed to load: ' + escapeHtml((e && e.message) || 'error') + '</div>';
+      });
+    }
+
+    // failedHeadHTML is the count line with the clear/show/undo buttons.
+    function failedHeadHTML(total, cleared, listed) {
+      var at = errorsCleared.at, open = showCleared ? total - cleared : total;
+      var since = clearedSince(hours);
+      var btns = '';
+      if (open > 0) {
+        btns += '<button class="btn btn-sm" data-fl="clear" title="Mark every failure until now as seen (all models). Nothing is deleted.">' +
+          icon('check', 14) + ' Clear errors</button>';
+      }
+      if (cleared > 0) {
+        btns += showCleared
+          ? '<button class="btn btn-ghost btn-sm" data-fl="hide">Hide cleared</button>'
+          : '<button class="btn btn-ghost btn-sm" data-fl="show">Show cleared (' + cleared + ')</button>';
+      }
+      if (at) btns += '<button class="btn btn-ghost btn-sm" data-fl="undo" title="Count the cleared failures again">Undo clear</button>';
+      var text = open
+        ? open + ' failed' + since
+        : 'No failed requests' + (since || ' in this period');
+      if (showCleared && cleared) text += ' · ' + cleared + ' cleared, shown dimmed';
+      if (listed < total) text += ' · newest ' + listed + ' listed';
+      return '<div class="pl-dlg-head fl-head"><span>' + escapeHtml(text) + '</span>' +
+        (btns ? '<span class="fl-actions">' + btns + '</span>' : '') + '</div>';
+    }
+  }
+
+  document.addEventListener('click', function (e) {
+    if (e.target.closest && e.target.closest('[data-dash-failed]')) {
+      e.preventDefault();
+      openFailedDialog('', 24);
+    }
+  });
+
+  // failedBodyHTML is the failure groups and the rows (cleared ones dimmed).
+  function failedBodyHTML(groups, rows) {
+    var html = '<div class="fl-groups">' + groups.map(function (g) {
+      return '<div class="fl-group"><span class="badge badge-red">' + escapeHtml(String(g.status)) + '</span>' +
+        '<span class="fl-err-text">' + escapeHtml(g.error || '(no message)') + '</span><strong>' + g.count + '</strong></div>';
+    }).join('') + '</div>';
+    return html + '<div class="price-table-wrap fl-list"><table class="price-table stats-table"><thead><tr>' +
+      '<th>Time</th><th>Model</th><th>Account</th><th>Status</th><th>Error</th></tr></thead><tbody>' +
+      rows.map(function (r) {
+        return '<tr' + (r.cleared ? ' class="fl-cleared" title="Cleared"' : '') + '><td>' + escapeHtml(lastActive(r.time)) + '</td>' +
+          '<td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
+          '<td data-label="Account">' + escapeHtml(r.account || '—') + '</td>' +
+          '<td class="' + (r.cleared ? '' : 'st-bad') + '" data-label="Status">' + escapeHtml(String(r.status)) + '</td>' +
+          '<td class="fl-err" data-label="Error">' + escapeHtml(r.error || '—') + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+
+  // openSessionTimeline shows one session's request timeline: context growth,
+  // cache %, first token, pauses, guard cuts and the compaction saving.
+  function openSessionTimeline(sessionId) {
     var holder = document.createElement('div');
     holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
-    openModal(model ? 'Failed · ' + state.bareModel(model) : 'Failed requests', holder, { width: '820px' });
-    api.get('/api/stats/failed', { query: q }).then(function (res) {
-      var rows = (res && res.failed) || [], groups = (res && res.groups) || [], total = (res && res.total) || 0;
-      if (!total) {
-        holder.innerHTML = '<div class="dlg-empty">No failed requests in this period</div>';
+    openModal('Session timeline \u00b7 ' + sessionId.slice(0, 12), holder, { width: '820px' });
+    api.get('/api/sessions/' + encodeURIComponent(sessionId) + '/timeline', { quiet: true }).then(function (res) {
+      var pts = (res && res.timeline) || [];
+      var summary = '<div class="tl-summary">' +
+        '<span><strong>Context now</strong> ' + FMT.compact(res.contextEnd || 0) + ' tokens</span>' +
+        '<span><strong>Pauses</strong> ' + FMT.latency(res.totalPausedMs || 0) + '</span>' +
+        '<span><strong>Avg first token</strong> ' + FMT.latency(res.avgFirstTokenMs || 0) + '</span>' +
+        (res.estimatedCompactionSavingMs > 0 ? '<span title="First-token time spent on the tokens above that size, at 13 s per 100K">' +
+          '<strong>Compacting at ' + FMT.compact(res.compactAtTokens) + ' would save</strong> ~' +
+          FMT.latency(res.estimatedCompactionSavingMs) + '</span>' : '') + '</div>';
+      if (!pts.length) {
+        holder.innerHTML = summary + '<div class="dlg-empty">No requests recorded for this session.</div>';
         return;
       }
-      var html = '<div class="pl-dlg-head"><span>' + total + ' failed' +
-        (rows.length < total ? ' · newest ' + rows.length + ' listed' : '') + '</span></div>';
-      html += '<div class="fl-groups">' + groups.map(function (g) {
-        return '<div class="fl-group"><span class="badge badge-red">' + escapeHtml(String(g.status)) + '</span>' +
-          '<span class="fl-err-text">' + escapeHtml(g.error || '(no message)') + '</span><strong>' + g.count + '</strong></div>';
-      }).join('') + '</div>';
-      html += '<div class="price-table-wrap fl-list"><table class="price-table stats-table"><thead><tr>' +
-        '<th>Time</th><th>Model</th><th>Account</th><th>Status</th><th>Error</th></tr></thead><tbody>' +
-        rows.map(function (r) {
-          return '<tr><td>' + escapeHtml(lastActive(r.time)) + '</td><td>' + escapeHtml(state.bareModel(r.model)) + '</td>' +
-            '<td data-label="Account">' + escapeHtml(r.account || '—') + '</td><td class="st-bad" data-label="Status">' + escapeHtml(String(r.status)) + '</td>' +
-            '<td class="fl-err" data-label="Error">' + escapeHtml(r.error || '—') + '</td></tr>';
-        }).join('') + '</tbody></table></div>';
-      holder.innerHTML = html;
+      var rows = pts.map(function (pt) {
+        // A subagent has its own context and is not in the numbers above.
+        var sub = pt.sessionId !== sessionId ? ' <span class="badge badge-grey">subagent</span>' : '';
+        return '<tr><td>' + escapeHtml(new Date(pt.time).toLocaleTimeString()) + '</td>' +
+          '<td>' + escapeHtml(state.bareModel(pt.model || '')) + sub + '</td>' +
+          '<td class="num">' + FMT.compact(pt.contextTokens || pt.inputTokens || 0) + '</td>' +
+          '<td class="num">' + Math.round(pt.cachePercent || 0) + '%</td>' +
+          '<td class="num">' + FMT.latency(pt.firstTokenMs || 0) + '</td>' +
+          '<td class="num">' + (pt.pausedMs ? FMT.latency(pt.pausedMs) : '\u2014') + '</td>' +
+          '<td>' + (pt.guardCut ? 'cut ' + (pt.guardDroppedMsgs || 0) + ' msgs' : '\u2014') + '</td></tr>';
+      }).join('');
+      holder.innerHTML = summary + '<div class="price-table-wrap"><table class="price-table stats-table"><thead><tr>' +
+        '<th>Time</th><th>Model</th><th class="num">Context</th><th class="num">Cache</th>' +
+        '<th class="num">First token</th><th class="num">Paused</th><th>Guard</th></tr></thead><tbody>' +
+        rows + '</tbody></table></div>';
     }).catch(function (e) {
-      holder.innerHTML = '<div class="dlg-empty">Failed to load: ' + escapeHtml((e && e.message) || 'error') + '</div>';
+      holder.innerHTML = '<div class="dlg-empty">Failed to load timeline: ' +
+        escapeHtml((e && e.data && e.data.error) || (e && e.message) || 'error') + '</div>';
     });
   }
 
@@ -9452,21 +10335,55 @@
   // optionally filtered by filterFn.
   function openRequestLog(title, filterFn, emptyMsg) {
     var holder = document.createElement('div');
-    holder.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
-    openModal(title, holder, { width: '640px' });
-    api.get('/api/requests', { query: { n: 200 } }).then(function (res) {
-      var reqs = (res && res.requests) || [];
-      if (filterFn) reqs = reqs.filter(filterFn);
-      holder.innerHTML = '';
-      if (!reqs.length) {
-        holder.innerHTML = '<div class="dlg-empty">' + escapeHtml(emptyMsg || 'No requests') + '</div>';
-        return;
-      }
-      reqs.forEach(function (r) { holder.appendChild(requestLogRow(r)); });
-    }).catch(function (e) {
-      holder.innerHTML = '<div class="dlg-empty">Failed to load: ' +
-        escapeHtml((e && e.message) || 'error') + '</div>';
+    var pick = function (id, label, all, list) {
+      return '<select class="field-select" id="' + id + '" aria-label="' + label + '"><option value="">' + all + '</option>' +
+        (list || []).map(function (x) {
+          return '<option value="' + escapeHtml(x.id) + '">' + escapeHtml(x.name || x.id) + '</option>';
+        }).join('') + '</select>';
+    };
+    var data = state.data || {};
+    holder.innerHTML = '<div class="log-filters">' +
+      '<label><input type="checkbox" id="rl-failed"> Failed only</label>' +
+      '<input class="field-input" id="rl-model" placeholder="Model" aria-label="Model">' +
+      pick('rl-account', 'Account', 'All accounts', data.accounts) +
+      '<input class="field-input" id="rl-session" placeholder="Session name or id" aria-label="Session name or id">' +
+      pick('rl-user', 'User', 'All users', data.users) +
+      '<label>Before <input class="field-input" id="rl-before" type="datetime-local"></label>' +
+      '</div><div class="log-results"><div class="dlg-empty">Loading\u2026</div></div>';
+    openModal(title, holder, { width: '760px' });
+    var results = $('.log-results', holder);
+    var fetchLog = function () {
+      var q = { n: 200 };
+      if ($('#rl-failed', holder).checked) q.failed = '1';
+      var model = $('#rl-model', holder).value.trim();
+      if (model) q.model = model;
+      var acct = $('#rl-account', holder).value;
+      if (acct) q.account = acct;
+      var session = $('#rl-session', holder).value.trim();
+      if (session) q.session = session;
+      var user = $('#rl-user', holder).value;
+      if (user) q.user = user;
+      var before = $('#rl-before', holder).value;
+      if (before) q.before = new Date(before).toISOString();
+      results.innerHTML = '<div class="dlg-empty">Loading\u2026</div>';
+      api.get('/api/requests', { query: q }).then(function (res) {
+        var reqs = (res && res.requests) || [];
+        if (filterFn) reqs = reqs.filter(filterFn);
+        results.innerHTML = '';
+        if (!reqs.length) {
+          results.innerHTML = '<div class="dlg-empty">' + escapeHtml(emptyMsg || 'No requests') + '</div>';
+          return;
+        }
+        reqs.forEach(function (r) { results.appendChild(requestLogRow(r)); });
+      }).catch(function (e) {
+        results.innerHTML = '<div class="dlg-empty">Failed to load: ' +
+          escapeHtml((e && e.message) || 'error') + '</div>';
+      });
+    };
+    holder.querySelectorAll('input, select').forEach(function (inp) {
+      inp.addEventListener('change', fetchLog);
     });
+    fetchLog();
   }
 
   // dlgSection renders a small uppercase section heading inside a dialog.
@@ -9487,5 +10404,32 @@
   }
 
   // ------------------------------------------------------------------
+  // What the pages in their own files (models.js, routing.js) use.
+  // ------------------------------------------------------------------
+  // patch draws html into el only when it changed, and puts the focus back on
+  // the control (by its data-f) that had it.
+  function patch(el, html) {
+    if (!el || el.__html === html) return;
+    var active = document.activeElement;
+    var focus = active && el.contains(active) && active.getAttribute('data-f');
+    el.__html = html;
+    el.innerHTML = html;
+    var again = focus && $$('[data-f]', el).filter(function (x) { return x.getAttribute('data-f') === focus; })[0];
+    if (again) again.focus();
+  }
+
+  window.ui = {
+    $: $, $$: $$, escapeHtml: escapeHtml, patch: patch, registerView: registerView,
+    // onLive runs fn when a request, a quota or an account changed while the
+    // view is open.
+    onLive: function (name, fn) { liveViews[name] = fn; },
+    openModal: openModal, confirm: confirmDialog, toast: toast,
+    copy: function (text) {
+      copyText(text).then(function () { toast('Copied', 'success'); }, function () { toast('Copy failed', 'error'); });
+    },
+    errText: function (err) { return (err && err.data && err.data.error) || 'GoProxy did not answer'; },
+    fmtCtx: fmtCtx, catalogRefreshSummary: catalogRefreshSummary, quotaWaitOptions: quotaWaitOptions
+  };
+
   document.addEventListener('DOMContentLoaded', boot);
 })();

@@ -51,7 +51,7 @@ func (s *Service) ModelsForUser(userID string) (models []string, set bool) {
 		return nil, false
 	}
 	for _, m := range s.live.Get().Machines {
-		if m.ConsoleUserID == userID && m.ModelsSet {
+		if (m.ConsoleUserID == userID || m.DSHUserID == userID) && m.ModelsSet {
 			return slices.Clone(m.Models), true
 		}
 	}

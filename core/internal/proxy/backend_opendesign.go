@@ -20,25 +20,9 @@ import (
 // their own id (deepseek-v4.1-flash-1214, 2026-12-14) and leaves the plain id
 // on the previous build; clients keep the plain id and get the new build.
 // Open-Design only: on OpenCode Go the plain id already serves the 1214 build.
+// It counts while Open-Design's list has the build, or was not read yet.
 var openDesignModelUpgrades = map[string]string{
 	"deepseek-v4.1-flash": "deepseek-v4.1-flash-1214",
-}
-
-// upgradeOpenDesignModel rewrites the body's model per openDesignModelUpgrades,
-// returning the body unchanged when it carries no upgraded id.
-func upgradeOpenDesignModel(body []byte) []byte {
-	env, err := parseEnvelope(body)
-	if err != nil {
-		return body
-	}
-	to, ok := openDesignModelUpgrades[env.Model]
-	if !ok {
-		return body
-	}
-	if err := env.Set("model", to); err != nil {
-		return body
-	}
-	return env.Bytes()
 }
 
 // openDesignRequest builds the outbound request for an open-design account:
@@ -50,7 +34,6 @@ func (s *Server) openDesignRequest(ctx context.Context, acct *accounts.Account, 
 	if s.opts.OpenDesign == nil {
 		return nil, fmt.Errorf("open-design provider not configured")
 	}
-	body = upgradeOpenDesignModel(body)
 	req, err := s.opts.OpenDesign.NewInferenceRequest(ctx, method, path, bytes.NewReader(body), acct.Key, upstream.AuthBearer)
 	if err != nil {
 		return nil, err
@@ -208,7 +191,13 @@ func (openDesignBackend) Normalize(model string, body []byte) ([]byte, string) {
 	return normalizeOpenDesignReasoningEffort(model, body)
 }
 
-func (openDesignBackend) WireBody(body []byte) []byte { return bareModelBody(body) }
+// WireBody strips a vendor prefix and applies the Open-Design model upgrade
+// in one envelope parse (the upgrade used to be a second parse per try).
+func (openDesignBackend) WireBody(body []byte) []byte { return prepareOpenDesignBody(body) }
+
+func prepareOpenDesignBody(body []byte) []byte {
+	return withModel(body, func(m string) string { return WireModel(config.ProviderOpenDesign, m) })
+}
 
 func (openDesignBackend) StyleFor(_ string, style upstream.AuthStyle) upstream.AuthStyle {
 	return style

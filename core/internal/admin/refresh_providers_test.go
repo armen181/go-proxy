@@ -14,8 +14,8 @@ import (
 	"github.com/goproxy/goproxy-core/internal/upstream"
 )
 
-// commandGatewayFake accepts only the key sk-test-cc on /alpha/generate and
-// streams a finish event for every probe (the catalog slugs all "stream").
+// commandGatewayFake serves its model list to the key sk-test-cc only. A
+// request to a model is a real, paid one, which a refresh must never send.
 func commandGatewayFake(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -24,8 +24,10 @@ func commandGatewayFake(t *testing.T) *httptest.Server {
 			_, _ = w.Write([]byte(`{"error":{"message":"Model/provider not recognized"}}`))
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"type":"start"}` + "\n" + `{"type":"finish","finishReason":"end_turn"}` + "\n"))
+		if r.URL.Path != "/provider/v1/models" {
+			t.Errorf("the refresh sent %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"zai-org/GLM-5.4"},{"id":"typesafe/jev"}]}`))
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -115,7 +117,7 @@ func TestRefreshModelsRefreshesAllProviders(t *testing.T) {
 	if out.OpenDesign.Models == 0 || out.OpenDesign.Error != "" {
 		t.Fatalf("open-design = %+v", out.OpenDesign)
 	}
-	if out.CommandCode.Models == 0 || out.CommandCode.Error != "" {
+	if out.CommandCode.Models != 1 || out.CommandCode.Error != "" {
 		t.Fatalf("commandcode = %+v", out.CommandCode)
 	}
 }

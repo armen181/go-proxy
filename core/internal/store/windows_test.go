@@ -47,6 +47,19 @@ func TestWindowTotalsCountOneAccountInsideTheWindow(t *testing.T) {
 	}
 }
 
+// A request that waited for the reset counts in the window it was sent in.
+func TestWindowCountsRequestsWhenTheyWereSent(t *testing.T) {
+	reset := sp0.Add(5 * time.Hour)
+	waited := RequestRecord{Time: reset.Add(-time.Hour), SentAt: reset.Add(time.Minute), AccountID: "a", Status: 200}
+	free := func(*RequestRecord) (float64, float64, bool) { return 0, 0, true }
+	if w := BuildWindowTotals([]RequestRecord{waited}, "a", "", sp0, reset, free); w.Requests != 0 {
+		t.Errorf("the window before the reset has %d requests, want 0", w.Requests)
+	}
+	if w := BuildWindowTotals([]RequestRecord{waited}, "a", "", reset, reset.Add(5*time.Hour), free); w.Requests != 1 {
+		t.Errorf("the window after the reset has %d requests, want 1", w.Requests)
+	}
+}
+
 func TestStatsCostOverrideRepricesHistory(t *testing.T) {
 	r := streamed(0, 100, 5000, 1000)
 	r.EstimatedCost = 99 // a wrong estimate stored by an older build

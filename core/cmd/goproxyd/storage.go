@@ -15,8 +15,12 @@ import (
 )
 
 // sessionsFlushNormal is how often the sessions registry is written in normal
-// mode; low-write mode writes it only when the daemon stops.
-const sessionsFlushNormal = 30 * time.Second
+// mode. Low-write mode writes it as rarely as the statistics; without any write
+// a power cut would lose the names and pause switches of all sessions.
+const (
+	sessionsFlushNormal   = 30 * time.Second
+	sessionsFlushLowWrite = 30 * time.Minute
+)
 
 // storage applies the low-write settings to every writer at once. It is the
 // one place that decides where data is kept and how often it is written.
@@ -65,7 +69,7 @@ func (g *storage) apply(settings func() config.Settings) bool {
 	}
 	every := sessionsFlushNormal
 	if low {
-		every = 0
+		every = sessionsFlushLowWrite
 	}
 	g.sessions.SetFlushInterval(every)
 	g.aging.SetMemoryMode(low, b.ToolResults)
