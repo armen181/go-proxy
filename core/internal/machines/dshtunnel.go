@@ -18,19 +18,40 @@ import (
 // over it, so the web UI can stay on the PC's loopback. The PC's apps have one
 // of their own (appsTunnel).
 type dshTunnel struct {
-	mu      sync.Mutex
-	c       *sshx.Client
-	active  int       // open forwarded connections
-	last    time.Time // last dial or close
-	sweeper bool      // a sweep goroutine runs for c
+	mu     sync.Mutex
+	c      *sshx.Client
+	active int       // open forwarded connections
+	last   time.Time // last dial or close
 }
 
 // The tunnel closes after dshTunnelIdle without use and without open
-// connections, checked every dshTunnelSweep.
+// connections, or when the PC does not answer any more, checked every
+// dshTunnelSweep.
 var (
 	dshTunnelIdle  = 10 * time.Minute
 	dshTunnelSweep = time.Minute
+	// dshOpenWait is how long a connection on the PC may take to open, and
+	// dshAliveWait how long the PC's SSH server may take to answer.
+	dshOpenWait  = 10 * time.Second
+	dshAliveWait = 5 * time.Second
 )
+
+// alive reports whether the PC still answers on c. After a sleep or a network
+// change a connection can be dead without a word. An SSH server answers a
+// request it does not know, too. The caller closes c when the answer is no.
+func alive(c *sshx.Client, wait time.Duration) bool {
+	answered := make(chan bool, 1)
+	go func() {
+		_, _, err := c.Raw().SendRequest("keepalive@openssh.com", true, nil)
+		answered <- err == nil
+	}()
+	select {
+	case ok := <-answered:
+		return ok
+	case <-time.After(wait):
+		return false
+	}
+}
 
 // tunnelConn counts an open forwarded connection until it is closed.
 type tunnelConn struct {
@@ -127,7 +148,9 @@ func (s *Service) dialFrom(ctx context.Context, id, name, addr string) (net.Conn
 		if err != nil {
 			return nil, err
 		}
-		conn, err := c.Raw().DialContext(ctx, "tcp", addr)
+		openCtx, cancel := context.WithTimeout(ctx, dshOpenWait)
+		conn, err := c.Raw().DialContext(openCtx, "tcp", addr)
+		cancel()
 		if err == nil {
 			t.mu.Lock()
 			t.active++
@@ -146,6 +169,9 @@ func (s *Service) dialFrom(ctx context.Context, id, name, addr string) (net.Conn
 			}
 			return nil, ErrAppDown
 		}
+		if errors.Is(err, context.DeadlineExceeded) && alive(c, dshAliveWait) {
+			return nil, ErrAppDown // only the app does not answer
+		}
 		t.drop(c)
 	}
 	return nil, errors.New("the connection to the PC broke off")
@@ -163,32 +189,26 @@ func (t *dshTunnel) client(ctx context.Context, s *Service, m config.Machine) (*
 	}
 	t.c = c
 	t.last = time.Now()
-	if !t.sweeper {
-		t.sweeper = true
-		go t.sweep(c)
-	}
+	go t.sweep(c, dshTunnelSweep, dshTunnelIdle, dshAliveWait)
 	return c, nil
 }
 
-// sweep closes c once it is idle (or gone).
-func (t *dshTunnel) sweep(c *sshx.Client) {
-	tick := time.NewTicker(dshTunnelSweep)
+// sweep closes c once it is idle or dead. It ends with c.
+func (t *dshTunnel) sweep(c *sshx.Client, every, idleFor, wait time.Duration) {
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for range tick.C {
 		t.mu.Lock()
-		if t.c != c {
-			t.sweeper = false
-			t.mu.Unlock()
-			return
-		}
-		if t.active <= 0 && time.Since(t.last) > dshTunnelIdle {
-			_ = c.Close()
-			t.c = nil
-			t.sweeper = false
-			t.mu.Unlock()
-			return
-		}
+		replaced := t.c != c
+		idle := t.active <= 0 && time.Since(t.last) > idleFor
 		t.mu.Unlock()
+		if replaced {
+			return
+		}
+		if idle || !alive(c, wait) {
+			t.drop(c)
+			return
+		}
 	}
 }
 

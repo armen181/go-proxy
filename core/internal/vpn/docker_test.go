@@ -80,12 +80,12 @@ func TestDockerSyncAccountsActiveOnlyAndMax3(t *testing.T) {
 	}
 }
 
-func TestDockerSyncAccountsFiltersInactive(t *testing.T) {
+func TestDockerSyncAccountsSkipsTurnedOff(t *testing.T) {
 	m := NewDockerManager(t.TempDir(), nil)
 	m.SetExecFn(fakeExecOK(t, nil))
 	ovpn := "client\nremote 1.2.3.4 1194\n"
 	refs := []VPNAccountRef{
-		{ID: "acct-a", Provider: config.ProviderOpenCode, VPN: &config.AccountVPNConfig{Enabled: true, OVPN: ovpn}, Enabled: true, State: "rate-limited"},
+		{ID: "acct-a", Provider: config.ProviderOpenCode, VPN: &config.AccountVPNConfig{OVPN: ovpn}, Enabled: true, State: "ok"},
 		{ID: "acct-b", Provider: config.ProviderOpenCode, VPN: &config.AccountVPNConfig{Enabled: true, OVPN: ovpn}, Enabled: false, State: "ok"},
 		{ID: "acct-c", Provider: config.ProviderOpenCode, VPN: nil, Enabled: true, State: "ok"},
 	}

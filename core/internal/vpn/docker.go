@@ -71,7 +71,23 @@ type DockerManager struct {
 	refsGen  int
 	// restart tracks the per-account restart backoff of the reconciler.
 	restart map[string]*restartState
+	// traffic is what each tunnel carried at the last checks (dropStuck).
+	traffic map[string]traffic
 }
+
+// traffic is the number of packets a tunnel sent and got, and since when it
+// sends without getting any.
+type traffic struct {
+	tx, rx int64
+	since  time.Time
+}
+
+// A tunnel that sent vpnStuckPackets and got nothing back for vpnStuckAfter is
+// dead. The computer itself being offline looks the same, and by the time it is
+// back the VPN server has forgotten the tunnel anyway.
+var vpnStuckAfter = 2 * time.Minute
+
+const vpnStuckPackets = 5
 
 // restartState is the reconciler's backoff for one account.
 type restartState struct {
@@ -209,11 +225,12 @@ func dockerIsInactiveState(state string) bool {
 
 // SyncAccounts reconciles per-account VPN state with Docker containers.
 // Two modes:
-//   - Global VPN enabled: Active = Enabled && State not rate-limited/invalid (ignores per-account VPN flag),
-//     capped at 3 sorted by ID, each gets a distinct Nord hostname via GetRecommendedHostnames.
-//   - Legacy per-account: Active = Enabled && VPN.Enabled && State not rate-limited/invalid.
+//   - Global VPN enabled: every enabled account (ignores the per-account VPN flag),
+//     each gets a distinct Nord hostname via GetRecommendedHostnames.
+//   - Legacy per-account: every enabled account with VPN.Enabled.
 //
-// At most 3 active; overflow disabled with Error="max 3 tunnels - disabled", sorted by ID.
+// At most 3 active: accounts that are rate-limited or refused come last, then by
+// ID. The others are disabled with Error="max 3 tunnels - disabled".
 //
 // It returns when every tunnel is up or has failed, which can take minutes.
 func (m *DockerManager) SyncAccounts(refs []VPNAccountRef) error {
@@ -280,36 +297,41 @@ func (m *DockerManager) syncContainers(only map[string]bool) error {
 	var candidates []VPNAccountRef
 	if globalEnabled {
 		for _, a := range refs {
-			if !a.Enabled {
-				continue
+			if a.Enabled {
+				candidates = append(candidates, a)
 			}
-			if dockerIsInactiveState(a.State) {
-				continue
-			}
-			candidates = append(candidates, a)
 		}
 	} else {
 		for _, a := range refs {
-			if a.VPN == nil || !a.VPN.Enabled {
-				continue
+			if a.Enabled && a.VPN != nil && a.VPN.Enabled {
+				candidates = append(candidates, a)
 			}
-			if !a.Enabled {
-				continue
-			}
-			if dockerIsInactiveState(a.State) {
-				continue
-			}
-			candidates = append(candidates, a)
 		}
 	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
+	// A limited or refused account keeps its tunnel when there is room: its
+	// quota is read through it, and nothing would start it again later.
+	usable := 0
+	for _, c := range candidates {
+		if !dockerIsInactiveState(c.State) {
+			usable++
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if x, y := dockerIsInactiveState(a.State), dockerIsInactiveState(b.State); x != y {
+			return y
+		}
+		return a.ID < b.ID
+	})
 
 	var errMax error
 	var overflow []VPNAccountRef
 	if len(candidates) > 3 {
 		overflow = candidates[3:]
 		candidates = candidates[:3]
-		errMax = fmt.Errorf("at most 3 account VPNs may be active simultaneously (got %d)", len(candidates)+len(overflow))
+		if usable > 3 {
+			errMax = fmt.Errorf("at most 3 account VPNs may be active simultaneously (got %d)", usable)
+		}
 	}
 
 	// Turned-off tunnels go first: starting the others can take minutes.
@@ -1070,6 +1092,7 @@ func (m *DockerManager) ReconcileOnce(ctx context.Context) {
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	m.refreshAll(rctx)
+	m.dropStuck(rctx)
 	if ctx.Err() != nil {
 		return
 	}
@@ -1112,6 +1135,52 @@ func (m *DockerManager) ReconcileOnce(ctx context.Context) {
 			delete(m.restart, id)
 		}
 	}
+}
+
+// dropStuck removes the containers whose tunnel takes traffic and gives none
+// back, so that ReconcileOnce starts new ones. OpenVPN does not notice it by
+// itself: NordVPN's files turn its check off. It happens after the computer
+// slept, or when the VPN server went away. Caller holds m.syncMu.
+func (m *DockerManager) dropStuck(ctx context.Context) {
+	m.mu.Lock()
+	seen := m.traffic
+	m.mu.Unlock()
+	now := map[string]traffic{}
+	for id, st := range m.connected() {
+		out, err := m.dockerExec(ctx, "exec", containerNameFor(id), "cat",
+			"/sys/class/net/tun0/statistics/tx_packets", "/sys/class/net/tun0/statistics/rx_packets")
+		t := traffic{since: time.Now()}
+		if _, serr := fmt.Sscan(string(out), &t.tx, &t.rx); err != nil || serr != nil {
+			continue
+		}
+		if old, ok := seen[id]; ok && t.rx == old.rx && t.tx > old.tx {
+			if t.tx-old.tx >= vpnStuckPackets && time.Since(old.since) >= vpnStuckAfter {
+				reason := "the tunnel stopped answering"
+				m.logger.Printf("vpn-docker: %s: %s; replacing it", id, reason)
+				m.removeContainer(ctx, id)
+				m.update(VPNAccountRef{ID: id, Provider: config.ProviderKind(st.Provider)}, func(st *Status) { st.down(reason) })
+				continue
+			}
+			t = old
+		}
+		now[id] = t
+	}
+	m.mu.Lock()
+	m.traffic = now
+	m.mu.Unlock()
+}
+
+// connected returns the status of the tunnels that are up.
+func (m *DockerManager) connected() map[string]Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]Status{}
+	for id, st := range m.status {
+		if st.Enabled && st.Connected {
+			out[id] = *st
+		}
+	}
+	return out
 }
 
 // Close stops the work in progress and removes all VPN containers.

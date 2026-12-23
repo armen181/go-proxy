@@ -31,6 +31,8 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- VPN: saving the settings while an account was out of quota removed its tunnel, and nothing started it again. A tunnel that no longer passes traffic (for example after the computer slept) is found within about two minutes and replaced.
+- Open DSH and the PC's apps hung when the connection to the PC had died silently (sleep, other network). Now GoProxy checks it, connects again by itself, and an app that does not answer no longer disturbs the others.
 - Shortening old tool results (Settings) dropped fields such as the model's reasoning and cache marks from every message of the chat. Now only the shortened text changes.
 - The image reading cache kept every image in memory, not only what was read from it. A new vision model in Settings and requests with images no longer disturb each other.
 - After a full disk, the next request record was lost together with the half-written one. The hourly clean-up of stored request bodies no longer makes requests wait.

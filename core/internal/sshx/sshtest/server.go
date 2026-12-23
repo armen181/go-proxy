@@ -49,6 +49,8 @@ type Server struct {
 	Bin     string
 	// NoForwarding is AllowTcpForwarding no.
 	NoForwarding atomic.Bool
+	// Forwarding, when set, runs before a forwarded connection is opened.
+	Forwarding atomic.Pointer[func(addr string)]
 
 	mu       sync.Mutex
 	signer   ssh.Signer
@@ -271,7 +273,7 @@ func (s *Server) handle(nc net.Conn) {
 				_ = nch.Reject(ssh.Prohibited, "open failed")
 				continue
 			}
-			go forwardTCP(nch)
+			go s.forwardTCP(nch)
 			continue
 		}
 		if nch.ChannelType() != "session" {
@@ -396,7 +398,7 @@ func (s *Server) run(ctx context.Context, stdin io.Reader, ch ssh.Channel, argv 
 
 // forwardTCP serves a "direct-tcpip" channel (ssh -L) by dialling the target
 // on the test host, as sshd does.
-func forwardTCP(nch ssh.NewChannel) {
+func (s *Server) forwardTCP(nch ssh.NewChannel) {
 	var req struct {
 		Host       string
 		Port       uint32
@@ -407,7 +409,11 @@ func forwardTCP(nch ssh.NewChannel) {
 		_ = nch.Reject(ssh.ConnectionFailed, "bad request")
 		return
 	}
-	conn, err := net.Dial("tcp", net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port))))
+	addr := net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port)))
+	if f := s.Forwarding.Load(); f != nil {
+		(*f)(addr)
+	}
+	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		_ = nch.Reject(ssh.ConnectionFailed, err.Error())
 		return
