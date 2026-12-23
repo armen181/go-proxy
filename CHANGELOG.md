@@ -7,6 +7,7 @@ full record.
 ## Unreleased
 
 ### New
+- **Statistics:** the chart and the Sessions card come first. Totals, provider limits, models and users below them show only their title and one line until you open them; the browser remembers which ones you opened.
 - **Routing page:** choose a model and read which account is next and why, with every other account and its reason. Your order, exceptions for single models, the switch threshold, help from other providers and waiting for quota are on this one page, in plain words.
 - **Models page:** each model once, by family, the most used first and the rest behind "Show all models". Search on every screen, a star to keep a model on top, all providers' prices with peak hours and build date, output limits, and the account that is next. `GET /api/models` gives the same list to the phone app.
 - Routing: `GET /api/routing/preview` says why an account is next, and gives every other account with its place and reason, from the router itself. An exception for a model can let your other accounts help out when its accounts are out (`useOthers`); `settings.exactAccountOrder` uses the accounts exactly in your order.

@@ -202,6 +202,7 @@
   #view .stats-actions .segmented { display: flex; width: 100%; overflow: visible; }
   #view .stats-actions .seg-btn { flex: 1 1 0; min-height: 44px; padding: 8px 4px; }
   #view .stats-card { padding: 14px; }
+  #view .fold-btn { min-height: 44px; margin: -8px 0; }
   #view .stats-card .card-header { flex-wrap: wrap; }
   #view .stats-chart { min-height: 0; width: 100%; }
   #view .stats-chart svg.bars-chart { display: block; width: 100%; height: auto; max-width: 100%; }

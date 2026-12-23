@@ -9472,33 +9472,56 @@
       if (!noFetch) refreshStats();
       return;
     }
-    html += '<div id="stats-kpi"></div><div id="stats-providers"></div>' +
-      '<div class="card stats-card"><div class="card-header"><h3>' + icon('chart', 16) + ' Activity</h3>' +
+    // The chart and the sessions are always open; the rest below folds.
+    html += '<div class="card stats-card"><div class="card-header"><h3>' + icon('chart', 16) + ' Activity</h3>' +
       '<span id="stats-metric"></span></div>' +
       '<div id="stats-chart" class="stats-chart"></div><div id="stats-legend" class="chart-legend"></div></div>' +
-      '<div id="stats-sessions"></div><div id="stats-models"></div><div id="stats-users"></div>';
+      '<div id="stats-sessions"></div><div id="stats-kpi"></div><div id="stats-providers"></div>' +
+      '<div id="stats-models"></div><div id="stats-users"></div>';
     viewEl.innerHTML = html;
     patchStatistics(true);
     startStatsRefresh();
     if (!noFetch) refreshStats();
   }
 
+  // foldCard is a card that shows only its title and a short value until it is
+  // opened. This browser remembers which ones are open.
+  var statsOpen = {};
+  try { statsOpen = JSON.parse(localStorage.getItem('goproxy.statsOpen')) || {}; } catch (e) {}
+  function foldCard(key, iconName, title, value, note, body) {
+    var open = !!statsOpen[key];
+    return '<div class="card stats-card fold-card' + (open ? ' is-open' : '') + '"><h3><button type="button" class="fold-btn" data-fold="' + key + '" aria-expanded="' + open + '">' +
+      icon(iconName, 16) + ' <span>' + escapeHtml(title) + '</span><span class="fold-val">' + escapeHtml(value) + '</span>' + icon('chevron-down', 16) + '</button></h3>' +
+      (open ? note + body : '') + '</div>';
+  }
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest && e.target.closest('.fold-btn');
+    if (!btn) return;
+    var key = btn.getAttribute('data-fold');
+    statsOpen[key] = !statsOpen[key];
+    try { localStorage.setItem('goproxy.statsOpen', JSON.stringify(statsOpen)); } catch (err) { /* private mode: until the page is closed */ }
+    patchStatistics();
+  });
+
+  function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+
   // setSection replaces a section when its HTML changed. A live redraw does
   // not take a select or text field away while it is in use, and it keeps the
-  // focus on a card's Details button.
+  // focus on a card's title or Details button.
   function setSection(el, html, force) {
     if (!el) return;
     if (force || el._fp !== html) {
       var a = document.activeElement;
       var inside = !!(a && el.contains(a));
       if (!force && inside && /^(SELECT|INPUT|TEXTAREA)$/.test(a.tagName)) return;
-      var keep = inside && a.getAttribute ? a.getAttribute('data-m-toggle') : null;
+      var attr = inside && ['data-m-toggle', 'data-fold'].filter(function (n) { return a.hasAttribute(n); })[0];
+      var keep = attr && a.getAttribute(attr);
       el._fp = html;
       el.innerHTML = html;
       if (keep) {
-        var nodes = el.querySelectorAll('[data-m-toggle]');
+        var nodes = el.querySelectorAll('[' + attr + ']');
         for (var i = 0; i < nodes.length; i++) {
-          if (nodes[i].getAttribute('data-m-toggle') === keep) { nodes[i].focus({ preventScroll: true }); break; }
+          if (nodes[i].getAttribute(attr) === keep) { nodes[i].focus({ preventScroll: true }); break; }
         }
       }
     }
@@ -9542,7 +9565,8 @@
       : (since ? 'none' + since + ' \u00b7 click to see cleared' : 'none in this period');
     // Same formula as the Sessions/Models/Users tables: cache reads ÷ all input.
     var hit = cachePct(s.cacheReadTokens || 0, s.totalTokensIn || 0);
-    return '<div class="kpi-grid">' + [
+    var short = (s.totalRequests || 0) + ' requests \u00b7 ' + (nFailed ? nFailed + ' failed \u00b7 ' : '') + FMT.compact(s.totalTokens || 0) + ' tokens';
+    return foldCard('totals', 'bolt', 'Totals', short, '', '<div class="kpi-grid">' + [
       kpiCard({ tint: 'kpi-blue', icon: 'bolt', label: 'Requests', value: String(s.totalRequests || 0),
         sub: 'click for the request log', click: 'requests', title: 'Click for the request log' }),
       kpiCard({ tint: nFailed > 0 ? 'kpi-red' : 'kpi-teal', icon: 'alert', label: 'Failed', value: String(nFailed),
@@ -9564,7 +9588,7 @@
       kpiCard({ tint: 'kpi-amber', icon: 'tag', label: 'Est. cost', value: FMT.money(s.estimatedCost || 0),
         sub: 'estimate from model prices',
         title: 'Estimated from the per-model price table; not your provider bill' })
-    ].join('') + '</div>';
+    ].join('') + '</div>');
   }
 
   // ---- Provider limits: GoProxy's own count of each account's requests in
@@ -9647,10 +9671,13 @@
 
   function statsProvidersHTML(pd) {
     var accts = ((pd && pd.accounts) || []).filter(function (a) { return a.windows && a.windows.length; });
-    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('clock', 16) + ' Provider limits</h3>' +
-      '<span class="muted pl-note">GoProxy’s own count of the requests in each provider window</span>' +
-      (pd && pd.userFiltered ? '<span class="muted pl-note">Provider figures are for the whole account</span>' : '') + '</div>';
-    if (!accts.length) return html + '<div class="stat-empty">No provider accounts</div></div>';
+    var card = function (body) {
+      return foldCard('providers', 'clock', 'Provider limits', plural(accts.length, 'account'),
+        '<p class="muted pl-note">GoProxy’s own count of the requests in each provider window' +
+        (pd && pd.userFiltered ? '. Provider figures are for the whole account' : '') + '</p>', body);
+    };
+    if (!accts.length) return card('<div class="stat-empty">No provider accounts</div>');
+    var html = '';
     accts.forEach(function (a) {
       var prov = providerLabel(a.provider);
       html += '<div class="pl-account"><div class="pl-head"><strong>' + escapeHtml(a.name || a.id) + '</strong> ' +
@@ -9681,8 +9708,8 @@
       });
       html += '</tbody></table></div></div>';
     });
-    return html + '<p class="muted pl-foot">Open-Design: 1 credit = $0.0001. Plan credits = list price \u00d7 the model\u2019s plan share, with Open-Design\u2019s published prices, rounded up per request as Open-Design does. ' +
-      'DeepSeek peak hours double OpenCode Go and Command Code prices. Prices are GoProxy’s estimate.</p></div>';
+    return card(html + '<p class="muted pl-foot">Open-Design: 1 credit = $0.0001. Plan credits = list price \u00d7 the model\u2019s plan share, with Open-Design\u2019s published prices, rounded up per request as Open-Design does. ' +
+      'DeepSeek peak hours double OpenCode Go and Command Code prices. Prices are GoProxy’s estimate.</p>');
   }
 
   // openWindowRequests lists every request of the account since from, with
@@ -9876,10 +9903,8 @@
   function statsModelsHTML(s) {
     var rows = Object.keys(s.perModel || {}).map(function (k) { return s.perModel[k]; })
       .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
-    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('tag', 16) + ' Models</h3>' +
-      '<span class="stat-count">' + rows.length + '</span></div>';
-    if (!rows.length) return html + '<div class="stat-empty">No model traffic in this period</div></div>';
-    html += '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
+    if (!rows.length) return foldCard('models', 'tag', 'Models', 'none', '', '<div class="stat-empty">No model traffic in this period</div>');
+    var html = '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
       '<th>Model</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
       '<th class="num">Speed</th><th class="num">First token</th><th class="num">Failed</th><th class="num">Est. cost</th>' +
       '<th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
@@ -9900,16 +9925,14 @@
         '<td class="num" data-label="Est. cost" data-prio="3">' + escapeHtml(FMT.money(m.estimatedCost || 0)) + '</td>' +
         cardToggleCell(key) + '</tr>';
     });
-    return html + '</tbody></table></div></div>';
+    return foldCard('models', 'tag', 'Models', String(rows.length), '', html + '</tbody></table></div>');
   }
 
   function statsUsersHTML(s) {
     if (statsState.userId || !s.users || s.users.length < 2) return '';
     var rows = Object.keys(s.perUser || {}).map(function (k) { return s.perUser[k]; })
       .sort(function (a, b) { return (b.tokens || 0) - (a.tokens || 0); });
-    var html = '<div class="card stats-card"><div class="card-header"><h3>' + icon('users', 16) + ' Users</h3>' +
-      '<span class="stat-count">' + rows.length + '</span></div>' +
-      '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
+    var html = '<div class="price-table-wrap"><table class="price-table stats-table m-cards"><thead><tr>' +
       '<th>User</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Cache</th>' +
       '<th class="num">Speed</th><th class="num">Est. cost</th><th class="num">Budget</th>' +
       '<th class="m-toggle-cell"><span class="sr-only">Details</span></th></tr></thead><tbody>';
@@ -9926,7 +9949,7 @@
         '<td class="num" data-label="Budget" data-prio="more">' + (u.monthlyBudget > 0 ? escapeHtml(FMT.money(u.monthlyBudget)) + '/mo' : '—') + '</td>' +
         cardToggleCell(key) + '</tr>';
     });
-    return html + '</tbody></table></div></div>';
+    return foldCard('users', 'users', 'Users', String(rows.length), '', html + '</tbody></table></div>');
   }
 
   // openSessionStats shows one session's numbers and its activity chart.
