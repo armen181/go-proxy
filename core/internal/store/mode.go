@@ -303,14 +303,7 @@ func (l *RequestLog) setMode(on bool, memBytes int64) error {
 	}
 	l.mem = false
 	l.buf = nil
-	var err error
-	l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
-	if err != nil {
-		l.f = nil
-	}
-	l.size = int64(len(keep))
-	l.oldest = plausibleTime(firstLineTime(keep))
-	return err
+	return l.reopenLocked(int64(len(keep)), plausibleTime(firstLineTime(keep)))
 }
 
 // gzipBytes compresses b (fast level: small devices are slow, bodies are large).

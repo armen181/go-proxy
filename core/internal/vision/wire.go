@@ -64,14 +64,10 @@ func NewBridge(o Options) *Bridge {
 	b.CapabilityRoute = o.VisionCapableRoute
 	if o.Accounts != nil {
 		b.Reader = NewReader(o.Client, o.Command, o.Accounts)
-		b.RankedVision = rankedVisionWithProvider(o.Accounts, o.VisionCapable, o.Provider, o.VisionModel)
-		// Backward-compatible single-engine form of RankedVision.
-		b.CheapestVision = func() (string, string) {
-			if chain := b.RankedVision(); len(chain) > 0 {
-				return chain[0].AccountID, chain[0].Model
-			}
-			return "", ""
+		b.rank = func(provider, model string) func() []Engine {
+			return rankedVisionWithProvider(o.Accounts, o.VisionCapable, config.ProviderKind(provider), model)
 		}
+		b.RankedVision = b.rank(b.Provider, b.VisionModel)
 	}
 	return b
 }
@@ -227,11 +223,6 @@ var knownVisionModels = []string{
 	"glm-5.3",
 	"mimo-v2.5",
 	"mimo-v2.5-pro",
-}
-
-// RankedVisionFor is exported for live admin PUT rebuild.
-func RankedVisionFor(reg *accounts.Registry, capable func(string) bool, preferredProvider config.ProviderKind, preferredModel string) func() []Engine {
-	return rankedVisionWithProvider(reg, capable, preferredProvider, preferredModel)
 }
 
 // engineCostRank scores a model id: the cheap-tier hint regex ranks first

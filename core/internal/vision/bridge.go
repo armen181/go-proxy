@@ -122,11 +122,35 @@ type Bridge struct {
 	// call the engine).
 	Cache *RecordCache
 
-	// inflight dedups concurrent identical reads across turns (imageURL +
-	// question + effort): one leader runs the whole engine chain per image;
-	// waiters share its result. Guarded by inflightMu.
-	inflightMu sync.Mutex
-	inflight   map[string]*turnInflight
+	// rank makes the RankedVision of the chosen provider and model.
+	rank func(provider, model string) func() []Engine
+	// mu guards all of the above against UpdateSettings: a request works with
+	// the copy that now returns.
+	mu    sync.Mutex
+	reads *turnReads
+}
+
+// now is the bridge as it is set at this moment. A settings change does not
+// reach a request that is under way.
+func (b *Bridge) now() *Bridge {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.reads == nil {
+		b.reads = &turnReads{byKey: map[string]*turnInflight{}}
+	}
+	return &Bridge{
+		Enabled: b.Enabled, Engine: b.Engine, Effort: b.Effort, Local: b.Local, Provider: b.Provider, VisionModel: b.VisionModel,
+		Capability: b.Capability, CapabilityRoute: b.CapabilityRoute, Reader: b.Reader, Resolve: b.Resolve,
+		RankedVision: b.RankedVision, CheapestVision: b.CheapestVision, Cache: b.Cache, reads: b.reads,
+	}
+}
+
+// turnReads dedups concurrent identical reads across turns (imageURL +
+// question + effort): one leader runs the whole engine chain per image;
+// waiters share its result.
+type turnReads struct {
+	mu    sync.Mutex
+	byKey map[string]*turnInflight
 }
 
 // turnInflight is one in-flight turn-level read: the leader closes done with
@@ -150,23 +174,25 @@ type LocalVision struct {
 }
 
 // UpdateSettings applies live settings from admin PUT without restart.
-// It refreshes Enabled/Engine/Effort/Provider/VisionModel/Local and rebuilds
-// RankedVision when a registry is available via the bridge's existing
-// RankedVision closure capture. Callers that wired NewBridge get live updates
-// via this method; otherwise they rebuild the bridge.
 func (b *Bridge) UpdateSettings(enabled bool, engine, effort, provider, visionModel string, local *LocalVision) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.Enabled = enabled
 	b.Engine = engine
 	b.Effort = effort
 	b.Provider = provider
 	b.VisionModel = visionModel
 	b.Local = local
+	if b.rank != nil {
+		b.RankedVision = b.rank(provider, visionModel)
+	}
 }
 
 // ResolvedEngines returns the resolved engine chain (cheapest first, up to 3)
 // for the admin snapshot, or nil when none can be resolved. It never fails
 // the turn — MaybeBridge strips when this is empty.
 func (b *Bridge) ResolvedEngines() []Engine {
+	b = b.now()
 	if !b.Enabled {
 		return nil
 	}
@@ -183,6 +209,7 @@ func (b *Bridge) ResolvedEngines() []Engine {
 // unresolvable pin — it strips instead — but the admin surface exposes this so
 // the operator sees the misconfiguration (R3.2).
 func (b *Bridge) PinError() string {
+	b = b.now()
 	if !b.Enabled || b.Local != nil && b.Local.BaseURL != "" {
 		return "" // disabled, or a local pin (always resolvable)
 	}
@@ -230,6 +257,7 @@ func (b *Bridge) MaybeBridge(ctx context.Context, routeModel string, body []byte
 		return body, stats
 	}
 	stats.Images = images
+	b = b.now()
 
 	// 2. Vision-capable model → passthrough (never bridged). The lookup
 	// receives the bare model id (provider prefix stripped; the injected
@@ -402,33 +430,30 @@ func (b *Bridge) readOne(ctx context.Context, n int, imageURL, question string, 
 	}
 
 	key := turnKey(imageURL, question, b.Effort)
-	b.inflightMu.Lock()
-	if b.inflight == nil {
-		b.inflight = map[string]*turnInflight{}
-	}
-	if ent, ok := b.inflight[key]; ok {
-		b.inflightMu.Unlock()
+	b.reads.mu.Lock()
+	if ent, ok := b.reads.byKey[key]; ok {
+		b.reads.mu.Unlock()
 		return b.waitInflight(ctx, ent, n, engines)
 	}
-	b.inflightMu.Unlock()
+	b.reads.mu.Unlock()
 
 	// 2b. The in-flight entry is absent — the leader may have JUST finished
-	// (caching its result under inflightMu before deleting the entry, so our
+	// (caching its result under reads.mu before deleting the entry, so our
 	// lock/unlock above happens-before the cache read). Re-check the cache
 	// before becoming a fresh leader: a warm cache means no chain re-run.
 	if ev, oc, ok := b.cacheHit(engines, imageURL, question); ok {
 		return ev, oc
 	}
 
-	b.inflightMu.Lock()
-	if ent, ok := b.inflight[key]; ok {
+	b.reads.mu.Lock()
+	if ent, ok := b.reads.byKey[key]; ok {
 		// Lost the race to another leader (registered between our checks).
-		b.inflightMu.Unlock()
+		b.reads.mu.Unlock()
 		return b.waitInflight(ctx, ent, n, engines)
 	}
 	ent := &turnInflight{done: make(chan struct{})}
-	b.inflight[key] = ent
-	b.inflightMu.Unlock()
+	b.reads.byKey[key] = ent
+	b.reads.mu.Unlock()
 
 	// Leader: run the engine chain. Cleanup runs from a defer so a panic in
 	// runChain can never wedge current/future waiters for this key or leak
@@ -438,12 +463,12 @@ func (b *Bridge) readOne(ctx context.Context, n int, imageURL, question string, 
 		oc   readOutcome
 	)
 	defer func() {
-		b.inflightMu.Lock()
+		b.reads.mu.Lock()
 		if oc.evidenceReplaced > 0 {
 			ent.result = text
 		}
-		delete(b.inflight, key)
-		b.inflightMu.Unlock()
+		delete(b.reads.byKey, key)
+		b.reads.mu.Unlock()
 		close(ent.done)
 	}()
 	text, oc = b.runChain(ctx, n, imageURL, question, engines)

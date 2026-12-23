@@ -102,11 +102,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		s.opts.Registry.SetThreshold(cfg.Settings.SwitchThreshold)
 		s.opts.Router.RebuildFull(s.opts.Registry, cfg.Routing, cfg.Settings.SwitchThreshold, cfg.Groups)
-		// Live-update vision bridge without daemon restart: push new
-		// Provider/VisionModel fields (ranking recomputes on next
-		// ResolvedEngines/MaybeBridge from the provider-affine closure that
-		// captures provider via Bridge fields). Rebuild RankedVision via
-		// vision layer helper.
 		if s.opts.Vision != nil {
 			if vb := cfg.Settings.VisionBridge; vb != nil {
 				var local *vision.LocalVision
@@ -114,10 +109,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 					local = &vision.LocalVision{BaseURL: vb.Local.BaseURL, Model: vb.Local.Model}
 				}
 				s.opts.Vision.UpdateSettings(vb.Enabled, vb.Engine, vb.Effort, string(vb.Provider), vb.VisionModel, local)
-				if s.opts.Registry != nil {
-					cap := s.opts.Vision.Capability
-					s.opts.Vision.RankedVision = vision.RankedVisionFor(s.opts.Registry, cap, vb.Provider, vb.VisionModel)
-				}
 			} else {
 				s.opts.Vision.UpdateSettings(false, "", "", "", "", nil)
 			}

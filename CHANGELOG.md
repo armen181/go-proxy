@@ -31,6 +31,9 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- Shortening old tool results (Settings) dropped fields such as the model's reasoning and cache marks from every message of the chat. Now only the shortened text changes.
+- The image reading cache kept every image in memory, not only what was read from it. A new vision model in Settings and requests with images no longer disturb each other.
+- After a full disk, the next request record was lost together with the half-written one. The hourly clean-up of stored request bodies no longer makes requests wait.
 - A provider's error answer that never ends, a client that keeps its connection but stops reading, and a provider that leaves the connection open after the answer no longer hold a request (and its account) for good. Cancel also ends a request whose client does not read.
 - A translated answer that was complete was reported as failed when the connection broke after its end.
 - Cached tokens of native Responses answers were not counted: the cache rate showed 0 % and the cost was too high.

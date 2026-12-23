@@ -217,13 +217,30 @@ func MaybeAge(body []byte, opts Options, retain func(text string) bool) (out []b
 	if !retainOK {
 		return body, st, false // retention on but failed/at-cap → forward unchanged
 	}
-	// Re-marshal messages back into the body preserving all other fields.
-	msgsJSON, err := json.Marshal(msgs)
-	if err != nil {
-		return body, st, false
-	}
+	// Only the content of the aged messages is replaced: Message knows a part of
+	// the fields, and dropping the others (reasoning_content, cache_control)
+	// makes providers refuse the request or miss their cache.
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
+		return body, st, false
+	}
+	var raw []map[string]json.RawMessage
+	if err := json.Unmarshal(top["messages"], &raw); err != nil || len(raw) != len(msgs) {
+		return body, st, false
+	}
+	for i := range msgs {
+		receipt, ok := msgs[i].Content.(string)
+		if !ok || receipt == originals[i] {
+			continue
+		}
+		content, err := json.Marshal(receipt)
+		if err != nil {
+			return body, st, false
+		}
+		raw[i]["content"] = content
+	}
+	msgsJSON, err := json.Marshal(raw)
+	if err != nil {
 		return body, st, false
 	}
 	top["messages"] = msgsJSON

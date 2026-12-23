@@ -37,9 +37,11 @@ const DefaultMaxBodiesBytes = 64 << 20
 // ErrRecordTooLarge is returned when a record exceeds half the ring cap.
 var ErrRecordTooLarge = errors.New("store: record too large for ring")
 
-// readFile and rewriteWrite are indirections so tests can count full-file
-// reads and inject write failures.
+// readFile, appendWrite and rewriteWrite are indirections so tests can count
+// full-file reads and inject write failures.
 var readFile = os.ReadFile
+
+var appendWrite = (*os.File).Write
 
 var rewriteWrite = func(f *os.File, b []byte) error {
 	_, err := f.Write(b)
@@ -702,6 +704,9 @@ type RequestLog struct {
 	// not touched (it stays on disk, unchanged, until the mode goes back).
 	mem bool
 	buf []byte
+	// gen counts the times the file was replaced, so that a clean-up working
+	// without the lock notices that its copy is out of date.
+	gen int
 }
 
 const (
@@ -870,8 +875,11 @@ func (l *RequestLog) appendLocked(data []byte) error {
 		l.buf = append(l.buf, data...)
 		l.size = int64(len(l.buf))
 	} else {
-		n, err := l.f.Write(data)
+		n, err := appendWrite(l.f, data)
 		if err != nil {
+			// A full disk may take a part of the line. The next record would
+			// land on the same line and be lost with it.
+			_ = l.f.Truncate(l.size)
 			return err
 		}
 		l.size += int64(n)
@@ -934,14 +942,12 @@ func (l *RequestLog) pruneLocked() error {
 		l.oldest = plausibleTime(firstLineTime(l.buf))
 		return nil
 	}
+	if l.freshLocked(cutoff) {
+		return nil
+	}
 	data, err := readFile(l.path)
 	if err != nil {
 		return err
-	}
-	// Fast path: the first line is recent, so the file is too.
-	if t := plausibleTime(firstLineTime(data)); !t.IsZero() && t.After(cutoff) {
-		l.oldest = t
-		return nil
 	}
 	keep, dropped := keepLinesInPlace(data, cutoff)
 	if dropped == 0 {
@@ -950,6 +956,12 @@ func (l *RequestLog) pruneLocked() error {
 		return nil
 	}
 	return l.rewriteLocked(keep)
+}
+
+// freshLocked reports that nothing can be expired: records come in order, and
+// the first one is recent.
+func (l *RequestLog) freshLocked(cutoff time.Time) bool {
+	return l.size == 0 || l.oldest.After(cutoff)
 }
 
 // keepLinesInPlace keeps the lines that are not expired (see keepLine), moving
@@ -1030,17 +1042,21 @@ func (l *RequestLog) rewriteLocked(keep []byte) error {
 	if err := l.writeAtomicLocked(keep); err != nil {
 		return err
 	}
+	return l.reopenLocked(int64(len(keep)), plausibleTime(firstLineTime(keep)))
+}
+
+// reopenLocked goes over to the file that was just put in place of the log.
+func (l *RequestLog) reopenLocked(size int64, oldest time.Time) error {
 	if l.f != nil {
-		// The rewritten file is already committed; the old handle is replaced below.
-		_ = l.f.Close()
+		_ = l.f.Close() // the replaced file
 	}
 	var err error
 	l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		l.f = nil
 	}
-	l.size = int64(len(keep))
-	l.oldest = plausibleTime(firstLineTime(keep))
+	l.gen++
+	l.size, l.oldest = size, oldest
 	return err
 }
 
@@ -1048,32 +1064,45 @@ func (l *RequestLog) rewriteLocked(keep []byte) error {
 // rename. It leaves the handle and the counters alone, so a failure at any
 // step leaves the log as it was.
 func (l *RequestLog) writeAtomicLocked(keep []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(l.path), filepath.Base(l.path)+".rewrite-*")
+	tmp, err := l.newFile(keep)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := rewriteWrite(tmp, keep); err != nil {
-		return err
+	return l.replaceWith(tmp)
+}
+
+// newFile writes b to a synced temp file next to the log.
+func (l *RequestLog) newFile(b []byte) (*os.File, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(l.path), filepath.Base(l.path)+".rewrite-*")
+	if err != nil {
+		return nil, err
 	}
-	if err := tmp.Sync(); err != nil {
-		return err
+	if err = rewriteWrite(tmp, b); err == nil {
+		err = tmp.Sync()
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if err != nil {
+		dropFile(tmp)
+		return nil, err
 	}
-	if err := os.Rename(tmpName, l.path); err != nil {
-		return err
+	return tmp, nil
+}
+
+func dropFile(tmp *os.File) {
+	_ = tmp.Close()
+	_ = os.Remove(tmp.Name())
+}
+
+// replaceWith closes tmp and puts it in place of the log. On an error tmp is
+// gone and the log is as it was.
+func (l *RequestLog) replaceWith(tmp *os.File) error {
+	err := tmp.Close()
+	if err == nil {
+		err = os.Rename(tmp.Name(), l.path)
 	}
-	committed = true
-	return nil
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // readAllLines returns all non-empty JSONL lines (newest first, capped at n
@@ -1199,11 +1228,62 @@ func (l *RequestLog) Close() error {
 	return l.f.Close()
 }
 
-// Prune drops entries older than the retention window now.
+// Prune drops entries older than the retention window now. The bodies log can
+// be large and a memory card slow, so the file is read and written without the
+// lock: requests go on being recorded. What they add meanwhile is copied over
+// at the end.
 func (l *RequestLog) Prune() error {
 	l.mu.Lock()
+	cutoff := time.Now().Add(-l.retention)
+	if l.mem || l.freshLocked(cutoff) {
+		defer l.mu.Unlock()
+		return l.pruneLocked()
+	}
+	l.lastPrune = time.Now()
+	size, gen := l.size, l.gen
+	l.mu.Unlock()
+
+	data, err := readFile(l.path)
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) < size {
+		return nil // replaced since
+	}
+	keep, dropped := keepLinesInPlace(data[:size], cutoff)
+	if dropped == 0 {
+		return nil
+	}
+	tmp, err := l.newFile(keep)
+	if err != nil {
+		return err
+	}
+
+	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.pruneLocked()
+	if l.mem || l.gen != gen || l.f == nil {
+		dropFile(tmp) // emptied, trimmed or moved to memory since: next time
+		return nil
+	}
+	added := make([]byte, l.size-size)
+	if _, err = l.f.ReadAt(added, size); err == nil {
+		_, err = tmp.Write(added)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err != nil {
+		dropFile(tmp)
+		return err
+	}
+	if err := l.replaceWith(tmp); err != nil {
+		return err
+	}
+	first := keep
+	if len(first) == 0 {
+		first = added
+	}
+	return l.reopenLocked(int64(len(keep)+len(added)), plausibleTime(firstLineTime(first)))
 }
 
 // SetRetention changes the window used by Prune and appends. d <= 0 means the
