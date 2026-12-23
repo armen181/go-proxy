@@ -3,7 +3,7 @@ module github.com/goproxy/goproxy-core
 go 1.27.5
 
 require (
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/getlantern/systray v1.2.2
 	github.com/godbus/dbus/v5 v5.1.0
 	golang.org/x/crypto v0.62.0
