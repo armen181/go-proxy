@@ -31,6 +31,9 @@ full record.
 - API tokens (phone app): a token can be created read-only ("this device can look, but not change anything"). Tokens without it make changes as before. A token ends after 90 days without use, and never shows raw provider keys: those need a web login with the admin password entered in the last 10 minutes. API: `readOnly` in `POST /api/tokens` and `GET /api/tokens`.
 
 ### Fixed
+- A provider's error answer that never ends, a client that keeps its connection but stops reading, and a provider that leaves the connection open after the answer no longer hold a request (and its account) for good. Cancel also ends a request whose client does not read.
+- A translated answer that was complete was reported as failed when the connection broke after its end.
+- Cached tokens of native Responses answers were not counted: the cache rate showed 0 % and the cost was too high.
 - The Models page showed embedding and decision models that cannot chat, no output limits, prices other than the ones requests are counted with, and a serving account worked out by rules of its own.
 - An exception (routing rule) or a group's model list now also counts for a dated build of the model, such as `deepseek-v4.1-flash-1214`.
 - An account whose key the provider refused once was out until you entered the key again, also when only the provider's sign-in had a short problem. A good usage reading, a good **Test** or a good answer now brings it back, and after 5 minutes it is asked again when no other account is left.

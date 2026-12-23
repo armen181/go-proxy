@@ -466,8 +466,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 		}
 
 		// Pre-stream error: parse and classify.
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
+		errBody := readErrorBody(resp)
 		// Open-Design rejects effort values its models do not know with a 400
 		// enumerating the accepted set; rewrite the effort (alias xhigh→max
 		// when possible, else drop it) and retry the SAME account once.
@@ -484,8 +483,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 						}
 						return status, aid, err, tok
 					}
-					errBody, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-					_ = resp.Body.Close()
+					errBody = readErrorBody(resp)
 				}
 			}
 		}
@@ -509,8 +507,7 @@ func (s *Server) forwardWithRetryMethod(ctx context.Context, w http.ResponseWrit
 					}
 					return status, aid, err, tok
 				}
-				errBody, _ = io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
-				_ = resp2.Body.Close()
+				errBody = readErrorBody(resp2)
 				resp = resp2
 				v, uerr = classifyAttempt(acct.Provider, resp, errBody)
 			}

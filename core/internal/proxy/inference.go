@@ -245,7 +245,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, path, me
 	ctx, cancelReq := context.WithCancelCause(ctx)
 	defer cancelReq(nil)
 	active.setCancel(cancelReq)
-	hw := &holdableWriter{ResponseWriter: w, protocol: protocol}
+	limited, stop := limitWrites(ctx, w)
+	defer stop()
+	hw := &holdableWriter{ResponseWriter: limited, protocol: protocol}
 	w = hw
 
 	// 2b. Cache guard: a session whose prompt cache kept missing is stopped
